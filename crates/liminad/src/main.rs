@@ -778,6 +778,9 @@ async fn run_session(
         return Err("--allow-remote-unlock requires an active local input monitor".into());
     }
     refresh_status(&status, &session, enabled, true);
+    let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
+    let mut watchdog_tick = tokio::time::interval(Duration::from_secs(5));
+    watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -851,6 +854,9 @@ async fn run_session(
                     }
                     Err(err) => tracing::warn!(%err, "lock observation failed"),
                 }
+            }
+            _ = watchdog_tick.tick() => {
+                let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
             }
             _ = heartbeat_tick.tick() => {
                 if last_seen.elapsed() > Duration::from_secs(2) {

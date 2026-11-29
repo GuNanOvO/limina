@@ -54,41 +54,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     tracing::info!(socket = %args.socket.display(), "limina-helper listening");
+    let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
 
+    let mut watchdog_tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let (stream, _) = listener.accept().await?;
-        if let Ok(cred) = stream.peer_cred() {
-            if let Some(expected) = args.require_exe.as_deref() {
-                let Some(pid) = cred.pid() else {
-                    tracing::warn!("helper client has no pid");
-                    continue;
-                };
-                if !executable_allowed(expected, pid as u32) {
-                    tracing::warn!(uid = cred.uid(), pid, "helper client executable rejected");
-                    continue;
+        tokio::select! {
+            _ = watchdog_tick.tick() => {
+                let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
+            }
+            accepted = accept_client(&listener, &args) => {
+                if let Err(err) = accepted {
+                    tracing::warn!(%err, "helper accept failed");
                 }
             }
-            if let Some(unit) = args.require_unit.as_deref() {
-                let Some(pid) = cred.pid() else {
-                    tracing::warn!("helper client has no pid");
-                    continue;
-                };
-                if !cgroup_allowed(unit, pid as u32) {
-                    tracing::warn!(uid = cred.uid(), pid, unit, "helper client cgroup rejected");
-                    continue;
-                }
-            }
-            tracing::info!(uid = cred.uid(), "helper client connected");
-        } else if args.require_exe.is_some() || args.require_unit.is_some() {
-            tracing::warn!("helper client credentials unavailable");
-            continue;
         }
-        tokio::spawn(async move {
-            if let Err(err) = handle_client(stream).await {
-                tracing::warn!(%err, "helper client failed");
-            }
-        });
     }
+}
+
+async fn accept_client(listener: &UnixListener, args: &Args) -> io::Result<()> {
+    let (stream, _) = listener.accept().await?;
+    if let Ok(cred) = stream.peer_cred() {
+        if let Some(expected) = args.require_exe.as_deref() {
+            let Some(pid) = cred.pid() else {
+                tracing::warn!("helper client has no pid");
+                return Ok(());
+            };
+            if !executable_allowed(expected, pid as u32) {
+                tracing::warn!(uid = cred.uid(), pid, "helper client executable rejected");
+                return Ok(());
+            }
+        }
+        if let Some(unit) = args.require_unit.as_deref() {
+            let Some(pid) = cred.pid() else {
+                tracing::warn!("helper client has no pid");
+                return Ok(());
+            };
+            if !cgroup_allowed(unit, pid as u32) {
+                tracing::warn!(uid = cred.uid(), pid, unit, "helper client cgroup rejected");
+                return Ok(());
+            }
+        }
+        tracing::info!(uid = cred.uid(), "helper client connected");
+    } else if args.require_exe.is_some() || args.require_unit.is_some() {
+        tracing::warn!("helper client credentials unavailable");
+        return Ok(());
+    }
+    tokio::spawn(async move {
+        if let Err(err) = handle_client(stream).await {
+            tracing::warn!(%err, "helper client failed");
+        }
+    });
+    Ok(())
 }
 
 fn executable_allowed(expected: &std::path::Path, pid: u32) -> bool {
@@ -179,6 +196,8 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
     let mut monitor_requested = false;
     let mut monitor_tick = tokio::time::interval(std::time::Duration::from_secs(5));
     monitor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut watchdog_tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -305,7 +324,13 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
             } => {
                 match event {
                     Some(event) => {
-                        if out_tx.send(WireMessage::Event { event }).await.is_err() {
+                        if tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            out_tx.send(WireMessage::Event { event }),
+                        )
+                        .await
+                        .is_err()
+                        {
                             break;
                         }
                     }
@@ -314,6 +339,9 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                         break;
                     }
                 }
+            }
+            _ = watchdog_tick.tick() => {
+                let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
             }
             _ = monitor_tick.tick(), if monitor_requested => {
                 let devices = match discover() {
@@ -325,7 +353,12 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                 };
                 if devices.is_empty() {
                     if monitor.is_some()
-                        && out_tx.send(WireMessage::MonitorLost).await.is_err()
+                        && tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            out_tx.send(WireMessage::MonitorLost),
+                        )
+                        .await
+                        .is_err()
                     {
                         break;
                     }
@@ -345,7 +378,12 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                         Err(err) => {
                             tracing::warn!(%err, "local monitor refresh failed");
                             if monitor.is_none()
-                                && out_tx.send(WireMessage::MonitorLost).await.is_err()
+                                && tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            out_tx.send(WireMessage::MonitorLost),
+                        )
+                        .await
+                        .is_err()
                             {
                                 break;
                             }
@@ -361,7 +399,13 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
             } => {
                 match activity {
                     Some(()) => {
-                        if out_tx.send(WireMessage::LocalActivity).await.is_err() {
+                        if tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            out_tx.send(WireMessage::LocalActivity),
+                        )
+                        .await
+                        .is_err()
+                        {
                             break;
                         }
                     }
@@ -369,7 +413,12 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                         local_activity = None;
                         monitor = None;
                         if monitor_requested
-                            && out_tx.send(WireMessage::MonitorLost).await.is_err()
+                            && tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            out_tx.send(WireMessage::MonitorLost),
+                        )
+                        .await
+                        .is_err()
                         {
                             break;
                         }
@@ -392,14 +441,14 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
     }
     reader.abort();
     writer.abort();
+    let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
     Ok(())
 }
 
 async fn reply(out: &mpsc::Sender<WireMessage>, ok: bool, message: impl Into<String>) {
-    let _ = out
-        .send(WireMessage::Reply {
-            ok,
-            message: message.into(),
-        })
-        .await;
+    let message = WireMessage::Reply {
+        ok,
+        message: message.into(),
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), out.send(message)).await;
 }

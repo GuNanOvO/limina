@@ -5,6 +5,7 @@ After=systemd-udevd.service
 Requires=systemd-udevd.service
 
 [Service]
+WatchdogSec=30s
 Type=simple
 ExecStart=/usr/local/libexec/limina-helper --socket /run/limina/helper.sock --socket-group limina --require-exe /usr/local/bin/liminad --require-unit limina.service
 Restart=on-failure
