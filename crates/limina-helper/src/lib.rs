@@ -31,6 +31,7 @@ pub enum WireMessage {
     Reply { ok: bool, message: String },
     Event { event: InputEvent },
     LocalActivity,
+    MonitorLost,
 }
 
 #[derive(Debug)]
@@ -39,6 +40,7 @@ pub struct HelperClient {
     replies: mpsc::Receiver<WireMessage>,
     events: Option<mpsc::Receiver<InputEvent>>,
     activity: Option<mpsc::Receiver<()>>,
+    lost: Option<mpsc::Receiver<()>>,
     reader: JoinHandle<()>,
 }
 
@@ -49,6 +51,7 @@ impl HelperClient {
         let (reply_tx, replies) = mpsc::channel(64);
         let (event_tx, events) = mpsc::channel(1024);
         let (activity_tx, activity) = mpsc::channel(16);
+        let (lost_tx, lost) = mpsc::channel(4);
         let reader = tokio::spawn(async move {
             let mut lines = BufReader::new(read).lines();
             loop {
@@ -71,6 +74,9 @@ impl HelperClient {
                         Ok(WireMessage::LocalActivity) => {
                             let _ = activity_tx.try_send(());
                         }
+                        Ok(WireMessage::MonitorLost) => {
+                            let _ = lost_tx.try_send(());
+                        }
                         Err(err) => {
                             eprintln!("limina-helper-client: bad line: {err}");
                             break;
@@ -89,6 +95,7 @@ impl HelperClient {
             replies,
             events: Some(events),
             activity: Some(activity),
+            lost: Some(lost),
             reader,
         })
     }
@@ -111,6 +118,10 @@ impl HelperClient {
 
     pub fn take_local_activity(&mut self) -> Option<mpsc::Receiver<()>> {
         self.activity.take()
+    }
+
+    pub fn take_monitor_lost(&mut self) -> Option<mpsc::Receiver<()>> {
+        self.lost.take()
     }
 
     pub async fn ping(&mut self) -> io::Result<()> {
@@ -148,7 +159,9 @@ impl HelperClient {
                 Some(WireMessage::Reply { ok: false, message }) => {
                     return Err(io::Error::other(message));
                 }
-                Some(WireMessage::Event { .. }) | Some(WireMessage::LocalActivity) => continue,
+                Some(WireMessage::Event { .. })
+                | Some(WireMessage::LocalActivity)
+                | Some(WireMessage::MonitorLost) => continue,
                 None => return Err(io::Error::other("helper closed the connection")),
             }
         }

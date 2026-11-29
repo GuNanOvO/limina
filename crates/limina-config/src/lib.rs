@@ -334,6 +334,14 @@ impl PeerStore {
         self.peers.iter()
     }
 
+    /// Merge a record after re-reading the pinned store, so a concurrently
+    /// running CLI pairing is not overwritten by this process's stale copy.
+    pub fn upsert_reloading(&mut self, record: PeerRecord) -> Result<(), ConfigError> {
+        let disk = PeerStore::load(&self.path)?;
+        self.peers = disk.peers;
+        self.upsert(record)
+    }
+
     pub fn upsert(&mut self, record: PeerRecord) -> Result<(), ConfigError> {
         if let Some(existing) = self
             .peers
@@ -595,6 +603,22 @@ mod tests {
         let reloaded = PeerStore::load(&path).expect("reload");
         assert_eq!(reloaded.iter().count(), 1);
         assert!(reloaded.contains(second.peer_id));
+    }
+
+    #[test]
+    fn upsert_reloading_preserves_external_pairs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peers.toml");
+        let mut first = PeerStore::load(&path).expect("first");
+        let mut external = PeerStore::load(&path).expect("external");
+        external
+            .upsert(PeerRecord::new(PeerId([2; 16]), "external", None).expect("record"))
+            .expect("external upsert");
+        first
+            .upsert_reloading(PeerRecord::new(PeerId([1; 16]), "local", None).expect("record"))
+            .expect("reloading upsert");
+        assert!(first.contains(PeerId([1; 16])));
+        assert!(first.contains(PeerId([2; 16])));
     }
 
     #[test]

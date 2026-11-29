@@ -24,6 +24,8 @@ pub struct Model {
     pub notice: Option<String>,
     pub address: String,
     pub code: String,
+    pub tray_available: bool,
+    pub last_pairing_result: Option<String>,
 }
 
 impl Default for Model {
@@ -38,6 +40,8 @@ impl Default for Model {
             notice: None,
             address: String::new(),
             code: String::new(),
+            tray_available: false,
+            last_pairing_result: None,
         }
     }
 }
@@ -95,6 +99,12 @@ pub fn peer_short(peer: Option<&str>) -> String {
 }
 
 async fn control(socket: &Path, command: &Command) -> Result<Reply, String> {
+    tokio::time::timeout(Duration::from_secs(40), control_inner(socket, command))
+        .await
+        .map_err(|_| "daemon control timed out".to_owned())?
+}
+
+async fn control_inner(socket: &Path, command: &Command) -> Result<Reply, String> {
     let mut stream = UnixStream::connect(socket)
         .await
         .map_err(|err| format!("daemon unavailable: {err}"))?;
@@ -128,6 +138,13 @@ fn apply_reply(model: &Arc<Mutex<Model>>, reply: Reply) {
     }
 }
 
+fn set_error(model: &Arc<Mutex<Model>>, error: String) {
+    if let Ok(mut model) = model.lock() {
+        model.busy = false;
+        model.error = Some(error);
+    }
+}
+
 fn set_visible(model: &Arc<Mutex<Model>>, visible: bool) {
     if let Ok(mut model) = model.lock() {
         model.visible = visible;
@@ -135,22 +152,38 @@ fn set_visible(model: &Arc<Mutex<Model>>, visible: bool) {
 }
 
 async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
-    if let Ok(reply) = control(socket, &Command::Status).await {
-        if let Ok(mut model) = model.lock() {
-            if let Some(status) = reply.status {
-                model.status = status;
+    match control(socket, &Command::Status).await {
+        Ok(reply) => {
+            if let Ok(mut model) = model.lock() {
+                if let Some(status) = reply.status {
+                    model.status = status;
+                }
+                let pairing = model.status.pairing.clone();
+                if let Some(error) = model.status.pairing_error.clone() {
+                    model.error = Some(error);
+                    model.busy = false;
+                    model.pairing = None;
+                } else if let Some(result) = model.status.pairing_result.clone() {
+                    if model.last_pairing_result.as_deref() != Some(result.as_str()) {
+                        model.notice = Some(result.clone());
+                        model.view = View::Status;
+                        model.last_pairing_result = Some(result);
+                    }
+                    model.pairing = pairing;
+                } else {
+                    if pairing.is_none() && model.pairing.is_some() {
+                        model.notice = Some("pairing ended".to_owned());
+                    }
+                    model.pairing = pairing;
+                }
             }
-            let pairing = model.status.pairing.clone();
-            if let Some(error) = model.status.pairing_error.clone() {
-                model.error = Some(error);
+        }
+        Err(err) => {
+            if let Ok(mut model) = model.lock() {
+                model.error = Some(err);
                 model.busy = false;
                 model.pairing = None;
-            } else {
-                if pairing.is_none() && model.pairing.is_some() && model.view == View::Pairing {
-                    model.notice = Some("device paired".to_owned());
-                    model.view = View::Status;
-                }
-                model.pairing = pairing;
+                model.status.connected = false;
             }
         }
     }
@@ -208,6 +241,7 @@ async fn cancel(socket: &Path, model: &Arc<Mutex<Model>>) {
         model.view = View::Status;
         model.visible = false;
         model.error = None;
+        model.last_pairing_result = None;
     }
 }
 
@@ -228,6 +262,7 @@ pub async fn worker(
     model: Arc<Mutex<Model>>,
     mut actions: UnboundedReceiver<Action>,
     repaint: Arc<Mutex<Option<eframe::egui::Context>>>,
+    tray: Option<ksni::Handle<crate::tray::AgentTray>>,
 ) {
     let mut tick = tokio::time::interval(Duration::from_millis(900));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -244,16 +279,21 @@ pub async fn worker(
                             model.error = None;
                         }
                     }
-                    Action::Hide => set_visible(&model, false),
-                    Action::Pair => show_pair(&socket, &model).await,
-                    Action::Enable => {
-                        if let Ok(reply) = control(&socket, &Command::Enable).await {
-                            apply_reply(&model, reply);
+                    Action::Hide => {
+                        if !model.lock().map(|model| model.tray_available).unwrap_or(false) {
+                            std::process::exit(0);
                         }
+                        set_visible(&model, false);
                     }
+                    Action::Pair => show_pair(&socket, &model).await,
+                    Action::Enable => match control(&socket, &Command::Enable).await {
+                        Ok(reply) => apply_reply(&model, reply),
+                        Err(err) => set_error(&model, err),
+                    },
                     Action::Disable | Action::Release => {
-                        if let Ok(reply) = control(&socket, &Command::Disable).await {
-                            apply_reply(&model, reply);
+                        match control(&socket, &Command::Disable).await {
+                            Ok(reply) => apply_reply(&model, reply),
+                            Err(err) => set_error(&model, err),
                         }
                     }
                     Action::Cancel => cancel(&socket, &model).await,
@@ -292,10 +332,16 @@ pub async fn worker(
                     }
                     Action::Quit => std::process::exit(0),
                 }
+                if let Some(tray) = tray.as_ref() {
+                    let _ = tray.update(|_| {}).await;
+                }
                 wake(&repaint, model.lock().map(|model| model.visible).unwrap_or(false));
             }
             _ = tick.tick() => {
                 refresh(&socket, &model).await;
+                if let Some(tray) = tray.as_ref() {
+                    let _ = tray.update(|_| {}).await;
+                }
                 if let Ok(ctx) = repaint.lock() {
                     if let Some(ctx) = ctx.as_ref() {
                         ctx.request_repaint_after(Duration::from_millis(900));

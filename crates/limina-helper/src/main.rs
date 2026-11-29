@@ -152,6 +152,9 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
     let mut capture_events: Option<mpsc::Receiver<InputEvent>> = None;
     let mut monitor: Option<LocalMonitor> = None;
     let mut local_activity: Option<mpsc::Receiver<()>> = None;
+    let mut monitor_requested = false;
+    let mut monitor_tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    monitor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -209,9 +212,10 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                             old.stop();
                         }
                         local_activity = None;
+                        monitor_requested = true;
                         match discover() {
                             Ok(devices) if devices.is_empty() => {
-                                reply(&out_tx, true, "no local devices").await;
+                                reply(&out_tx, false, "no local devices").await;
                             }
                             Ok(devices) => match LocalMonitor::start(&devices).await {
                                 Ok(mut new_monitor) => {
@@ -229,6 +233,7 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                         }
                     }
                     Request::MonitorStop => {
+                        monitor_requested = false;
                         if let Some(mut old) = monitor.take() {
                             old.stop();
                         }
@@ -281,8 +286,44 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                         }
                     }
                     None => {
-                        capture_events = None;
-                        capture = None;
+                        tracing::warn!("capture ended; closing helper client");
+                        break;
+                    }
+                }
+            }
+            _ = monitor_tick.tick(), if monitor_requested => {
+                let devices = match discover() {
+                    Ok(devices) => devices,
+                    Err(err) => {
+                        tracing::warn!(%err, "local monitor rediscovery failed");
+                        Vec::new()
+                    }
+                };
+                if devices.is_empty() {
+                    if monitor.is_some()
+                        && out_tx.send(WireMessage::MonitorLost).await.is_err()
+                    {
+                        break;
+                    }
+                    if let Some(mut old) = monitor.take() {
+                        old.stop();
+                    }
+                    local_activity = None;
+                } else {
+                    match LocalMonitor::start(&devices).await {
+                        Ok(mut new_monitor) => {
+                            if let Some(mut old) = monitor.take() {
+                                old.stop();
+                            }
+                            local_activity = new_monitor.take_activity();
+                            monitor = Some(new_monitor);
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, "local monitor refresh failed");
+                            if out_tx.send(WireMessage::MonitorLost).await.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
             }

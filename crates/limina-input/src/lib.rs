@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, Device, InputEvent as EvdevEvent, KeyCode, RelativeAxisCode};
@@ -156,22 +157,34 @@ pub struct LocalMonitor {
 impl LocalMonitor {
     pub async fn start(infos: &[DeviceInfo]) -> io::Result<Self> {
         let (activity, receiver) = tokio::sync::mpsc::channel(8);
-        let mut tasks = Vec::with_capacity(infos.len());
+        let mut streams = Vec::with_capacity(infos.len());
         for info in infos {
             let device = Device::open(&info.path)?;
-            let stream = device.into_event_stream()?;
-            let sender = activity.clone();
+            streams.push(device.into_event_stream()?);
+        }
+        let sender = Arc::new(tokio::sync::Mutex::new(Some(activity)));
+        let mut tasks = Vec::with_capacity(streams.len());
+        for stream in streams {
+            let sender = sender.clone();
             tasks.push(tokio::spawn(async move {
                 let mut stream = stream;
                 while let Ok(event) = stream.next_event().await {
                     let wire = to_wire(&event);
-                    if matches!(wire.kind, EV_KEY | EV_REL) {
-                        let _ = sender.try_send(());
+                    if !matches!(wire.kind, EV_KEY | EV_REL) {
+                        continue;
+                    }
+                    let tx = sender.lock().await.clone();
+                    let Some(tx) = tx else { break };
+                    if tx.send(()).await.is_err() {
+                        break;
                     }
                 }
+                *sender.lock().await = None;
             }));
         }
-        drop(activity);
+        if tasks.is_empty() {
+            *sender.lock().await = None;
+        }
         Ok(Self {
             tasks,
             activity: Some(receiver),
@@ -204,12 +217,16 @@ pub struct Capture {
 impl Capture {
     pub async fn start(infos: &[DeviceInfo]) -> io::Result<Self> {
         let (events, receiver) = tokio::sync::mpsc::channel(512);
-        let mut tasks = Vec::with_capacity(infos.len());
+        let mut streams = Vec::with_capacity(infos.len());
         for info in infos {
             let mut device = Device::open(&info.path)?;
             device.grab()?;
-            let stream = device.into_event_stream()?;
-            let sender = events.clone();
+            streams.push(device.into_event_stream()?);
+        }
+        let sender = Arc::new(tokio::sync::Mutex::new(Some(events)));
+        let mut tasks = Vec::with_capacity(streams.len());
+        for stream in streams {
+            let sender = sender.clone();
             tasks.push(tokio::spawn(async move {
                 let mut stream = stream;
                 while let Ok(event) = stream.next_event().await {
@@ -217,13 +234,18 @@ impl Capture {
                     if !is_forwardable(&wire) {
                         continue;
                     }
-                    if sender.send(wire).await.is_err() {
+                    let tx = sender.lock().await.clone();
+                    let Some(tx) = tx else { break };
+                    if tx.send(wire).await.is_err() {
                         break;
                     }
                 }
+                *sender.lock().await = None;
             }));
         }
-        drop(events);
+        if tasks.is_empty() {
+            *sender.lock().await = None;
+        }
         Ok(Self {
             tasks,
             events: Some(receiver),

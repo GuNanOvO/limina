@@ -146,6 +146,10 @@ impl AgentApp {
                 let _ = actions.send(Action::Hide);
             }
         });
+        if let Some(error) = model.error.as_ref() {
+            ui.add_space(12.0);
+            ui.label(egui::RichText::new(error).size(12.0).color(ERROR));
+        }
         if let Some(notice) = model.notice.as_ref() {
             ui.add_space(12.0);
             ui.label(egui::RichText::new(notice).size(12.0).color(MUTED));
@@ -303,6 +307,9 @@ impl eframe::App for AgentApp {
         };
         ctx.set_visuals(Self::visuals());
         if ctx.input(|input| input.viewport().close_requested()) {
+            if !model.tray_available {
+                std::process::exit(0);
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             model.visible = false;

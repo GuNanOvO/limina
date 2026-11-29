@@ -200,6 +200,7 @@ struct PairingService {
     status: Arc<Mutex<Status>>,
     uid: u32,
     task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    op: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl PairingService {
@@ -219,6 +220,7 @@ impl PairingService {
             status,
             uid,
             task: Arc::new(Mutex::new(None)),
+            op: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -226,7 +228,8 @@ impl PairingService {
         if self.role != RoleArg::Controlled {
             return Reply::error("only the controlled side can display a pairing code");
         }
-        self.cancel();
+        let _operation = self.op.lock().await;
+        self.abort_task().await;
         let address_text = listen.unwrap_or(&self.default_listen);
         let address: SocketAddr = match address_text.parse() {
             Ok(address) => address,
@@ -251,6 +254,7 @@ impl PairingService {
         if let Ok(mut status) = self.status.lock() {
             status.pairing = Some(info.clone());
             status.pairing_error = None;
+            status.pairing_result = None;
         }
         let identity = self.identity.clone();
         let store = self.store.clone();
@@ -262,8 +266,13 @@ impl PairingService {
             let result = match accepted {
                 Ok(Ok((mut stream, _peer))) => {
                     let cert = identity.tls().cert_der().to_vec();
-                    match pair_controlled(&mut stream, &code, identity.peer_id(), cert).await {
-                        Ok(paired) => {
+                    let handshake = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        pair_controlled(&mut stream, &code, identity.peer_id(), cert),
+                    )
+                    .await;
+                    match handshake {
+                        Ok(Ok(paired)) => {
                             let record = PeerRecord::new_with_cert(
                                 paired.peer_id,
                                 "paired",
@@ -273,7 +282,7 @@ impl PairingService {
                             match record {
                                 Ok(record) => {
                                     let mut store = store.lock().expect("peer store mutex");
-                                    match store.upsert(record) {
+                                    match store.upsert_reloading(record) {
                                         Ok(()) => Ok(paired.peer_id),
                                         Err(err) => Err(err.to_string()),
                                     }
@@ -281,7 +290,8 @@ impl PairingService {
                                 Err(err) => Err(err.to_string()),
                             }
                         }
-                        Err(err) => Err(err.to_string()),
+                        Ok(Err(err)) => Err(err.to_string()),
+                        Err(_) => Err("pairing handshake timed out".to_owned()),
                     }
                 }
                 Ok(Err(err)) => Err(format!("pairing accept failed: {err}")),
@@ -293,8 +303,14 @@ impl PairingService {
             }
             if let Ok(mut status) = status.lock() {
                 status.pairing = None;
-                if let Err(err) = &result {
-                    status.pairing_error = Some(err.clone());
+                match &result {
+                    Ok(peer) => {
+                        status.pairing_result = Some(format!("paired peer {}", hex(&peer.0)));
+                        status.pairing_error = None;
+                    }
+                    Err(err) => {
+                        status.pairing_error = Some(err.clone());
+                    }
                 }
             }
         });
@@ -312,20 +328,31 @@ impl PairingService {
             Ok(code) => code,
             Err(err) => return Reply::error(err.to_string()),
         };
-        let mut stream = match TcpStream::connect(address).await {
-            Ok(stream) => stream,
-            Err(err) => return Reply::error(format!("connect failed: {err}")),
+        let mut stream = match tokio::time::timeout(
+            Duration::from_secs(15),
+            TcpStream::connect(address),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => return Reply::error(format!("connect failed: {err}")),
+            Err(_) => return Reply::error("pairing connection timed out"),
         };
         let cert = self.identity.tls().cert_der().to_vec();
-        match pair_controller(&mut stream, &code, self.identity.peer_id(), cert).await {
-            Ok(paired) => {
+        let handshake = tokio::time::timeout(
+            Duration::from_secs(15),
+            pair_controller(&mut stream, &code, self.identity.peer_id(), cert),
+        )
+        .await;
+        match handshake {
+            Ok(Ok(paired)) => {
                 let name = name.unwrap_or("paired");
                 let record =
                     PeerRecord::new_with_cert(paired.peer_id, name, None, Some(paired.cert));
                 match record {
                     Ok(record) => {
                         let mut store = self.store.lock().expect("peer store mutex");
-                        if let Err(err) = store.upsert(record) {
+                        if let Err(err) = store.upsert_reloading(record) {
                             return Reply::error(format!("pin failed: {err}"));
                         }
                         tracing::info!(peer = %hex(&paired.peer_id.0), "pairing completed");
@@ -337,19 +364,26 @@ impl PairingService {
                     Err(err) => Reply::error(err.to_string()),
                 }
             }
-            Err(err) => Reply::error(format!("pairing failed: {err}")),
+            Ok(Err(err)) => Reply::error(format!("pairing failed: {err}")),
+            Err(_) => Reply::error("pairing handshake timed out"),
         }
     }
 
-    fn cancel(&self) {
-        if let Ok(mut slot) = self.task.lock() {
-            if let Some(task) = slot.take() {
-                task.abort();
-            }
+    async fn abort_task(&self) {
+        let task = self.task.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
         }
+    }
+
+    async fn cancel(&self) {
+        let _operation = self.op.lock().await;
+        self.abort_task().await;
         if let Ok(mut status) = self.status.lock() {
             status.pairing = None;
             status.pairing_error = None;
+            status.pairing_result = None;
         }
     }
 
@@ -426,6 +460,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         connected: false,
         pairing: None,
         pairing_error: None,
+        pairing_result: None,
     }));
 
     let pairing = PairingService::new(
@@ -468,26 +503,60 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             if args.insecure_loopback && !address.ip().is_loopback() {
                 return Err("--insecure-loopback requires a loopback address".into());
             }
-            let tcp = TcpStream::connect(address).await?;
-            if args.insecure_loopback {
-                (PeerStream::Plain(tcp), None)
-            } else {
+            loop {
+                let tcp = match TcpStream::connect(address).await {
+                    Ok(tcp) => tcp,
+                    Err(err) => {
+                        tracing::warn!(%err, "peer connect failed; retrying");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                };
+                if args.insecure_loopback {
+                    break (PeerStream::Plain(tcp), None);
+                }
                 let pin = {
                     let store = store.lock().expect("peer store mutex");
-                    let record = select_peer(&store, args.peer_id.as_deref())?;
-                    let pinned = record
-                        .cert
-                        .as_deref()
-                        .ok_or("peer has no pinned TLS certificate; pair it again")?;
-                    fingerprint(pinned)
+                    match select_peer(&store, args.peer_id.as_deref()) {
+                        Ok(record) => record.cert.as_deref().map(fingerprint),
+                        Err(err) => {
+                            tracing::warn!(%err, "no pinned peer yet; waiting for pairing");
+                            None
+                        }
+                    }
                 };
-                let config = client_config(identity.tls(), pin)?;
-                let tls = connect(tcp, Arc::new(config)).await?;
-                let actual = client_peer_fingerprint(&tls)?;
-                if actual != pin {
-                    return Err("peer TLS certificate changed".into());
+                let Some(pin) = pin else {
+                    tracing::warn!("peer has no pinned TLS certificate; waiting for pairing");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                };
+                let config = match client_config(identity.tls(), pin) {
+                    Ok(config) => config,
+                    Err(err) => {
+                        tracing::warn!(%err, "TLS client config failed; retrying");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                };
+                match connect(tcp, Arc::new(config)).await {
+                    Ok(tls) => match client_peer_fingerprint(&tls) {
+                        Ok(actual) if actual == pin => {
+                            break (PeerStream::Client(tls), Some(actual));
+                        }
+                        Ok(_) => {
+                            tracing::warn!("peer TLS certificate changed; retrying");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, "peer TLS certificate missing; retrying");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(%err, "TLS handshake failed; retrying");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
                 }
-                (PeerStream::Client(tls), Some(actual))
             }
         }
         RoleArg::Controlled => {
@@ -497,13 +566,21 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             }
             let listener = TcpListener::bind(address).await?;
             tracing::info!(address = %listener.local_addr()?, "waiting for peer");
-            let (tcp, peer) = listener.accept().await?;
-            if args.insecure_loopback && !peer.ip().is_loopback() {
-                return Err(format!("non-loopback peer {peer} rejected without TLS").into());
-            }
-            if args.insecure_loopback {
-                (PeerStream::Plain(tcp), None)
-            } else {
+            loop {
+                let (tcp, peer) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(err) => {
+                        tracing::warn!(%err, "peer accept failed; retrying");
+                        continue;
+                    }
+                };
+                if args.insecure_loopback && !peer.ip().is_loopback() {
+                    tracing::warn!(%peer, "non-loopback peer rejected without TLS");
+                    continue;
+                }
+                if args.insecure_loopback {
+                    break (PeerStream::Plain(tcp), None);
+                }
                 let pins: Vec<[u8; 32]> = {
                     let store = store.lock().expect("peer store mutex");
                     store
@@ -512,12 +589,23 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         .collect()
                 };
                 if pins.is_empty() {
-                    return Err("no pinned peers with TLS certificates; pair first".into());
+                    tracing::warn!("no pinned clients yet; waiting for pairing");
+                    continue;
                 }
-                let config = server_config(identity.tls(), &pins)?;
-                let tls = accept(tcp, Arc::new(config)).await?;
-                let actual = server_peer_fingerprint(&tls)?;
-                (PeerStream::Server(tls), Some(actual))
+                let config = match server_config(identity.tls(), &pins) {
+                    Ok(config) => config,
+                    Err(err) => {
+                        tracing::warn!(%err, "TLS server config failed; retrying");
+                        continue;
+                    }
+                };
+                match accept(tcp, Arc::new(config)).await {
+                    Ok(tls) => match server_peer_fingerprint(&tls) {
+                        Ok(actual) => break (PeerStream::Server(tls), Some(actual)),
+                        Err(err) => tracing::warn!(%err, "peer TLS certificate missing; retrying"),
+                    },
+                    Err(err) => tracing::warn!(%err, "TLS accept failed; retrying"),
+                }
             }
         }
     };
@@ -648,12 +736,14 @@ async fn run_session(
     let mut pending_input: Vec<InputEvent> = Vec::new();
     let mut local_monitor: Option<HelperClient> = None;
     let mut local_activity: Option<mpsc::Receiver<()>> = None;
+    let mut local_lost: Option<mpsc::Receiver<()>> = None;
     if role == RoleArg::Controlled && !dry_run_input {
         if let Some(path) = helper_socket.as_ref() {
             match HelperClient::connect(path).await {
                 Ok(mut monitor) => match monitor.monitor_local().await {
                     Ok(()) => {
                         local_activity = monitor.take_local_activity();
+                        local_lost = monitor.take_monitor_lost();
                         local_monitor = Some(monitor);
                         tracing::info!("watching local input for preemption");
                     }
@@ -662,6 +752,9 @@ async fn run_session(
                 Err(err) => tracing::warn!(%err, "local monitor connection failed"),
             }
         }
+    }
+    if session.state().remote_unlock() && local_monitor.is_none() && !dry_run_input {
+        return Err("--allow-remote-unlock requires an active local input monitor".into());
     }
     refresh_status(&status, &session, enabled, true);
 
@@ -795,6 +888,40 @@ async fn run_session(
                     }
                 }
             }
+            lost = async {
+                match local_lost.as_mut() {
+                    Some(lost) => lost.recv().await,
+                    None => std::future::pending::<Option<()>>().await,
+                }
+            } => {
+                match lost {
+                    Some(()) => {
+                        tracing::warn!("local monitor lost; disabling remote unlock");
+                        session.set_remote_unlock(false);
+                        if session.state().mode() == limina_core::Mode::Receiving {
+                            if let Ok(effects) = session
+                                .release(limina_core::LeaveReason::LinkLost)
+                                .await
+                            {
+                                log_effects(&effects);
+                                apply_effects(
+                                    &effects,
+                                    &mut session,
+                                    &mut capture,
+                                    &mut capture_helper,
+                                    &mut input_events,
+                                    &mut pending_input,
+                                    dry_run_input,
+                                    helper_socket.as_ref(),
+                                )
+                                .await;
+                                refresh_status(&status, &session, enabled, true);
+                            }
+                        }
+                    }
+                    None => local_lost = None,
+                }
+            }
             activity = async {
                 match local_activity.as_mut() {
                     Some(activity) => activity.recv().await,
@@ -825,7 +952,32 @@ async fn run_session(
                             }
                         }
                     }
-                    None => local_activity = None,
+                    None => {
+                        local_activity = None;
+                        local_monitor = None;
+                        session.set_remote_unlock(false);
+                        if session.state().mode() == limina_core::Mode::Receiving {
+                            tracing::warn!("local monitor ended; releasing remote input");
+                            if let Ok(effects) = session
+                                .release(limina_core::LeaveReason::LinkLost)
+                                .await
+                            {
+                                log_effects(&effects);
+                                apply_effects(
+                                    &effects,
+                                    &mut session,
+                                    &mut capture,
+                                    &mut capture_helper,
+                                    &mut input_events,
+                                    &mut pending_input,
+                                    dry_run_input,
+                                    helper_socket.as_ref(),
+                                )
+                                .await;
+                                refresh_status(&status, &session, enabled, true);
+                            }
+                        }
+                    }
                 }
             }
             event = async {
@@ -1187,7 +1339,7 @@ async fn handle_control(
             name,
         } => pairing.connect(&connect, &code, name.as_deref()).await,
         Command::PairCancel => {
-            pairing.cancel();
+            pairing.cancel().await;
             Reply::ok("pairing cancelled", pairing.snapshot())
         }
         command @ Command::Edge { .. } => {

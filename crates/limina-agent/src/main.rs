@@ -57,9 +57,13 @@ fn main() -> eframe::Result<()> {
         actions: actions.clone(),
     };
     let tray_handle = runtime.block_on(tray.spawn()).ok();
-    if tray_handle.is_none() {
+    let tray_available = tray_handle.is_some();
+    if !tray_available {
         eprintln!("limina-agent: system tray unavailable; opening the status window");
-        if let Ok(mut model) = model.lock() {
+    }
+    if let Ok(mut model) = model.lock() {
+        model.tray_available = tray_available;
+        if !tray_available {
             model.visible = true;
         }
     }
@@ -68,6 +72,7 @@ fn main() -> eframe::Result<()> {
         model.clone(),
         receiver,
         repaint.clone(),
+        tray_handle,
     ));
     if args.pair {
         let _ = actions.send(Action::Pair);
