@@ -26,6 +26,8 @@ struct Args {
     socket: PathBuf,
     #[arg(long)]
     socket_group: Option<String>,
+    #[arg(long)]
+    require_exe: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -54,7 +56,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let (stream, _) = listener.accept().await?;
         if let Ok(cred) = stream.peer_cred() {
+            if let Some(expected) = args.require_exe.as_deref() {
+                let Some(pid) = cred.pid() else {
+                    tracing::warn!("helper client has no pid");
+                    continue;
+                };
+                if !executable_allowed(expected, pid as u32) {
+                    tracing::warn!(uid = cred.uid(), pid, "helper client executable rejected");
+                    continue;
+                }
+            }
             tracing::info!(uid = cred.uid(), "helper client connected");
+        } else if args.require_exe.is_some() {
+            tracing::warn!("helper client credentials unavailable");
+            continue;
         }
         tokio::spawn(async move {
             if let Err(err) = handle_client(stream).await {
@@ -62,6 +77,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+}
+
+fn executable_allowed(expected: &std::path::Path, pid: u32) -> bool {
+    let proc_path = std::path::PathBuf::from(format!("/proc/{pid}/exe"));
+    let Ok(actual) = fs::canonicalize(proc_path) else {
+        return false;
+    };
+    let Ok(expected) = fs::canonicalize(expected) else {
+        return false;
+    };
+    actual == expected
 }
 
 fn gid_for_name(name: &str) -> Option<u32> {
