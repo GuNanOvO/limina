@@ -11,7 +11,7 @@ User=limina
 Group=limina
 Environment=LIMINA_SEAT=seat0
 EnvironmentFile=/etc/limina/limina.env
-ExecStart=/usr/local/bin/liminad --control-socket /run/limina/control.sock --control-group limina --helper-socket /run/limina-helper/helper.sock --config-dir /var/lib/limina --runtime-dir /run/limina --target-uid ${LIMINA_TARGET_UID} --seat ${LIMINA_SEAT} ${LIMINAD_ARGS}
+ExecStart=/usr/local/bin/liminad --control-socket /run/limina/control.sock --control-group limina --restrict-control-exe --helper-socket /run/limina-helper/helper.sock --config-dir /var/lib/limina --runtime-dir /run/limina --target-uid ${LIMINA_TARGET_UID} --seat ${LIMINA_SEAT} ${LIMINAD_ARGS}
 Restart=on-failure
 RestartSec=2
 StateDirectory=limina

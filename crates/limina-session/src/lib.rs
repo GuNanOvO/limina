@@ -5,7 +5,7 @@
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use limina_core::{LeaveReason, LockState, Mode, SessionState, StateError, Transition};
 use limina_net::{NetError, controlled_handshake, controller_handshake, read_frame, write_frame};
@@ -140,6 +140,7 @@ pub struct Session<R, W, I = NoInput> {
     next_seq: u32,
     last_input_seq: u32,
     last_ack: u32,
+    focus_cooldown: Option<Instant>,
 }
 
 impl<S> Session<tokio::io::ReadHalf<S>, tokio::io::WriteHalf<S>, NoInput>
@@ -161,6 +162,7 @@ where
             next_seq: 1,
             last_input_seq: 0,
             last_ack: 0,
+            focus_cooldown: None,
         })
     }
 }
@@ -189,6 +191,7 @@ where
             next_seq: 1,
             last_input_seq: 0,
             last_ack: 0,
+            focus_cooldown: None,
         })
     }
 
@@ -212,6 +215,7 @@ where
             next_seq: 1,
             last_input_seq: 0,
             last_ack: 0,
+            focus_cooldown: None,
         })
     }
 }
@@ -384,6 +388,11 @@ where
         Ok(())
     }
 
+    /// Keep remote focus out for a short window after local input preempts it.
+    pub fn delay_remote_focus(&mut self, duration: Duration) {
+        self.focus_cooldown = Some(Instant::now() + duration);
+    }
+
     pub async fn send_heartbeat(&mut self) -> Result<(), SessionError> {
         let seq = self.alloc_seq();
         let heartbeat = Heartbeat {
@@ -471,6 +480,13 @@ where
         match message {
             Message::TakeFocus(take) => {
                 self.ensure_peer(take.peer)?;
+                if self
+                    .focus_cooldown
+                    .is_some_and(|until| Instant::now() < until)
+                {
+                    self.send_focus_released().await?;
+                    return Ok(vec![Effect::FocusRejected]);
+                }
                 match self.state.accept_focus(take.peer, take.epoch, take.seq) {
                     Ok(transition) => {
                         let granted = FocusGranted {
@@ -707,6 +723,47 @@ mod tests {
         assert_eq!(effects, vec![Effect::EnterHeld]);
         let mode = controlled_task.await.expect("join");
         assert_eq!(mode, Mode::Receiving);
+    }
+
+    #[tokio::test]
+    async fn local_input_cooldown_rejects_immediate_refocus() {
+        let (controller_io, controlled_io) = duplex(16 * 1024);
+        let controlled_task = tokio::spawn(async move {
+            let mut session = Session::controlled(
+                controlled_io,
+                hello(Role::Controlled, 2),
+                1,
+                FakeSink::default(),
+            )
+            .await
+            .expect("controlled handshake");
+            session
+                .observe_lock(LockState::Unlocked)
+                .await
+                .expect("unlock");
+            session.enable().expect("enable");
+            session.delay_remote_focus(Duration::from_secs(30));
+            let take = session.next_message().await.expect("take focus");
+            let effects = session.handle(take).await.expect("reject cooldown");
+            assert_eq!(effects, vec![Effect::FocusRejected]);
+            session.state().mode()
+        });
+
+        let mut controller = Session::controller(controller_io, hello(Role::Controlling, 1))
+            .await
+            .expect("controller handshake");
+        controller
+            .observe_lock(LockState::Unlocked)
+            .await
+            .expect("unlock");
+        controller.enable().expect("enable");
+        controller.on_edge(Side::Right, 500).await.expect("edge");
+        let released = controller.next_message().await.expect("release");
+        controller.handle(released).await.expect("release");
+        assert_eq!(
+            controlled_task.await.expect("join"),
+            limina_core::Mode::Disarmed
+        );
     }
 
     #[tokio::test]

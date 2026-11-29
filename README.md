@@ -64,12 +64,15 @@ user controls it through `/run/limina/control.sock` (group `limina`).
 
 After login, the `limina-agent` tray icon opens a status window. On the
 controlled machine choose **Pair device…** to show the one-time code; on the
-controller enter the code there. The CLI remains available:
+controller enter the code there. In system mode the CLI is read-only:
 
 ```bash
 limina status
-limina edge right 500   # synthetic edge hint; KWin normally sends this
 ```
+
+Pairing, enable/disable, and edge injection are restricted to the packaged
+agent and KWin bridge executables; a development daemon run without
+`--restrict-control-exe` retains the synthetic CLI edge.
 
 If multiple peers are pinned, pass `--peer-id <32-hex>` to the controller.
 
@@ -88,14 +91,16 @@ explicit `--insecure-loopback` test is added to `LIMINAD_ARGS`.
 
 - No grab or injection without a matching focus epoch and `FocusGranted`.
 - A locked or unknown lock state forces local safety and releases ownership.
-- Local controlled-side input preempts remote injection and hands focus back.
+- Local controlled-side input preempts remote injection and blocks immediate
+  remote re-focus for two seconds.
 - Loss of the controller's capture stream or helper heartbeat releases focus.
 - Remote unlock is opt-in (`--allow-remote-unlock`), still requires the per-boot
   enable permit, and only applies to a locked post-login session. Greeter, LUKS,
   and pre-login screens are out of scope.
 - Input sequences must increase; the receiver acknowledges the applied sequence.
 - Pairing is SPAKE2 with a transcript-bound HMAC confirmation and a single-use
-  code. The peer's self-signed TLS certificate is pinned only after confirmation.
+  code. Each pairing hello carries an Ed25519 proof binding the peer id to the
+  self-signed TLS certificate; the certificate is pinned only after confirmation.
 - Session transport is mutual TLS; each side rejects any certificate except the
   one pinned during pairing.
 - The helper starts disarmed, owns all evdev/uinput access, and never decides
@@ -111,10 +116,12 @@ desktop user cannot edit that unit or its environment file. System mode
 resolves the lock state from active logind sessions of `LIMINA_TARGET_UID` on
 `LIMINA_SEAT`, and rejects a mixed locked/unlocked result.
 
-Remaining boundary: any process with the desktop user's uid can issue control
-commands (enable, pair, edge) over the group-owned control socket; command-level
-authorization is not yet separate from the desktop login. Physical event nodes
-also still carry `uaccess` for the compositor.
+Remaining boundary: the system daemon enforces a control-client executable
+allowlist (agent for pair/enable, bridge for edge), but a process running as the
+desktop user can still execute the packaged agent and drive those commands.
+The controlled side has no local arm gesture; only the post-preemption cooldown
+prevents an immediate re-grab. Physical event nodes also still carry `uaccess`
+for the compositor.
 
 ## Development
 

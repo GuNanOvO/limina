@@ -116,6 +116,15 @@ struct Args {
     /// logind seat whose lock state is authoritative for a system daemon.
     #[arg(long, default_value = "seat0")]
     seat: String,
+    /// Enforce packaged executables for sensitive control commands.
+    #[arg(long)]
+    restrict_control_exe: bool,
+    /// Agent executable allowed to pair and enable/disable.
+    #[arg(long, default_value = "/usr/local/bin/limina-agent")]
+    control_agent_exe: PathBuf,
+    /// Bridge executable allowed to submit edge hints.
+    #[arg(long, default_value = "/usr/local/bin/limina-bridge")]
+    control_bridge_exe: PathBuf,
 }
 
 enum Sink {
@@ -277,7 +286,14 @@ impl PairingService {
                     let cert = identity.tls().cert_der().to_vec();
                     let handshake = tokio::time::timeout(
                         Duration::from_secs(15),
-                        pair_controlled(&mut stream, &code, identity.peer_id(), cert),
+                        pair_controlled(
+                            &mut stream,
+                            &code,
+                            identity.peer_id(),
+                            cert,
+                            identity.public_key(),
+                            |message| identity.sign(message),
+                        ),
                     )
                     .await;
                     match handshake {
@@ -350,7 +366,14 @@ impl PairingService {
         let cert = self.identity.tls().cert_der().to_vec();
         let handshake = tokio::time::timeout(
             Duration::from_secs(15),
-            pair_controller(&mut stream, &code, self.identity.peer_id(), cert),
+            pair_controller(
+                &mut stream,
+                &code,
+                self.identity.peer_id(),
+                cert,
+                self.identity.public_key(),
+                |message| self.identity.sign(message),
+            ),
         )
         .await;
         match handshake {
@@ -452,7 +475,15 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(code = %code, "pairing code generated");
         let (mut stream, _peer) = listener.accept().await?;
         let cert = identity.tls().cert_der().to_vec();
-        let paired = pair_controlled(&mut stream, &code, identity.peer_id(), cert).await?;
+        let paired = pair_controlled(
+            &mut stream,
+            &code,
+            identity.peer_id(),
+            cert,
+            identity.public_key(),
+            |message| identity.sign(message),
+        )
+        .await?;
         let record =
             PeerRecord::new_with_cert(paired.peer_id, "paired", Some(uid), Some(paired.cert))?;
         store.lock().expect("peer store mutex").upsert(record)?;
@@ -495,6 +526,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         socket.clone(),
         args.control_group.clone(),
         uid,
+        ControlPolicy {
+            strict: args.restrict_control_exe,
+            agent_exe: args.control_agent_exe.clone(),
+            bridge_exe: args.control_bridge_exe.clone(),
+        },
         event_tx,
         status.clone(),
         pairing.clone(),
@@ -1014,6 +1050,7 @@ async fn run_session(
                     Some(()) => {
                         if session.state().mode() == limina_core::Mode::Receiving {
                             tracing::info!("local input preempted remote control");
+                            session.delay_remote_focus(Duration::from_secs(2));
                             if let Ok(effects) = session
                                 .release(limina_core::LeaveReason::LocalInput)
                                 .await
@@ -1336,10 +1373,45 @@ fn refresh_status(
     }
 }
 
+fn client_exe(pid: i32) -> Option<PathBuf> {
+    fs::canonicalize(format!("/proc/{pid}/exe")).ok()
+}
+
+fn control_command_allowed(
+    command: &Command,
+    policy: &ControlPolicy,
+    is_root: bool,
+    exe: Option<&std::path::Path>,
+) -> bool {
+    if !policy.strict || is_root {
+        return true;
+    }
+    let Some(exe) = exe else {
+        return false;
+    };
+    match command {
+        Command::Status => true,
+        Command::Edge { .. } => exe == policy.bridge_exe,
+        Command::Enable
+        | Command::Disable
+        | Command::PairStart { .. }
+        | Command::PairConnect { .. }
+        | Command::PairCancel => exe == policy.agent_exe,
+    }
+}
+
+#[derive(Clone)]
+struct ControlPolicy {
+    strict: bool,
+    agent_exe: PathBuf,
+    bridge_exe: PathBuf,
+}
+
 async fn serve_control(
     socket: PathBuf,
     control_group: Option<String>,
     allowed_uid: u32,
+    policy: ControlPolicy,
     events: mpsc::Sender<Event>,
     status: Arc<Mutex<Status>>,
     pairing: PairingService,
@@ -1386,8 +1458,12 @@ async fn serve_control(
                 continue;
             }
         };
-        match stream.peer_cred() {
-            Ok(cred) if cred.uid() == 0 || cred.uid() == allowed_uid => {}
+        let (is_root, client_exe) = match stream.peer_cred() {
+            Ok(cred) if cred.uid() == 0 || cred.uid() == allowed_uid => {
+                let is_root = cred.uid() == 0;
+                let client_exe = cred.pid().and_then(client_exe);
+                (is_root, client_exe)
+            }
             Ok(cred) => {
                 tracing::warn!(uid = cred.uid(), "control client uid rejected");
                 continue;
@@ -1396,12 +1472,15 @@ async fn serve_control(
                 tracing::warn!(%err, "control client credentials unavailable");
                 continue;
             }
-        }
+        };
         let events = events.clone();
         let status = status.clone();
         let pairing = pairing.clone();
+        let policy = policy.clone();
         tokio::spawn(async move {
-            if let Err(err) = handle_control(stream, events, status, pairing).await {
+            if let Err(err) =
+                handle_control(stream, events, status, pairing, policy, is_root, client_exe).await
+            {
                 tracing::debug!(%err, "control connection failed");
             }
         });
@@ -1413,6 +1492,9 @@ async fn handle_control(
     events: mpsc::Sender<Event>,
     status: Arc<Mutex<Status>>,
     pairing: PairingService,
+    policy: ControlPolicy,
+    is_root: bool,
+    client_exe: Option<PathBuf>,
 ) -> io::Result<()> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let mut reader = BufReader::new(&mut stream);
@@ -1428,6 +1510,11 @@ async fn handle_control(
             return Ok(());
         }
     };
+    if !control_command_allowed(&command, &policy, is_root, client_exe.as_deref()) {
+        let reply = Reply::error("control command requires the packaged agent or bridge");
+        write_reply(&mut stream, &reply).await?;
+        return Ok(());
+    }
     let reply = match command {
         Command::Status => {
             let snapshot = status.lock().ok().map(|status| status.clone());

@@ -13,6 +13,7 @@ hkdf.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 spake2.workspace = true
+ed25519-dalek.workspace = true
 postcard.workspace = true
 tokio.workspace = true
 zeroize.workspace = true

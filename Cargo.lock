@@ -1701,7 +1701,6 @@ dependencies = [
  "limina-proto",
  "limina-tls",
  "serde",
- "sha2",
  "tempfile",
  "toml",
  "zeroize",
@@ -1767,6 +1766,7 @@ dependencies = [
 name = "limina-pair"
 version = "0.0.0"
 dependencies = [
+ "ed25519-dalek",
  "getrandom 0.2.17",
  "hkdf",
  "hmac",
@@ -1785,6 +1785,7 @@ version = "0.0.0"
 dependencies = [
  "postcard",
  "serde",
+ "sha2",
 ]
 
 [[package]]

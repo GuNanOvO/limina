@@ -163,7 +163,15 @@ async fn pair_inner(connect: &str, code: &str, name: &str) -> Result<String, Pai
         .await
         .map_err(PairTransportError::Io)?;
     let cert = identity.tls().cert_der().to_vec();
-    let paired = pair_controller(&mut stream, &code, identity.peer_id(), cert).await?;
+    let paired = pair_controller(
+        &mut stream,
+        &code,
+        identity.peer_id(),
+        cert,
+        identity.public_key(),
+        |message| identity.sign(message),
+    )
+    .await?;
     let record = PeerRecord::new_with_cert(paired.peer_id, name, None, Some(paired.cert))
         .map_err(config_error)?;
     store.upsert(record).map_err(config_error)?;

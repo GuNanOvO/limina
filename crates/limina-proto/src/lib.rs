@@ -8,6 +8,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAGIC: [u8; 2] = *b"LM";
@@ -18,6 +19,19 @@ pub const MAX_FRAME: usize = 60 * 1024;
 /// Stable identity of a peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PeerId(pub [u8; 16]);
+
+const PEER_ID_DOMAIN: &[u8] = b"limina-peer-id-v1";
+
+/// Derive the stable peer id from an Ed25519 public key.
+pub fn peer_id_from_public_key(public_key: &[u8; 32]) -> PeerId {
+    let mut hasher = Sha256::new();
+    hasher.update(PEER_ID_DOMAIN);
+    hasher.update(public_key);
+    let digest = hasher.finalize();
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    PeerId(id)
+}
 
 /// Which side of the link this process is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

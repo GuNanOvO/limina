@@ -10,13 +10,11 @@ use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signer, SigningKey};
 use fs2::FileExt;
-use limina_proto::PeerId;
+use limina_proto::{PeerId, peer_id_from_public_key};
 use limina_tls::TlsIdentity;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-const PEER_ID_DOMAIN: &[u8] = b"limina-peer-id-v1";
 const IDENTITY_FILE: &str = "identity.key";
 const PEERS_FILE: &str = "peers.toml";
 const ENABLED_FILE: &str = "enabled";
@@ -214,13 +212,7 @@ impl fmt::Debug for Identity {
 }
 
 fn derive_peer_id(public_key: &[u8; 32]) -> PeerId {
-    let mut hasher = Sha256::new();
-    hasher.update(PEER_ID_DOMAIN);
-    hasher.update(public_key);
-    let digest = hasher.finalize();
-    let mut id = [0u8; 16];
-    id.copy_from_slice(&digest[..16]);
-    PeerId(id)
+    peer_id_from_public_key(public_key)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

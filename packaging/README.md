@@ -13,8 +13,9 @@ This tree contains the system integration for the current build.
 - `/etc/limina/limina.env` is root-owned. It selects the role, target desktop
   UID, peer address, and whether remote unlock is allowed.
 - The desktop user is in the `limina` group and may use
-  `/run/limina/control.sock` (0660) for `limina status`, pairing, enable, and
-  edge commands. The user does not get the helper socket.
+  `/run/limina/control.sock` (0660) for `limina status`. Pairing and
+  enable/disable are accepted only from the packaged agent; edge hints only
+  from the packaged KWin bridge. The user does not get the helper socket.
 
 ## Install
 
