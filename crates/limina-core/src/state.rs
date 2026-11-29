@@ -356,6 +356,7 @@ mod tests {
         assert!(state.can_emit_edge());
         assert!(!state.can_forward_input());
         assert_eq!(state.grant(peer(), 1, 1), Err(StateError::WrongRole));
+        assert_eq!(state.begin_handoff(peer(), 1), Err(StateError::WrongRole));
         assert_eq!(
             state.observe_lock(LockState::Unlocked),
             Transition::Unchanged
