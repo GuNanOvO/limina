@@ -119,6 +119,21 @@ pub struct PairedPeer {
     pub cert: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingRole {
+    Controller,
+    Controlled,
+}
+
+impl PairingRole {
+    fn tag_byte(self) -> u8 {
+        match self {
+            Self::Controller => 1,
+            Self::Controlled => 2,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct PairingSecret([u8; 32]);
 
@@ -135,6 +150,7 @@ impl fmt::Debug for PairingSecret {
 }
 
 pub struct PairingSession {
+    role: PairingRole,
     state: Option<Spake2<Ed25519Group>>,
     local: PairingHello,
     remote: Option<PairingHello>,
@@ -147,6 +163,7 @@ impl PairingSession {
         code: &PairingCode,
         local_peer: PeerId,
         cert: Vec<u8>,
+        role: PairingRole,
     ) -> Result<(Self, PairingHello), PairingError> {
         if cert.is_empty() || cert.len() > 2048 {
             return Err(PairingError::InvalidCertificate);
@@ -165,6 +182,7 @@ impl PairingSession {
         };
         Ok((
             Self {
+                role,
                 state: Some(state),
                 local: local.clone(),
                 remote: None,
@@ -196,7 +214,7 @@ impl PairingSession {
         let mut key = [0u8; 32];
         hkdf.expand(KEY_INFO, &mut key)
             .map_err(|_| PairingError::Crypto)?;
-        let tag = confirm_tag(&key, &transcript)?;
+        let tag = confirm_tag(&key, &transcript, self.role)?;
         self.remote = Some(remote);
         self.transcript = Some(transcript);
         self.key = Some(key);
@@ -211,6 +229,7 @@ impl PairingSession {
     pub fn verify_confirm(
         &mut self,
         confirm: PairingConfirm,
+        peer_role: PairingRole,
     ) -> Result<PairingSecret, PairingError> {
         let remote = self.remote.as_ref().ok_or(PairingError::State)?;
         if confirm.peer_id != remote.peer_id {
@@ -220,6 +239,7 @@ impl PairingSession {
         let transcript = self.transcript.ok_or(PairingError::State)?;
         let mut mac = Hmac::<Sha256>::new_from_slice(&key).map_err(|_| PairingError::Crypto)?;
         mac.update(CONFIRM_DOMAIN);
+        mac.update(&[peer_role.tag_byte()]);
         mac.update(&transcript);
         if mac.verify_slice(&confirm.tag).is_err() {
             key.zeroize();
@@ -266,9 +286,14 @@ fn transcript(a: &PairingHello, b: &PairingHello) -> [u8; 32] {
     output
 }
 
-fn confirm_tag(key: &[u8; 32], transcript: &[u8; 32]) -> Result<[u8; 32], PairingError> {
+fn confirm_tag(
+    key: &[u8; 32],
+    transcript: &[u8; 32],
+    role: PairingRole,
+) -> Result<[u8; 32], PairingError> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| PairingError::Crypto)?;
     mac.update(CONFIRM_DOMAIN);
+    mac.update(&[role.tag_byte()]);
     mac.update(transcript);
     let digest = mac.finalize().into_bytes();
     let mut tag = [0u8; 32];
@@ -381,7 +406,7 @@ pub async fn pair_controller<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut session, hello) = PairingSession::start(code, local, cert)?;
+    let (mut session, hello) = PairingSession::start(code, local, cert, PairingRole::Controller)?;
     write_pairing(stream, &hello).await?;
     let remote: PairingHello = read_pairing(stream).await?;
     let paired = PairedPeer {
@@ -391,7 +416,7 @@ where
     let confirm = session.finish(remote)?;
     write_pairing(stream, &confirm).await?;
     let peer_confirm: PairingConfirm = read_pairing(stream).await?;
-    session.verify_confirm(peer_confirm)?;
+    session.verify_confirm(peer_confirm, PairingRole::Controlled)?;
     Ok(paired)
 }
 
@@ -410,12 +435,12 @@ where
         peer_id: remote.peer_id,
         cert: remote.cert.clone(),
     };
-    let (mut session, hello) = PairingSession::start(code, local, cert)?;
+    let (mut session, hello) = PairingSession::start(code, local, cert, PairingRole::Controlled)?;
     write_pairing(stream, &hello).await?;
     let confirm = session.finish(remote)?;
     write_pairing(stream, &confirm).await?;
     let peer_confirm: PairingConfirm = read_pairing(stream).await?;
-    session.verify_confirm(peer_confirm)?;
+    session.verify_confirm(peer_confirm, PairingRole::Controller)?;
     Ok(paired)
 }
 
@@ -490,34 +515,69 @@ mod tests {
     #[test]
     fn pairing_derives_same_secret_and_confirmations() {
         let (mut alice, hello_a) =
-            PairingSession::start(&code("12345678"), peer(1), cert()).expect("alice");
+            PairingSession::start(&code("12345678"), peer(1), cert(), PairingRole::Controller)
+                .expect("alice");
         let (mut bob, hello_b) =
-            PairingSession::start(&code("12345678"), peer(2), cert()).expect("bob");
+            PairingSession::start(&code("12345678"), peer(2), cert(), PairingRole::Controlled)
+                .expect("bob");
 
         let confirm_a = alice.finish(hello_b).expect("alice finish");
         let confirm_b = bob.finish(hello_a).expect("bob finish");
-        assert_eq!(confirm_a.tag, confirm_b.tag);
+        assert_ne!(confirm_a.tag, confirm_b.tag);
         assert_eq!(confirm_a.peer_id, peer(1));
         assert_eq!(confirm_b.peer_id, peer(2));
 
-        let secret_a = alice.verify_confirm(confirm_b).expect("alice verify");
-        let secret_b = bob.verify_confirm(confirm_a).expect("bob verify");
+        let secret_a = alice
+            .verify_confirm(confirm_b, PairingRole::Controlled)
+            .expect("alice verify");
+        let secret_b = bob
+            .verify_confirm(confirm_a, PairingRole::Controller)
+            .expect("bob verify");
         assert_eq!(secret_a.as_bytes(), secret_b.as_bytes());
         assert_eq!(secret_a.as_bytes().len(), 32);
     }
 
     #[test]
+    fn confirmation_tags_are_role_directional() {
+        let (mut alice, hello_a) =
+            PairingSession::start(&code("12345678"), peer(1), cert(), PairingRole::Controller)
+                .expect("alice");
+        let (mut bob, hello_b) =
+            PairingSession::start(&code("12345678"), peer(2), cert(), PairingRole::Controlled)
+                .expect("bob");
+        let confirm_a = alice.finish(hello_b).expect("alice finish");
+        let _confirm_b = bob.finish(hello_a).expect("bob finish");
+        // A reflection of Alice's own tag must not satisfy the peer-role tag.
+        assert_eq!(
+            alice
+                .verify_confirm(
+                    PairingConfirm {
+                        peer_id: peer(2),
+                        tag: confirm_a.tag,
+                    },
+                    PairingRole::Controlled,
+                )
+                .err(),
+            Some(PairingError::ConfirmMismatch)
+        );
+    }
+
+    #[test]
     fn wrong_code_fails_confirmation() {
         let (mut alice, hello_a) =
-            PairingSession::start(&code("12345678"), peer(1), cert()).expect("alice");
+            PairingSession::start(&code("12345678"), peer(1), cert(), PairingRole::Controller)
+                .expect("alice");
         let (mut bob, hello_b) =
-            PairingSession::start(&code("87654321"), peer(2), cert()).expect("bob");
+            PairingSession::start(&code("87654321"), peer(2), cert(), PairingRole::Controlled)
+                .expect("bob");
 
         let confirm_a = alice.finish(hello_b).expect("alice finish");
         let confirm_b = bob.finish(hello_a).expect("bob finish");
         assert_ne!(confirm_a.tag, confirm_b.tag);
         assert_eq!(
-            alice.verify_confirm(confirm_b).err(),
+            alice
+                .verify_confirm(confirm_b, PairingRole::Controlled)
+                .err(),
             Some(PairingError::ConfirmMismatch)
         );
     }
@@ -525,25 +585,31 @@ mod tests {
     #[test]
     fn self_pair_is_rejected() {
         let (mut alice, _hello_a) =
-            PairingSession::start(&code("12345678"), peer(1), cert()).expect("alice");
+            PairingSession::start(&code("12345678"), peer(1), cert(), PairingRole::Controller)
+                .expect("alice");
         let (_bob, hello_b) =
-            PairingSession::start(&code("12345678"), peer(1), cert()).expect("bob");
+            PairingSession::start(&code("12345678"), peer(1), cert(), PairingRole::Controller)
+                .expect("bob");
         assert_eq!(alice.finish(hello_b).err(), Some(PairingError::SelfPair));
     }
 
     #[test]
     fn tampered_peer_breaks_confirmation() {
         let (mut alice, hello_a) =
-            PairingSession::start(&code("12345678"), peer(1), cert()).expect("alice");
+            PairingSession::start(&code("12345678"), peer(1), cert(), PairingRole::Controller)
+                .expect("alice");
         let (mut bob, hello_b) =
-            PairingSession::start(&code("12345678"), peer(2), cert()).expect("bob");
+            PairingSession::start(&code("12345678"), peer(2), cert(), PairingRole::Controlled)
+                .expect("bob");
         let mut tampered = hello_a;
         tampered.peer_id = peer(3);
 
         let confirm_a = alice.finish(hello_b).expect("alice finish");
         let confirm_b = bob.finish(tampered).expect("bob finish");
         assert_eq!(
-            alice.verify_confirm(confirm_b).err(),
+            alice
+                .verify_confirm(confirm_b, PairingRole::Controlled)
+                .err(),
             Some(PairingError::ConfirmMismatch)
         );
         let _ = confirm_a;
@@ -552,15 +618,21 @@ mod tests {
     #[test]
     fn session_is_single_use() {
         let (mut alice, hello_a) =
-            PairingSession::start(&code("12345678"), peer(1), cert()).expect("alice");
+            PairingSession::start(&code("12345678"), peer(1), cert(), PairingRole::Controller)
+                .expect("alice");
         let (mut bob, hello_b) =
-            PairingSession::start(&code("12345678"), peer(2), cert()).expect("bob");
+            PairingSession::start(&code("12345678"), peer(2), cert(), PairingRole::Controlled)
+                .expect("bob");
         let _confirm_a = alice.finish(hello_b.clone()).expect("alice finish");
         let confirm_b = bob.finish(hello_a).expect("bob finish");
         assert_eq!(alice.finish(hello_b).err(), Some(PairingError::State));
-        let _ = alice.verify_confirm(confirm_b.clone()).expect("verify");
+        let _ = alice
+            .verify_confirm(confirm_b.clone(), PairingRole::Controlled)
+            .expect("verify");
         assert_eq!(
-            alice.verify_confirm(confirm_b).err(),
+            alice
+                .verify_confirm(confirm_b, PairingRole::Controlled)
+                .err(),
             Some(PairingError::State)
         );
     }
@@ -568,13 +640,17 @@ mod tests {
     #[test]
     fn verify_before_finish_is_rejected() {
         let (mut alice, _hello_a) =
-            PairingSession::start(&code("12345678"), peer(1), cert()).expect("alice");
+            PairingSession::start(&code("12345678"), peer(1), cert(), PairingRole::Controller)
+                .expect("alice");
         assert_eq!(
             alice
-                .verify_confirm(PairingConfirm {
-                    peer_id: peer(2),
-                    tag: [0u8; 32],
-                })
+                .verify_confirm(
+                    PairingConfirm {
+                        peer_id: peer(2),
+                        tag: [0u8; 32],
+                    },
+                    PairingRole::Controlled,
+                )
                 .err(),
             Some(PairingError::State)
         );
@@ -583,15 +659,17 @@ mod tests {
     #[test]
     fn wrong_peer_confirmation_is_rejected() {
         let (mut alice, hello_a) =
-            PairingSession::start(&code("12345678"), peer(1), cert()).expect("alice");
+            PairingSession::start(&code("12345678"), peer(1), cert(), PairingRole::Controller)
+                .expect("alice");
         let (mut bob, hello_b) =
-            PairingSession::start(&code("12345678"), peer(2), cert()).expect("bob");
+            PairingSession::start(&code("12345678"), peer(2), cert(), PairingRole::Controlled)
+                .expect("bob");
         let _confirm_a = alice.finish(hello_b).expect("alice finish");
         let confirm_b = bob.finish(hello_a).expect("bob finish");
         let mut wrong = confirm_b;
         wrong.peer_id = peer(9);
         assert_eq!(
-            alice.verify_confirm(wrong).err(),
+            alice.verify_confirm(wrong, PairingRole::Controlled).err(),
             Some(PairingError::PeerMismatch)
         );
     }

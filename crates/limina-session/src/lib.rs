@@ -5,6 +5,7 @@
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::time::Duration;
 
 use limina_core::{LeaveReason, LockState, Mode, SessionState, StateError, Transition};
 use limina_net::{NetError, controlled_handshake, controller_handshake, read_frame, write_frame};
@@ -27,6 +28,7 @@ pub enum SessionError {
     NotReceiving,
     NotEdging,
     ReaderTaken,
+    TimedOut,
     Input(io::Error),
 }
 
@@ -48,6 +50,7 @@ impl fmt::Display for SessionError {
             Self::NotReceiving => f.write_str("controlled side is not receiving input"),
             Self::NotEdging => f.write_str("edge emission is not allowed in this mode"),
             Self::ReaderTaken => f.write_str("session reader was already taken"),
+            Self::TimedOut => f.write_str("peer write timed out"),
             Self::Input(err) => write!(f, "input backend error: {err}"),
         }
     }
@@ -282,16 +285,17 @@ where
     ) -> Result<Vec<Effect>, SessionError> {
         match transition {
             Transition::LeftHeld(reason) => {
-                self.send_focus_released().await?;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(100), self.send_focus_released())
+                        .await;
                 Ok(vec![Effect::LeftHeld(reason)])
             }
             Transition::LeftReceiving(reason) => {
-                let release = self.sink.release_all().await;
-                let released = self.send_focus_released().await;
-                if let Err(err) = release {
-                    return Err(SessionError::Input(err));
-                }
-                released?;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(100), self.sink.release_all()).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(100), self.send_focus_released())
+                        .await;
                 Ok(vec![Effect::LeftReceiving(reason)])
             }
             other => Ok(transition_effect(other).into_iter().collect()),
@@ -399,8 +403,18 @@ where
     }
 
     async fn send(&mut self, message: &Message) -> Result<(), SessionError> {
-        write_frame(&mut self.writer, message).await?;
-        Ok(())
+        match tokio::time::timeout(
+            Duration::from_secs(1),
+            write_frame(&mut self.writer, message),
+        )
+        .await
+        {
+            Ok(result) => {
+                result?;
+                Ok(())
+            }
+            Err(_) => Err(SessionError::TimedOut),
+        }
     }
 
     async fn send_focus_released(&mut self) -> Result<(), SessionError> {
@@ -440,25 +454,9 @@ where
             }
             Message::EdgeCrossed(edge) => {
                 self.ensure_peer(edge.peer)?;
-                if !matches!(self.state.mode(), Mode::Disarmed) {
-                    return Ok(Vec::new());
-                }
-                let seq = self.alloc_seq();
-                let epoch = self
-                    .state
-                    .epoch()
-                    .checked_add(1)
-                    .ok_or(SessionError::State(StateError::EpochNotMonotonic))?;
-                let transition = self.state.begin_handoff(self.peer, seq)?;
-                let take_focus = TakeFocus {
-                    peer: self.local,
-                    side: edge.side,
-                    along: edge.along,
-                    epoch,
-                    seq,
-                };
-                self.send(&Message::TakeFocus(take_focus)).await?;
-                Ok(transition_effect(transition).into_iter().collect())
+                // A peer-originated edge is only a hint; never grab local input
+                // without a local gesture.
+                Ok(Vec::new())
             }
             Message::InputApplied(applied) => {
                 self.last_ack = applied.seq;
@@ -503,9 +501,15 @@ where
                     return Err(SessionError::SequenceNotIncreasing);
                 }
                 if let Err(err) = self.sink.apply(&batch).await {
-                    let _ = self.sink.release_all().await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(100), self.sink.release_all())
+                            .await;
                     self.state.release(LeaveReason::LinkLost);
-                    let _ = self.send_focus_released().await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        self.send_focus_released(),
+                    )
+                    .await;
                     return Err(SessionError::Input(err));
                 }
                 self.last_input_seq = batch.seq;
@@ -529,7 +533,8 @@ where
             Message::FocusReleased(released) => {
                 self.ensure_peer(released.peer)?;
                 let transition = self.state.release(LeaveReason::PeerReleased);
-                self.sink.release_all().await.map_err(SessionError::Input)?;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(100), self.sink.release_all()).await;
                 Ok(transition_effect(transition).into_iter().collect())
             }
             Message::Heartbeat(_) => Ok(Vec::new()),

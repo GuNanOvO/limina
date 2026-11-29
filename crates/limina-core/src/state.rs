@@ -61,6 +61,7 @@ pub struct SessionState {
     epoch: u32,
     pending_seq: Option<u32>,
     remote_unlock: bool,
+    enabled: bool,
 }
 
 impl SessionState {
@@ -73,6 +74,7 @@ impl SessionState {
             epoch: 0,
             pending_seq: None,
             remote_unlock: false,
+            enabled: false,
         }
     }
 
@@ -104,6 +106,10 @@ impl SessionState {
         self.remote_unlock
     }
 
+    pub const fn enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Controlled-side opt-in, checked after the per-boot enable permit.
     pub fn set_remote_unlock(&mut self, enabled: bool) {
         self.remote_unlock = enabled;
@@ -111,7 +117,8 @@ impl SessionState {
 
     /// Only the controlling side, while held and locally unlocked, may forward.
     pub const fn can_forward_input(&self) -> bool {
-        matches!(self.role, Role::Controlling)
+        self.enabled
+            && matches!(self.role, Role::Controlling)
             && matches!(self.mode, Mode::Held)
             && matches!(self.lock, LockState::Unlocked)
     }
@@ -123,7 +130,8 @@ impl SessionState {
 
     /// Only the controlled side, while receiving and unlocked, may inject.
     pub const fn can_inject(&self) -> bool {
-        matches!(self.role, Role::Controlled)
+        self.enabled
+            && matches!(self.role, Role::Controlled)
             && matches!(self.mode, Mode::Receiving)
             && (matches!(self.lock, LockState::Unlocked)
                 || (self.remote_unlock && matches!(self.lock, LockState::Locked)))
@@ -132,7 +140,7 @@ impl SessionState {
     /// Edge emission is possible when disarmed; the controlled side may emit a
     /// handback even while locked, because polling still works there.
     pub const fn can_emit_edge(&self) -> bool {
-        matches!(self.mode, Mode::Disarmed)
+        self.enabled && matches!(self.mode, Mode::Disarmed)
     }
 
     pub fn enable(&mut self) -> Result<Transition, StateError> {
@@ -143,12 +151,14 @@ impl SessionState {
             return Err(StateError::NotHealthy);
         }
         self.mode = Mode::Disarmed;
+        self.enabled = true;
         Ok(Transition::Disarmed)
     }
 
     pub fn disable(&mut self) -> Transition {
         let was_held = matches!(self.mode, Mode::Held);
         let was_receiving = matches!(self.mode, Mode::Receiving);
+        self.enabled = false;
         self.mode = Mode::Waiting;
         self.peer = None;
         self.pending_seq = None;
@@ -179,7 +189,11 @@ impl SessionState {
                 } else {
                     LeaveReason::LockUnknown
                 };
-                self.mode = Mode::Disarmed;
+                self.mode = if self.enabled {
+                    Mode::Disarmed
+                } else {
+                    Mode::Waiting
+                };
                 self.peer = None;
                 self.pending_seq = None;
                 return Transition::LeftReceiving(reason);
@@ -189,7 +203,11 @@ impl SessionState {
         match lock {
             LockState::Unlocked => {
                 if matches!(self.mode, Mode::SafeLocal) {
-                    self.mode = Mode::Disarmed;
+                    self.mode = if self.enabled {
+                        Mode::Disarmed
+                    } else {
+                        Mode::Waiting
+                    };
                     Transition::Disarmed
                 } else {
                     Transition::Unchanged
@@ -220,7 +238,10 @@ impl SessionState {
         if !matches!(self.role, Role::Controlling) {
             return Err(StateError::WrongRole);
         }
-        if !matches!(self.lock, LockState::Unlocked) || !matches!(self.mode, Mode::Disarmed) {
+        if !self.enabled
+            || !matches!(self.lock, LockState::Unlocked)
+            || !matches!(self.mode, Mode::Disarmed)
+        {
             return Err(StateError::NotHealthy);
         }
         if seq == 0 {
@@ -242,7 +263,10 @@ impl SessionState {
         if !matches!(self.role, Role::Controlling) {
             return Err(StateError::WrongRole);
         }
-        if !matches!(self.lock, LockState::Unlocked) || !matches!(self.mode, Mode::HandoffOut) {
+        if !self.enabled
+            || !matches!(self.lock, LockState::Unlocked)
+            || !matches!(self.mode, Mode::HandoffOut)
+        {
             return Err(StateError::NotHealthy);
         }
         if self.peer != Some(peer) || self.pending_seq != Some(applied_seq) {
@@ -271,7 +295,7 @@ impl SessionState {
         }
         let healthy_lock = matches!(self.lock, LockState::Unlocked)
             || (self.remote_unlock && matches!(self.lock, LockState::Locked));
-        if !healthy_lock || !matches!(self.mode, Mode::Disarmed) {
+        if !self.enabled || !healthy_lock || !matches!(self.mode, Mode::Disarmed) {
             return Err(StateError::NotHealthy);
         }
         if applied_seq == 0 {
@@ -290,7 +314,11 @@ impl SessionState {
     pub fn release(&mut self, reason: LeaveReason) -> Transition {
         let was_held = matches!(self.mode, Mode::Held);
         let was_receiving = matches!(self.mode, Mode::Receiving);
-        self.mode = Mode::Disarmed;
+        self.mode = if self.enabled {
+            Mode::Disarmed
+        } else {
+            Mode::Waiting
+        };
         self.peer = None;
         self.pending_seq = None;
         if was_held {
@@ -549,6 +577,33 @@ mod tests {
         );
         assert_eq!(state.mode(), Mode::Disarmed);
         assert!(state.can_emit_edge());
+    }
+
+    #[test]
+    fn disabled_state_rejects_peer_initiated_focus() {
+        let mut controller = SessionState::new(Role::Controlling);
+        controller.observe_lock(LockState::Unlocked);
+        controller.enable().expect("enable");
+        controller.disable();
+        assert_eq!(controller.mode(), Mode::Waiting);
+        assert!(!controller.can_forward_input());
+        assert_eq!(
+            controller.begin_handoff(peer(), 1),
+            Err(StateError::NotHealthy)
+        );
+        assert_eq!(controller.grant(peer(), 1, 1), Err(StateError::NotHealthy));
+
+        let mut controlled = SessionState::new(Role::Controlled);
+        controlled.observe_lock(LockState::Unlocked);
+        controlled.set_remote_unlock(true);
+        controlled.enable().expect("enable");
+        controlled.disable();
+        assert_eq!(controlled.mode(), Mode::Waiting);
+        assert_eq!(
+            controlled.accept_focus(peer(), 1, 1),
+            Err(StateError::NotHealthy)
+        );
+        assert!(!controlled.can_inject());
     }
 
     #[test]

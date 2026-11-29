@@ -20,6 +20,13 @@ pub const SYN_REPORT: u16 = 0;
 
 const BTN_FIRST: u16 = 0x100;
 const BTN_LAST: u16 = 0x11f;
+const KEY_LEFTCTRL: u16 = 29;
+const KEY_LEFTALT: u16 = 56;
+const KEY_SYSRQ: u16 = 99;
+const KEY_POWER: u16 = 116;
+const KEY_SLEEP: u16 = 142;
+const KEY_WAKEUP: u16 = 143;
+const KEY_SUSPEND: u16 = 205;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceClass {
@@ -308,6 +315,10 @@ impl HeldInput {
         self.buttons.iter().copied()
     }
 
+    pub fn contains_key(&self, code: u16) -> bool {
+        self.keys.contains(&code)
+    }
+
     pub fn release_events(&self) -> Vec<WireEvent> {
         let mut events = Vec::with_capacity(self.keys.len() + self.buttons.len() + 1);
         for code in self.keys.iter().copied() {
@@ -331,6 +342,24 @@ impl HeldInput {
         });
         events
     }
+}
+
+/// Dangerous remote keys that can escape the desktop session or power off
+/// the machine. VT switches are blocked only in the Ctrl+Alt combination.
+pub fn is_blocked_key(event: &WireEvent, held: &HeldInput) -> bool {
+    if event.kind != EV_KEY {
+        return false;
+    }
+    if matches!(
+        event.code,
+        KEY_SYSRQ | KEY_POWER | KEY_SLEEP | KEY_WAKEUP | KEY_SUSPEND
+    ) {
+        return true;
+    }
+    let vt_switch = matches!(event.code, 59..=68 | 87 | 88);
+    let ctrl = held.contains_key(KEY_LEFTCTRL);
+    let alt = held.contains_key(KEY_LEFTALT);
+    vt_switch && ctrl && alt
 }
 
 /// Owns the virtual keyboard and pointer used for remote input.
@@ -359,6 +388,9 @@ impl Injector {
         // Track intent before emitting: if a flush fails mid-batch, release_all
         // must still know which keys/buttons may have reached the kernel.
         for event in events {
+            if is_blocked_key(event, &self.held) {
+                continue;
+            }
             self.held.observe(event);
         }
         let mut keyboard = Vec::new();
