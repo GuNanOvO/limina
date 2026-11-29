@@ -145,6 +145,23 @@ pub struct InputState {
     pub keys: Vec<u16>,
 }
 
+/// One raw evdev event forwarded while the receiver holds focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputEvent {
+    pub kind: u16,
+    pub code: u16,
+    pub value: i32,
+}
+
+/// A batch of raw input events sharing one sequence number. A batch ends with
+/// `EV_SYN/SYN_REPORT`; the receiver applies it atomically and acknowledges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputBatch {
+    pub epoch: u32,
+    pub seq: u32,
+    pub events: Vec<InputEvent>,
+}
+
 /// Release every held key/button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyUpAll {
@@ -179,6 +196,7 @@ pub enum Message {
     KeyUpAll(KeyUpAll),
     InputApplied(InputApplied),
     Heartbeat(Heartbeat),
+    Input(InputBatch),
 }
 
 #[derive(Debug)]
@@ -336,6 +354,22 @@ mod tests {
         round_trip(&Message::KeyUpAll(KeyUpAll { peer, epoch: 2 }));
         round_trip(&Message::InputApplied(InputApplied { epoch: 2, seq: 9 }));
         round_trip(&Message::Heartbeat(Heartbeat { epoch: 2, seq: 10 }));
+        round_trip(&Message::Input(InputBatch {
+            epoch: 2,
+            seq: 11,
+            events: vec![
+                InputEvent {
+                    kind: 1,
+                    code: 30,
+                    value: 1,
+                },
+                InputEvent {
+                    kind: 0,
+                    code: 0,
+                    value: 0,
+                },
+            ],
+        }));
     }
 
     #[test]
