@@ -18,6 +18,8 @@ pub enum Request {
     Ping,
     Warmup,
     Grab,
+    MonitorLocal,
+    MonitorStop,
     Release,
     Apply { batch: InputBatch },
     ReleaseAll,
@@ -28,6 +30,7 @@ pub enum Request {
 pub enum WireMessage {
     Reply { ok: bool, message: String },
     Event { event: InputEvent },
+    LocalActivity,
 }
 
 #[derive(Debug)]
@@ -35,6 +38,7 @@ pub struct HelperClient {
     writer: tokio::net::unix::OwnedWriteHalf,
     replies: mpsc::Receiver<WireMessage>,
     events: Option<mpsc::Receiver<InputEvent>>,
+    activity: Option<mpsc::Receiver<()>>,
     reader: JoinHandle<()>,
 }
 
@@ -44,6 +48,7 @@ impl HelperClient {
         let (read, write) = stream.into_split();
         let (reply_tx, replies) = mpsc::channel(64);
         let (event_tx, events) = mpsc::channel(1024);
+        let (activity_tx, activity) = mpsc::channel(16);
         let reader = tokio::spawn(async move {
             let mut lines = BufReader::new(read).lines();
             loop {
@@ -63,6 +68,9 @@ impl HelperClient {
                                 break;
                             }
                         }
+                        Ok(WireMessage::LocalActivity) => {
+                            let _ = activity_tx.try_send(());
+                        }
                         Err(err) => {
                             eprintln!("limina-helper-client: bad line: {err}");
                             break;
@@ -80,6 +88,7 @@ impl HelperClient {
             writer: write,
             replies,
             events: Some(events),
+            activity: Some(activity),
             reader,
         })
     }
@@ -90,6 +99,22 @@ impl HelperClient {
 
     pub async fn warmup(&mut self) -> io::Result<()> {
         self.request(Request::Warmup).await.map(|_| ())
+    }
+
+    pub async fn monitor_local(&mut self) -> io::Result<()> {
+        self.request(Request::MonitorLocal).await.map(|_| ())
+    }
+
+    pub async fn stop_local_monitor(&mut self) -> io::Result<()> {
+        self.request(Request::MonitorStop).await.map(|_| ())
+    }
+
+    pub fn take_local_activity(&mut self) -> Option<mpsc::Receiver<()>> {
+        self.activity.take()
+    }
+
+    pub async fn ping(&mut self) -> io::Result<()> {
+        self.request(Request::Ping).await.map(|_| ())
     }
 
     pub async fn grab(&mut self) -> io::Result<()> {
@@ -123,7 +148,7 @@ impl HelperClient {
                 Some(WireMessage::Reply { ok: false, message }) => {
                     return Err(io::Error::other(message));
                 }
-                Some(WireMessage::Event { .. }) => continue,
+                Some(WireMessage::Event { .. }) | Some(WireMessage::LocalActivity) => continue,
                 None => return Err(io::Error::other("helper closed the connection")),
             }
         }

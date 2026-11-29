@@ -26,6 +26,7 @@ pub enum LeaveReason {
     LinkLost,
     UserRelease,
     PeerReleased,
+    LocalInput,
 }
 
 /// Side effects the caller must perform after a state transition.
@@ -477,6 +478,20 @@ mod tests {
         assert_eq!(state.mode(), Mode::Disarmed);
         assert!(!state.can_inject());
         assert_eq!(state.peer(), None);
+        assert!(state.can_emit_edge());
+    }
+
+    #[test]
+    fn local_input_releases_receiving() {
+        let mut state = SessionState::new(Role::Controlled);
+        state.observe_lock(LockState::Unlocked);
+        state.enable().expect("enable");
+        state.accept_focus(peer(), 1, 1).expect("accept");
+        assert_eq!(
+            state.release(LeaveReason::LocalInput),
+            Transition::LeftReceiving(LeaveReason::LocalInput)
+        );
+        assert_eq!(state.mode(), Mode::Disarmed);
         assert!(state.can_emit_edge());
     }
 

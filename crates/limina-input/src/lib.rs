@@ -146,6 +146,55 @@ impl Drop for GrabbedDevice {
     }
 }
 
+/// Read-only local activity watcher. It never grabs a device, so the
+/// compositor keeps receiving local input.
+pub struct LocalMonitor {
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    activity: Option<tokio::sync::mpsc::Receiver<()>>,
+}
+
+impl LocalMonitor {
+    pub async fn start(infos: &[DeviceInfo]) -> io::Result<Self> {
+        let (activity, receiver) = tokio::sync::mpsc::channel(8);
+        let mut tasks = Vec::with_capacity(infos.len());
+        for info in infos {
+            let device = Device::open(&info.path)?;
+            let stream = device.into_event_stream()?;
+            let sender = activity.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut stream = stream;
+                while let Ok(event) = stream.next_event().await {
+                    let wire = to_wire(&event);
+                    if matches!(wire.kind, EV_KEY | EV_REL) {
+                        let _ = sender.try_send(());
+                    }
+                }
+            }));
+        }
+        drop(activity);
+        Ok(Self {
+            tasks,
+            activity: Some(receiver),
+        })
+    }
+
+    pub fn take_activity(&mut self) -> Option<tokio::sync::mpsc::Receiver<()>> {
+        self.activity.take()
+    }
+
+    pub fn stop(&mut self) {
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for LocalMonitor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Event capture from one or more grabbed devices.
 pub struct Capture {
     tasks: Vec<tokio::task::JoinHandle<()>>,

@@ -623,11 +623,30 @@ async fn run_session(
     lock_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut heartbeat_tick = tokio::time::interval(Duration::from_millis(500));
     heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut helper_tick = tokio::time::interval(Duration::from_secs(2));
+    helper_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_seen = tokio::time::Instant::now();
     let mut capture: Option<Capture> = None;
     let mut capture_helper: Option<HelperClient> = None;
     let mut input_events: Option<mpsc::Receiver<InputEvent>> = None;
     let mut pending_input: Vec<InputEvent> = Vec::new();
+    let mut local_monitor: Option<HelperClient> = None;
+    let mut local_activity: Option<mpsc::Receiver<()>> = None;
+    if role == RoleArg::Controlled && !dry_run_input {
+        if let Some(path) = helper_socket.as_ref() {
+            match HelperClient::connect(path).await {
+                Ok(mut monitor) => match monitor.monitor_local().await {
+                    Ok(()) => {
+                        local_activity = monitor.take_local_activity();
+                        local_monitor = Some(monitor);
+                        tracing::info!("watching local input for preemption");
+                    }
+                    Err(err) => tracing::warn!(%err, "local monitor setup failed"),
+                },
+                Err(err) => tracing::warn!(%err, "local monitor connection failed"),
+            }
+        }
+    }
     refresh_status(&status, &session, enabled, true);
 
     loop {
@@ -730,6 +749,69 @@ async fn run_session(
                     break;
                 }
             }
+            _ = helper_tick.tick(), if capture_helper.is_some() => {
+                let mut helper = capture_helper.take().expect("capture helper present");
+                let healthy = matches!(
+                    tokio::time::timeout(Duration::from_secs(1), helper.ping()).await,
+                    Ok(Ok(()))
+                );
+                if healthy {
+                    capture_helper = Some(helper);
+                } else {
+                    tracing::warn!("helper heartbeat failed; releasing input");
+                    if let Ok(effects) = session
+                        .release(limina_core::LeaveReason::LinkLost)
+                        .await
+                    {
+                        log_effects(&effects);
+                        apply_effects(
+                            &effects,
+                            &mut session,
+                            &mut capture,
+                            &mut capture_helper,
+                            &mut input_events,
+                            &mut pending_input,
+                            dry_run_input,
+                            helper_socket.as_ref(),
+                        )
+                        .await;
+                        refresh_status(&status, &session, enabled, true);
+                    }
+                }
+            }
+            activity = async {
+                match local_activity.as_mut() {
+                    Some(activity) => activity.recv().await,
+                    None => std::future::pending::<Option<()>>().await,
+                }
+            } => {
+                match activity {
+                    Some(()) => {
+                        if session.state().mode() == limina_core::Mode::Receiving {
+                            tracing::info!("local input preempted remote control");
+                            if let Ok(effects) = session
+                                .release(limina_core::LeaveReason::LocalInput)
+                                .await
+                            {
+                                log_effects(&effects);
+                                apply_effects(
+                                    &effects,
+                                    &mut session,
+                                    &mut capture,
+                                    &mut capture_helper,
+                                    &mut input_events,
+                                    &mut pending_input,
+                                    dry_run_input,
+                                    helper_socket.as_ref(),
+                                )
+                                .await;
+                                refresh_status(&status, &session, enabled, true);
+                            }
+                        }
+                    }
+                    None => local_activity = None,
+                }
+            }
             event = async {
                 match input_events.as_mut() {
                     Some(events) => events.recv().await,
@@ -768,6 +850,27 @@ async fn run_session(
                     }
                     None => {
                         input_events = None;
+                        if matches!(session.state().role(), limina_proto::Role::Controlling) {
+                            tracing::warn!("input capture ended; releasing focus");
+                            if let Ok(effects) = session
+                                .release(limina_core::LeaveReason::LinkLost)
+                                .await
+                            {
+                                log_effects(&effects);
+                                apply_effects(
+                                    &effects,
+                                    &mut session,
+                                    &mut capture,
+                                    &mut capture_helper,
+                                    &mut input_events,
+                                    &mut pending_input,
+                                    dry_run_input,
+                                    helper_socket.as_ref(),
+                                )
+                                .await;
+                                refresh_status(&status, &session, enabled, true);
+                            }
+                        }
                     }
                 }
             }
@@ -788,6 +891,7 @@ async fn run_session(
         )
         .await;
     }
+    drop(local_monitor);
     reader_task.abort();
     if let Ok(mut status) = status.lock() {
         status.connected = false;

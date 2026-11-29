@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use limina_helper::{Request, WireMessage};
-use limina_input::{Capture, Injector, discover};
+use limina_input::{Capture, Injector, LocalMonitor, discover};
 use limina_proto::InputEvent;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -150,6 +150,8 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
     let mut injector: Option<Injector> = None;
     let mut capture: Option<Capture> = None;
     let mut capture_events: Option<mpsc::Receiver<InputEvent>> = None;
+    let mut monitor: Option<LocalMonitor> = None;
+    let mut local_activity: Option<mpsc::Receiver<()>> = None;
 
     loop {
         tokio::select! {
@@ -202,6 +204,37 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                         capture_events = None;
                         reply(&out_tx, true, "released").await;
                     }
+                    Request::MonitorLocal => {
+                        if let Some(mut old) = monitor.take() {
+                            old.stop();
+                        }
+                        local_activity = None;
+                        match discover() {
+                            Ok(devices) if devices.is_empty() => {
+                                reply(&out_tx, true, "no local devices").await;
+                            }
+                            Ok(devices) => match LocalMonitor::start(&devices).await {
+                                Ok(mut new_monitor) => {
+                                    local_activity = new_monitor.take_activity();
+                                    monitor = Some(new_monitor);
+                                    reply(&out_tx, true, "monitoring local input").await;
+                                }
+                                Err(err) => {
+                                    reply(&out_tx, false, format!("monitor failed: {err}")).await;
+                                }
+                            },
+                            Err(err) => {
+                                reply(&out_tx, false, format!("discover failed: {err}")).await;
+                            }
+                        }
+                    }
+                    Request::MonitorStop => {
+                        if let Some(mut old) = monitor.take() {
+                            old.stop();
+                        }
+                        local_activity = None;
+                        reply(&out_tx, true, "monitor stopped").await;
+                    }
                     Request::Apply { batch } => {
                         if injector.is_none() {
                             match Injector::new() {
@@ -253,11 +286,32 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                     }
                 }
             }
+            activity = async {
+                match local_activity.as_mut() {
+                    Some(activity) => activity.recv().await,
+                    None => std::future::pending::<Option<()>>().await,
+                }
+            } => {
+                match activity {
+                    Some(()) => {
+                        if out_tx.send(WireMessage::LocalActivity).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        local_activity = None;
+                        monitor = None;
+                    }
+                }
+            }
         }
     }
 
     if let Some(mut capture) = capture {
         capture.stop();
+    }
+    if let Some(mut monitor) = monitor {
+        monitor.stop();
     }
     if let Some(injector) = injector.as_mut() {
         if let Err(err) = injector.release_all() {
