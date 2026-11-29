@@ -102,6 +102,9 @@ script. Re-login after adding your user to the `limina` group.
 - A locked or unknown lock state forces local safety and releases ownership.
 - Local controlled-side input preempts remote injection and hands focus back.
 - Loss of the controller's capture stream or helper heartbeat releases focus.
+- Remote unlock is opt-in (`--allow-remote-unlock`), still requires the per-boot
+  enable permit, and only applies to a locked post-login session. Greeter, LUKS,
+  and pre-login screens are out of scope.
 - Input sequences must increase; the receiver acknowledges the applied sequence.
 - Pairing is SPAKE2 with a transcript-bound HMAC confirmation and a single-use
   code. The peer's self-signed TLS certificate is pinned only after confirmation.

@@ -92,6 +92,9 @@ struct Args {
     /// Treat the local session as unlocked; for headless tests only.
     #[arg(long)]
     assume_unlocked: bool,
+    /// Allow the controlled side to keep receiving while the login session is locked.
+    #[arg(long)]
+    allow_remote_unlock: bool,
     /// Allow starting without a per-boot enable token.
     #[arg(long)]
     allow_unenabled: bool,
@@ -247,6 +250,7 @@ impl PairingService {
         };
         if let Ok(mut status) = self.status.lock() {
             status.pairing = Some(info.clone());
+            status.pairing_error = None;
         }
         let identity = self.identity.clone();
         let store = self.store.clone();
@@ -283,12 +287,15 @@ impl PairingService {
                 Ok(Err(err)) => Err(format!("pairing accept failed: {err}")),
                 Err(_) => Err("pairing code expired".to_owned()),
             };
-            match result {
+            match &result {
                 Ok(peer) => tracing::info!(peer = %hex(&peer.0), "pairing completed"),
                 Err(err) => tracing::warn!(%err, "pairing failed"),
             }
             if let Ok(mut status) = status.lock() {
                 status.pairing = None;
+                if let Err(err) = &result {
+                    status.pairing_error = Some(err.clone());
+                }
             }
         });
         if let Ok(mut slot) = self.task.lock() {
@@ -342,6 +349,7 @@ impl PairingService {
         }
         if let Ok(mut status) = self.status.lock() {
             status.pairing = None;
+            status.pairing_error = None;
         }
     }
 
@@ -417,6 +425,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         enabled,
         connected: false,
         pairing: None,
+        pairing_error: None,
     }));
 
     let pairing = PairingService::new(
@@ -522,12 +531,19 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Sink::Real(Injector::new()?)
     };
-    let hello = make_hello(args.role.role(), &identity)?;
+    let mut capabilities = Capabilities::EDGE_SWITCH;
+    if args.allow_remote_unlock {
+        capabilities = capabilities.union(Capabilities::REMOTE_UNLOCK);
+    }
+    let hello = make_hello(args.role.role(), &identity, capabilities)?;
     let mut session = match args.role {
         RoleArg::Controlling => Session::controller_with_sink(stream, hello, sink).await?,
         RoleArg::Controlled => Session::controlled(stream, hello, 1, sink).await?,
     };
 
+    if args.role == RoleArg::Controlled && args.allow_remote_unlock {
+        session.set_remote_unlock(true);
+    }
     if !args.insecure_loopback {
         let store = store.lock().expect("peer store mutex");
         let record = store
@@ -1262,7 +1278,11 @@ fn hex_nibble(byte: u8) -> Result<u8, Box<dyn std::error::Error>> {
     }
 }
 
-fn make_hello(role: Role, identity: &Identity) -> Result<Hello, ConfigError> {
+fn make_hello(
+    role: Role,
+    identity: &Identity,
+    capabilities: Capabilities,
+) -> Result<Hello, ConfigError> {
     let mut nonce = [0u8; 16];
     getrandom::getrandom(&mut nonce).map_err(|_| ConfigError::Random)?;
     Ok(Hello {
@@ -1272,7 +1292,7 @@ fn make_hello(role: Role, identity: &Identity) -> Result<Hello, ConfigError> {
         nonce,
         bounds: Bounds::default(),
         scale_milli: 1000,
-        capabilities: Capabilities::EDGE_SWITCH,
+        capabilities,
         device_class: DeviceClass::RelativePointer,
     })
 }

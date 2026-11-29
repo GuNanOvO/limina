@@ -132,11 +132,17 @@ async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                 model.status = status;
             }
             let pairing = model.status.pairing.clone();
-            if pairing.is_none() && model.pairing.is_some() && model.view == View::Pairing {
-                model.notice = Some("device paired".to_owned());
-                model.view = View::Status;
+            if let Some(error) = model.status.pairing_error.clone() {
+                model.error = Some(error);
+                model.busy = false;
+                model.pairing = None;
+            } else {
+                if pairing.is_none() && model.pairing.is_some() && model.view == View::Pairing {
+                    model.notice = Some("device paired".to_owned());
+                    model.view = View::Status;
+                }
+                model.pairing = pairing;
             }
-            model.pairing = pairing;
         }
     }
 }

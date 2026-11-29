@@ -243,6 +243,10 @@ where
         Ok(self.state.enable()?)
     }
 
+    pub fn set_remote_unlock(&mut self, enabled: bool) {
+        self.state.set_remote_unlock(enabled);
+    }
+
     pub async fn observe_lock(&mut self, lock: LockState) -> Result<Vec<Effect>, SessionError> {
         let transition = self.state.observe_lock(lock);
         self.local_release_effects(transition).await

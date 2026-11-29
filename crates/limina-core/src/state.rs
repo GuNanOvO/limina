@@ -60,6 +60,7 @@ pub struct SessionState {
     peer: Option<PeerId>,
     epoch: u32,
     pending_seq: Option<u32>,
+    remote_unlock: bool,
 }
 
 impl SessionState {
@@ -71,6 +72,7 @@ impl SessionState {
             peer: None,
             epoch: 0,
             pending_seq: None,
+            remote_unlock: false,
         }
     }
 
@@ -98,6 +100,15 @@ impl SessionState {
         self.pending_seq
     }
 
+    pub const fn remote_unlock(&self) -> bool {
+        self.remote_unlock
+    }
+
+    /// Controlled-side opt-in, checked after the per-boot enable permit.
+    pub fn set_remote_unlock(&mut self, enabled: bool) {
+        self.remote_unlock = enabled;
+    }
+
     /// Only the controlling side, while held and locally unlocked, may forward.
     pub const fn can_forward_input(&self) -> bool {
         matches!(self.role, Role::Controlling)
@@ -114,7 +125,8 @@ impl SessionState {
     pub const fn can_inject(&self) -> bool {
         matches!(self.role, Role::Controlled)
             && matches!(self.mode, Mode::Receiving)
-            && matches!(self.lock, LockState::Unlocked)
+            && (matches!(self.lock, LockState::Unlocked)
+                || (self.remote_unlock && matches!(self.lock, LockState::Locked)))
     }
 
     /// Edge emission is possible when disarmed; the controlled side may emit a
@@ -152,9 +164,16 @@ impl SessionState {
     /// Observe a lock/active transition. Any non-unlocked state on the
     /// controlling side forces local safety and releases ownership.
     pub fn observe_lock(&mut self, lock: LockState) -> Transition {
+        let previous = self.lock;
         self.lock = lock;
         if matches!(self.role, Role::Controlled) {
-            if matches!(self.mode, Mode::Receiving) && !matches!(lock, LockState::Unlocked) {
+            let remote_unlock_ok = self.remote_unlock
+                && matches!(lock, LockState::Locked)
+                && matches!(previous, LockState::Locked);
+            if matches!(self.mode, Mode::Receiving)
+                && !matches!(lock, LockState::Unlocked)
+                && !remote_unlock_ok
+            {
                 let reason = if matches!(lock, LockState::Locked) {
                     LeaveReason::Locked
                 } else {
@@ -250,7 +269,9 @@ impl SessionState {
         if !matches!(self.role, Role::Controlled) {
             return Err(StateError::WrongRole);
         }
-        if !matches!(self.lock, LockState::Unlocked) || !matches!(self.mode, Mode::Disarmed) {
+        let healthy_lock = matches!(self.lock, LockState::Unlocked)
+            || (self.remote_unlock && matches!(self.lock, LockState::Locked));
+        if !healthy_lock || !matches!(self.mode, Mode::Disarmed) {
             return Err(StateError::NotHealthy);
         }
         if applied_seq == 0 {
@@ -442,6 +463,41 @@ mod tests {
         assert_eq!(state.mode(), Mode::Waiting);
         assert_eq!(state.pending_seq(), None);
         assert_eq!(state.peer(), None);
+    }
+
+    #[test]
+    fn remote_unlock_allows_receiving_while_locked() {
+        let mut state = SessionState::new(Role::Controlled);
+        state.observe_lock(LockState::Locked);
+        state.set_remote_unlock(true);
+        state.enable().expect("enable");
+        assert_eq!(
+            state.accept_focus(peer(), 1, 1),
+            Ok(Transition::EnterReceiving)
+        );
+        assert!(state.can_inject());
+        assert_eq!(state.observe_lock(LockState::Locked), Transition::Unchanged);
+        assert!(state.can_inject());
+        state.set_remote_unlock(false);
+        assert_eq!(
+            state.observe_lock(LockState::Unknown),
+            Transition::LeftReceiving(LeaveReason::LockUnknown)
+        );
+        assert!(!state.can_inject());
+    }
+
+    #[test]
+    fn locking_during_remote_control_preempts_it() {
+        let mut state = SessionState::new(Role::Controlled);
+        state.observe_lock(LockState::Unlocked);
+        state.set_remote_unlock(true);
+        state.enable().expect("enable");
+        state.accept_focus(peer(), 1, 1).expect("accept");
+        assert_eq!(
+            state.observe_lock(LockState::Locked),
+            Transition::LeftReceiving(LeaveReason::Locked)
+        );
+        assert_eq!(state.mode(), Mode::Disarmed);
     }
 
     #[test]

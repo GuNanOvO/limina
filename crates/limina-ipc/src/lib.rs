@@ -116,6 +116,8 @@ pub struct Status {
     pub connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing: Option<PairingInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_error: Option<String>,
 }
 
 /// A pending controlled-side pairing listener.
@@ -194,6 +196,7 @@ mod tests {
                     code: "12345678".to_owned(),
                     address: "127.0.0.1:7382".to_owned(),
                 }),
+                pairing_error: None,
             }),
         );
         let json = serde_json::to_string(&reply).expect("encode");
