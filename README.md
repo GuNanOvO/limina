@@ -19,10 +19,12 @@ This repository implements the core of a two-machine system:
 - daemon, CLI, systemd units, and udev rules.
 
 Not implemented yet: remote unlock, tray/short-code UI, N-machine layout
-negotiation, local cursor hiding/edge pushback, and hotplug handling. Helper
-injection and evdev grab were verified against real kernel virtual devices in
-privileged containers. Physical-device passthrough still needs an installed
-helper test.
+negotiation, local cursor hiding/edge pushback, and hotplug handling.
+
+Two daemons have been exercised on separate hosts over a LAN with mutual TLS.
+A virtual evdev source on the controller was grabbed, forwarded, and appeared as
+`a` on the controlled desktop. Physical-keyboard passthrough still needs an
+installed-helper test.
 
 ## Architecture
 
