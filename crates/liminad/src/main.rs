@@ -8,7 +8,9 @@ use std::future::Future;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
@@ -19,10 +21,14 @@ use limina_ipc::{Command, Reply, Status};
 use limina_net::read_frame;
 use limina_pair::{PairingCode, pair_controlled};
 use limina_proto::{
-    Bounds, Capabilities, DeviceClass, Hello, InputEvent, PROTOCOL_VERSION, Role, Side,
+    Bounds, Capabilities, DeviceClass, Hello, InputEvent, PROTOCOL_VERSION, PeerId, Role, Side,
 };
 use limina_session::{Effect, InputSink, NoInput, Session};
-use tokio::io::{ReadHalf, WriteHalf};
+use limina_tls::{
+    accept, client_config, client_peer_fingerprint, connect, fingerprint, server_config,
+    server_peer_fingerprint,
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
@@ -58,12 +64,18 @@ impl fmt::Display for RoleArg {
 struct Args {
     #[arg(long, value_enum)]
     role: RoleArg,
-    /// Controller peer address. Loopback only until TLS is implemented.
+    /// Controller peer address. TLS is used unless --insecure-loopback.
     #[arg(long, default_value = DEFAULT_ADDR)]
     connect: String,
-    /// Controlled listen address. Loopback only until TLS is implemented.
+    /// Controlled listen address. TLS is used unless --insecure-loopback.
     #[arg(long, default_value = DEFAULT_ADDR)]
     listen: String,
+    /// Skip TLS for a loopback-only test session.
+    #[arg(long)]
+    insecure_loopback: bool,
+    /// Pinned peer id to dial (hex). Defaults to the only stored peer.
+    #[arg(long)]
+    peer_id: Option<String>,
     #[arg(long)]
     config_dir: Option<PathBuf>,
     #[arg(long)]
@@ -88,7 +100,7 @@ struct Args {
     /// Generate a one-time code, accept one pairing, pin it, and exit.
     #[arg(long)]
     pair: bool,
-    /// Pairing listen address.
+    /// Pairing listen address. Use 0.0.0.0:7382 for LAN pairing.
     #[arg(long, default_value = "127.0.0.1:7382")]
     pair_listen: String,
 }
@@ -121,6 +133,56 @@ impl InputSink for Sink {
                 Self::Real(injector) => injector.release_all(),
                 Self::Helper(helper) => helper.release_all().await,
             }
+        }
+    }
+}
+
+enum PeerStream {
+    Plain(TcpStream),
+    Client(tokio_rustls::client::TlsStream<TcpStream>),
+    Server(tokio_rustls::server::TlsStream<TcpStream>),
+}
+
+impl AsyncRead for PeerStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Client(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Server(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for PeerStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Client(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Server(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Client(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Server(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Client(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Server(stream) => Pin::new(stream).poll_shutdown(cx),
         }
     }
 }
@@ -161,21 +223,20 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let uid = rustix::process::getuid().as_raw();
 
     if args.pair {
-        let address = resolve_loopback(&args.pair_listen)?;
+        let address: std::net::SocketAddr = args.pair_listen.parse()?;
         let listener = TcpListener::bind(address).await?;
         let code = PairingCode::generate()?;
         println!("pairing code: {code}");
         use std::io::Write as _;
         std::io::stdout().flush()?;
         tracing::info!(code = %code, "pairing code generated");
-        let (mut stream, peer) = listener.accept().await?;
-        if !peer.ip().is_loopback() {
-            return Err(format!("non-loopback pairing peer {peer} rejected").into());
-        }
-        let remote = pair_controlled(&mut stream, &code, identity.peer_id()).await?;
-        let record = PeerRecord::new(remote, "paired", Some(uid))?;
+        let (mut stream, _peer) = listener.accept().await?;
+        let cert = identity.tls().cert_der().to_vec();
+        let paired = pair_controlled(&mut stream, &code, identity.peer_id(), cert).await?;
+        let record =
+            PeerRecord::new_with_cert(paired.peer_id, "paired", Some(uid), Some(paired.cert))?;
         store.upsert(record)?;
-        println!("paired peer {}", hex(&remote.0));
+        println!("paired peer {}", hex(&paired.peer_id.0));
         return Ok(());
     }
     let boot = boot_id().unwrap_or_else(|err| {
@@ -215,20 +276,57 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         limina_core::LockState::Unknown
     };
 
-    let stream = match args.role {
+    let (stream, stream_fingerprint) = match args.role {
         RoleArg::Controlling => {
-            let address = resolve_loopback(&args.connect)?;
-            TcpStream::connect(address).await?
+            let address: std::net::SocketAddr = args.connect.parse()?;
+            if args.insecure_loopback && !address.ip().is_loopback() {
+                return Err("--insecure-loopback requires a loopback address".into());
+            }
+            let tcp = TcpStream::connect(address).await?;
+            if args.insecure_loopback {
+                (PeerStream::Plain(tcp), None)
+            } else {
+                let record = select_peer(&store, args.peer_id.as_deref())?;
+                let pinned = record
+                    .cert
+                    .as_deref()
+                    .ok_or("peer has no pinned TLS certificate; pair it again")?;
+                let pin = fingerprint(pinned);
+                let config = client_config(identity.tls(), pin)?;
+                let tls = connect(tcp, Arc::new(config)).await?;
+                let actual = client_peer_fingerprint(&tls)?;
+                if actual != pin {
+                    return Err("peer TLS certificate changed".into());
+                }
+                (PeerStream::Client(tls), Some(actual))
+            }
         }
         RoleArg::Controlled => {
-            let address = resolve_loopback(&args.listen)?;
+            let address: std::net::SocketAddr = args.listen.parse()?;
+            if args.insecure_loopback && !address.ip().is_loopback() {
+                return Err("--insecure-loopback requires a loopback address".into());
+            }
             let listener = TcpListener::bind(address).await?;
             tracing::info!(address = %listener.local_addr()?, "waiting for peer");
-            let (stream, peer) = listener.accept().await?;
-            if !peer.ip().is_loopback() {
+            let (tcp, peer) = listener.accept().await?;
+            if args.insecure_loopback && !peer.ip().is_loopback() {
                 return Err(format!("non-loopback peer {peer} rejected without TLS").into());
             }
-            stream
+            if args.insecure_loopback {
+                (PeerStream::Plain(tcp), None)
+            } else {
+                let pins: Vec<[u8; 32]> = store
+                    .iter()
+                    .filter_map(|record| record.cert.as_deref().map(fingerprint))
+                    .collect();
+                if pins.is_empty() {
+                    return Err("no pinned peers with TLS certificates; pair first".into());
+                }
+                let config = server_config(identity.tls(), &pins)?;
+                let tls = accept(tcp, Arc::new(config)).await?;
+                let actual = server_peer_fingerprint(&tls)?;
+                (PeerStream::Server(tls), Some(actual))
+            }
         }
     };
 
@@ -244,6 +342,20 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         RoleArg::Controlling => Session::controller_with_sink(stream, hello, sink).await?,
         RoleArg::Controlled => Session::controlled(stream, hello, 1, sink).await?,
     };
+
+    if !args.insecure_loopback {
+        let record = store
+            .get(session.peer())
+            .ok_or("peer is not pinned; pair it first")?;
+        let expected = record
+            .cert
+            .as_deref()
+            .map(fingerprint)
+            .ok_or("peer has no pinned TLS certificate; pair it again")?;
+        if stream_fingerprint != Some(expected) {
+            return Err("authenticated peer certificate does not match pin".into());
+        }
+    }
 
     if !args.allow_unpaired && !store.contains(session.peer()) {
         return Err(format!(
@@ -286,7 +398,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
-    mut session: Session<ReadHalf<TcpStream>, WriteHalf<TcpStream>, Sink>,
+    mut session: Session<ReadHalf<PeerStream>, WriteHalf<PeerStream>, Sink>,
     role: RoleArg,
     mut events: mpsc::Receiver<Event>,
     status: Arc<Mutex<Status>>,
@@ -318,6 +430,9 @@ async fn run_session(
 
     let mut lock_tick = tokio::time::interval(Duration::from_millis(750));
     lock_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut heartbeat_tick = tokio::time::interval(Duration::from_millis(500));
+    heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_seen = tokio::time::Instant::now();
     let mut capture: Option<Capture> = None;
     let mut capture_helper: Option<HelperClient> = None;
     let mut input_events: Option<mpsc::Receiver<InputEvent>> = None;
@@ -328,6 +443,7 @@ async fn run_session(
         tokio::select! {
             message = messages.recv() => {
                 let Some(message) = message else { break; };
+                last_seen = tokio::time::Instant::now();
                 match session.handle(message).await {
                     Ok(effects) => {
                         log_effects(&effects);
@@ -396,6 +512,33 @@ async fn run_session(
                     Err(err) => tracing::warn!(%err, "lock observation failed"),
                 }
             }
+            _ = heartbeat_tick.tick() => {
+                if last_seen.elapsed() > Duration::from_secs(2) {
+                    tracing::warn!("peer heartbeat timed out");
+                    if let Ok(effects) = session
+                        .release(limina_core::LeaveReason::LinkLost)
+                        .await
+                    {
+                        log_effects(&effects);
+                        apply_effects(
+                            &effects,
+                            &mut session,
+                            &mut capture,
+                            &mut capture_helper,
+                            &mut input_events,
+                            &mut pending_input,
+                            dry_run_input,
+                            helper_socket.as_ref(),
+                        )
+                        .await;
+                    }
+                    break;
+                }
+                if let Err(err) = session.send_heartbeat().await {
+                    tracing::warn!(%err, "heartbeat send failed");
+                    break;
+                }
+            }
             event = async {
                 match input_events.as_mut() {
                     Some(events) => events.recv().await,
@@ -440,6 +583,20 @@ async fn run_session(
         }
     }
 
+    if let Ok(effects) = session.release(limina_core::LeaveReason::LinkLost).await {
+        log_effects(&effects);
+        apply_effects(
+            &effects,
+            &mut session,
+            &mut capture,
+            &mut capture_helper,
+            &mut input_events,
+            &mut pending_input,
+            dry_run_input,
+            helper_socket.as_ref(),
+        )
+        .await;
+    }
     reader_task.abort();
     if let Ok(mut status) = status.lock() {
         status.connected = false;
@@ -449,7 +606,7 @@ async fn run_session(
 
 async fn handle_event(
     event: Event,
-    session: &mut Session<ReadHalf<TcpStream>, WriteHalf<TcpStream>, Sink>,
+    session: &mut Session<ReadHalf<PeerStream>, WriteHalf<PeerStream>, Sink>,
     role: RoleArg,
     enabled: &mut bool,
     permit: &BootPermit,
@@ -518,7 +675,7 @@ async fn handle_event(
 #[allow(clippy::too_many_arguments)]
 async fn apply_effects(
     effects: &[Effect],
-    session: &mut Session<ReadHalf<TcpStream>, WriteHalf<TcpStream>, Sink>,
+    session: &mut Session<ReadHalf<PeerStream>, WriteHalf<PeerStream>, Sink>,
     capture: &mut Option<Capture>,
     capture_helper: &mut Option<HelperClient>,
     input_events: &mut Option<mpsc::Receiver<InputEvent>>,
@@ -627,7 +784,7 @@ fn log_effects(effects: &[Effect]) {
 
 fn refresh_status(
     status: &Arc<Mutex<Status>>,
-    session: &Session<ReadHalf<TcpStream>, WriteHalf<TcpStream>, Sink>,
+    session: &Session<ReadHalf<PeerStream>, WriteHalf<PeerStream>, Sink>,
     enabled: bool,
     connected: bool,
 ) {
@@ -752,12 +909,45 @@ async fn write_reply(stream: &mut UnixStream, reply: &Reply) -> io::Result<()> {
     stream.write_all(&line).await
 }
 
-fn resolve_loopback(address: &str) -> Result<std::net::SocketAddr, Box<dyn std::error::Error>> {
-    let address: std::net::SocketAddr = address.parse()?;
-    if !address.ip().is_loopback() {
-        return Err(format!("{address} is not loopback; TLS is required for LAN").into());
+fn select_peer(
+    store: &PeerStore,
+    peer_id: Option<&str>,
+) -> Result<PeerRecord, Box<dyn std::error::Error>> {
+    if let Some(text) = peer_id {
+        let id = parse_peer_id(text)?;
+        return store
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("peer {text} is not pinned").into());
     }
-    Ok(address)
+    let mut peers = store.iter();
+    let first = peers.next().ok_or("no pinned peers; pair first")?.clone();
+    if peers.next().is_some() {
+        return Err("multiple pinned peers; pass --peer-id".into());
+    }
+    Ok(first)
+}
+
+fn parse_peer_id(text: &str) -> Result<PeerId, Box<dyn std::error::Error>> {
+    if text.len() != 32 {
+        return Err("peer id must be 32 hex characters".into());
+    }
+    let mut bytes = [0u8; 16];
+    for (index, chunk) in text.as_bytes().chunks_exact(2).enumerate() {
+        let high = hex_nibble(chunk[0])?;
+        let low = hex_nibble(chunk[1])?;
+        bytes[index] = (high << 4) | low;
+    }
+    Ok(PeerId(bytes))
+}
+
+fn hex_nibble(byte: u8) -> Result<u8, Box<dyn std::error::Error>> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err("invalid hex digit".into()),
+    }
 }
 
 fn make_hello(role: Role, identity: &Identity) -> Result<Hello, ConfigError> {

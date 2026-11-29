@@ -7,19 +7,19 @@ over the LAN, with focus following the pointer across screen edges.
 
 ## Status
 
-This repository currently implements a **loopback prototype**:
+This repository implements the core of a two-machine system:
 
 - versioned framed protocol with role handshake, focus epochs, and sequenced input;
-- fail-closed focus/lock state machine for both controlling and controlled sides;
-- SPAKE2 one-time-code pairing with pinned Ed25519 peer identities;
+- fail-closed focus/lock state machine for controlling and controlled sides;
+- SPAKE2 one-time-code pairing with pinned Ed25519 identities and TLS certificates;
 - per-boot enable permits stored under `$XDG_RUNTIME_DIR`;
+- mutual TLS with explicitly pinned self-signed certificates;
 - a KWin edge script and D-Bus bridge;
 - a privileged evdev/uinput helper;
 - daemon, CLI, systemd units, and udev rules.
 
-The transport deliberately rejects non-loopback peer addresses until peer TLS
-is implemented. Remote unlock, a tray UI, and multi-machine layout negotiation
-are not implemented yet.
+Not implemented yet: remote unlock, tray/short-code UI, N-machine layout
+negotiation, local cursor hiding/edge pushback, and hotplug handling.
 
 ## Architecture
 
@@ -28,9 +28,10 @@ are not implemented yet.
 | `limina-proto` | Versioned wire messages and frame encoding |
 | `limina-core` | Focus/lock/lease state machine |
 | `limina-net` | Async framed transport and Hello handshake |
+| `limina-tls` | Pinned mutual TLS |
 | `limina-pair` | SPAKE2 pairing, key confirmation, wire framing |
 | `limina-session` | Role-aware handoff, input batches, acknowledgements |
-| `limina-config` | Identity, pinned peers, per-boot permit |
+| `limina-config` | Identity, TLS certificate, pinned peers, per-boot permit |
 | `limina-input` | evdev capture and uinput injection |
 | `limina-helper` | Root service that owns input devices and the helper socket |
 | `limina-ipc` | JSON-line control protocol |
@@ -39,47 +40,45 @@ are not implemented yet.
 | `liminad` | Session daemon |
 
 Flow: KWin script → D-Bus bridge → daemon control socket → `SessionState` →
-framed protocol → peer daemon → privileged helper → evdev/uinput.
+pinned TLS → framed protocol → peer daemon → privileged helper → evdev/uinput.
 
-## Quick start (single host)
+## Pair and run
 
-Build:
+On the controlled machine, print a one-time code:
 
 ```bash
-cargo build --release
+liminad --pair --role controlled --pair-listen 0.0.0.0:7382
+# pairing code: 12345678
 ```
 
-Pair two local daemons with separate config/runtime directories:
+On the controller:
 
 ```bash
-# Controlled side: prints an 8-digit code and waits for one pairing.
-liminad --pair --role controlled --pair-listen 127.0.0.1:7382 \
-  --config-dir /tmp/limina-controlled --runtime-dir /tmp/limina-controlled-run
-
-# Controller side.
-limina pair --connect 127.0.0.1:7382 --code <code> --name controlled
+limina pair --connect <controlled-ip>:7382 --code 12345678 --name controlled
 ```
 
-Run a session (use `--dry-run-input --assume-unlocked --allow-unenabled` for a
-headless protocol test):
+Run the session; TLS is required unless both sides explicitly opt into
+`--insecure-loopback`:
 
 ```bash
-liminad --role controlled --listen 127.0.0.1:7381 \
-  --config-dir /tmp/limina-controlled --runtime-dir /tmp/limina-controlled-run \
+# Controlled
+liminad --role controlled --listen 0.0.0.0:7381 \
   --helper-socket /run/limina/helper.sock
 
-liminad --role controlling --connect 127.0.0.1:7381 \
-  --config-dir ~/.config/limina --runtime-dir "$XDG_RUNTIME_DIR/limina" \
+# Controller
+liminad --role controlling --connect <controlled-ip>:7381 \
   --helper-socket /run/limina/helper.sock
 ```
 
-Enable and inspect:
+Then enable input for this boot and inspect status:
 
 ```bash
 limina enable
 limina status
 limina edge right 500   # synthetic edge hint; KWin normally sends this
 ```
+
+If multiple peers are pinned, pass `--peer-id <32-hex>` to the controller.
 
 ## Installation
 
@@ -93,11 +92,13 @@ script. Re-login after adding your user to the `limina` group.
 - A locked or unknown lock state forces local safety and releases ownership.
 - Input sequences must increase; the receiver acknowledges the applied sequence.
 - Pairing is SPAKE2 with a transcript-bound HMAC confirmation and a single-use
-  code; the peer is not pinned until confirmation succeeds.
+  code. The peer's self-signed TLS certificate is pinned only after confirmation.
+- Session transport is mutual TLS; each side rejects any certificate except the
+  one pinned during pairing.
 - The helper starts disarmed, owns all evdev/uinput access, and never decides
   focus. The daemon user only gets the helper socket group.
-- Non-loopback peers are rejected until mutual TLS with pinned identities is
-  added.
+- `--insecure-loopback` is an explicit test-only escape hatch and requires a
+  loopback address.
 
 ## Development
 
@@ -110,11 +111,11 @@ cargo fmt --check
 ```
 
 The uinput smoke test is ignored by default because `/dev/uinput` is normally
-root- or group-restricted:
+root- or group-restricted. After temporarily adding your test user to
+`limina-helper`:
 
 ```bash
-sudo -u <desktop-user> -- group ... # after installing the udev rule
-cargo test -p limina-input -- --ignored
+sudo -u <user> sg limina-helper -c 'cargo test -p limina-input -- --ignored'
 ```
 
 ## Name

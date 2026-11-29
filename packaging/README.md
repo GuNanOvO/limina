@@ -1,6 +1,6 @@
 # Limina packaging
 
-This tree contains the system integration for the current loopback current build.
+This tree contains the system integration for the current build.
 
 ## Groups and devices
 
@@ -19,14 +19,18 @@ Then edit `~/.config/limina/daemon.env`, start the user daemon, and pair:
 
 ```bash
 systemctl --user start limina
-limina pair --connect 127.0.0.1:7382 --code <code-from-controlled-side>
+
+# On the controlled machine:
+liminad --pair --role controlled --pair-listen 0.0.0.0:7382
+# On the controller:
+limina pair --connect <controlled-ip>:7382 --code <code>
 limina enable
 limina status
 ```
 
-The current transport rejects non-loopback addresses because peer TLS is not
-implemented yet. That restriction is enforced in `liminad`, not just in the
-CLI.
+Pairing uses SPAKE2 over plaintext and pins the peer's self-signed TLS
+certificate only after confirmation. Session traffic requires mutual TLS; both
+sides reject unpinned certificates.
 
 ## Helper verification
 

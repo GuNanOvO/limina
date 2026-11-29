@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signer, SigningKey};
 use limina_proto::PeerId;
+use limina_tls::TlsIdentity;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -18,6 +19,8 @@ const PEER_ID_DOMAIN: &[u8] = b"limina-peer-id-v1";
 const IDENTITY_FILE: &str = "identity.key";
 const PEERS_FILE: &str = "peers.toml";
 const ENABLED_FILE: &str = "enabled";
+const TLS_CERT_FILE: &str = "tls.cert";
+const TLS_KEY_FILE: &str = "tls.key";
 const MAX_PEER_NAME: usize = 128;
 
 #[derive(Debug)]
@@ -33,6 +36,8 @@ pub enum ConfigError {
     MissingRuntime,
     MissingBootId,
     InvalidPermit,
+    InvalidCertificate,
+    Tls(limina_tls::TlsError),
 }
 
 impl fmt::Display for ConfigError {
@@ -49,6 +54,8 @@ impl fmt::Display for ConfigError {
             Self::MissingRuntime => f.write_str("XDG_RUNTIME_DIR is not set"),
             Self::MissingBootId => f.write_str("boot id is empty"),
             Self::InvalidPermit => f.write_str("invalid enable permit"),
+            Self::InvalidCertificate => f.write_str("invalid pinned certificate"),
+            Self::Tls(err) => write!(f, "TLS setup error: {err}"),
         }
     }
 }
@@ -59,6 +66,7 @@ impl std::error::Error for ConfigError {
             Self::Io(err) => Some(err),
             Self::TomlDe(err) => Some(err),
             Self::TomlSer(err) => Some(err),
+            Self::Tls(err) => Some(err),
             _ => None,
         }
     }
@@ -87,6 +95,12 @@ impl From<toml::de::Error> for ConfigError {
 impl From<toml::ser::Error> for ConfigError {
     fn from(value: toml::ser::Error) -> Self {
         Self::TomlSer(value)
+    }
+}
+
+impl From<limina_tls::TlsError> for ConfigError {
+    fn from(value: limina_tls::TlsError) -> Self {
+        Self::Tls(value)
     }
 }
 
@@ -135,6 +149,7 @@ impl Paths {
 pub struct Identity {
     signing: SigningKey,
     peer_id: PeerId,
+    tls: TlsIdentity,
 }
 
 impl Identity {
@@ -164,7 +179,12 @@ impl Identity {
             signing
         };
         let peer_id = derive_peer_id(&signing.verifying_key().to_bytes());
-        Ok(Self { signing, peer_id })
+        let tls = load_or_create_tls(config_dir)?;
+        Ok(Self {
+            signing,
+            peer_id,
+            tls,
+        })
     }
 
     pub fn peer_id(&self) -> PeerId {
@@ -177,6 +197,10 @@ impl Identity {
 
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
         self.signing.sign(message).to_bytes()
+    }
+
+    pub fn tls(&self) -> &TlsIdentity {
+        &self.tls
     }
 }
 
@@ -203,6 +227,7 @@ pub struct PeerRecord {
     pub peer_id: PeerId,
     pub name: String,
     pub uid: Option<u32>,
+    pub cert: Option<Vec<u8>>,
 }
 
 impl PeerRecord {
@@ -211,15 +236,30 @@ impl PeerRecord {
         name: impl Into<String>,
         uid: Option<u32>,
     ) -> Result<Self, ConfigError> {
+        Self::new_with_cert(peer_id, name, uid, None)
+    }
+
+    pub fn new_with_cert(
+        peer_id: PeerId,
+        name: impl Into<String>,
+        uid: Option<u32>,
+        cert: Option<Vec<u8>>,
+    ) -> Result<Self, ConfigError> {
         let name = name.into();
         let name = name.trim();
         if name.is_empty() || name.len() > MAX_PEER_NAME {
             return Err(ConfigError::InvalidPeerName);
         }
+        if let Some(cert) = cert.as_ref() {
+            if cert.is_empty() || cert.len() > 4096 {
+                return Err(ConfigError::InvalidCertificate);
+            }
+        }
         Ok(Self {
             peer_id,
             name: name.to_owned(),
             uid,
+            cert,
         })
     }
 }
@@ -236,6 +276,8 @@ struct StoredPeer {
     name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cert: Option<String>,
 }
 
 pub struct PeerStore {
@@ -262,7 +304,16 @@ impl PeerStore {
             }
             let mut id = [0u8; 16];
             id.copy_from_slice(&bytes);
-            peers.push(PeerRecord::new(PeerId(id), stored.name, stored.uid)?);
+            let cert = match stored.cert {
+                Some(cert) => Some(hex_decode(&cert)?),
+                None => None,
+            };
+            peers.push(PeerRecord::new_with_cert(
+                PeerId(id),
+                stored.name,
+                stored.uid,
+                cert,
+            )?);
         }
         Ok(Self { path, peers })
     }
@@ -316,6 +367,7 @@ impl PeerStore {
                     peer_id: hex_encode(&peer.peer_id.0),
                     name: peer.name.clone(),
                     uid: peer.uid,
+                    cert: peer.cert.as_deref().map(hex_encode),
                 })
                 .collect(),
         };
@@ -379,6 +431,21 @@ pub fn boot_id() -> Result<String, ConfigError> {
         return Err(ConfigError::MissingBootId);
     }
     Ok(id.to_owned())
+}
+
+fn load_or_create_tls(config_dir: &Path) -> Result<TlsIdentity, ConfigError> {
+    let cert_path = config_dir.join(TLS_CERT_FILE);
+    let key_path = config_dir.join(TLS_KEY_FILE);
+    if cert_path.exists() && key_path.exists() {
+        let cert = fs::read(&cert_path)?;
+        let key = fs::read(&key_path)?;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
+        return Ok(TlsIdentity::from_parts(cert, key));
+    }
+    let tls = TlsIdentity::generate()?;
+    write_private(&cert_path, tls.cert_der())?;
+    write_private(&key_path, tls.key_der())?;
+    Ok(tls)
 }
 
 fn ensure_private_dir(path: &Path) -> Result<(), ConfigError> {
@@ -466,6 +533,24 @@ mod tests {
     }
 
     #[test]
+    fn tls_identity_is_stable_and_private() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let identity = Identity::load_or_create(dir.path()).expect("create");
+        let pin = identity.tls().fingerprint();
+        drop(identity);
+        let loaded = Identity::load_or_create(dir.path()).expect("load");
+        assert_eq!(loaded.tls().fingerprint(), pin);
+        assert_eq!(
+            fs::metadata(dir.path().join(TLS_KEY_FILE))
+                .expect("tls key metadata")
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(!loaded.tls().cert_der().is_empty());
+    }
+
+    #[test]
     fn identities_differ_across_directories() {
         let first = tempfile::tempdir().expect("first");
         let second = tempfile::tempdir().expect("second");
@@ -480,7 +565,13 @@ mod tests {
         let path = dir.path().join("peers.toml");
         let mut store = PeerStore::load(&path).expect("empty");
         assert_eq!(store.iter().count(), 0);
-        let first = PeerRecord::new(PeerId([1; 16]), " laptop ", Some(1000)).expect("record");
+        let first = PeerRecord::new_with_cert(
+            PeerId([1; 16]),
+            " laptop ",
+            Some(1000),
+            Some(vec![1, 2, 3, 4]),
+        )
+        .expect("record");
         let second = PeerRecord::new(PeerId([2; 16]), "desktop", None).expect("record");
         store.upsert(first.clone()).expect("upsert first");
         store.upsert(second.clone()).expect("upsert second");
@@ -491,6 +582,12 @@ mod tests {
         let mut loaded = PeerStore::load(&path).expect("load");
         assert_eq!(loaded.iter().count(), 2);
         assert_eq!(loaded.get(second.peer_id), Some(&second));
+        assert_eq!(
+            loaded
+                .get(first.peer_id)
+                .and_then(|peer| peer.cert.as_ref()),
+            Some(&vec![1, 2, 3, 4])
+        );
         assert!(loaded.remove(first.peer_id).expect("remove"));
         assert!(!loaded.contains(first.peer_id));
         assert!(!loaded.remove(first.peer_id).expect("remove missing"));

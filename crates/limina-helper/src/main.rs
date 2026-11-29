@@ -221,6 +221,11 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
     if let Some(mut capture) = capture {
         capture.stop();
     }
+    if let Some(injector) = injector.as_mut() {
+        if let Err(err) = injector.release_all() {
+            tracing::warn!(%err, "helper cleanup could not release keys");
+        }
+    }
     reader.abort();
     writer.abort();
     Ok(())
