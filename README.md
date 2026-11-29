@@ -19,8 +19,9 @@ This repository implements the core of a two-machine system:
 - a tray agent with a short-code pairing window;
 - daemon, CLI, systemd units, and udev rules.
 
-Not implemented yet: remote unlock, N-machine layout negotiation, local cursor
-hiding/edge pushback, and hotplug handling.
+Not implemented yet: N-machine layout negotiation, local cursor hiding/edge
+pushback, and hotplug handling. Opt-in post-login remote unlock is implemented
+but has not been validated against a real Plasma lock screen.
 
 Two daemons have been exercised on separate hosts over a LAN with mutual TLS.
 A virtual evdev source and the laptop's physical keyboard were grabbed on the
