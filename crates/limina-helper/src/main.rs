@@ -159,6 +159,18 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                     Request::Ping => {
                         reply(&out_tx, true, "limina-helper").await;
                     }
+                    Request::Warmup => {
+                        if injector.is_none() {
+                            match Injector::new() {
+                                Ok(new_injector) => injector = Some(new_injector),
+                                Err(err) => {
+                                    reply(&out_tx, false, format!("uinput failed: {err}")).await;
+                                    continue;
+                                }
+                            }
+                        }
+                        reply(&out_tx, true, "warm").await;
+                    }
                     Request::Grab => {
                         if let Some(mut old) = capture.take() {
                             old.stop();

@@ -333,7 +333,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let sink = if args.dry_run_input || args.role == RoleArg::Controlling {
         Sink::Dry(NoInput)
     } else if let Some(path) = args.helper_socket.as_ref() {
-        Sink::Helper(HelperClient::connect(path).await?)
+        let mut helper = HelperClient::connect(path).await?;
+        helper.warmup().await?;
+        Sink::Helper(helper)
     } else {
         Sink::Real(Injector::new()?)
     };

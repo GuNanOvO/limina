@@ -16,6 +16,7 @@ use tokio::task::JoinHandle;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Ping,
+    Warmup,
     Grab,
     Release,
     Apply { batch: InputBatch },
@@ -85,6 +86,10 @@ impl HelperClient {
 
     pub fn take_events(&mut self) -> Option<mpsc::Receiver<InputEvent>> {
         self.events.take()
+    }
+
+    pub async fn warmup(&mut self) -> io::Result<()> {
+        self.request(Request::Warmup).await.map(|_| ())
     }
 
     pub async fn grab(&mut self) -> io::Result<()> {
