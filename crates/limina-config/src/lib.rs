@@ -350,6 +350,7 @@ impl PeerStore {
     }
 
     fn upsert_locked(&mut self, record: PeerRecord) -> Result<(), ConfigError> {
+        let previous = self.peers.clone();
         if let Some(existing) = self
             .peers
             .iter_mut()
@@ -359,16 +360,24 @@ impl PeerStore {
         } else {
             self.peers.push(record);
         }
-        self.save()
+        if let Err(err) = self.save() {
+            self.peers = previous;
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn remove(&mut self, peer_id: PeerId) -> Result<bool, ConfigError> {
         let _lock = self.lock()?;
+        let previous = self.peers.clone();
         let before = self.peers.len();
         self.peers.retain(|peer| peer.peer_id != peer_id);
         let removed = self.peers.len() != before;
         if removed {
-            self.save()?;
+            if let Err(err) = self.save() {
+                self.peers = previous;
+                return Err(err);
+            }
         }
         Ok(removed)
     }

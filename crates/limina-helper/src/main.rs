@@ -40,7 +40,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     if let Some(parent) = args.socket.parent() {
         fs::create_dir_all(parent)?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o750))?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755))?;
     }
     let _ = fs::remove_file(&args.socket);
     let listener = UnixListener::bind(&args.socket)?;

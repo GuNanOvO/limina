@@ -630,7 +630,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if args.role == RoleArg::Controlled && args.allow_remote_unlock {
-        session.set_remote_unlock(true);
+        if session.common_caps().contains(Capabilities::REMOTE_UNLOCK) {
+            session.set_remote_unlock(true);
+        } else {
+            tracing::warn!("peer did not negotiate remote unlock; keeping it disabled");
+        }
     }
     if !args.insecure_loopback {
         let store = store.lock().expect("peer store mutex");
@@ -1131,21 +1135,13 @@ async fn handle_event(
             *enabled = false;
             let permit_result = permit.disable();
             let session_result = session.disable().await;
-            let effects = match (permit_result, session_result) {
-                (Ok(()), Ok(effects)) => {
-                    log_effects(&effects);
-                    effects
-                }
-                (Err(err), _) => {
-                    let _ = reply.send(Reply::ok(format!("permit disable failed: {err}"), None));
-                    return Vec::new();
-                }
-                (_, Err(err)) => {
-                    let _ = reply.send(Reply::ok(format!("session disable failed: {err}"), None));
-                    return Vec::new();
-                }
+            let effects = session_result.unwrap_or_default();
+            log_effects(&effects);
+            let message = match permit_result {
+                Ok(()) => "disabled".to_owned(),
+                Err(err) => format!("session released; permit disable failed: {err}"),
             };
-            let _ = reply.send(Reply::ok("disabled", None));
+            let _ = reply.send(Reply::ok(message, None));
             effects
         }
         Event::Edge { side, along, reply } => {
@@ -1483,6 +1479,13 @@ fn make_hello(
 }
 
 async fn query_lock() -> limina_core::LockState {
+    match tokio::time::timeout(Duration::from_secs(1), query_lock_inner()).await {
+        Ok(lock) => lock,
+        Err(_) => limina_core::LockState::Unknown,
+    }
+}
+
+async fn query_lock_inner() -> limina_core::LockState {
     let Ok(connection) = zbus::Connection::system().await else {
         return limina_core::LockState::Unknown;
     };
@@ -1496,6 +1499,10 @@ async fn query_lock() -> limina_core::LockState {
     else {
         return limina_core::LockState::Unknown;
     };
+    match proxy.get_property::<bool>("Active").await {
+        Ok(true) => {}
+        Ok(false) | Err(_) => return limina_core::LockState::Unknown,
+    }
     match proxy.get_property::<bool>("LockedHint").await {
         Ok(true) => limina_core::LockState::Locked,
         Ok(false) => limina_core::LockState::Unlocked,
