@@ -30,8 +30,10 @@ controller, forwarded, and delivered through the controlled helper's uinput
 device. The controlled virtual keyboard produced the expected `A` press/release
 and other physical key events. The installed KWin edge script also triggered a
 real handoff through the D-Bus bridge without a CLI edge command. The dedicated
-system-user deployment and its root-owned state are implemented, but the
-unprivileged installer path has not been run end-to-end in this workspace.
+system-user deployment was exercised in a privileged systemd container: the
+installer completed, the helper accepted the daemon's system cgroup/executable,
+and the grouped control socket authorized the desktop user. A real physical
+seat/logind session has not been validated yet.
 
 ## Architecture
 
@@ -110,6 +112,9 @@ explicit `--insecure-loopback` test is added to `LIMINAD_ARGS`.
 - The helper starts disarmed, owns all evdev/uinput access, and never decides
   focus. The daemon runs as a dedicated system user; desktop users only get
   the control socket group, not the helper socket or state directory.
+- The daemon and helper retain `CAP_SYS_PTRACE` solely to resolve
+  `/proc/<pid>/exe` for cross-uid client validation; the packaged system cgroup
+  is not writable by the desktop user.
 - `--insecure-loopback` is an explicit test-only escape hatch and requires a
   loopback address.
 
