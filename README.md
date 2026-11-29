@@ -22,9 +22,10 @@ Not implemented yet: remote unlock, tray/short-code UI, N-machine layout
 negotiation, local cursor hiding/edge pushback, and hotplug handling.
 
 Two daemons have been exercised on separate hosts over a LAN with mutual TLS.
-A virtual evdev source on the controller was grabbed, forwarded, and appeared as
-`a` on the controlled desktop. Physical-keyboard passthrough still needs an
-installed-helper test.
+A virtual evdev source and the laptop's physical keyboard were grabbed on the
+controller, forwarded, and delivered through the controlled helper's uinput
+device. The controlled virtual keyboard produced the expected `A` press/release
+and other physical key events.
 
 ## Architecture
 
