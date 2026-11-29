@@ -4,6 +4,15 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+TARGET_USER="${SUDO_USER:-$USER}"
+if [ "$TARGET_USER" = "root" ]; then
+    echo "Run this installer through sudo from the desktop user, not as root directly." >&2
+    exit 1
+fi
+TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+TARGET_UID="$(id -u "$TARGET_USER")"
+TARGET_GID="$(id -g "$TARGET_USER")"
+
 if [ ! -x target/release/liminad ] || [ ! -x target/release/limina ] \
     || [ ! -x target/release/limina-bridge ] || [ ! -x target/release/limina-helper ]; then
     CARGO="${CARGO:-$(command -v cargo 2>/dev/null || true)}"
@@ -13,7 +22,7 @@ fi
 
 sudo groupadd --system limina-helper 2>/dev/null || true
 sudo groupadd --system limina 2>/dev/null || true
-sudo usermod -aG limina "$USER"
+sudo usermod -aG limina "$TARGET_USER"
 
 sudo install -Dm755 target/release/liminad /usr/local/bin/liminad
 sudo install -Dm755 target/release/limina /usr/local/bin/limina
@@ -25,22 +34,35 @@ sudo install -Dm644 packaging/systemd/limina-helper.service /etc/systemd/system/
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=input --action=change
 
-install -Dm644 packaging/systemd/limina.service "$HOME/.config/systemd/user/limina.service"
-install -Dm644 packaging/systemd/limina-bridge.service "$HOME/.config/systemd/user/limina-bridge.service"
-install -d "$HOME/.local/share/kwin/scripts/limina-edge"
-cp -r assets/kwin/limina/. "$HOME/.local/share/kwin/scripts/limina-edge/"
+install -d -o "$TARGET_USER" -g "$TARGET_GID" "$TARGET_HOME/.config/systemd/user"
+install -d -o "$TARGET_USER" -g "$TARGET_GID" "$TARGET_HOME/.local/share/kwin/scripts/limina-edge"
+install -Dm644 -o "$TARGET_USER" -g "$TARGET_GID" packaging/systemd/limina.service "$TARGET_HOME/.config/systemd/user/limina.service"
+install -Dm644 -o "$TARGET_USER" -g "$TARGET_GID" packaging/systemd/limina-bridge.service "$TARGET_HOME/.config/systemd/user/limina-bridge.service"
+cp -r assets/kwin/limina/. "$TARGET_HOME/.local/share/kwin/scripts/limina-edge/"
+chown -R "$TARGET_USER:$TARGET_GID" "$TARGET_HOME/.local/share/kwin/scripts/limina-edge"
 
-if [ ! -f "$HOME/.config/limina/daemon.env" ]; then
-    install -Dm600 packaging/daemon.env.example "$HOME/.config/limina/daemon.env"
-    echo "Edit $HOME/.config/limina/daemon.env before starting limina.service"
+if [ ! -f "$TARGET_HOME/.config/limina/daemon.env" ]; then
+    install -d -o "$TARGET_USER" -g "$TARGET_GID" "$TARGET_HOME/.config/limina"
+    install -Dm600 -o "$TARGET_USER" -g "$TARGET_GID" packaging/daemon.env.example "$TARGET_HOME/.config/limina/daemon.env"
+    echo "Edit $TARGET_HOME/.config/limina/daemon.env before starting limina.service"
 fi
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now limina-helper
-systemctl --user daemon-reload
-systemctl --user enable --now limina-bridge
 
-kwriteconfig6 --file kwinrc --group Plugins --key limina-edgeEnabled true 2>/dev/null || true
-qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure 2>/dev/null || true
+cat <<EOF
 
-echo "Limina installed. Re-login for the limina group, then start limina.service."
+Limina system files installed for $TARGET_USER.
+
+Now log out and back in (required for the new 'limina' group), then run:
+
+  systemctl --user daemon-reload
+  systemctl --user enable --now limina-bridge
+  systemctl --user enable --now limina
+  kwriteconfig6 --file kwinrc --group Plugins --key limina-edgeEnabled true
+  qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure
+
+Check the helper:
+  systemctl status limina-helper
+  limina status
+EOF
