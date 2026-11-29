@@ -64,6 +64,10 @@ impl Capabilities {
     pub const fn intersection(self, other: Self) -> Self {
         Self(self.0 & other.0)
     }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
 }
 
 /// Input class advertised in the handshake.
@@ -92,6 +96,7 @@ pub struct Hello {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloAck {
     pub protocol_version: u16,
+    pub peer_id: PeerId,
     pub common_caps: Capabilities,
     pub epoch: u32,
 }
@@ -299,6 +304,7 @@ mod tests {
         round_trip(&Message::Hello(hello()));
         round_trip(&Message::HelloAck(HelloAck {
             protocol_version: PROTOCOL_VERSION,
+            peer_id: PeerId([2; 16]),
             common_caps: Capabilities::EDGE_SWITCH,
             epoch: 2,
         }));
