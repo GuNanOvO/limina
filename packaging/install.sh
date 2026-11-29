@@ -4,7 +4,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-cargo build --release -p liminad -p limina-cli -p limina-bridge -p limina-helper
+if [ ! -x target/release/liminad ] || [ ! -x target/release/limina ] \
+    || [ ! -x target/release/limina-bridge ] || [ ! -x target/release/limina-helper ]; then
+    CARGO="${CARGO:-$(command -v cargo 2>/dev/null || true)}"
+    CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
+    "$CARGO" build --release -p liminad -p limina-cli -p limina-bridge -p limina-helper
+fi
 
 sudo groupadd --system limina-helper 2>/dev/null || true
 sudo groupadd --system limina 2>/dev/null || true
