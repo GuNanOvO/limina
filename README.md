@@ -106,6 +106,13 @@ script. Re-login after adding your user to the `limina` group.
 - Remote unlock is opt-in (`--allow-remote-unlock`), still requires the per-boot
   enable permit, and only applies to a locked post-login session. Greeter, LUKS,
   and pre-login screens are out of scope.
+
+Current hardening limit: the daemon, TLS private key, and peer pins are still
+user-owned, while the helper trusts a packaged executable/cgroup. A same-UID
+compromise can therefore modify user configuration and drive the trusted
+daemon. Moving policy, keys, pins, and the enable/remote-unlock state into a
+root-owned helper/service is required before treating the helper as a boundary
+against the logged-in user.
 - Input sequences must increase; the receiver acknowledges the applied sequence.
 - Pairing is SPAKE2 with a transcript-bound HMAC confirmation and a single-use
   code. The peer's self-signed TLS certificate is pinned only after confirmation.
