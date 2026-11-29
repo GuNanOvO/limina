@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, Device, InputEvent as EvdevEvent, KeyCode, RelativeAxisCode};
@@ -170,9 +171,11 @@ impl LocalMonitor {
             streams.push(device.into_event_stream()?);
         }
         let sender = Arc::new(tokio::sync::Mutex::new(Some(activity)));
+        let active = Arc::new(AtomicUsize::new(streams.len()));
         let mut tasks = Vec::with_capacity(streams.len());
         for stream in streams {
             let sender = sender.clone();
+            let active = active.clone();
             tasks.push(tokio::spawn(async move {
                 let mut stream = stream;
                 while let Ok(event) = stream.next_event().await {
@@ -186,7 +189,9 @@ impl LocalMonitor {
                         break;
                     }
                 }
-                *sender.lock().await = None;
+                if active.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    *sender.lock().await = None;
+                }
             }));
         }
         if tasks.is_empty() {
@@ -231,9 +236,11 @@ impl Capture {
             streams.push(device.into_event_stream()?);
         }
         let sender = Arc::new(tokio::sync::Mutex::new(Some(events)));
+        let active = Arc::new(AtomicUsize::new(streams.len()));
         let mut tasks = Vec::with_capacity(streams.len());
         for stream in streams {
             let sender = sender.clone();
+            let active = active.clone();
             tasks.push(tokio::spawn(async move {
                 let mut stream = stream;
                 while let Ok(event) = stream.next_event().await {
@@ -247,7 +254,9 @@ impl Capture {
                         break;
                     }
                 }
-                *sender.lock().await = None;
+                if active.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    *sender.lock().await = None;
+                }
             }));
         }
         if tasks.is_empty() {
