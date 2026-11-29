@@ -1,70 +1,193 @@
-/// Which machine currently owns the keyboard and pointer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Focus {
-    Local,
-    Remote,
-}
+use limina_proto::{PeerId, Role};
 
-/// Whether a machine's session is locked.
+/// Whether the local session is locked. `Unknown` is the safe default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockState {
+    Unknown,
     Unlocked,
     Locked,
 }
 
-/// Focus and lock state for both ends of a Limina connection.
+/// Helper mode. Only `Held` may own the grab and forward input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionState {
-    pub focus: Focus,
-    pub local_lock: LockState,
-    pub remote_lock: LockState,
+pub enum Mode {
+    Waiting,
+    Disarmed,
+    Held,
+    SafeLocal,
 }
 
-impl Default for SessionState {
-    fn default() -> Self {
-        Self::new()
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaveReason {
+    Locked,
+    LockUnknown,
+    LinkLost,
+    UserRelease,
+    PeerReleased,
+}
+
+/// Side effects the caller must perform after a state transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transition {
+    Unchanged,
+    EnterHeld,
+    LeftHeld(LeaveReason),
+    SafeLocal(LeaveReason),
+    Disarmed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateError {
+    WrongRole,
+    NotHealthy,
+    AlreadyHeld,
+    EpochNotMonotonic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionState {
+    role: Role,
+    mode: Mode,
+    lock: LockState,
+    peer: Option<PeerId>,
+    epoch: u32,
 }
 
 impl SessionState {
-    pub const fn new() -> Self {
+    pub const fn new(role: Role) -> Self {
         Self {
-            focus: Focus::Local,
-            local_lock: LockState::Unlocked,
-            remote_lock: LockState::Unlocked,
+            role,
+            mode: Mode::Waiting,
+            lock: LockState::Unknown,
+            peer: None,
+            epoch: 0,
         }
     }
 
-    /// Input may be forwarded only while the local session is unlocked.
-    /// A locked remote session is intentional: forwarding input lets the user
-    /// type the remote lock-screen password.
+    pub const fn role(&self) -> Role {
+        self.role
+    }
+
+    pub const fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub const fn lock(&self) -> LockState {
+        self.lock
+    }
+
+    pub const fn peer(&self) -> Option<PeerId> {
+        self.peer
+    }
+
+    pub const fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    /// Only the controlling side, while held and locally unlocked, may forward.
     pub const fn can_forward_input(&self) -> bool {
-        matches!(self.local_lock, LockState::Unlocked)
+        matches!(self.role, Role::Controlling)
+            && matches!(self.mode, Mode::Held)
+            && matches!(self.lock, LockState::Unlocked)
     }
 
-    /// Edge switching is disabled only while the local session is locked.
-    /// The remote side may be locked: pointer polling still works there, so the
-    /// user can cross to the remote lock screen to type a password (remote
-    /// unlock), or cross back to the local machine.
-    pub const fn can_edge_switch(&self) -> bool {
-        matches!(self.local_lock, LockState::Unlocked)
+    /// Only the controlling side, while held and locally unlocked, may grab.
+    pub const fn can_grab(&self) -> bool {
+        self.can_forward_input()
     }
 
-    pub fn switch_to(&mut self, focus: Focus) {
-        if self.can_edge_switch() {
-            self.focus = focus;
+    /// Edge emission is possible when disarmed; the controlled side may emit a
+    /// handback even while locked, because polling still works there.
+    pub const fn can_emit_edge(&self) -> bool {
+        matches!(self.mode, Mode::Disarmed)
+    }
+
+    pub fn enable(&mut self) -> Result<Transition, StateError> {
+        if !matches!(self.mode, Mode::Waiting) {
+            return Ok(Transition::Unchanged);
+        }
+        if matches!(self.role, Role::Controlling) && !matches!(self.lock, LockState::Unlocked) {
+            return Err(StateError::NotHealthy);
+        }
+        self.mode = Mode::Disarmed;
+        Ok(Transition::Disarmed)
+    }
+
+    pub fn disable(&mut self) -> Transition {
+        let was_held = matches!(self.mode, Mode::Held);
+        self.mode = Mode::Waiting;
+        self.peer = None;
+        if was_held {
+            Transition::LeftHeld(LeaveReason::UserRelease)
+        } else {
+            Transition::Unchanged
         }
     }
 
-    pub fn set_local_lock(&mut self, state: LockState) {
-        self.local_lock = state;
-        if matches!(state, LockState::Locked) {
-            self.focus = Focus::Local;
+    /// Observe a lock/active transition. Any non-unlocked state on the
+    /// controlling side forces local safety and releases ownership.
+    pub fn observe_lock(&mut self, lock: LockState) -> Transition {
+        self.lock = lock;
+        if matches!(self.role, Role::Controlled) {
+            return Transition::Unchanged;
+        }
+        match lock {
+            LockState::Unlocked => {
+                if matches!(self.mode, Mode::SafeLocal) {
+                    self.mode = Mode::Disarmed;
+                    Transition::Disarmed
+                } else {
+                    Transition::Unchanged
+                }
+            }
+            LockState::Locked | LockState::Unknown => {
+                let reason = if matches!(lock, LockState::Locked) {
+                    LeaveReason::Locked
+                } else {
+                    LeaveReason::LockUnknown
+                };
+                let was_held = matches!(self.mode, Mode::Held);
+                self.mode = Mode::SafeLocal;
+                self.peer = None;
+                if was_held {
+                    Transition::LeftHeld(reason)
+                } else {
+                    Transition::SafeLocal(reason)
+                }
+            }
         }
     }
 
-    pub fn set_remote_lock(&mut self, state: LockState) {
-        self.remote_lock = state;
+    /// Accept a `FocusGranted`. Epochs must be strictly monotonic.
+    pub fn grant(&mut self, peer: PeerId, epoch: u32) -> Result<Transition, StateError> {
+        if !matches!(self.role, Role::Controlling) {
+            return Err(StateError::WrongRole);
+        }
+        if !matches!(self.lock, LockState::Unlocked) || !matches!(self.mode, Mode::Disarmed) {
+            return Err(StateError::NotHealthy);
+        }
+        if epoch <= self.epoch {
+            return Err(StateError::EpochNotMonotonic);
+        }
+        self.epoch = epoch;
+        self.peer = Some(peer);
+        self.mode = Mode::Held;
+        Ok(Transition::EnterHeld)
+    }
+
+    pub fn release(&mut self, reason: LeaveReason) -> Transition {
+        let was_held = matches!(self.mode, Mode::Held);
+        self.mode = Mode::Disarmed;
+        self.peer = None;
+        if was_held {
+            Transition::LeftHeld(reason)
+        } else {
+            Transition::Unchanged
+        }
+    }
+
+    pub fn peer_lost(&mut self) -> Transition {
+        self.release(LeaveReason::LinkLost)
     }
 }
 
@@ -72,31 +195,112 @@ impl SessionState {
 mod tests {
     use super::*;
 
-    #[test]
-    fn starts_local_and_unlocked() {
-        let state = SessionState::new();
-        assert_eq!(state.focus, Focus::Local);
-        assert!(state.can_forward_input());
-        assert!(state.can_edge_switch());
+    fn peer() -> PeerId {
+        PeerId([9; 16])
     }
 
     #[test]
-    fn local_lock_forces_focus_back() {
-        let mut state = SessionState::new();
-        state.switch_to(Focus::Remote);
-        state.set_local_lock(LockState::Locked);
-        assert_eq!(state.focus, Focus::Local);
+    fn new_state_is_fail_closed() {
+        let state = SessionState::new(Role::Controlling);
+        assert_eq!(state.mode(), Mode::Waiting);
+        assert_eq!(state.lock(), LockState::Unknown);
         assert!(!state.can_forward_input());
-        assert!(!state.can_edge_switch());
+        assert!(!state.can_grab());
+        assert!(!state.can_emit_edge());
     }
 
     #[test]
-    fn remote_lock_keeps_input_and_edge_switching() {
-        let mut state = SessionState::new();
-        state.set_remote_lock(LockState::Locked);
+    fn controlling_requires_unlocked_enable() {
+        let mut state = SessionState::new(Role::Controlling);
+        assert_eq!(state.enable(), Err(StateError::NotHealthy));
+        assert_eq!(
+            state.observe_lock(LockState::Unlocked),
+            Transition::Unchanged
+        );
+        assert_eq!(state.enable(), Ok(Transition::Disarmed));
+        assert!(state.can_emit_edge());
+    }
+
+    #[test]
+    fn grant_requires_disarmed_and_monotonic_epoch() {
+        let mut state = SessionState::new(Role::Controlling);
+        state.observe_lock(LockState::Unlocked);
+        state.enable().expect("enable");
+        assert_eq!(state.grant(peer(), 2), Ok(Transition::EnterHeld));
         assert!(state.can_forward_input());
-        assert!(state.can_edge_switch());
-        state.switch_to(Focus::Remote);
-        assert_eq!(state.focus, Focus::Remote);
+
+        assert_eq!(
+            state.release(LeaveReason::UserRelease),
+            Transition::LeftHeld(LeaveReason::UserRelease)
+        );
+        assert_eq!(state.grant(peer(), 2), Err(StateError::EpochNotMonotonic));
+        assert_eq!(state.grant(peer(), 3), Ok(Transition::EnterHeld));
+    }
+
+    #[test]
+    fn local_lock_releases_and_blocks_forwarding() {
+        let mut state = SessionState::new(Role::Controlling);
+        state.observe_lock(LockState::Unlocked);
+        state.enable().expect("enable");
+        state.grant(peer(), 1).expect("grant");
+        assert!(state.can_forward_input());
+
+        assert_eq!(
+            state.observe_lock(LockState::Locked),
+            Transition::LeftHeld(LeaveReason::Locked)
+        );
+        assert_eq!(state.mode(), Mode::SafeLocal);
+        assert!(!state.can_forward_input());
+        assert!(!state.can_grab());
+        assert!(!state.can_emit_edge());
+        assert_eq!(state.peer(), None);
+
+        assert_eq!(
+            state.observe_lock(LockState::Unlocked),
+            Transition::Disarmed
+        );
+        assert!(state.can_emit_edge());
+    }
+
+    #[test]
+    fn unknown_lock_is_safe_local() {
+        let mut state = SessionState::new(Role::Controlling);
+        state.observe_lock(LockState::Unlocked);
+        state.enable().expect("enable");
+        assert_eq!(
+            state.observe_lock(LockState::Unknown),
+            Transition::SafeLocal(LeaveReason::LockUnknown)
+        );
+        assert!(!state.can_forward_input());
+    }
+
+    #[test]
+    fn controlled_side_can_handback_even_locked_but_cannot_grab() {
+        let mut state = SessionState::new(Role::Controlled);
+        state.observe_lock(LockState::Locked);
+        assert_eq!(state.enable(), Ok(Transition::Disarmed));
+        assert!(state.can_emit_edge());
+        assert!(!state.can_forward_input());
+        assert_eq!(state.grant(peer(), 1), Err(StateError::WrongRole));
+        assert_eq!(
+            state.observe_lock(LockState::Unlocked),
+            Transition::Unchanged
+        );
+        assert!(state.can_emit_edge());
+    }
+
+    #[test]
+    fn peer_loss_releases() {
+        let mut state = SessionState::new(Role::Controlling);
+        state.observe_lock(LockState::Unlocked);
+        state.enable().expect("enable");
+        state.grant(peer(), 1).expect("grant");
+        assert_eq!(
+            state.peer_lost(),
+            Transition::LeftHeld(LeaveReason::LinkLost)
+        );
+        assert_eq!(state.mode(), Mode::Disarmed);
+        assert_eq!(state.peer(), None);
+        assert!(!state.can_forward_input());
     }
 }

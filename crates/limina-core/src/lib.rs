@@ -1,6 +1,6 @@
 //! Transport-agnostic state and errors for Limina.
-//! This crate intentionally has no platform or networking dependencies so that
-//! the focus/lock state machine can be tested in isolation.
+//! The state machine is deliberately conservative: unknown or unhealthy input
+//! never authorizes forwarding or grabbing.
 
 #![forbid(unsafe_code)]
 
@@ -8,4 +8,5 @@ pub mod error;
 pub mod state;
 
 pub use error::{Error, Result};
-pub use state::{Focus, LockState, SessionState};
+pub use limina_proto::{PeerId, Role};
+pub use state::{LeaveReason, LockState, Mode, SessionState, StateError, Transition};

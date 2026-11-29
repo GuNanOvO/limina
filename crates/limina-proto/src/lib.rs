@@ -1,24 +1,29 @@
-//! Versioned wire messages for Limina.
+//! Versioned wire messages and framing for Limina.
+//! The frame header is fixed at eight bytes so a peer can reject incompatible
+//! versions before decoding the version-dependent body. Message variants are
+//! append-only; never reorder or remove one.
 
 #![forbid(unsafe_code)]
+
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u16 = 1;
+pub const MAGIC: [u8; 2] = *b"LM";
+pub const HEADER_LEN: usize = 8;
+/// Hard limit for a single frame body.
+pub const MAX_FRAME: usize = 60 * 1024;
 
-/// Features a peer is willing to use.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Capabilities {
-    pub edge_switch: bool,
-    pub remote_unlock: bool,
-    pub clipboard: bool,
-}
+/// Stable identity of a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PeerId(pub [u8; 16]);
 
-/// First message exchanged after the transport is authenticated.
+/// Which side of the link this process is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Hello {
-    pub protocol_version: u16,
-    pub capabilities: Capabilities,
+pub enum Role {
+    Controlling,
+    Controlled,
 }
 
 /// Screen side on which the pointer left a machine.
@@ -30,38 +35,371 @@ pub enum Side {
     Bottom,
 }
 
-/// Application-level messages. Input events are added by the platform layer.
+/// Virtual-desktop bounds in logical pixels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bounds {
+    pub min_x: i32,
+    pub min_y: i32,
+    pub max_x: i32,
+    pub max_y: i32,
+}
+
+/// Capability bits. New bits are append-only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities(pub u32);
+
+impl Capabilities {
+    pub const EDGE_SWITCH: Self = Self(1 << 0);
+    pub const REMOTE_UNLOCK: Self = Self(1 << 1);
+    pub const CLIPBOARD: Self = Self(1 << 2);
+
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+}
+
+/// Input class advertised in the handshake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceClass {
+    Keyboard,
+    RelativePointer,
+    Tablet,
+    Touchpad,
+}
+
+/// First message after the transport is established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub protocol_version: u16,
+    pub role: Role,
+    pub peer_id: PeerId,
+    pub nonce: [u8; 16],
+    pub bounds: Bounds,
+    pub scale_milli: u16,
+    pub capabilities: Capabilities,
+    pub device_class: DeviceClass,
+}
+
+/// Handshake response; both sides must agree before any input flows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloAck {
+    pub protocol_version: u16,
+    pub common_caps: Capabilities,
+    pub epoch: u32,
+}
+
+/// A local edge crossing, sent to the peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeCrossed {
+    pub peer: PeerId,
+    pub side: Side,
+    /// Pointer position along the edge, normalized to 0..=1000.
+    pub along: u16,
+    pub epoch: u32,
+    pub seq: u32,
+}
+
+/// Request to hand input ownership to the peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeFocus {
+    pub peer: PeerId,
+    pub side: Side,
+    pub along: u16,
+    pub epoch: u32,
+    pub seq: u32,
+}
+
+/// Peer accepted the handoff and applied the entry warp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusGranted {
+    pub peer: PeerId,
+    pub epoch: u32,
+    pub applied_seq: u32,
+}
+
+/// Peer released ownership.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusReleased {
+    pub peer: PeerId,
+    pub epoch: u32,
+}
+
+/// Pressed keys/buttons at a handoff boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputState {
+    pub modifiers: u32,
+    pub buttons: u8,
+    pub keys: Vec<u16>,
+}
+
+/// Release every held key/button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyUpAll {
+    pub peer: PeerId,
+    pub epoch: u32,
+}
+
+/// Receiver acknowledges the highest applied input sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputApplied {
+    pub epoch: u32,
+    pub seq: u32,
+}
+
+/// Liveness message. Both directions send these regardless of traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heartbeat {
+    pub epoch: u32,
+    pub seq: u32,
+}
+
+/// Application-level messages. Append-only; do not reorder variants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
     Hello(Hello),
-    EdgeCrossed { side: Side },
-    Heartbeat(u64),
+    HelloAck(HelloAck),
+    EdgeCrossed(EdgeCrossed),
+    TakeFocus(TakeFocus),
+    FocusGranted(FocusGranted),
+    FocusReleased(FocusReleased),
+    InputState(InputState),
+    KeyUpAll(KeyUpAll),
+    InputApplied(InputApplied),
+    Heartbeat(Heartbeat),
+}
+
+#[derive(Debug)]
+pub enum FrameError {
+    Incomplete,
+    BadMagic,
+    VersionMismatch { expected: u16, got: u16 },
+    TooLarge,
+    Decode(postcard::Error),
+    TrailingBytes,
+}
+
+impl fmt::Display for FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Incomplete => write!(f, "incomplete frame"),
+            Self::BadMagic => write!(f, "bad frame magic"),
+            Self::VersionMismatch { expected, got } => {
+                write!(
+                    f,
+                    "protocol version mismatch: expected {expected}, got {got}"
+                )
+            }
+            Self::TooLarge => write!(f, "frame body too large"),
+            Self::Decode(err) => write!(f, "frame decode error: {err}"),
+            Self::TrailingBytes => write!(f, "trailing bytes after message"),
+        }
+    }
+}
+
+impl std::error::Error for FrameError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Decode(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+/// Encode one message with the fixed header.
+pub fn encode_frame(message: &Message) -> Result<Vec<u8>, FrameError> {
+    let body = postcard::to_allocvec(message).map_err(FrameError::Decode)?;
+    if body.len() > MAX_FRAME {
+        return Err(FrameError::TooLarge);
+    }
+    let mut out = Vec::with_capacity(HEADER_LEN + body.len());
+    out.extend_from_slice(&MAGIC);
+    out.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// Decode exactly one frame from `buf`; returns the message and bytes consumed.
+pub fn decode_frame(buf: &[u8]) -> Result<(Message, usize), FrameError> {
+    if buf.len() < HEADER_LEN {
+        return Err(FrameError::Incomplete);
+    }
+    if buf[0..2] != MAGIC {
+        return Err(FrameError::BadMagic);
+    }
+    let version = u16::from_be_bytes([buf[2], buf[3]]);
+    if version != PROTOCOL_VERSION {
+        return Err(FrameError::VersionMismatch {
+            expected: PROTOCOL_VERSION,
+            got: version,
+        });
+    }
+    let body_len = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    if body_len > MAX_FRAME {
+        return Err(FrameError::TooLarge);
+    }
+    let end = HEADER_LEN + body_len;
+    if buf.len() < end {
+        return Err(FrameError::Incomplete);
+    }
+    let (message, rest) =
+        postcard::take_from_bytes::<Message>(&buf[HEADER_LEN..end]).map_err(FrameError::Decode)?;
+    if !rest.is_empty() {
+        return Err(FrameError::TrailingBytes);
+    }
+    Ok((message, end))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn hello_round_trips() {
-        let hello = Hello {
+    fn hello() -> Hello {
+        Hello {
             protocol_version: PROTOCOL_VERSION,
-            capabilities: Capabilities {
-                edge_switch: true,
-                remote_unlock: true,
-                clipboard: false,
+            role: Role::Controlling,
+            peer_id: PeerId([7; 16]),
+            nonce: [3; 16],
+            bounds: Bounds {
+                min_x: 0,
+                min_y: 0,
+                max_x: 1066,
+                max_y: 1706,
             },
-        };
-        let encoded = postcard::to_allocvec(&hello).expect("encode");
-        let decoded: Hello = postcard::from_bytes(&encoded).expect("decode");
-        assert_eq!(hello, decoded);
+            scale_milli: 1500,
+            capabilities: Capabilities::EDGE_SWITCH,
+            device_class: DeviceClass::RelativePointer,
+        }
+    }
+
+    fn round_trip(message: &Message) {
+        let encoded = encode_frame(message).expect("encode");
+        let (decoded, consumed) = decode_frame(&encoded).expect("decode");
+        assert_eq!(&decoded, message);
+        assert_eq!(consumed, encoded.len());
     }
 
     #[test]
-    fn message_round_trips() {
-        let message = Message::EdgeCrossed { side: Side::Left };
-        let encoded = postcard::to_allocvec(&message).expect("encode");
-        let decoded: Message = postcard::from_bytes(&encoded).expect("decode");
-        assert_eq!(message, decoded);
+    fn hello_round_trips() {
+        round_trip(&Message::Hello(hello()));
+    }
+
+    #[test]
+    fn all_variants_round_trip() {
+        let peer = PeerId([1; 16]);
+        round_trip(&Message::Hello(hello()));
+        round_trip(&Message::HelloAck(HelloAck {
+            protocol_version: PROTOCOL_VERSION,
+            common_caps: Capabilities::EDGE_SWITCH,
+            epoch: 2,
+        }));
+        round_trip(&Message::EdgeCrossed(EdgeCrossed {
+            peer,
+            side: Side::Left,
+            along: 500,
+            epoch: 2,
+            seq: 3,
+        }));
+        round_trip(&Message::TakeFocus(TakeFocus {
+            peer,
+            side: Side::Right,
+            along: 250,
+            epoch: 2,
+            seq: 4,
+        }));
+        round_trip(&Message::FocusGranted(FocusGranted {
+            peer,
+            epoch: 2,
+            applied_seq: 4,
+        }));
+        round_trip(&Message::FocusReleased(FocusReleased { peer, epoch: 2 }));
+        round_trip(&Message::InputState(InputState {
+            modifiers: 0b101,
+            buttons: 1,
+            keys: vec![30, 31],
+        }));
+        round_trip(&Message::KeyUpAll(KeyUpAll { peer, epoch: 2 }));
+        round_trip(&Message::InputApplied(InputApplied { epoch: 2, seq: 9 }));
+        round_trip(&Message::Heartbeat(Heartbeat { epoch: 2, seq: 10 }));
+    }
+
+    #[test]
+    fn truncated_header_is_rejected() {
+        let encoded = encode_frame(&Message::Hello(hello())).expect("encode");
+        assert!(matches!(
+            decode_frame(&encoded[..HEADER_LEN - 1]),
+            Err(FrameError::Incomplete)
+        ));
+    }
+
+    #[test]
+    fn truncated_body_is_rejected() {
+        let encoded = encode_frame(&Message::Hello(hello())).expect("encode");
+        assert!(matches!(
+            decode_frame(&encoded[..encoded.len() - 1]),
+            Err(FrameError::Incomplete)
+        ));
+    }
+
+    #[test]
+    fn bad_magic_is_rejected() {
+        let mut encoded = encode_frame(&Message::Hello(hello())).expect("encode");
+        encoded[0] = b'X';
+        assert!(matches!(decode_frame(&encoded), Err(FrameError::BadMagic)));
+    }
+
+    #[test]
+    fn version_mismatch_is_rejected() {
+        let mut encoded = encode_frame(&Message::Hello(hello())).expect("encode");
+        encoded[2..4].copy_from_slice(&(PROTOCOL_VERSION + 1).to_be_bytes());
+        assert!(matches!(
+            decode_frame(&encoded),
+            Err(FrameError::VersionMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn oversized_body_is_rejected_before_allocation() {
+        let mut header = Vec::new();
+        header.extend_from_slice(&MAGIC);
+        header.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+        header.extend_from_slice(&0u16.to_be_bytes());
+        header.extend_from_slice(&(MAX_FRAME as u16 + 1).to_be_bytes());
+        assert!(matches!(decode_frame(&header), Err(FrameError::TooLarge)));
+    }
+
+    #[test]
+    fn trailing_bytes_are_rejected() {
+        let encoded =
+            encode_frame(&Message::Heartbeat(Heartbeat { epoch: 1, seq: 1 })).expect("encode");
+        let mut body = encoded[HEADER_LEN..].to_vec();
+        body.push(0xff);
+        let mut framed = encoded[..HEADER_LEN].to_vec();
+        framed[6..8].copy_from_slice(&(body.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&body);
+        assert!(matches!(
+            decode_frame(&framed),
+            Err(FrameError::TrailingBytes) | Err(FrameError::Decode(_))
+        ));
+    }
+
+    #[test]
+    fn trailing_bytes_after_frame_are_returned_as_unconsumed() {
+        let encoded =
+            encode_frame(&Message::Heartbeat(Heartbeat { epoch: 1, seq: 1 })).expect("encode");
+        let mut buf = encoded.clone();
+        buf.extend_from_slice(&[0, 1, 2]);
+        let (message, consumed) = decode_frame(&buf).expect("decode");
+        assert_eq!(message, Message::Heartbeat(Heartbeat { epoch: 1, seq: 1 }));
+        assert_eq!(consumed, encoded.len());
     }
 }

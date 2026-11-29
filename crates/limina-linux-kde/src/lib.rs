@@ -8,15 +8,7 @@
 #![forbid(unsafe_code)]
 
 use limina_core::Result;
-
-/// Axis-aligned bounds of the virtual desktop, in logical pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Bounds {
-    pub min_x: i32,
-    pub min_y: i32,
-    pub max_x: i32,
-    pub max_y: i32,
-}
+pub use limina_proto::Bounds;
 
 /// Source of the compositor cursor position.
 pub trait CursorSource {
