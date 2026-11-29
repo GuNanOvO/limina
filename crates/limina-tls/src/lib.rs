@@ -274,13 +274,14 @@ pub fn server_config(
         expected: pinned_clients.to_vec(),
         provider: provider.clone(),
     });
-    let config = ServerConfig::builder_with_provider(provider)
+    let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
         .with_single_cert(
             vec![CertificateDer::from(identity.cert.clone())],
             key(identity),
         )?;
+    config.send_tls13_tickets = 0;
     Ok(config)
 }
 
@@ -289,7 +290,7 @@ pub fn client_config(
     pinned_server: [u8; 32],
 ) -> Result<ClientConfig, TlsError> {
     let provider = provider();
-    let config = ClientConfig::builder_with_provider(provider.clone())
+    let mut config = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedServer {
@@ -300,6 +301,7 @@ pub fn client_config(
             vec![CertificateDer::from(identity.cert.clone())],
             key(identity),
         )?;
+    config.resumption = rustls::client::Resumption::disabled();
     Ok(config)
 }
 

@@ -629,6 +629,18 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         RoleArg::Controlled => Session::controlled(stream, hello, 1, sink).await?,
     };
 
+    if let Some(bound_uid) = store
+        .lock()
+        .expect("peer store mutex")
+        .get(session.peer())
+        .and_then(|record| record.uid)
+    {
+        if bound_uid != uid {
+            return Err(
+                format!("peer is pinned to uid {bound_uid}, daemon runs as uid {uid}").into(),
+            );
+        }
+    }
     if args.role == RoleArg::Controlled && args.allow_remote_unlock {
         if session.common_caps().contains(Capabilities::REMOTE_UNLOCK) {
             session.set_remote_unlock(true);
