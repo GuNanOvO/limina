@@ -25,7 +25,8 @@ Two daemons have been exercised on separate hosts over a LAN with mutual TLS.
 A virtual evdev source and the laptop's physical keyboard were grabbed on the
 controller, forwarded, and delivered through the controlled helper's uinput
 device. The controlled virtual keyboard produced the expected `A` press/release
-and other physical key events.
+and other physical key events. The installed KWin edge script also triggered a
+real handoff through the D-Bus bridge without a CLI edge command.
 
 ## Architecture
 
