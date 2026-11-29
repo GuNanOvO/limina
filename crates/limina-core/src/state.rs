@@ -15,6 +15,7 @@ pub enum Mode {
     Disarmed,
     HandoffOut,
     Held,
+    Receiving,
     SafeLocal,
 }
 
@@ -33,7 +34,9 @@ pub enum Transition {
     Unchanged,
     HandoffStarted,
     EnterHeld,
+    EnterReceiving,
     LeftHeld(LeaveReason),
+    LeftReceiving(LeaveReason),
     SafeLocal(LeaveReason),
     Disarmed,
 }
@@ -106,6 +109,13 @@ impl SessionState {
         self.can_forward_input()
     }
 
+    /// Only the controlled side, while receiving and unlocked, may inject.
+    pub const fn can_inject(&self) -> bool {
+        matches!(self.role, Role::Controlled)
+            && matches!(self.mode, Mode::Receiving)
+            && matches!(self.lock, LockState::Unlocked)
+    }
+
     /// Edge emission is possible when disarmed; the controlled side may emit a
     /// handback even while locked, because polling still works there.
     pub const fn can_emit_edge(&self) -> bool {
@@ -125,11 +135,14 @@ impl SessionState {
 
     pub fn disable(&mut self) -> Transition {
         let was_held = matches!(self.mode, Mode::Held);
+        let was_receiving = matches!(self.mode, Mode::Receiving);
         self.mode = Mode::Waiting;
         self.peer = None;
         self.pending_seq = None;
         if was_held {
             Transition::LeftHeld(LeaveReason::UserRelease)
+        } else if was_receiving {
+            Transition::LeftReceiving(LeaveReason::UserRelease)
         } else {
             Transition::Unchanged
         }
@@ -140,6 +153,17 @@ impl SessionState {
     pub fn observe_lock(&mut self, lock: LockState) -> Transition {
         self.lock = lock;
         if matches!(self.role, Role::Controlled) {
+            if matches!(self.mode, Mode::Receiving) && !matches!(lock, LockState::Unlocked) {
+                let reason = if matches!(lock, LockState::Locked) {
+                    LeaveReason::Locked
+                } else {
+                    LeaveReason::LockUnknown
+                };
+                self.mode = Mode::Disarmed;
+                self.peer = None;
+                self.pending_seq = None;
+                return Transition::LeftReceiving(reason);
+            }
             return Transition::Unchanged;
         }
         match lock {
@@ -214,13 +238,43 @@ impl SessionState {
         Ok(Transition::EnterHeld)
     }
 
+    /// Accept a `TakeFocus` on the controlled side. The session may only
+    /// receive while locally unlocked and disarmed.
+    pub fn accept_focus(
+        &mut self,
+        peer: PeerId,
+        epoch: u32,
+        applied_seq: u32,
+    ) -> Result<Transition, StateError> {
+        if !matches!(self.role, Role::Controlled) {
+            return Err(StateError::WrongRole);
+        }
+        if !matches!(self.lock, LockState::Unlocked) || !matches!(self.mode, Mode::Disarmed) {
+            return Err(StateError::NotHealthy);
+        }
+        if applied_seq == 0 {
+            return Err(StateError::InvalidSequence);
+        }
+        if epoch <= self.epoch {
+            return Err(StateError::EpochNotMonotonic);
+        }
+        self.epoch = epoch;
+        self.peer = Some(peer);
+        self.pending_seq = Some(applied_seq);
+        self.mode = Mode::Receiving;
+        Ok(Transition::EnterReceiving)
+    }
+
     pub fn release(&mut self, reason: LeaveReason) -> Transition {
         let was_held = matches!(self.mode, Mode::Held);
+        let was_receiving = matches!(self.mode, Mode::Receiving);
         self.mode = Mode::Disarmed;
         self.peer = None;
         self.pending_seq = None;
         if was_held {
             Transition::LeftHeld(reason)
+        } else if was_receiving {
+            Transition::LeftReceiving(reason)
         } else {
             Transition::Unchanged
         }
@@ -387,6 +441,66 @@ mod tests {
         assert_eq!(state.mode(), Mode::Waiting);
         assert_eq!(state.pending_seq(), None);
         assert_eq!(state.peer(), None);
+    }
+
+    #[test]
+    fn controlled_accepts_focus_only_when_unlocked_and_disarmed() {
+        let mut state = SessionState::new(Role::Controlled);
+        assert_eq!(
+            state.accept_focus(peer(), 1, 1),
+            Err(StateError::NotHealthy)
+        );
+        state.observe_lock(LockState::Unlocked);
+        state.enable().expect("enable");
+        assert_eq!(
+            state.accept_focus(peer(), 1, 0),
+            Err(StateError::InvalidSequence)
+        );
+        assert_eq!(
+            state.accept_focus(peer(), 0, 1),
+            Err(StateError::EpochNotMonotonic)
+        );
+        assert_eq!(
+            state.accept_focus(peer(), 1, 1),
+            Ok(Transition::EnterReceiving)
+        );
+        assert!(state.can_inject());
+        assert!(!state.can_forward_input());
+        assert!(!state.can_grab());
+        assert!(!state.can_emit_edge());
+        assert_eq!(state.pending_seq(), Some(1));
+
+        assert_eq!(
+            state.observe_lock(LockState::Locked),
+            Transition::LeftReceiving(LeaveReason::Locked)
+        );
+        assert_eq!(state.mode(), Mode::Disarmed);
+        assert!(!state.can_inject());
+        assert_eq!(state.peer(), None);
+        assert!(state.can_emit_edge());
+    }
+
+    #[test]
+    fn controlled_disable_and_peer_loss_release() {
+        let mut state = SessionState::new(Role::Controlled);
+        state.observe_lock(LockState::Unlocked);
+        state.enable().expect("enable");
+        state.accept_focus(peer(), 1, 1).expect("accept");
+        assert_eq!(
+            state.disable(),
+            Transition::LeftReceiving(LeaveReason::UserRelease)
+        );
+        assert_eq!(state.mode(), Mode::Waiting);
+
+        state.observe_lock(LockState::Unlocked);
+        state.enable().expect("enable");
+        state.accept_focus(peer(), 2, 2).expect("accept");
+        assert_eq!(
+            state.peer_lost(),
+            Transition::LeftReceiving(LeaveReason::LinkLost)
+        );
+        assert_eq!(state.mode(), Mode::Disarmed);
+        assert!(!state.can_inject());
     }
 
     #[test]
