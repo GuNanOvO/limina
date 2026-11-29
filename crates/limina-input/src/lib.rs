@@ -1,0 +1,382 @@
+//! Linux evdev capture and uinput injection.
+//! This crate is deliberately policy-free: the caller decides when a device
+//! may be grabbed and whether an event may be forwarded.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
+use std::io;
+use std::path::PathBuf;
+
+use evdev::uinput::VirtualDevice;
+use evdev::{AttributeSet, Device, InputEvent as EvdevEvent, KeyCode, RelativeAxisCode};
+use limina_proto::InputEvent as WireEvent;
+
+pub const EV_SYN: u16 = 0;
+pub const EV_KEY: u16 = 1;
+pub const EV_REL: u16 = 2;
+pub const SYN_REPORT: u16 = 0;
+
+const BTN_FIRST: u16 = 0x100;
+const BTN_LAST: u16 = 0x11f;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceClass {
+    Keyboard,
+    Pointer,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub path: PathBuf,
+    pub name: String,
+    pub class: DeviceClass,
+}
+
+/// Enumerate keyboard and pointer devices currently present.
+pub fn discover() -> io::Result<Vec<DeviceInfo>> {
+    let mut devices = Vec::new();
+    for (path, device) in evdev::enumerate() {
+        let class = classify(&device);
+        if class == DeviceClass::Other {
+            continue;
+        }
+        devices.push(DeviceInfo {
+            path,
+            name: device.name().unwrap_or("unknown").to_owned(),
+            class,
+        });
+    }
+    Ok(devices)
+}
+
+pub fn classify(device: &Device) -> DeviceClass {
+    let keys = device.supported_keys();
+    let has_keyboard =
+        keys.is_some_and(|keys| keys.contains(KeyCode::KEY_A) && keys.contains(KeyCode::KEY_SPACE));
+    if has_keyboard {
+        return DeviceClass::Keyboard;
+    }
+    let has_buttons = keys.is_some_and(|keys| keys.contains(KeyCode::BTN_LEFT));
+    let has_relative = device.supported_relative_axes().is_some_and(|axes| {
+        axes.contains(RelativeAxisCode::REL_X) && axes.contains(RelativeAxisCode::REL_Y)
+    });
+    if has_buttons || has_relative {
+        DeviceClass::Pointer
+    } else {
+        DeviceClass::Other
+    }
+}
+
+pub fn is_forwardable(event: &WireEvent) -> bool {
+    matches!(event.kind, EV_SYN | EV_KEY | EV_REL)
+}
+
+pub fn is_button(code: u16) -> bool {
+    (BTN_FIRST..=BTN_LAST).contains(&code)
+}
+
+pub fn to_wire(event: &EvdevEvent) -> WireEvent {
+    WireEvent {
+        kind: event.event_type().0,
+        code: event.code(),
+        value: event.value(),
+    }
+}
+
+pub fn from_wire(event: &WireEvent) -> EvdevEvent {
+    EvdevEvent::new(event.kind, event.code, event.value)
+}
+
+pub struct GrabbedDevice {
+    info: DeviceInfo,
+    device: Device,
+    grabbed: bool,
+}
+
+impl GrabbedDevice {
+    pub fn open(info: DeviceInfo) -> io::Result<Self> {
+        let device = Device::open(&info.path)?;
+        Ok(Self {
+            info,
+            device,
+            grabbed: false,
+        })
+    }
+
+    pub fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    pub fn grab(&mut self) -> io::Result<()> {
+        if !self.grabbed {
+            self.device.grab()?;
+            self.grabbed = true;
+        }
+        Ok(())
+    }
+
+    pub fn ungrab(&mut self) {
+        if self.grabbed {
+            let _ = self.device.ungrab();
+            self.grabbed = false;
+        }
+    }
+
+    pub fn is_grabbed(&self) -> bool {
+        self.grabbed
+    }
+
+    /// Block until a frame is available, returning only forwardable events.
+    pub fn fetch(&mut self) -> io::Result<Vec<WireEvent>> {
+        let events: Vec<WireEvent> = self
+            .device
+            .fetch_events()?
+            .map(|event| to_wire(&event))
+            .filter(is_forwardable)
+            .collect();
+        Ok(events)
+    }
+}
+
+impl Drop for GrabbedDevice {
+    fn drop(&mut self) {
+        self.ungrab();
+    }
+}
+
+/// Tracks keys and buttons currently pressed on the injected side.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HeldInput {
+    keys: BTreeSet<u16>,
+    buttons: BTreeSet<u16>,
+}
+
+impl HeldInput {
+    pub fn observe(&mut self, event: &WireEvent) {
+        if event.kind != EV_KEY {
+            return;
+        }
+        let set = if is_button(event.code) {
+            &mut self.buttons
+        } else {
+            &mut self.keys
+        };
+        if event.value == 0 {
+            set.remove(&event.code);
+        } else {
+            set.insert(event.code);
+        }
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = u16> + '_ {
+        self.keys.iter().copied()
+    }
+
+    pub fn buttons(&self) -> impl Iterator<Item = u16> + '_ {
+        self.buttons.iter().copied()
+    }
+
+    pub fn release_events(&self) -> Vec<WireEvent> {
+        let mut events = Vec::with_capacity(self.keys.len() + self.buttons.len() + 1);
+        for code in self.keys.iter().copied() {
+            events.push(WireEvent {
+                kind: EV_KEY,
+                code,
+                value: 0,
+            });
+        }
+        for code in self.buttons.iter().copied() {
+            events.push(WireEvent {
+                kind: EV_KEY,
+                code,
+                value: 0,
+            });
+        }
+        events.push(WireEvent {
+            kind: EV_SYN,
+            code: SYN_REPORT,
+            value: 0,
+        });
+        events
+    }
+}
+
+/// Owns the virtual keyboard and pointer used for remote input.
+pub struct Injector {
+    keyboard: VirtualDevice,
+    pointer: VirtualDevice,
+    held: HeldInput,
+}
+
+impl Injector {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            keyboard: build_keyboard()?,
+            pointer: build_pointer()?,
+            held: HeldInput::default(),
+        })
+    }
+
+    pub fn held(&self) -> &HeldInput {
+        &self.held
+    }
+
+    /// Apply a wire batch. Unsupported event types are dropped rather than
+    /// guessed at; the caller must reject them at the protocol boundary.
+    pub fn apply(&mut self, events: &[WireEvent]) -> io::Result<()> {
+        let mut keyboard = Vec::new();
+        let mut pointer = Vec::new();
+        for event in events {
+            match event.kind {
+                EV_KEY if is_button(event.code) => pointer.push(from_wire(event)),
+                EV_KEY | EV_REL => keyboard_or_pointer(event, &mut keyboard, &mut pointer),
+                EV_SYN => {
+                    flush(&mut self.keyboard, &mut keyboard)?;
+                    flush(&mut self.pointer, &mut pointer)?;
+                }
+                _ => {}
+            }
+        }
+        flush(&mut self.keyboard, &mut keyboard)?;
+        flush(&mut self.pointer, &mut pointer)?;
+        for event in events {
+            self.held.observe(event);
+        }
+        Ok(())
+    }
+
+    /// Release everything this process may have pressed.
+    pub fn release_all(&mut self) -> io::Result<()> {
+        let events = self.held.release_events();
+        self.apply(&events)
+    }
+}
+
+impl Drop for Injector {
+    fn drop(&mut self) {
+        let _ = self.release_all();
+    }
+}
+
+fn keyboard_or_pointer(
+    event: &WireEvent,
+    keyboard: &mut Vec<EvdevEvent>,
+    pointer: &mut Vec<EvdevEvent>,
+) {
+    if event.kind == EV_REL {
+        pointer.push(from_wire(event));
+    } else {
+        keyboard.push(from_wire(event));
+    }
+}
+
+fn flush(device: &mut VirtualDevice, events: &mut Vec<EvdevEvent>) -> io::Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    events.push(EvdevEvent::new(EV_SYN, SYN_REPORT, 0));
+    device.emit(events)?;
+    events.clear();
+    Ok(())
+}
+
+fn build_keyboard() -> io::Result<VirtualDevice> {
+    let keys: AttributeSet<KeyCode> = (1..=255).map(KeyCode::new).collect();
+    VirtualDevice::builder()?
+        .name("Limina virtual keyboard")
+        .with_keys(&keys)?
+        .build()
+}
+
+fn build_pointer() -> io::Result<VirtualDevice> {
+    let keys: AttributeSet<KeyCode> = (BTN_FIRST..=BTN_LAST).map(KeyCode::new).collect();
+    let axes: AttributeSet<RelativeAxisCode> = (0..=0x0f).map(RelativeAxisCode).collect();
+    VirtualDevice::builder()?
+        .name("Limina virtual pointer")
+        .with_keys(&keys)?
+        .with_relative_axes(&axes)?
+        .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(kind: u16, code: u16, value: i32) -> WireEvent {
+        WireEvent { kind, code, value }
+    }
+
+    #[test]
+    fn wire_conversion_preserves_fields() {
+        let original = EvdevEvent::new(EV_KEY, KeyCode::KEY_A.0, 1);
+        let wire = to_wire(&original);
+        assert_eq!(wire, event(EV_KEY, KeyCode::KEY_A.0, 1));
+        assert_eq!(from_wire(&wire), original);
+    }
+
+    #[test]
+    fn only_sync_key_and_relative_events_are_forwarded() {
+        assert!(is_forwardable(&event(EV_SYN, SYN_REPORT, 0)));
+        assert!(is_forwardable(&event(EV_KEY, KeyCode::KEY_A.0, 1)));
+        assert!(is_forwardable(&event(EV_REL, RelativeAxisCode::REL_X.0, 5)));
+        assert!(!is_forwardable(&event(3, 0, 0)));
+        assert!(!is_forwardable(&event(4, 4, 0)));
+    }
+
+    #[test]
+    fn buttons_are_distinguished_from_keys() {
+        assert!(is_button(KeyCode::BTN_LEFT.0));
+        assert!(is_button(KeyCode::BTN_SIDE.0));
+        assert!(!is_button(KeyCode::KEY_A.0));
+        assert!(!is_button(KeyCode::KEY_ESC.0));
+    }
+
+    #[test]
+    fn held_input_tracks_press_and_release() {
+        let mut held = HeldInput::default();
+        held.observe(&event(EV_KEY, KeyCode::KEY_A.0, 1));
+        held.observe(&event(EV_KEY, KeyCode::BTN_LEFT.0, 1));
+        held.observe(&event(EV_KEY, KeyCode::KEY_B.0, 1));
+        held.observe(&event(EV_KEY, KeyCode::KEY_A.0, 0));
+        assert_eq!(held.keys().collect::<Vec<_>>(), vec![KeyCode::KEY_B.0]);
+        assert_eq!(
+            held.buttons().collect::<Vec<_>>(),
+            vec![KeyCode::BTN_LEFT.0]
+        );
+
+        let releases = held.release_events();
+        assert!(releases.iter().any(|event| {
+            event.kind == EV_KEY && event.code == KeyCode::KEY_B.0 && event.value == 0
+        }));
+        assert!(releases.iter().any(|event| {
+            event.kind == EV_KEY && event.code == KeyCode::BTN_LEFT.0 && event.value == 0
+        }));
+        assert_eq!(releases.last(), Some(&event(EV_SYN, SYN_REPORT, 0)));
+    }
+
+    #[test]
+    fn held_input_ignores_non_key_events_and_repeat_remains_held() {
+        let mut held = HeldInput::default();
+        held.observe(&event(EV_REL, RelativeAxisCode::REL_X.0, 4));
+        held.observe(&event(EV_KEY, KeyCode::KEY_A.0, 2));
+        assert_eq!(held.keys().collect::<Vec<_>>(), vec![KeyCode::KEY_A.0]);
+        assert!(held.buttons().next().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires /dev/uinput and input-group access"]
+    fn uinput_injection_smoke() {
+        let mut injector = Injector::new().expect("open uinput");
+        injector
+            .apply(&[
+                event(EV_KEY, KeyCode::KEY_A.0, 1),
+                event(EV_SYN, SYN_REPORT, 0),
+                event(EV_KEY, KeyCode::KEY_A.0, 0),
+                event(EV_SYN, SYN_REPORT, 0),
+            ])
+            .expect("inject");
+        injector.release_all().expect("release");
+    }
+}
