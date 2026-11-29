@@ -1,0 +1,317 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use limina_ipc::{Command, PairingInfo, Reply, Status};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Status,
+    Pairing,
+}
+
+#[derive(Debug, Clone)]
+pub struct Model {
+    pub visible: bool,
+    pub view: View,
+    pub status: Status,
+    pub pairing: Option<PairingInfo>,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub address: String,
+    pub code: String,
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            view: View::Status,
+            status: Status::default(),
+            pairing: None,
+            busy: false,
+            error: None,
+            notice: None,
+            address: String::new(),
+            code: String::new(),
+        }
+    }
+}
+
+impl Model {
+    pub fn controlled(&self) -> bool {
+        self.status.role == "controlled"
+    }
+
+    pub fn mode_line(&self) -> String {
+        if self.status.role.is_empty() {
+            "Waiting for daemon".to_owned()
+        } else {
+            format!("{} · {}", self.status.role, self.status.mode)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Action {
+    Show,
+    Hide,
+    Pair,
+    Enable,
+    Disable,
+    Release,
+    Cancel,
+    Submit { address: String, code: String },
+    Quit,
+}
+
+pub fn grouped_code(code: &str) -> String {
+    if code.len() == 8 {
+        format!("{} {}", &code[..4], &code[4..])
+    } else {
+        code.to_owned()
+    }
+}
+
+pub fn peer_short(peer: Option<&str>) -> String {
+    match peer {
+        Some(peer) if peer.len() > 8 => format!("{}…", &peer[..8]),
+        Some(peer) => peer.to_owned(),
+        None => "none".to_owned(),
+    }
+}
+
+async fn control(socket: &Path, command: &Command) -> Result<Reply, String> {
+    let mut stream = UnixStream::connect(socket)
+        .await
+        .map_err(|err| format!("daemon unavailable: {err}"))?;
+    let mut line = serde_json::to_vec(command).map_err(|err| err.to_string())?;
+    line.push(b'\n');
+    stream
+        .write_all(&line)
+        .await
+        .map_err(|err| format!("control write failed: {err}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut reply = String::new();
+    reader
+        .read_line(&mut reply)
+        .await
+        .map_err(|err| format!("control read failed: {err}"))?;
+    serde_json::from_str(reply.trim()).map_err(|err| format!("invalid daemon reply: {err}"))
+}
+
+fn apply_reply(model: &Arc<Mutex<Model>>, reply: Reply) {
+    if let Ok(mut model) = model.lock() {
+        if let Some(status) = reply.status {
+            model.status = status;
+        }
+        model.busy = false;
+        if reply.ok {
+            model.error = None;
+            model.notice = Some(reply.message);
+        } else {
+            model.error = Some(reply.message);
+        }
+    }
+}
+
+fn set_visible(model: &Arc<Mutex<Model>>, visible: bool) {
+    if let Ok(mut model) = model.lock() {
+        model.visible = visible;
+    }
+}
+
+async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
+    if let Ok(reply) = control(socket, &Command::Status).await {
+        if let Ok(mut model) = model.lock() {
+            if let Some(status) = reply.status {
+                model.status = status;
+            }
+            let pairing = model.status.pairing.clone();
+            if pairing.is_none() && model.pairing.is_some() && model.view == View::Pairing {
+                model.notice = Some("device paired".to_owned());
+                model.view = View::Status;
+            }
+            model.pairing = pairing;
+        }
+    }
+}
+
+async fn show_pair(socket: &Path, model: &Arc<Mutex<Model>>) {
+    refresh(socket, model).await;
+    let controlled = model.lock().map(|m| m.controlled()).unwrap_or(false);
+    if let Ok(mut model) = model.lock() {
+        model.visible = true;
+        model.view = View::Pairing;
+        model.error = None;
+    }
+    if !controlled {
+        return;
+    }
+    let already_pairing = model
+        .lock()
+        .map(|model| model.pairing.is_some())
+        .unwrap_or(false);
+    if already_pairing {
+        return;
+    }
+    if let Ok(mut model) = model.lock() {
+        model.busy = true;
+    }
+    let reply = control(socket, &Command::PairStart { listen: None }).await;
+    match reply {
+        Ok(reply) => {
+            apply_reply(model, reply);
+            if let Ok(mut model) = model.lock() {
+                model.notice = None;
+            }
+        }
+        Err(err) => {
+            if let Ok(mut model) = model.lock() {
+                model.busy = false;
+                model.error = Some(err);
+            }
+        }
+    }
+}
+
+async fn cancel(socket: &Path, model: &Arc<Mutex<Model>>) {
+    let controlled = model.lock().map(|m| m.controlled()).unwrap_or(false);
+    if controlled {
+        if let Ok(reply) = control(socket, &Command::PairCancel).await {
+            if let Ok(mut model) = model.lock() {
+                model.pairing = None;
+                model.notice = Some(reply.message);
+            }
+        }
+    }
+    if let Ok(mut model) = model.lock() {
+        model.view = View::Status;
+        model.visible = false;
+        model.error = None;
+    }
+}
+
+fn wake(repaint: &Arc<Mutex<Option<eframe::egui::Context>>>, visible: bool) {
+    if let Ok(ctx) = repaint.lock() {
+        if let Some(ctx) = ctx.as_ref() {
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(visible));
+            if visible {
+                ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
+pub async fn worker(
+    socket: PathBuf,
+    model: Arc<Mutex<Model>>,
+    mut actions: UnboundedReceiver<Action>,
+    repaint: Arc<Mutex<Option<eframe::egui::Context>>>,
+) {
+    let mut tick = tokio::time::interval(Duration::from_millis(900));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            action = actions.recv() => {
+                let Some(action) = action else { break; };
+                match action {
+                    Action::Show => {
+                        refresh(&socket, &model).await;
+                        if let Ok(mut model) = model.lock() {
+                            model.visible = true;
+                            model.view = View::Status;
+                            model.error = None;
+                        }
+                    }
+                    Action::Hide => set_visible(&model, false),
+                    Action::Pair => show_pair(&socket, &model).await,
+                    Action::Enable => {
+                        if let Ok(reply) = control(&socket, &Command::Enable).await {
+                            apply_reply(&model, reply);
+                        }
+                    }
+                    Action::Disable | Action::Release => {
+                        if let Ok(reply) = control(&socket, &Command::Disable).await {
+                            apply_reply(&model, reply);
+                        }
+                    }
+                    Action::Cancel => cancel(&socket, &model).await,
+                    Action::Submit { address, code } => {
+                        if let Ok(mut model) = model.lock() {
+                            model.busy = true;
+                            model.error = None;
+                        }
+                        let reply = control(
+                            &socket,
+                            &Command::PairConnect {
+                                connect: address,
+                                code,
+                                name: None,
+                            },
+                        )
+                        .await;
+                        match reply {
+                            Ok(reply) => {
+                                let ok = reply.ok;
+                                apply_reply(&model, reply);
+                                if ok {
+                                    if let Ok(mut model) = model.lock() {
+                                        model.view = View::Status;
+                                        model.code.clear();
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                if let Ok(mut model) = model.lock() {
+                                    model.busy = false;
+                                    model.error = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    Action::Quit => std::process::exit(0),
+                }
+                wake(&repaint, model.lock().map(|model| model.visible).unwrap_or(false));
+            }
+            _ = tick.tick() => {
+                refresh(&socket, &model).await;
+                if let Ok(ctx) = repaint.lock() {
+                    if let Some(ctx) = ctx.as_ref() {
+                        ctx.request_repaint_after(Duration::from_millis(900));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_is_grouped_for_display() {
+        assert_eq!(grouped_code("12345678"), "1234 5678");
+        assert_eq!(grouped_code("123"), "123");
+    }
+
+    #[test]
+    fn peer_is_shortened() {
+        assert_eq!(peer_short(Some("0123456789abcdef")), "01234567…");
+        assert_eq!(peer_short(None), "none");
+    }
+
+    #[test]
+    fn default_model_is_hidden_status() {
+        let model = Model::default();
+        assert!(!model.visible);
+        assert_eq!(model.view, View::Status);
+        assert!(!model.controlled());
+    }
+}

@@ -24,8 +24,14 @@ systemctl --user start limina
 liminad --pair --role controlled --pair-listen 0.0.0.0:7382
 # On the controller:
 limina pair --connect <controlled-ip>:7382 --code <code>
-limina enable
 limina status
+```
+
+The `limina-agent` user unit owns the tray and short-code pairing window.
+Enable it after login:
+
+```bash
+systemctl --user enable --now limina-agent
 ```
 
 Pairing uses SPAKE2 over plaintext and pins the peer's self-signed TLS

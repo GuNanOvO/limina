@@ -21,6 +21,20 @@ pub enum Command {
         width: i32,
         height: i32,
     },
+    /// Controlled side: generate a one-time code and wait for one controller.
+    PairStart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        listen: Option<String>,
+    },
+    /// Controller side: connect to a peer's pairing listener and enter its code.
+    PairConnect {
+        connect: String,
+        code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Cancel a pending controlled-side pairing listener.
+    PairCancel,
 }
 
 impl Command {
@@ -100,6 +114,15 @@ pub struct Status {
     pub epoch: u32,
     pub enabled: bool,
     pub connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<PairingInfo>,
+}
+
+/// A pending controlled-side pairing listener.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingInfo {
+    pub code: String,
+    pub address: String,
 }
 
 #[cfg(test)]
@@ -136,6 +159,26 @@ mod tests {
     }
 
     #[test]
+    fn pairing_commands_round_trip() {
+        for command in [
+            Command::PairStart {
+                listen: Some("0.0.0.0:7382".to_owned()),
+            },
+            Command::PairStart { listen: None },
+            Command::PairConnect {
+                connect: "peer.example:7382".to_owned(),
+                code: "12345678".to_owned(),
+                name: Some("laptop".to_owned()),
+            },
+            Command::PairCancel,
+        ] {
+            let json = serde_json::to_string(&command).expect("encode");
+            let decoded: Command = serde_json::from_str(&json).expect("decode");
+            assert_eq!(decoded, command);
+        }
+    }
+
+    #[test]
     fn status_round_trips() {
         let reply = Reply::ok(
             "running",
@@ -147,6 +190,10 @@ mod tests {
                 epoch: 3,
                 enabled: true,
                 connected: true,
+                pairing: Some(PairingInfo {
+                    code: "12345678".to_owned(),
+                    address: "127.0.0.1:7382".to_owned(),
+                }),
             }),
         );
         let json = serde_json::to_string(&reply).expect("encode");

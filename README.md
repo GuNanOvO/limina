@@ -16,10 +16,11 @@ This repository implements the core of a two-machine system:
 - mutual TLS with explicitly pinned self-signed certificates;
 - a KWin edge script and D-Bus bridge;
 - a privileged evdev/uinput helper;
+- a tray agent with a short-code pairing window;
 - daemon, CLI, systemd units, and udev rules.
 
-Not implemented yet: remote unlock, tray/short-code UI, N-machine layout
-negotiation, local cursor hiding/edge pushback, and hotplug handling.
+Not implemented yet: remote unlock, N-machine layout negotiation, local cursor
+hiding/edge pushback, and hotplug handling.
 
 Two daemons have been exercised on separate hosts over a LAN with mutual TLS.
 A virtual evdev source and the laptop's physical keyboard were grabbed on the
@@ -41,6 +42,7 @@ real handoff through the D-Bus bridge without a CLI edge command.
 | `limina-config` | Identity, TLS certificate, pinned peers, per-boot permit |
 | `limina-input` | evdev capture and uinput injection |
 | `limina-helper` | Root service that owns input devices and the helper socket |
+| `limina-agent` | Tray controls and short-code pairing window |
 | `limina-ipc` | JSON-line control protocol |
 | `limina-bridge` | KWin D-Bus edge bridge |
 | `limina-cli` | `limina` CLI |
@@ -77,10 +79,11 @@ liminad --role controlling --connect <controlled-ip>:7381 \
   --helper-socket /run/limina/helper.sock
 ```
 
-Then enable input for this boot and inspect status:
+After login, the `limina-agent` tray icon opens a status window. Use
+**Pair device…** to show the controlled-side code or enter the code on the
+controller. The CLI remains available:
 
 ```bash
-limina enable
 limina status
 limina edge right 500   # synthetic edge hint; KWin normally sends this
 ```

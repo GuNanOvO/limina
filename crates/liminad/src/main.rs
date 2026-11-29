@@ -6,6 +6,7 @@ use std::fmt;
 use std::fs;
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -17,9 +18,9 @@ use clap::{Parser, ValueEnum};
 use limina_config::{BootPermit, ConfigError, Identity, Paths, PeerRecord, PeerStore, boot_id};
 use limina_helper::HelperClient;
 use limina_input::{Capture, EV_SYN, Injector, SYN_REPORT, discover};
-use limina_ipc::{Command, Reply, Status};
+use limina_ipc::{Command, PairingInfo, Reply, Status};
 use limina_net::read_frame;
-use limina_pair::{PairingCode, pair_controlled};
+use limina_pair::{PairingCode, pair_controlled, pair_controller};
 use limina_proto::{
     Bounds, Capabilities, DeviceClass, Hello, InputEvent, PROTOCOL_VERSION, PeerId, Role, Side,
 };
@@ -187,6 +188,168 @@ impl AsyncWrite for PeerStream {
     }
 }
 
+#[derive(Clone)]
+struct PairingService {
+    role: RoleArg,
+    default_listen: String,
+    identity: Arc<Identity>,
+    store: Arc<Mutex<PeerStore>>,
+    status: Arc<Mutex<Status>>,
+    uid: u32,
+    task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+impl PairingService {
+    fn new(
+        role: RoleArg,
+        default_listen: String,
+        identity: Arc<Identity>,
+        store: Arc<Mutex<PeerStore>>,
+        status: Arc<Mutex<Status>>,
+        uid: u32,
+    ) -> Self {
+        Self {
+            role,
+            default_listen,
+            identity,
+            store,
+            status,
+            uid,
+            task: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    async fn start(&self, listen: Option<&str>) -> Reply {
+        if self.role != RoleArg::Controlled {
+            return Reply::error("only the controlled side can display a pairing code");
+        }
+        self.cancel();
+        let address_text = listen.unwrap_or(&self.default_listen);
+        let address: SocketAddr = match address_text.parse() {
+            Ok(address) => address,
+            Err(err) => return Reply::error(format!("invalid pairing address: {err}")),
+        };
+        let listener = match TcpListener::bind(address).await {
+            Ok(listener) => listener,
+            Err(err) => return Reply::error(format!("pairing listen failed: {err}")),
+        };
+        let actual = match listener.local_addr() {
+            Ok(address) => address,
+            Err(err) => return Reply::error(format!("pairing address failed: {err}")),
+        };
+        let code = match PairingCode::generate() {
+            Ok(code) => code,
+            Err(err) => return Reply::error(format!("pairing code failed: {err}")),
+        };
+        let info = PairingInfo {
+            code: code.to_string(),
+            address: actual.to_string(),
+        };
+        if let Ok(mut status) = self.status.lock() {
+            status.pairing = Some(info.clone());
+        }
+        let identity = self.identity.clone();
+        let store = self.store.clone();
+        let status = self.status.clone();
+        let uid = self.uid;
+        let code_display = code.to_string();
+        let task = tokio::spawn(async move {
+            let accepted = tokio::time::timeout(Duration::from_secs(120), listener.accept()).await;
+            let result = match accepted {
+                Ok(Ok((mut stream, _peer))) => {
+                    let cert = identity.tls().cert_der().to_vec();
+                    match pair_controlled(&mut stream, &code, identity.peer_id(), cert).await {
+                        Ok(paired) => {
+                            let record = PeerRecord::new_with_cert(
+                                paired.peer_id,
+                                "paired",
+                                Some(uid),
+                                Some(paired.cert),
+                            );
+                            match record {
+                                Ok(record) => {
+                                    let mut store = store.lock().expect("peer store mutex");
+                                    match store.upsert(record) {
+                                        Ok(()) => Ok(paired.peer_id),
+                                        Err(err) => Err(err.to_string()),
+                                    }
+                                }
+                                Err(err) => Err(err.to_string()),
+                            }
+                        }
+                        Err(err) => Err(err.to_string()),
+                    }
+                }
+                Ok(Err(err)) => Err(format!("pairing accept failed: {err}")),
+                Err(_) => Err("pairing code expired".to_owned()),
+            };
+            match result {
+                Ok(peer) => tracing::info!(peer = %hex(&peer.0), "pairing completed"),
+                Err(err) => tracing::warn!(%err, "pairing failed"),
+            }
+            if let Ok(mut status) = status.lock() {
+                status.pairing = None;
+            }
+        });
+        if let Ok(mut slot) = self.task.lock() {
+            *slot = Some(task);
+        }
+        Reply::ok(format!("pairing code {code_display}"), self.snapshot())
+    }
+
+    async fn connect(&self, address: &str, code: &str, name: Option<&str>) -> Reply {
+        if self.role != RoleArg::Controlling {
+            return Reply::error("only the controlling side can enter a pairing code");
+        }
+        let code = match PairingCode::new(code) {
+            Ok(code) => code,
+            Err(err) => return Reply::error(err.to_string()),
+        };
+        let mut stream = match TcpStream::connect(address).await {
+            Ok(stream) => stream,
+            Err(err) => return Reply::error(format!("connect failed: {err}")),
+        };
+        let cert = self.identity.tls().cert_der().to_vec();
+        match pair_controller(&mut stream, &code, self.identity.peer_id(), cert).await {
+            Ok(paired) => {
+                let name = name.unwrap_or("paired");
+                let record =
+                    PeerRecord::new_with_cert(paired.peer_id, name, None, Some(paired.cert));
+                match record {
+                    Ok(record) => {
+                        let mut store = self.store.lock().expect("peer store mutex");
+                        if let Err(err) = store.upsert(record) {
+                            return Reply::error(format!("pin failed: {err}"));
+                        }
+                        tracing::info!(peer = %hex(&paired.peer_id.0), "pairing completed");
+                        Reply::ok(
+                            format!("paired peer {}", hex(&paired.peer_id.0)),
+                            self.snapshot(),
+                        )
+                    }
+                    Err(err) => Reply::error(err.to_string()),
+                }
+            }
+            Err(err) => Reply::error(format!("pairing failed: {err}")),
+        }
+    }
+
+    fn cancel(&self) {
+        if let Ok(mut slot) = self.task.lock() {
+            if let Some(task) = slot.take() {
+                task.abort();
+            }
+        }
+        if let Ok(mut status) = self.status.lock() {
+            status.pairing = None;
+        }
+    }
+
+    fn snapshot(&self) -> Option<Status> {
+        self.status.lock().ok().map(|status| status.clone())
+    }
+}
+
 enum Event {
     Enable(oneshot::Sender<Reply>),
     Disable(oneshot::Sender<Reply>),
@@ -217,8 +380,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&paths.runtime_dir)?;
     fs::set_permissions(&paths.runtime_dir, fs::Permissions::from_mode(0o700))?;
 
-    let identity = Identity::load_or_create(&paths.config_dir)?;
-    let mut store = PeerStore::load(paths.peers_path())?;
+    let identity = Arc::new(Identity::load_or_create(&paths.config_dir)?);
+    let store = Arc::new(Mutex::new(PeerStore::load(paths.peers_path())?));
     let permit = BootPermit::new(paths.runtime_dir.clone());
     let uid = rustix::process::getuid().as_raw();
 
@@ -235,7 +398,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         let paired = pair_controlled(&mut stream, &code, identity.peer_id(), cert).await?;
         let record =
             PeerRecord::new_with_cert(paired.peer_id, "paired", Some(uid), Some(paired.cert))?;
-        store.upsert(record)?;
+        store.lock().expect("peer store mutex").upsert(record)?;
         println!("paired peer {}", hex(&paired.peer_id.0));
         return Ok(());
     }
@@ -253,14 +416,28 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         epoch: 0,
         enabled,
         connected: false,
+        pairing: None,
     }));
 
+    let pairing = PairingService::new(
+        args.role,
+        args.pair_listen.clone(),
+        identity.clone(),
+        store.clone(),
+        status.clone(),
+        uid,
+    );
     let socket = args
         .control_socket
         .clone()
         .unwrap_or_else(|| paths.runtime_dir.join("control.sock"));
     let (event_tx, event_rx) = mpsc::channel(CONTROL_CHANNEL);
-    tokio::spawn(serve_control(socket.clone(), event_tx, status.clone()));
+    tokio::spawn(serve_control(
+        socket.clone(),
+        event_tx,
+        status.clone(),
+        pairing.clone(),
+    ));
 
     tracing::info!(
         role = %args.role,
@@ -286,12 +463,15 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             if args.insecure_loopback {
                 (PeerStream::Plain(tcp), None)
             } else {
-                let record = select_peer(&store, args.peer_id.as_deref())?;
-                let pinned = record
-                    .cert
-                    .as_deref()
-                    .ok_or("peer has no pinned TLS certificate; pair it again")?;
-                let pin = fingerprint(pinned);
+                let pin = {
+                    let store = store.lock().expect("peer store mutex");
+                    let record = select_peer(&store, args.peer_id.as_deref())?;
+                    let pinned = record
+                        .cert
+                        .as_deref()
+                        .ok_or("peer has no pinned TLS certificate; pair it again")?;
+                    fingerprint(pinned)
+                };
                 let config = client_config(identity.tls(), pin)?;
                 let tls = connect(tcp, Arc::new(config)).await?;
                 let actual = client_peer_fingerprint(&tls)?;
@@ -315,10 +495,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             if args.insecure_loopback {
                 (PeerStream::Plain(tcp), None)
             } else {
-                let pins: Vec<[u8; 32]> = store
-                    .iter()
-                    .filter_map(|record| record.cert.as_deref().map(fingerprint))
-                    .collect();
+                let pins: Vec<[u8; 32]> = {
+                    let store = store.lock().expect("peer store mutex");
+                    store
+                        .iter()
+                        .filter_map(|record| record.cert.as_deref().map(fingerprint))
+                        .collect()
+                };
                 if pins.is_empty() {
                     return Err("no pinned peers with TLS certificates; pair first".into());
                 }
@@ -346,6 +529,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if !args.insecure_loopback {
+        let store = store.lock().expect("peer store mutex");
         let record = store
             .get(session.peer())
             .ok_or("peer is not pinned; pair it first")?;
@@ -359,7 +543,12 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    if !args.allow_unpaired && !store.contains(session.peer()) {
+    if !args.allow_unpaired
+        && !store
+            .lock()
+            .expect("peer store mutex")
+            .contains(session.peer())
+    {
         return Err(format!(
             "peer {} is not pinned; pair it first",
             hex(&session.peer().0)
@@ -801,7 +990,12 @@ fn refresh_status(
     }
 }
 
-async fn serve_control(socket: PathBuf, events: mpsc::Sender<Event>, status: Arc<Mutex<Status>>) {
+async fn serve_control(
+    socket: PathBuf,
+    events: mpsc::Sender<Event>,
+    status: Arc<Mutex<Status>>,
+    pairing: PairingService,
+) {
     if let Some(parent) = socket.parent() {
         if let Err(err) = fs::create_dir_all(parent) {
             tracing::error!(%err, "control socket directory failed");
@@ -830,8 +1024,9 @@ async fn serve_control(socket: PathBuf, events: mpsc::Sender<Event>, status: Arc
         };
         let events = events.clone();
         let status = status.clone();
+        let pairing = pairing.clone();
         tokio::spawn(async move {
-            if let Err(err) = handle_control(stream, events, status).await {
+            if let Err(err) = handle_control(stream, events, status, pairing).await {
                 tracing::debug!(%err, "control connection failed");
             }
         });
@@ -842,6 +1037,7 @@ async fn handle_control(
     mut stream: UnixStream,
     events: mpsc::Sender<Event>,
     status: Arc<Mutex<Status>>,
+    pairing: PairingService,
 ) -> io::Result<()> {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let mut reader = BufReader::new(&mut stream);
@@ -864,6 +1060,16 @@ async fn handle_control(
         }
         Command::Enable => request(&events, Event::Enable).await,
         Command::Disable => request(&events, Event::Disable).await,
+        Command::PairStart { listen } => pairing.start(listen.as_deref()).await,
+        Command::PairConnect {
+            connect,
+            code,
+            name,
+        } => pairing.connect(&connect, &code, name.as_deref()).await,
+        Command::PairCancel => {
+            pairing.cancel();
+            Reply::ok("pairing cancelled", pairing.snapshot())
+        }
         command @ Command::Edge { .. } => {
             let (Some(side), Some(along)) = (command.side(), command.along()) else {
                 let reply = Reply::error("invalid edge hint");

@@ -12,6 +12,7 @@ members = [
     "crates/limina-ipc",
     "crates/limina-helper",
     "crates/limina-tls",
+    "crates/limina-agent",
     "crates/limina-linux-kde",
     "crates/limina-cli",
     "crates/liminad",
@@ -39,6 +40,8 @@ zbus = { version = "5.13", default-features = false, features = ["tokio"] }
 serde_json = "1"
 rustix = { version = "1", features = ["process"] }
 tracing-subscriber = "0.3"
+ksni = "0.3.8"
+eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

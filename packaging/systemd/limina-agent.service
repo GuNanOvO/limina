@@ -1,0 +1,15 @@
+[Unit]
+Description=Limina tray and pairing UI
+Documentation=https://github.com/limina/limina
+PartOf=graphical-session.target
+After=graphical-session.target
+Wants=limina.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/limina-agent
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
