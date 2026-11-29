@@ -396,6 +396,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wrong_client_pin_is_rejected() {
+        let server_id = TlsIdentity::generate().expect("server cert");
+        let client_id = TlsIdentity::generate().expect("client cert");
+        let server_config =
+            Arc::new(server_config(&server_id, &[[0u8; 32]]).expect("server config"));
+        let client_config =
+            Arc::new(client_config(&client_id, server_id.fingerprint()).expect("client config"));
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move { accept(server_io, server_config).await });
+        let client = connect(client_io, client_config).await;
+        assert!(client.is_err() || server.await.expect("join").is_err());
+    }
+
+    #[tokio::test]
     async fn wrong_server_pin_is_rejected() {
         let server_id = TlsIdentity::generate().expect("server cert");
         let client_id = TlsIdentity::generate().expect("client cert");
