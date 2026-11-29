@@ -9,6 +9,7 @@ rust-version.workspace = true
 limina-config = { path = "../limina-config" }
 limina-core = { path = "../limina-core" }
 limina-input = { path = "../limina-input" }
+limina-helper = { path = "../limina-helper" }
 limina-ipc = { path = "../limina-ipc" }
 limina-net = { path = "../limina-net" }
 limina-pair = { path = "../limina-pair" }

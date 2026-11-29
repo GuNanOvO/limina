@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -12,6 +13,7 @@ use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use limina_config::{BootPermit, ConfigError, Identity, Paths, PeerRecord, PeerStore, boot_id};
+use limina_helper::HelperClient;
 use limina_input::{Capture, EV_SYN, Injector, SYN_REPORT, discover};
 use limina_ipc::{Command, Reply, Status};
 use limina_net::read_frame;
@@ -71,6 +73,9 @@ struct Args {
     /// Do not open /dev/uinput; useful for protocol tests.
     #[arg(long)]
     dry_run_input: bool,
+    /// Privileged helper socket. When set, capture and injection go through it.
+    #[arg(long)]
+    helper_socket: Option<PathBuf>,
     /// Treat the local session as unlocked; for headless tests only.
     #[arg(long)]
     assume_unlocked: bool,
@@ -91,20 +96,31 @@ struct Args {
 enum Sink {
     Dry(NoInput),
     Real(Injector),
+    Helper(HelperClient),
 }
 
+#[allow(clippy::manual_async_fn)]
 impl InputSink for Sink {
-    fn apply(&mut self, batch: &limina_proto::InputBatch) -> io::Result<()> {
-        match self {
-            Self::Dry(_) => Ok(()),
-            Self::Real(injector) => injector.apply(&batch.events),
+    fn apply<'a>(
+        &'a mut self,
+        batch: &'a limina_proto::InputBatch,
+    ) -> impl Future<Output = io::Result<()>> + Send + 'a {
+        async move {
+            match self {
+                Self::Dry(_) => Ok(()),
+                Self::Real(injector) => injector.apply(&batch.events),
+                Self::Helper(helper) => helper.apply(batch).await,
+            }
         }
     }
 
-    fn release_all(&mut self) -> io::Result<()> {
-        match self {
-            Self::Dry(_) => Ok(()),
-            Self::Real(injector) => injector.release_all(),
+    fn release_all(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+        async move {
+            match self {
+                Self::Dry(_) => Ok(()),
+                Self::Real(injector) => injector.release_all(),
+                Self::Helper(helper) => helper.release_all().await,
+            }
         }
     }
 }
@@ -218,6 +234,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     let sink = if args.dry_run_input || args.role == RoleArg::Controlling {
         Sink::Dry(NoInput)
+    } else if let Some(path) = args.helper_socket.as_ref() {
+        Sink::Helper(HelperClient::connect(path).await?)
     } else {
         Sink::Real(Injector::new()?)
     };
@@ -260,6 +278,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         args.assume_unlocked,
         enabled,
         args.dry_run_input,
+        args.helper_socket.clone(),
     )
     .await?;
     Ok(())
@@ -277,6 +296,7 @@ async fn run_session(
     assume_unlocked: bool,
     mut enabled: bool,
     dry_run_input: bool,
+    helper_socket: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut reader = session.take_reader().ok_or("session reader unavailable")?;
     let (message_tx, mut messages) = mpsc::channel(CONTROL_CHANNEL);
@@ -299,6 +319,7 @@ async fn run_session(
     let mut lock_tick = tokio::time::interval(Duration::from_millis(750));
     lock_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut capture: Option<Capture> = None;
+    let mut capture_helper: Option<HelperClient> = None;
     let mut input_events: Option<mpsc::Receiver<InputEvent>> = None;
     let mut pending_input: Vec<InputEvent> = Vec::new();
     refresh_status(&status, &session, enabled, true);
@@ -314,9 +335,11 @@ async fn run_session(
                             &effects,
                             &mut session,
                             &mut capture,
+                            &mut capture_helper,
                             &mut input_events,
                             &mut pending_input,
                             dry_run_input,
+                            helper_socket.as_ref(),
                         )
                         .await;
                         refresh_status(&status, &session, enabled, true);
@@ -335,9 +358,11 @@ async fn run_session(
                     &effects,
                     &mut session,
                     &mut capture,
+                    &mut capture_helper,
                     &mut input_events,
                     &mut pending_input,
                     dry_run_input,
+                    helper_socket.as_ref(),
                 )
                 .await;
                 refresh_status(&status, &session, enabled, true);
@@ -351,9 +376,11 @@ async fn run_session(
                             &effects,
                             &mut session,
                             &mut capture,
+                            &mut capture_helper,
                             &mut input_events,
                             &mut pending_input,
                             dry_run_input,
+                            helper_socket.as_ref(),
                         )
                         .await;
                         if enabled
@@ -394,9 +421,11 @@ async fn run_session(
                                         &effects,
                                         &mut session,
                                         &mut capture,
+                                        &mut capture_helper,
                                         &mut input_events,
                                         &mut pending_input,
                                         dry_run_input,
+                                        helper_socket.as_ref(),
                                     )
                                     .await;
                                 }
@@ -486,18 +515,49 @@ async fn handle_event(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_effects(
     effects: &[Effect],
     session: &mut Session<ReadHalf<TcpStream>, WriteHalf<TcpStream>, Sink>,
     capture: &mut Option<Capture>,
+    capture_helper: &mut Option<HelperClient>,
     input_events: &mut Option<mpsc::Receiver<InputEvent>>,
     pending_input: &mut Vec<InputEvent>,
     dry_run_input: bool,
+    helper_socket: Option<&PathBuf>,
 ) {
     for effect in effects {
         match effect {
             Effect::EnterHeld if !dry_run_input => {
-                if capture.is_some() {
+                if capture.is_some() || capture_helper.is_some() {
+                    continue;
+                }
+                if let Some(path) = helper_socket {
+                    match HelperClient::connect(path).await {
+                        Ok(mut helper) => match helper.grab().await {
+                            Ok(()) => {
+                                *input_events = helper.take_events();
+                                *capture_helper = Some(helper);
+                                tracing::info!("controller grabbing input via helper");
+                            }
+                            Err(err) => {
+                                tracing::warn!(%err, "helper grab failed");
+                                if let Ok(release_effects) =
+                                    session.release(limina_core::LeaveReason::LinkLost).await
+                                {
+                                    log_effects(&release_effects);
+                                }
+                            }
+                        },
+                        Err(err) => {
+                            tracing::warn!(%err, "helper connection failed");
+                            if let Ok(release_effects) =
+                                session.release(limina_core::LeaveReason::LinkLost).await
+                            {
+                                log_effects(&release_effects);
+                            }
+                        }
+                    }
                     continue;
                 }
                 let devices = match discover() {
@@ -544,6 +604,12 @@ async fn apply_effects(
                 if let Some(mut capture) = capture.take() {
                     capture.stop();
                     tracing::info!("controller released input");
+                }
+                if let Some(mut helper) = capture_helper.take() {
+                    if let Err(err) = helper.release().await {
+                        tracing::warn!(%err, "helper release failed");
+                    }
+                    tracing::info!("controller released helper input");
                 }
                 *input_events = None;
                 pending_input.clear();

@@ -10,6 +10,7 @@ members = [
     "crates/limina-session",
     "crates/limina-bridge",
     "crates/limina-ipc",
+    "crates/limina-helper",
     "crates/limina-linux-kde",
     "crates/limina-cli",
     "crates/liminad",

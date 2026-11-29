@@ -1,0 +1,236 @@
+//! Privileged input helper: the only process with evdev/uinput access.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
+use clap::Parser;
+use limina_helper::{Request, WireMessage};
+use limina_input::{Capture, Injector, discover};
+use limina_proto::InputEvent;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "limina-helper",
+    version,
+    about = "Limina privileged input helper"
+)]
+struct Args {
+    #[arg(long, default_value = "/run/limina/helper.sock")]
+    socket: PathBuf,
+    #[arg(long)]
+    socket_group: Option<String>,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .init();
+    let args = Args::parse();
+    if let Some(parent) = args.socket.parent() {
+        fs::create_dir_all(parent)?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o750))?;
+    }
+    let _ = fs::remove_file(&args.socket);
+    let listener = UnixListener::bind(&args.socket)?;
+    fs::set_permissions(&args.socket, fs::Permissions::from_mode(0o660))?;
+    if let Some(group) = args.socket_group.as_deref() {
+        match gid_for_name(group) {
+            Some(gid) => {
+                std::os::unix::fs::chown(&args.socket, None, Some(gid))?;
+            }
+            None => tracing::warn!(group, "socket group not found"),
+        }
+    }
+    tracing::info!(socket = %args.socket.display(), "limina-helper listening");
+
+    loop {
+        let (stream, _) = listener.accept().await?;
+        if let Ok(cred) = stream.peer_cred() {
+            tracing::info!(uid = cred.uid(), "helper client connected");
+        }
+        tokio::spawn(async move {
+            if let Err(err) = handle_client(stream).await {
+                tracing::warn!(%err, "helper client failed");
+            }
+        });
+    }
+}
+
+fn gid_for_name(name: &str) -> Option<u32> {
+    let groups = fs::read_to_string("/etc/group").ok()?;
+    groups.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let entry = fields.next()?;
+        fields.next()?;
+        let gid = fields.next()?.parse().ok()?;
+        (entry == name).then_some(gid)
+    })
+}
+
+async fn handle_client(stream: UnixStream) -> io::Result<()> {
+    let (read, write) = stream.into_split();
+    let (out_tx, mut out_rx) = mpsc::channel(512);
+    let writer = tokio::spawn(async move {
+        let mut write = write;
+        while let Some(message) = out_rx.recv().await {
+            let Ok(mut line) = serde_json::to_vec(&message) else {
+                continue;
+            };
+            line.push(b'\n');
+            if write.write_all(&line).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let (request_tx, mut requests) = mpsc::channel(64);
+    let reader_out = out_tx.clone();
+    let reader = tokio::spawn(async move {
+        let mut lines = BufReader::new(read).lines();
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => match serde_json::from_str::<Request>(&line) {
+                    Ok(request) => {
+                        if request_tx.send(request).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = reader_out
+                            .send(WireMessage::Reply {
+                                ok: false,
+                                message: format!("invalid request: {err}"),
+                            })
+                            .await;
+                    }
+                },
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::warn!(%err, "helper request read failed");
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut injector: Option<Injector> = None;
+    let mut capture: Option<Capture> = None;
+    let mut capture_events: Option<mpsc::Receiver<InputEvent>> = None;
+
+    loop {
+        tokio::select! {
+            request = requests.recv() => {
+                let Some(request) = request else { break; };
+                match request {
+                    Request::Ping => {
+                        reply(&out_tx, true, "limina-helper").await;
+                    }
+                    Request::Grab => {
+                        if let Some(mut old) = capture.take() {
+                            old.stop();
+                        }
+                        capture_events = None;
+                        match discover() {
+                            Ok(devices) if devices.is_empty() => {
+                                reply(&out_tx, false, "no keyboard or pointer found").await;
+                            }
+                            Ok(devices) => match Capture::start(&devices).await {
+                                Ok(mut new_capture) => {
+                                    capture_events = new_capture.take_events();
+                                    capture = Some(new_capture);
+                                    reply(&out_tx, true, "grabbed").await;
+                                }
+                                Err(err) => {
+                                    reply(&out_tx, false, format!("grab failed: {err}")).await;
+                                }
+                            },
+                            Err(err) => {
+                                reply(&out_tx, false, format!("discover failed: {err}")).await;
+                            }
+                        }
+                    }
+                    Request::Release => {
+                        if let Some(mut old) = capture.take() {
+                            old.stop();
+                        }
+                        capture_events = None;
+                        reply(&out_tx, true, "released").await;
+                    }
+                    Request::Apply { batch } => {
+                        if injector.is_none() {
+                            match Injector::new() {
+                                Ok(new_injector) => injector = Some(new_injector),
+                                Err(err) => {
+                                    reply(&out_tx, false, format!("uinput failed: {err}")).await;
+                                    continue;
+                                }
+                            }
+                        }
+                        let result = injector
+                            .as_mut()
+                            .expect("injector initialized")
+                            .apply(&batch.events);
+                        match result {
+                            Ok(()) => reply(&out_tx, true, "applied").await,
+                            Err(err) => reply(&out_tx, false, format!("apply failed: {err}")).await,
+                        }
+                    }
+                    Request::ReleaseAll => {
+                        let result = match injector.as_mut() {
+                            Some(injector) => injector.release_all(),
+                            None => Ok(()),
+                        };
+                        match result {
+                            Ok(()) => reply(&out_tx, true, "released all").await,
+                            Err(err) => {
+                                reply(&out_tx, false, format!("release failed: {err}")).await;
+                            }
+                        }
+                    }
+                }
+            }
+            event = async {
+                match capture_events.as_mut() {
+                    Some(events) => events.recv().await,
+                    None => std::future::pending::<Option<InputEvent>>().await,
+                }
+            } => {
+                match event {
+                    Some(event) => {
+                        if out_tx.send(WireMessage::Event { event }).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        capture_events = None;
+                        capture = None;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(mut capture) = capture {
+        capture.stop();
+    }
+    reader.abort();
+    writer.abort();
+    Ok(())
+}
+
+async fn reply(out: &mpsc::Sender<WireMessage>, ok: bool, message: impl Into<String>) {
+    let _ = out
+        .send(WireMessage::Reply {
+            ok,
+            message: message.into(),
+        })
+        .await;
+}

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
+use std::future::Future;
 use std::io;
 
 use limina_core::{LeaveReason, LockState, Mode, SessionState, StateError, Transition};
@@ -100,20 +101,28 @@ pub enum Effect {
 
 /// OS integration point for the controlled side.
 pub trait InputSink {
-    fn apply(&mut self, batch: &InputBatch) -> io::Result<()>;
-    fn release_all(&mut self) -> io::Result<()>;
+    fn apply<'a>(
+        &'a mut self,
+        batch: &'a InputBatch,
+    ) -> impl Future<Output = io::Result<()>> + Send + 'a;
+
+    fn release_all(&mut self) -> impl Future<Output = io::Result<()>> + Send;
 }
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoInput;
 
+#[allow(clippy::manual_async_fn)]
 impl InputSink for NoInput {
-    fn apply(&mut self, _batch: &InputBatch) -> io::Result<()> {
-        Ok(())
+    fn apply<'a>(
+        &'a mut self,
+        _batch: &'a InputBatch,
+    ) -> impl Future<Output = io::Result<()>> + Send + 'a {
+        async { Ok(()) }
     }
 
-    fn release_all(&mut self) -> io::Result<()> {
-        Ok(())
+    fn release_all(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+        async { Ok(()) }
     }
 }
 
@@ -273,7 +282,7 @@ where
                 Ok(vec![Effect::LeftHeld(reason)])
             }
             Transition::LeftReceiving(reason) => {
-                self.sink.release_all().map_err(SessionError::Input)?;
+                self.sink.release_all().await.map_err(SessionError::Input)?;
                 self.send_focus_released().await?;
                 Ok(vec![Effect::LeftReceiving(reason)])
             }
@@ -485,8 +494,8 @@ where
                 if batch.seq == 0 || batch.seq <= self.last_input_seq {
                     return Err(SessionError::SequenceNotIncreasing);
                 }
-                if let Err(err) = self.sink.apply(&batch) {
-                    let _ = self.sink.release_all();
+                if let Err(err) = self.sink.apply(&batch).await {
+                    let _ = self.sink.release_all().await;
                     self.state.release(LeaveReason::LinkLost);
                     let _ = self.send_focus_released().await;
                     return Err(SessionError::Input(err));
@@ -501,7 +510,7 @@ where
             }
             Message::KeyUpAll(key_up) => {
                 self.ensure_peer(key_up.peer)?;
-                self.sink.release_all().map_err(SessionError::Input)?;
+                self.sink.release_all().await.map_err(SessionError::Input)?;
                 let applied = InputApplied {
                     epoch: self.state.epoch(),
                     seq: self.last_input_seq,
@@ -512,7 +521,7 @@ where
             Message::FocusReleased(released) => {
                 self.ensure_peer(released.peer)?;
                 let transition = self.state.release(LeaveReason::PeerReleased);
-                self.sink.release_all().map_err(SessionError::Input)?;
+                self.sink.release_all().await.map_err(SessionError::Input)?;
                 Ok(transition_effect(transition).into_iter().collect())
             }
             Message::Heartbeat(_) => Ok(Vec::new()),
@@ -546,15 +555,23 @@ mod tests {
         releases: u32,
     }
 
+    #[allow(clippy::manual_async_fn)]
     impl InputSink for FakeSink {
-        fn apply(&mut self, batch: &InputBatch) -> io::Result<()> {
-            self.batches.push(batch.clone());
-            Ok(())
+        fn apply<'a>(
+            &'a mut self,
+            batch: &'a InputBatch,
+        ) -> impl Future<Output = io::Result<()>> + Send + 'a {
+            async move {
+                self.batches.push(batch.clone());
+                Ok(())
+            }
         }
 
-        fn release_all(&mut self) -> io::Result<()> {
-            self.releases += 1;
-            Ok(())
+        fn release_all(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+            async move {
+                self.releases += 1;
+                Ok(())
+            }
         }
     }
 

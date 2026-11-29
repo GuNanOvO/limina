@@ -1,0 +1,132 @@
+//! Protocol and client for the privileged input helper.
+
+#![forbid(unsafe_code)]
+
+use std::io;
+use std::path::Path;
+
+use limina_proto::{InputBatch, InputEvent};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Request {
+    Ping,
+    Grab,
+    Release,
+    Apply { batch: InputBatch },
+    ReleaseAll,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireMessage {
+    Reply { ok: bool, message: String },
+    Event { event: InputEvent },
+}
+
+#[derive(Debug)]
+pub struct HelperClient {
+    writer: tokio::net::unix::OwnedWriteHalf,
+    replies: mpsc::Receiver<WireMessage>,
+    events: Option<mpsc::Receiver<InputEvent>>,
+    reader: JoinHandle<()>,
+}
+
+impl HelperClient {
+    pub async fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
+        let stream = UnixStream::connect(path).await?;
+        let (read, write) = stream.into_split();
+        let (reply_tx, replies) = mpsc::channel(64);
+        let (event_tx, events) = mpsc::channel(1024);
+        let reader = tokio::spawn(async move {
+            let mut lines = BufReader::new(read).lines();
+            loop {
+                match lines.next_line().await {
+                    Ok(Some(line)) => match serde_json::from_str::<WireMessage>(&line) {
+                        Ok(WireMessage::Reply { ok, message }) => {
+                            if reply_tx
+                                .send(WireMessage::Reply { ok, message })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(WireMessage::Event { event }) => {
+                            if event_tx.send(event).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("limina-helper-client: bad line: {err}");
+                            break;
+                        }
+                    },
+                    Ok(None) => break,
+                    Err(err) => {
+                        eprintln!("limina-helper-client: read failed: {err}");
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            writer: write,
+            replies,
+            events: Some(events),
+            reader,
+        })
+    }
+
+    pub fn take_events(&mut self) -> Option<mpsc::Receiver<InputEvent>> {
+        self.events.take()
+    }
+
+    pub async fn grab(&mut self) -> io::Result<()> {
+        self.request(Request::Grab).await.map(|_| ())
+    }
+
+    pub async fn release(&mut self) -> io::Result<()> {
+        self.request(Request::Release).await.map(|_| ())
+    }
+
+    pub async fn apply(&mut self, batch: &InputBatch) -> io::Result<()> {
+        self.request(Request::Apply {
+            batch: batch.clone(),
+        })
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn release_all(&mut self) -> io::Result<()> {
+        self.request(Request::ReleaseAll).await.map(|_| ())
+    }
+
+    async fn request(&mut self, request: Request) -> io::Result<String> {
+        let mut line = serde_json::to_vec(&request).map_err(io::Error::other)?;
+        line.push(b'\n');
+        self.writer.write_all(&line).await?;
+        self.writer.flush().await?;
+        loop {
+            match self.replies.recv().await {
+                Some(WireMessage::Reply { ok: true, message }) => return Ok(message),
+                Some(WireMessage::Reply { ok: false, message }) => {
+                    return Err(io::Error::other(message));
+                }
+                Some(WireMessage::Event { .. }) => continue,
+                None => return Err(io::Error::other("helper closed the connection")),
+            }
+        }
+    }
+}
+
+impl Drop for HelperClient {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
