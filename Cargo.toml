@@ -5,6 +5,7 @@ members = [
     "crates/limina-proto",
     "crates/limina-net",
     "crates/limina-pair",
+    "crates/limina-config",
     "crates/limina-linux-kde",
     "crates/limina-cli",
     "crates/liminad",
@@ -24,6 +25,9 @@ hmac = "0.12"
 sha2 = "0.10"
 spake2 = "0.4"
 zeroize = { version = "1", features = ["derive"] }
+ed25519-dalek = { version = "2", features = ["zeroize"] }
+toml = "0.8"
+tempfile = "3"
 postcard = { version = "1", features = ["alloc"] }
 clap = { version = "4.5", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util"] }
