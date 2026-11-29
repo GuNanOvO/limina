@@ -1,0 +1,10 @@
+[package]
+name = "limina-linux-kde"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+limina-core = { path = "../limina-core" }
+limina-proto = { path = "../limina-proto" }

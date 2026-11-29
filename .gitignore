@@ -1,0 +1,4 @@
+# Build output and caches only. Local-only files live in .git/info/exclude.
+/target
+**/*.rs.bk
+.cache/

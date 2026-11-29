@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/limina-core",
+    "crates/limina-proto",
+    "crates/limina-linux-kde",
+    "crates/limina-cli",
+    "crates/liminad",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["alloc"] }
+clap = { version = "4.5", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal"] }
+tracing = "0.1"
