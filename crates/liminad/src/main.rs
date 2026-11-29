@@ -107,6 +107,15 @@ struct Args {
     /// Pairing listen address. Use 0.0.0.0:7382 for LAN pairing.
     #[arg(long, default_value = "127.0.0.1:7382")]
     pair_listen: String,
+    /// Desktop user whose login session is observed. Defaults to the daemon uid.
+    #[arg(long)]
+    target_uid: Option<u32>,
+    /// Allow this group to access the control socket (mode 0660).
+    #[arg(long)]
+    control_group: Option<String>,
+    /// logind seat whose lock state is authoritative for a system daemon.
+    #[arg(long, default_value = "seat0")]
+    seat: String,
 }
 
 enum Sink {
@@ -420,12 +429,18 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&paths.config_dir)?;
     fs::set_permissions(&paths.config_dir, fs::Permissions::from_mode(0o700))?;
     fs::create_dir_all(&paths.runtime_dir)?;
-    fs::set_permissions(&paths.runtime_dir, fs::Permissions::from_mode(0o700))?;
+    if let Err(err) = fs::set_permissions(&paths.runtime_dir, fs::Permissions::from_mode(0o755)) {
+        if err.kind() != io::ErrorKind::PermissionDenied {
+            return Err(err.into());
+        }
+        tracing::warn!(%err, "runtime directory is not owned by the daemon");
+    }
 
     let identity = Arc::new(Identity::load_or_create(&paths.config_dir)?);
     let store = Arc::new(Mutex::new(PeerStore::load(paths.peers_path())?));
     let permit = BootPermit::new(paths.runtime_dir.clone());
-    let uid = rustix::process::getuid().as_raw();
+    let daemon_uid = rustix::process::getuid().as_raw();
+    let uid = args.target_uid.unwrap_or(daemon_uid);
 
     if args.pair {
         let address: std::net::SocketAddr = args.pair_listen.parse()?;
@@ -478,6 +493,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let (event_tx, event_rx) = mpsc::channel(CONTROL_CHANNEL);
     tokio::spawn(serve_control(
         socket.clone(),
+        args.control_group.clone(),
+        uid,
         event_tx,
         status.clone(),
         pairing.clone(),
@@ -699,6 +716,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         uid,
         boot,
         args.assume_unlocked,
+        args.seat.clone(),
         enabled,
         args.dry_run_input,
         args.helper_socket.clone(),
@@ -717,6 +735,7 @@ async fn run_session(
     uid: u32,
     boot: String,
     assume_unlocked: bool,
+    seat: String,
     mut enabled: bool,
     dry_run_input: bool,
     helper_socket: Option<PathBuf>,
@@ -827,7 +846,7 @@ async fn run_session(
                 refresh_status(&status, &session, enabled, true);
             }
             _ = lock_tick.tick(), if !assume_unlocked => {
-                let lock = query_lock().await;
+                let lock = query_lock(uid, &seat).await;
                 match session.observe_lock(lock).await {
                     Ok(effects) => {
                         log_effects(&effects);
@@ -1311,6 +1330,8 @@ fn refresh_status(
 
 async fn serve_control(
     socket: PathBuf,
+    control_group: Option<String>,
+    allowed_uid: u32,
     events: mpsc::Sender<Event>,
     status: Arc<Mutex<Status>>,
     pairing: PairingService,
@@ -1320,7 +1341,7 @@ async fn serve_control(
             tracing::error!(%err, "control socket directory failed");
             return;
         }
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o755));
     }
     let _ = fs::remove_file(&socket);
     let listener = match UnixListener::bind(&socket) {
@@ -1330,8 +1351,23 @@ async fn serve_control(
             return;
         }
     };
-    if let Err(err) = fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)) {
+    let mode = if control_group.is_some() {
+        0o660
+    } else {
+        0o600
+    };
+    if let Err(err) = fs::set_permissions(&socket, fs::Permissions::from_mode(mode)) {
         tracing::warn!(%err, "control socket permissions failed");
+    }
+    if let Some(group) = control_group.as_deref() {
+        match gid_for_name(group) {
+            Some(gid) => {
+                if let Err(err) = std::os::unix::fs::chown(&socket, None, Some(gid)) {
+                    tracing::warn!(%err, group, "control socket group failed");
+                }
+            }
+            None => tracing::warn!(group, "control socket group not found"),
+        }
     }
     loop {
         let (stream, _) = match listener.accept().await {
@@ -1341,6 +1377,17 @@ async fn serve_control(
                 continue;
             }
         };
+        match stream.peer_cred() {
+            Ok(cred) if cred.uid() == 0 || cred.uid() == allowed_uid => {}
+            Ok(cred) => {
+                tracing::warn!(uid = cred.uid(), "control client uid rejected");
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(%err, "control client credentials unavailable");
+                continue;
+            }
+        }
         let events = events.clone();
         let status = status.clone();
         let pairing = pairing.clone();
@@ -1496,21 +1543,89 @@ fn make_hello(
     })
 }
 
-async fn query_lock() -> limina_core::LockState {
-    match tokio::time::timeout(Duration::from_secs(1), query_lock_inner()).await {
+fn gid_for_name(name: &str) -> Option<u32> {
+    let groups = fs::read_to_string("/etc/group").ok()?;
+    groups.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let entry = fields.next()?;
+        fields.next()?;
+        let gid = fields.next()?.parse().ok()?;
+        (entry == name).then_some(gid)
+    })
+}
+
+async fn query_lock(target_uid: u32, seat: &str) -> limina_core::LockState {
+    match tokio::time::timeout(Duration::from_secs(1), query_lock_inner(target_uid, seat)).await {
         Ok(lock) => lock,
         Err(_) => limina_core::LockState::Unknown,
     }
 }
 
-async fn query_lock_inner() -> limina_core::LockState {
+async fn query_lock_inner(target_uid: u32, seat: &str) -> limina_core::LockState {
     let Ok(connection) = zbus::Connection::system().await else {
         return limina_core::LockState::Unknown;
     };
-    let Ok(proxy) = zbus::Proxy::new(
+    let current_uid = rustix::process::getuid().as_raw();
+    if target_uid == current_uid {
+        return query_session_lock(&connection, "/org/freedesktop/login1/session/self").await;
+    }
+    let Ok(manager) = zbus::Proxy::new(
         &connection,
         "org.freedesktop.login1",
-        "/org/freedesktop/login1/session/self",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    )
+    .await
+    else {
+        return limina_core::LockState::Unknown;
+    };
+    let sessions = match manager
+        .call::<_, (), Vec<(String, u32, String, String, zbus::zvariant::OwnedObjectPath)>>(
+            "ListSessions",
+            &(),
+        )
+        .await
+    {
+        Ok(sessions) => sessions,
+        Err(err) => {
+            tracing::debug!(%err, "logind ListSessions failed");
+            return limina_core::LockState::Unknown;
+        }
+    };
+    let mut active = Vec::new();
+    for (_, uid, _, session_seat, path) in sessions {
+        if uid != target_uid || session_seat != seat {
+            continue;
+        }
+        let path = path.as_str().to_owned();
+        let lock = query_session_lock(&connection, &path).await;
+        if lock != limina_core::LockState::Unknown {
+            active.push(lock);
+        }
+    }
+    if active.is_empty() {
+        return limina_core::LockState::Unknown;
+    }
+    if active
+        .iter()
+        .all(|state| *state == limina_core::LockState::Locked)
+    {
+        limina_core::LockState::Locked
+    } else if active
+        .iter()
+        .all(|state| *state == limina_core::LockState::Unlocked)
+    {
+        limina_core::LockState::Unlocked
+    } else {
+        limina_core::LockState::Unknown
+    }
+}
+
+async fn query_session_lock(connection: &zbus::Connection, path: &str) -> limina_core::LockState {
+    let Ok(proxy) = zbus::Proxy::new(
+        connection,
+        "org.freedesktop.login1",
+        path,
         "org.freedesktop.login1.Session",
     )
     .await

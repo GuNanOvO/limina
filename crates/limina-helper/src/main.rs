@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
     about = "Limina privileged input helper"
 )]
 struct Args {
-    #[arg(long, default_value = "/run/limina/helper.sock")]
+    #[arg(long, default_value = "/run/limina-helper/helper.sock")]
     socket: PathBuf,
     #[arg(long)]
     socket_group: Option<String>,
@@ -124,10 +124,15 @@ fn cgroup_allowed(unit: &str, pid: u32) -> bool {
         return false;
     };
     cgroup.lines().any(|line| {
-        line.rsplit('/')
-            .next()
-            .map(|name| name == unit || name.starts_with(&format!("{unit}/")))
-            .unwrap_or(false)
+        let path = line.split_once("::").map(|(_, path)| path).unwrap_or(line);
+        if unit.starts_with('/') {
+            line.contains(unit)
+        } else {
+            path.rsplit('/')
+                .next()
+                .map(|name| name == unit || name.starts_with(&format!("{unit}/")))
+                .unwrap_or(false)
+        }
     })
 }
 

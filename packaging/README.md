@@ -2,12 +2,19 @@
 
 This tree contains the system integration for the current build.
 
-## Groups and devices
+## Trust boundary
 
-- `limina-helper`: owns `/dev/input/event*` and `/dev/uinput` via the udev
-  rule. Only the root helper runs with this group.
-- `limina`: may connect to `/run/limina/helper.sock`; add your desktop user
-  with `usermod -aG limina $USER` and re-login.
+- `limina-helper` runs as root, owns `/dev/input/event*` and `/dev/uinput`, and
+  accepts only `/usr/local/bin/liminad` in
+  `/system.slice/limina-system.service`.
+- `limina-system.service` runs `liminad` as the dedicated `limina` system user.
+  Its TLS key, pinned peers, and per-boot state live in `/var/lib/limina`
+  (0700, `limina:limina`). The desktop user cannot read them.
+- `/etc/limina/limina.env` is root-owned. It selects the role, target desktop
+  UID, peer address, and whether remote unlock is allowed.
+- The desktop user is in the `limina` group and may use
+  `/run/limina/control.sock` (0660) for `limina status`, pairing, enable, and
+  edge commands. The user does not get the helper socket.
 
 ## Install
 
@@ -15,35 +22,57 @@ This tree contains the system integration for the current build.
 sudo ./packaging/install.sh
 ```
 
-Then edit `~/.config/limina/daemon.env`, start the user daemon, and pair:
+The installer creates the `limina` system user, installs the units, and writes
+`/etc/limina/limina.env` with the invoking user's UID if it does not exist.
+Edit it as root:
 
 ```bash
-systemctl --user start limina
-
-# On the controlled machine:
-liminad --pair --role controlled --pair-listen 0.0.0.0:7382
-# On the controller:
-limina pair --connect <controlled-ip>:7382 --code <code>
-limina status
+sudoedit /etc/limina/limina.env
 ```
 
-The `limina-agent` user unit owns the tray and short-code pairing window.
-Enable it after login:
+Controller example:
 
 ```bash
+LIMINA_TARGET_UID=1000
+LIMINAD_ARGS=--role controlling --connect 192.0.2.20:7381
+```
+
+Controlled example:
+
+```bash
+LIMINA_TARGET_UID=1000
+LIMINAD_ARGS=--role controlled --listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382
+# Add --allow-remote-unlock only for post-login lock-screen input.
+```
+
+After editing:
+
+```bash
+sudo systemctl restart limina-system
+journalctl -u limina-system -f
+```
+
+Then log out and back in so the `limina` group membership applies, and start
+the per-user pieces:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now limina-bridge
 systemctl --user enable --now limina-agent
 ```
 
-Pairing uses SPAKE2 over plaintext and pins the peer's self-signed TLS
-certificate only after confirmation. Session traffic requires mutual TLS; both
-sides reject unpinned certificates.
+Pair through the tray's **Pair device…** action. The controlled side shows the
+one-time code; enter it on the controller.
 
 ## Helper verification
 
 ```bash
 systemctl status limina-helper
 journalctl -u limina-helper -f
+limina status
 ```
 
 The helper starts disarmed; it opens devices only after an explicit `grab`
-request. It never grants focus or scans peer input.
+request. It never grants focus or scans peer input. `WatchdogSec=30s` on both
+the helper and daemon makes a stuck writer or loop fatal instead of leaving
+input grabbed.

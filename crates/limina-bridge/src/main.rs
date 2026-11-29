@@ -93,12 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let socket = match args.socket {
         Some(socket) => socket,
-        None => {
-            let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-                .map(PathBuf::from)
-                .ok_or("XDG_RUNTIME_DIR is not set")?;
-            runtime.join("limina/control.sock")
-        }
+        None => limina_ipc::default_control_socket().ok_or("no control socket configured")?,
     };
     let connection = zbus::connection::Builder::session()?
         .name(args.bus_name.as_str())?

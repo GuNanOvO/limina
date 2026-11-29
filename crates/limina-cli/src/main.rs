@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 #[derive(Debug, Parser)]
 #[command(name = "limina", version, about = "The threshold between machines")]
 struct Cli {
-    /// Daemon control socket. Defaults to $XDG_RUNTIME_DIR/limina/control.sock.
+    /// Daemon control socket. Defaults to /run/limina/control.sock, then $XDG_RUNTIME_DIR/limina/control.sock.
     #[arg(long, global = true)]
     control_socket: Option<PathBuf>,
 
@@ -94,10 +94,10 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     let socket = match cli.control_socket {
         Some(socket) => socket,
-        None => match std::env::var_os("XDG_RUNTIME_DIR") {
-            Some(runtime) => PathBuf::from(runtime).join("limina/control.sock"),
+        None => match limina_ipc::default_control_socket() {
+            Some(socket) => socket,
             None => {
-                eprintln!("limina: XDG_RUNTIME_DIR is not set");
+                eprintln!("limina: no control socket configured");
                 return ExitCode::FAILURE;
             }
         },

@@ -3,7 +3,6 @@ Description=Limina tray and pairing UI
 Documentation=https://github.com/limina/limina
 PartOf=graphical-session.target
 After=graphical-session.target
-Wants=limina.service
 
 [Service]
 Type=simple

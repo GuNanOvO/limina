@@ -16,7 +16,7 @@ use crate::ui::AgentApp;
 #[derive(Debug, Parser)]
 #[command(name = "limina-agent", version, about = "Limina tray and pairing UI")]
 struct Args {
-    /// Daemon control socket. Defaults to $XDG_RUNTIME_DIR/limina/control.sock.
+    /// Daemon control socket. Defaults to /run/limina/control.sock, then $XDG_RUNTIME_DIR/limina/control.sock.
     #[arg(long)]
     control_socket: Option<PathBuf>,
     /// Open the status window on start.
@@ -28,9 +28,7 @@ struct Args {
 }
 
 fn default_socket() -> Option<PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .map(|runtime| runtime.join("limina/control.sock"))
+    limina_ipc::default_control_socket()
 }
 
 fn main() -> eframe::Result<()> {

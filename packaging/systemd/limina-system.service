@@ -1,0 +1,38 @@
+[Unit]
+Description=Limina session daemon (system, dedicated user)
+Documentation=https://github.com/limina/limina
+After=network.target
+Requires=limina-helper.service
+
+[Service]
+Type=notify
+WatchdogSec=30s
+User=limina
+Group=limina
+Environment=LIMINA_SEAT=seat0
+EnvironmentFile=/etc/limina/limina.env
+ExecStart=/usr/local/bin/liminad --control-socket /run/limina/control.sock --control-group limina --helper-socket /run/limina-helper/helper.sock --config-dir /var/lib/limina --runtime-dir /run/limina --target-uid ${LIMINA_TARGET_UID} --seat ${LIMINA_SEAT} ${LIMINAD_ARGS}
+Restart=on-failure
+RestartSec=2
+StateDirectory=limina
+StateDirectoryMode=0700
+RuntimeDirectory=limina
+RuntimeDirectoryMode=0755
+ReadWritePaths=/run/limina /var/lib/limina
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

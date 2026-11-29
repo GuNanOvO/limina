@@ -1673,6 +1673,7 @@ name = "limina-bridge"
 version = "0.0.0"
 dependencies = [
  "clap",
+ "limina-ipc",
  "serde_json",
  "tokio",
  "zbus",

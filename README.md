@@ -12,12 +12,13 @@ This repository implements the core of a two-machine system:
 - versioned framed protocol with role handshake, focus epochs, and sequenced input;
 - fail-closed focus/lock state machine for controlling and controlled sides;
 - SPAKE2 one-time-code pairing with pinned Ed25519 identities and TLS certificates;
-- per-boot enable permits stored under `$XDG_RUNTIME_DIR`;
+- per-boot enable permits stored under `/run/limina`;
 - mutual TLS with explicitly pinned self-signed certificates;
 - a KWin edge script and D-Bus bridge;
 - a privileged evdev/uinput helper;
 - a tray agent with a short-code pairing window;
-- daemon, CLI, systemd units, and udev rules.
+- a dedicated system daemon with root-owned configuration and state;
+- CLI, systemd units, and udev rules.
 
 Not implemented yet: N-machine layout negotiation, local cursor hiding/edge
 pushback, and hotplug handling. Opt-in post-login remote unlock is implemented
@@ -28,7 +29,9 @@ A virtual evdev source and the laptop's physical keyboard were grabbed on the
 controller, forwarded, and delivered through the controlled helper's uinput
 device. The controlled virtual keyboard produced the expected `A` press/release
 and other physical key events. The installed KWin edge script also triggered a
-real handoff through the D-Bus bridge without a CLI edge command.
+real handoff through the D-Bus bridge without a CLI edge command. The dedicated
+system-user deployment and its root-owned state are implemented, but the
+unprivileged installer path has not been run end-to-end in this workspace.
 
 ## Architecture
 
@@ -54,35 +57,14 @@ pinned TLS → framed protocol → peer daemon → privileged helper → evdev/u
 
 ## Pair and run
 
-On the controlled machine, print a one-time code:
+The installed daemon runs as the dedicated `limina` system user with its
+keys and peer pins in `/var/lib/limina`; role, target desktop UID, and the
+remote-unlock flag live in root-owned `/etc/limina/limina.env`. The desktop
+user controls it through `/run/limina/control.sock` (group `limina`).
 
-```bash
-liminad --pair --role controlled --pair-listen 0.0.0.0:7382
-# pairing code: 12345678
-```
-
-On the controller:
-
-```bash
-limina pair --connect <controlled-ip>:7382 --code 12345678 --name controlled
-```
-
-Run the session; TLS is required unless both sides explicitly opt into
-`--insecure-loopback`:
-
-```bash
-# Controlled
-liminad --role controlled --listen 0.0.0.0:7381 \
-  --helper-socket /run/limina/helper.sock
-
-# Controller
-liminad --role controlling --connect <controlled-ip>:7381 \
-  --helper-socket /run/limina/helper.sock
-```
-
-After login, the `limina-agent` tray icon opens a status window. Use
-**Pair device…** to show the controlled-side code or enter the code on the
-controller. The CLI remains available:
+After login, the `limina-agent` tray icon opens a status window. On the
+controlled machine choose **Pair device…** to show the one-time code; on the
+controller enter the code there. The CLI remains available:
 
 ```bash
 limina status
@@ -93,9 +75,14 @@ If multiple peers are pinned, pass `--peer-id <32-hex>` to the controller.
 
 ## Installation
 
-See `packaging/README.md`. The installer creates `limina-helper` and `limina`
-groups, installs the udev rules and systemd units, and installs the KWin
-script. Re-login after adding your user to the `limina` group.
+See `packaging/README.md`. The installer creates the `limina` system user and
+groups, installs root-owned `/etc/limina/limina.env`, the system daemon/helper
+units, the udev rules, and the per-user agent/bridge units. Re-login after
+adding your user to the `limina` group.
+
+For a two-machine test, set `LIMINA_TARGET_UID` to each desktop user's UID and
+choose one role in `/etc/limina/limina.env`; TLS is required unless an
+explicit `--insecure-loopback` test is added to `LIMINAD_ARGS`.
 
 ## Security invariants
 
@@ -106,22 +93,28 @@ script. Re-login after adding your user to the `limina` group.
 - Remote unlock is opt-in (`--allow-remote-unlock`), still requires the per-boot
   enable permit, and only applies to a locked post-login session. Greeter, LUKS,
   and pre-login screens are out of scope.
-
-Current hardening limit: the daemon, TLS private key, and peer pins are still
-user-owned, while the helper trusts a packaged executable/cgroup. A same-UID
-compromise can therefore modify user configuration and drive the trusted
-daemon. Moving policy, keys, pins, and the enable/remote-unlock state into a
-root-owned helper/service is required before treating the helper as a boundary
-against the logged-in user.
 - Input sequences must increase; the receiver acknowledges the applied sequence.
 - Pairing is SPAKE2 with a transcript-bound HMAC confirmation and a single-use
   code. The peer's self-signed TLS certificate is pinned only after confirmation.
 - Session transport is mutual TLS; each side rejects any certificate except the
   one pinned during pairing.
 - The helper starts disarmed, owns all evdev/uinput access, and never decides
-  focus. The daemon user only gets the helper socket group.
+  focus. The daemon runs as a dedicated system user; desktop users only get
+  the control socket group, not the helper socket or state directory.
 - `--insecure-loopback` is an explicit test-only escape hatch and requires a
   loopback address.
+
+The daemon, TLS private key, and peer pins are owned by the dedicated `limina`
+system user (`/var/lib/limina`, mode 0700). The helper accepts only
+`/usr/local/bin/liminad` inside `/system.slice/limina-system.service`; the
+desktop user cannot edit that unit or its environment file. System mode
+resolves the lock state from active logind sessions of `LIMINA_TARGET_UID` on
+`LIMINA_SEAT`, and rejects a mixed locked/unlocked result.
+
+Remaining boundary: any process with the desktop user's uid can issue control
+commands (enable, pair, edge) over the group-owned control socket; command-level
+authorization is not yet separate from the desktop login. Physical event nodes
+also still carry `uaccess` for the compositor.
 
 ## Development
 

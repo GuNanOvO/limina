@@ -6,13 +6,13 @@ Requires=systemd-udevd.service
 
 [Service]
 WatchdogSec=30s
-Type=simple
-ExecStart=/usr/local/libexec/limina-helper --socket /run/limina/helper.sock --socket-group limina --require-exe /usr/local/bin/liminad --require-unit limina.service
+Type=notify
+ExecStart=/usr/local/libexec/limina-helper --socket /run/limina-helper/helper.sock --socket-group limina --require-exe /usr/local/bin/liminad --require-unit /system.slice/limina-system.service
 Restart=on-failure
 RestartSec=2
 Group=limina-helper
 SupplementaryGroups=limina-helper
-RuntimeDirectory=limina
+RuntimeDirectory=limina-helper
 RuntimeDirectoryMode=0755
 UMask=0077
 NoNewPrivileges=yes

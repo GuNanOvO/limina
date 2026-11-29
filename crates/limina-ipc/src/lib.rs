@@ -4,6 +4,22 @@
 
 use limina_proto::Side;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Resolve the daemon control socket. A root-owned system daemon uses
+/// `/run/limina/control.sock`; a per-user development daemon falls back to
+/// `$XDG_RUNTIME_DIR/limina/control.sock`.
+pub fn default_control_socket() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("LIMINA_CONTROL_SOCKET") {
+        return Some(PathBuf::from(path));
+    }
+    let system = PathBuf::from("/run/limina/control.sock");
+    if system.exists() {
+        return Some(system);
+    }
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|runtime| PathBuf::from(runtime).join("limina/control.sock"))
+}
 
 /// Commands accepted on the daemon's Unix control socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
