@@ -641,16 +641,13 @@ mod tests {
 
     #[test]
     fn paths_point_at_expected_files() {
-        let paths = Paths::from_dirs("/config/limina", "/run/user/12345/limina");
+        let paths = Paths::from_dirs("/config/limina", "/runtime/limina");
         assert_eq!(
             paths.identity_path(),
             Path::new("/config/limina/identity.key")
         );
         assert_eq!(paths.peers_path(), Path::new("/config/limina/peers.toml"));
-        assert_eq!(
-            paths.permit_path(),
-            Path::new("/run/user/12345/limina/enabled")
-        );
+        assert_eq!(paths.permit_path(), Path::new("/runtime/limina/enabled"));
     }
 
     #[test]
