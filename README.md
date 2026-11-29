@@ -20,8 +20,9 @@ This repository implements the core of a two-machine system:
 
 Not implemented yet: remote unlock, tray/short-code UI, N-machine layout
 negotiation, local cursor hiding/edge pushback, and hotplug handling. Helper
-injection was verified against a real kernel uinput device in a privileged
-container; evdev grab still needs a physical install test.
+injection and evdev grab were verified against real kernel virtual devices in
+privileged containers. Physical-device passthrough still needs an installed
+helper test.
 
 ## Architecture
 
