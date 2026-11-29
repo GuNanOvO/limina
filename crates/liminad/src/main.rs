@@ -513,6 +513,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         limina_core::LockState::Unknown
     };
+    let mut pre_watchdog = tokio::time::interval(Duration::from_secs(5));
+    pre_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let (stream, stream_fingerprint) = match args.role {
         RoleArg::Controlling => {
@@ -521,6 +523,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 return Err("--insecure-loopback requires a loopback address".into());
             }
             loop {
+                let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
                 let tcp = match TcpStream::connect(address).await {
                     Ok(tcp) => tcp,
                     Err(err) => {
@@ -584,7 +587,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             let listener = TcpListener::bind(address).await?;
             tracing::info!(address = %listener.local_addr()?, "waiting for peer");
             loop {
-                let (tcp, peer) = match listener.accept().await {
+                let (tcp, peer) = match tokio::select! {
+                    _ = pre_watchdog.tick() => {
+                        let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
+                        continue;
+                    }
+                    accepted = listener.accept() => accepted,
+                } {
                     Ok(accepted) => accepted,
                     Err(err) => {
                         tracing::warn!(%err, "peer accept failed; retrying");
@@ -797,7 +806,6 @@ async fn run_session(
         return Err("--allow-remote-unlock requires an active local input monitor".into());
     }
     refresh_status(&status, &session, enabled, true);
-    let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
     let mut watchdog_tick = tokio::time::interval(Duration::from_secs(5));
     watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -1369,6 +1377,7 @@ async fn serve_control(
             None => tracing::warn!(group, "control socket group not found"),
         }
     }
+    let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(value) => value,
