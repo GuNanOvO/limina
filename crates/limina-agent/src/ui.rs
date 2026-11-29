@@ -202,6 +202,14 @@ impl AgentApp {
             });
             ui.add_space(14.0);
             ui.horizontal(|ui| {
+                if model.pairing.is_none() && !model.busy {
+                    if ui
+                        .add_sized([110.0, 36.0], egui::Button::new("New code"))
+                        .clicked()
+                    {
+                        let _ = actions.send(Action::Pair);
+                    }
+                }
                 if ui
                     .add_sized([110.0, 36.0], egui::Button::new("Cancel"))
                     .clicked()
