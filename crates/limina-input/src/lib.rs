@@ -42,11 +42,11 @@ pub fn discover() -> io::Result<Vec<DeviceInfo>> {
         if class == DeviceClass::Other {
             continue;
         }
-        devices.push(DeviceInfo {
-            path,
-            name: device.name().unwrap_or("unknown").to_owned(),
-            class,
-        });
+        let name = device.name().unwrap_or("unknown").to_owned();
+        if name.starts_with("Limina ") {
+            continue;
+        }
+        devices.push(DeviceInfo { path, name, class });
     }
     Ok(devices)
 }
@@ -143,6 +143,65 @@ impl GrabbedDevice {
 impl Drop for GrabbedDevice {
     fn drop(&mut self) {
         self.ungrab();
+    }
+}
+
+/// Event capture from one or more grabbed devices.
+pub struct Capture {
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    events: Option<tokio::sync::mpsc::Receiver<WireEvent>>,
+}
+
+impl Capture {
+    pub async fn start(infos: &[DeviceInfo]) -> io::Result<Self> {
+        let (events, receiver) = tokio::sync::mpsc::channel(512);
+        let mut tasks = Vec::with_capacity(infos.len());
+        for info in infos {
+            let mut device = Device::open(&info.path)?;
+            device.grab()?;
+            let stream = device.into_event_stream()?;
+            let sender = events.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut stream = stream;
+                while let Ok(event) = stream.next_event().await {
+                    let wire = to_wire(&event);
+                    if !is_forwardable(&wire) {
+                        continue;
+                    }
+                    if sender.send(wire).await.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        drop(events);
+        Ok(Self {
+            tasks,
+            events: Some(receiver),
+        })
+    }
+
+    pub async fn next_event(&mut self) -> Option<WireEvent> {
+        match self.events.as_mut() {
+            Some(events) => events.recv().await,
+            None => None,
+        }
+    }
+
+    pub fn take_events(&mut self) -> Option<tokio::sync::mpsc::Receiver<WireEvent>> {
+        self.events.take()
+    }
+
+    pub fn stop(&mut self) {
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

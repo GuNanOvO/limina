@@ -1,0 +1,13 @@
+[package]
+name = "limina-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+limina-proto = { path = "../limina-proto" }
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -8,6 +8,8 @@ members = [
     "crates/limina-config",
     "crates/limina-input",
     "crates/limina-session",
+    "crates/limina-bridge",
+    "crates/limina-ipc",
     "crates/limina-linux-kde",
     "crates/limina-cli",
     "crates/liminad",
@@ -30,8 +32,12 @@ zeroize = { version = "1", features = ["derive"] }
 ed25519-dalek = { version = "2", features = ["zeroize"] }
 toml = "0.8"
 tempfile = "3"
-evdev = "0.13"
+evdev = { version = "0.13", features = ["tokio"] }
+zbus = { version = "5.13", default-features = false, features = ["tokio"] }
+serde_json = "1"
+rustix = { version = "1", features = ["process"] }
+tracing-subscriber = "0.3"
 postcard = { version = "1", features = ["alloc"] }
 clap = { version = "4.5", features = ["derive"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util", "sync"] }
 tracing = "0.1"

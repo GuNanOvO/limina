@@ -8,3 +8,4 @@ rust-version.workspace = true
 [dependencies]
 limina-proto = { path = "../limina-proto" }
 evdev.workspace = true
+tokio.workspace = true

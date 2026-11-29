@@ -1,9 +1,704 @@
-use limina_core::{Role, SessionState};
+//! Limina daemon: loopback session, control socket, and safety gates.
+
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use clap::{Parser, ValueEnum};
+use limina_config::{BootPermit, ConfigError, Identity, Paths, PeerStore, boot_id};
+use limina_input::{Capture, EV_SYN, Injector, SYN_REPORT, discover};
+use limina_ipc::{Command, Reply, Status};
+use limina_net::read_frame;
+use limina_proto::{
+    Bounds, Capabilities, DeviceClass, Hello, InputEvent, PROTOCOL_VERSION, Role, Side,
+};
+use limina_session::{Effect, InputSink, NoInput, Session};
+use tokio::io::{ReadHalf, WriteHalf};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::sync::{mpsc, oneshot};
+
+const DEFAULT_ADDR: &str = "127.0.0.1:7381";
+const CONTROL_CHANNEL: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum RoleArg {
+    Controlling,
+    Controlled,
+}
+
+impl RoleArg {
+    fn role(self) -> Role {
+        match self {
+            Self::Controlling => Role::Controlling,
+            Self::Controlled => Role::Controlled,
+        }
+    }
+}
+
+impl fmt::Display for RoleArg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Controlling => f.write_str("controlling"),
+            Self::Controlled => f.write_str("controlled"),
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "liminad", version, about = "Limina session daemon")]
+struct Args {
+    #[arg(long, value_enum)]
+    role: RoleArg,
+    /// Controller peer address. Loopback only until TLS is implemented.
+    #[arg(long, default_value = DEFAULT_ADDR)]
+    connect: String,
+    /// Controlled listen address. Loopback only until TLS is implemented.
+    #[arg(long, default_value = DEFAULT_ADDR)]
+    listen: String,
+    #[arg(long)]
+    config_dir: Option<PathBuf>,
+    #[arg(long)]
+    runtime_dir: Option<PathBuf>,
+    #[arg(long)]
+    control_socket: Option<PathBuf>,
+    /// Do not open /dev/uinput; useful for protocol tests.
+    #[arg(long)]
+    dry_run_input: bool,
+    /// Treat the local session as unlocked; for headless tests only.
+    #[arg(long)]
+    assume_unlocked: bool,
+    /// Allow starting without a per-boot enable token.
+    #[arg(long)]
+    allow_unenabled: bool,
+    /// Allow a peer that is not in the pinned store (pairing is not wired yet).
+    #[arg(long)]
+    allow_unpaired: bool,
+}
+
+enum Sink {
+    Dry(NoInput),
+    Real(Injector),
+}
+
+impl InputSink for Sink {
+    fn apply(&mut self, batch: &limina_proto::InputBatch) -> io::Result<()> {
+        match self {
+            Self::Dry(_) => Ok(()),
+            Self::Real(injector) => injector.apply(&batch.events),
+        }
+    }
+
+    fn release_all(&mut self) -> io::Result<()> {
+        match self {
+            Self::Dry(_) => Ok(()),
+            Self::Real(injector) => injector.release_all(),
+        }
+    }
+}
+
+enum Event {
+    Enable(oneshot::Sender<Reply>),
+    Disable(oneshot::Sender<Reply>),
+    Edge {
+        side: Side,
+        along: u16,
+        reply: oneshot::Sender<Reply>,
+    },
+}
 
 #[tokio::main]
-async fn main() -> limina_core::Result<()> {
-    tracing::info!("liminad starting (skeleton)");
-    let state = SessionState::new(Role::Controlling);
-    tracing::debug!(?state, "initial session state");
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .init();
+    let args = Args::parse();
+    run(args).await
+}
+
+async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    let paths = match (&args.config_dir, &args.runtime_dir) {
+        (Some(config), Some(runtime)) => Paths::from_dirs(config, runtime),
+        (None, None) => Paths::from_env()?,
+        _ => return Err("--config-dir and --runtime-dir must be supplied together".into()),
+    };
+    fs::create_dir_all(&paths.config_dir)?;
+    fs::set_permissions(&paths.config_dir, fs::Permissions::from_mode(0o700))?;
+    fs::create_dir_all(&paths.runtime_dir)?;
+    fs::set_permissions(&paths.runtime_dir, fs::Permissions::from_mode(0o700))?;
+
+    let identity = Identity::load_or_create(&paths.config_dir)?;
+    let store = PeerStore::load(paths.peers_path())?;
+    let permit = BootPermit::new(paths.runtime_dir.clone());
+    let uid = rustix::process::getuid().as_raw();
+    let boot = boot_id().unwrap_or_else(|err| {
+        tracing::warn!(%err, "boot id unavailable; per-boot permit disabled");
+        String::new()
+    });
+    let enabled = args.allow_unenabled || (!boot.is_empty() && permit.is_enabled(uid, &boot));
+
+    let status = Arc::new(Mutex::new(Status {
+        role: args.role.to_string(),
+        mode: "Waiting".to_owned(),
+        lock: "Unknown".to_owned(),
+        peer: None,
+        epoch: 0,
+        enabled,
+        connected: false,
+    }));
+
+    let socket = args
+        .control_socket
+        .clone()
+        .unwrap_or_else(|| paths.runtime_dir.join("control.sock"));
+    let (event_tx, event_rx) = mpsc::channel(CONTROL_CHANNEL);
+    tokio::spawn(serve_control(socket.clone(), event_tx, status.clone()));
+
+    tracing::info!(
+        role = %args.role,
+        peer = %hex(&identity.peer_id().0),
+        enabled,
+        socket = %socket.display(),
+        "liminad starting"
+    );
+
+    let initial_lock = if args.assume_unlocked {
+        limina_core::LockState::Unlocked
+    } else {
+        limina_core::LockState::Unknown
+    };
+
+    let stream = match args.role {
+        RoleArg::Controlling => {
+            let address = resolve_loopback(&args.connect)?;
+            TcpStream::connect(address).await?
+        }
+        RoleArg::Controlled => {
+            let address = resolve_loopback(&args.listen)?;
+            let listener = TcpListener::bind(address).await?;
+            tracing::info!(address = %listener.local_addr()?, "waiting for peer");
+            let (stream, peer) = listener.accept().await?;
+            if !peer.ip().is_loopback() {
+                return Err(format!("non-loopback peer {peer} rejected without TLS").into());
+            }
+            stream
+        }
+    };
+
+    let sink = if args.dry_run_input || args.role == RoleArg::Controlling {
+        Sink::Dry(NoInput)
+    } else {
+        Sink::Real(Injector::new()?)
+    };
+    let hello = make_hello(args.role.role(), &identity)?;
+    let mut session = match args.role {
+        RoleArg::Controlling => Session::controller_with_sink(stream, hello, sink).await?,
+        RoleArg::Controlled => Session::controlled(stream, hello, 1, sink).await?,
+    };
+
+    if !args.allow_unpaired && !store.contains(session.peer()) {
+        return Err(format!(
+            "peer {} is not pinned; pair it first",
+            hex(&session.peer().0)
+        )
+        .into());
+    }
+
+    {
+        let mut status = status.lock().expect("status mutex");
+        status.peer = Some(hex(&session.peer().0));
+        status.connected = true;
+    }
+    tracing::info!(peer = %hex(&session.peer().0), "peer connected");
+
+    session.observe_lock(initial_lock).await?;
+    if enabled
+        && (args.role == RoleArg::Controlled || initial_lock == limina_core::LockState::Unlocked)
+    {
+        session.enable()?;
+    }
+
+    run_session(
+        session,
+        args.role,
+        event_rx,
+        status,
+        permit,
+        uid,
+        boot,
+        args.assume_unlocked,
+        enabled,
+        args.dry_run_input,
+    )
+    .await?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_session(
+    mut session: Session<ReadHalf<TcpStream>, WriteHalf<TcpStream>, Sink>,
+    role: RoleArg,
+    mut events: mpsc::Receiver<Event>,
+    status: Arc<Mutex<Status>>,
+    permit: BootPermit,
+    uid: u32,
+    boot: String,
+    assume_unlocked: bool,
+    mut enabled: bool,
+    dry_run_input: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut reader = session.take_reader().ok_or("session reader unavailable")?;
+    let (message_tx, mut messages) = mpsc::channel(CONTROL_CHANNEL);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            match read_frame(&mut reader).await {
+                Ok(message) => {
+                    if message_tx.send(message).await.is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    tracing::info!(%err, "peer reader stopped");
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut lock_tick = tokio::time::interval(Duration::from_millis(750));
+    lock_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut capture: Option<Capture> = None;
+    let mut input_events: Option<mpsc::Receiver<InputEvent>> = None;
+    let mut pending_input: Vec<InputEvent> = Vec::new();
+    refresh_status(&status, &session, enabled, true);
+
+    loop {
+        tokio::select! {
+            message = messages.recv() => {
+                let Some(message) = message else { break; };
+                match session.handle(message).await {
+                    Ok(effects) => {
+                        log_effects(&effects);
+                        apply_effects(
+                            &effects,
+                            &mut session,
+                            &mut capture,
+                            &mut input_events,
+                            &mut pending_input,
+                            dry_run_input,
+                        )
+                        .await;
+                        refresh_status(&status, &session, enabled, true);
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "session message failed");
+                        break;
+                    }
+                }
+            }
+            event = events.recv() => {
+                let Some(event) = event else { break; };
+                let effects =
+                    handle_event(event, &mut session, role, &mut enabled, &permit, uid, &boot).await;
+                apply_effects(
+                    &effects,
+                    &mut session,
+                    &mut capture,
+                    &mut input_events,
+                    &mut pending_input,
+                    dry_run_input,
+                )
+                .await;
+                refresh_status(&status, &session, enabled, true);
+            }
+            _ = lock_tick.tick(), if !assume_unlocked => {
+                let lock = query_lock().await;
+                match session.observe_lock(lock).await {
+                    Ok(effects) => {
+                        log_effects(&effects);
+                        apply_effects(
+                            &effects,
+                            &mut session,
+                            &mut capture,
+                            &mut input_events,
+                            &mut pending_input,
+                            dry_run_input,
+                        )
+                        .await;
+                        if enabled
+                            && lock == limina_core::LockState::Unlocked
+                            && session.state().mode() == limina_core::Mode::Waiting
+                        {
+                            if let Err(err) = session.enable() {
+                                tracing::warn!(%err, "enable after unlock failed");
+                            }
+                        }
+                        refresh_status(&status, &session, enabled, true);
+                    }
+                    Err(err) => tracing::warn!(%err, "lock observation failed"),
+                }
+            }
+            event = async {
+                match input_events.as_mut() {
+                    Some(events) => events.recv().await,
+                    None => std::future::pending::<Option<InputEvent>>().await,
+                }
+            } => {
+                match event {
+                    Some(event) => {
+                        pending_input.push(event);
+                        let frame_end = pending_input.last().is_some_and(|event| {
+                            event.kind == EV_SYN && event.code == SYN_REPORT
+                        });
+                        if frame_end {
+                            let events = std::mem::take(&mut pending_input);
+                            if let Some(batch) = session.input_batch(events) {
+                                if let Err(err) = session.send_input(batch).await {
+                                    tracing::warn!(%err, "input forward failed");
+                                    let effects = session
+                                        .release(limina_core::LeaveReason::LinkLost)
+                                        .await
+                                        .unwrap_or_default();
+                                    apply_effects(
+                                        &effects,
+                                        &mut session,
+                                        &mut capture,
+                                        &mut input_events,
+                                        &mut pending_input,
+                                        dry_run_input,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        input_events = None;
+                    }
+                }
+            }
+        }
+    }
+
+    reader_task.abort();
+    if let Ok(mut status) = status.lock() {
+        status.connected = false;
+    }
+    Ok(())
+}
+
+async fn handle_event(
+    event: Event,
+    session: &mut Session<ReadHalf<TcpStream>, WriteHalf<TcpStream>, Sink>,
+    role: RoleArg,
+    enabled: &mut bool,
+    permit: &BootPermit,
+    uid: u32,
+    boot: &str,
+) -> Vec<Effect> {
+    match event {
+        Event::Enable(reply) => {
+            if boot.is_empty() {
+                let _ = reply.send(Reply::error("boot id unavailable; cannot enable"));
+                return Vec::new();
+            }
+            if let Err(err) = permit.enable(uid, boot) {
+                let _ = reply.send(Reply::error(format!("enable failed: {err}")));
+                return Vec::new();
+            }
+            *enabled = true;
+            let message = match session.enable() {
+                Ok(_) => "enabled".to_owned(),
+                Err(err) => format!("enabled, waiting for unlock ({err})"),
+            };
+            let _ = reply.send(Reply::ok(message, None));
+            Vec::new()
+        }
+        Event::Disable(reply) => {
+            *enabled = false;
+            let permit_result = permit.disable();
+            let session_result = session.disable().await;
+            let effects = match (permit_result, session_result) {
+                (Ok(()), Ok(effects)) => {
+                    log_effects(&effects);
+                    effects
+                }
+                (Err(err), _) => {
+                    let _ = reply.send(Reply::ok(format!("permit disable failed: {err}"), None));
+                    return Vec::new();
+                }
+                (_, Err(err)) => {
+                    let _ = reply.send(Reply::ok(format!("session disable failed: {err}"), None));
+                    return Vec::new();
+                }
+            };
+            let _ = reply.send(Reply::ok("disabled", None));
+            effects
+        }
+        Event::Edge { side, along, reply } => {
+            let (reply_value, effects) = match role {
+                RoleArg::Controlling => match session.on_edge(side, along).await {
+                    Ok(effects) => {
+                        log_effects(&effects);
+                        (Reply::ok("edge accepted", None), effects)
+                    }
+                    Err(err) => (Reply::error(format!("edge rejected: {err}")), Vec::new()),
+                },
+                RoleArg::Controlled => match session.send_edge(side, along).await {
+                    Ok(()) => (Reply::ok("edge accepted", None), Vec::new()),
+                    Err(err) => (Reply::error(format!("edge rejected: {err}")), Vec::new()),
+                },
+            };
+            let _ = reply.send(reply_value);
+            effects
+        }
+    }
+}
+
+async fn apply_effects(
+    effects: &[Effect],
+    session: &mut Session<ReadHalf<TcpStream>, WriteHalf<TcpStream>, Sink>,
+    capture: &mut Option<Capture>,
+    input_events: &mut Option<mpsc::Receiver<InputEvent>>,
+    pending_input: &mut Vec<InputEvent>,
+    dry_run_input: bool,
+) {
+    for effect in effects {
+        match effect {
+            Effect::EnterHeld if !dry_run_input => {
+                if capture.is_some() {
+                    continue;
+                }
+                let devices = match discover() {
+                    Ok(devices) => devices,
+                    Err(err) => {
+                        tracing::warn!(%err, "input discovery failed");
+                        continue;
+                    }
+                };
+                if devices.is_empty() {
+                    tracing::warn!("no keyboard or pointer found to grab");
+                    continue;
+                }
+                match Capture::start(&devices).await {
+                    Ok(mut new_capture) => {
+                        *input_events = new_capture.take_events();
+                        *capture = Some(new_capture);
+                        tracing::info!(devices = devices.len(), "controller grabbing input");
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "input grab failed");
+                        if let Ok(release_effects) =
+                            session.release(limina_core::LeaveReason::LinkLost).await
+                        {
+                            log_effects(&release_effects);
+                        }
+                    }
+                }
+            }
+            Effect::LeftHeld(_)
+            | Effect::SafeLocal(_)
+            | Effect::HandoffCancelled
+            | Effect::Disarmed => {
+                if let Some(mut capture) = capture.take() {
+                    capture.stop();
+                    tracing::info!("controller released input");
+                }
+                *input_events = None;
+                pending_input.clear();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn log_effects(effects: &[Effect]) {
+    for effect in effects {
+        tracing::info!(?effect, "session effect");
+    }
+}
+
+fn refresh_status(
+    status: &Arc<Mutex<Status>>,
+    session: &Session<ReadHalf<TcpStream>, WriteHalf<TcpStream>, Sink>,
+    enabled: bool,
+    connected: bool,
+) {
+    let state = session.state();
+    if let Ok(mut status) = status.lock() {
+        status.mode = format!("{:?}", state.mode());
+        status.lock = format!("{:?}", state.lock());
+        status.peer = Some(hex(&session.peer().0));
+        status.epoch = state.epoch();
+        status.enabled = enabled;
+        status.connected = connected;
+    }
+}
+
+async fn serve_control(socket: PathBuf, events: mpsc::Sender<Event>, status: Arc<Mutex<Status>>) {
+    if let Some(parent) = socket.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            tracing::error!(%err, "control socket directory failed");
+            return;
+        }
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    let _ = fs::remove_file(&socket);
+    let listener = match UnixListener::bind(&socket) {
+        Ok(listener) => listener,
+        Err(err) => {
+            tracing::error!(%err, "control socket bind failed");
+            return;
+        }
+    };
+    if let Err(err) = fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)) {
+        tracing::warn!(%err, "control socket permissions failed");
+    }
+    loop {
+        let (stream, _) = match listener.accept().await {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!(%err, "control accept failed");
+                continue;
+            }
+        };
+        let events = events.clone();
+        let status = status.clone();
+        tokio::spawn(async move {
+            if let Err(err) = handle_control(stream, events, status).await {
+                tracing::debug!(%err, "control connection failed");
+            }
+        });
+    }
+}
+
+async fn handle_control(
+    mut stream: UnixStream,
+    events: mpsc::Sender<Event>,
+    status: Arc<Mutex<Status>>,
+) -> io::Result<()> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut reader = BufReader::new(&mut stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).await? == 0 {
+        return Ok(());
+    }
+    let command: Command = match serde_json::from_str(line.trim()) {
+        Ok(command) => command,
+        Err(err) => {
+            let reply = Reply::error(format!("invalid command: {err}"));
+            write_reply(&mut stream, &reply).await?;
+            return Ok(());
+        }
+    };
+    let reply = match command {
+        Command::Status => {
+            let snapshot = status.lock().ok().map(|status| status.clone());
+            Reply::ok("status", snapshot)
+        }
+        Command::Enable => request(&events, Event::Enable).await,
+        Command::Disable => request(&events, Event::Disable).await,
+        command @ Command::Edge { .. } => {
+            let (Some(side), Some(along)) = (command.side(), command.along()) else {
+                let reply = Reply::error("invalid edge hint");
+                write_reply(&mut stream, &reply).await?;
+                return Ok(());
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if events
+                .send(Event::Edge {
+                    side,
+                    along,
+                    reply: reply_tx,
+                })
+                .await
+                .is_err()
+            {
+                Reply::error("daemon stopped")
+            } else {
+                reply_rx
+                    .await
+                    .unwrap_or_else(|_| Reply::error("daemon stopped"))
+            }
+        }
+    };
+    write_reply(&mut stream, &reply).await
+}
+
+async fn request<F>(events: &mpsc::Sender<Event>, make: F) -> Reply
+where
+    F: FnOnce(oneshot::Sender<Reply>) -> Event,
+{
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if events.send(make(reply_tx)).await.is_err() {
+        return Reply::error("daemon stopped");
+    }
+    reply_rx
+        .await
+        .unwrap_or_else(|_| Reply::error("daemon stopped"))
+}
+
+async fn write_reply(stream: &mut UnixStream, reply: &Reply) -> io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut line = serde_json::to_vec(reply).map_err(io::Error::other)?;
+    line.push(b'\n');
+    stream.write_all(&line).await
+}
+
+fn resolve_loopback(address: &str) -> Result<std::net::SocketAddr, Box<dyn std::error::Error>> {
+    let address: std::net::SocketAddr = address.parse()?;
+    if !address.ip().is_loopback() {
+        return Err(format!("{address} is not loopback; TLS is required for LAN").into());
+    }
+    Ok(address)
+}
+
+fn make_hello(role: Role, identity: &Identity) -> Result<Hello, ConfigError> {
+    let mut nonce = [0u8; 16];
+    getrandom::getrandom(&mut nonce).map_err(|_| ConfigError::Random)?;
+    Ok(Hello {
+        protocol_version: PROTOCOL_VERSION,
+        role,
+        peer_id: identity.peer_id(),
+        nonce,
+        bounds: Bounds::default(),
+        scale_milli: 1000,
+        capabilities: Capabilities::EDGE_SWITCH,
+        device_class: DeviceClass::RelativePointer,
+    })
+}
+
+async fn query_lock() -> limina_core::LockState {
+    let Ok(connection) = zbus::Connection::system().await else {
+        return limina_core::LockState::Unknown;
+    };
+    let Ok(proxy) = zbus::Proxy::new(
+        &connection,
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1/session/self",
+        "org.freedesktop.login1.Session",
+    )
+    .await
+    else {
+        return limina_core::LockState::Unknown;
+    };
+    match proxy.get_property::<bool>("LockedHint").await {
+        Ok(true) => limina_core::LockState::Locked,
+        Ok(false) => limina_core::LockState::Unlocked,
+        Err(_) => limina_core::LockState::Unknown,
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
 }

@@ -5,9 +5,9 @@
 // whether a handoff is allowed. Keyboard/mouse capture remains in the
 // privileged evdev helper.
 
-const SERVICE = "org.limina.Daemon";
-const PATH = "/org/limina/Daemon";
-const INTERFACE = "org.limina.Daemon";
+const SERVICE = "org.limina.Bridge";
+const PATH = "/org/limina/Bridge";
+const INTERFACE = "org.limina.Bridge";
 const EDGE_TOLERANCE = 1;
 const EDGE_REPEAT_MS = 40;
 
@@ -93,4 +93,5 @@ function onCursorChanged() {
 }
 
 workspace.cursorPosChanged.connect(onCursorChanged);
+callDBus(SERVICE, PATH, INTERFACE, "Hello");
 onCursorChanged();

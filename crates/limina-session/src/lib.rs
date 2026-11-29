@@ -25,6 +25,7 @@ pub enum SessionError {
     NotHeld,
     NotReceiving,
     NotEdging,
+    ReaderTaken,
     Input(io::Error),
 }
 
@@ -45,6 +46,7 @@ impl fmt::Display for SessionError {
             Self::NotHeld => f.write_str("controller does not currently hold input"),
             Self::NotReceiving => f.write_str("controlled side is not receiving input"),
             Self::NotEdging => f.write_str("edge emission is not allowed in this mode"),
+            Self::ReaderTaken => f.write_str("session reader was already taken"),
             Self::Input(err) => write!(f, "input backend error: {err}"),
         }
     }
@@ -115,8 +117,9 @@ impl InputSink for NoInput {
     }
 }
 
-pub struct Session<S, I = NoInput> {
-    io: S,
+pub struct Session<R, W, I = NoInput> {
+    reader: Option<R>,
+    writer: W,
     state: SessionState,
     peer: PeerId,
     local: PeerId,
@@ -127,15 +130,17 @@ pub struct Session<S, I = NoInput> {
     last_ack: u32,
 }
 
-impl<S> Session<S, NoInput>
+impl<S> Session<tokio::io::ReadHalf<S>, tokio::io::WriteHalf<S>, NoInput>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     pub async fn controller(mut io: S, hello: Hello) -> Result<Self, SessionError> {
         let local = hello.peer_id;
         let peer_session = controller_handshake(&mut io, hello).await?;
+        let (reader, writer) = tokio::io::split(io);
         Ok(Self {
-            io,
+            reader: Some(reader),
+            writer,
             state: SessionState::new(Role::Controlling),
             peer: peer_session.peer,
             local,
@@ -148,22 +153,23 @@ where
     }
 }
 
-impl<S, I> Session<S, I>
+impl<S, I> Session<tokio::io::ReadHalf<S>, tokio::io::WriteHalf<S>, I>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     I: InputSink,
 {
-    pub async fn controlled(
+    pub async fn controller_with_sink(
         mut io: S,
         hello: Hello,
-        epoch: u32,
         sink: I,
     ) -> Result<Self, SessionError> {
         let local = hello.peer_id;
-        let peer_session = controlled_handshake(&mut io, hello, epoch).await?;
+        let peer_session = controller_handshake(&mut io, hello).await?;
+        let (reader, writer) = tokio::io::split(io);
         Ok(Self {
-            io,
-            state: SessionState::new(Role::Controlled),
+            reader: Some(reader),
+            writer,
+            state: SessionState::new(Role::Controlling),
             peer: peer_session.peer,
             local,
             common_caps: peer_session.common_caps,
@@ -174,6 +180,36 @@ where
         })
     }
 
+    pub async fn controlled(
+        mut io: S,
+        hello: Hello,
+        epoch: u32,
+        sink: I,
+    ) -> Result<Self, SessionError> {
+        let local = hello.peer_id;
+        let peer_session = controlled_handshake(&mut io, hello, epoch).await?;
+        let (reader, writer) = tokio::io::split(io);
+        Ok(Self {
+            reader: Some(reader),
+            writer,
+            state: SessionState::new(Role::Controlled),
+            peer: peer_session.peer,
+            local,
+            common_caps: peer_session.common_caps,
+            sink,
+            next_seq: 1,
+            last_input_seq: 0,
+            last_ack: 0,
+        })
+    }
+}
+
+impl<R, W, I> Session<R, W, I>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    I: InputSink,
+{
     pub fn state(&self) -> &SessionState {
         &self.state
     }
@@ -200,6 +236,37 @@ where
 
     pub async fn observe_lock(&mut self, lock: LockState) -> Result<Vec<Effect>, SessionError> {
         let transition = self.state.observe_lock(lock);
+        self.local_release_effects(transition).await
+    }
+
+    /// Disable this session, releasing any local grab or remote injection.
+    pub async fn disable(&mut self) -> Result<Vec<Effect>, SessionError> {
+        let transition = self.state.disable();
+        self.local_release_effects(transition).await
+    }
+
+    pub async fn release(&mut self, reason: LeaveReason) -> Result<Vec<Effect>, SessionError> {
+        let transition = self.state.release(reason);
+        self.local_release_effects(transition).await
+    }
+
+    /// Build an input batch with the next sequence while holding focus.
+    pub fn input_batch(&mut self, events: Vec<limina_proto::InputEvent>) -> Option<InputBatch> {
+        if !self.state.can_forward_input() {
+            return None;
+        }
+        let seq = self.alloc_seq();
+        Some(InputBatch {
+            epoch: self.state.epoch(),
+            seq,
+            events,
+        })
+    }
+
+    async fn local_release_effects(
+        &mut self,
+        transition: Transition,
+    ) -> Result<Vec<Effect>, SessionError> {
         match transition {
             Transition::LeftHeld(reason) => {
                 self.send_focus_released().await?;
@@ -215,7 +282,12 @@ where
     }
 
     pub async fn next_message(&mut self) -> Result<Message, SessionError> {
-        Ok(read_frame(&mut self.io).await?)
+        let reader = self.reader.as_mut().ok_or(SessionError::ReaderTaken)?;
+        Ok(read_frame(reader).await?)
+    }
+
+    pub fn take_reader(&mut self) -> Option<R> {
+        self.reader.take()
     }
 
     pub async fn handle_next(&mut self) -> Result<Vec<Effect>, SessionError> {
@@ -310,7 +382,7 @@ where
     }
 
     async fn send(&mut self, message: &Message) -> Result<(), SessionError> {
-        write_frame(&mut self.io, message).await?;
+        write_frame(&mut self.writer, message).await?;
         Ok(())
     }
 

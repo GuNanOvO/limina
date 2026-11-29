@@ -5,5 +5,11 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[[bin]]
+name = "limina"
+path = "src/main.rs"
+
 [dependencies]
 clap.workspace = true
+limina-ipc = { path = "../limina-ipc" }
+serde_json.workspace = true
