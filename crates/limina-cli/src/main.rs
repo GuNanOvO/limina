@@ -1,10 +1,14 @@
 use std::io::{BufRead, BufReader, Write};
+use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use limina_config::{Identity, Paths, PeerRecord, PeerStore};
 use limina_ipc::{Command, Reply, Status};
+use limina_pair::{PairTransportError, PairingCode, pair_controller};
+use tokio::net::TcpStream;
 
 /// Limina control CLI.
 #[derive(Debug, Parser)]
@@ -33,6 +37,18 @@ enum CommandLine {
         /// Position along the edge, 0..=1000.
         #[arg(default_value = "500")]
         along: u16,
+    },
+    /// Pair with a controlled daemon using its one-time code.
+    Pair {
+        /// Controlled pairing address.
+        #[arg(long, default_value = "127.0.0.1:7382")]
+        connect: String,
+        /// The 8-digit code shown by the controlled side.
+        #[arg(long)]
+        code: String,
+        /// Name to store for this peer.
+        #[arg(long, default_value = "paired")]
+        name: String,
     },
 }
 
@@ -73,7 +89,8 @@ impl SideArg {
     }
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let cli = Cli::parse();
     let socket = match cli.control_socket {
         Some(socket) => socket,
@@ -99,6 +116,11 @@ fn main() -> ExitCode {
             }
             command
         }
+        CommandLine::Pair {
+            connect,
+            code,
+            name,
+        } => return pair(&connect, &code, &name).await,
     };
     match send(&socket, &command) {
         Ok(reply) => {
@@ -114,6 +136,54 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+async fn pair(connect: &str, code: &str, name: &str) -> ExitCode {
+    match pair_inner(connect, code, name).await {
+        Ok(peer) => {
+            println!("paired peer {peer}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("limina: pairing failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn pair_inner(connect: &str, code: &str, name: &str) -> Result<String, PairTransportError> {
+    let code = PairingCode::new(code).map_err(PairTransportError::Pair)?;
+    let address: SocketAddr = connect
+        .parse()
+        .map_err(|_| PairTransportError::Io(std::io::Error::other("invalid pairing address")))?;
+    if !address.ip().is_loopback() {
+        return Err(PairTransportError::Io(std::io::Error::other(
+            "pairing is loopback-only until TLS is implemented",
+        )));
+    }
+    let paths = Paths::from_env().map_err(config_error)?;
+    let identity = Identity::load_or_create(&paths.config_dir).map_err(config_error)?;
+    let mut store = PeerStore::load(paths.peers_path()).map_err(config_error)?;
+    let mut stream = TcpStream::connect(address)
+        .await
+        .map_err(PairTransportError::Io)?;
+    let remote = pair_controller(&mut stream, &code, identity.peer_id()).await?;
+    let record = PeerRecord::new(remote, name, None).map_err(config_error)?;
+    store.upsert(record).map_err(config_error)?;
+    Ok(hex(&remote.0))
+}
+
+fn config_error(err: limina_config::ConfigError) -> PairTransportError {
+    PairTransportError::Io(std::io::Error::other(err.to_string()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
 }
 
 fn send(socket: &PathBuf, command: &Command) -> Result<Reply, Box<dyn std::error::Error>> {

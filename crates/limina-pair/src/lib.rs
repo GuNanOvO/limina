@@ -3,13 +3,16 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
+use std::io;
 
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use limina_proto::PeerId;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 const PAIR_IDENTITY: &[u8] = b"limina-pair-v1";
@@ -251,6 +254,141 @@ fn confirm_tag(key: &[u8; 32], transcript: &[u8; 32]) -> Result<[u8; 32], Pairin
     Ok(tag)
 }
 
+const PAIR_MAX_FRAME: usize = 4096;
+
+#[derive(Debug)]
+pub enum PairTransportError {
+    Pair(PairingError),
+    Io(io::Error),
+    Decode(postcard::Error),
+    TooLarge,
+    Closed,
+}
+
+impl fmt::Display for PairTransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pair(err) => write!(f, "pairing failed: {err}"),
+            Self::Io(err) => write!(f, "pairing I/O failed: {err}"),
+            Self::Decode(err) => write!(f, "pairing message decode failed: {err}"),
+            Self::TooLarge => f.write_str("pairing message is too large"),
+            Self::Closed => f.write_str("pairing connection closed"),
+        }
+    }
+}
+
+impl std::error::Error for PairTransportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Pair(err) => Some(err),
+            Self::Io(err) => Some(err),
+            Self::Decode(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<PairingError> for PairTransportError {
+    fn from(value: PairingError) -> Self {
+        Self::Pair(value)
+    }
+}
+
+impl From<io::Error> for PairTransportError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<postcard::Error> for PairTransportError {
+    fn from(value: postcard::Error) -> Self {
+        Self::Decode(value)
+    }
+}
+
+pub async fn write_pairing<W, T>(writer: &mut W, message: &T) -> Result<(), PairTransportError>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let body = postcard::to_allocvec(message)?;
+    if body.len() > PAIR_MAX_FRAME {
+        return Err(PairTransportError::TooLarge);
+    }
+    writer.write_all(&(body.len() as u32).to_be_bytes()).await?;
+    writer.write_all(&body).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+pub async fn read_pairing<R, T>(reader: &mut R) -> Result<T, PairTransportError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut header = [0u8; 4];
+    match reader.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+            return Err(PairTransportError::Closed);
+        }
+        Err(err) => return Err(PairTransportError::Io(err)),
+    }
+    let length = u32::from_be_bytes(header) as usize;
+    if length > PAIR_MAX_FRAME {
+        return Err(PairTransportError::TooLarge);
+    }
+    let mut body = vec![0u8; length];
+    match reader.read_exact(&mut body).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+            return Err(PairTransportError::Closed);
+        }
+        Err(err) => return Err(PairTransportError::Io(err)),
+    }
+    Ok(postcard::from_bytes(&body)?)
+}
+
+/// Controller side of a one-shot pairing exchange.
+pub async fn pair_controller<S>(
+    stream: &mut S,
+    code: &PairingCode,
+    local: PeerId,
+) -> Result<PeerId, PairTransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut session, hello) = PairingSession::start(code, local)?;
+    write_pairing(stream, &hello).await?;
+    let remote: PairingHello = read_pairing(stream).await?;
+    let remote_peer = remote.peer_id;
+    let confirm = session.finish(remote)?;
+    write_pairing(stream, &confirm).await?;
+    let peer_confirm: PairingConfirm = read_pairing(stream).await?;
+    session.verify_confirm(peer_confirm)?;
+    Ok(remote_peer)
+}
+
+/// Controlled side of a one-shot pairing exchange.
+pub async fn pair_controlled<S>(
+    stream: &mut S,
+    code: &PairingCode,
+    local: PeerId,
+) -> Result<PeerId, PairTransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let remote: PairingHello = read_pairing(stream).await?;
+    let remote_peer = remote.peer_id;
+    let (mut session, hello) = PairingSession::start(code, local)?;
+    write_pairing(stream, &hello).await?;
+    let confirm = session.finish(remote)?;
+    write_pairing(stream, &confirm).await?;
+    let peer_confirm: PairingConfirm = read_pairing(stream).await?;
+    session.verify_confirm(peer_confirm)?;
+    Ok(remote_peer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,6 +399,41 @@ mod tests {
 
     fn peer(value: u8) -> PeerId {
         PeerId([value; 16])
+    }
+
+    #[tokio::test]
+    async fn pairing_over_duplex_succeeds() {
+        let (mut controller, mut controlled) = tokio::io::duplex(4096);
+        let controller_code = code("12345678");
+        let controlled_code = code("12345678");
+        let controlled_task = tokio::spawn(async move {
+            pair_controlled(&mut controlled, &controlled_code, peer(2)).await
+        });
+        let remote = pair_controller(&mut controller, &controller_code, peer(1))
+            .await
+            .expect("controller pairing");
+        assert_eq!(remote, peer(2));
+        let remote = controlled_task
+            .await
+            .expect("join")
+            .expect("controlled pairing");
+        assert_eq!(remote, peer(1));
+    }
+
+    #[tokio::test]
+    async fn pairing_over_duplex_rejects_wrong_code() {
+        let (mut controller, mut controlled) = tokio::io::duplex(4096);
+        let controller_code = code("12345678");
+        let controlled_code = code("87654321");
+        let controlled_task = tokio::spawn(async move {
+            pair_controlled(&mut controlled, &controlled_code, peer(2)).await
+        });
+        let result = pair_controller(&mut controller, &controller_code, peer(1)).await;
+        assert!(matches!(
+            result,
+            Err(PairTransportError::Pair(PairingError::ConfirmMismatch))
+        ));
+        let _ = controlled_task.await;
     }
 
     #[test]

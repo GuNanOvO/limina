@@ -11,6 +11,7 @@ limina-core = { path = "../limina-core" }
 limina-input = { path = "../limina-input" }
 limina-ipc = { path = "../limina-ipc" }
 limina-net = { path = "../limina-net" }
+limina-pair = { path = "../limina-pair" }
 limina-proto = { path = "../limina-proto" }
 limina-session = { path = "../limina-session" }
 clap.workspace = true

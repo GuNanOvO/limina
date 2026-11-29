@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
-use limina_config::{BootPermit, ConfigError, Identity, Paths, PeerStore, boot_id};
+use limina_config::{BootPermit, ConfigError, Identity, Paths, PeerRecord, PeerStore, boot_id};
 use limina_input::{Capture, EV_SYN, Injector, SYN_REPORT, discover};
 use limina_ipc::{Command, Reply, Status};
 use limina_net::read_frame;
+use limina_pair::{PairingCode, pair_controlled};
 use limina_proto::{
     Bounds, Capabilities, DeviceClass, Hello, InputEvent, PROTOCOL_VERSION, Role, Side,
 };
@@ -76,9 +77,15 @@ struct Args {
     /// Allow starting without a per-boot enable token.
     #[arg(long)]
     allow_unenabled: bool,
-    /// Allow a peer that is not in the pinned store (pairing is not wired yet).
+    /// Allow a peer that is not in the pinned store.
     #[arg(long)]
     allow_unpaired: bool,
+    /// Generate a one-time code, accept one pairing, pin it, and exit.
+    #[arg(long)]
+    pair: bool,
+    /// Pairing listen address.
+    #[arg(long, default_value = "127.0.0.1:7382")]
+    pair_listen: String,
 }
 
 enum Sink {
@@ -133,9 +140,28 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     fs::set_permissions(&paths.runtime_dir, fs::Permissions::from_mode(0o700))?;
 
     let identity = Identity::load_or_create(&paths.config_dir)?;
-    let store = PeerStore::load(paths.peers_path())?;
+    let mut store = PeerStore::load(paths.peers_path())?;
     let permit = BootPermit::new(paths.runtime_dir.clone());
     let uid = rustix::process::getuid().as_raw();
+
+    if args.pair {
+        let address = resolve_loopback(&args.pair_listen)?;
+        let listener = TcpListener::bind(address).await?;
+        let code = PairingCode::generate()?;
+        println!("pairing code: {code}");
+        use std::io::Write as _;
+        std::io::stdout().flush()?;
+        tracing::info!(code = %code, "pairing code generated");
+        let (mut stream, peer) = listener.accept().await?;
+        if !peer.ip().is_loopback() {
+            return Err(format!("non-loopback pairing peer {peer} rejected").into());
+        }
+        let remote = pair_controlled(&mut stream, &code, identity.peer_id()).await?;
+        let record = PeerRecord::new(remote, "paired", Some(uid))?;
+        store.upsert(record)?;
+        println!("paired peer {}", hex(&remote.0));
+        return Ok(());
+    }
     let boot = boot_id().unwrap_or_else(|err| {
         tracing::warn!(%err, "boot id unavailable; per-boot permit disabled");
         String::new()
@@ -478,11 +504,21 @@ async fn apply_effects(
                     Ok(devices) => devices,
                     Err(err) => {
                         tracing::warn!(%err, "input discovery failed");
+                        if let Ok(release_effects) =
+                            session.release(limina_core::LeaveReason::LinkLost).await
+                        {
+                            log_effects(&release_effects);
+                        }
                         continue;
                     }
                 };
                 if devices.is_empty() {
                     tracing::warn!("no keyboard or pointer found to grab");
+                    if let Ok(release_effects) =
+                        session.release(limina_core::LeaveReason::LinkLost).await
+                    {
+                        log_effects(&release_effects);
+                    }
                     continue;
                 }
                 match Capture::start(&devices).await {

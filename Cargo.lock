@@ -623,8 +623,11 @@ name = "limina-cli"
 version = "0.0.0"
 dependencies = [
  "clap",
+ "limina-config",
  "limina-ipc",
+ "limina-pair",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -690,9 +693,11 @@ dependencies = [
  "hkdf",
  "hmac",
  "limina-proto",
+ "postcard",
  "serde",
  "sha2",
  "spake2",
+ "tokio",
  "zeroize",
 ]
 
@@ -725,6 +730,7 @@ dependencies = [
  "limina-input",
  "limina-ipc",
  "limina-net",
+ "limina-pair",
  "limina-proto",
  "limina-session",
  "rustix",
