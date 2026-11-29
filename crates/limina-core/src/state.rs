@@ -13,6 +13,7 @@ pub enum LockState {
 pub enum Mode {
     Waiting,
     Disarmed,
+    HandoffOut,
     Held,
     SafeLocal,
 }
@@ -30,6 +31,7 @@ pub enum LeaveReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transition {
     Unchanged,
+    HandoffStarted,
     EnterHeld,
     LeftHeld(LeaveReason),
     SafeLocal(LeaveReason),
@@ -42,6 +44,8 @@ pub enum StateError {
     NotHealthy,
     AlreadyHeld,
     EpochNotMonotonic,
+    UnexpectedHandoff,
+    InvalidSequence,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +55,7 @@ pub struct SessionState {
     lock: LockState,
     peer: Option<PeerId>,
     epoch: u32,
+    pending_seq: Option<u32>,
 }
 
 impl SessionState {
@@ -61,6 +66,7 @@ impl SessionState {
             lock: LockState::Unknown,
             peer: None,
             epoch: 0,
+            pending_seq: None,
         }
     }
 
@@ -82,6 +88,10 @@ impl SessionState {
 
     pub const fn epoch(&self) -> u32 {
         self.epoch
+    }
+
+    pub const fn pending_seq(&self) -> Option<u32> {
+        self.pending_seq
     }
 
     /// Only the controlling side, while held and locally unlocked, may forward.
@@ -117,6 +127,7 @@ impl SessionState {
         let was_held = matches!(self.mode, Mode::Held);
         self.mode = Mode::Waiting;
         self.peer = None;
+        self.pending_seq = None;
         if was_held {
             Transition::LeftHeld(LeaveReason::UserRelease)
         } else {
@@ -149,6 +160,7 @@ impl SessionState {
                 let was_held = matches!(self.mode, Mode::Held);
                 self.mode = Mode::SafeLocal;
                 self.peer = None;
+                self.pending_seq = None;
                 if was_held {
                     Transition::LeftHeld(reason)
                 } else {
@@ -158,19 +170,46 @@ impl SessionState {
         }
     }
 
-    /// Accept a `FocusGranted`. Epochs must be strictly monotonic.
-    pub fn grant(&mut self, peer: PeerId, epoch: u32) -> Result<Transition, StateError> {
+    /// Begin a handoff after a local edge crossing. The caller sends
+    /// `TakeFocus`; no grab is allowed until a matching `FocusGranted`.
+    pub fn begin_handoff(&mut self, peer: PeerId, seq: u32) -> Result<Transition, StateError> {
         if !matches!(self.role, Role::Controlling) {
             return Err(StateError::WrongRole);
         }
         if !matches!(self.lock, LockState::Unlocked) || !matches!(self.mode, Mode::Disarmed) {
             return Err(StateError::NotHealthy);
         }
+        if seq == 0 {
+            return Err(StateError::InvalidSequence);
+        }
+        self.peer = Some(peer);
+        self.pending_seq = Some(seq);
+        self.mode = Mode::HandoffOut;
+        Ok(Transition::HandoffStarted)
+    }
+
+    /// Accept a matching `FocusGranted`. Epochs must be strictly monotonic.
+    pub fn grant(
+        &mut self,
+        peer: PeerId,
+        epoch: u32,
+        applied_seq: u32,
+    ) -> Result<Transition, StateError> {
+        if !matches!(self.role, Role::Controlling) {
+            return Err(StateError::WrongRole);
+        }
+        if !matches!(self.lock, LockState::Unlocked) || !matches!(self.mode, Mode::HandoffOut) {
+            return Err(StateError::NotHealthy);
+        }
+        if self.peer != Some(peer) || self.pending_seq != Some(applied_seq) {
+            return Err(StateError::UnexpectedHandoff);
+        }
         if epoch <= self.epoch {
             return Err(StateError::EpochNotMonotonic);
         }
         self.epoch = epoch;
         self.peer = Some(peer);
+        self.pending_seq = None;
         self.mode = Mode::Held;
         Ok(Transition::EnterHeld)
     }
@@ -179,6 +218,7 @@ impl SessionState {
         let was_held = matches!(self.mode, Mode::Held);
         self.mode = Mode::Disarmed;
         self.peer = None;
+        self.pending_seq = None;
         if was_held {
             Transition::LeftHeld(reason)
         } else {
@@ -222,19 +262,52 @@ mod tests {
     }
 
     #[test]
-    fn grant_requires_disarmed_and_monotonic_epoch() {
+    fn grant_requires_matching_handoff_and_monotonic_epoch() {
         let mut state = SessionState::new(Role::Controlling);
         state.observe_lock(LockState::Unlocked);
         state.enable().expect("enable");
-        assert_eq!(state.grant(peer(), 2), Ok(Transition::EnterHeld));
+
+        assert_eq!(state.grant(peer(), 2, 1), Err(StateError::NotHealthy));
+        assert_eq!(
+            state.begin_handoff(peer(), 0),
+            Err(StateError::InvalidSequence)
+        );
+        assert_eq!(
+            state.begin_handoff(peer(), 7),
+            Ok(Transition::HandoffStarted)
+        );
+        assert_eq!(state.mode(), Mode::HandoffOut);
+        assert_eq!(state.pending_seq(), Some(7));
+        assert!(!state.can_forward_input());
+        assert!(!state.can_grab());
+        assert!(!state.can_emit_edge());
+
+        assert_eq!(
+            state.grant(peer(), 2, 6),
+            Err(StateError::UnexpectedHandoff)
+        );
+        assert_eq!(
+            state.grant(PeerId([8; 16]), 2, 7),
+            Err(StateError::UnexpectedHandoff)
+        );
+        assert_eq!(state.grant(peer(), 2, 7), Ok(Transition::EnterHeld));
         assert!(state.can_forward_input());
+        assert_eq!(state.pending_seq(), None);
 
         assert_eq!(
             state.release(LeaveReason::UserRelease),
             Transition::LeftHeld(LeaveReason::UserRelease)
         );
-        assert_eq!(state.grant(peer(), 2), Err(StateError::EpochNotMonotonic));
-        assert_eq!(state.grant(peer(), 3), Ok(Transition::EnterHeld));
+        assert_eq!(state.grant(peer(), 2, 7), Err(StateError::NotHealthy));
+        assert_eq!(
+            state.begin_handoff(peer(), 8),
+            Ok(Transition::HandoffStarted)
+        );
+        assert_eq!(
+            state.grant(peer(), 2, 8),
+            Err(StateError::EpochNotMonotonic)
+        );
+        assert_eq!(state.grant(peer(), 3, 8), Ok(Transition::EnterHeld));
     }
 
     #[test]
@@ -242,7 +315,8 @@ mod tests {
         let mut state = SessionState::new(Role::Controlling);
         state.observe_lock(LockState::Unlocked);
         state.enable().expect("enable");
-        state.grant(peer(), 1).expect("grant");
+        state.begin_handoff(peer(), 1).expect("handoff");
+        state.grant(peer(), 1, 1).expect("grant");
         assert!(state.can_forward_input());
 
         assert_eq!(
@@ -281,7 +355,7 @@ mod tests {
         assert_eq!(state.enable(), Ok(Transition::Disarmed));
         assert!(state.can_emit_edge());
         assert!(!state.can_forward_input());
-        assert_eq!(state.grant(peer(), 1), Err(StateError::WrongRole));
+        assert_eq!(state.grant(peer(), 1, 1), Err(StateError::WrongRole));
         assert_eq!(
             state.observe_lock(LockState::Unlocked),
             Transition::Unchanged
@@ -290,11 +364,37 @@ mod tests {
     }
 
     #[test]
+    fn handoff_is_cancelled_by_lock_and_disable() {
+        let mut state = SessionState::new(Role::Controlling);
+        state.observe_lock(LockState::Unlocked);
+        state.enable().expect("enable");
+        state.begin_handoff(peer(), 4).expect("handoff");
+        assert_eq!(
+            state.observe_lock(LockState::Locked),
+            Transition::SafeLocal(LeaveReason::Locked)
+        );
+        assert_eq!(state.mode(), Mode::SafeLocal);
+        assert_eq!(state.pending_seq(), None);
+        assert_eq!(state.peer(), None);
+        assert_eq!(
+            state.observe_lock(LockState::Unlocked),
+            Transition::Disarmed
+        );
+
+        state.begin_handoff(peer(), 5).expect("handoff");
+        assert_eq!(state.disable(), Transition::Unchanged);
+        assert_eq!(state.mode(), Mode::Waiting);
+        assert_eq!(state.pending_seq(), None);
+        assert_eq!(state.peer(), None);
+    }
+
+    #[test]
     fn peer_loss_releases() {
         let mut state = SessionState::new(Role::Controlling);
         state.observe_lock(LockState::Unlocked);
         state.enable().expect("enable");
-        state.grant(peer(), 1).expect("grant");
+        state.begin_handoff(peer(), 1).expect("handoff");
+        state.grant(peer(), 1, 1).expect("grant");
         assert_eq!(
             state.peer_lost(),
             Transition::LeftHeld(LeaveReason::LinkLost)
