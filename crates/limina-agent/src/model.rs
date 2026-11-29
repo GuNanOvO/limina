@@ -67,6 +67,7 @@ pub enum Action {
     Pair,
     Enable,
     Disable,
+    Arm,
     Release,
     Cancel,
     Submit { address: String, code: String },
@@ -288,6 +289,13 @@ pub async fn worker(
                     Action::Pair => show_pair(&socket, &model).await,
                     Action::Enable => match control(&socket, &Command::Enable).await {
                         Ok(reply) => apply_reply(&model, reply),
+                        Err(err) => set_error(&model, err),
+                    },
+                    Action::Arm => match control(&socket, &Command::Arm).await {
+                        Ok(reply) => {
+                            apply_reply(&model, reply);
+                            refresh(&socket, &model).await;
+                        }
                         Err(err) => set_error(&model, err),
                     },
                     Action::Disable | Action::Release => {

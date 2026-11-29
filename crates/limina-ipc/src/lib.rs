@@ -51,6 +51,8 @@ pub enum Command {
     },
     /// Cancel a pending controlled-side pairing listener.
     PairCancel,
+    /// Controlled side: arm remote focus for a bounded window.
+    Arm,
 }
 
 impl Command {
@@ -130,6 +132,10 @@ pub struct Status {
     pub epoch: u32,
     pub enabled: bool,
     pub connected: bool,
+    #[serde(default)]
+    pub armed: bool,
+    #[serde(default)]
+    pub arm_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing: Option<PairingInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,6 +216,8 @@ mod tests {
                 epoch: 3,
                 enabled: true,
                 connected: true,
+                armed: false,
+                arm_required: true,
                 pairing: Some(PairingInfo {
                     code: "12345678".to_owned(),
                     address: "127.0.0.1:7382".to_owned(),

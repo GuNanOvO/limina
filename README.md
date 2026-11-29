@@ -64,7 +64,9 @@ user controls it through `/run/limina/control.sock` (group `limina`).
 
 After login, the `limina-agent` tray icon opens a status window. On the
 controlled machine choose **Pair device…** to show the one-time code; on the
-controller enter the code there. In system mode the CLI is read-only:
+controller enter the code there. On a controlled machine with
+`--require-arm` in `LIMINAD_ARGS`, press **Arm remote input** in the agent before
+the controller can take over. In system mode the CLI is read-only:
 
 ```bash
 limina status
@@ -97,6 +99,8 @@ explicit `--insecure-loopback` test is added to `LIMINAD_ARGS`.
 - Remote unlock is opt-in (`--allow-remote-unlock`), still requires the per-boot
   enable permit, and only applies to a locked post-login session. Greeter, LUKS,
   and pre-login screens are out of scope.
+- `--require-arm` on the controlled side rejects `TakeFocus` until the local
+  agent arms remote input for a 30-second window.
 - Input sequences must increase; the receiver acknowledges the applied sequence.
 - Pairing is SPAKE2 with a transcript-bound HMAC confirmation and a single-use
   code. Each pairing hello carries an Ed25519 proof binding the peer id to the
@@ -119,9 +123,9 @@ resolves the lock state from active logind sessions of `LIMINA_TARGET_UID` on
 Remaining boundary: the system daemon enforces a control-client executable
 allowlist (agent for pair/enable, bridge for edge), but a process running as the
 desktop user can still execute the packaged agent and drive those commands.
-The controlled side has no local arm gesture; only the post-preemption cooldown
-prevents an immediate re-grab. Physical event nodes also still carry `uaccess`
-for the compositor.
+Without `--require-arm`, the controlled side still trusts a paired controller's
+`TakeFocus`; only the post-preemption cooldown prevents an immediate re-grab.
+Physical event nodes also still carry `uaccess` for the compositor.
 
 ## Development
 

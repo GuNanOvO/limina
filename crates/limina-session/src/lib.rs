@@ -141,6 +141,8 @@ pub struct Session<R, W, I = NoInput> {
     last_input_seq: u32,
     last_ack: u32,
     focus_cooldown: Option<Instant>,
+    require_arm: bool,
+    armed_until: Option<Instant>,
 }
 
 impl<S> Session<tokio::io::ReadHalf<S>, tokio::io::WriteHalf<S>, NoInput>
@@ -163,6 +165,8 @@ where
             last_input_seq: 0,
             last_ack: 0,
             focus_cooldown: None,
+            require_arm: false,
+            armed_until: None,
         })
     }
 }
@@ -192,6 +196,8 @@ where
             last_input_seq: 0,
             last_ack: 0,
             focus_cooldown: None,
+            require_arm: false,
+            armed_until: None,
         })
     }
 
@@ -216,6 +222,8 @@ where
             last_input_seq: 0,
             last_ack: 0,
             focus_cooldown: None,
+            require_arm: false,
+            armed_until: None,
         })
     }
 }
@@ -393,6 +401,28 @@ where
         self.focus_cooldown = Some(Instant::now() + duration);
     }
 
+    /// Require an explicit local arm before accepting a remote TakeFocus.
+    pub fn require_arm(&mut self, required: bool) {
+        self.require_arm = required;
+        if !required {
+            self.armed_until = None;
+        }
+    }
+
+    /// Arm remote focus for a bounded window. This is the local gesture that
+    /// satisfies `require_arm`.
+    pub fn arm_for(&mut self, duration: Duration) {
+        self.armed_until = Some(Instant::now() + duration);
+    }
+
+    pub fn is_armed(&self) -> bool {
+        self.armed_until.is_some_and(|until| Instant::now() < until)
+    }
+
+    pub fn requires_arm(&self) -> bool {
+        self.require_arm
+    }
+
     pub async fn send_heartbeat(&mut self) -> Result<(), SessionError> {
         let seq = self.alloc_seq();
         let heartbeat = Heartbeat {
@@ -480,6 +510,10 @@ where
         match message {
             Message::TakeFocus(take) => {
                 self.ensure_peer(take.peer)?;
+                if self.require_arm && !self.is_armed() {
+                    self.send_focus_released().await?;
+                    return Ok(vec![Effect::FocusRejected]);
+                }
                 if self
                     .focus_cooldown
                     .is_some_and(|until| Instant::now() < until)
@@ -723,6 +757,90 @@ mod tests {
         assert_eq!(effects, vec![Effect::EnterHeld]);
         let mode = controlled_task.await.expect("join");
         assert_eq!(mode, Mode::Receiving);
+    }
+
+    #[tokio::test]
+    async fn armed_focus_is_accepted() {
+        let (controller_io, controlled_io) = duplex(16 * 1024);
+        let controlled_task = tokio::spawn(async move {
+            let mut session = Session::controlled(
+                controlled_io,
+                hello(Role::Controlled, 2),
+                1,
+                FakeSink::default(),
+            )
+            .await
+            .expect("controlled handshake");
+            session
+                .observe_lock(LockState::Unlocked)
+                .await
+                .expect("unlock");
+            session.enable().expect("enable");
+            session.require_arm(true);
+            session.arm_for(Duration::from_secs(30));
+            let take = session.next_message().await.expect("take focus");
+            let effects = session.handle(take).await.expect("accept armed focus");
+            assert_eq!(effects, vec![Effect::EnterReceiving]);
+            session.state().mode()
+        });
+
+        let mut controller = Session::controller(controller_io, hello(Role::Controlling, 1))
+            .await
+            .expect("controller handshake");
+        controller
+            .observe_lock(LockState::Unlocked)
+            .await
+            .expect("unlock");
+        controller.enable().expect("enable");
+        controller.on_edge(Side::Right, 500).await.expect("edge");
+        let granted = controller.next_message().await.expect("grant");
+        let effects = controller.handle(granted).await.expect("grant");
+        assert_eq!(effects, vec![Effect::EnterHeld]);
+        assert_eq!(
+            controlled_task.await.expect("join"),
+            limina_core::Mode::Receiving
+        );
+    }
+
+    #[tokio::test]
+    async fn required_arm_rejects_unarmed_focus() {
+        let (controller_io, controlled_io) = duplex(16 * 1024);
+        let controlled_task = tokio::spawn(async move {
+            let mut session = Session::controlled(
+                controlled_io,
+                hello(Role::Controlled, 2),
+                1,
+                FakeSink::default(),
+            )
+            .await
+            .expect("controlled handshake");
+            session
+                .observe_lock(LockState::Unlocked)
+                .await
+                .expect("unlock");
+            session.enable().expect("enable");
+            session.require_arm(true);
+            let take = session.next_message().await.expect("take focus");
+            let effects = session.handle(take).await.expect("reject unarmed");
+            assert_eq!(effects, vec![Effect::FocusRejected]);
+            session.state().mode()
+        });
+
+        let mut controller = Session::controller(controller_io, hello(Role::Controlling, 1))
+            .await
+            .expect("controller handshake");
+        controller
+            .observe_lock(LockState::Unlocked)
+            .await
+            .expect("unlock");
+        controller.enable().expect("enable");
+        controller.on_edge(Side::Right, 500).await.expect("edge");
+        let released = controller.next_message().await.expect("release");
+        controller.handle(released).await.expect("release");
+        assert_eq!(
+            controlled_task.await.expect("join"),
+            limina_core::Mode::Disarmed
+        );
     }
 
     #[tokio::test]

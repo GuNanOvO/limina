@@ -113,6 +113,17 @@ impl AgentApp {
                     "not connected"
                 },
             );
+            if model.status.arm_required {
+                Self::status_row(
+                    ui,
+                    "Remote arm",
+                    if model.status.armed {
+                        "armed for this window"
+                    } else {
+                        "not armed"
+                    },
+                );
+            }
         });
         ui.add_space(16.0);
         ui.horizontal(|ui| {
@@ -138,6 +149,13 @@ impl AgentApp {
                 .clicked()
             {
                 let _ = actions.send(action);
+            }
+            if model.status.arm_required
+                && ui
+                    .add_sized([150.0, 36.0], egui::Button::new("Arm remote input"))
+                    .clicked()
+            {
+                let _ = actions.send(Action::Arm);
             }
             if ui
                 .add_sized([100.0, 36.0], egui::Button::new("Close"))

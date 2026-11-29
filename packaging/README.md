@@ -43,6 +43,7 @@ Controlled example:
 ```bash
 LIMINA_TARGET_UID=1000
 LIMINAD_ARGS=--role controlled --listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382
+# Add --require-arm to require the agent's Arm remote input action.
 # Add --allow-remote-unlock only for post-login lock-screen input.
 ```
 

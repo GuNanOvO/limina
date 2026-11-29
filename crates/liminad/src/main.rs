@@ -101,6 +101,9 @@ struct Args {
     /// Allow a peer that is not in the pinned store.
     #[arg(long)]
     allow_unpaired: bool,
+    /// Controlled side: require an explicit local arm before remote focus.
+    #[arg(long)]
+    require_arm: bool,
     /// Generate a one-time code, accept one pairing, pin it, and exit.
     #[arg(long)]
     pair: bool,
@@ -432,6 +435,7 @@ enum Event {
         along: u16,
         reply: oneshot::Sender<Reply>,
     },
+    Arm(oneshot::Sender<Reply>),
 }
 
 #[tokio::main]
@@ -504,6 +508,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         epoch: 0,
         enabled,
         connected: false,
+        armed: false,
+        arm_required: false,
         pairing: None,
         pairing_error: None,
         pairing_result: None,
@@ -762,6 +768,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         boot,
         args.assume_unlocked,
         args.seat.clone(),
+        args.require_arm,
         enabled,
         args.dry_run_input,
         args.helper_socket.clone(),
@@ -781,10 +788,14 @@ async fn run_session(
     boot: String,
     assume_unlocked: bool,
     seat: String,
+    require_arm: bool,
     mut enabled: bool,
     dry_run_input: bool,
     helper_socket: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if session.state().role() == limina_proto::Role::Controlled {
+        session.require_arm(require_arm);
+    }
     let mut reader = session.take_reader().ok_or("session reader unavailable")?;
     let (message_tx, mut messages) = mpsc::channel(CONTROL_CHANNEL);
     let reader_task = tokio::spawn(async move {
@@ -1226,6 +1237,15 @@ async fn handle_event(
             let _ = reply.send(Reply::ok(message, None));
             effects
         }
+        Event::Arm(reply) => {
+            if session.state().role() == limina_proto::Role::Controlled {
+                session.arm_for(Duration::from_secs(30));
+                let _ = reply.send(Reply::ok("remote focus armed for 30s", None));
+            } else {
+                let _ = reply.send(Reply::error("only the controlled side can arm"));
+            }
+            Vec::new()
+        }
         Event::Edge { side, along, reply } => {
             let (reply_value, effects) = match role {
                 RoleArg::Controlling => match session.on_edge(side, along).await {
@@ -1396,7 +1416,8 @@ fn control_command_allowed(
         | Command::Disable
         | Command::PairStart { .. }
         | Command::PairConnect { .. }
-        | Command::PairCancel => exe == policy.agent_exe,
+        | Command::PairCancel
+        | Command::Arm => exe == policy.agent_exe,
     }
 }
 
@@ -1532,6 +1553,7 @@ async fn handle_control(
             pairing.cancel().await;
             Reply::ok("pairing cancelled", pairing.snapshot())
         }
+        Command::Arm => request(&events, Event::Arm).await,
         command @ Command::Edge { .. } => {
             let (Some(side), Some(along)) = (command.side(), command.along()) else {
                 let reply = Reply::error("invalid edge hint");
