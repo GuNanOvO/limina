@@ -320,7 +320,9 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                         }
                         Err(err) => {
                             tracing::warn!(%err, "local monitor refresh failed");
-                            if out_tx.send(WireMessage::MonitorLost).await.is_err() {
+                            if monitor.is_none()
+                                && out_tx.send(WireMessage::MonitorLost).await.is_err()
+                            {
                                 break;
                             }
                         }
@@ -342,6 +344,11 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                     None => {
                         local_activity = None;
                         monitor = None;
+                        if monitor_requested
+                            && out_tx.send(WireMessage::MonitorLost).await.is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             }

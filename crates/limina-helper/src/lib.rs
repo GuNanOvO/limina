@@ -67,9 +67,9 @@ impl HelperClient {
                             }
                         }
                         Ok(WireMessage::Event { event }) => {
-                            if event_tx.send(event).await.is_err() {
-                                break;
-                            }
+                            // Never block the reader on the event backlog: a
+                            // liveness reply must remain reachable.
+                            let _ = event_tx.try_send(event);
                         }
                         Ok(WireMessage::LocalActivity) => {
                             let _ = activity_tx.try_send(());

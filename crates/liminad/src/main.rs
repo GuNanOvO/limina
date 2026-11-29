@@ -729,6 +729,8 @@ async fn run_session(
     heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut helper_tick = tokio::time::interval(Duration::from_secs(2));
     helper_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut monitor_retry = tokio::time::interval(Duration::from_secs(3));
+    monitor_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_seen = tokio::time::Instant::now();
     let mut capture: Option<Capture> = None;
     let mut capture_helper: Option<HelperClient> = None;
@@ -747,7 +749,10 @@ async fn run_session(
                         local_monitor = Some(monitor);
                         tracing::info!("watching local input for preemption");
                     }
-                    Err(err) => tracing::warn!(%err, "local monitor setup failed"),
+                    Err(err) => {
+                        tracing::warn!(%err, "local monitor setup failed; will retry");
+                        local_monitor = Some(monitor);
+                    }
                 },
                 Err(err) => tracing::warn!(%err, "local monitor connection failed"),
             }
@@ -885,6 +890,34 @@ async fn run_session(
                         )
                         .await;
                         refresh_status(&status, &session, enabled, true);
+                    }
+                }
+            }
+            _ = monitor_retry.tick(), if role == RoleArg::Controlled
+                && local_activity.is_none()
+                && (local_monitor.is_some() || helper_socket.is_some()) =>
+            {
+                if local_monitor.is_none() {
+                    if let Some(path) = helper_socket.as_ref() {
+                        match HelperClient::connect(path).await {
+                            Ok(monitor) => local_monitor = Some(monitor),
+                            Err(err) => tracing::warn!(%err, "local monitor reconnect failed"),
+                        }
+                    }
+                }
+                if let Some(mut monitor) = local_monitor.take() {
+                    match tokio::time::timeout(
+                        Duration::from_secs(2),
+                        monitor.monitor_local(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            local_activity = monitor.take_local_activity();
+                            local_lost = monitor.take_monitor_lost();
+                            local_monitor = Some(monitor);
+                        }
+                        _ => local_monitor = None,
                     }
                 }
             }

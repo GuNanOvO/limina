@@ -286,8 +286,12 @@ where
                 Ok(vec![Effect::LeftHeld(reason)])
             }
             Transition::LeftReceiving(reason) => {
-                self.sink.release_all().await.map_err(SessionError::Input)?;
-                self.send_focus_released().await?;
+                let release = self.sink.release_all().await;
+                let released = self.send_focus_released().await;
+                if let Err(err) = release {
+                    return Err(SessionError::Input(err));
+                }
+                released?;
                 Ok(vec![Effect::LeftReceiving(reason)])
             }
             other => Ok(transition_effect(other).into_iter().collect()),

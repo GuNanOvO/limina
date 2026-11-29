@@ -356,6 +356,11 @@ impl Injector {
     /// Apply a wire batch. Unsupported event types are dropped rather than
     /// guessed at; the caller must reject them at the protocol boundary.
     pub fn apply(&mut self, events: &[WireEvent]) -> io::Result<()> {
+        // Track intent before emitting: if a flush fails mid-batch, release_all
+        // must still know which keys/buttons may have reached the kernel.
+        for event in events {
+            self.held.observe(event);
+        }
         let mut keyboard = Vec::new();
         let mut pointer = Vec::new();
         for event in events {
@@ -371,9 +376,6 @@ impl Injector {
         }
         flush(&mut self.keyboard, &mut keyboard)?;
         flush(&mut self.pointer, &mut pointer)?;
-        for event in events {
-            self.held.observe(event);
-        }
         Ok(())
     }
 
