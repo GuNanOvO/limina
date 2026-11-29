@@ -28,6 +28,8 @@ struct Args {
     socket_group: Option<String>,
     #[arg(long)]
     require_exe: Option<PathBuf>,
+    #[arg(long)]
+    require_unit: Option<String>,
 }
 
 #[tokio::main]
@@ -66,8 +68,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
             }
+            if let Some(unit) = args.require_unit.as_deref() {
+                let Some(pid) = cred.pid() else {
+                    tracing::warn!("helper client has no pid");
+                    continue;
+                };
+                if !cgroup_allowed(unit, pid as u32) {
+                    tracing::warn!(uid = cred.uid(), pid, unit, "helper client cgroup rejected");
+                    continue;
+                }
+            }
             tracing::info!(uid = cred.uid(), "helper client connected");
-        } else if args.require_exe.is_some() {
+        } else if args.require_exe.is_some() || args.require_unit.is_some() {
             tracing::warn!("helper client credentials unavailable");
             continue;
         }
@@ -88,6 +100,18 @@ fn executable_allowed(expected: &std::path::Path, pid: u32) -> bool {
         return false;
     };
     actual == expected
+}
+
+fn cgroup_allowed(unit: &str, pid: u32) -> bool {
+    let Ok(cgroup) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+        return false;
+    };
+    cgroup.lines().any(|line| {
+        line.rsplit('/')
+            .next()
+            .map(|name| name == unit || name.starts_with(&format!("{unit}/")))
+            .unwrap_or(false)
+    })
 }
 
 fn gid_for_name(name: &str) -> Option<u32> {

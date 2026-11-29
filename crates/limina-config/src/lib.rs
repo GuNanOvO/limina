@@ -3,12 +3,13 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signer, SigningKey};
+use fs2::FileExt;
 use limina_proto::PeerId;
 use limina_tls::TlsIdentity;
 use serde::{Deserialize, Serialize};
@@ -337,12 +338,18 @@ impl PeerStore {
     /// Merge a record after re-reading the pinned store, so a concurrently
     /// running CLI pairing is not overwritten by this process's stale copy.
     pub fn upsert_reloading(&mut self, record: PeerRecord) -> Result<(), ConfigError> {
+        let _lock = self.lock()?;
         let disk = PeerStore::load(&self.path)?;
         self.peers = disk.peers;
-        self.upsert(record)
+        self.upsert_locked(record)
     }
 
     pub fn upsert(&mut self, record: PeerRecord) -> Result<(), ConfigError> {
+        let _lock = self.lock()?;
+        self.upsert_locked(record)
+    }
+
+    fn upsert_locked(&mut self, record: PeerRecord) -> Result<(), ConfigError> {
         if let Some(existing) = self
             .peers
             .iter_mut()
@@ -356,6 +363,7 @@ impl PeerStore {
     }
 
     pub fn remove(&mut self, peer_id: PeerId) -> Result<bool, ConfigError> {
+        let _lock = self.lock()?;
         let before = self.peers.len();
         self.peers.retain(|peer| peer.peer_id != peer_id);
         let removed = self.peers.len() != before;
@@ -363,6 +371,24 @@ impl PeerStore {
             self.save()?;
         }
         Ok(removed)
+    }
+
+    fn lock(&self) -> Result<File, ConfigError> {
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                ensure_private_dir(parent)?;
+            }
+        }
+        let lock_path = self.path.with_extension("lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(lock_path)?;
+        file.lock_exclusive()?;
+        Ok(file)
     }
 
     fn save(&self) -> Result<(), ConfigError> {
