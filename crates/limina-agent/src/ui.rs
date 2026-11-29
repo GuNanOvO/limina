@@ -4,7 +4,7 @@ use std::time::Duration;
 use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::model::{Action, Model, View, grouped_code, peer_short};
+use crate::model::{Action, Model, View, bind_address, grouped_code, peer_short};
 
 const INK: egui::Color32 = egui::Color32::from_rgb(238, 233, 224);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(155, 149, 139);
@@ -184,9 +184,12 @@ impl AgentApp {
                         );
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new(format!("listening on {}", pairing.address))
-                                .size(12.0)
-                                .color(MUTED),
+                            egui::RichText::new(format!(
+                                "listening on {}",
+                                bind_address(&pairing.address)
+                            ))
+                            .size(12.0)
+                            .color(MUTED),
                         );
                     } else if model.busy {
                         ui.spinner();

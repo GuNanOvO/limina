@@ -77,6 +77,15 @@ pub fn grouped_code(code: &str) -> String {
     }
 }
 
+pub fn bind_address(address: &str) -> String {
+    for prefix in ["0.0.0.0:", "[::]:"] {
+        if let Some(port) = address.strip_prefix(prefix) {
+            return format!("port {port} (enter this host's address)");
+        }
+    }
+    address.to_owned()
+}
+
 pub fn peer_short(peer: Option<&str>) -> String {
     match peer {
         Some(peer) if peer.len() > 8 => format!("{}…", &peer[..8]),
@@ -305,6 +314,15 @@ mod tests {
     fn code_is_grouped_for_display() {
         assert_eq!(grouped_code("12345678"), "1234 5678");
         assert_eq!(grouped_code("123"), "123");
+    }
+
+    #[test]
+    fn wildcard_bind_address_is_not_shown_as_connectable() {
+        assert_eq!(
+            bind_address("0.0.0.0:7382"),
+            "port 7382 (enter this host's address)"
+        );
+        assert_eq!(bind_address("127.0.0.1:7382"), "127.0.0.1:7382");
     }
 
     #[test]
