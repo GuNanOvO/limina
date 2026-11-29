@@ -56,7 +56,13 @@ fn main() -> eframe::Result<()> {
         model: model.clone(),
         actions: actions.clone(),
     };
-    let _tray = runtime.block_on(tray.spawn()).ok();
+    let tray_handle = runtime.block_on(tray.spawn()).ok();
+    if tray_handle.is_none() {
+        eprintln!("limina-agent: system tray unavailable; opening the status window");
+        if let Ok(mut model) = model.lock() {
+            model.visible = true;
+        }
+    }
     runtime.spawn(model::worker(
         socket,
         model.clone(),
