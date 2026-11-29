@@ -26,7 +26,7 @@ RestrictAddressFamilies=AF_UNIX
 RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-CapabilityBoundingSet=CAP_CHOWN
+CapabilityBoundingSet=CAP_CHOWN CAP_SYS_PTRACE
 DeviceAllow=char-input rw
 DeviceAllow=/dev/uinput rw
 

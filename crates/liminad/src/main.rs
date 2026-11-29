@@ -1390,6 +1390,8 @@ fn refresh_status(
         status.epoch = state.epoch();
         status.enabled = enabled;
         status.connected = connected;
+        status.armed = session.is_armed();
+        status.arm_required = session.requires_arm();
     }
 }
 
@@ -1404,6 +1406,9 @@ fn control_command_allowed(
     exe: Option<&std::path::Path>,
 ) -> bool {
     if !policy.strict || is_root {
+        return true;
+    }
+    if matches!(command, Command::Status) {
         return true;
     }
     let Some(exe) = exe else {

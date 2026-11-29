@@ -110,13 +110,28 @@ async fn accept_client(listener: &UnixListener, args: &Args) -> io::Result<()> {
 
 fn executable_allowed(expected: &std::path::Path, pid: u32) -> bool {
     let proc_path = std::path::PathBuf::from(format!("/proc/{pid}/exe"));
-    let Ok(actual) = fs::canonicalize(proc_path) else {
-        return false;
+    let actual = match fs::canonicalize(&proc_path) {
+        Ok(path) => path,
+        Err(err) => match fs::read_link(&proc_path) {
+            Ok(path) => {
+                tracing::debug!(path = %path.display(), "helper client exe resolved by readlink");
+                path
+            }
+            Err(_) => {
+                tracing::warn!(path = %proc_path.display(), %err, "helper client exe unavailable");
+                return false;
+            }
+        },
     };
     let Ok(expected) = fs::canonicalize(expected) else {
+        tracing::warn!(expected = %expected.display(), "helper expected exe unavailable");
         return false;
     };
-    actual == expected
+    if actual != expected {
+        tracing::warn!(actual = %actual.display(), expected = %expected.display(), "helper client exe mismatch");
+        return false;
+    }
+    true
 }
 
 fn cgroup_allowed(unit: &str, pid: u32) -> bool {
