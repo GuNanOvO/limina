@@ -663,6 +663,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn locked_controlled_side_accepts_only_with_remote_unlock() {
+        let (controller_io, controlled_io) = duplex(16 * 1024);
+        let controlled_task = tokio::spawn(async move {
+            let mut session = Session::controlled(
+                controlled_io,
+                hello(Role::Controlled, 2),
+                1,
+                FakeSink::default(),
+            )
+            .await
+            .expect("controlled handshake");
+            session.observe_lock(LockState::Locked).await.expect("lock");
+            session.set_remote_unlock(true);
+            session.enable().expect("enable");
+            let take = session.next_message().await.expect("take focus");
+            let effects = session.handle(take).await.expect("accept focus");
+            assert_eq!(effects, vec![Effect::EnterReceiving]);
+            assert!(session.state().can_inject());
+            session.state().mode()
+        });
+
+        let mut controller = Session::controller(controller_io, hello(Role::Controlling, 1))
+            .await
+            .expect("controller handshake");
+        controller
+            .observe_lock(LockState::Unlocked)
+            .await
+            .expect("unlock");
+        controller.enable().expect("enable");
+        controller.on_edge(Side::Right, 500).await.expect("edge");
+        let granted = controller.next_message().await.expect("grant");
+        let effects = controller.handle(granted).await.expect("grant");
+        assert_eq!(effects, vec![Effect::EnterHeld]);
+        let mode = controlled_task.await.expect("join");
+        assert_eq!(mode, Mode::Receiving);
+    }
+
+    #[tokio::test]
     async fn locked_controlled_side_rejects_focus() {
         let (controller_io, controlled_io) = duplex(16 * 1024);
         let controlled_task = tokio::spawn(async move {
