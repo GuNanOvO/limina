@@ -219,4 +219,7 @@ fn print_status(status: &Status) {
     println!("epoch:     {}", status.epoch);
     println!("enabled:   {}", status.enabled);
     println!("connected: {}", status.connected);
+    if status.arm_required {
+        println!("armed:     {}", status.armed);
+    }
 }
