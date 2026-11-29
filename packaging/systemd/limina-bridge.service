@@ -1,0 +1,14 @@
+[Unit]
+Description=Limina KWin edge bridge
+Documentation=https://github.com/limina/limina
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/limina-bridge
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

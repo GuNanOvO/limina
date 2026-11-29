@@ -1,0 +1,3 @@
+# Limina input devices belong to the helper group, never to the desktop user.
+SUBSYSTEM=="input", KERNEL=="event*", GROUP="limina-helper", MODE="0660"
+KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="limina-helper", MODE="0660"

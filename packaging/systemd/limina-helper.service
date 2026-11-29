@@ -1,0 +1,33 @@
+[Unit]
+Description=Limina privileged input helper
+Documentation=https://github.com/limina/limina
+After=systemd-udevd.service
+Requires=systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/limina-helper --socket /run/limina/helper.sock --socket-group limina
+Restart=on-failure
+RestartSec=2
+Group=limina-helper
+SupplementaryGroups=limina-helper
+RuntimeDirectory=limina
+RuntimeDirectoryMode=0755
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=CAP_CHOWN
+DeviceAllow=char-input rw
+DeviceAllow=/dev/uinput rw
+
+[Install]
+WantedBy=multi-user.target
