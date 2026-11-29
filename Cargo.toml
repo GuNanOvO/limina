@@ -7,6 +7,7 @@ members = [
     "crates/limina-pair",
     "crates/limina-config",
     "crates/limina-input",
+    "crates/limina-session",
     "crates/limina-linux-kde",
     "crates/limina-cli",
     "crates/liminad",

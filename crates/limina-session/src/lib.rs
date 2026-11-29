@@ -1,0 +1,704 @@
+//! Role-aware protocol session: handshake, handoff, input, and safety effects.
+
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::io;
+
+use limina_core::{LeaveReason, LockState, Mode, SessionState, StateError, Transition};
+use limina_net::{NetError, controlled_handshake, controller_handshake, read_frame, write_frame};
+use limina_proto::{
+    Capabilities, EdgeCrossed, FocusGranted, FocusReleased, Heartbeat, Hello, InputApplied,
+    InputBatch, Message, PeerId, Role, Side, TakeFocus,
+};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+#[derive(Debug)]
+pub enum SessionError {
+    Net(NetError),
+    State(StateError),
+    WrongRole,
+    UnexpectedMessage(&'static str),
+    PeerMismatch,
+    EpochMismatch { expected: u32, got: u32 },
+    SequenceNotIncreasing,
+    NotHeld,
+    NotReceiving,
+    NotEdging,
+    Input(io::Error),
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Net(err) => write!(f, "transport error: {err}"),
+            Self::State(err) => write!(f, "state error: {err:?}"),
+            Self::WrongRole => f.write_str("message is invalid for this role"),
+            Self::UnexpectedMessage(expected) => {
+                write!(f, "unexpected message; expected {expected}")
+            }
+            Self::PeerMismatch => f.write_str("message from an unexpected peer"),
+            Self::EpochMismatch { expected, got } => {
+                write!(f, "epoch mismatch: expected {expected}, got {got}")
+            }
+            Self::SequenceNotIncreasing => f.write_str("input sequence did not increase"),
+            Self::NotHeld => f.write_str("controller does not currently hold input"),
+            Self::NotReceiving => f.write_str("controlled side is not receiving input"),
+            Self::NotEdging => f.write_str("edge emission is not allowed in this mode"),
+            Self::Input(err) => write!(f, "input backend error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Net(err) => Some(err),
+            Self::State(_) => None,
+            Self::Input(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<NetError> for SessionError {
+    fn from(value: NetError) -> Self {
+        Self::Net(value)
+    }
+}
+
+impl From<StateError> for SessionError {
+    fn from(value: StateError) -> Self {
+        Self::State(value)
+    }
+}
+
+impl From<io::Error> for SessionError {
+    fn from(value: io::Error) -> Self {
+        Self::Input(value)
+    }
+}
+
+/// Side effects the owner must apply after a message or lock transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    HandoffStarted,
+    EnterHeld,
+    EnterReceiving,
+    LeftHeld(LeaveReason),
+    LeftReceiving(LeaveReason),
+    SafeLocal(LeaveReason),
+    Disarmed,
+    FocusRejected,
+    HandoffCancelled,
+    InputApplied(u32),
+    KeyUpAll,
+    InputAcknowledged(u32),
+}
+
+/// OS integration point for the controlled side.
+pub trait InputSink {
+    fn apply(&mut self, batch: &InputBatch) -> io::Result<()>;
+    fn release_all(&mut self) -> io::Result<()>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoInput;
+
+impl InputSink for NoInput {
+    fn apply(&mut self, _batch: &InputBatch) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn release_all(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub struct Session<S, I = NoInput> {
+    io: S,
+    state: SessionState,
+    peer: PeerId,
+    local: PeerId,
+    common_caps: Capabilities,
+    sink: I,
+    next_seq: u32,
+    last_input_seq: u32,
+    last_ack: u32,
+}
+
+impl<S> Session<S, NoInput>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    pub async fn controller(mut io: S, hello: Hello) -> Result<Self, SessionError> {
+        let local = hello.peer_id;
+        let peer_session = controller_handshake(&mut io, hello).await?;
+        Ok(Self {
+            io,
+            state: SessionState::new(Role::Controlling),
+            peer: peer_session.peer,
+            local,
+            common_caps: peer_session.common_caps,
+            sink: NoInput,
+            next_seq: 1,
+            last_input_seq: 0,
+            last_ack: 0,
+        })
+    }
+}
+
+impl<S, I> Session<S, I>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    I: InputSink,
+{
+    pub async fn controlled(
+        mut io: S,
+        hello: Hello,
+        epoch: u32,
+        sink: I,
+    ) -> Result<Self, SessionError> {
+        let local = hello.peer_id;
+        let peer_session = controlled_handshake(&mut io, hello, epoch).await?;
+        Ok(Self {
+            io,
+            state: SessionState::new(Role::Controlled),
+            peer: peer_session.peer,
+            local,
+            common_caps: peer_session.common_caps,
+            sink,
+            next_seq: 1,
+            last_input_seq: 0,
+            last_ack: 0,
+        })
+    }
+
+    pub fn state(&self) -> &SessionState {
+        &self.state
+    }
+
+    pub fn peer(&self) -> PeerId {
+        self.peer
+    }
+
+    pub fn common_caps(&self) -> Capabilities {
+        self.common_caps
+    }
+
+    pub fn sink(&self) -> &I {
+        &self.sink
+    }
+
+    pub fn sink_mut(&mut self) -> &mut I {
+        &mut self.sink
+    }
+
+    pub fn enable(&mut self) -> Result<Transition, SessionError> {
+        Ok(self.state.enable()?)
+    }
+
+    pub async fn observe_lock(&mut self, lock: LockState) -> Result<Vec<Effect>, SessionError> {
+        let transition = self.state.observe_lock(lock);
+        match transition {
+            Transition::LeftHeld(reason) => {
+                self.send_focus_released().await?;
+                Ok(vec![Effect::LeftHeld(reason)])
+            }
+            Transition::LeftReceiving(reason) => {
+                self.sink.release_all().map_err(SessionError::Input)?;
+                self.send_focus_released().await?;
+                Ok(vec![Effect::LeftReceiving(reason)])
+            }
+            other => Ok(transition_effect(other).into_iter().collect()),
+        }
+    }
+
+    pub async fn next_message(&mut self) -> Result<Message, SessionError> {
+        Ok(read_frame(&mut self.io).await?)
+    }
+
+    pub async fn handle_next(&mut self) -> Result<Vec<Effect>, SessionError> {
+        let message = self.next_message().await?;
+        self.handle(message).await
+    }
+
+    pub async fn handle(&mut self, message: Message) -> Result<Vec<Effect>, SessionError> {
+        match self.state.role() {
+            Role::Controlling => self.handle_controller(message).await,
+            Role::Controlled => self.handle_controlled(message).await,
+        }
+    }
+
+    /// Controller requests focus after a local edge crossing.
+    pub async fn on_edge(&mut self, side: Side, along: u16) -> Result<Vec<Effect>, SessionError> {
+        if !matches!(self.state.role(), Role::Controlling) {
+            return Err(SessionError::WrongRole);
+        }
+        let seq = self.alloc_seq();
+        let epoch = self
+            .state
+            .epoch()
+            .checked_add(1)
+            .ok_or(SessionError::State(StateError::EpochNotMonotonic))?;
+        let transition = self.state.begin_handoff(self.peer, seq)?;
+        let take_focus = TakeFocus {
+            peer: self.local,
+            side,
+            along,
+            epoch,
+            seq,
+        };
+        self.send(&Message::TakeFocus(take_focus)).await?;
+        Ok(transition_effect(transition).into_iter().collect())
+    }
+
+    /// Controlled side advertises a local edge crossing.
+    pub async fn send_edge(&mut self, side: Side, along: u16) -> Result<(), SessionError> {
+        if !matches!(self.state.role(), Role::Controlled) {
+            return Err(SessionError::WrongRole);
+        }
+        if !self.state.can_emit_edge() {
+            return Err(SessionError::NotEdging);
+        }
+        let seq = self.alloc_seq();
+        let edge = EdgeCrossed {
+            peer: self.local,
+            side,
+            along,
+            epoch: self.state.epoch(),
+            seq,
+        };
+        self.send(&Message::EdgeCrossed(edge)).await
+    }
+
+    /// Send one input batch while holding focus. Sequence numbers must increase.
+    pub async fn send_input(&mut self, batch: InputBatch) -> Result<(), SessionError> {
+        if !self.state.can_forward_input() {
+            return Err(SessionError::NotHeld);
+        }
+        if batch.epoch != self.state.epoch() {
+            return Err(SessionError::EpochMismatch {
+                expected: self.state.epoch(),
+                got: batch.epoch,
+            });
+        }
+        if batch.seq == 0 || batch.seq <= self.last_input_seq {
+            return Err(SessionError::SequenceNotIncreasing);
+        }
+        self.send(&Message::Input(batch.clone())).await?;
+        self.last_input_seq = batch.seq;
+        Ok(())
+    }
+
+    pub async fn send_heartbeat(&mut self) -> Result<(), SessionError> {
+        let seq = self.alloc_seq();
+        let heartbeat = Heartbeat {
+            epoch: self.state.epoch(),
+            seq,
+        };
+        self.send(&Message::Heartbeat(heartbeat)).await
+    }
+
+    fn alloc_seq(&mut self) -> u32 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        if self.next_seq == 0 {
+            self.next_seq = 1;
+        }
+        seq
+    }
+
+    async fn send(&mut self, message: &Message) -> Result<(), SessionError> {
+        write_frame(&mut self.io, message).await?;
+        Ok(())
+    }
+
+    async fn send_focus_released(&mut self) -> Result<(), SessionError> {
+        let message = FocusReleased {
+            peer: self.local,
+            epoch: self.state.epoch(),
+        };
+        self.send(&Message::FocusReleased(message)).await
+    }
+
+    fn ensure_peer(&self, peer: PeerId) -> Result<(), SessionError> {
+        if peer == self.peer {
+            Ok(())
+        } else {
+            Err(SessionError::PeerMismatch)
+        }
+    }
+
+    async fn handle_controller(&mut self, message: Message) -> Result<Vec<Effect>, SessionError> {
+        match message {
+            Message::FocusGranted(grant) => {
+                self.ensure_peer(grant.peer)?;
+                let transition = self
+                    .state
+                    .grant(grant.peer, grant.epoch, grant.applied_seq)?;
+                Ok(transition_effect(transition).into_iter().collect())
+            }
+            Message::FocusReleased(released) => {
+                self.ensure_peer(released.peer)?;
+                let was_handoff = matches!(self.state.mode(), Mode::HandoffOut);
+                let transition = self.state.release(LeaveReason::PeerReleased);
+                let mut effects: Vec<Effect> = transition_effect(transition).into_iter().collect();
+                if was_handoff {
+                    effects.push(Effect::HandoffCancelled);
+                }
+                Ok(effects)
+            }
+            Message::EdgeCrossed(edge) => {
+                self.ensure_peer(edge.peer)?;
+                if !matches!(self.state.mode(), Mode::Disarmed) {
+                    return Ok(Vec::new());
+                }
+                let seq = self.alloc_seq();
+                let epoch = self
+                    .state
+                    .epoch()
+                    .checked_add(1)
+                    .ok_or(SessionError::State(StateError::EpochNotMonotonic))?;
+                let transition = self.state.begin_handoff(self.peer, seq)?;
+                let take_focus = TakeFocus {
+                    peer: self.local,
+                    side: edge.side,
+                    along: edge.along,
+                    epoch,
+                    seq,
+                };
+                self.send(&Message::TakeFocus(take_focus)).await?;
+                Ok(transition_effect(transition).into_iter().collect())
+            }
+            Message::InputApplied(applied) => {
+                self.last_ack = applied.seq;
+                Ok(vec![Effect::InputAcknowledged(applied.seq)])
+            }
+            Message::Heartbeat(_) => Ok(Vec::new()),
+            _ => Err(SessionError::UnexpectedMessage("handoff or input control")),
+        }
+    }
+
+    async fn handle_controlled(&mut self, message: Message) -> Result<Vec<Effect>, SessionError> {
+        match message {
+            Message::TakeFocus(take) => {
+                self.ensure_peer(take.peer)?;
+                match self.state.accept_focus(take.peer, take.epoch, take.seq) {
+                    Ok(transition) => {
+                        let granted = FocusGranted {
+                            peer: self.local,
+                            epoch: take.epoch,
+                            applied_seq: take.seq,
+                        };
+                        self.send(&Message::FocusGranted(granted)).await?;
+                        Ok(transition_effect(transition).into_iter().collect())
+                    }
+                    Err(_) => {
+                        self.send_focus_released().await?;
+                        Ok(vec![Effect::FocusRejected])
+                    }
+                }
+            }
+            Message::Input(batch) => {
+                if !self.state.can_inject() {
+                    return Err(SessionError::NotReceiving);
+                }
+                if batch.epoch != self.state.epoch() {
+                    return Err(SessionError::EpochMismatch {
+                        expected: self.state.epoch(),
+                        got: batch.epoch,
+                    });
+                }
+                if batch.seq == 0 || batch.seq <= self.last_input_seq {
+                    return Err(SessionError::SequenceNotIncreasing);
+                }
+                if let Err(err) = self.sink.apply(&batch) {
+                    let _ = self.sink.release_all();
+                    self.state.release(LeaveReason::LinkLost);
+                    let _ = self.send_focus_released().await;
+                    return Err(SessionError::Input(err));
+                }
+                self.last_input_seq = batch.seq;
+                let applied = InputApplied {
+                    epoch: self.state.epoch(),
+                    seq: batch.seq,
+                };
+                self.send(&Message::InputApplied(applied)).await?;
+                Ok(vec![Effect::InputApplied(batch.seq)])
+            }
+            Message::KeyUpAll(key_up) => {
+                self.ensure_peer(key_up.peer)?;
+                self.sink.release_all().map_err(SessionError::Input)?;
+                let applied = InputApplied {
+                    epoch: self.state.epoch(),
+                    seq: self.last_input_seq,
+                };
+                self.send(&Message::InputApplied(applied)).await?;
+                Ok(vec![Effect::KeyUpAll])
+            }
+            Message::FocusReleased(released) => {
+                self.ensure_peer(released.peer)?;
+                let transition = self.state.release(LeaveReason::PeerReleased);
+                self.sink.release_all().map_err(SessionError::Input)?;
+                Ok(transition_effect(transition).into_iter().collect())
+            }
+            Message::Heartbeat(_) => Ok(Vec::new()),
+            _ => Err(SessionError::UnexpectedMessage("focus request or input")),
+        }
+    }
+}
+
+fn transition_effect(transition: Transition) -> Option<Effect> {
+    match transition {
+        Transition::Unchanged => None,
+        Transition::HandoffStarted => Some(Effect::HandoffStarted),
+        Transition::EnterHeld => Some(Effect::EnterHeld),
+        Transition::EnterReceiving => Some(Effect::EnterReceiving),
+        Transition::LeftHeld(reason) => Some(Effect::LeftHeld(reason)),
+        Transition::LeftReceiving(reason) => Some(Effect::LeftReceiving(reason)),
+        Transition::SafeLocal(reason) => Some(Effect::SafeLocal(reason)),
+        Transition::Disarmed => Some(Effect::Disarmed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use limina_proto::{Bounds, DeviceClass, InputEvent};
+    use tokio::io::duplex;
+
+    #[derive(Default)]
+    struct FakeSink {
+        batches: Vec<InputBatch>,
+        releases: u32,
+    }
+
+    impl InputSink for FakeSink {
+        fn apply(&mut self, batch: &InputBatch) -> io::Result<()> {
+            self.batches.push(batch.clone());
+            Ok(())
+        }
+
+        fn release_all(&mut self) -> io::Result<()> {
+            self.releases += 1;
+            Ok(())
+        }
+    }
+
+    fn peer(value: u8) -> PeerId {
+        PeerId([value; 16])
+    }
+
+    fn hello(role: Role, peer_id: u8) -> Hello {
+        Hello {
+            protocol_version: limina_proto::PROTOCOL_VERSION,
+            role,
+            peer_id: peer(peer_id),
+            nonce: [peer_id; 16],
+            bounds: Bounds::default(),
+            scale_milli: 1000,
+            capabilities: Capabilities::EDGE_SWITCH,
+            device_class: DeviceClass::RelativePointer,
+        }
+    }
+
+    fn batch(epoch: u32, seq: u32) -> InputBatch {
+        InputBatch {
+            epoch,
+            seq,
+            events: vec![InputEvent {
+                kind: 1,
+                code: 30,
+                value: 1,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn handoff_input_and_ack_flow() {
+        let (controller_io, controlled_io) = duplex(16 * 1024);
+        let controlled_task = tokio::spawn(async move {
+            let mut session = Session::controlled(
+                controlled_io,
+                hello(Role::Controlled, 2),
+                1,
+                FakeSink::default(),
+            )
+            .await
+            .expect("controlled handshake");
+            session
+                .observe_lock(LockState::Unlocked)
+                .await
+                .expect("unlock");
+            session.enable().expect("enable");
+            let take = session.next_message().await.expect("take focus");
+            let effects = session.handle(take).await.expect("accept focus");
+            assert_eq!(effects, vec![Effect::EnterReceiving]);
+            let input = session.next_message().await.expect("input");
+            let effects = session.handle(input).await.expect("apply input");
+            assert_eq!(effects, vec![Effect::InputApplied(1)]);
+            let sink = session.sink();
+            assert_eq!(sink.batches.len(), 1);
+            sink.batches.clone()
+        });
+
+        let mut controller = Session::controller(controller_io, hello(Role::Controlling, 1))
+            .await
+            .expect("controller handshake");
+        controller
+            .observe_lock(LockState::Unlocked)
+            .await
+            .expect("unlock");
+        controller.enable().expect("enable");
+        let effects = controller.on_edge(Side::Right, 500).await.expect("edge");
+        assert_eq!(effects, vec![Effect::HandoffStarted]);
+        let granted = controller.next_message().await.expect("grant");
+        let effects = controller.handle(granted).await.expect("grant");
+        assert_eq!(effects, vec![Effect::EnterHeld]);
+        controller
+            .send_input(batch(1, 1))
+            .await
+            .expect("send input");
+        let applied = controller.next_message().await.expect("ack");
+        let effects = controller.handle(applied).await.expect("ack");
+        assert_eq!(effects, vec![Effect::InputAcknowledged(1)]);
+
+        let batches = controlled_task.await.expect("join");
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].seq, 1);
+    }
+
+    #[tokio::test]
+    async fn locked_controlled_side_rejects_focus() {
+        let (controller_io, controlled_io) = duplex(16 * 1024);
+        let controlled_task = tokio::spawn(async move {
+            let mut session = Session::controlled(
+                controlled_io,
+                hello(Role::Controlled, 2),
+                1,
+                FakeSink::default(),
+            )
+            .await
+            .expect("controlled handshake");
+            session.observe_lock(LockState::Locked).await.expect("lock");
+            session.enable().expect("enable");
+            let take = session.next_message().await.expect("take focus");
+            let effects = session.handle(take).await.expect("reject focus");
+            assert_eq!(effects, vec![Effect::FocusRejected]);
+            session.state().mode()
+        });
+
+        let mut controller = Session::controller(controller_io, hello(Role::Controlling, 1))
+            .await
+            .expect("controller handshake");
+        controller
+            .observe_lock(LockState::Unlocked)
+            .await
+            .expect("unlock");
+        controller.enable().expect("enable");
+        controller.on_edge(Side::Right, 500).await.expect("edge");
+        let released = controller.next_message().await.expect("release");
+        let effects = controller.handle(released).await.expect("release");
+        assert!(effects.contains(&Effect::HandoffCancelled));
+        assert_eq!(controller.state().mode(), Mode::Disarmed);
+
+        let mode = controlled_task.await.expect("join");
+        assert_eq!(mode, Mode::Disarmed);
+    }
+
+    #[tokio::test]
+    async fn input_requires_held_focus_and_increasing_sequence() {
+        let (controller_io, controlled_io) = duplex(16 * 1024);
+        let controlled_task = tokio::spawn(async move {
+            let mut session = Session::controlled(
+                controlled_io,
+                hello(Role::Controlled, 2),
+                1,
+                FakeSink::default(),
+            )
+            .await
+            .expect("controlled handshake");
+            session
+                .observe_lock(LockState::Unlocked)
+                .await
+                .expect("unlock");
+            session.enable().expect("enable");
+            let take = session.next_message().await.expect("take focus");
+            session.handle(take).await.expect("accept");
+            let input = session.next_message().await.expect("input");
+            session.handle(input).await.expect("apply");
+            let duplicate = batch(1, 1);
+            assert!(matches!(
+                session.handle(Message::Input(duplicate)).await,
+                Err(SessionError::SequenceNotIncreasing)
+            ));
+        });
+
+        let mut controller = Session::controller(controller_io, hello(Role::Controlling, 1))
+            .await
+            .expect("controller handshake");
+        controller
+            .observe_lock(LockState::Unlocked)
+            .await
+            .expect("unlock");
+        controller.enable().expect("enable");
+        assert!(matches!(
+            controller.send_input(batch(1, 1)).await,
+            Err(SessionError::NotHeld)
+        ));
+        controller.on_edge(Side::Left, 10).await.expect("edge");
+        let granted = controller.next_message().await.expect("grant");
+        controller.handle(granted).await.expect("grant");
+        controller
+            .send_input(batch(1, 1))
+            .await
+            .expect("first input");
+        let applied = controller.next_message().await.expect("ack");
+        controller.handle(applied).await.expect("ack");
+        let _ = controlled_task.await;
+    }
+
+    #[tokio::test]
+    async fn controlled_lock_while_receiving_releases_input() {
+        let (controller_io, controlled_io) = duplex(16 * 1024);
+        let controlled_task = tokio::spawn(async move {
+            let mut session = Session::controlled(
+                controlled_io,
+                hello(Role::Controlled, 2),
+                1,
+                FakeSink::default(),
+            )
+            .await
+            .expect("controlled handshake");
+            session
+                .observe_lock(LockState::Unlocked)
+                .await
+                .expect("unlock");
+            session.enable().expect("enable");
+            let take = session.next_message().await.expect("take focus");
+            session.handle(take).await.expect("accept");
+            let effects = session.observe_lock(LockState::Locked).await.expect("lock");
+            assert_eq!(effects, vec![Effect::LeftReceiving(LeaveReason::Locked)]);
+            session.sink().releases
+        });
+
+        let mut controller = Session::controller(controller_io, hello(Role::Controlling, 1))
+            .await
+            .expect("controller handshake");
+        controller
+            .observe_lock(LockState::Unlocked)
+            .await
+            .expect("unlock");
+        controller.enable().expect("enable");
+        controller.on_edge(Side::Right, 1).await.expect("edge");
+        let granted = controller.next_message().await.expect("grant");
+        controller.handle(granted).await.expect("grant");
+        let released = controller.next_message().await.expect("release");
+        let effects = controller.handle(released).await.expect("release");
+        assert_eq!(effects, vec![Effect::LeftHeld(LeaveReason::PeerReleased)]);
+        assert_eq!(controller.state().mode(), Mode::Disarmed);
+        let releases = controlled_task.await.expect("join");
+        assert_eq!(releases, 1);
+    }
+}

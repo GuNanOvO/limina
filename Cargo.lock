@@ -517,6 +517,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "limina-session"
+version = "0.0.0"
+dependencies = [
+ "limina-core",
+ "limina-net",
+ "limina-proto",
+ "tokio",
+]
+
+[[package]]
 name = "liminad"
 version = "0.0.0"
 dependencies = [

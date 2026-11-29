@@ -1,0 +1,12 @@
+[package]
+name = "limina-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+limina-core = { path = "../limina-core" }
+limina-net = { path = "../limina-net" }
+limina-proto = { path = "../limina-proto" }
+tokio.workspace = true
