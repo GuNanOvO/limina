@@ -310,6 +310,12 @@ where
                         .await;
                 Ok(vec![Effect::LeftReceiving(reason)])
             }
+            Transition::HandoffCancelled => {
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(100), self.send_focus_released())
+                        .await;
+                Ok(vec![Effect::HandoffCancelled])
+            }
             other => Ok(transition_effect(other).into_iter().collect()),
         }
     }
@@ -528,7 +534,10 @@ where
                             epoch: take.epoch,
                             applied_seq: take.seq,
                         };
-                        self.send(&Message::FocusGranted(granted)).await?;
+                        if self.send(&Message::FocusGranted(granted)).await.is_err() {
+                            self.state.release(LeaveReason::LinkLost);
+                            return Err(SessionError::TimedOut);
+                        }
                         Ok(transition_effect(transition).into_iter().collect())
                     }
                     Err(_) => {
@@ -572,6 +581,9 @@ where
             }
             Message::KeyUpAll(key_up) => {
                 self.ensure_peer(key_up.peer)?;
+                if !self.state.can_inject() || key_up.epoch != self.state.epoch() {
+                    return Ok(Vec::new());
+                }
                 self.sink.release_all().await.map_err(SessionError::Input)?;
                 let applied = InputApplied {
                     epoch: self.state.epoch(),
@@ -582,9 +594,13 @@ where
             }
             Message::FocusReleased(released) => {
                 self.ensure_peer(released.peer)?;
+                let was_injecting = self.state.can_inject() && released.epoch == self.state.epoch();
                 let transition = self.state.release(LeaveReason::PeerReleased);
-                let _ =
-                    tokio::time::timeout(Duration::from_millis(100), self.sink.release_all()).await;
+                if was_injecting {
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(100), self.sink.release_all())
+                            .await;
+                }
                 Ok(transition_effect(transition).into_iter().collect())
             }
             Message::Heartbeat(_) | Message::Layout(_) => Ok(Vec::new()),
@@ -602,6 +618,7 @@ fn transition_effect(transition: Transition) -> Option<Effect> {
         Transition::LeftHeld(reason) => Some(Effect::LeftHeld(reason)),
         Transition::LeftReceiving(reason) => Some(Effect::LeftReceiving(reason)),
         Transition::SafeLocal(reason) => Some(Effect::SafeLocal(reason)),
+        Transition::HandoffCancelled => Some(Effect::HandoffCancelled),
         Transition::Disarmed => Some(Effect::Disarmed),
     }
 }

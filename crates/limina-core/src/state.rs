@@ -39,6 +39,7 @@ pub enum Transition {
     LeftHeld(LeaveReason),
     LeftReceiving(LeaveReason),
     SafeLocal(LeaveReason),
+    HandoffCancelled,
     Disarmed,
 }
 
@@ -158,6 +159,7 @@ impl SessionState {
     pub fn disable(&mut self) -> Transition {
         let was_held = matches!(self.mode, Mode::Held);
         let was_receiving = matches!(self.mode, Mode::Receiving);
+        let was_handoff = matches!(self.mode, Mode::HandoffOut);
         self.enabled = false;
         self.mode = Mode::Waiting;
         self.peer = None;
@@ -166,6 +168,8 @@ impl SessionState {
             Transition::LeftHeld(LeaveReason::UserRelease)
         } else if was_receiving {
             Transition::LeftReceiving(LeaveReason::UserRelease)
+        } else if was_handoff {
+            Transition::HandoffCancelled
         } else {
             Transition::Unchanged
         }
@@ -220,11 +224,14 @@ impl SessionState {
                     LeaveReason::LockUnknown
                 };
                 let was_held = matches!(self.mode, Mode::Held);
+                let was_handoff = matches!(self.mode, Mode::HandoffOut);
                 self.mode = Mode::SafeLocal;
                 self.peer = None;
                 self.pending_seq = None;
                 if was_held {
                     Transition::LeftHeld(reason)
+                } else if was_handoff {
+                    Transition::HandoffCancelled
                 } else {
                     Transition::SafeLocal(reason)
                 }
@@ -314,6 +321,7 @@ impl SessionState {
     pub fn release(&mut self, reason: LeaveReason) -> Transition {
         let was_held = matches!(self.mode, Mode::Held);
         let was_receiving = matches!(self.mode, Mode::Receiving);
+        let was_handoff = matches!(self.mode, Mode::HandoffOut);
         self.mode = if self.enabled {
             Mode::Disarmed
         } else {
@@ -325,6 +333,8 @@ impl SessionState {
             Transition::LeftHeld(reason)
         } else if was_receiving {
             Transition::LeftReceiving(reason)
+        } else if was_handoff {
+            Transition::HandoffCancelled
         } else {
             Transition::Unchanged
         }
@@ -476,7 +486,7 @@ mod tests {
         state.begin_handoff(peer(), 4).expect("handoff");
         assert_eq!(
             state.observe_lock(LockState::Locked),
-            Transition::SafeLocal(LeaveReason::Locked)
+            Transition::HandoffCancelled
         );
         assert_eq!(state.mode(), Mode::SafeLocal);
         assert_eq!(state.pending_seq(), None);
@@ -487,7 +497,7 @@ mod tests {
         );
 
         state.begin_handoff(peer(), 5).expect("handoff");
-        assert_eq!(state.disable(), Transition::Unchanged);
+        assert_eq!(state.disable(), Transition::HandoffCancelled);
         assert_eq!(state.mode(), Mode::Waiting);
         assert_eq!(state.pending_seq(), None);
         assert_eq!(state.peer(), None);
