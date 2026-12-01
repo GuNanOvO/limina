@@ -304,11 +304,7 @@ impl PairingService {
         if let Ok(mut slot) = self.task.lock() {
             *slot = Some(task);
         }
-        let reply = Reply::ok(format!("pairing code {code_display}"), self.snapshot());
-        if let Ok(mut status) = self.status.lock() {
-            status.pairing = None;
-        }
-        reply
+        Reply::ok(format!("pairing code {code_display}"), self.snapshot())
     }
 
     async fn connect(&self, address: &str, code: &str, name: Option<&str>) -> Reply {
