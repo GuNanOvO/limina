@@ -7,8 +7,8 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, Device, InputEvent as EvdevEvent, KeyCode, RelativeAxisCode};
@@ -222,8 +222,37 @@ impl Drop for LocalMonitor {
 
 /// Event capture from one or more grabbed devices.
 pub struct Capture {
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    tasks: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
     events: Option<tokio::sync::mpsc::Receiver<WireEvent>>,
+}
+
+fn spawn_capture_reader(
+    stream: evdev::EventStream,
+    path: PathBuf,
+    sender: Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::Sender<WireEvent>>>>,
+    active: Arc<AtomicUsize>,
+    closed: Arc<AtomicBool>,
+    known: Arc<StdMutex<BTreeSet<PathBuf>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut stream = stream;
+        while let Ok(event) = stream.next_event().await {
+            let wire = to_wire(&event);
+            if !is_forwardable(&wire) {
+                continue;
+            }
+            let tx = sender.lock().await.clone();
+            let Some(tx) = tx else { break };
+            if tx.send(wire).await.is_err() {
+                break;
+            }
+        }
+        known.lock().expect("capture paths mutex").remove(&path);
+        if active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            closed.store(true, Ordering::Release);
+            *sender.lock().await = None;
+        }
+    })
 }
 
 impl Capture {
@@ -233,33 +262,86 @@ impl Capture {
         for info in infos {
             let mut device = Device::open(&info.path)?;
             device.grab()?;
-            streams.push(device.into_event_stream()?);
+            streams.push((info.path.clone(), device.into_event_stream()?));
         }
         let sender = Arc::new(tokio::sync::Mutex::new(Some(events)));
         let active = Arc::new(AtomicUsize::new(streams.len()));
-        let mut tasks = Vec::with_capacity(streams.len());
-        for stream in streams {
-            let sender = sender.clone();
-            let active = active.clone();
-            tasks.push(tokio::spawn(async move {
-                let mut stream = stream;
-                while let Ok(event) = stream.next_event().await {
-                    let wire = to_wire(&event);
-                    if !is_forwardable(&wire) {
-                        continue;
-                    }
-                    let tx = sender.lock().await.clone();
-                    let Some(tx) = tx else { break };
-                    if tx.send(wire).await.is_err() {
+        let closed = Arc::new(AtomicBool::new(streams.is_empty()));
+        let known = Arc::new(StdMutex::new(
+            infos.iter().map(|info| info.path.clone()).collect(),
+        ));
+        let tasks = Arc::new(StdMutex::new(Vec::with_capacity(streams.len() + 1)));
+        for (path, stream) in streams {
+            let handle = spawn_capture_reader(
+                stream,
+                path,
+                sender.clone(),
+                active.clone(),
+                closed.clone(),
+                known.clone(),
+            );
+            tasks.lock().expect("capture tasks mutex").push(handle);
+        }
+        if active.load(Ordering::Acquire) > 0 {
+            let rescan_tasks = tasks.clone();
+            let rescan_sender = sender.clone();
+            let rescan_active = active.clone();
+            let rescan_closed = closed.clone();
+            let rescan_known = known.clone();
+            let rescan = tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    if rescan_closed.load(Ordering::Acquire) {
                         break;
                     }
+                    let Ok(devices) = discover() else { continue };
+                    let paths: BTreeSet<PathBuf> =
+                        devices.iter().map(|info| info.path.clone()).collect();
+                    rescan_known
+                        .lock()
+                        .expect("capture paths mutex")
+                        .retain(|path| paths.contains(path));
+                    for info in devices {
+                        if rescan_known
+                            .lock()
+                            .expect("capture paths mutex")
+                            .contains(&info.path)
+                        {
+                            continue;
+                        }
+                        let Ok(mut device) = Device::open(&info.path) else {
+                            continue;
+                        };
+                        if device.grab().is_err() {
+                            continue;
+                        }
+                        let Ok(stream) = device.into_event_stream() else {
+                            continue;
+                        };
+                        rescan_known
+                            .lock()
+                            .expect("capture paths mutex")
+                            .insert(info.path.clone());
+                        rescan_active.fetch_add(1, Ordering::AcqRel);
+                        let handle = spawn_capture_reader(
+                            stream,
+                            info.path,
+                            rescan_sender.clone(),
+                            rescan_active.clone(),
+                            rescan_closed.clone(),
+                            rescan_known.clone(),
+                        );
+                        rescan_tasks
+                            .lock()
+                            .expect("capture tasks mutex")
+                            .push(handle);
+                    }
                 }
-                if active.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    *sender.lock().await = None;
-                }
-            }));
-        }
-        if tasks.is_empty() {
+            });
+            tasks.lock().expect("capture tasks mutex").push(rescan);
+        } else {
             *sender.lock().await = None;
         }
         Ok(Self {
@@ -280,15 +362,13 @@ impl Capture {
     }
 
     pub fn stop(&mut self) {
-        for task in self.tasks.drain(..) {
+        let handles: Vec<_> = {
+            let mut tasks = self.tasks.lock().expect("capture tasks mutex");
+            std::mem::take(&mut *tasks)
+        };
+        for task in handles {
             task.abort();
         }
-    }
-}
-
-impl Drop for Capture {
-    fn drop(&mut self) {
-        self.stop();
     }
 }
 
