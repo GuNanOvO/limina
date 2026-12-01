@@ -38,6 +38,8 @@ sudo install -Dm755 target/release/limina-helper /usr/local/libexec/limina-helpe
 sudo install -Dm644 packaging/udev/70-limina.rules /etc/udev/rules.d/70-limina.rules
 sudo install -Dm644 packaging/systemd/limina-helper.service /etc/systemd/system/limina-helper.service
 sudo install -Dm644 packaging/systemd/limina-system.service /etc/systemd/system/limina-system.service
+sudo install -Dm644 packaging/tmpfiles/limina.conf /etc/tmpfiles.d/limina.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/limina.conf || true
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=input --action=change
 
