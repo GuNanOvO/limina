@@ -109,6 +109,8 @@ pub struct PairingHello {
     pub spake_msg: Vec<u8>,
     /// Self-signed TLS certificate, authenticated by the PAKE transcript.
     pub cert: Vec<u8>,
+    /// Session listener port advertised by this peer (0 for outbound-only).
+    pub session_port: u16,
     /// Ed25519 key whose hash is `peer_id`.
     pub public_key: [u8; 32],
     /// Signature over the certificate and PAKE transcript fields.
@@ -125,6 +127,7 @@ pub struct PairingConfirm {
 pub struct PairedPeer {
     pub peer_id: PeerId,
     pub cert: Vec<u8>,
+    pub session_port: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +188,21 @@ impl PairingSession {
     where
         F: FnOnce(&[u8]) -> [u8; 64],
     {
+        Self::start_with_session_port(code, local_peer, cert, role, public_key, 0, sign)
+    }
+
+    pub fn start_with_session_port<F>(
+        code: &PairingCode,
+        local_peer: PeerId,
+        cert: Vec<u8>,
+        role: PairingRole,
+        public_key: [u8; 32],
+        session_port: u16,
+        sign: F,
+    ) -> Result<(Self, PairingHello), PairingError>
+    where
+        F: FnOnce(&[u8]) -> [u8; 64],
+    {
         if cert.is_empty() || cert.len() > 2048 {
             return Err(PairingError::InvalidCertificate);
         }
@@ -197,12 +215,20 @@ impl PairingSession {
             &Password::new(code.as_bytes()),
             &Identity::new(PAIR_IDENTITY),
         );
-        let proof = sign(&proof_message(role, local_peer, &nonce, &spake_msg, &cert));
+        let proof = sign(&proof_message(
+            role,
+            local_peer,
+            &nonce,
+            &spake_msg,
+            &cert,
+            session_port,
+        ));
         let local = PairingHello {
             peer_id: local_peer,
             nonce,
             spake_msg,
             cert,
+            session_port,
             public_key,
             proof: proof.to_vec(),
         };
@@ -242,6 +268,7 @@ impl PairingSession {
                     &remote.nonce,
                     &remote.spake_msg,
                     &remote.cert,
+                    remote.session_port,
                 ),
                 &signature,
             )
@@ -311,6 +338,7 @@ fn proof_message(
     nonce: &[u8; 16],
     spake_msg: &[u8],
     cert: &[u8],
+    session_port: u16,
 ) -> Vec<u8> {
     let mut message = Vec::with_capacity(1 + 1 + 16 + 16 + 4 + spake_msg.len() + 4 + cert.len());
     message.extend_from_slice(PROOF_DOMAIN);
@@ -321,6 +349,7 @@ fn proof_message(
     message.extend_from_slice(spake_msg);
     message.extend_from_slice(&(cert.len() as u32).to_be_bytes());
     message.extend_from_slice(cert);
+    message.extend_from_slice(&session_port.to_be_bytes());
     message
 }
 
@@ -338,6 +367,7 @@ fn transcript(a: &PairingHello, b: &PairingHello) -> [u8; 32] {
     hasher.update(&first.spake_msg);
     hasher.update((first.cert.len() as u32).to_be_bytes());
     hasher.update(&first.cert);
+    hasher.update(first.session_port.to_be_bytes());
     hasher.update(first.public_key);
     hasher.update(&first.proof);
     hasher.update(second.peer_id.0);
@@ -346,6 +376,7 @@ fn transcript(a: &PairingHello, b: &PairingHello) -> [u8; 32] {
     hasher.update(&second.spake_msg);
     hasher.update((second.cert.len() as u32).to_be_bytes());
     hasher.update(&second.cert);
+    hasher.update(second.session_port.to_be_bytes());
     hasher.update(second.public_key);
     hasher.update(&second.proof);
     let digest = hasher.finalize();
@@ -484,6 +515,7 @@ where
     let paired = PairedPeer {
         peer_id: remote.peer_id,
         cert: remote.cert.clone(),
+        session_port: remote.session_port,
     };
     let confirm = session.finish(remote)?;
     write_pairing(stream, &confirm).await?;
@@ -499,6 +531,7 @@ pub async fn pair_controlled<S, F>(
     local: PeerId,
     cert: Vec<u8>,
     public_key: [u8; 32],
+    session_port: u16,
     sign: F,
 ) -> Result<PairedPeer, PairTransportError>
 where
@@ -509,9 +542,17 @@ where
     let paired = PairedPeer {
         peer_id: remote.peer_id,
         cert: remote.cert.clone(),
+        session_port: remote.session_port,
     };
-    let (mut session, hello) =
-        PairingSession::start(code, local, cert, PairingRole::Controlled, public_key, sign)?;
+    let (mut session, hello) = PairingSession::start_with_session_port(
+        code,
+        local,
+        cert,
+        PairingRole::Controlled,
+        public_key,
+        session_port,
+        sign,
+    )?;
     write_pairing(stream, &hello).await?;
     let confirm = session.finish(remote)?;
     write_pairing(stream, &confirm).await?;
@@ -568,6 +609,7 @@ mod tests {
                 id(2),
                 cert(),
                 controlled_public,
+                0,
                 move |message| controlled_signing.sign(message).to_bytes(),
             )
             .await
@@ -607,6 +649,7 @@ mod tests {
                 id(2),
                 cert(),
                 controlled_public,
+                0,
                 move |message| controlled_signing.sign(message).to_bytes(),
             )
             .await

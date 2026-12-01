@@ -226,6 +226,7 @@ struct PairingService {
     store: Arc<Mutex<PeerStore>>,
     status: Arc<Mutex<Status>>,
     uid: u32,
+    session_port: u16,
     task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     op: Arc<tokio::sync::Mutex<()>>,
 }
@@ -238,6 +239,7 @@ impl PairingService {
         store: Arc<Mutex<PeerStore>>,
         status: Arc<Mutex<Status>>,
         uid: u32,
+        session_port: u16,
     ) -> Self {
         Self {
             role,
@@ -246,6 +248,7 @@ impl PairingService {
             store,
             status,
             uid,
+            session_port,
             task: Arc::new(Mutex::new(None)),
             op: Arc::new(tokio::sync::Mutex::new(())),
         }
@@ -287,6 +290,7 @@ impl PairingService {
         let store = self.store.clone();
         let status = self.status.clone();
         let uid = self.uid;
+        let session_port = self.session_port;
         let code_display = code.to_string();
         let task = tokio::spawn(async move {
             let accepted = tokio::time::timeout(Duration::from_secs(120), listener.accept()).await;
@@ -301,6 +305,7 @@ impl PairingService {
                             identity.peer_id(),
                             cert,
                             identity.public_key(),
+                            session_port,
                             |message| identity.sign(message),
                         ),
                     )
@@ -493,6 +498,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             identity.peer_id(),
             cert,
             identity.public_key(),
+            args.listen
+                .parse::<std::net::SocketAddr>()
+                .map(|address| address.port())
+                .unwrap_or(7381),
             |message| identity.sign(message),
         )
         .await?;
@@ -531,6 +540,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         store.clone(),
         status.clone(),
         uid,
+        args.listen
+            .parse::<std::net::SocketAddr>()
+            .map(|address| address.port())
+            .unwrap_or(7381),
     );
     let socket = args
         .control_socket
