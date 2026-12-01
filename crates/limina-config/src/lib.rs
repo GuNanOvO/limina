@@ -21,6 +21,7 @@ const ENABLED_FILE: &str = "enabled";
 const TLS_CERT_FILE: &str = "tls.cert";
 const TLS_KEY_FILE: &str = "tls.key";
 const MAX_PEER_NAME: usize = 128;
+const MAX_PEER_ADDRESS: usize = 256;
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -36,6 +37,7 @@ pub enum ConfigError {
     MissingBootId,
     InvalidPermit,
     InvalidCertificate,
+    InvalidPeerAddress,
     Tls(limina_tls::TlsError),
 }
 
@@ -54,6 +56,7 @@ impl fmt::Display for ConfigError {
             Self::MissingBootId => f.write_str("boot id is empty"),
             Self::InvalidPermit => f.write_str("invalid enable permit"),
             Self::InvalidCertificate => f.write_str("invalid pinned certificate"),
+            Self::InvalidPeerAddress => f.write_str("peer address must be 1..=256 bytes"),
             Self::Tls(err) => write!(f, "TLS setup error: {err}"),
         }
     }
@@ -221,6 +224,7 @@ pub struct PeerRecord {
     pub name: String,
     pub uid: Option<u32>,
     pub cert: Option<Vec<u8>>,
+    pub address: Option<String>,
 }
 
 impl PeerRecord {
@@ -253,7 +257,20 @@ impl PeerRecord {
             name: name.to_owned(),
             uid,
             cert,
+            address: None,
         })
+    }
+
+    /// Record the controller's last known address for this peer. The address
+    /// is a routing hint, never an authentication fact.
+    pub fn with_address(mut self, address: impl Into<String>) -> Result<Self, ConfigError> {
+        let address = address.into();
+        let address = address.trim();
+        if address.is_empty() || address.len() > MAX_PEER_ADDRESS {
+            return Err(ConfigError::InvalidPeerAddress);
+        }
+        self.address = Some(address.to_owned());
+        Ok(self)
     }
 }
 
@@ -271,6 +288,8 @@ struct StoredPeer {
     uid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cert: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    address: Option<String>,
 }
 
 pub struct PeerStore {
@@ -301,12 +320,12 @@ impl PeerStore {
                 Some(cert) => Some(hex_decode(&cert)?),
                 None => None,
             };
-            peers.push(PeerRecord::new_with_cert(
-                PeerId(id),
-                stored.name,
-                stored.uid,
-                cert,
-            )?);
+            let record = PeerRecord::new_with_cert(PeerId(id), stored.name, stored.uid, cert)?;
+            let record = match stored.address {
+                Some(address) => record.with_address(address)?,
+                None => record,
+            };
+            peers.push(record);
         }
         Ok(Self { path, peers })
     }
@@ -403,6 +422,7 @@ impl PeerStore {
                     name: peer.name.clone(),
                     uid: peer.uid,
                     cert: peer.cert.as_deref().map(hex_encode),
+                    address: peer.address.clone(),
                 })
                 .collect(),
         };
@@ -606,7 +626,9 @@ mod tests {
             Some(1000),
             Some(vec![1, 2, 3, 4]),
         )
-        .expect("record");
+        .expect("record")
+        .with_address("192.0.2.2:7381")
+        .expect("address");
         let second = PeerRecord::new(PeerId([2; 16]), "desktop", None).expect("record");
         store.upsert(first.clone()).expect("upsert first");
         store.upsert(second.clone()).expect("upsert second");
@@ -622,6 +644,12 @@ mod tests {
                 .get(first.peer_id)
                 .and_then(|peer| peer.cert.as_ref()),
             Some(&vec![1, 2, 3, 4])
+        );
+        assert_eq!(
+            loaded
+                .get(first.peer_id)
+                .and_then(|peer| peer.address.as_deref()),
+            Some("192.0.2.2:7381")
         );
         assert!(loaded.remove(first.peer_id).expect("remove"));
         assert!(!loaded.contains(first.peer_id));

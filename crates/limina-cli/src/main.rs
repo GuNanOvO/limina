@@ -209,6 +209,8 @@ async fn pair_inner(connect: &str, code: &str, name: &str) -> Result<String, Pai
     )
     .await?;
     let record = PeerRecord::new_with_cert(paired.peer_id, name, None, Some(paired.cert))
+        .map_err(config_error)?
+        .with_address(connect.to_owned())
         .map_err(config_error)?;
     store.upsert(record).map_err(config_error)?;
     Ok(hex(&paired.peer_id.0))

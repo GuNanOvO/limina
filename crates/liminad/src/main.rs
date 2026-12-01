@@ -389,7 +389,8 @@ impl PairingService {
             Ok(Ok(paired)) => {
                 let name = name.unwrap_or("paired");
                 let record =
-                    PeerRecord::new_with_cert(paired.peer_id, name, None, Some(paired.cert));
+                    PeerRecord::new_with_cert(paired.peer_id, name, None, Some(paired.cert))
+                        .and_then(|record| record.with_address(address.to_owned()));
                 match record {
                     Ok(record) => {
                         let mut store = self.store.lock().expect("peer store mutex");
