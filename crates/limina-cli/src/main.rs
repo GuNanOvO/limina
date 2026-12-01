@@ -50,6 +50,11 @@ enum CommandLine {
         #[arg(long, default_value = "paired")]
         name: String,
     },
+    /// Discover Limina peers on the local LAN.
+    Discover {
+        #[arg(long, default_value_t = 2)]
+        timeout: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -92,6 +97,15 @@ impl SideArg {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let CommandLine::Discover { timeout } = cli.command {
+        return match discover_peers(timeout).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("limina: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let socket = match cli.control_socket {
         Some(socket) => socket,
         None => match limina_ipc::default_control_socket() {
@@ -121,6 +135,7 @@ async fn main() -> ExitCode {
             code,
             name,
         } => return pair(&connect, &code, &name).await,
+        CommandLine::Discover { .. } => unreachable!("discover handled before control socket"),
     };
     match send(&socket, &command) {
         Ok(reply) => {
@@ -136,6 +151,27 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+async fn discover_peers(timeout: u64) -> Result<(), limina_discovery::DiscoveryError> {
+    let peers = limina_discovery::discover(std::time::Duration::from_secs(timeout), None)
+        .await
+        .map_err(limina_discovery::DiscoveryError::Io)?;
+    if peers.is_empty() {
+        println!("no Limina peers found");
+        return Ok(());
+    }
+    for peer in peers {
+        println!(
+            "{}  {:?}  {}  {}:{}",
+            hex(&peer.announcement.peer_id.0),
+            peer.announcement.role,
+            peer.announcement.name,
+            peer.address.ip(),
+            peer.announcement.port
+        );
+    }
+    Ok(())
 }
 
 async fn pair(connect: &str, code: &str, name: &str) -> ExitCode {

@@ -119,6 +119,12 @@ struct Args {
     /// logind seat whose lock state is authoritative for a system daemon.
     #[arg(long, default_value = "seat0")]
     seat: String,
+    /// Answer UDP discovery queries on port 7384.
+    #[arg(long)]
+    discovery: bool,
+    /// Name shown to LAN discovery.
+    #[arg(long)]
+    discovery_name: Option<String>,
     /// Enforce packaged executables for sensitive control commands.
     #[arg(long)]
     restrict_control_exe: bool,
@@ -542,6 +548,45 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         pairing.clone(),
     ));
 
+    if args.discovery {
+        let port = match args.role {
+            RoleArg::Controlling => args
+                .connect
+                .parse::<std::net::SocketAddr>()
+                .map(|a| a.port())
+                .unwrap_or(7381),
+            RoleArg::Controlled => args
+                .listen
+                .parse::<std::net::SocketAddr>()
+                .map(|a| a.port())
+                .unwrap_or(7381),
+        };
+        let name = args
+            .discovery_name
+            .clone()
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .unwrap_or_else(|| "limina".to_owned());
+        let announcement = limina_discovery::Announcement::new(
+            identity.peer_id(),
+            match args.role {
+                RoleArg::Controlling => Role::Controlling,
+                RoleArg::Controlled => Role::Controlled,
+            },
+            name,
+            port,
+        );
+        match limina_discovery::bind(limina_discovery::DISCOVERY_PORT).await {
+            Ok(discovery_socket) => {
+                tokio::spawn(async move {
+                    if let Err(err) = limina_discovery::serve(discovery_socket, announcement).await
+                    {
+                        tracing::warn!(%err, "discovery responder stopped");
+                    }
+                });
+            }
+            Err(err) => tracing::warn!(%err, "discovery port unavailable"),
+        }
+    }
     tracing::info!(
         role = %args.role,
         peer = %hex(&identity.peer_id().0),

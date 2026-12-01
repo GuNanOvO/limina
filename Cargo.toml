@@ -8,6 +8,7 @@ members = [
     "crates/limina-config",
     "crates/limina-input",
     "crates/limina-layout",
+    "crates/limina-discovery",
     "crates/limina-session",
     "crates/limina-bridge",
     "crates/limina-ipc",
