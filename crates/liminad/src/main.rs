@@ -1476,6 +1476,17 @@ async fn serve_control(
         }
     }
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
+    let permission_path = socket.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if let Some(parent) = permission_path.parent() {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o755));
+            }
+        }
+    });
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(value) => value,
