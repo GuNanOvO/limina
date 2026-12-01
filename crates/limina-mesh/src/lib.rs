@@ -108,6 +108,7 @@ enum Command {
     Send(PeerId, MeshMessage),
     Broadcast(MeshMessage),
     Reload,
+    Reconnect,
 }
 
 #[derive(Clone)]
@@ -131,6 +132,10 @@ impl MeshHandle {
 
     pub fn reload(&self) {
         let _ = self.commands.try_send(Command::Reload);
+    }
+
+    pub fn reconnect(&self) {
+        let _ = self.commands.try_send(Command::Reconnect);
     }
 }
 
@@ -626,6 +631,15 @@ pub async fn start(
                     }
                 }
                 Command::Reload => {}
+                Command::Reconnect => {
+                    let dropped: Vec<_> = sessions
+                        .lock()
+                        .expect("mesh sessions mutex")
+                        .drain()
+                        .map(|(_, session)| session.writer)
+                        .collect();
+                    drop(dropped);
+                }
             }
         }
     });

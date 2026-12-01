@@ -36,6 +36,7 @@ impl Tray for AgentTray {
             .unwrap_or_else(|_| ("Limina unavailable".to_owned(), "none".to_owned()));
         let pair = self.actions.clone();
         let layout = self.actions.clone();
+        let reconnect = self.actions.clone();
         let discover = self.actions.clone();
         let quit = self.actions.clone();
         vec![
@@ -57,6 +58,15 @@ impl Tray for AgentTray {
                 icon_name: "network-connect".to_owned(),
                 activate: Box::new(move |_| {
                     let _ = pair.send(Action::Pair);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Reconnect mesh".to_owned(),
+                icon_name: "view-refresh".to_owned(),
+                activate: Box::new(move |_| {
+                    let _ = reconnect.send(Action::Reconnect);
                 }),
                 ..Default::default()
             }

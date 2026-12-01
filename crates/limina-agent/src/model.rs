@@ -76,6 +76,7 @@ pub enum Action {
     Show,
     Hide,
     Refresh,
+    Reconnect,
     Initialize,
     Initialized(Result<String, String>),
     Pair,
@@ -360,6 +361,17 @@ pub async fn worker(
                         set_visible(&model, false);
                     }
                     Action::Refresh => refresh(&socket, &model).await,
+                    Action::Reconnect => {
+                        let result = control(&socket, &Command::Reconnect).await;
+                        if let Ok(mut model) = model.lock() {
+                            match result {
+                                Ok(reply) if reply.ok => model.error = None,
+                                Ok(reply) => model.error = Some(reply.message),
+                                Err(err) => model.error = Some(err),
+                            }
+                        }
+                        refresh(&socket, &model).await;
+                    }
                     Action::Initialize => {
                         if let Ok(mut model) = model.lock() {
                             model.busy = true;

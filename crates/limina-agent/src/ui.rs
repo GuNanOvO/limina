@@ -229,6 +229,12 @@ impl AgentApp {
                 let _ = actions.send(Action::Pair);
             }
             if ui
+                .add_sized([100.0, 36.0], egui::Button::new("Reconnect"))
+                .clicked()
+            {
+                let _ = actions.send(Action::Reconnect);
+            }
+            if ui
                 .add_sized([100.0, 36.0], egui::Button::new("Layout"))
                 .clicked()
             {

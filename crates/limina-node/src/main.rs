@@ -77,6 +77,9 @@ enum Event {
     TakeFocus {
         reply: oneshot::Sender<Reply>,
     },
+    Reconnect {
+        reply: oneshot::Sender<Reply>,
+    },
 }
 
 struct PairingService {
@@ -503,6 +506,15 @@ fn set_focus(
     let _ = fs::write(persist, generation.to_string());
 }
 
+/// A fresh claim must outrun a peer whose wall clock is ahead. The generation
+/// is only a logical ordering token; the margin is deliberately large enough
+/// for normal NTP skew.
+const FOCUS_TAKEOVER_MARGIN_MS: u64 = 600_000;
+
+fn takeover_generation(current: u64) -> u64 {
+    next_generation(current.saturating_add(FOCUS_TAKEOVER_MARGIN_MS))
+}
+
 fn focus_message(focus: PeerId, generation: u64, side: Option<Side>, along: u16) -> MeshMessage {
     MeshMessage::Focus {
         owner: hex(&focus.0),
@@ -834,6 +846,14 @@ async fn handle_control(
                 rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
             }
         }
+        Command::Reconnect => {
+            let (tx, rx) = oneshot::channel();
+            if events.send(Event::Reconnect { reply: tx }).await.is_err() {
+                Reply::error("daemon stopped")
+            } else {
+                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+            }
+        }
         command @ Command::Edge { .. } => {
             let (side, along) = match (command.side(), command.along()) {
                 (Some(side), Some(along)) => (side, along),
@@ -1017,6 +1037,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut watchdog = tokio::time::interval(Duration::from_secs(5));
     let mut focus_announce = tokio::time::interval(Duration::from_secs(1));
     let mut edge_suppressed_until: Option<Instant> = None;
+    let mut focus_guard_until: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -1073,6 +1094,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         focus = target;
                         generation = next_generation(generation);
+                        focus_guard_until = Some(Instant::now() + Duration::from_millis(300));
                         let message = focus_message(focus, generation, Some(side), along);
                         mesh.broadcast(message).await;
                         send_helper(&helper, HelperCommand::ReleaseAll).await;
@@ -1080,9 +1102,14 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         let _ = reply.send(Reply::ok("focus moved", None));
                     }
                     Event::PairDone => mesh.reload(),
+                    Event::Reconnect { reply } => {
+                        mesh.reconnect();
+                        let _ = reply.send(Reply::ok("mesh reconnect requested", None));
+                    }
                     Event::TakeFocus { reply } => {
                         focus = local;
-                        generation = next_generation(generation);
+                        generation = takeover_generation(generation);
+                        focus_guard_until = Some(Instant::now() + Duration::from_millis(300));
                         send_helper(&helper, HelperCommand::ReleaseAll).await;
                         let message = focus_message(focus, generation, None, 0);
                         mesh.broadcast(message).await;
@@ -1117,7 +1144,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             // Always stamp the first claim after a daemon start.
                             // Sending generation 0 lets a peer with an older claim
                             // keep focus indefinitely across restarts.
-                            generation = next_generation(generation);
+                            generation = takeover_generation(generation);
+                            focus_guard_until = Some(Instant::now() + Duration::from_millis(300));
                             if owner_changed {
                                 send_helper(&helper, HelperCommand::ReleaseAll).await;
                             }
@@ -1150,6 +1178,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             }
                             focus = lowest;
                             generation = next_generation(generation);
+                            focus_guard_until = Some(Instant::now() + Duration::from_millis(300));
                             mesh.broadcast(focus_message(focus, generation, None, 0)).await;
                             send_helper(&helper, HelperCommand::ReleaseAll).await;
                             set_focus(&status, focus, generation, local, &focus_generation_path);
@@ -1167,8 +1196,27 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             }
                             MeshMessage::Focus { owner, generation: incoming, side, along } => {
                                 let Some(owner) = parse_peer(&owner) else { continue; };
-                                let adopt = incoming > generation
-                                    || (incoming == generation && owner != focus && owner.0 < focus.0);
+                                let guarded = focus_guard_until
+                                    .is_some_and(|until| Instant::now() < until);
+                                // The focus owner is the only node whose edge
+                                // script may originate a handoff. A non-owner
+                                // can keep reporting a stale edge for a few
+                                // frames after losing focus; accepting those
+                                // claims causes a ping-pong loop.
+                                let stale_owner_claim = focus == local && owner != local;
+                                // A handoff from the peer that currently owns
+                                // focus is authoritative even when clock skew
+                                // makes its generation look older. Without
+                                // this, source and target can both believe they
+                                // are the owner and inputs stop crossing.
+                                let from_current_owner = peer == focus;
+                                let adopt = !guarded
+                                    && !stale_owner_claim
+                                    && (from_current_owner
+                                        || incoming > generation
+                                        || (incoming == generation
+                                            && owner != focus
+                                            && owner.0 < focus.0));
                                 if incoming > generation {
                                     generation = incoming;
                                 }
@@ -1177,6 +1225,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     focus = owner;
                                     if owner_changed {
                                         send_helper(&helper, HelperCommand::ReleaseAll).await;
+                                        focus_guard_until =
+                                            Some(Instant::now() + Duration::from_millis(300));
                                     }
                                     set_focus(&status, focus, generation, local, &focus_generation_path);
                                     if owner_changed && focus == local {

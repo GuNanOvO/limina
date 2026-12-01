@@ -60,6 +60,8 @@ pub enum Command {
     PairCancel,
     /// Claim focus on this node and broadcast the new generation.
     TakeFocus,
+    /// Drop all mesh sessions and let the reconnect loop dial again.
+    Reconnect,
 }
 
 impl Command {
@@ -241,6 +243,7 @@ mod tests {
             },
             Command::PairCancel,
             Command::TakeFocus,
+            Command::Reconnect,
         ] {
             let json = serde_json::to_string(&command).expect("encode");
             let decoded: Command = serde_json::from_str(&json).expect("decode");
