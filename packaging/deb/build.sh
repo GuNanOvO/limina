@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
-VERSION="${VERSION:-0.2.6}"
+VERSION="${VERSION:-0.2.7}"
 ARCH="${ARCH:-amd64}"
 OUT="$ROOT/dist/deb"
 STAGE="$OUT/limina_${VERSION}_${ARCH}"
@@ -10,6 +10,7 @@ STAGE="$OUT/limina_${VERSION}_${ARCH}"
 rm -rf "$STAGE"
 mkdir -p "$STAGE/DEBIAN" \
   "$STAGE/usr/local/bin" \
+  "$STAGE/usr/bin" \
   "$STAGE/usr/local/libexec" \
   "$STAGE/usr/local/sbin" \
   "$STAGE/usr/share/applications" \
@@ -19,21 +20,24 @@ mkdir -p "$STAGE/DEBIAN" \
   "$STAGE/etc/udev/rules.d" \
   "$STAGE/etc/tmpfiles.d" \
   "$STAGE/usr/share/doc/limina" \
-  "$STAGE/usr/share/limina/kwin"
+  "$STAGE/usr/share/limina/kwin" \
+  "$STAGE/usr/lib/limina"
 
 install -m755 target/release/limina-node "$STAGE/usr/local/bin/liminad"
 install -m755 target/release/limina "$STAGE/usr/local/bin/limina"
 install -m755 target/release/limina-agent "$STAGE/usr/local/bin/limina-agent"
 install -m755 target/release/limina-bridge "$STAGE/usr/local/bin/limina-bridge"
 install -m755 target/release/limina-helper "$STAGE/usr/local/libexec/limina-helper"
-install -m755 packaging/limina-setup.sh "$STAGE/usr/local/bin/limina-setup"
-ln -s ../bin/limina-setup "$STAGE/usr/local/sbin/limina-setup"
+install -m755 packaging/limina-setup.sh "$STAGE/usr/bin/limina-setup"
+ln -s ../../bin/limina-setup "$STAGE/usr/local/bin/limina-setup"
+ln -s ../../bin/limina-setup "$STAGE/usr/local/sbin/limina-setup"
 install -m644 packaging/systemd/limina-helper.service "$STAGE/etc/systemd/system/limina-helper.service"
 install -m644 packaging/systemd/limina-system.service "$STAGE/etc/systemd/system/limina-system.service"
 install -m644 packaging/systemd/limina-agent.service "$STAGE/usr/lib/systemd/user/limina-agent.service"
 install -m644 packaging/systemd/limina-bridge.service "$STAGE/usr/lib/systemd/user/limina-bridge.service"
 install -m644 packaging/autostart/limina.desktop "$STAGE/etc/xdg/autostart/limina.desktop"
 install -m644 packaging/desktop/limina-agent.desktop "$STAGE/usr/share/applications/limina-agent.desktop"
+install -m755 packaging/limina-askpass.sh "$STAGE/usr/lib/limina/limina-askpass"
 install -m644 packaging/udev/70-limina.rules "$STAGE/etc/udev/rules.d/70-limina.rules"
 install -m644 packaging/tmpfiles/limina.conf "$STAGE/etc/tmpfiles.d/limina.conf"
 install -m644 README.md "$STAGE/usr/share/doc/limina/README.md"
@@ -46,7 +50,8 @@ Architecture: $ARCH
 Maintainer: Limina <limina@localhost>
 Section: net
 Priority: optional
-Depends: libc6 (>= 2.39), libgcc-s1, systemd, udev
+Depends: libc6 (>= 2.39), libgcc-s1, systemd, udev, sudo
+Recommends: pkexec | policykit-1, kdialog | zenity
 Description: symmetric software KVM mesh for KDE
  Limina forwards physical keyboard and pointer input between equal Linux/KDE
  nodes over mutual TLS. Every node captures local input; one logical focus
@@ -86,7 +91,7 @@ if [ -f /etc/limina/limina.env ] && grep -q -- '--role' /etc/limina/limina.env; 
     echo "Migrated the old controller/controlled configuration to a symmetric node."
     echo "The old peer pins were cleared; pair the nodes again in the Limina window."
 fi
-echo "Run: sudo /usr/local/bin/limina-setup"
+echo "Run: sudo /usr/bin/limina-setup"
 echo "Or open the tray/app menu: limina-agent --show"
 POSTINST
 chmod 755 "$STAGE/DEBIAN/postinst"

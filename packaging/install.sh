@@ -33,8 +33,9 @@ sudo install -Dm755 target/release/limina /usr/local/bin/limina
 sudo install -Dm755 target/release/limina-bridge /usr/local/bin/limina-bridge
 sudo install -Dm755 target/release/limina-agent /usr/local/bin/limina-agent
 sudo install -Dm755 target/release/limina-helper /usr/local/libexec/limina-helper
-sudo install -Dm755 packaging/limina-setup.sh /usr/local/bin/limina-setup
-sudo ln -sf ../bin/limina-setup /usr/local/sbin/limina-setup
+sudo install -Dm755 packaging/limina-setup.sh /usr/bin/limina-setup
+sudo ln -sf ../../bin/limina-setup /usr/local/bin/limina-setup
+sudo ln -sf ../../bin/limina-setup /usr/local/sbin/limina-setup
 
 sudo install -Dm644 packaging/udev/70-limina.rules /etc/udev/rules.d/70-limina.rules
 sudo install -Dm644 packaging/systemd/limina-helper.service /etc/systemd/system/limina-helper.service
@@ -42,6 +43,7 @@ sudo install -Dm644 packaging/systemd/limina-system.service /etc/systemd/system/
 sudo install -Dm644 packaging/tmpfiles/limina.conf /etc/tmpfiles.d/limina.conf
 sudo install -Dm644 packaging/autostart/limina.desktop /etc/xdg/autostart/limina.desktop
 sudo install -Dm644 packaging/desktop/limina-agent.desktop /usr/share/applications/limina-agent.desktop
+sudo install -Dm755 packaging/limina-askpass.sh /usr/lib/limina/limina-askpass
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/limina.conf || true
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=input --action=change

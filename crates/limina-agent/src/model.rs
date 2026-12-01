@@ -74,6 +74,8 @@ pub enum Action {
     Show,
     Hide,
     Refresh,
+    Initialize,
+    Initialized(Result<String, String>),
     Pair,
     StartPairing,
     ShowLayout,
@@ -349,6 +351,61 @@ pub async fn worker(
                         set_visible(&model, false);
                     }
                     Action::Refresh => refresh(&socket, &model).await,
+                    Action::Initialize => {
+                        if let Ok(mut model) = model.lock() {
+                            model.busy = true;
+                            model.error = None;
+                        }
+                        let actions_tx = actions_tx.clone();
+                        tokio::spawn(async move {
+                            let setup = "/usr/bin/limina-setup";
+                            let pkexec = "/usr/bin/pkexec";
+                            let mut command = if std::path::Path::new(pkexec).exists() {
+                                let mut command = tokio::process::Command::new(pkexec);
+                                command.arg(setup);
+                                command
+                            } else {
+                                let mut command = tokio::process::Command::new("/usr/bin/sudo");
+                                command
+                                    .arg("-A")
+                                    .env("SUDO_ASKPASS", "/usr/lib/limina/limina-askpass")
+                                    .arg(setup);
+                                command
+                            };
+                            let result = match command.output().await {
+                                Ok(output) if output.status.success() => Ok(
+                                    String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+                                ),
+                                Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+                                Err(err) => Err(format!("could not launch administrator prompt: {err}")),
+                            };
+                            let _ = actions_tx.send(Action::Initialized(result));
+                        });
+                    }
+                    Action::Initialized(result) => {
+                        if let Ok(mut model) = model.lock() {
+                            model.busy = false;
+                            model.view = View::Status;
+                            match result {
+                                Ok(message) => {
+                                    model.error = None;
+                                    model.notice = Some(if message.is_empty() {
+                                        "daemon initialized".to_owned()
+                                    } else {
+                                        message
+                                    });
+                                }
+                                Err(message) => {
+                                    model.error = Some(if message.is_empty() {
+                                        "administrator setup failed".to_owned()
+                                    } else {
+                                        message
+                                    });
+                                }
+                            }
+                        }
+                        refresh(&socket, &model).await;
+                    }
                     Action::Pair => show_pair(&socket, &model).await,
                     Action::StartPairing => start_pairing(&socket, &model).await,
                     Action::ShowLayout => {

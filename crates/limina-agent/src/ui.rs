@@ -160,14 +160,41 @@ impl AgentApp {
                         ui.label(egui::RichText::new(error).size(10.0).color(MUTED));
                     }
                     ui.add_space(12.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui
-                            .add_sized([90.0, 34.0], egui::Button::new("Retry"))
+                            .add_enabled(
+                                !model.busy,
+                                egui::Button::new(
+                                    egui::RichText::new("Initialize daemon").strong(),
+                                )
+                                .min_size([150.0, 34.0].into()),
+                            )
+                            .clicked()
+                        {
+                            let _ = actions.send(Action::Initialize);
+                        }
+                        if ui
+                            .add_enabled(
+                                !model.busy,
+                                egui::Button::new("Retry").min_size([80.0, 34.0].into()),
+                            )
                             .clicked()
                         {
                             let _ = actions.send(Action::Refresh);
                         }
+                        if model.busy {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new("waiting for authentication…")
+                                    .size(11.0)
+                                    .color(MUTED),
+                            );
+                        }
                     });
+                    if let Some(error) = model.error.as_ref() {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(error).size(11.0).color(ERROR));
+                    }
                 });
             return;
         }
