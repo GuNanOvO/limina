@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -141,10 +142,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_default(),
         socket.display()
     );
+    // KWin's hidecursor effect only starts its inactivity timer when the
+    // configured duration is positive. Set a short duration while Limina owns
+    // the hide path, then restore the user's original value on shutdown.
+    let effect_original = kwin_setting();
+    let mut effect_config_changed = false;
+    if let Ok(proxy) = zbus::Proxy::new(
+        &connection,
+        "org.kde.KWin",
+        "/Effects",
+        "org.kde.kwin.Effects",
+    )
+    .await
+    {
+        let loaded: bool = proxy
+            .call("isEffectLoaded", &("hidecursor",))
+            .await
+            .unwrap_or(false);
+        if !loaded && effect_original.is_some() {
+            effect_config_changed = write_kwin_setting(Some("1"));
+            if effect_config_changed {
+                let _: Result<(), _> = proxy.call("reconfigureEffect", &("hidecursor",)).await;
+            }
+        }
+    }
+    let effect_owned = Arc::new(AtomicBool::new(false));
     let cursor_connection = connection.clone();
     let cursor_socket = socket.clone();
-    tokio::spawn(async move {
-        cursor_visibility_loop(cursor_socket, cursor_connection).await;
+    let cursor_owned = effect_owned.clone();
+    let cursor_task = tokio::spawn(async move {
+        cursor_visibility_loop(cursor_socket, cursor_connection, cursor_owned).await;
     });
     #[cfg(unix)]
     {
@@ -157,25 +184,78 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await?;
-    if let Ok(proxy) = zbus::Proxy::new(
-        &connection,
-        "org.kde.KWin",
-        "/Effects",
-        "org.kde.kwin.Effects",
-    )
-    .await
-    {
-        let _ = set_cursor_hidden(&proxy, false).await;
+    cursor_task.abort();
+    let _ = cursor_task.await;
+    if effect_owned.swap(false, Ordering::SeqCst) {
+        if let Ok(proxy) = zbus::Proxy::new(
+            &connection,
+            "org.kde.KWin",
+            "/Effects",
+            "org.kde.kwin.Effects",
+        )
+        .await
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(1), set_cursor_hidden(&proxy, false))
+                .await;
+        }
+    }
+    if effect_config_changed {
+        let _ = write_kwin_setting(effect_original.as_ref().and_then(|value| value.as_deref()));
     }
     Ok(())
 }
 
 async fn read_status(socket: &PathBuf) -> Option<Status> {
-    let mut stream = UnixStream::connect(socket).await.ok()?;
-    stream.write_all(b"{\"cmd\":\"status\"}\n").await.ok()?;
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).await.ok()?;
-    serde_json::from_str::<Reply>(line.trim()).ok()?.status
+    tokio::time::timeout(Duration::from_millis(800), async {
+        let mut stream = UnixStream::connect(socket).await.ok()?;
+        stream.write_all(b"{\"cmd\":\"status\"}\n").await.ok()?;
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).await.ok()?;
+        serde_json::from_str::<Reply>(line.trim()).ok()?.status
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn kwin_setting() -> Option<Option<String>> {
+    let output = std::process::Command::new("kreadconfig6")
+        .args([
+            "--file",
+            "kwinrc",
+            "--group",
+            "Effect-hidecursor",
+            "--key",
+            "InactivityDuration",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Some((!value.is_empty()).then_some(value))
+}
+
+fn write_kwin_setting(value: Option<&str>) -> bool {
+    let mut command = std::process::Command::new("kwriteconfig6");
+    command.args([
+        "--file",
+        "kwinrc",
+        "--group",
+        "Effect-hidecursor",
+        "--key",
+        "InactivityDuration",
+    ]);
+    match value {
+        Some(value) => {
+            command.arg(value);
+        }
+        None => {
+            command.arg("--delete");
+        }
+    }
+    command.status().is_ok_and(|status| status.success())
 }
 
 async fn set_cursor_hidden(proxy: &zbus::Proxy<'_>, hidden: bool) -> zbus::Result<()> {
@@ -187,7 +267,11 @@ async fn set_cursor_hidden(proxy: &zbus::Proxy<'_>, hidden: bool) -> zbus::Resul
     Ok(())
 }
 
-async fn cursor_visibility_loop(socket: PathBuf, connection: zbus::Connection) {
+async fn cursor_visibility_loop(
+    socket: PathBuf,
+    connection: zbus::Connection,
+    owned: Arc<AtomicBool>,
+) {
     let proxy = match zbus::Proxy::new(
         &connection,
         "org.kde.KWin",
@@ -211,27 +295,61 @@ async fn cursor_visibility_loop(socket: PathBuf, connection: zbus::Connection) {
                 status_misses = 0;
                 let want_hidden = status.peer.is_some();
                 if want_hidden != hidden {
-                    match set_cursor_hidden(&proxy, want_hidden).await {
-                        Ok(()) => {
-                            hidden = want_hidden;
-                            reported_error = false;
-                        }
-                        Err(err) => {
-                            if !reported_error {
-                                eprintln!("limina-bridge: cursor visibility failed: {err}");
-                                reported_error = true;
+                    if want_hidden {
+                        let already: bool = proxy
+                            .call("isEffectLoaded", &("hidecursor",))
+                            .await
+                            .unwrap_or(false);
+                        if already {
+                            hidden = true;
+                        } else {
+                            match tokio::time::timeout(
+                                Duration::from_secs(1),
+                                set_cursor_hidden(&proxy, true),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {
+                                    owned.store(true, Ordering::SeqCst);
+                                    hidden = true;
+                                    reported_error = false;
+                                }
+                                Ok(Err(err)) => {
+                                    if !reported_error {
+                                        eprintln!("limina-bridge: cursor visibility failed: {err}");
+                                        reported_error = true;
+                                    }
+                                }
+                                Err(_) => {
+                                    if !reported_error {
+                                        eprintln!("limina-bridge: cursor visibility timed out");
+                                        reported_error = true;
+                                    }
+                                }
                             }
                         }
+                    } else {
+                        if owned.swap(false, Ordering::SeqCst) {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(1),
+                                set_cursor_hidden(&proxy, false),
+                            )
+                            .await;
+                        }
+                        hidden = false;
                     }
                 }
             }
             None => {
                 status_misses = status_misses.saturating_add(1);
                 // A dead daemon must not leave the cursor hidden forever.
-                if hidden && status_misses >= 2 {
-                    if set_cursor_hidden(&proxy, false).await.is_ok() {
-                        hidden = false;
-                    }
+                if hidden && status_misses >= 2 && owned.swap(false, Ordering::SeqCst) {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        set_cursor_hidden(&proxy, false),
+                    )
+                    .await;
+                    hidden = false;
                 }
             }
         }

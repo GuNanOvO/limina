@@ -58,6 +58,8 @@ pub enum Command {
     },
     /// Cancel a pending pairing listener.
     PairCancel,
+    /// Claim focus on this node and broadcast the new generation.
+    TakeFocus,
 }
 
 impl Command {
@@ -238,6 +240,7 @@ mod tests {
                 name: Some("laptop".to_owned()),
             },
             Command::PairCancel,
+            Command::TakeFocus,
         ] {
             let json = serde_json::to_string(&command).expect("encode");
             let decoded: Command = serde_json::from_str(&json).expect("decode");

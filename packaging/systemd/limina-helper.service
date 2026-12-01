@@ -7,9 +7,8 @@ Requires=systemd-udevd.service
 [Service]
 WatchdogSec=30s
 Type=notify
-# The helper only owns device fds and uinput; exit promptly even if a
-# userspace shutdown path wedges.
-KillSignal=SIGKILL
+# The helper only owns device fds and uinput; let SIGTERM run the cleanup
+# path, but do not let a wedged shutdown block upgrades.
 TimeoutStopSec=3s
 ExecStart=/usr/local/libexec/limina-helper --socket /run/limina-helper/helper.sock --socket-group limina --require-user limina --require-unit /system.slice/limina-system.service
 Restart=on-failure

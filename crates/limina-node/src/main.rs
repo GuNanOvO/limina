@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -74,6 +74,9 @@ enum Event {
         reply: oneshot::Sender<Reply>,
     },
     PairDone,
+    TakeFocus {
+        reply: oneshot::Sender<Reply>,
+    },
 }
 
 struct PairingService {
@@ -479,7 +482,13 @@ fn gid_for_name(name: &str) -> Option<u32> {
     })
 }
 
-fn set_focus(status: &Arc<Mutex<Status>>, focus: PeerId, generation: u64, self_id: PeerId) {
+fn set_focus(
+    status: &Arc<Mutex<Status>>,
+    focus: PeerId,
+    generation: u64,
+    self_id: PeerId,
+    persist: &Path,
+) {
     if let Ok(mut status) = status.lock() {
         status.epoch = generation as u32;
         status.peer = (focus != self_id).then(|| hex(&focus.0));
@@ -489,6 +498,9 @@ fn set_focus(status: &Arc<Mutex<Status>>, focus: PeerId, generation: u64, self_i
             format!("Focus: {}", &hex(&focus.0)[..8])
         };
     }
+    // Persist the logical clock so a restart can outvote a peer whose wall
+    // clock is ahead instead of adopting its older focus claim.
+    let _ = fs::write(persist, generation.to_string());
 }
 
 fn focus_message(focus: PeerId, generation: u64, side: Option<Side>, along: u16) -> MeshMessage {
@@ -512,10 +524,17 @@ enum HelperCommand {
     Warp { side: String, along: u16 },
 }
 
+#[derive(Clone)]
+struct HelperHandle {
+    apply: mpsc::Sender<HelperCommand>,
+    critical: mpsc::UnboundedSender<HelperCommand>,
+}
+
 async fn helper_loop(
     path: PathBuf,
     input_tx: mpsc::Sender<InputEvent>,
     mut commands: mpsc::Receiver<HelperCommand>,
+    mut critical: mpsc::UnboundedReceiver<HelperCommand>,
 ) {
     loop {
         let mut helper = match HelperClient::connect(&path).await {
@@ -574,6 +593,19 @@ async fn helper_loop(
                         None => return,
                     }
                 }
+                command = critical.recv() => {
+                    let Some(command) = command else { return; };
+                    let ok = match command {
+                        HelperCommand::ReleaseAll => helper.release_all().await.is_ok(),
+                        HelperCommand::Warp { side, along } => {
+                            helper_warp(&mut helper, &side, along).await.is_ok()
+                        }
+                        HelperCommand::Apply(_) => true,
+                    };
+                    if !ok {
+                        break;
+                    }
+                }
             }
         }
         tracing::warn!("helper connection lost; reconnecting");
@@ -586,42 +618,72 @@ async fn helper_warp(helper: &mut HelperClient, side: &str, along: u16) -> std::
     // the opposite edge and move a few pixels inward so the target's KWin
     // script does not immediately report the entry edge again.
     let (code, direction, inward) = match side {
-        "right" => (0, -1_000_000, 24),
-        "left" => (0, 1_000_000, -24),
-        "top" => (1, 1_000_000, -24),
-        "bottom" => (1, -1_000_000, 24),
+        "right" => (0, -1_000_000, 48),
+        "left" => (0, 1_000_000, -48),
+        "top" => (1, 1_000_000, -48),
+        "bottom" => (1, -1_000_000, 48),
         _ => return Ok(()),
     };
     let _ = along;
-    let events = vec![
-        InputEvent {
-            kind: 2,
-            code,
-            value: direction,
-        },
-        InputEvent {
-            kind: 2,
-            code,
-            value: inward,
-        },
-        InputEvent {
-            kind: 0,
-            code: 0,
-            value: 0,
-        },
-    ];
-    helper
-        .apply(&InputBatch {
-            epoch: 0,
-            seq: 0,
-            events,
-        })
-        .await
+    // REL axes are coalesced per SYN frame. Sending the large jump and the
+    // inward nudge in one frame would sum them and leave the target cursor
+    // pinned to the edge; deliver them as two distinct frames instead.
+    for events in [
+        vec![
+            InputEvent {
+                kind: 2,
+                code,
+                value: direction,
+            },
+            InputEvent {
+                kind: 0,
+                code: 0,
+                value: 0,
+            },
+        ],
+        vec![
+            InputEvent {
+                kind: 2,
+                code,
+                value: inward,
+            },
+            InputEvent {
+                kind: 0,
+                code: 0,
+                value: 0,
+            },
+        ],
+    ] {
+        helper
+            .apply(&InputBatch {
+                epoch: 0,
+                seq: 0,
+                events,
+            })
+            .await?;
+        tokio::time::sleep(Duration::from_millis(4)).await;
+    }
+    Ok(())
 }
 
-async fn send_helper(helper: &Option<mpsc::Sender<HelperCommand>>, command: HelperCommand) {
+async fn send_helper(helper: &Option<HelperHandle>, command: HelperCommand) {
     if let Some(helper) = helper {
-        let _ = helper.send(command).await;
+        // The main loop must never block on a full helper queue: a helper
+        // restart or a burst of input would otherwise stall focus handling.
+        // Focus/edge commands use an unbounded critical queue; input batches
+        // are droppable and must never delay those commands.
+        match command {
+            HelperCommand::Apply(batch) => {
+                if helper.apply.try_send(HelperCommand::Apply(batch)).is_err() {
+                    // A dropped frame can leave a key or button logically
+                    // down; release everything before dropping input.
+                    let _ = helper.critical.send(HelperCommand::ReleaseAll);
+                }
+            }
+            command => {
+                let _ = helper.critical.send(command);
+            }
+        }
     }
 }
 
@@ -762,6 +824,14 @@ async fn handle_control(
                     }
                 }
                 Err(err) => Reply::error(format!("layout rejected: {err:?}")),
+            }
+        }
+        Command::TakeFocus => {
+            let (tx, rx) = oneshot::channel();
+            if events.send(Event::TakeFocus { reply: tx }).await.is_err() {
+                Reply::error("daemon stopped")
+            } else {
+                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
             }
         }
         command @ Command::Edge { .. } => {
@@ -917,12 +987,16 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(1024);
     let (helper_tx, helper_rx) = mpsc::channel::<HelperCommand>(256);
+    let (helper_critical_tx, helper_critical_rx) = mpsc::unbounded_channel::<HelperCommand>();
     let helper = if args.dry_run_input {
         None
     } else if let Some(path) = args.helper_socket.clone() {
         let input_tx = input_tx.clone();
-        tokio::spawn(helper_loop(path, input_tx, helper_rx));
-        Some(helper_tx)
+        tokio::spawn(helper_loop(path, input_tx, helper_rx, helper_critical_rx));
+        Some(HelperHandle {
+            apply: helper_tx,
+            critical: helper_critical_tx,
+        })
     } else {
         None
     };
@@ -931,7 +1005,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     // becomes permanently ready with None and can starve the focus timers.
     let _input_keepalive = input_tx;
     let mut focus = local;
-    let mut generation = 0u64;
+    let focus_generation_path = paths.config_dir.join("focus.generation");
+    let mut generation = fs::read_to_string(&focus_generation_path)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0u64);
     let mut focus_initialized = false;
     let mut connected: HashSet<PeerId> = HashSet::new();
     let mut seq = 0u32;
@@ -998,10 +1076,19 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         let message = focus_message(focus, generation, Some(side), along);
                         mesh.broadcast(message).await;
                         send_helper(&helper, HelperCommand::ReleaseAll).await;
-                        set_focus(&status, focus, generation, local);
+                        set_focus(&status, focus, generation, local, &focus_generation_path);
                         let _ = reply.send(Reply::ok("focus moved", None));
                     }
                     Event::PairDone => mesh.reload(),
+                    Event::TakeFocus { reply } => {
+                        focus = local;
+                        generation = next_generation(generation);
+                        send_helper(&helper, HelperCommand::ReleaseAll).await;
+                        let message = focus_message(focus, generation, None, 0);
+                        mesh.broadcast(message).await;
+                        set_focus(&status, focus, generation, local, &focus_generation_path);
+                        let _ = reply.send(Reply::ok("focus claimed", None));
+                    }
                 }
             }
             event = mesh_rx.recv() => {
@@ -1009,9 +1096,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 match event {
                     MeshEvent::Connected { peer, .. } => {
                         connected.insert(peer);
+                        let views = peer_views(
+                            &store.lock().expect("peer store mutex"),
+                            &connected,
+                        );
                         if let Ok(mut status) = status.lock() {
                             status.connected = true;
-                            status.peers = peer_views(&store.lock().expect("peer store mutex"), &connected);
+                            status.peers = views;
                         }
                         if !focus_initialized {
                             focus_initialized = true;
@@ -1021,26 +1112,35 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     lowest = *peer;
                                 }
                             }
-                            if lowest != focus {
-                                focus = lowest;
-                                generation = next_generation(generation);
+                            let owner_changed = lowest != focus;
+                            focus = lowest;
+                            // Always stamp the first claim after a daemon start.
+                            // Sending generation 0 lets a peer with an older claim
+                            // keep focus indefinitely across restarts.
+                            generation = next_generation(generation);
+                            if owner_changed {
                                 send_helper(&helper, HelperCommand::ReleaseAll).await;
-                                let message = focus_message(focus, generation, None, 0);
-                                mesh.broadcast(message).await;
-                                set_focus(&status, focus, generation, local);
-                            } else {
-                                mesh.send(peer, focus_message(focus, generation, None, 0)).await;
                             }
+                            let message = focus_message(focus, generation, None, 0);
+                            mesh.broadcast(message).await;
+                            set_focus(&status, focus, generation, local, &focus_generation_path);
                         } else {
                             mesh.send(peer, focus_message(focus, generation, None, 0)).await;
                         }
                     }
                     MeshEvent::Disconnected { peer } => {
                         connected.remove(&peer);
+                        let views = peer_views(
+                            &store.lock().expect("peer store mutex"),
+                            &connected,
+                        );
                         if let Ok(mut status) = status.lock() {
                             status.connected = !connected.is_empty();
-                            status.peers = peer_views(&store.lock().expect("peer store mutex"), &connected);
+                            status.peers = views;
                         }
+                        // A source that disappears can leave a held key or
+                        // button in the local injector; always release them.
+                        send_helper(&helper, HelperCommand::ReleaseAll).await;
                         if focus == peer {
                             let mut lowest = local;
                             for peer in &connected {
@@ -1052,7 +1152,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             generation = next_generation(generation);
                             mesh.broadcast(focus_message(focus, generation, None, 0)).await;
                             send_helper(&helper, HelperCommand::ReleaseAll).await;
-                            set_focus(&status, focus, generation, local);
+                            set_focus(&status, focus, generation, local, &focus_generation_path);
                         }
                     }
                     MeshEvent::Message { peer, message } => {
@@ -1078,11 +1178,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     if owner_changed {
                                         send_helper(&helper, HelperCommand::ReleaseAll).await;
                                     }
-                                    set_focus(&status, focus, generation, local);
+                                    set_focus(&status, focus, generation, local, &focus_generation_path);
                                     if owner_changed && focus == local {
                                         if let Some(side) = side.as_deref() {
                                             edge_suppressed_until =
-                                                Some(Instant::now() + Duration::from_millis(700));
+                                                Some(Instant::now() + Duration::from_millis(150));
                                             send_helper(&helper, HelperCommand::Warp { side: side.to_owned(), along }).await;
                                         }
                                     }
