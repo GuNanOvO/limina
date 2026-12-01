@@ -145,6 +145,10 @@ impl Paths {
     pub fn permit_path(&self) -> PathBuf {
         self.runtime_dir.join(ENABLED_FILE)
     }
+
+    pub fn layout_path(&self) -> PathBuf {
+        self.config_dir.join("layout.json")
+    }
 }
 
 /// Long-lived Ed25519 identity. The secret is only loaded from a private file.

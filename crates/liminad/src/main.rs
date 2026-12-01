@@ -458,6 +458,7 @@ enum Event {
         reply: oneshot::Sender<Reply>,
     },
     Arm(oneshot::Sender<Reply>),
+    ReloadPeers,
 }
 
 #[tokio::main]
@@ -488,7 +489,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let identity = Arc::new(Identity::load_or_create(&paths.config_dir)?);
     let store = Arc::new(Mutex::new(PeerStore::load(paths.peers_path())?));
     let permit = BootPermit::new(paths.runtime_dir.clone());
-    let layout = Arc::new(Mutex::new(limina_layout::Layout::new()));
+    let layout_path = paths.layout_path();
+    let layout = Arc::new(Mutex::new(load_layout(&layout_path)));
     let daemon_uid = rustix::process::getuid().as_raw();
     let uid = args.target_uid.unwrap_or(daemon_uid);
 
@@ -570,6 +572,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             bridge_exe: args.control_bridge_exe.clone(),
         },
         layout.clone(),
+        layout_path.clone(),
         event_tx,
         status.clone(),
         pairing.clone(),
@@ -1024,6 +1027,36 @@ async fn try_add_multi_link(
     }
 }
 
+fn load_layout(path: &std::path::Path) -> limina_layout::Layout {
+    let mut layout = limina_layout::Layout::new();
+    let Ok(text) = fs::read_to_string(path) else {
+        return layout;
+    };
+    match serde_json::from_str::<limina_proto::LayoutAnnounce>(&text) {
+        Ok(announce) => {
+            if let Err(err) = layout.apply(announce) {
+                tracing::warn!(?err, "persisted layout rejected");
+            }
+        }
+        Err(err) => tracing::warn!(%err, "persisted layout parse failed"),
+    }
+    layout
+}
+
+fn persist_layout(
+    path: &std::path::Path,
+    announce: &limina_proto::LayoutAnnounce,
+) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let encoded = serde_json::to_vec_pretty(announce).map_err(io::Error::other)?;
+    let temporary = path.with_extension("json.tmp");
+    fs::write(&temporary, encoded)?;
+    fs::rename(temporary, path)?;
+    Ok(())
+}
+
 fn refresh_multi_status(
     status: &Arc<Mutex<Status>>,
     links: &HashMap<PeerId, MultiLink>,
@@ -1068,7 +1101,7 @@ async fn run_multi_controller(
     initial_lock: limina_core::LockState,
     layout: Arc<Mutex<limina_layout::Layout>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let target_records: HashMap<PeerId, PeerRecord> = store
+    let mut target_records: HashMap<PeerId, PeerRecord> = store
         .lock()
         .expect("peer store mutex")
         .targets()
@@ -1276,6 +1309,33 @@ async fn run_multi_controller(
                                 let _ = reply.send(Reply::ok("edge accepted", None));
                             }
                             Err(err) => { let _ = reply.send(Reply::error(format!("edge rejected: {err}"))); }
+                        }
+                    }
+                    Event::ReloadPeers => {
+                        let fresh: Vec<PeerRecord> = store
+                            .lock()
+                            .expect("peer store mutex")
+                            .targets()
+                            .cloned()
+                            .collect();
+                        for record in fresh {
+                            let peer = record.peer_id;
+                            target_records.insert(peer, record.clone());
+                            if links.contains_key(&peer) {
+                                retry.remove(&peer);
+                                continue;
+                            }
+                            let _ = try_add_multi_link(
+                                &record,
+                                &mut links,
+                                &mut retry,
+                                &inbound_tx,
+                                &args,
+                                &identity,
+                                initial_lock,
+                                enabled,
+                            )
+                            .await;
                         }
                     }
                     Event::Arm(reply) => { let _ = reply.send(Reply::error("controller cannot arm")); }
@@ -1905,6 +1965,7 @@ async fn handle_event(
             let _ = reply.send(Reply::ok(message, None));
             effects
         }
+        Event::ReloadPeers => Vec::new(),
         Event::Arm(reply) => {
             if session.state().role() == limina_proto::Role::Controlled {
                 session.arm_for(Duration::from_secs(30));
@@ -2120,6 +2181,7 @@ async fn serve_control(
     allowed_uid: u32,
     policy: ControlPolicy,
     layout: Arc<Mutex<limina_layout::Layout>>,
+    layout_path: PathBuf,
     events: mpsc::Sender<Event>,
     status: Arc<Mutex<Status>>,
     pairing: PairingService,
@@ -2202,10 +2264,19 @@ async fn serve_control(
         let pairing = pairing.clone();
         let policy = policy.clone();
         let layout = layout.clone();
+        let layout_path = layout_path.clone();
         tokio::spawn(async move {
             let _permit = permit;
             if let Err(err) = handle_control(
-                stream, events, status, pairing, policy, layout, is_root, client_exe,
+                stream,
+                events,
+                status,
+                pairing,
+                policy,
+                layout,
+                layout_path,
+                is_root,
+                client_exe,
             )
             .await
             {
@@ -2223,6 +2294,7 @@ async fn handle_control(
     pairing: PairingService,
     policy: ControlPolicy,
     layout: Arc<Mutex<limina_layout::Layout>>,
+    layout_path: PathBuf,
     is_root: bool,
     client_exe: Option<PathBuf>,
 ) -> io::Result<()> {
@@ -2267,7 +2339,13 @@ async fn handle_control(
             connect,
             code,
             name,
-        } => pairing.connect(&connect, &code, name.as_deref()).await,
+        } => {
+            let reply = pairing.connect(&connect, &code, name.as_deref()).await;
+            if reply.ok {
+                let _ = events.send(Event::ReloadPeers).await;
+            }
+            reply
+        }
         Command::PairCancel => {
             pairing.cancel().await;
             Reply::ok("pairing cancelled", pairing.snapshot())
@@ -2275,8 +2353,14 @@ async fn handle_control(
         Command::Arm => request(&events, Event::Arm).await,
         Command::Layout { announce } => {
             let mut graph = layout.lock().expect("layout mutex");
-            match graph.apply(announce) {
-                Ok(()) => Reply::ok(format!("layout revision {}", graph.revision()), None),
+            match graph.set(announce.outputs, announce.edges) {
+                Ok(()) => {
+                    if let Err(err) = persist_layout(&layout_path, &graph.announcement()) {
+                        Reply::error(format!("layout saved in memory but not persisted: {err}"))
+                    } else {
+                        Reply::ok(format!("layout revision {}", graph.revision()), None)
+                    }
+                }
                 Err(err) => Reply::error(format!("layout rejected: {err:?}")),
             }
         }

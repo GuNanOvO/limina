@@ -12,6 +12,7 @@ pub enum LayoutError {
     DuplicateOutput(u16),
     UnknownOutput(u16),
     DuplicateEdge { from_output: u16, side: Side },
+    RevisionOverflow,
 }
 
 pub struct Layout {
@@ -69,6 +70,32 @@ impl Layout {
         self.outputs = announce.outputs;
         self.edges = announce.edges;
         Ok(())
+    }
+
+    /// Apply a locally produced graph, stamping the next revision. Producers
+    /// do not need to know the current revision.
+    pub fn set(
+        &mut self,
+        outputs: Vec<OutputAnnounce>,
+        edges: Vec<LayoutEdge>,
+    ) -> Result<(), LayoutError> {
+        let revision = self
+            .revision
+            .checked_add(1)
+            .ok_or(LayoutError::RevisionOverflow)?;
+        self.apply(LayoutAnnounce {
+            revision,
+            outputs,
+            edges,
+        })
+    }
+
+    pub fn announcement(&self) -> LayoutAnnounce {
+        LayoutAnnounce {
+            revision: self.revision,
+            outputs: self.outputs.clone(),
+            edges: self.edges.clone(),
+        }
     }
 
     pub fn resolve(&self, from_output: u16, side: Side) -> Option<(PeerId, u16)> {
@@ -141,6 +168,18 @@ mod tests {
             }),
             Err(LayoutError::DuplicateEdge { .. })
         ));
+    }
+
+    #[test]
+    fn local_set_stamps_revisions() {
+        let mut layout = Layout::new();
+        layout
+            .set(vec![output(0)], vec![edge(0, Side::Right, 2)])
+            .expect("first");
+        assert_eq!(layout.revision(), 1);
+        layout.set(vec![output(0)], vec![]).expect("second");
+        assert_eq!(layout.revision(), 2);
+        assert_eq!(layout.announcement().revision, 2);
     }
 
     #[test]
