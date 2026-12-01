@@ -21,19 +21,22 @@ This repository implements the core of a two-machine system:
 - CLI, systemd units, and udev rules.
 
 Not implemented yet: N-machine layout negotiation, local cursor hiding/edge
-pushback, and hotplug handling. Opt-in post-login remote unlock is implemented
-but has not been validated against a real Plasma lock screen.
+pushback, and hotplug handling. Post-login remote unlock is implemented and was
+validated against a real Plasma Wayland lock screen in QEMU.
 
 Two daemons have been exercised on separate hosts over a LAN with mutual TLS.
 A virtual evdev source and the laptop's physical keyboard were grabbed on the
 controller, forwarded, and delivered through the controlled helper's uinput
 device. The controlled virtual keyboard produced the expected `A` press/release
 and other physical key events. The installed KWin edge script also triggered a
-real handoff through the D-Bus bridge without a CLI edge command. The dedicated
-system-user deployment was exercised in a privileged systemd container: the
-installer completed, the helper accepted the daemon's system cgroup/executable,
-and the grouped control socket authorized the desktop user. A real physical
-seat/logind session has not been validated yet.
+real handoff through the D-Bus bridge without a CLI edge command.
+
+The system deployment was validated in a privileged systemd container and in
+two QEMU Debian guests with a Plasma Wayland seat0 session. The QEMU test
+covered paired TLS, enable, edge handoff, QEMU keyboard capture, controlled
+uinput injection (`KEY_A`/`KEY_B` observed by evtest), local preemption, and
+remote unlock of the real Plasma lock screen. A physical two-machine deployment
+is still the remaining field test.
 
 ## Architecture
 
@@ -100,7 +103,8 @@ explicit `--insecure-loopback` test is added to `LIMINAD_ARGS`.
 - Loss of the controller's capture stream or helper heartbeat releases focus.
 - Remote unlock is opt-in (`--allow-remote-unlock` on both peers), still requires
   the per-boot enable permit, and only applies to a locked post-login session.
-  Greeter, LUKS, and pre-login screens are out of scope.
+  Greeter, LUKS, and pre-login screens are out of scope; the Plasma Wayland
+  lock-screen path is covered by the QEMU integration test.
 - `--require-arm` on the controlled side rejects `TakeFocus` until the local
   agent arms remote input for a 30-second window.
 - Input sequences must increase; the receiver acknowledges the applied sequence.

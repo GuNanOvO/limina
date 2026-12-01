@@ -84,3 +84,7 @@ The helper starts disarmed; it opens devices only after an explicit `grab`
 request. It never grants focus or scans peer input. `WatchdogSec=30s` on both
 the helper and daemon makes a stuck writer or loop fatal instead of leaving
 input grabbed.
+
+The full path was exercised in QEMU Plasma: seat0 Wayland session, remote
+unlock, and controlled uinput injection. The remaining field test is physical
+hardware.
