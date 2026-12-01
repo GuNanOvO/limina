@@ -14,9 +14,9 @@ This repository implements the core of a two-machine system:
 - SPAKE2 one-time-code pairing with pinned Ed25519 identities and TLS certificates;
 - per-boot enable permits stored under `/run/limina`;
 - mutual TLS with explicitly pinned self-signed certificates;
-- a KWin edge script and D-Bus bridge;
+- a KWin edge script and D-Bus bridge, plus an X11 root-pointer bridge;
 - a privileged evdev/uinput helper;
-- a tray agent with a short-code pairing window;
+- a tray agent with a short-code pairing window and LAN discovery;
 - a dedicated system daemon with root-owned configuration and state;
 - CLI, systemd units, udev rules, UDP discovery, and an N-machine layout graph.
 

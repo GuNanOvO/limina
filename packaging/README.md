@@ -74,6 +74,9 @@ sudo systemctl restart limina-system
 journalctl -u limina-system -f
 ```
 
+X11 sessions use the same bridge binary; it switches to root-pointer polling
+automatically when `XDG_SESSION_TYPE=x11` (or with `--x11`).
+
 Then log out and back in so the `limina` group membership applies, and start
 the per-user pieces:
 
