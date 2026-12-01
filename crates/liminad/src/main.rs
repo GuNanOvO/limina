@@ -1595,6 +1595,7 @@ async fn serve_control(
         }
     }
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
+    let permits = Arc::new(tokio::sync::Semaphore::new(32));
     let permission_path = socket.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -1613,6 +1614,10 @@ async fn serve_control(
                 tracing::warn!(%err, "control accept failed");
                 continue;
             }
+        };
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            tracing::warn!("control connection limit reached");
+            continue;
         };
         let (is_root, client_exe) = match stream.peer_cred() {
             Ok(cred) if cred.uid() == 0 || cred.uid() == allowed_uid => {
@@ -1635,6 +1640,7 @@ async fn serve_control(
         let policy = policy.clone();
         let layout = layout.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(err) = handle_control(
                 stream, events, status, pairing, policy, layout, is_root, client_exe,
             )

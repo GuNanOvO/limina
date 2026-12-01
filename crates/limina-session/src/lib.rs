@@ -397,8 +397,9 @@ where
         if batch.seq == 0 || batch.seq <= self.last_input_seq {
             return Err(SessionError::SequenceNotIncreasing);
         }
-        self.send(&Message::Input(batch.clone())).await?;
-        self.last_input_seq = batch.seq;
+        let seq = batch.seq;
+        self.send(&Message::Input(batch)).await?;
+        self.last_input_seq = seq;
         Ok(())
     }
 

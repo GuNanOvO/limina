@@ -29,11 +29,17 @@ impl Tray for AgentTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let (mode, peer) = self
+        let (mode, peer, enabled) = self
             .model
             .lock()
-            .map(|model| (model.mode_line(), peer_short(model.status.peer.as_deref())))
-            .unwrap_or_else(|_| ("Limina unavailable".to_owned(), "none".to_owned()));
+            .map(|model| {
+                (
+                    model.mode_line(),
+                    peer_short(model.status.peer.as_deref()),
+                    model.status.enabled,
+                )
+            })
+            .unwrap_or_else(|_| ("Limina unavailable".to_owned(), "none".to_owned(), false));
         let pair = self.actions.clone();
         let discover = self.actions.clone();
         let enable = self.actions.clone();
@@ -74,6 +80,7 @@ impl Tray for AgentTray {
             StandardItem {
                 label: "Enable input".to_owned(),
                 icon_name: "input-keyboard".to_owned(),
+                enabled: !enabled,
                 activate: Box::new(move |_| {
                     let _ = enable.send(Action::Enable);
                 }),
@@ -83,6 +90,7 @@ impl Tray for AgentTray {
             StandardItem {
                 label: "Disable input".to_owned(),
                 icon_name: "process-stop".to_owned(),
+                enabled,
                 activate: Box::new(move |_| {
                     let _ = disable.send(Action::Disable);
                 }),
