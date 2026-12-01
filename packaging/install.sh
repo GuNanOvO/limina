@@ -48,9 +48,72 @@ sudo rm -f /run/limina/helper.sock
 
 sudo install -d -m755 /etc/limina
 if [ ! -f /etc/limina/limina.env ]; then
-    sudo install -m644 packaging/systemd/limina.env.example /etc/limina/limina.env
-    sudo sed -i "s/^LIMINA_TARGET_UID=.*/LIMINA_TARGET_UID=$TARGET_UID/" /etc/limina/limina.env
-    echo "Edit /etc/limina/limina.env (role, peer address, remote unlock) before pairing."
+    ROLE="${LIMINA_ROLE:-}"
+    PEER="${LIMINA_PEER:-}"
+    SEAT="${LIMINA_SEAT:-}"
+    REMOTE_UNLOCK="${LIMINA_REMOTE_UNLOCK:-}"
+    REQUIRE_ARM="${LIMINA_REQUIRE_ARM:-}"
+    if [ -t 0 ] && [ -z "${LIMINA_NONINTERACTIVE:-}" ]; then
+        if [ -z "$ROLE" ]; then
+            read -r -p "Role [controlling/controlled]: " ROLE
+        fi
+        case "$ROLE" in
+            controlling|controller)
+                ROLE=controlling
+                if [ -z "$PEER" ]; then
+                    read -r -p "Controlled address (host:7381): " PEER
+                fi
+                ;;
+            controlled|controlled)
+                ROLE=controlled
+                ;;
+            *)
+                echo "Unknown role '$ROLE'; leaving the template for manual editing." >&2
+                ROLE=""
+                ;;
+        esac
+        if [ -n "$ROLE" ] && [ -z "$SEAT" ]; then
+            SEAT_FROM_LOGIND="$(loginctl show-session "${XDG_SESSION_ID:-}" -p Seat --value 2>/dev/null || true)"
+            SEAT="${SEAT_FROM_LOGIND:-seat0}"
+            read -r -p "logind seat [$SEAT]: " SEAT_INPUT
+            SEAT="${SEAT_INPUT:-$SEAT}"
+        fi
+        if [ -n "$ROLE" ] && [ -z "$REMOTE_UNLOCK" ]; then
+            read -r -p "Allow remote unlock? [y/N]: " REMOTE_UNLOCK
+        fi
+        if [ "$ROLE" = controlled ] && [ -z "$REQUIRE_ARM" ]; then
+            read -r -p "Require local arm before remote focus? [y/N]: " REQUIRE_ARM
+        fi
+    fi
+    if [ "$ROLE" = controlling ] && [ -z "$PEER" ]; then
+        ROLE=""
+    fi
+    if [ -n "$ROLE" ]; then
+        ARGS="--role $ROLE"
+        if [ "$ROLE" = controlling ]; then
+            ARGS="$ARGS --connect $PEER"
+        else
+            ARGS="$ARGS --listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382"
+        fi
+        case "$REMOTE_UNLOCK" in
+            y|Y|yes|YES|1|true) ARGS="$ARGS --allow-remote-unlock" ;;
+        esac
+        if [ "$ROLE" = controlled ]; then
+            case "$REQUIRE_ARM" in
+                y|Y|yes|YES|1|true) ARGS="$ARGS --require-arm" ;;
+            esac
+        fi
+        {
+            echo "LIMINA_TARGET_UID=$TARGET_UID"
+            echo "LIMINA_SEAT=${SEAT:-seat0}"
+            echo "LIMINAD_ARGS=$ARGS"
+        } | sudo tee /etc/limina/limina.env >/dev/null
+        echo "Wrote /etc/limina/limina.env for role $ROLE."
+    else
+        sudo install -m644 packaging/systemd/limina.env.example /etc/limina/limina.env
+        sudo sed -i "s/^LIMINA_TARGET_UID=.*/LIMINA_TARGET_UID=$TARGET_UID/" /etc/limina/limina.env
+        echo "Edit /etc/limina/limina.env (role, peer address, remote unlock) before pairing."
+    fi
 fi
 if ! grep -q '^LIMINA_TARGET_UID=' /etc/limina/limina.env; then
     echo "LIMINA_TARGET_UID=$TARGET_UID" | sudo tee -a /etc/limina/limina.env >/dev/null
@@ -74,6 +137,18 @@ install -Dm644 -o "$TARGET_USER" -g "$TARGET_GID" packaging/systemd/limina-agent
 cp -r assets/kwin/limina/. "$TARGET_HOME/.local/share/kwin/scripts/limina-edge/"
 chown -R "$TARGET_USER:$TARGET_GID" "$TARGET_HOME/.local/share/kwin/scripts/limina-edge"
 
+if command -v kwriteconfig6 >/dev/null 2>&1; then
+    sudo -u "$TARGET_USER" kwriteconfig6 --file kwinrc --group Plugins --key limina-edgeEnabled true || true
+fi
+if [ -S "/run/user/$TARGET_UID/bus" ]; then
+    USER_ENV=(XDG_RUNTIME_DIR="/run/user/$TARGET_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus")
+    sudo -u "$TARGET_USER" env "${USER_ENV[@]}" systemctl --user daemon-reload || true
+    sudo -u "$TARGET_USER" env "${USER_ENV[@]}" systemctl --user enable limina-agent limina-bridge || true
+    if command -v qdbus6 >/dev/null 2>&1; then
+        sudo -u "$TARGET_USER" env "${USER_ENV[@]}" qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure || true
+    fi
+fi
+
 sudo systemctl daemon-reload
 sudo systemctl enable --now limina-helper
 sudo systemctl enable limina-system
@@ -92,12 +167,11 @@ review /etc/limina/limina.env and pair:
 The daemon runs as the dedicated 'limina' system user. Its TLS key and peer
 pins live in /var/lib/limina (0700, limina:limina), not in the desktop home.
 
-Agent and edge bridge:
+Agent and edge bridge are enabled when a user systemd bus was available.
+After the re-login they start automatically. If they did not:
+
   systemctl --user daemon-reload
-  systemctl --user enable --now limina-bridge
-  systemctl --user enable --now limina-agent
-  kwriteconfig6 --file kwinrc --group Plugins --key limina-edgeEnabled true
-  qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure
+  systemctl --user enable --now limina-bridge limina-agent
 
 Check the helper:
   systemctl status limina-helper

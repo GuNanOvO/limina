@@ -23,9 +23,15 @@ This tree contains the system integration for the current build.
 sudo ./packaging/install.sh
 ```
 
-The installer creates the `limina` system user, installs the units, and writes
-`/etc/limina/limina.env` with the invoking user's UID if it does not exist.
-Edit it as root:
+The installer creates the `limina` system user, installs the units, and, when
+run from a terminal, asks for the role, peer address, seat, remote-unlock, and
+arm policy. It enables the agent/bridge and KWin edge plugin when a user systemd
+bus is available. To avoid prompts, set `LIMINA_ROLE`, `LIMINA_PEER`,
+`LIMINA_SEAT`, `LIMINA_REMOTE_UNLOCK=1`, and `LIMINA_REQUIRE_ARM=1` (or
+`LIMINA_NONINTERACTIVE=1`).
+
+If `/etc/limina/limina.env` already exists it is left untouched. Edit it as
+root:
 
 ```bash
 sudoedit /etc/limina/limina.env
