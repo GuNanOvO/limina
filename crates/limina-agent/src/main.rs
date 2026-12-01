@@ -1,3 +1,4 @@
+mod instance;
 mod model;
 mod tray;
 mod ui;
@@ -51,6 +52,10 @@ fn main() -> eframe::Result<()> {
         eprintln!("limina-agent: XDG_RUNTIME_DIR is not set");
         return Ok(());
     };
+    let instance = instance::claim();
+    if matches!(instance, instance::Instance::Secondary) {
+        return Ok(());
+    }
     let start_view = match args.view {
         Some(StartView::Status) | None => View::Status,
         Some(StartView::Pair) => View::Pairing,
@@ -63,6 +68,9 @@ fn main() -> eframe::Result<()> {
         ..Model::default()
     }));
     let (actions, receiver) = mpsc::unbounded_channel::<Action>();
+    if let instance::Instance::Primary(listener) = instance {
+        instance::serve(listener, actions.clone());
+    }
     let repaint = Arc::new(Mutex::new(None));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -98,12 +106,13 @@ fn main() -> eframe::Result<()> {
     } else if matches!(start_view, View::Setup) {
         let _ = actions.send(Action::ShowSetup);
     }
+    let initially_visible = model.lock().map(|model| model.visible).unwrap_or(true);
     let native = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Limina")
             .with_inner_size([520.0, 600.0])
             .with_min_inner_size([420.0, 420.0])
-            .with_visible(false),
+            .with_visible(initially_visible),
         ..Default::default()
     };
     let model_for_app = model.clone();
@@ -113,13 +122,12 @@ fn main() -> eframe::Result<()> {
         "Limina",
         native,
         Box::new(move |cc| {
-            let mut visuals = eframe::egui::Visuals::dark();
-            visuals.panel_fill = eframe::egui::Color32::from_rgb(25, 26, 28);
-            cc.egui_ctx.set_visuals(visuals);
+            AgentApp::install_style(&cc.egui_ctx);
             Ok(Box::new(AgentApp::new(
                 model_for_app,
                 actions_for_app,
                 repaint_for_app,
+                initially_visible,
             )))
         }),
     )

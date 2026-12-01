@@ -26,13 +26,24 @@ impl AgentApp {
         model: Arc<Mutex<Model>>,
         actions: UnboundedSender<Action>,
         repaint: Arc<Mutex<Option<egui::Context>>>,
+        initially_visible: bool,
     ) -> Self {
         Self {
             model,
             actions,
             repaint,
-            was_visible: false,
+            was_visible: initially_visible,
         }
+    }
+
+    /// Install the palette once at context creation, so showing or resizing the
+    /// window does not rebuild the full style while the surface is still black.
+    pub fn install_style(ctx: &egui::Context) {
+        ctx.set_visuals(Self::visuals());
+        ctx.style_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+            style.spacing.button_padding = egui::vec2(12.0, 7.0);
+        });
     }
 
     fn visuals() -> egui::Visuals {
@@ -72,6 +83,45 @@ impl AgentApp {
         });
     }
 
+    fn nav_bar(ui: &mut egui::Ui, model: &Model, actions: &UnboundedSender<Action>) {
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(model.view == View::Status, "Status")
+                .clicked()
+            {
+                let _ = actions.send(Action::Show);
+            }
+            if ui
+                .selectable_label(model.view == View::Setup, "Setup")
+                .clicked()
+            {
+                let _ = actions.send(Action::ShowSetup);
+            }
+            if ui
+                .selectable_label(model.view == View::Layout, "Layout")
+                .clicked()
+            {
+                let _ = actions.send(Action::ShowLayout);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(if model.status.connected {
+                        "daemon connected"
+                    } else {
+                        "daemon offline"
+                    })
+                    .size(10.0)
+                    .color(if model.status.connected {
+                        ACCENT
+                    } else {
+                        MUTED
+                    }),
+                );
+            });
+        });
+        ui.separator();
+    }
+
     fn status_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
         ui.add_space(4.0);
         ui.label(
@@ -89,6 +139,44 @@ impl AgentApp {
                 .color(MUTED),
         );
         ui.add_space(20.0);
+
+        if model.link_error.is_some() && model.status.role.is_empty() {
+            egui::Frame::new()
+                .fill(CARD)
+                .stroke(egui::Stroke::new(1.0_f32, ERROR))
+                .corner_radius(14)
+                .inner_margin(egui::Margin::same(20))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(egui::RichText::new("Limina daemon is not running").size(16.0).strong());
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("Set up this machine to create the daemon configuration, or retry after it starts.")
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                    if let Some(error) = model.link_error.as_ref() {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(error).size(10.0).color(MUTED));
+                    }
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_sized([120.0, 34.0], egui::Button::new("Open setup"))
+                            .clicked()
+                        {
+                            let _ = actions.send(Action::ShowSetup);
+                        }
+                        if ui
+                            .add_sized([90.0, 34.0], egui::Button::new("Retry"))
+                            .clicked()
+                        {
+                            let _ = actions.send(Action::Refresh);
+                        }
+                    });
+                });
+            return;
+        }
 
         Self::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -670,6 +758,17 @@ fn setup_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Ac
     });
     ui.add_space(14.0);
 
+    if let Some(error) = model.error.as_ref() {
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new(error).size(12.0).color(ERROR));
+    }
+    if let Some(notice) = model.notice.as_ref() {
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new(notice).size(12.0).color(MUTED));
+    }
+}
+
+fn setup_actions(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
     let ready = !model.setup_busy
         && (model.setup_role == "controlled" || !model.setup_peer.trim().is_empty());
     ui.horizontal_wrapped(|ui| {
@@ -694,12 +793,6 @@ fn setup_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Ac
                 require_arm: model.setup_require_arm,
             });
         }
-        if ui
-            .add_sized([90.0, 36.0], egui::Button::new("Back"))
-            .clicked()
-        {
-            let _ = actions.send(Action::Show);
-        }
         if model.setup_busy {
             ui.spinner();
             ui.label(
@@ -717,14 +810,6 @@ fn setup_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Ac
         .size(10.0)
         .color(MUTED),
     );
-    if let Some(error) = model.error.as_ref() {
-        ui.add_space(10.0);
-        ui.label(egui::RichText::new(error).size(12.0).color(ERROR));
-    }
-    if let Some(notice) = model.notice.as_ref() {
-        ui.add_space(10.0);
-        ui.label(egui::RichText::new(notice).size(12.0).color(MUTED));
-    }
 }
 
 fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
@@ -743,10 +828,6 @@ fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<A
                 .color(MUTED),
         );
         ui.add_space(14.0);
-        let _ = ui
-            .button("Back")
-            .clicked()
-            .then(|| actions.send(Action::Show));
         if let Some(error) = model.error.as_ref() {
             ui.add_space(10.0);
             ui.label(egui::RichText::new(error).size(12.0).color(ERROR));
@@ -782,10 +863,6 @@ fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<A
                     let _ = actions.send(Action::Pair);
                 }
             });
-        ui.add_space(10.0);
-        if ui.button("Back").clicked() {
-            let _ = actions.send(Action::Show);
-        }
         return;
     }
 
@@ -837,12 +914,6 @@ fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<A
             .clicked()
         {
             let _ = actions.send(Action::ApplyLayout(specs));
-        }
-        if ui
-            .add_sized([80.0, 36.0], egui::Button::new("Back"))
-            .clicked()
-        {
-            let _ = actions.send(Action::Show);
         }
         if has_duplicate {
             ui.label(
@@ -906,7 +977,6 @@ impl eframe::App for AgentApp {
         let Ok(mut model) = self.model.lock() else {
             return;
         };
-        ctx.set_visuals(Self::visuals());
         if ctx.input(|input| input.viewport().close_requested()) {
             if !model.tray_available {
                 std::process::exit(0);
@@ -919,6 +989,7 @@ impl eframe::App for AgentApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(model.visible));
             if model.visible {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
             }
             self.was_visible = model.visible;
         }
@@ -932,6 +1003,21 @@ impl eframe::App for AgentApp {
                     .inner_margin(egui::Margin::same(24)),
             )
             .show(ctx, |ui| {
+                if matches!(model.view, View::Status | View::Setup | View::Layout) {
+                    Self::nav_bar(ui, &model, &self.actions);
+                }
+                if model.view == View::Setup {
+                    egui::TopBottomPanel::bottom("setup-footer")
+                        .resizable(false)
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(SURFACE)
+                                .inner_margin(egui::Margin::symmetric(0, 8)),
+                        )
+                        .show_inside(ui, |ui| {
+                            setup_actions(ui, &mut model, &self.actions);
+                        });
+                }
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.set_min_width(360.0);
                     match model.view {

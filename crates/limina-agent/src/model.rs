@@ -92,6 +92,7 @@ impl Model {
 pub enum Action {
     Show,
     Hide,
+    Refresh,
     Pair,
     ShowLayout,
     ShowSetup,
@@ -410,6 +411,7 @@ pub async fn worker(
                         }
                         set_visible(&model, false);
                     }
+                    Action::Refresh => refresh(&socket, &model).await,
                     Action::Pair => show_pair(&socket, &model).await,
                     Action::ShowLayout => {
                         refresh(&socket, &model).await;
