@@ -57,6 +57,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     tracing::info!(socket = %args.socket.display(), "limina-helper listening");
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
+    #[cfg(unix)]
+    tokio::spawn(async {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = match signal(SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(_) => return,
+        };
+        let mut interrupt = match signal(SignalKind::interrupt()) {
+            Ok(signal) => signal,
+            Err(_) => return,
+        };
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        std::process::exit(0);
+    });
 
     let mut watchdog_tick = tokio::time::interval(std::time::Duration::from_secs(5));
     watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

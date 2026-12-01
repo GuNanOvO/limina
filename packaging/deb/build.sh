@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
-VERSION="${VERSION:-0.3.2}"
+VERSION="${VERSION:-0.3.8}"
 ARCH="${ARCH:-amd64}"
 OUT="$ROOT/dist/deb"
 STAGE="$OUT/limina_${VERSION}_${ARCH}"
@@ -74,7 +74,16 @@ systemd-tmpfiles --create /etc/tmpfiles.d/limina.conf || true
 systemctl daemon-reload >/dev/null 2>&1 || true
 systemctl enable limina-helper.service >/dev/null 2>&1 || true
 timeout 15 systemctl restart limina-helper.service >/dev/null 2>&1 || true
+systemctl reset-failed limina-helper.service >/dev/null 2>&1 || true
+if ! systemctl is-active --quiet limina-helper.service; then
+    timeout 15 systemctl start limina-helper.service >/dev/null 2>&1 || true
+fi
 systemctl enable limina-system.service >/dev/null 2>&1 || true
+timeout 15 systemctl restart limina-system.service >/dev/null 2>&1 || true
+systemctl reset-failed limina-system.service >/dev/null 2>&1 || true
+if ! systemctl is-active --quiet limina-system.service; then
+    timeout 15 systemctl start limina-system.service >/dev/null 2>&1 || true
+fi
 udevadm control --reload-rules >/dev/null 2>&1 || true
 udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1 || true
 if [ -f /etc/limina/limina.env ]; then

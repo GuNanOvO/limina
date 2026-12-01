@@ -2,7 +2,6 @@
 Description=Limina session daemon (system, dedicated user)
 Documentation=https://github.com/limina/limina
 After=network.target
-Requires=limina-helper.service
 
 [Service]
 Type=notify

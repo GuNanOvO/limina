@@ -29,7 +29,7 @@ Or build a Debian package and local APT repository:
 ```bash
 packaging/deb/build.sh
 packaging/deb/make-repo.sh
-sudo apt install ./dist/deb/limina_0.3.2_amd64.deb
+sudo apt install ./dist/deb/limina_0.3.8_amd64.deb
 sudo limina-setup
 ```
 
