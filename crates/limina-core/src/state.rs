@@ -178,7 +178,6 @@ impl SessionState {
     /// Observe a lock/active transition. Any non-unlocked state on the
     /// controlling side forces local safety and releases ownership.
     pub fn observe_lock(&mut self, lock: LockState) -> Transition {
-        let previous = self.lock;
         self.lock = lock;
         if matches!(self.role, Role::Controlled) {
             let remote_unlock_ok = self.remote_unlock && matches!(lock, LockState::Locked);
