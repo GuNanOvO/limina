@@ -549,6 +549,10 @@ struct HelperHandle {
     critical: mpsc::UnboundedSender<HelperCommand>,
 }
 
+fn helper_has_no_devices(err: &io::Error) -> bool {
+    err.to_string().contains("no keyboard or pointer found")
+}
+
 async fn helper_loop(
     path: PathBuf,
     input_tx: mpsc::Sender<InputEvent>,
@@ -569,20 +573,40 @@ async fn helper_loop(
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }
-        if let Err(err) = helper.grab().await {
-            tracing::warn!(%err, "helper grab failed; retrying");
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            continue;
+        // A node may legitimately have no local keyboard or pointer: the
+        // laptop owns the only set, while this node still needs to inject
+        // remote input. Keep the helper connection alive in injection-only
+        // mode instead of dropping it forever on Grab(NoDevices).
+        let mut events: Option<mpsc::Receiver<InputEvent>> = None;
+        match helper.grab().await {
+            Ok(()) => {
+                events = helper.take_events();
+                if events.is_none() {
+                    tracing::warn!("helper did not expose capture events; retrying");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+                tracing::info!("helper connected and grabbing local input");
+            }
+            Err(err) if helper_has_no_devices(&err) => {
+                tracing::info!("helper connected in injection-only mode (no local devices)");
+            }
+            Err(err) => {
+                tracing::warn!(%err, "helper grab failed; retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
         }
-        let Some(mut events) = helper.take_events() else {
-            tracing::warn!("helper did not expose capture events; retrying");
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            continue;
-        };
-        tracing::info!("helper connected and grabbing local input");
+        let mut regrab = tokio::time::interval(Duration::from_secs(5));
+        regrab.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                event = events.recv() => {
+                event = async {
+                    match events.as_mut() {
+                        Some(events) => events.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
                     match event {
                         Some(event) => {
                             if input_tx.send(event).await.is_err() {
@@ -623,6 +647,18 @@ async fn helper_loop(
                     };
                     if !ok {
                         break;
+                    }
+                }
+                _ = regrab.tick(), if events.is_none() => {
+                    match helper.grab().await {
+                        Ok(()) => {
+                            if let Some(capture) = helper.take_events() {
+                                tracing::info!("local input devices appeared; grabbing");
+                                events = Some(capture);
+                            }
+                        }
+                        Err(err) if helper_has_no_devices(&err) => {}
+                        Err(err) => tracing::warn!(%err, "helper re-grab failed"),
                     }
                 }
             }
