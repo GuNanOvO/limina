@@ -294,6 +294,7 @@ impl PairingService {
         };
         if let Ok(mut status) = self.status.lock() {
             status.pairing = Some(info.clone());
+            status.pairing_active = true;
             status.pairing_error = None;
             status.pairing_result = None;
         }
@@ -353,6 +354,7 @@ impl PairingService {
             }
             if let Ok(mut status) = status.lock() {
                 status.pairing = None;
+                status.pairing_active = false;
                 match &result {
                     Ok(peer) => {
                         status.pairing_result = Some(format!("paired peer {}", hex(&peer.0)));
@@ -367,7 +369,13 @@ impl PairingService {
         if let Ok(mut slot) = self.task.lock() {
             *slot = Some(task);
         }
-        Reply::ok(format!("pairing code {code_display}"), self.snapshot())
+        let reply = Reply::ok(format!("pairing code {code_display}"), self.snapshot());
+        // The code is only returned to the PairStart caller; a status poll must not
+        // become a side channel for a pending secret.
+        if let Ok(mut status) = self.status.lock() {
+            status.pairing = None;
+        }
+        reply
     }
 
     async fn connect(&self, address: &str, code: &str, name: Option<&str>) -> Reply {
@@ -445,6 +453,7 @@ impl PairingService {
         self.abort_task().await;
         if let Ok(mut status) = self.status.lock() {
             status.pairing = None;
+            status.pairing_active = false;
             status.pairing_error = None;
             status.pairing_result = None;
         }
@@ -546,6 +555,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         armed: false,
         arm_required: false,
         layout_revision: None,
+        pairing_active: false,
         pairing: None,
         pairing_error: None,
         pairing_result: None,

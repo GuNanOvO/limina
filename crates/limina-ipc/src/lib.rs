@@ -142,6 +142,8 @@ pub struct Status {
     pub arm_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_revision: Option<u64>,
+    #[serde(default)]
+    pub pairing_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing: Option<PairingInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,6 +252,7 @@ mod tests {
                 armed: false,
                 arm_required: true,
                 layout_revision: Some(3),
+                pairing_active: true,
                 pairing: Some(PairingInfo {
                     code: "12345678".to_owned(),
                     address: "127.0.0.1:7382".to_owned(),

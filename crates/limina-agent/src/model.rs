@@ -188,6 +188,10 @@ async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                         model.last_pairing_result = Some(result);
                     }
                     model.pairing = pairing;
+                } else if model.status.pairing_active {
+                    if pairing.is_some() {
+                        model.pairing = pairing;
+                    }
                 } else {
                     if pairing.is_none() && model.pairing.is_some() {
                         model.notice = Some("pairing ended".to_owned());
@@ -231,8 +235,15 @@ async fn show_pair(socket: &Path, model: &Arc<Mutex<Model>>) {
     let reply = control(socket, &Command::PairStart { listen: None }).await;
     match reply {
         Ok(reply) => {
+            let pairing = reply
+                .status
+                .as_ref()
+                .and_then(|status| status.pairing.clone());
             apply_reply(model, reply);
             if let Ok(mut model) = model.lock() {
+                if let Some(pairing) = pairing {
+                    model.pairing = Some(pairing);
+                }
                 model.notice = None;
             }
         }
