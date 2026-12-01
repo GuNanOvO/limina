@@ -11,6 +11,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 pub enum View {
     Status,
     Pairing,
+    Layout,
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +30,7 @@ pub struct Model {
     pub discovered: Vec<limina_discovery::Discovered>,
     pub discovery_busy: bool,
     pub link_error: Option<String>,
+    pub layout_text: String,
 }
 
 impl Default for Model {
@@ -48,6 +50,7 @@ impl Default for Model {
             discovered: Vec::new(),
             discovery_busy: false,
             link_error: None,
+            layout_text: String::new(),
         }
     }
 }
@@ -71,6 +74,8 @@ pub enum Action {
     Show,
     Hide,
     Pair,
+    ShowLayout,
+    ApplyLayout(Vec<String>),
     Enable,
     Disable,
     Arm,
@@ -302,6 +307,37 @@ pub async fn worker(
                         set_visible(&model, false);
                     }
                     Action::Pair => show_pair(&socket, &model).await,
+                    Action::ShowLayout => {
+                        if let Ok(mut model) = model.lock() {
+                            model.visible = true;
+                            model.view = View::Layout;
+                            model.error = None;
+                        }
+                    }
+                    Action::ApplyLayout(specs) => {
+                        match limina_layout::parse_edge_specs(&specs) {
+                            Ok(edges) => {
+                                let command = Command::Layout {
+                                    announce: limina_proto::LayoutAnnounce {
+                                        revision: 1,
+                                        outputs: vec![limina_proto::OutputAnnounce {
+                                            id: 0,
+                                            width: 1920,
+                                            height: 1080,
+                                            scale_milli: 1000,
+                                            seat: "seat0".to_owned(),
+                                        }],
+                                        edges,
+                                    },
+                                };
+                                match control(&socket, &command).await {
+                                    Ok(reply) => apply_reply(&model, reply),
+                                    Err(err) => set_error(&model, err),
+                                }
+                            }
+                            Err(err) => set_error(&model, err),
+                        }
+                    }
                     Action::Discover => {
                         if let Ok(mut model) = model.lock() {
                             model.discovery_busy = true;

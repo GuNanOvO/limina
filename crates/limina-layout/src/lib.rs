@@ -15,6 +15,50 @@ pub enum LayoutError {
     RevisionOverflow,
 }
 
+/// Parse `FROM:SIDE:PEER_HEX:TO` edge specs used by the CLI and agent.
+pub fn parse_edge_specs(raw: &[String]) -> Result<Vec<LayoutEdge>, String> {
+    let mut edges = Vec::with_capacity(raw.len());
+    for spec in raw {
+        let mut fields = spec.split(':');
+        let from_output = fields
+            .next()
+            .ok_or("edge missing from-output")?
+            .parse::<u16>()
+            .map_err(|_| "invalid from-output")?;
+        let side = match fields.next().ok_or("edge missing side")? {
+            "left" | "Left" => Side::Left,
+            "right" | "Right" => Side::Right,
+            "top" | "Top" => Side::Top,
+            "bottom" | "Bottom" => Side::Bottom,
+            other => return Err(format!("invalid side: {other}")),
+        };
+        let peer_hex = fields.next().ok_or("edge missing peer")?;
+        if peer_hex.len() != 32 {
+            return Err("peer id must be 32 hex characters".to_owned());
+        }
+        let mut peer = [0u8; 16];
+        for (index, slot) in peer.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&peer_hex[index * 2..index * 2 + 2], 16)
+                .map_err(|_| "invalid peer id")?;
+        }
+        let to_output = fields
+            .next()
+            .ok_or("edge missing to-output")?
+            .parse::<u16>()
+            .map_err(|_| "invalid to-output")?;
+        if fields.next().is_some() {
+            return Err("too many edge fields".to_owned());
+        }
+        edges.push(LayoutEdge {
+            from_output,
+            side,
+            to_peer: PeerId(peer),
+            to_output,
+        });
+    }
+    Ok(edges)
+}
+
 pub struct Layout {
     revision: u64,
     outputs: Vec<OutputAnnounce>,
@@ -168,6 +212,14 @@ mod tests {
             }),
             Err(LayoutError::DuplicateEdge { .. })
         ));
+    }
+
+    #[test]
+    fn parses_edge_specs() {
+        let edges = parse_edge_specs(&["0:right:01010101010101010101010101010101:0".to_owned()])
+            .expect("parse");
+        assert_eq!(edges[0].side, Side::Right);
+        assert!(parse_edge_specs(&["0:diagonal:01:0".to_owned()]).is_err());
     }
 
     #[test]

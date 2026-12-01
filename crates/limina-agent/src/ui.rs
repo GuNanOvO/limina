@@ -134,6 +134,12 @@ impl AgentApp {
             if pair.clicked() {
                 let _ = actions.send(Action::Pair);
             }
+            if ui
+                .add_sized([100.0, 36.0], egui::Button::new("Layout"))
+                .clicked()
+            {
+                let _ = actions.send(Action::ShowLayout);
+            }
             let toggle = if model.status.enabled {
                 "Disable input"
             } else {
@@ -351,6 +357,66 @@ impl AgentApp {
     }
 }
 
+fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new("LIMINA / LAYOUT")
+            .size(11.0)
+            .strong()
+            .color(ACCENT),
+    );
+    ui.add_space(2.0);
+    ui.label(egui::RichText::new("N-machine edges").size(28.0).strong());
+    ui.add_space(6.0);
+    ui.label(
+        egui::RichText::new("One edge per line: FROM:SIDE:PEER_HEX:TO")
+            .size(12.0)
+            .color(MUTED),
+    );
+    ui.label(
+        egui::RichText::new("Example: 0:right:<peer-id>:0")
+            .size(11.0)
+            .color(MUTED),
+    );
+    ui.add_space(10.0);
+    egui::ScrollArea::vertical()
+        .max_height(220.0)
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut model.layout_text)
+                    .desired_rows(8)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY),
+            );
+        });
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        if ui
+            .add_sized([110.0, 36.0], egui::Button::new("Apply"))
+            .clicked()
+        {
+            let specs = model
+                .layout_text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            let _ = actions.send(Action::ApplyLayout(specs));
+        }
+        if ui
+            .add_sized([110.0, 36.0], egui::Button::new("Back"))
+            .clicked()
+        {
+            let _ = actions.send(Action::Show);
+        }
+    });
+    if let Some(error) = model.error.as_ref() {
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new(error).size(12.0).color(ERROR));
+    }
+}
+
 impl eframe::App for AgentApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if let Ok(mut slot) = self.repaint.lock() {
@@ -387,10 +453,10 @@ impl eframe::App for AgentApp {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.set_min_width(360.0);
-                    if model.view == View::Pairing {
-                        Self::pairing_view(ui, &mut model, &self.actions);
-                    } else {
-                        Self::status_view(ui, &mut model, &self.actions);
+                    match model.view {
+                        View::Pairing => Self::pairing_view(ui, &mut model, &self.actions),
+                        View::Layout => layout_view(ui, &mut model, &self.actions),
+                        View::Status => Self::status_view(ui, &mut model, &self.actions),
                     }
                 });
             });
