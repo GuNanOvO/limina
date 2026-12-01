@@ -67,6 +67,16 @@ if [ ! -f /etc/limina/limina.env ]; then
     } | sudo tee /etc/limina/limina.env >/dev/null
     echo "Wrote /etc/limina/limina.env for symmetric node $TARGET_USER."
 fi
+if grep -q -- '--role' /etc/limina/limina.env; then
+    SEAT="$(sed -n 's/^LIMINA_SEAT=//p' /etc/limina/limina.env | head -1)"
+    {
+        echo "LIMINA_TARGET_UID=$TARGET_UID"
+        echo "LIMINA_SEAT=${SEAT:-seat0}"
+        echo "LIMINAD_ARGS=--listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382 --discovery"
+    } | sudo tee /etc/limina/limina.env >/dev/null
+    sudo rm -f /var/lib/limina/peers.toml /var/lib/limina/peers.lock /var/lib/limina/layout.json
+    echo "Migrated the old role configuration; pair the nodes again."
+fi
 if ! grep -q '^LIMINA_TARGET_UID=' /etc/limina/limina.env; then
     echo "LIMINA_TARGET_UID=$TARGET_UID" | sudo tee -a /etc/limina/limina.env >/dev/null
 fi

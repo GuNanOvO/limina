@@ -25,7 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 pub const MESH_PORT: u16 = 7381;
-pub const MESH_VERSION: u16 = 1;
+pub const MESH_VERSION: u16 = 2;
 const LINE_LIMIT: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -299,10 +299,21 @@ where
     let write_sessions = sessions.clone();
     let write_events = events.clone();
     let write_task = tokio::spawn(async move {
-        while let Some(message) = rx.recv().await {
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(3));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let message = tokio::select! {
+                message = rx.recv() => {
+                    let Some(message) = message else { break; };
+                    message
+                }
+                _ = heartbeat.tick() => MeshMessage::Ping,
+            };
             let result = async {
-                write_line(&mut writer, &message).await?;
-                writer.flush().await
+                tokio::time::timeout(Duration::from_secs(5), write_line(&mut writer, &message))
+                    .await??;
+                tokio::time::timeout(Duration::from_secs(5), writer.flush()).await??;
+                Ok::<(), std::io::Error>(())
             }
             .await;
             if let Err(err) = result {
@@ -324,11 +335,26 @@ where
     });
 
     loop {
-        let Some(line) = read_line(&mut reader).await? else {
-            break;
+        let line = match tokio::time::timeout(Duration::from_secs(10), read_line(&mut reader)).await
+        {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) => {
+                tracing::warn!(peer = %hex(&peer.0), %err, "mesh read failed");
+                break;
+            }
+            Err(_) => {
+                tracing::warn!(peer = %hex(&peer.0), "mesh peer timed out");
+                break;
+            }
         };
-        let message: MeshMessage = serde_json::from_str(line.trim())
-            .map_err(|err| MeshError::Protocol(err.to_string()))?;
+        let message: MeshMessage = match serde_json::from_str(line.trim()) {
+            Ok(message) => message,
+            Err(err) => {
+                tracing::warn!(peer = %hex(&peer.0), %err, "mesh message decode failed");
+                break;
+            }
+        };
         let _ = events.send(MeshEvent::Message { peer, message }).await;
     }
     write_task.abort();
@@ -366,10 +392,15 @@ async fn dial_peer(
     let Some(cert) = cert else {
         return;
     };
-    let Ok(address) = address.parse::<std::net::SocketAddr>() else {
+    let Ok(mut resolved) = tokio::net::lookup_host(&address).await else {
+        tracing::warn!(%address, "mesh peer hostname resolution failed");
         return;
     };
-    let Ok(tcp) = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(address)).await
+    let Some(address) = resolved.next() else {
+        tracing::warn!(%address, "mesh peer hostname resolved to no address");
+        return;
+    };
+    let Ok(tcp) = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(address)).await
     else {
         return;
     };

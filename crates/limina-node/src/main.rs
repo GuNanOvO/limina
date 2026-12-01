@@ -12,7 +12,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use limina_config::{Identity, Paths, PeerRecord, PeerStore};
@@ -258,6 +258,7 @@ impl PairingService {
                                     let mut store = store.lock().expect("peer store mutex");
                                     match store.upsert_reloading(record) {
                                         Ok(()) => {
+                                            refresh_peer_views(&status, &store);
                                             drop(store);
                                             apply_default_layout(
                                                 &layout,
@@ -363,6 +364,15 @@ impl PairingService {
                                 return Reply::error(format!("pin failed: {err}"));
                             }
                         }
+                        {
+                            let store = self.store.lock().expect("peer store mutex");
+                            refresh_peer_views(&self.status, &store);
+                        }
+                        if let Ok(mut status) = self.status.lock() {
+                            status.pairing_error = None;
+                            status.pairing_result =
+                                Some(format!("paired peer {}", hex(&paired.peer_id.0)));
+                        }
                         apply_default_layout(
                             &self.layout,
                             &self.layout_path,
@@ -415,6 +425,24 @@ fn peer_views(store: &PeerStore, connected: &HashSet<PeerId>) -> Vec<PeerView> {
             connected: connected.contains(&record.peer_id),
         })
         .collect()
+}
+
+fn refresh_peer_views(status: &Arc<Mutex<Status>>, store: &PeerStore) {
+    if let Ok(mut status) = status.lock() {
+        let previous = status.peers.clone();
+        status.peers = store
+            .iter()
+            .map(|record| PeerView {
+                peer_id: hex(&record.peer_id.0),
+                name: record.name.clone(),
+                address: record.address.clone(),
+                connected: previous
+                    .iter()
+                    .find(|view| view.peer_id == hex(&record.peer_id.0))
+                    .is_some_and(|view| view.connected),
+            })
+            .collect();
+    }
 }
 
 fn load_layout(path: &std::path::Path) -> Layout {
@@ -477,34 +505,124 @@ fn focus_message(focus: PeerId, generation: u64, side: Option<Side>, along: u16)
     }
 }
 
-async fn warp_pointer(helper: &mut HelperClient, side: &str, along: u16) {
-    let (code, value) = match side {
-        "left" => (0, -1_000_000),
-        "right" => (0, 1_000_000),
-        "top" => (1, -1_000_000),
-        "bottom" => (1, 1_000_000),
-        _ => return,
+#[derive(Debug)]
+enum HelperCommand {
+    Apply(InputBatch),
+    ReleaseAll,
+    Warp { side: String, along: u16 },
+}
+
+async fn helper_loop(
+    path: PathBuf,
+    input_tx: mpsc::Sender<InputEvent>,
+    mut commands: mpsc::Receiver<HelperCommand>,
+) {
+    loop {
+        let mut helper = match HelperClient::connect(&path).await {
+            Ok(helper) => helper,
+            Err(err) => {
+                tracing::warn!(%err, "helper connect failed; retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        if let Err(err) = helper.warmup().await {
+            tracing::warn!(%err, "helper warmup failed; retrying");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        if let Err(err) = helper.grab().await {
+            tracing::warn!(%err, "helper grab failed; retrying");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        let Some(mut events) = helper.take_events() else {
+            tracing::warn!("helper did not expose capture events; retrying");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        };
+        tracing::info!("helper connected and grabbing local input");
+        loop {
+            tokio::select! {
+                event = events.recv() => {
+                    match event {
+                        Some(event) => {
+                            if input_tx.send(event).await.is_err() {
+                                return;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                command = commands.recv() => {
+                    match command {
+                        Some(HelperCommand::Apply(batch)) => {
+                            if helper.apply(&batch).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(HelperCommand::ReleaseAll) => {
+                            if helper.release_all().await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(HelperCommand::Warp { side, along }) => {
+                            if helper_warp(&mut helper, &side, along).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => return,
+                    }
+                }
+            }
+        }
+        tracing::warn!("helper connection lost; reconnecting");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn helper_warp(helper: &mut HelperClient, side: &str, along: u16) -> std::io::Result<()> {
+    // `side` is the edge crossed on the old focus node; enter the target from
+    // the opposite edge and move a few pixels inward so the target's KWin
+    // script does not immediately report the entry edge again.
+    let (code, direction, inward) = match side {
+        "right" => (0, -1_000_000, 24),
+        "left" => (0, 1_000_000, -24),
+        "top" => (1, 1_000_000, -24),
+        "bottom" => (1, -1_000_000, 24),
+        _ => return Ok(()),
     };
     let _ = along;
     let events = vec![
         InputEvent {
-            kind: 2, // EV_REL
+            kind: 2,
             code,
-            value,
+            value: direction,
         },
         InputEvent {
-            kind: 0, // EV_SYN / SYN_REPORT
+            kind: 2,
+            code,
+            value: inward,
+        },
+        InputEvent {
+            kind: 0,
             code: 0,
             value: 0,
         },
     ];
-    let _ = helper
+    helper
         .apply(&InputBatch {
             epoch: 0,
             seq: 0,
             events,
         })
-        .await;
+        .await
+}
+
+async fn send_helper(helper: &Option<mpsc::Sender<HelperCommand>>, command: HelperCommand) {
+    if let Some(helper) = helper {
+        let _ = helper.send(command).await;
+    }
 }
 
 fn next_generation(current: u64) -> u64 {
@@ -798,31 +916,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         start_mesh(identity.clone(), name, store.clone(), listen, mesh_tx).await?;
 
     let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(1024);
-    let mut helper = if args.dry_run_input {
+    let (helper_tx, helper_rx) = mpsc::channel::<HelperCommand>(256);
+    let helper = if args.dry_run_input {
         None
-    } else if let Some(path) = args.helper_socket.as_ref() {
-        match HelperClient::connect(path).await {
-            Ok(mut helper) => {
-                helper.warmup().await?;
-                helper.grab().await?;
-                if let Some(events) = helper.take_events() {
-                    let input_tx = input_tx.clone();
-                    tokio::spawn(async move {
-                        let mut events = events;
-                        while let Some(event) = events.recv().await {
-                            if input_tx.send(event).await.is_err() {
-                                break;
-                            }
-                        }
-                    });
-                }
-                Some(helper)
-            }
-            Err(err) => {
-                tracing::warn!(%err, "helper unavailable; input disabled");
-                None
-            }
-        }
+    } else if let Some(path) = args.helper_socket.clone() {
+        let input_tx = input_tx.clone();
+        tokio::spawn(helper_loop(path, input_tx, helper_rx));
+        Some(helper_tx)
     } else {
         None
     };
@@ -838,6 +938,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut pending: Vec<InputEvent> = Vec::new();
     let mut watchdog = tokio::time::interval(Duration::from_secs(5));
     let mut focus_announce = tokio::time::interval(Duration::from_secs(1));
+    let mut edge_suppressed_until: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -875,6 +976,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 let Some(event) = event else { break; };
                 match event {
                     Event::Edge { side, along, reply } => {
+                        if edge_suppressed_until.is_some_and(|until| Instant::now() < until) {
+                            let _ = reply.send(Reply::error("entry edge suppressed"));
+                            continue;
+                        }
                         if focus != local {
                             let _ = reply.send(Reply::error("this node does not hold focus"));
                             continue;
@@ -892,9 +997,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         generation = next_generation(generation);
                         let message = focus_message(focus, generation, Some(side), along);
                         mesh.broadcast(message).await;
-                        if let Some(helper) = helper.as_mut() {
-                            let _ = helper.release_all().await;
-                        }
+                        send_helper(&helper, HelperCommand::ReleaseAll).await;
                         set_focus(&status, focus, generation, local);
                         let _ = reply.send(Reply::ok("focus moved", None));
                     }
@@ -920,7 +1023,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             }
                             if lowest != focus {
                                 focus = lowest;
-                                generation = generation.wrapping_add(1);
+                                generation = next_generation(generation);
+                                send_helper(&helper, HelperCommand::ReleaseAll).await;
                                 let message = focus_message(focus, generation, None, 0);
                                 mesh.broadcast(message).await;
                                 set_focus(&status, focus, generation, local);
@@ -947,9 +1051,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             focus = lowest;
                             generation = next_generation(generation);
                             mesh.broadcast(focus_message(focus, generation, None, 0)).await;
-                            if let Some(helper) = helper.as_mut() {
-                                let _ = helper.release_all().await;
-                            }
+                            send_helper(&helper, HelperCommand::ReleaseAll).await;
                             set_focus(&status, focus, generation, local);
                         }
                     }
@@ -961,12 +1063,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 if source != peer || focus != local {
                                     continue;
                                 }
-                                if let Some(helper) = helper.as_mut() {
-                                    let batch = InputBatch { epoch, seq, events };
-                                    if let Err(err) = helper.apply(&batch).await {
-                                        tracing::warn!(%err, "input injection failed");
-                                    }
-                                }
+                                send_helper(&helper, HelperCommand::Apply(InputBatch { epoch, seq, events })).await;
                             }
                             MeshMessage::Focus { owner, generation: incoming, side, along } => {
                                 let Some(owner) = parse_peer(&owner) else { continue; };
@@ -976,14 +1073,17 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     generation = incoming;
                                 }
                                 if adopt {
+                                    let owner_changed = focus != owner;
                                     focus = owner;
-                                    if let Some(helper) = helper.as_mut() {
-                                        let _ = helper.release_all().await;
+                                    if owner_changed {
+                                        send_helper(&helper, HelperCommand::ReleaseAll).await;
                                     }
                                     set_focus(&status, focus, generation, local);
-                                    if focus == local {
-                                        if let (Some(helper), Some(side)) = (helper.as_mut(), side.as_deref()) {
-                                            warp_pointer(helper, side, along).await;
+                                    if owner_changed && focus == local {
+                                        if let Some(side) = side.as_deref() {
+                                            edge_suppressed_until =
+                                                Some(Instant::now() + Duration::from_millis(700));
+                                            send_helper(&helper, HelperCommand::Warp { side: side.to_owned(), along }).await;
                                         }
                                     }
                                 }
@@ -1025,12 +1125,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 let events = std::mem::take(&mut pending);
                 seq = seq.wrapping_add(1);
                 if focus == local {
-                    if let Some(helper) = helper.as_mut() {
-                        let batch = InputBatch { epoch: generation as u32, seq, events };
-                        if let Err(err) = helper.apply(&batch).await {
-                            tracing::warn!(%err, "local input injection failed");
-                        }
-                    }
+                    send_helper(&helper, HelperCommand::Apply(InputBatch { epoch: generation as u32, seq, events })).await;
                 } else {
                     mesh.send(focus, MeshMessage::Input {
                         source: hex(&local.0),
