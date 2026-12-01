@@ -12,8 +12,8 @@ This tree contains the system integration for the current build.
   (0700, `limina:limina`). The desktop user cannot read them.
 - `/etc/limina/limina.env` is root-owned. It selects the role, target desktop
   UID, peer address, and whether remote unlock is allowed.
-- The desktop user is in the `limina` group and may use
-  `/run/limina/control.sock` (0660) for status, pairing, enable/disable, and
+- The desktop user owns `/run/limina/control.sock` (the unit chowns it to
+  `LIMINA_TARGET_UID`) and may use it for status, pairing, enable/disable, and
   edge hints. The helper socket itself requires the `limina` system-user uid.
 
 ## Install
@@ -34,7 +34,9 @@ sudo limina-setup
 ```
 
 `limina-setup` is the first-run wizard; it writes `/etc/limina/limina.env`,
-enables the units, and asks for remote-unlock/arm policy.
+installs/enables the KWin edge plugin for the desktop user, starts the tray and
+bridge when a graphical session bus exists, and asks for remote-unlock, arm,
+and auto-enable policy. No logout is required for the control socket.
 
 The installer creates the `limina` system user, installs the units, and, when
 run from a terminal, asks for the role, peer address, seat, remote-unlock, and
@@ -76,14 +78,18 @@ journalctl -u limina-system -f
 X11 sessions use the same bridge binary; it switches to root-pointer polling
 automatically when `XDG_SESSION_TYPE=x11` (or with `--x11`).
 
-Then log out and back in so the `limina` group membership applies, and start
-the per-user pieces:
+The wizard starts the per-user pieces when it can reach the user systemd bus;
+otherwise start them after login:
 
 ```bash
 systemctl --user daemon-reload
 systemctl --user enable --now limina-bridge
 systemctl --user enable --now limina-agent
 ```
+
+Each boot starts disabled. Press **Enable input** in the tray, or answer yes to
+the wizard's auto-enable prompt (`LIMINA_AUTO_ENABLE=1` for noninteractive
+setup) to add `--allow-unenabled`.
 
 Pair through the tray's **Pair device…** action. The controlled side shows the
 one-time code; enter it on the controller.

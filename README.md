@@ -66,11 +66,13 @@ pinned TLS → framed protocol → peer daemon → privileged helper → evdev/u
 The installed daemon runs as the dedicated `limina` system user with its
 keys and peer pins in `/var/lib/limina`; role, target desktop UID, and the
 remote-unlock flag live in root-owned `/etc/limina/limina.env`. The desktop
-user controls it through `/run/limina/control.sock` (group `limina`).
+user controls it through `/run/limina/control.sock`, owned by the desktop UID.
 
 After login, the `limina-agent` tray icon opens a status window. On the
 controlled machine choose **Pair device…** to show the one-time code; on the
-controller enter the code there. On a controlled machine with
+controller enter the code there. Pairing alone does not forward input: each
+boot begins disabled unless `--allow-unenabled` was selected in `limina-setup`
+or the desktop user presses **Enable input** in the tray. On a controlled machine with
 `--require-arm` in `LIMINAD_ARGS`, press **Arm remote input** in the agent before
 the controller can take over. The CLI can query status/discovery and issue the
 same control commands as the agent:
@@ -130,6 +132,9 @@ explicit `--insecure-loopback` test is added to `LIMINAD_ARGS`.
 - The helper starts disarmed, owns all evdev/uinput access, and never decides
   focus. The daemon runs as a dedicated system user; desktop users only get
   the control socket group, not the helper socket or state directory.
+- The control socket is owned by `LIMINA_TARGET_UID`; other local UIDs are
+  rejected at `SO_PEERCRED`, so group membership and a logout are not part of
+  the authorization path.
 - The helper requires the client uid and exact system cgroup; it does not
   authorize by executable path alone. Physical and virtual input nodes remove
   `uaccess`.
@@ -144,7 +149,7 @@ its environment file. System mode resolves the lock state from active logind
 sessions of `LIMINA_TARGET_UID` on `LIMINA_SEAT`, and rejects a mixed
 locked/unlocked result.
 
-The control socket is a UID/group API for the desktop user, not a process
+The control socket is a UID API for the desktop user, not a process
 attestation boundary. Without `--require-arm`, the controlled side still trusts
 a paired controller's `TakeFocus`; only the post-preemption cooldown prevents an
 immediate re-grab.

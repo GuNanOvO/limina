@@ -13,6 +13,7 @@ Environment=LIMINA_SEAT=seat0
 EnvironmentFile=/etc/limina/limina.env
 ExecStartPre=+/usr/bin/install -d -m 0755 -o limina -g limina /run/limina
 ExecStartPost=+/usr/bin/chmod 0755 /run/limina
+ExecStartPost=+/usr/bin/chown ${LIMINA_TARGET_UID} /run/limina/control.sock
 ExecStart=/usr/local/bin/liminad --control-socket /run/limina/control.sock --control-group limina --helper-socket /run/limina-helper/helper.sock --config-dir /var/lib/limina --runtime-dir /run/limina --target-uid ${LIMINA_TARGET_UID} --seat ${LIMINA_SEAT} $LIMINAD_ARGS
 Restart=always
 RestartSec=2
