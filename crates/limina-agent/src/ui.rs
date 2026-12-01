@@ -168,6 +168,10 @@ impl AgentApp {
             ui.add_space(12.0);
             ui.label(egui::RichText::new(error).size(12.0).color(ERROR));
         }
+        if let Some(error) = model.link_error.as_ref() {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(error).size(11.0).color(MUTED));
+        }
         if let Some(notice) = model.notice.as_ref() {
             ui.add_space(12.0);
             ui.label(egui::RichText::new(notice).size(12.0).color(MUTED));
@@ -272,7 +276,7 @@ impl AgentApp {
             if !model.discovered.is_empty() {
                 ui.add_space(6.0);
                 for peer in &model.discovered {
-                    let address = format!("{}:{}", peer.address.ip(), peer.announcement.port);
+                    let address = format!("{}:{}", peer.address.ip(), peer.announcement.pair_port);
                     if ui
                         .button(format!(
                             "{}  {:?}  {}",
@@ -336,6 +340,10 @@ impl AgentApp {
             ui.add_space(12.0);
             ui.label(egui::RichText::new(error).size(12.0).color(ERROR));
         }
+        if let Some(error) = model.link_error.as_ref() {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(error).size(11.0).color(MUTED));
+        }
         if let Some(notice) = model.notice.as_ref() {
             ui.add_space(12.0);
             ui.label(egui::RichText::new(notice).size(12.0).color(MUTED));
@@ -377,12 +385,14 @@ impl eframe::App for AgentApp {
                     .inner_margin(egui::Margin::same(24)),
             )
             .show(ctx, |ui| {
-                ui.set_min_width(360.0);
-                if model.view == View::Pairing {
-                    Self::pairing_view(ui, &mut model, &self.actions);
-                } else {
-                    Self::status_view(ui, &mut model, &self.actions);
-                }
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.set_min_width(360.0);
+                    if model.view == View::Pairing {
+                        Self::pairing_view(ui, &mut model, &self.actions);
+                    } else {
+                        Self::status_view(ui, &mut model, &self.actions);
+                    }
+                });
             });
         drop(model);
         ctx.request_repaint_after(Duration::from_millis(900));

@@ -565,6 +565,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 .map(|a| a.port())
                 .unwrap_or(7381),
         };
+        let pair_port = args
+            .pair_listen
+            .parse::<std::net::SocketAddr>()
+            .map(|address| address.port())
+            .unwrap_or(7382);
         let name = args
             .discovery_name
             .clone()
@@ -578,7 +583,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             },
             name,
             port,
-        );
+        )
+        .with_pair_port(pair_port);
         match limina_discovery::bind(limina_discovery::DISCOVERY_PORT).await {
             Ok(discovery_socket) => {
                 tokio::spawn(async move {
@@ -865,8 +871,23 @@ async fn run_session(
         }
     });
 
-    let mut lock_tick = tokio::time::interval(Duration::from_millis(750));
-    lock_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let (lock_tx, mut lock_rx) = mpsc::channel(4);
+    let lock_task = if !assume_unlocked {
+        let lock_seat = seat.clone();
+        Some(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(750));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let lock = query_lock(uid, &lock_seat).await;
+                if lock_tx.send(lock).await.is_err() {
+                    break;
+                }
+            }
+        }))
+    } else {
+        None
+    };
     let mut heartbeat_tick = tokio::time::interval(Duration::from_millis(500));
     heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut helper_tick = tokio::time::interval(Duration::from_secs(2));
@@ -926,7 +947,14 @@ async fn run_session(
                             helper_socket.as_ref(),
                         )
                         .await;
-                        refresh_status(&status, &session, enabled, true);
+                        if effects.iter().any(|effect| {
+                            !matches!(
+                                effect,
+                                Effect::InputApplied(_) | Effect::InputAcknowledged(_)
+                            )
+                        }) {
+                            refresh_status(&status, &session, enabled, true);
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(%err, "session message failed");
@@ -961,8 +989,12 @@ async fn run_session(
                 .await;
                 refresh_status(&status, &session, enabled, true);
             }
-            _ = lock_tick.tick(), if !assume_unlocked => {
-                let lock = query_lock(uid, &seat).await;
+            lock = async {
+                match lock_rx.recv().await {
+                    Some(lock) => lock,
+                    None => std::future::pending::<limina_core::LockState>().await,
+                }
+            } => {
                 match session.observe_lock(lock).await {
                     Ok(effects) => {
                         log_effects(&effects);
@@ -1046,7 +1078,14 @@ async fn run_session(
                             helper_socket.as_ref(),
                         )
                         .await;
-                        refresh_status(&status, &session, enabled, true);
+                        if effects.iter().any(|effect| {
+                            !matches!(
+                                effect,
+                                Effect::InputApplied(_) | Effect::InputAcknowledged(_)
+                            )
+                        }) {
+                            refresh_status(&status, &session, enabled, true);
+                        }
                     }
                 }
             }
@@ -1251,6 +1290,9 @@ async fn run_session(
         .await;
     }
     drop(local_monitor);
+    if let Some(task) = lock_task {
+        task.abort();
+    }
     reader_task.abort();
     if let Ok(mut status) = status.lock() {
         status.connected = false;
@@ -1441,7 +1483,12 @@ async fn apply_effects(
 
 fn log_effects(effects: &[Effect]) {
     for effect in effects {
-        tracing::info!(?effect, "session effect");
+        match effect {
+            Effect::InputApplied(_) | Effect::InputAcknowledged(_) => {
+                tracing::trace!(?effect, "session effect");
+            }
+            _ => tracing::info!(?effect, "session effect"),
+        }
     }
 }
 
@@ -1610,10 +1657,20 @@ async fn handle_control(
     is_root: bool,
     client_exe: Option<PathBuf>,
 ) -> io::Result<()> {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    let mut reader = BufReader::new(&mut stream);
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     let mut line = String::new();
-    if reader.read_line(&mut line).await? == 0 {
+    {
+        let mut reader = BufReader::new(&mut stream);
+        let mut limited = (&mut reader).take(64 * 1024);
+        match tokio::time::timeout(Duration::from_secs(5), limited.read_line(&mut line)).await {
+            Ok(Ok(0)) | Err(_) => return Ok(()),
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => return Err(err),
+        }
+    }
+    if line.len() >= 64 * 1024 {
+        let reply = Reply::error("control command too large");
+        write_reply(&mut stream, &reply).await?;
         return Ok(());
     }
     let command: Command = match serde_json::from_str(line.trim()) {

@@ -43,6 +43,12 @@ pub struct Announcement {
     pub role: Role,
     pub name: String,
     pub port: u16,
+    #[serde(default = "default_pair_port")]
+    pub pair_port: u16,
+}
+
+fn default_pair_port() -> u16 {
+    7382
 }
 
 impl Announcement {
@@ -53,7 +59,13 @@ impl Announcement {
             role,
             name: name.into(),
             port,
+            pair_port: default_pair_port(),
         }
+    }
+
+    pub fn with_pair_port(mut self, pair_port: u16) -> Self {
+        self.pair_port = pair_port;
+        self
     }
 
     fn valid(&self) -> bool {

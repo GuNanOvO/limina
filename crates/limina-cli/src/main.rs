@@ -163,12 +163,14 @@ async fn discover_peers(timeout: u64) -> Result<(), limina_discovery::DiscoveryE
     }
     for peer in peers {
         println!(
-            "{}  {:?}  {}  {}:{}",
+            "{}  {:?}  {}  {}:{}  pair {}:{}",
             hex(&peer.announcement.peer_id.0),
             peer.announcement.role,
             peer.announcement.name,
             peer.address.ip(),
-            peer.announcement.port
+            peer.announcement.port,
+            peer.address.ip(),
+            peer.announcement.pair_port
         );
     }
     Ok(())

@@ -35,9 +35,9 @@ impl Tray for AgentTray {
             .map(|model| (model.mode_line(), peer_short(model.status.peer.as_deref())))
             .unwrap_or_else(|_| ("Limina unavailable".to_owned(), "none".to_owned()));
         let pair = self.actions.clone();
+        let discover = self.actions.clone();
         let enable = self.actions.clone();
         let disable = self.actions.clone();
-        let release = self.actions.clone();
         let quit = self.actions.clone();
         vec![
             StandardItem {
@@ -63,6 +63,15 @@ impl Tray for AgentTray {
             }
             .into(),
             StandardItem {
+                label: "Discover peers".to_owned(),
+                icon_name: "network-wired".to_owned(),
+                activate: Box::new(move |_| {
+                    let _ = discover.send(Action::Discover);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: "Enable input".to_owned(),
                 icon_name: "input-keyboard".to_owned(),
                 activate: Box::new(move |_| {
@@ -76,15 +85,6 @@ impl Tray for AgentTray {
                 icon_name: "process-stop".to_owned(),
                 activate: Box::new(move |_| {
                     let _ = disable.send(Action::Disable);
-                }),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: "Release input now".to_owned(),
-                icon_name: "process-stop".to_owned(),
-                activate: Box::new(move |_| {
-                    let _ = release.send(Action::Release);
                 }),
                 ..Default::default()
             }

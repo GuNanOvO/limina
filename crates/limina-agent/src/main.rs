@@ -68,6 +68,7 @@ fn main() -> eframe::Result<()> {
     runtime.spawn(model::worker(
         socket,
         model.clone(),
+        actions.clone(),
         receiver,
         repaint.clone(),
         tray_handle,

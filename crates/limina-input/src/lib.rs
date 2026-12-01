@@ -296,7 +296,9 @@ impl Capture {
                     if rescan_closed.load(Ordering::Acquire) {
                         break;
                     }
-                    let Ok(devices) = discover() else { continue };
+                    let Ok(Ok(devices)) = tokio::task::spawn_blocking(discover).await else {
+                        continue;
+                    };
                     let paths: BTreeSet<PathBuf> =
                         devices.iter().map(|info| info.path.clone()).collect();
                     rescan_known
@@ -456,6 +458,8 @@ pub struct Injector {
     keyboard: VirtualDevice,
     pointer: VirtualDevice,
     held: HeldInput,
+    keyboard_scratch: Vec<EvdevEvent>,
+    pointer_scratch: Vec<EvdevEvent>,
 }
 
 impl Injector {
@@ -464,6 +468,8 @@ impl Injector {
             keyboard: build_keyboard()?,
             pointer: build_pointer()?,
             held: HeldInput::default(),
+            keyboard_scratch: Vec::with_capacity(32),
+            pointer_scratch: Vec::with_capacity(32),
         })
     }
 
@@ -482,8 +488,8 @@ impl Injector {
             }
             self.held.observe(event);
         }
-        let mut keyboard = Vec::new();
-        let mut pointer = Vec::new();
+        let mut keyboard = std::mem::take(&mut self.keyboard_scratch);
+        let mut pointer = std::mem::take(&mut self.pointer_scratch);
         for event in events {
             match event.kind {
                 EV_KEY if is_button(event.code) => pointer.push(from_wire(event)),
@@ -495,9 +501,11 @@ impl Injector {
                 _ => {}
             }
         }
-        flush(&mut self.keyboard, &mut keyboard)?;
-        flush(&mut self.pointer, &mut pointer)?;
-        Ok(())
+        let result = flush(&mut self.keyboard, &mut keyboard)
+            .and_then(|()| flush(&mut self.pointer, &mut pointer));
+        self.keyboard_scratch = keyboard;
+        self.pointer_scratch = pointer;
+        result
     }
 
     /// Release everything this process may have pressed.

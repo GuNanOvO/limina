@@ -154,15 +154,22 @@ impl HelperClient {
         self.writer.write_all(&line).await?;
         self.writer.flush().await?;
         loop {
-            match self.replies.recv().await {
-                Some(WireMessage::Reply { ok: true, message }) => return Ok(message),
-                Some(WireMessage::Reply { ok: false, message }) => {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), self.replies.recv()).await
+            {
+                Ok(Some(WireMessage::Reply { ok: true, message })) => return Ok(message),
+                Ok(Some(WireMessage::Reply { ok: false, message })) => {
                     return Err(io::Error::other(message));
                 }
-                Some(WireMessage::Event { .. })
-                | Some(WireMessage::LocalActivity)
-                | Some(WireMessage::MonitorLost) => continue,
-                None => return Err(io::Error::other("helper closed the connection")),
+                Ok(Some(WireMessage::Event { .. }))
+                | Ok(Some(WireMessage::LocalActivity))
+                | Ok(Some(WireMessage::MonitorLost)) => continue,
+                Ok(None) => return Err(io::Error::other("helper closed the connection")),
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "helper reply timed out",
+                    ));
+                }
             }
         }
     }

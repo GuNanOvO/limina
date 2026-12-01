@@ -28,6 +28,7 @@ pub struct Model {
     pub last_pairing_result: Option<String>,
     pub discovered: Vec<limina_discovery::Discovered>,
     pub discovery_busy: bool,
+    pub link_error: Option<String>,
 }
 
 impl Default for Model {
@@ -46,6 +47,7 @@ impl Default for Model {
             last_pairing_result: None,
             discovered: Vec::new(),
             discovery_busy: false,
+            link_error: None,
         }
     }
 }
@@ -73,7 +75,7 @@ pub enum Action {
     Disable,
     Arm,
     Discover,
-    Release,
+    Discovered(Result<Vec<limina_discovery::Discovered>, String>),
     Cancel,
     Submit { address: String, code: String },
     Quit,
@@ -105,7 +107,11 @@ pub fn peer_short(peer: Option<&str>) -> String {
 }
 
 async fn control(socket: &Path, command: &Command) -> Result<Reply, String> {
-    tokio::time::timeout(Duration::from_secs(40), control_inner(socket, command))
+    let timeout = match command {
+        Command::Status => Duration::from_secs(2),
+        _ => Duration::from_secs(40),
+    };
+    tokio::time::timeout(timeout, control_inner(socket, command))
         .await
         .map_err(|_| "daemon control timed out".to_owned())?
 }
@@ -164,6 +170,7 @@ async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                 if let Some(status) = reply.status {
                     model.status = status;
                 }
+                model.link_error = None;
                 let pairing = model.status.pairing.clone();
                 if let Some(error) = model.status.pairing_error.clone() {
                     model.error = Some(error);
@@ -186,7 +193,7 @@ async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
         }
         Err(err) => {
             if let Ok(mut model) = model.lock() {
-                model.error = Some(err);
+                model.link_error = Some(err);
                 model.busy = false;
                 model.pairing = None;
                 model.status.connected = false;
@@ -196,13 +203,13 @@ async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
 }
 
 async fn show_pair(socket: &Path, model: &Arc<Mutex<Model>>) {
-    refresh(socket, model).await;
-    let controlled = model.lock().map(|m| m.controlled()).unwrap_or(false);
     if let Ok(mut model) = model.lock() {
         model.visible = true;
         model.view = View::Pairing;
         model.error = None;
     }
+    refresh(socket, model).await;
+    let controlled = model.lock().map(|m| m.controlled()).unwrap_or(false);
     if !controlled {
         return;
     }
@@ -245,7 +252,9 @@ async fn cancel(socket: &Path, model: &Arc<Mutex<Model>>) {
     }
     if let Ok(mut model) = model.lock() {
         model.view = View::Status;
-        model.visible = false;
+        if model.tray_available {
+            model.visible = false;
+        }
         model.error = None;
         model.last_pairing_result = None;
     }
@@ -266,6 +275,7 @@ fn wake(repaint: &Arc<Mutex<Option<eframe::egui::Context>>>, visible: bool) {
 pub async fn worker(
     socket: PathBuf,
     model: Arc<Mutex<Model>>,
+    actions_tx: tokio::sync::mpsc::UnboundedSender<Action>,
     mut actions: UnboundedReceiver<Action>,
     repaint: Arc<Mutex<Option<eframe::egui::Context>>>,
     tray: Option<ksni::Handle<crate::tray::AgentTray>>,
@@ -297,23 +307,23 @@ pub async fn worker(
                             model.discovery_busy = true;
                             model.error = None;
                         }
-                        match limina_discovery::discover(
-                            Duration::from_secs(2),
-                            None,
-                        )
-                        .await
-                        {
-                            Ok(peers) => {
-                                if let Ok(mut model) = model.lock() {
-                                    model.discovered = peers;
-                                    model.discovery_busy = false;
-                                }
-                            }
-                            Err(err) => {
-                                if let Ok(mut model) = model.lock() {
-                                    model.discovery_busy = false;
-                                    model.error = Some(format!("discovery failed: {err}"));
-                                }
+                        let actions_tx = actions_tx.clone();
+                        tokio::spawn(async move {
+                            let result = limina_discovery::discover(
+                                Duration::from_secs(2),
+                                None,
+                            )
+                            .await
+                            .map_err(|err| format!("discovery failed: {err}"));
+                            let _ = actions_tx.send(Action::Discovered(result));
+                        });
+                    }
+                    Action::Discovered(result) => {
+                        if let Ok(mut model) = model.lock() {
+                            model.discovery_busy = false;
+                            match result {
+                                Ok(peers) => model.discovered = peers,
+                                Err(err) => model.error = Some(err),
                             }
                         }
                     }
@@ -328,7 +338,7 @@ pub async fn worker(
                         }
                         Err(err) => set_error(&model, err),
                     },
-                    Action::Disable | Action::Release => {
+                    Action::Disable => {
                         match control(&socket, &Command::Disable).await {
                             Ok(reply) => apply_reply(&model, reply),
                             Err(err) => set_error(&model, err),
