@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
+use limina_ipc::{Reply, Status};
 use serde_json::json;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 #[derive(Debug, Parser)]
@@ -140,8 +141,102 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_default(),
         socket.display()
     );
+    let cursor_connection = connection.clone();
+    let cursor_socket = socket.clone();
+    tokio::spawn(async move {
+        cursor_visibility_loop(cursor_socket, cursor_connection).await;
+    });
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result?,
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
     tokio::signal::ctrl_c().await?;
+    if let Ok(proxy) = zbus::Proxy::new(
+        &connection,
+        "org.kde.KWin",
+        "/Effects",
+        "org.kde.kwin.Effects",
+    )
+    .await
+    {
+        let _ = set_cursor_hidden(&proxy, false).await;
+    }
     Ok(())
+}
+
+async fn read_status(socket: &PathBuf) -> Option<Status> {
+    let mut stream = UnixStream::connect(socket).await.ok()?;
+    stream.write_all(b"{\"cmd\":\"status\"}\n").await.ok()?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).await.ok()?;
+    serde_json::from_str::<Reply>(line.trim()).ok()?.status
+}
+
+async fn set_cursor_hidden(proxy: &zbus::Proxy<'_>, hidden: bool) -> zbus::Result<()> {
+    if hidden {
+        let _: bool = proxy.call("loadEffect", &("hidecursor",)).await?;
+    } else {
+        let _: () = proxy.call("unloadEffect", &("hidecursor",)).await?;
+    }
+    Ok(())
+}
+
+async fn cursor_visibility_loop(socket: PathBuf, connection: zbus::Connection) {
+    let proxy = match zbus::Proxy::new(
+        &connection,
+        "org.kde.KWin",
+        "/Effects",
+        "org.kde.kwin.Effects",
+    )
+    .await
+    {
+        Ok(proxy) => proxy,
+        Err(err) => {
+            eprintln!("limina-bridge: cursor effect proxy failed: {err}");
+            return;
+        }
+    };
+    let mut hidden = false;
+    let mut reported_error = false;
+    let mut status_misses = 0u8;
+    loop {
+        match read_status(&socket).await {
+            Some(status) => {
+                status_misses = 0;
+                let want_hidden = status.peer.is_some();
+                if want_hidden != hidden {
+                    match set_cursor_hidden(&proxy, want_hidden).await {
+                        Ok(()) => {
+                            hidden = want_hidden;
+                            reported_error = false;
+                        }
+                        Err(err) => {
+                            if !reported_error {
+                                eprintln!("limina-bridge: cursor visibility failed: {err}");
+                                reported_error = true;
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                status_misses = status_misses.saturating_add(1);
+                // A dead daemon must not leave the cursor hidden forever.
+                if hidden && status_misses >= 2 {
+                    if set_cursor_hidden(&proxy, false).await.is_ok() {
+                        hidden = false;
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 fn run_x11(

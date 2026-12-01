@@ -29,7 +29,7 @@ Or build a Debian package and local APT repository:
 ```bash
 packaging/deb/build.sh
 packaging/deb/make-repo.sh
-sudo apt install ./dist/deb/limina_0.3.8_amd64.deb
+sudo apt install ./dist/deb/limina_0.3.10_amd64.deb
 sudo limina-setup
 ```
 
@@ -99,6 +99,7 @@ the helper and daemon makes a stuck writer or loop fatal instead of leaving
 input grabbed.
 
 The full path was exercised in QEMU Plasma: seat0 Wayland sessions, symmetric
-pairing, local capture/injection, remote input from a non-focus node, and edge
-focus handoff. The remaining field test is physical hardware and non-focus
-cursor hiding.
+pairing, a real KWin cursor edge crossing, target warp, local
+capture/injection, remote input from a non-focus node, non-focus cursor
+hiding, and helper restarts that leave the mesh intact. The remaining field
+test is physical hardware.

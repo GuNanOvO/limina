@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
-VERSION="${VERSION:-0.3.8}"
+VERSION="${VERSION:-0.3.10}"
 ARCH="${ARCH:-amd64}"
 OUT="$ROOT/dist/deb"
 STAGE="$OUT/limina_${VERSION}_${ARCH}"
@@ -100,6 +100,9 @@ if [ -f /etc/limina/limina.env ]; then
         fi
         if [ -S "/run/user/$TARGET_UID/bus" ] && command -v qdbus6 >/dev/null 2>&1; then
             sudo -u "$TARGET_USER" env XDG_RUNTIME_DIR="/run/user/$TARGET_UID"                 DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus"                 qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure >/dev/null 2>&1 || true
+        fi
+        if [ -S "/run/user/$TARGET_UID/bus" ]; then
+            sudo -u "$TARGET_USER" env XDG_RUNTIME_DIR="/run/user/$TARGET_UID"                 DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus"                 systemctl --user restart limina-bridge.service limina-agent.service >/dev/null 2>&1 || true
         fi
     fi
 fi

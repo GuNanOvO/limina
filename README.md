@@ -24,10 +24,11 @@ The focus node is the only node that injects input and owns the visible pointer.
 - root-owned system daemon and state.
 
 Verified in two QEMU Debian nodes with real Plasma Wayland sessions and the
-privileged helper: pairing, mesh reconnect, focus selection, edge handoff,
-local capture/injection (`KEY_A`), and remote input from the non-focused node
-injected into the focused node (`KEY_C`). Physical two-host field testing and
-non-focus cursor hiding remain open.
+privileged helper: pairing, mesh reconnect, focus selection, a real KWin
+cursor edge crossing, target warp, non-focus cursor hiding, helper restarts
+without dropping the mesh, local capture/injection (`KEY_A`), and remote input
+from the non-focused node injected into the focused node (`KEY_C`). Physical
+two-host field testing remains open.
 
 ## Architecture
 
