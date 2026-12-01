@@ -19,9 +19,23 @@ This tree contains the system integration for the current build.
 
 ## Install
 
+From a tarball/source tree:
+
 ```bash
 sudo ./packaging/install.sh
 ```
+
+Or build a Debian package and local APT repository:
+
+```bash
+packaging/deb/build.sh
+packaging/deb/make-repo.sh
+sudo apt install ./dist/deb/limina_0.0.0_amd64.deb
+sudo limina-setup
+```
+
+`limina-setup` is the first-run wizard; it writes `/etc/limina/limina.env`,
+enables the units, and asks for remote-unlock/arm policy.
 
 The installer creates the `limina` system user, installs the units, and, when
 run from a terminal, asks for the role, peer address, seat, remote-unlock, and

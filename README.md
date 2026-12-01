@@ -87,10 +87,14 @@ If multiple peers are pinned, pass `--peer-id <32-hex>` to the controller.
 
 ## Installation
 
-See `packaging/README.md`. The installer creates the `limina` system user and
-groups, installs root-owned `/etc/limina/limina.env`, the system daemon/helper
-units, the udev rules, and the per-user agent/bridge units. Re-login after
-adding your user to the `limina` group.
+See `packaging/README.md`. The tarball installer creates the `limina` system
+user and groups, installs root-owned `/etc/limina/limina.env`, the system
+daemon/helper units, the udev rules, and the per-user agent/bridge units.
+
+For Debian/Ubuntu, `packaging/deb/build.sh` builds an installable `.deb`, and
+`packaging/deb/make-repo.sh` creates a local file:// APT repository. After
+installation run `sudo limina-setup` for the role/peer/seat wizard, then
+re-login so the `limina` group applies.
 
 For a two-machine test, set `LIMINA_TARGET_UID` to each desktop user's UID and
 choose one role in `/etc/limina/limina.env`; TLS is required unless an
