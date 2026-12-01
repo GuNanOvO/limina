@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
-VERSION="${VERSION:-0.2.4}"
+VERSION="${VERSION:-0.2.5}"
 ARCH="${ARCH:-amd64}"
 OUT="$ROOT/dist/deb"
 STAGE="$OUT/limina_${VERSION}_${ARCH}"
@@ -68,7 +68,7 @@ install -d -m755 /run/limina-helper /etc/limina
 systemd-tmpfiles --create /etc/tmpfiles.d/limina.conf || true
 systemctl daemon-reload >/dev/null 2>&1 || true
 systemctl enable limina-helper.service >/dev/null 2>&1 || true
-systemctl restart limina-helper.service >/dev/null 2>&1 || true
+timeout 15 systemctl restart limina-helper.service >/dev/null 2>&1 || true
 systemctl enable limina-system.service >/dev/null 2>&1 || true
 udevadm control --reload-rules >/dev/null 2>&1 || true
 udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1 || true
@@ -80,8 +80,8 @@ chmod 755 "$STAGE/DEBIAN/postinst"
 cat >"$STAGE/DEBIAN/prerm" <<'PRERM'
 #!/bin/sh
 set -e
-systemctl stop --no-block limina-system.service >/dev/null 2>&1 || true
-systemctl stop --no-block limina-helper.service >/dev/null 2>&1 || true
+timeout 10 systemctl stop --no-block limina-system.service >/dev/null 2>&1 || true
+timeout 10 systemctl stop --no-block limina-helper.service >/dev/null 2>&1 || true
 PRERM
 chmod 755 "$STAGE/DEBIAN/prerm"
 
