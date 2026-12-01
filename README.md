@@ -7,102 +7,69 @@ over the LAN, with focus following the pointer across screen edges.
 
 ## Status
 
-This repository implements the core of a two-machine system:
+Limina is now a symmetric KVM mesh. There is no controller/controlled role:
+every node captures its local physical keyboard and pointer, joins the same
+peer mesh, and sends input to the node that currently holds the logical focus.
+The focus node is the only node that injects input and owns the visible pointer.
 
-- versioned framed protocol with role handshake, focus epochs, and sequenced input;
-- fail-closed focus/lock state machine for controlling and controlled sides;
-- SPAKE2 one-time-code pairing with pinned Ed25519 identities and TLS certificates;
-- per-boot enable permits stored under `/run/limina`;
-- mutual TLS with explicitly pinned self-signed certificates;
-- a KWin edge script and D-Bus bridge, plus an X11 root-pointer bridge;
-- a privileged evdev/uinput helper;
-- a tray agent with a short-code pairing window and LAN discovery;
-- a dedicated system daemon with root-owned configuration and state;
-- CLI, systemd units, udev rules, UDP discovery, and an N-machine layout graph.
+- SPAKE2 one-time-code pairing with pinned Ed25519 identities and mutual TLS;
+- full-mesh peer sessions, with one deterministic dialer per pair;
+- one logical focus shared by the peer set; focus moves when the pointer crosses
+  a configured screen edge;
+- physical input from any node can move the one logical pointer or type on the
+  focused node;
+- KDE KWin edge script and D-Bus bridge;
+- privileged evdev/uinput helper that captures local devices on every node;
+- tray agent with symmetric pairing, status, and a visual four-edge layout;
+- root-owned system daemon and state.
 
-In progress: the N-machine layout graph and announcements, UDP discovery, and
-hotplug-add capture exist; simultaneous multi-peer sessions and local cursor
-hiding/edge pushback are not complete. Post-login remote unlock is implemented
-and was validated against a real Plasma Wayland lock screen in QEMU.
-
-Two daemons have been exercised on separate hosts over a LAN with mutual TLS.
-A virtual evdev source and the laptop's physical keyboard were grabbed on the
-controller, forwarded, and delivered through the controlled helper's uinput
-device. The controlled virtual keyboard produced the expected `A` press/release
-and other physical key events. The installed KWin edge script also triggered a
-real handoff through the D-Bus bridge without a CLI edge command.
-
-The system deployment was validated in a privileged systemd container and in
-two QEMU Debian guests with a Plasma Wayland seat0 session. The QEMU test
-covered paired TLS, enable, edge handoff, QEMU keyboard capture, controlled
-uinput injection (`KEY_A`/`KEY_B` observed by evtest), local preemption, and
-remote unlock of the real Plasma lock screen. A physical two-machine deployment
-is still the remaining field test.
+Verified in two QEMU Debian nodes with real Plasma Wayland sessions and the
+privileged helper: pairing, mesh reconnect, focus selection, edge handoff,
+local capture/injection (`KEY_A`), and remote input from the non-focused node
+injected into the focused node (`KEY_C`). Physical two-host field testing and
+non-focus cursor hiding remain open.
 
 ## Architecture
 
-| Crate | Role |
+| Crate | Purpose |
 |---|---|
-| `limina-proto` | Versioned wire messages and frame encoding |
-| `limina-core` | Focus/lock/lease state machine |
-| `limina-net` | Async framed transport and Hello handshake |
-| `limina-tls` | Pinned mutual TLS |
-| `limina-pair` | SPAKE2 pairing, key confirmation, wire framing |
-| `limina-session` | Role-aware handoff, input batches, acknowledgements |
-| `limina-config` | Identity, TLS certificate, pinned peers, per-boot permit |
-| `limina-input` | evdev capture and uinput injection |
-| `limina-helper` | Root service that owns input devices and the helper socket |
-| `limina-agent` | Tray controls and short-code pairing window |
-| `limina-ipc` | JSON-line control protocol |
+| `limina-node` | Symmetric node daemon: capture, focus routing, helper injection |
+| `limina-mesh` | Full-mesh TLS transport and deterministic session dedup |
+| `limina-pair` | SPAKE2 pairing and pinned identity proofs |
+| `limina-config` | Identity, TLS certificate, pinned peers |
+| `limina-helper` | Root-owned evdev grab / uinput injection service |
+| `limina-layout` | Local screen-edge graph |
+| `limina-agent` | Tray, pairing, status, and visual layout UI |
 | `limina-bridge` | KWin D-Bus edge bridge |
+| `limina-ipc` | JSON-line control protocol |
 | `limina-cli` | `limina` CLI |
-| `liminad` | Session daemon |
 
-Flow: KWin script → D-Bus bridge → daemon control socket → `SessionState` →
-pinned TLS → framed protocol → peer daemon → privileged helper → evdev/uinput.
+Flow: every node's helper grabs local input → `limina-node` routes events to the
+focus node → focus node injects through uinput → KWin edge event → focus
+message to the peer on that edge.
 
 ## Pair and run
 
-The installed daemon runs as the dedicated `limina` system user with its
-keys and peer pins in `/var/lib/limina`; role, target desktop UID, and the
-remote-unlock flag live in root-owned `/etc/limina/limina.env`. The desktop
-user controls it through `/run/limina/control.sock`, owned by the desktop UID.
+All machines use the same configuration. Install, run `sudo limina-setup` once,
+then open the tray:
 
-After login, the `limina-agent` tray icon opens a status window. The same
-window has **Setup** and **Layout** pages:
+- **Pair device**: one node shows a code; the other enters the address and code.
+- **Layout**: place paired machines on the four edges of this screen. The graph
+  is local to each node and persisted under `/var/lib/limina/layout.json`.
+- Every node captures its local keyboard and pointer all the time. There is no
+  controller role and no per-boot Enable step.
 
-- **Setup** chooses whether this machine controls or is controlled, the other
-  machine's session address, auto-enable, remote unlock, and arm policy. Applying
-  asks for administrator authentication and restarts the daemon.
-- **Layout** shows this screen with four edge slots. Put a paired machine on
-  any edge with the slot menu, then press **Apply arrangement**. The daemon uses
-  that graph to decide which edge is allowed to take focus.
-
-On the controlled machine choose **Pair device…** to show the one-time code; on
-the controller enter the code there. Pairing alone does not forward input: each
-boot begins disabled unless `--allow-unenabled` was selected in `limina-setup`
-or the desktop user presses **Enable input** in the tray. On a controlled machine with
-`--require-arm` in `LIMINAD_ARGS`, press **Arm remote input** in the agent before
-the controller can take over. The CLI can query status/discovery and issue the
-same control commands as the agent:
+The CLI can query status, discovery, pair, and layout:
 
 ```bash
 limina status
-limina discover       # if the daemon runs with --discovery
+limina discover
+limina pair --connect 192.0.2.20:7382 --code 12345678
+limina layout --revision 1 --edge 0:right:<peer-hex>:0
 ```
 
-If multiple peers are pinned, pass `--peer-id <32-hex>` to the controller for the
-single-link mode. For N links, add `--multi` to the controller's
-`LIMINAD_ARGS`, then use the visual **Layout** page or configure edges with:
-
-```bash
-limina layout --revision 1 \
-  --edge 0:right:<peer-hex>:0 \
-  --edge 0:left:<other-peer-hex>:0
-```
-
-The daemon dials every pinned peer that has a session address and permits only
-one Held owner at a time. `--multi` mode is still experimental.
+A focus edge is only honored on the node that currently holds focus. Input from
+any other node is routed to that focus node.
 
 ## Installation
 
@@ -112,60 +79,30 @@ daemon/helper units, the udev rules, and the per-user agent/bridge units.
 
 For Debian/Ubuntu, `packaging/deb/build.sh` builds an installable `.deb`, and
 `packaging/deb/make-repo.sh` creates a local file:// APT repository. A KDE
-autostart entry starts the tray and bridge at graphical login, even before the
-daemon is configured, so the tray's **Setup** page can choose the role and
-address from the GUI. The unit chowns the control socket to the desktop UID;
-no group re-login is needed. The **Limina** application-menu entry opens the
-tray window; `sudo /usr/local/bin/limina-setup` remains available as a CLI
-fallback and the **Layout** page configures screen placement afterwards.
+autostart entry starts the tray and bridge at graphical login. The unit chowns
+the control socket to the desktop UID; no group re-login is needed. The
+**Limina** application-menu entry opens the tray window. `sudo
+/usr/local/bin/limina-setup` writes the one common node configuration and
+installs the KWin edge plugin.
 
-For a two-machine test, set `LIMINA_TARGET_UID` to each desktop user's UID and
-choose one role in `/etc/limina/limina.env`; TLS is required unless an
-explicit `--insecure-loopback` test is added to `LIMINAD_ARGS`.
+Set `LIMINA_TARGET_UID` to each desktop user's UID; every node uses
+`--listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382 --discovery`.
 
 ## Security invariants
 
-- No grab or injection without a matching focus epoch and `FocusGranted`.
-- A locked or unknown lock state forces local safety and releases ownership.
-- Local controlled-side input preempts remote injection and blocks immediate
-  remote re-focus for two seconds.
-- Loss of the controller's capture stream or helper heartbeat releases focus.
-- Remote unlock is opt-in (`--allow-remote-unlock` on both peers), still requires
-  the per-boot enable permit, and only applies to a locked post-login session.
-  Greeter, LUKS, and pre-login screens are out of scope; the Plasma Wayland
-  lock-screen path is covered by the QEMU integration test.
-- `--require-arm` on the controlled side rejects `TakeFocus` until the local
-  agent arms remote input for a 30-second window.
-- Input sequences must increase; the receiver acknowledges the applied sequence.
-- Pairing is SPAKE2 with a transcript-bound HMAC confirmation and a single-use
-  code. Each pairing hello carries an Ed25519 proof binding the peer id to the
-  self-signed TLS certificate; the certificate is pinned only after confirmation.
-- Session transport is mutual TLS; each side rejects any certificate except the
-  one pinned during pairing.
-- The helper starts disarmed, owns all evdev/uinput access, and never decides
-  focus. The daemon runs as a dedicated system user; desktop users only get
-  the control socket group, not the helper socket or state directory.
-- The control socket is owned by `LIMINA_TARGET_UID`; other local UIDs are
-  rejected at `SO_PEERCRED`, so group membership and a logout are not part of
-  the authorization path.
-- The helper requires the client uid and exact system cgroup; it does not
-  authorize by executable path alone. Physical and virtual input nodes remove
-  `uaccess`.
-- `--insecure-loopback` is an explicit test-only escape hatch and requires a
-  loopback address.
-
-The daemon, TLS private key, and peer pins are owned by the dedicated `limina`
-system user (`/var/lib/limina`, mode 0700). The helper requires the connecting
-client to run as the dedicated `limina` system user inside
-`/system.slice/limina-system.service`; the desktop user cannot edit that unit or
-its environment file. System mode resolves the lock state from active logind
-sessions of `LIMINA_TARGET_UID` on `LIMINA_SEAT`, and rejects a mixed
-locked/unlocked result.
-
-The control socket is a UID API for the desktop user, not a process
-attestation boundary. Without `--require-arm`, the controlled side still trusts
-a paired controller's `TakeFocus`; only the post-preemption cooldown prevents an
-immediate re-grab.
+- All inter-node input is sent only to the current focus node.
+- A non-focus node never injects; its physical devices are grabbed by the helper
+  and its events are routed to the focus node.
+- Focus changes are explicit mesh messages with a monotonic generation; stale
+  focus messages are ignored.
+- Pairing is SPAKE2 with transcript-bound confirmation and a single-use code.
+  Each pairing hello carries an Ed25519 proof binding the peer id to the pinned
+  self-signed TLS certificate.
+- Mesh transport is mutual TLS with explicit certificate pinning.
+- The helper starts disarmed, owns evdev/uinput, and never decides focus.
+- The daemon runs as the dedicated `limina` user; the control socket is owned by
+  `LIMINA_TARGET_UID` and other UIDs are rejected via `SO_PEERCRED`.
+- The helper is further restricted to the exact `limina-system.service` cgroup.
 
 ## Development
 

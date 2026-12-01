@@ -23,10 +23,6 @@ struct Cli {
 enum CommandLine {
     /// Print connection and focus status.
     Status,
-    /// Enable input forwarding for this boot.
-    Enable,
-    /// Disable input forwarding for this boot.
-    Disable,
     /// Report a synthetic outer-edge hint (normally sent by KWin).
     Edge {
         #[arg(value_enum)]
@@ -35,12 +31,12 @@ enum CommandLine {
         #[arg(default_value = "500")]
         along: u16,
     },
-    /// Pair with a controlled daemon using its one-time code.
+    /// Pair with another node using its one-time code.
     Pair {
         /// Controlled pairing address (loopback or LAN).
         #[arg(long, default_value = "127.0.0.1:7382")]
         connect: String,
-        /// The 8-digit code shown by the controlled side.
+        /// The 8-digit code shown by the other node.
         #[arg(long)]
         code: String,
         /// Name to store for this peer.
@@ -154,8 +150,6 @@ async fn main() -> ExitCode {
     };
     let command = match cli.command {
         CommandLine::Status => Command::Status,
-        CommandLine::Enable => Command::Enable,
-        CommandLine::Disable => Command::Disable,
         CommandLine::Edge { side, along } => {
             let mut command = side.wire();
             if let Command::Edge { y, x, .. } = &mut command {

@@ -19,6 +19,7 @@ pub struct AgentApp {
     actions: UnboundedSender<Action>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
     was_visible: bool,
+    native_wayland: bool,
 }
 
 impl AgentApp {
@@ -27,12 +28,14 @@ impl AgentApp {
         actions: UnboundedSender<Action>,
         repaint: Arc<Mutex<Option<egui::Context>>>,
         initially_visible: bool,
+        native_wayland: bool,
     ) -> Self {
         Self {
             model,
             actions,
             repaint,
             was_visible: initially_visible,
+            native_wayland,
         }
     }
 
@@ -92,30 +95,21 @@ impl AgentApp {
                 let _ = actions.send(Action::Show);
             }
             if ui
-                .selectable_label(model.view == View::Setup, "Setup")
-                .clicked()
-            {
-                let _ = actions.send(Action::ShowSetup);
-            }
-            if ui
                 .selectable_label(model.view == View::Layout, "Layout")
                 .clicked()
             {
                 let _ = actions.send(Action::ShowLayout);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let daemon_ready = model.link_error.is_none() && !model.status.role.is_empty();
                 ui.label(
-                    egui::RichText::new(if model.status.connected {
-                        "daemon connected"
+                    egui::RichText::new(if daemon_ready {
+                        "daemon online"
                     } else {
                         "daemon offline"
                     })
                     .size(10.0)
-                    .color(if model.status.connected {
-                        ACCENT
-                    } else {
-                        MUTED
-                    }),
+                    .color(if daemon_ready { ACCENT } else { MUTED }),
                 );
             });
         });
@@ -148,12 +142,18 @@ impl AgentApp {
                 .inner_margin(egui::Margin::same(20))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(egui::RichText::new("Limina daemon is not running").size(16.0).strong());
+                    ui.label(
+                        egui::RichText::new("Limina daemon is not running")
+                            .size(16.0)
+                            .strong(),
+                    );
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new("Set up this machine to create the daemon configuration, or retry after it starts.")
-                            .size(12.0)
-                            .color(MUTED),
+                        egui::RichText::new(
+                            "Run sudo limina-setup once, or retry after the daemon starts.",
+                        )
+                        .size(12.0)
+                        .color(MUTED),
                     );
                     if let Some(error) = model.link_error.as_ref() {
                         ui.add_space(6.0);
@@ -161,12 +161,6 @@ impl AgentApp {
                     }
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .add_sized([120.0, 34.0], egui::Button::new("Open setup"))
-                            .clicked()
-                        {
-                            let _ = actions.send(Action::ShowSetup);
-                        }
                         if ui
                             .add_sized([90.0, 34.0], egui::Button::new("Retry"))
                             .clicked()
@@ -190,15 +184,6 @@ impl AgentApp {
             Self::status_row(ui, "Epoch", &model.status.epoch.to_string());
             Self::status_row(
                 ui,
-                "Enable",
-                if model.status.enabled {
-                    "enabled this boot"
-                } else {
-                    "disabled"
-                },
-            );
-            Self::status_row(
-                ui,
                 "Link",
                 if model.status.connected {
                     "connected"
@@ -206,17 +191,6 @@ impl AgentApp {
                     "not connected"
                 },
             );
-            if model.status.arm_required {
-                Self::status_row(
-                    ui,
-                    "Remote arm",
-                    if model.status.armed {
-                        "armed for this window"
-                    } else {
-                        "not armed"
-                    },
-                );
-            }
         });
         ui.add_space(16.0);
         ui.horizontal_wrapped(|ui| {
@@ -232,35 +206,6 @@ impl AgentApp {
                 .clicked()
             {
                 let _ = actions.send(Action::ShowLayout);
-            }
-            if ui
-                .add_sized([100.0, 36.0], egui::Button::new("Setup"))
-                .clicked()
-            {
-                let _ = actions.send(Action::ShowSetup);
-            }
-            let toggle = if model.status.enabled {
-                "Disable input"
-            } else {
-                "Enable input"
-            };
-            let action = if model.status.enabled {
-                Action::Disable
-            } else {
-                Action::Enable
-            };
-            if ui
-                .add_sized([122.0, 36.0], egui::Button::new(toggle))
-                .clicked()
-            {
-                let _ = actions.send(action);
-            }
-            if model.status.arm_required
-                && ui
-                    .add_sized([150.0, 36.0], egui::Button::new("Arm remote input"))
-                    .clicked()
-            {
-                let _ = actions.send(Action::Arm);
             }
             if ui
                 .add_sized([100.0, 36.0], egui::Button::new("Close"))
@@ -285,93 +230,87 @@ impl AgentApp {
 
     fn pairing_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
         ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new("LIMINA / PAIR")
-                .size(11.0)
-                .strong()
-                .color(ACCENT),
-        );
-        ui.add_space(2.0);
         ui.label(egui::RichText::new("Pair a device").size(28.0).strong());
         ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("Pair two equal nodes. One shows a code; the other enters it.")
+                .size(12.0)
+                .color(MUTED),
+        );
+        ui.add_space(16.0);
 
-        if model.controlled() {
-            ui.label(
-                egui::RichText::new("Show this code on the controlling machine.")
-                    .size(13.0)
-                    .color(MUTED),
-            );
-            ui.add_space(18.0);
+        if let Some(pairing) = model.pairing.clone() {
             Self::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.vertical_centered(|ui| {
-                    if let Some(pairing) = model.pairing.as_ref() {
-                        ui.label(
-                            egui::RichText::new(grouped_code(&pairing.code))
-                                .monospace()
-                                .size(44.0)
-                                .strong()
-                                .color(ACCENT),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "listening on {}",
-                                bind_address(&pairing.address)
-                            ))
-                            .size(12.0)
+                    ui.label(
+                        egui::RichText::new("SHOW THIS CODE ON THE OTHER NODE")
+                            .size(10.0)
                             .color(MUTED),
-                        );
-                    } else if model.busy {
-                        ui.spinner();
-                        ui.label(
-                            egui::RichText::new("creating a code…")
-                                .size(12.0)
-                                .color(MUTED),
-                        );
-                    } else {
-                        ui.label(egui::RichText::new("No active code").size(16.0));
-                    }
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(grouped_code(&pairing.code))
+                            .monospace()
+                            .size(44.0)
+                            .strong()
+                            .color(ACCENT),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "listening on {}",
+                            bind_address(&pairing.address)
+                        ))
+                        .size(12.0)
+                        .color(MUTED),
+                    );
                 });
             });
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if model.pairing.is_none()
-                    && !model.busy
-                    && ui
-                        .add_sized([110.0, 36.0], egui::Button::new("New code"))
-                        .clicked()
-                {
-                    let _ = actions.send(Action::Pair);
-                }
                 if ui
                     .add_sized([110.0, 36.0], egui::Button::new("Cancel"))
                     .clicked()
                 {
                     let _ = actions.send(Action::Cancel);
                 }
-                if model.pairing.is_some() {
-                    ui.spinner();
-                    ui.label(
-                        egui::RichText::new("waiting for the controller…")
-                            .size(12.0)
-                            .color(MUTED),
-                    );
-                }
+                ui.spinner();
+                ui.label(
+                    egui::RichText::new("waiting for the other node…")
+                        .size(12.0)
+                        .color(MUTED),
+                );
             });
         } else {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        !model.busy,
+                        egui::Button::new(egui::RichText::new("Show a code on this node").strong())
+                            .min_size([210.0, 36.0].into()),
+                    )
+                    .clicked()
+                {
+                    let _ = actions.send(Action::StartPairing);
+                }
+                if model.busy {
+                    ui.spinner();
+                }
+            });
+            ui.add_space(14.0);
             ui.label(
-                egui::RichText::new("Enter the address and the code shown on the other machine.")
-                    .size(13.0)
-                    .color(MUTED),
+                egui::RichText::new("Or join another node")
+                    .size(12.0)
+                    .strong(),
             );
-            ui.add_space(18.0);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(!model.discovery_busy, egui::Button::new("Scan LAN"))
                     .clicked()
                 {
-                    let _ = actions.send(crate::model::Action::Discover);
+                    let _ = actions.send(Action::Discover);
                 }
                 if model.discovery_busy {
                     ui.spinner();
@@ -383,17 +322,14 @@ impl AgentApp {
                 for peer in &model.discovered {
                     let address = format!("{}:{}", peer.address.ip(), peer.announcement.pair_port);
                     if ui
-                        .button(format!(
-                            "{}  {:?}  {}",
-                            peer.announcement.name, peer.announcement.role, address
-                        ))
+                        .button(format!("{}  {}", peer.announcement.name, address))
                         .clicked()
                     {
                         model.address = address;
                     }
                 }
             }
-            ui.add_space(18.0);
+            ui.add_space(14.0);
             Self::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(egui::RichText::new("Address").size(11.0).color(MUTED));
@@ -415,22 +351,24 @@ impl AgentApp {
                     model.code.retain(|ch| ch.is_ascii_digit());
                 }
             });
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
                 let ready = !model.address.trim().is_empty() && model.code.len() == 8;
-                let pair = ui.add_enabled(
-                    ready && !model.busy,
-                    egui::Button::new(egui::RichText::new("Pair").strong())
-                        .min_size([92.0, 36.0].into()),
-                );
-                if pair.clicked() {
+                if ui
+                    .add_enabled(
+                        ready && !model.busy,
+                        egui::Button::new(egui::RichText::new("Pair").strong())
+                            .min_size([92.0, 36.0].into()),
+                    )
+                    .clicked()
+                {
                     let _ = actions.send(Action::Submit {
                         address: model.address.trim().to_owned(),
                         code: model.code.clone(),
                     });
                 }
                 if ui
-                    .add_sized([110.0, 36.0], egui::Button::new("Cancel"))
+                    .add_sized([100.0, 36.0], egui::Button::new("Cancel"))
                     .clicked()
                 {
                     let _ = actions.send(Action::Cancel);
@@ -444,10 +382,6 @@ impl AgentApp {
         if let Some(error) = model.error.as_ref() {
             ui.add_space(12.0);
             ui.label(egui::RichText::new(error).size(12.0).color(ERROR));
-        }
-        if let Some(error) = model.link_error.as_ref() {
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(error).size(11.0).color(MUTED));
         }
         if let Some(notice) = model.notice.as_ref() {
             ui.add_space(12.0);
@@ -599,219 +533,6 @@ fn layout_center(ui: &mut egui::Ui, model: &Model) {
         });
 }
 
-fn setup_role_card(ui: &mut egui::Ui, selected: bool, title: &str, detail: &str) -> egui::Response {
-    let fill = if selected { CARD } else { SURFACE };
-    let stroke = if selected { ACCENT } else { BORDER };
-    let response = egui::Frame::new()
-        .fill(fill)
-        .stroke(egui::Stroke::new(
-            if selected { 2.0_f32 } else { 1.0_f32 },
-            stroke,
-        ))
-        .corner_radius(12)
-        .inner_margin(egui::Margin::same(14))
-        .show(ui, |ui| {
-            ui.set_min_height(72.0);
-            ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new(title).size(15.0).strong());
-            ui.add_space(3.0);
-            ui.label(egui::RichText::new(detail).size(11.0).color(MUTED));
-        })
-        .response;
-    response.interact(egui::Sense::click())
-}
-
-fn setup_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
-    ui.add_space(4.0);
-    ui.label(egui::RichText::new("This machine").size(28.0).strong());
-    ui.add_space(3.0);
-    ui.label(
-        egui::RichText::new(
-            "Choose what this computer does, then apply. The daemon restarts once.",
-        )
-        .size(12.0)
-        .color(MUTED),
-    );
-    ui.add_space(16.0);
-
-    ui.label(egui::RichText::new("Role").size(11.0).strong().color(MUTED));
-    ui.add_space(6.0);
-    ui.columns(2, |columns| {
-        if setup_role_card(
-            &mut columns[0],
-            model.setup_role == "controlling",
-            "Controls this desk",
-            "Its keyboard and pointer drive the other machine.",
-        )
-        .clicked()
-        {
-            model.setup_role = "controlling".to_owned();
-        }
-        if setup_role_card(
-            &mut columns[1],
-            model.setup_role == "controlled",
-            "Is controlled",
-            "Accepts keyboard and pointer from the controller.",
-        )
-        .clicked()
-        {
-            model.setup_role = "controlled".to_owned();
-        }
-    });
-    ui.add_space(16.0);
-
-    if model.setup_role == "controlling" {
-        ui.label(
-            egui::RichText::new("Other machine")
-                .size(11.0)
-                .strong()
-                .color(MUTED),
-        );
-        ui.add_space(4.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut model.setup_peer)
-                .hint_text("192.0.2.20:7381")
-                .desired_width(f32::INFINITY),
-        );
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(!model.discovery_busy, egui::Button::new("Scan LAN"))
-                .clicked()
-            {
-                let _ = actions.send(Action::Discover);
-            }
-            if model.discovery_busy {
-                ui.spinner();
-                ui.label(egui::RichText::new("searching…").size(11.0).color(MUTED));
-            }
-        });
-        if !model.discovered.is_empty() {
-            ui.add_space(4.0);
-            for peer in &model.discovered {
-                if peer.announcement.role != limina_proto::Role::Controlled {
-                    continue;
-                }
-                let address = format!("{}:{}", peer.address.ip(), peer.announcement.port);
-                if ui
-                    .button(format!("{}  {}", peer.announcement.name, address))
-                    .clicked()
-                {
-                    model.setup_peer = address;
-                }
-            }
-        }
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new("Use the controlled machine's session port (usually 7381).")
-                .size(10.0)
-                .color(MUTED),
-        );
-    } else {
-        egui::Frame::new()
-            .fill(CARD)
-            .stroke(egui::Stroke::new(1.0_f32, BORDER))
-            .corner_radius(10)
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new("Listening for a controller")
-                        .size(13.0)
-                        .strong(),
-                );
-                ui.add_space(3.0);
-                ui.label(
-                    egui::RichText::new("Session 0.0.0.0:7381 · pairing 0.0.0.0:7382")
-                        .size(11.0)
-                        .color(MUTED),
-                );
-            });
-    }
-    ui.add_space(16.0);
-
-    ui.checkbox(
-        &mut model.setup_auto_enable,
-        "Forward input automatically after reboot",
-    );
-    ui.label(
-        egui::RichText::new("Off by default. Enabling skips the per-boot local Enable step; only do this on a trusted LAN.")
-            .size(10.0)
-            .color(MUTED),
-    );
-    ui.add_space(8.0);
-    ui.checkbox(
-        &mut model.setup_remote_unlock,
-        "Allow remote unlock on the lock screen",
-    );
-    if model.setup_role == "controlled" {
-        ui.add_space(8.0);
-        ui.checkbox(
-            &mut model.setup_require_arm,
-            "Require local Arm before remote focus",
-        );
-    }
-
-    ui.add_space(12.0);
-    ui.collapsing("Advanced", |ui| {
-        ui.label(egui::RichText::new("logind seat").size(10.0).color(MUTED));
-        ui.add(egui::TextEdit::singleline(&mut model.setup_seat).hint_text("seat0"));
-    });
-    ui.add_space(14.0);
-
-    if let Some(error) = model.error.as_ref() {
-        ui.add_space(10.0);
-        ui.label(egui::RichText::new(error).size(12.0).color(ERROR));
-    }
-    if let Some(notice) = model.notice.as_ref() {
-        ui.add_space(10.0);
-        ui.label(egui::RichText::new(notice).size(12.0).color(MUTED));
-    }
-}
-
-fn setup_actions(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
-    let ready = !model.setup_busy
-        && (model.setup_role == "controlled" || !model.setup_peer.trim().is_empty());
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled(
-                !model.setup_busy && ready,
-                egui::Button::new(egui::RichText::new("Apply & restart").strong())
-                    .min_size([160.0, 36.0].into()),
-            )
-            .clicked()
-        {
-            let _ = actions.send(Action::ApplySetup {
-                role: model.setup_role.clone(),
-                peer: model.setup_peer.trim().to_owned(),
-                seat: if model.setup_seat.trim().is_empty() {
-                    "seat0".to_owned()
-                } else {
-                    model.setup_seat.trim().to_owned()
-                },
-                auto_enable: model.setup_auto_enable,
-                remote_unlock: model.setup_remote_unlock,
-                require_arm: model.setup_require_arm,
-            });
-        }
-        if model.setup_busy {
-            ui.spinner();
-            ui.label(
-                egui::RichText::new("waiting for authentication…")
-                    .size(11.0)
-                    .color(MUTED),
-            );
-        }
-    });
-    ui.add_space(8.0);
-    ui.label(
-        egui::RichText::new(
-            "Applying asks for administrator authentication and restarts the Limina daemon.",
-        )
-        .size(10.0)
-        .color(MUTED),
-    );
-}
-
 fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
     ui.add_space(4.0);
     ui.label(
@@ -820,20 +541,6 @@ fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<A
             .strong(),
     );
     ui.add_space(4.0);
-
-    if model.controlled() {
-        ui.label(
-            egui::RichText::new("Screen position is set on the controlling machine. This machine only shows its current connection.")
-                .size(12.0)
-                .color(MUTED),
-        );
-        ui.add_space(14.0);
-        if let Some(error) = model.error.as_ref() {
-            ui.add_space(10.0);
-            ui.label(egui::RichText::new(error).size(12.0).color(ERROR));
-        }
-        return;
-    }
 
     if !model.layout_seeded || model.layout_sides.len() != model.status.peers.len() {
         seed_layout(model);
@@ -978,23 +685,24 @@ impl eframe::App for AgentApp {
             return;
         };
         if ctx.input(|input| input.viewport().close_requested()) {
-            if !model.tray_available {
+            if self.native_wayland || !model.tray_available {
+                // winit cannot hide or unminimize a Wayland toplevel. Quitting
+                // is preferable to a permanently minimized or black window.
                 std::process::exit(0);
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            // Keep the mapped surface alive. Hiding a Wayland surface while
-            // cancelling close can leave the compositor showing a black window
-            // until the next frame; minimize instead.
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             model.visible = false;
         }
         if model.visible != self.was_visible {
             if model.visible {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                if !self.native_wayland {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 ctx.request_repaint();
-            } else {
+            } else if !self.native_wayland {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
             self.was_visible = model.visible;
@@ -1009,27 +717,14 @@ impl eframe::App for AgentApp {
                     .inner_margin(egui::Margin::same(24)),
             )
             .show(ctx, |ui| {
-                if matches!(model.view, View::Status | View::Setup | View::Layout) {
+                if matches!(model.view, View::Status | View::Layout) {
                     Self::nav_bar(ui, &model, &self.actions);
-                }
-                if model.view == View::Setup {
-                    egui::TopBottomPanel::bottom("setup-footer")
-                        .resizable(false)
-                        .frame(
-                            egui::Frame::NONE
-                                .fill(SURFACE)
-                                .inner_margin(egui::Margin::symmetric(0, 8)),
-                        )
-                        .show_inside(ui, |ui| {
-                            setup_actions(ui, &mut model, &self.actions);
-                        });
                 }
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.set_min_width(360.0);
                     match model.view {
                         View::Pairing => Self::pairing_view(ui, &mut model, &self.actions),
                         View::Layout => layout_view(ui, &mut model, &self.actions),
-                        View::Setup => setup_view(ui, &mut model, &self.actions),
                         View::Status => Self::status_view(ui, &mut model, &self.actions),
                     }
                 });

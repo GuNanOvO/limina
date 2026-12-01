@@ -31,8 +31,6 @@ pub fn default_control_socket() -> Option<PathBuf> {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
     Status,
-    Enable,
-    Disable,
     /// Cursor hint from the KWin bridge. Coordinates are relative to the
     /// active output.
     Edge {
@@ -58,10 +56,8 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
-    /// Cancel a pending controlled-side pairing listener.
+    /// Cancel a pending pairing listener.
     PairCancel,
-    /// Controlled side: arm remote focus for a bounded window.
-    Arm,
 }
 
 impl Command {
@@ -156,7 +152,7 @@ pub struct Status {
     /// Whether this daemon permits remote unlock.
     #[serde(default)]
     pub remote_unlock: bool,
-    /// Whether the controlled side requires a local arm window.
+    /// Retained for older status readers; the symmetric node does not use it.
     #[serde(default)]
     pub require_arm: bool,
     #[serde(default)]
@@ -187,7 +183,7 @@ pub struct PeerView {
     pub connected: bool,
 }
 
-/// A pending controlled-side pairing listener.
+/// A pending pairing listener.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingInfo {
     pub code: String,

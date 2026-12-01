@@ -508,8 +508,32 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(&[u8]) -> [u8; 64],
 {
-    let (mut session, hello) =
-        PairingSession::start(code, local, cert, PairingRole::Controller, public_key, sign)?;
+    pair_controller_with_port(stream, code, local, cert, public_key, 0, sign).await
+}
+
+/// Controller side that advertises its own session listen port to the peer.
+pub async fn pair_controller_with_port<S, F>(
+    stream: &mut S,
+    code: &PairingCode,
+    local: PeerId,
+    cert: Vec<u8>,
+    public_key: [u8; 32],
+    session_port: u16,
+    sign: F,
+) -> Result<PairedPeer, PairTransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&[u8]) -> [u8; 64],
+{
+    let (mut session, hello) = PairingSession::start_with_session_port(
+        code,
+        local,
+        cert,
+        PairingRole::Controller,
+        public_key,
+        session_port,
+        sign,
+    )?;
     write_pairing(stream, &hello).await?;
     let remote: PairingHello = read_pairing(stream).await?;
     let paired = PairedPeer {

@@ -10,8 +10,8 @@ This tree contains the system integration for the current build.
 - `limina-system.service` runs `liminad` as the dedicated `limina` system user.
   Its TLS key, pinned peers, and per-boot state live in `/var/lib/limina`
   (0700, `limina:limina`). The desktop user cannot read them.
-- `/etc/limina/limina.env` is root-owned. It selects the role, target desktop
-  UID, peer address, and whether remote unlock is allowed.
+- `/etc/limina/limina.env` is root-owned. It selects the target desktop UID and
+  the common mesh listen/pair addresses; there is no controller role.
 - The desktop user owns `/run/limina/control.sock` (the unit chowns it to
   `LIMINA_TARGET_UID`) and may use it for status, pairing, enable/disable, and
   edge hints. The helper socket itself requires the `limina` system-user uid.
@@ -29,20 +29,16 @@ Or build a Debian package and local APT repository:
 ```bash
 packaging/deb/build.sh
 packaging/deb/make-repo.sh
-sudo apt install ./dist/deb/limina_0.1.0_amd64.deb
+sudo apt install ./dist/deb/limina_0.2.4_amd64.deb
 sudo limina-setup
 ```
 
 A KDE autostart entry starts the tray and bridge at graphical login, and the
-application menu gets a **Limina** entry (`limina-agent --show`). The tray's
-**Setup** page can bootstrap an unconfigured daemon through `pkexec`.
-`/usr/local/bin/limina-setup` is also the first-run wizard; it writes `/etc/limina/limina.env`,
-installs/enables the KWin edge plugin for the desktop user, starts the tray and
-bridge when a graphical session bus exists, and asks for remote-unlock, arm,
-and auto-enable policy. The installed tray exposes the same role and screen
-arrangement controls through **Setup** and **Layout**; applying from the GUI
-uses `pkexec limina-setup` and restarts the daemon. No logout is required for
-the control socket.
+application menu gets a **Limina** entry (`limina-agent --show`).
+`/usr/local/bin/limina-setup` writes the common node configuration, installs
+and enables the KWin edge plugin, and starts the tray/bridge. The tray exposes
+symmetric pairing and screen arrangement through **Pair** and **Layout**. No
+logout is required for the control socket.
 
 The installer creates the `limina` system user, installs the units, and, when
 run from a terminal, asks for the role, peer address, seat, remote-unlock, and
@@ -58,20 +54,11 @@ root:
 sudoedit /etc/limina/limina.env
 ```
 
-Controller example:
+Every node uses the same configuration:
 
 ```bash
 LIMINA_TARGET_UID=1000
-LIMINAD_ARGS=--role controlling --connect 192.0.2.20:7381
-```
-
-Controlled example:
-
-```bash
-LIMINA_TARGET_UID=1000
-LIMINAD_ARGS=--role controlled --listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382
-# Add --require-arm to require the agent's Arm remote input action.
-# Remote unlock: add --allow-remote-unlock on BOTH peers.
+LIMINAD_ARGS=--listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382 --discovery
 ```
 
 After editing:
@@ -93,12 +80,10 @@ systemctl --user enable --now limina-bridge
 systemctl --user enable --now limina-agent
 ```
 
-Each boot starts disabled. Press **Enable input** in the tray, or answer yes to
-the wizard's auto-enable prompt (`LIMINA_AUTO_ENABLE=1` for noninteractive
-setup) to add `--allow-unenabled`.
+Input capture starts with the daemon; there is no per-boot Enable step.
 
-Pair through the tray's **Pair device…** action. The controlled side shows the
-one-time code; enter it on the controller.
+Pair through the tray's **Pair device** page. One node shows the one-time code;
+enter it with the other node's address on another node.
 
 ## Helper verification
 
@@ -113,6 +98,7 @@ request. It never grants focus or scans peer input. `WatchdogSec=30s` on both
 the helper and daemon makes a stuck writer or loop fatal instead of leaving
 input grabbed.
 
-The full path was exercised in QEMU Plasma: seat0 Wayland session, remote
-unlock, and controlled uinput injection. The remaining field test is physical
-hardware.
+The full path was exercised in QEMU Plasma: seat0 Wayland sessions, symmetric
+pairing, local capture/injection, remote input from a non-focus node, and edge
+focus handoff. The remaining field test is physical hardware and non-focus
+cursor hiding.

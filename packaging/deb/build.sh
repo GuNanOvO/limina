@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.2.4}"
 ARCH="${ARCH:-amd64}"
 OUT="$ROOT/dist/deb"
 STAGE="$OUT/limina_${VERSION}_${ARCH}"
@@ -21,7 +21,7 @@ mkdir -p "$STAGE/DEBIAN" \
   "$STAGE/usr/share/doc/limina" \
   "$STAGE/usr/share/limina/kwin"
 
-install -m755 target/release/liminad "$STAGE/usr/local/bin/liminad"
+install -m755 target/release/limina-node "$STAGE/usr/local/bin/liminad"
 install -m755 target/release/limina "$STAGE/usr/local/bin/limina"
 install -m755 target/release/limina-agent "$STAGE/usr/local/bin/limina-agent"
 install -m755 target/release/limina-bridge "$STAGE/usr/local/bin/limina-bridge"
@@ -80,8 +80,8 @@ chmod 755 "$STAGE/DEBIAN/postinst"
 cat >"$STAGE/DEBIAN/prerm" <<'PRERM'
 #!/bin/sh
 set -e
-systemctl stop limina-system.service >/dev/null 2>&1 || true
-systemctl stop limina-helper.service >/dev/null 2>&1 || true
+systemctl stop --no-block limina-system.service >/dev/null 2>&1 || true
+systemctl stop --no-block limina-helper.service >/dev/null 2>&1 || true
 PRERM
 chmod 755 "$STAGE/DEBIAN/prerm"
 

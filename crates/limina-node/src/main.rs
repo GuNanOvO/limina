@@ -1,0 +1,876 @@
+//! Symmetric Limina node daemon.
+//! There is no controller/controlled role. Every node captures its local
+//! physical keyboard and pointer, joins the full mesh, and sends input to the
+//! node currently holding the logical focus. The focus node injects that input
+//! and is the only node whose cursor moves.
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use clap::Parser;
+use limina_config::{Identity, Paths, PeerRecord, PeerStore};
+use limina_helper::HelperClient;
+use limina_ipc::{Command, PairingInfo, PeerView, Reply, Status};
+use limina_layout::Layout;
+use limina_mesh::{MeshEvent, MeshHandle, MeshMessage, start as start_mesh};
+use limina_pair::{PairingCode, pair_controlled, pair_controller_with_port};
+use limina_proto::Role;
+use limina_proto::{InputBatch, InputEvent, LayoutAnnounce, PeerId, Side};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::sync::{mpsc, oneshot};
+
+const CONTROL_CHANNEL: usize = 64;
+const SESSION_PORT: u16 = 7381;
+
+#[derive(Debug, Parser)]
+#[command(name = "liminad", version, about = "Limina symmetric node daemon")]
+struct Args {
+    /// Mesh listener address.
+    #[arg(long, default_value = "0.0.0.0:7381")]
+    listen: String,
+    /// Pairing listener address.
+    #[arg(long, default_value = "0.0.0.0:7382")]
+    pair_listen: String,
+    #[arg(long)]
+    config_dir: Option<PathBuf>,
+    #[arg(long)]
+    runtime_dir: Option<PathBuf>,
+    #[arg(long)]
+    control_socket: Option<PathBuf>,
+    #[arg(long)]
+    helper_socket: Option<PathBuf>,
+    #[arg(long)]
+    target_uid: Option<u32>,
+    /// Accepted for systemd unit compatibility; the symmetric node has no
+    /// per-seat role yet.
+    #[arg(long, default_value = "seat0")]
+    seat: String,
+    #[arg(long)]
+    control_group: Option<String>,
+    #[arg(long)]
+    dry_run_input: bool,
+    /// Stable display name used by discovery and pairing.
+    #[arg(long)]
+    name: Option<String>,
+    /// Answer UDP discovery queries on port 7384.
+    #[arg(long)]
+    discovery: bool,
+}
+
+enum Event {
+    Edge {
+        side: Side,
+        along: u16,
+        reply: oneshot::Sender<Reply>,
+    },
+    PairDone,
+}
+
+struct PairingService {
+    identity: Arc<Identity>,
+    store: Arc<Mutex<PeerStore>>,
+    status: Arc<Mutex<Status>>,
+    default_listen: String,
+    session_port: u16,
+    task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    events: mpsc::Sender<Event>,
+    operation: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl PairingService {
+    fn snapshot(&self) -> Option<Status> {
+        self.status.lock().ok().map(|status| status.clone())
+    }
+
+    async fn abort(&self) {
+        let task = self.task.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    async fn start(&self, listen: Option<&str>) -> Reply {
+        let _operation = self.operation.lock().await;
+        self.abort().await;
+        let address: std::net::SocketAddr = match (listen.unwrap_or(&self.default_listen)).parse() {
+            Ok(address) => address,
+            Err(err) => return Reply::error(format!("invalid pairing address: {err}")),
+        };
+        let listener = match TcpListener::bind(address).await {
+            Ok(listener) => listener,
+            Err(err) => return Reply::error(format!("pairing listen failed: {err}")),
+        };
+        let actual = match listener.local_addr() {
+            Ok(actual) => actual,
+            Err(err) => return Reply::error(format!("pairing address failed: {err}")),
+        };
+        let code = match PairingCode::generate() {
+            Ok(code) => code,
+            Err(err) => return Reply::error(format!("pairing code failed: {err}")),
+        };
+        let info = PairingInfo {
+            code: code.to_string(),
+            address: actual.to_string(),
+        };
+        if let Ok(mut status) = self.status.lock() {
+            status.pairing = Some(info.clone());
+            status.pairing_active = true;
+            status.pairing_error = None;
+            status.pairing_result = None;
+        }
+        let identity = self.identity.clone();
+        let store = self.store.clone();
+        let status = self.status.clone();
+        let events = self.events.clone();
+        let session_port = self.session_port;
+        let code_display = code.to_string();
+        let task = tokio::spawn(async move {
+            let accepted = tokio::time::timeout(Duration::from_secs(120), listener.accept()).await;
+            let result = match accepted {
+                Ok(Ok((mut stream, peer))) => {
+                    let cert = identity.tls().cert_der().to_vec();
+                    let handshake = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        pair_controlled(
+                            &mut stream,
+                            &code,
+                            identity.peer_id(),
+                            cert,
+                            identity.public_key(),
+                            session_port,
+                            |message| identity.sign(message),
+                        ),
+                    )
+                    .await;
+                    match handshake {
+                        Ok(Ok(paired)) => {
+                            let record = PeerRecord::new_with_cert(
+                                paired.peer_id,
+                                "paired",
+                                None,
+                                Some(paired.cert),
+                            )
+                            .and_then(|record| {
+                                let port = if paired.session_port == 0 {
+                                    SESSION_PORT
+                                } else {
+                                    paired.session_port
+                                };
+                                record.with_address(format!("{}:{port}", peer.ip()))
+                            });
+                            match record {
+                                Ok(record) => {
+                                    let mut store = store.lock().expect("peer store mutex");
+                                    match store.upsert_reloading(record) {
+                                        Ok(()) => Ok(paired.peer_id),
+                                        Err(err) => Err(err.to_string()),
+                                    }
+                                }
+                                Err(err) => Err(err.to_string()),
+                            }
+                        }
+                        Ok(Err(err)) => Err(err.to_string()),
+                        Err(_) => Err("pairing handshake timed out".to_owned()),
+                    }
+                }
+                Ok(Err(err)) => Err(format!("pairing accept failed: {err}")),
+                Err(_) => Err("pairing code expired".to_owned()),
+            };
+            if let Ok(mut status) = status.lock() {
+                status.pairing = None;
+                status.pairing_active = false;
+                match &result {
+                    Ok(peer) => {
+                        status.pairing_result = Some(format!("paired peer {}", hex(&peer.0)));
+                        status.pairing_error = None;
+                    }
+                    Err(err) => status.pairing_error = Some(err.clone()),
+                }
+            }
+            let _ = events.send(Event::PairDone).await;
+        });
+        if let Ok(mut slot) = self.task.lock() {
+            *slot = Some(task);
+        }
+        let reply = Reply::ok(format!("pairing code {code_display}"), self.snapshot());
+        if let Ok(mut status) = self.status.lock() {
+            status.pairing = None;
+        }
+        reply
+    }
+
+    async fn connect(&self, address: &str, code: &str, name: Option<&str>) -> Reply {
+        let code = match PairingCode::new(code) {
+            Ok(code) => code,
+            Err(err) => return Reply::error(err.to_string()),
+        };
+        let mut stream = match tokio::time::timeout(
+            Duration::from_secs(15),
+            TcpStream::connect(address),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => return Reply::error(format!("connect failed: {err}")),
+            Err(_) => return Reply::error("pairing connection timed out"),
+        };
+        let cert = self.identity.tls().cert_der().to_vec();
+        let handshake = tokio::time::timeout(
+            Duration::from_secs(15),
+            pair_controller_with_port(
+                &mut stream,
+                &code,
+                self.identity.peer_id(),
+                cert,
+                self.identity.public_key(),
+                self.session_port,
+                |message| self.identity.sign(message),
+            ),
+        )
+        .await;
+        match handshake {
+            Ok(Ok(paired)) => {
+                let host = address
+                    .rsplit_once(':')
+                    .map(|(host, _)| host)
+                    .unwrap_or(address);
+                let record = PeerRecord::new_with_cert(
+                    paired.peer_id,
+                    name.unwrap_or("paired"),
+                    None,
+                    Some(paired.cert),
+                )
+                .and_then(|record| {
+                    record.with_address(format!(
+                        "{host}:{}",
+                        if paired.session_port == 0 {
+                            SESSION_PORT
+                        } else {
+                            paired.session_port
+                        }
+                    ))
+                });
+                match record {
+                    Ok(record) => {
+                        {
+                            let mut store = self.store.lock().expect("peer store mutex");
+                            if let Err(err) = store.upsert_reloading(record) {
+                                return Reply::error(format!("pin failed: {err}"));
+                            }
+                        }
+                        let _ = self.events.send(Event::PairDone).await;
+                        Reply::ok(
+                            format!("paired peer {}", hex(&paired.peer_id.0)),
+                            self.snapshot(),
+                        )
+                    }
+                    Err(err) => Reply::error(err.to_string()),
+                }
+            }
+            Ok(Err(err)) => Reply::error(format!("pairing failed: {err}")),
+            Err(_) => Reply::error("pairing handshake timed out"),
+        }
+    }
+
+    async fn cancel(&self) {
+        let _operation = self.operation.lock().await;
+        self.abort().await;
+        if let Ok(mut status) = self.status.lock() {
+            status.pairing = None;
+            status.pairing_active = false;
+            status.pairing_error = None;
+            status.pairing_result = None;
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn peer_views(store: &PeerStore, connected: &HashSet<PeerId>) -> Vec<PeerView> {
+    store
+        .iter()
+        .map(|record| PeerView {
+            peer_id: hex(&record.peer_id.0),
+            name: record.name.clone(),
+            address: record.address.clone(),
+            connected: connected.contains(&record.peer_id),
+        })
+        .collect()
+}
+
+fn load_layout(path: &std::path::Path) -> Layout {
+    let mut layout = Layout::new();
+    let Ok(text) = fs::read_to_string(path) else {
+        return layout;
+    };
+    if let Ok(announce) = serde_json::from_str::<LayoutAnnounce>(&text) {
+        if let Err(err) = layout.apply(announce) {
+            tracing::warn!(?err, "persisted layout rejected");
+        }
+    }
+    layout
+}
+
+fn persist_layout(path: &std::path::Path, announce: &LayoutAnnounce) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let data = serde_json::to_vec_pretty(announce).map_err(io::Error::other)?;
+    let temporary = path.with_extension("json.tmp");
+    fs::write(&temporary, data)?;
+    fs::rename(temporary, path)
+}
+
+fn gid_for_name(name: &str) -> Option<u32> {
+    let groups = fs::read_to_string("/etc/group").ok()?;
+    groups.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let entry = fields.next()?;
+        fields.next()?;
+        let gid = fields.next()?.parse().ok()?;
+        (entry == name).then_some(gid)
+    })
+}
+
+fn set_focus(status: &Arc<Mutex<Status>>, focus: PeerId, generation: u64, self_id: PeerId) {
+    if let Ok(mut status) = status.lock() {
+        status.epoch = generation as u32;
+        status.peer = (focus != self_id).then(|| hex(&focus.0));
+        status.mode = if focus == self_id {
+            "Focus: self".to_owned()
+        } else {
+            format!("Focus: {}", &hex(&focus.0)[..8])
+        };
+    }
+}
+
+fn focus_message(focus: PeerId, generation: u64, side: Option<Side>, along: u16) -> MeshMessage {
+    MeshMessage::Focus {
+        owner: hex(&focus.0),
+        generation,
+        side: side.map(|side| match side {
+            Side::Left => "left".to_owned(),
+            Side::Right => "right".to_owned(),
+            Side::Top => "top".to_owned(),
+            Side::Bottom => "bottom".to_owned(),
+        }),
+        along,
+    }
+}
+
+fn next_generation(current: u64) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    current.max(now).saturating_add(1)
+}
+
+fn parse_peer(text: &str) -> Option<PeerId> {
+    if text.len() != 32 {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (index, slot) in id.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(PeerId(id))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_control(
+    socket: PathBuf,
+    control_group: Option<String>,
+    allowed_uid: u32,
+    status: Arc<Mutex<Status>>,
+    layout: Arc<Mutex<Layout>>,
+    layout_path: PathBuf,
+    pairing: Arc<PairingService>,
+    events: mpsc::Sender<Event>,
+) {
+    if let Some(parent) = socket.parent() {
+        let _ = fs::create_dir_all(parent);
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o755));
+    }
+    let _ = fs::remove_file(&socket);
+    let listener = match UnixListener::bind(&socket) {
+        Ok(listener) => listener,
+        Err(err) => {
+            tracing::error!(%err, "control socket bind failed");
+            return;
+        }
+    };
+    let mode = if control_group.is_some() {
+        0o660
+    } else {
+        0o600
+    };
+    let _ = fs::set_permissions(&socket, fs::Permissions::from_mode(mode));
+    if let Some(group) = control_group.as_deref() {
+        if let Some(gid) = gid_for_name(group) {
+            let _ = std::os::unix::fs::chown(&socket, None, Some(gid));
+        }
+    }
+    let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
+    loop {
+        let (stream, _) = match listener.accept().await {
+            Ok(value) => value,
+            Err(err) => {
+                tracing::warn!(%err, "control accept failed");
+                continue;
+            }
+        };
+        let Ok(cred) = stream.peer_cred() else {
+            continue;
+        };
+        if cred.uid() != 0 && cred.uid() != allowed_uid {
+            tracing::warn!(uid = cred.uid(), "control uid rejected");
+            continue;
+        }
+        let status = status.clone();
+        let layout = layout.clone();
+        let layout_path = layout_path.clone();
+        let pairing = pairing.clone();
+        let events = events.clone();
+        tokio::spawn(async move {
+            if let Err(err) =
+                handle_control(stream, status, layout, layout_path, pairing, events).await
+            {
+                tracing::debug!(%err, "control connection failed");
+            }
+        });
+    }
+}
+
+async fn handle_control(
+    mut stream: UnixStream,
+    status: Arc<Mutex<Status>>,
+    layout: Arc<Mutex<Layout>>,
+    layout_path: PathBuf,
+    pairing: Arc<PairingService>,
+    events: mpsc::Sender<Event>,
+) -> io::Result<()> {
+    let mut line = String::new();
+    {
+        let mut reader = BufReader::new(&mut stream);
+        let mut limited = (&mut reader).take(64 * 1024);
+        limited.read_line(&mut line).await?;
+    }
+    let command: Command = match serde_json::from_str(line.trim()) {
+        Ok(command) => command,
+        Err(err) => {
+            write_reply(
+                &mut stream,
+                &Reply::error(format!("invalid command: {err}")),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let reply = match command {
+        Command::Status => Reply::ok("status", status.lock().ok().map(|status| status.clone())),
+        Command::PairStart { listen } => pairing.start(listen.as_deref()).await,
+        Command::PairConnect {
+            connect,
+            code,
+            name,
+        } => pairing.connect(&connect, &code, name.as_deref()).await,
+        Command::PairCancel => {
+            pairing.cancel().await;
+            Reply::ok("pairing cancelled", pairing.snapshot())
+        }
+        Command::Layout { announce } => {
+            let mut graph = layout.lock().expect("layout mutex");
+            match graph.set(announce.outputs, announce.edges) {
+                Ok(()) => {
+                    let announcement = graph.announcement();
+                    if let Err(err) = persist_layout(&layout_path, &announcement) {
+                        Reply::error(format!("layout not persisted: {err}"))
+                    } else {
+                        if let Ok(mut status) = status.lock() {
+                            status.layout_revision = Some(announcement.revision);
+                            status.layout = Some(announcement);
+                        }
+                        Reply::ok(format!("layout revision {}", graph.revision()), None)
+                    }
+                }
+                Err(err) => Reply::error(format!("layout rejected: {err:?}")),
+            }
+        }
+        command @ Command::Edge { .. } => {
+            let (side, along) = match (command.side(), command.along()) {
+                (Some(side), Some(along)) => (side, along),
+                _ => {
+                    write_reply(&mut stream, &Reply::error("invalid edge hint")).await?;
+                    return Ok(());
+                }
+            };
+            let (tx, rx) = oneshot::channel();
+            if events
+                .send(Event::Edge {
+                    side,
+                    along,
+                    reply: tx,
+                })
+                .await
+                .is_err()
+            {
+                Reply::error("daemon stopped")
+            } else {
+                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+            }
+        }
+    };
+    write_reply(&mut stream, &reply).await
+}
+
+async fn write_reply(stream: &mut UnixStream, reply: &Reply) -> io::Result<()> {
+    let mut line = serde_json::to_vec(reply).map_err(io::Error::other)?;
+    line.push(b'\n');
+    stream.write_all(&line).await?;
+    stream.flush().await
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .init();
+    let args = Args::parse();
+    run(args).await
+}
+
+async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    let paths = match (&args.config_dir, &args.runtime_dir) {
+        (Some(config), Some(runtime)) => Paths::from_dirs(config, runtime),
+        (None, None) => Paths::from_env()?,
+        _ => return Err("--config-dir and --runtime-dir must be used together".into()),
+    };
+    fs::create_dir_all(&paths.config_dir)?;
+    let _ = fs::set_permissions(&paths.config_dir, fs::Permissions::from_mode(0o700));
+    fs::create_dir_all(&paths.runtime_dir)?;
+    let identity = Arc::new(Identity::load_or_create(&paths.config_dir)?);
+    let store = Arc::new(Mutex::new(PeerStore::load(paths.peers_path())?));
+    let layout_path = paths.layout_path();
+    let layout = Arc::new(Mutex::new(load_layout(&layout_path)));
+    let local = identity.peer_id();
+    let daemon_uid = libc_getuid();
+    let uid = args.target_uid.unwrap_or(daemon_uid);
+    let name = args
+        .name
+        .clone()
+        .unwrap_or_else(|| std::env::var("HOSTNAME").unwrap_or_else(|_| "limina".to_owned()));
+    let initial_peers = peer_views(&store.lock().expect("peer store mutex"), &HashSet::new());
+    let initial_layout = layout.lock().expect("layout mutex").announcement();
+    let status = Arc::new(Mutex::new(Status {
+        role: "node".to_owned(),
+        mode: "Focus: self".to_owned(),
+        lock: "Unknown".to_owned(),
+        peer: None,
+        epoch: 0,
+        enabled: true,
+        connected: false,
+        armed: false,
+        arm_required: false,
+        layout_revision: Some(initial_layout.revision),
+        session_target: None,
+        auto_enable: true,
+        remote_unlock: false,
+        require_arm: false,
+        seat: "seat0".to_owned(),
+        peers: initial_peers,
+        layout: Some(initial_layout),
+        pairing_active: false,
+        pairing: None,
+        pairing_error: None,
+        pairing_result: None,
+    }));
+    let (events_tx, mut events_rx) = mpsc::channel::<Event>(CONTROL_CHANNEL);
+    let pairing = Arc::new(PairingService {
+        identity: identity.clone(),
+        store: store.clone(),
+        status: status.clone(),
+        default_listen: args.pair_listen.clone(),
+        session_port: args
+            .listen
+            .parse::<std::net::SocketAddr>()
+            .map(|a| a.port())
+            .unwrap_or(SESSION_PORT),
+        task: Arc::new(Mutex::new(None)),
+        events: events_tx.clone(),
+        operation: Arc::new(tokio::sync::Mutex::new(())),
+    });
+    let socket = args
+        .control_socket
+        .clone()
+        .unwrap_or_else(|| paths.runtime_dir.join("control.sock"));
+    tokio::spawn(serve_control(
+        socket,
+        args.control_group.clone(),
+        uid,
+        status.clone(),
+        layout.clone(),
+        layout_path,
+        pairing.clone(),
+        events_tx.clone(),
+    ));
+
+    let listen: std::net::SocketAddr = args.listen.parse()?;
+    if args.discovery {
+        let pair_port = args
+            .pair_listen
+            .parse::<std::net::SocketAddr>()
+            .map(|address| address.port())
+            .unwrap_or(7382);
+        let announcement = limina_discovery::Announcement::new(
+            identity.peer_id(),
+            Role::Controlled,
+            name.clone(),
+            listen.port(),
+        )
+        .with_pair_port(pair_port);
+        match limina_discovery::bind(limina_discovery::DISCOVERY_PORT).await {
+            Ok(socket) => {
+                tokio::spawn(async move {
+                    if let Err(err) = limina_discovery::serve(socket, announcement).await {
+                        tracing::warn!(%err, "discovery responder stopped");
+                    }
+                });
+            }
+            Err(err) => tracing::warn!(%err, "discovery port unavailable"),
+        }
+    }
+    let (mesh_tx, mut mesh_rx) = mpsc::channel::<MeshEvent>(256);
+    let mesh: MeshHandle =
+        start_mesh(identity.clone(), name, store.clone(), listen, mesh_tx).await?;
+
+    let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(1024);
+    let mut helper = if args.dry_run_input {
+        None
+    } else if let Some(path) = args.helper_socket.as_ref() {
+        match HelperClient::connect(path).await {
+            Ok(mut helper) => {
+                helper.warmup().await?;
+                helper.grab().await?;
+                if let Some(events) = helper.take_events() {
+                    let input_tx = input_tx.clone();
+                    tokio::spawn(async move {
+                        let mut events = events;
+                        while let Some(event) = events.recv().await {
+                            if input_tx.send(event).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Some(helper)
+            }
+            Err(err) => {
+                tracing::warn!(%err, "helper unavailable; input disabled");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Keep the input sender alive even with no helper; otherwise the receiver
+    // becomes permanently ready with None and can starve the focus timers.
+    let _input_keepalive = input_tx;
+    let mut focus = local;
+    let mut generation = 0u64;
+    let mut focus_initialized = false;
+    let mut connected: HashSet<PeerId> = HashSet::new();
+    let mut seq = 0u32;
+    let mut pending: Vec<InputEvent> = Vec::new();
+    let mut watchdog = tokio::time::interval(Duration::from_secs(5));
+    let mut focus_announce = tokio::time::interval(Duration::from_secs(1));
+
+    loop {
+        tokio::select! {
+            _ = watchdog.tick() => {
+                let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
+            }
+            _ = focus_announce.tick() => {
+                mesh.broadcast(focus_message(focus, generation, None, 0)).await;
+            }
+            event = events_rx.recv() => {
+                let Some(event) = event else { break; };
+                match event {
+                    Event::Edge { side, along, reply } => {
+                        if focus != local {
+                            let _ = reply.send(Reply::error("this node does not hold focus"));
+                            continue;
+                        }
+                        let target = layout.lock().expect("layout mutex").resolve(0, side).map(|(peer, _)| peer);
+                        let Some(target) = target else {
+                            let _ = reply.send(Reply::error("no peer on that edge"));
+                            continue;
+                        };
+                        if target == local || !connected.contains(&target) {
+                            let _ = reply.send(Reply::error("edge peer is not connected"));
+                            continue;
+                        }
+                        focus = target;
+                        generation = next_generation(generation);
+                        let message = focus_message(focus, generation, Some(side), along);
+                        mesh.broadcast(message).await;
+                        if let Some(helper) = helper.as_mut() {
+                            let _ = helper.release_all().await;
+                        }
+                        set_focus(&status, focus, generation, local);
+                        let _ = reply.send(Reply::ok("focus moved", None));
+                    }
+                    Event::PairDone => mesh.reload(),
+                }
+            }
+            event = mesh_rx.recv() => {
+                let Some(event) = event else { break; };
+                match event {
+                    MeshEvent::Connected { peer, .. } => {
+                        connected.insert(peer);
+                        if let Ok(mut status) = status.lock() {
+                            status.connected = true;
+                            status.peers = peer_views(&store.lock().expect("peer store mutex"), &connected);
+                        }
+                        if !focus_initialized {
+                            focus_initialized = true;
+                            let mut lowest = local;
+                            for peer in &connected {
+                                if peer.0 < lowest.0 {
+                                    lowest = *peer;
+                                }
+                            }
+                            if lowest != focus {
+                                focus = lowest;
+                                generation = generation.wrapping_add(1);
+                                let message = focus_message(focus, generation, None, 0);
+                                mesh.broadcast(message).await;
+                                set_focus(&status, focus, generation, local);
+                            } else {
+                                mesh.send(peer, focus_message(focus, generation, None, 0)).await;
+                            }
+                        } else {
+                            mesh.send(peer, focus_message(focus, generation, None, 0)).await;
+                        }
+                    }
+                    MeshEvent::Disconnected { peer } => {
+                        connected.remove(&peer);
+                        if let Ok(mut status) = status.lock() {
+                            status.connected = !connected.is_empty();
+                            status.peers = peer_views(&store.lock().expect("peer store mutex"), &connected);
+                        }
+                        if focus == peer {
+                            let mut lowest = local;
+                            for peer in &connected {
+                                if peer.0 < lowest.0 {
+                                    lowest = *peer;
+                                }
+                            }
+                            focus = lowest;
+                            generation = next_generation(generation);
+                            mesh.broadcast(focus_message(focus, generation, None, 0)).await;
+                            if let Some(helper) = helper.as_mut() {
+                                let _ = helper.release_all().await;
+                            }
+                            set_focus(&status, focus, generation, local);
+                        }
+                    }
+                    MeshEvent::Message { peer, message } => {
+                        match message {
+                            MeshMessage::Input { source, epoch, seq, events } => {
+                                let Some(source) = parse_peer(&source) else { continue; };
+                                let _ = (epoch, generation);
+                                if source != peer || focus != local {
+                                    continue;
+                                }
+                                if let Some(helper) = helper.as_mut() {
+                                    let batch = InputBatch { epoch, seq, events };
+                                    if let Err(err) = helper.apply(&batch).await {
+                                        tracing::warn!(%err, "input injection failed");
+                                    }
+                                }
+                            }
+                            MeshMessage::Focus { owner, generation: incoming, side, along } => {
+                                let Some(owner) = parse_peer(&owner) else { continue; };
+                                let adopt = incoming > generation
+                                    || (incoming == generation && owner != focus && owner.0 < focus.0);
+                                if incoming > generation {
+                                    generation = incoming;
+                                }
+                                if adopt {
+                                    focus = owner;
+                                    if let Some(helper) = helper.as_mut() {
+                                        let _ = helper.release_all().await;
+                                    }
+                                    set_focus(&status, focus, generation, local);
+                                    if focus == local {
+                                        let _ = (side, along);
+                                    }
+                                }
+                            }
+                            MeshMessage::Ping | MeshMessage::Hello { .. } => {}
+                        }
+                    }
+                }
+            }
+            event = input_rx.recv() => {
+                let Some(event) = event else {
+                    continue;
+                };
+                pending.push(event);
+                // EV_SYN(0)/SYN_REPORT(0) ends an input frame.
+                let frame_end = pending.last().is_some_and(|event| event.kind == 0 && event.code == 0);
+                if !frame_end { continue; }
+                let events = std::mem::take(&mut pending);
+                seq = seq.wrapping_add(1);
+                if focus == local {
+                    if let Some(helper) = helper.as_mut() {
+                        let batch = InputBatch { epoch: generation as u32, seq, events };
+                        if let Err(err) = helper.apply(&batch).await {
+                            tracing::warn!(%err, "local input injection failed");
+                        }
+                    }
+                } else {
+                    mesh.send(focus, MeshMessage::Input {
+                        source: hex(&local.0),
+                        epoch: generation as u32,
+                        seq,
+                        events,
+                    }).await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// `#![forbid(unsafe_code)]` is deliberate for the daemon; fetch the uid through
+// a safe helper instead of introducing raw libc calls.
+fn libc_getuid() -> u32 {
+    let uid = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|fields| fields.split_whitespace().next())
+                .and_then(|uid| uid.parse().ok())
+        });
+    uid.unwrap_or(0)
+}

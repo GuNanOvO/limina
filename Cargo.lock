@@ -1656,7 +1656,7 @@ dependencies = [
 
 [[package]]
 name = "limina-agent"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "clap",
  "eframe",
@@ -1673,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "limina-bridge"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "clap",
  "limina-ipc",
@@ -1685,7 +1685,7 @@ dependencies = [
 
 [[package]]
 name = "limina-cli"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "clap",
  "limina-discovery",
@@ -1697,7 +1697,7 @@ dependencies = [
 
 [[package]]
 name = "limina-config"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "ed25519-dalek",
  "fs2",
@@ -1711,15 +1711,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "limina-core"
-version = "0.1.0"
-dependencies = [
- "limina-proto",
-]
-
-[[package]]
 name = "limina-discovery"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "limina-proto",
  "serde",
@@ -1729,7 +1722,7 @@ dependencies = [
 
 [[package]]
 name = "limina-helper"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "clap",
  "limina-input",
@@ -1744,7 +1737,7 @@ dependencies = [
 
 [[package]]
 name = "limina-input"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "evdev",
  "limina-proto",
@@ -1753,7 +1746,7 @@ dependencies = [
 
 [[package]]
 name = "limina-ipc"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "limina-proto",
  "serde",
@@ -1762,31 +1755,49 @@ dependencies = [
 
 [[package]]
 name = "limina-layout"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "limina-proto",
  "serde",
 ]
 
 [[package]]
-name = "limina-linux-kde"
-version = "0.1.0"
+name = "limina-mesh"
+version = "0.2.4"
 dependencies = [
- "limina-core",
+ "limina-config",
  "limina-proto",
+ "limina-tls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
-name = "limina-net"
-version = "0.1.0"
+name = "limina-node"
+version = "0.2.4"
 dependencies = [
+ "clap",
+ "limina-config",
+ "limina-discovery",
+ "limina-helper",
+ "limina-ipc",
+ "limina-layout",
+ "limina-mesh",
+ "limina-pair",
  "limina-proto",
+ "limina-tls",
+ "sd-notify",
+ "serde_json",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
 name = "limina-pair"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
@@ -1803,7 +1814,7 @@ dependencies = [
 
 [[package]]
 name = "limina-proto"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "postcard",
  "serde",
@@ -1811,27 +1822,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "limina-runtime"
-version = "0.1.0"
-dependencies = [
- "limina-core",
- "limina-layout",
- "limina-proto",
-]
-
-[[package]]
-name = "limina-session"
-version = "0.1.0"
-dependencies = [
- "limina-core",
- "limina-net",
- "limina-proto",
- "tokio",
-]
-
-[[package]]
 name = "limina-tls"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "rcgen",
  "rustls",
@@ -1839,34 +1831,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "zeroize",
-]
-
-[[package]]
-name = "liminad"
-version = "0.1.0"
-dependencies = [
- "clap",
- "getrandom 0.2.17",
- "limina-config",
- "limina-core",
- "limina-discovery",
- "limina-helper",
- "limina-input",
- "limina-ipc",
- "limina-layout",
- "limina-net",
- "limina-pair",
- "limina-proto",
- "limina-session",
- "limina-tls",
- "rustix 1.1.6",
- "sd-notify",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "tracing",
- "tracing-subscriber",
- "zbus",
 ]
 
 [[package]]

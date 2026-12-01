@@ -29,23 +29,14 @@ impl Tray for AgentTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let (mode, peer, enabled) = self
+        let (mode, peer) = self
             .model
             .lock()
-            .map(|model| {
-                (
-                    model.mode_line(),
-                    peer_short(model.status.peer.as_deref()),
-                    model.status.enabled,
-                )
-            })
-            .unwrap_or_else(|_| ("Limina unavailable".to_owned(), "none".to_owned(), false));
+            .map(|model| (model.mode_line(), peer_short(model.status.peer.as_deref())))
+            .unwrap_or_else(|_| ("Limina unavailable".to_owned(), "none".to_owned()));
         let pair = self.actions.clone();
-        let setup = self.actions.clone();
         let layout = self.actions.clone();
         let discover = self.actions.clone();
-        let enable = self.actions.clone();
-        let disable = self.actions.clone();
         let quit = self.actions.clone();
         vec![
             StandardItem {
@@ -71,15 +62,6 @@ impl Tray for AgentTray {
             }
             .into(),
             StandardItem {
-                label: "This machine setup…".to_owned(),
-                icon_name: "preferences-system".to_owned(),
-                activate: Box::new(move |_| {
-                    let _ = setup.send(Action::ShowSetup);
-                }),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
                 label: "Screen layout…".to_owned(),
                 icon_name: "preferences-desktop-display".to_owned(),
                 activate: Box::new(move |_| {
@@ -93,26 +75,6 @@ impl Tray for AgentTray {
                 icon_name: "network-wired".to_owned(),
                 activate: Box::new(move |_| {
                     let _ = discover.send(Action::Discover);
-                }),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: "Enable input".to_owned(),
-                icon_name: "input-keyboard".to_owned(),
-                enabled: !enabled,
-                activate: Box::new(move |_| {
-                    let _ = enable.send(Action::Enable);
-                }),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: "Disable input".to_owned(),
-                icon_name: "process-stop".to_owned(),
-                enabled,
-                activate: Box::new(move |_| {
-                    let _ = disable.send(Action::Disable);
                 }),
                 ..Default::default()
             }

@@ -12,7 +12,6 @@ pub enum View {
     Status,
     Pairing,
     Layout,
-    Setup,
 }
 
 #[derive(Debug, Clone)]
@@ -34,13 +33,6 @@ pub struct Model {
     pub layout_text: String,
     pub layout_sides: Vec<(String, String)>,
     pub layout_seeded: bool,
-    pub setup_role: String,
-    pub setup_peer: String,
-    pub setup_seat: String,
-    pub setup_auto_enable: bool,
-    pub setup_remote_unlock: bool,
-    pub setup_require_arm: bool,
-    pub setup_busy: bool,
 }
 
 impl Default for Model {
@@ -63,22 +55,11 @@ impl Default for Model {
             layout_text: String::new(),
             layout_sides: Vec::new(),
             layout_seeded: false,
-            setup_role: "controlling".to_owned(),
-            setup_peer: String::new(),
-            setup_seat: "seat0".to_owned(),
-            setup_auto_enable: false,
-            setup_remote_unlock: false,
-            setup_require_arm: false,
-            setup_busy: false,
         }
     }
 }
 
 impl Model {
-    pub fn controlled(&self) -> bool {
-        self.status.role == "controlled"
-    }
-
     pub fn mode_line(&self) -> String {
         if self.status.role.is_empty() {
             "Waiting for daemon".to_owned()
@@ -94,28 +75,13 @@ pub enum Action {
     Hide,
     Refresh,
     Pair,
+    StartPairing,
     ShowLayout,
-    ShowSetup,
-    ApplySetup {
-        role: String,
-        peer: String,
-        seat: String,
-        auto_enable: bool,
-        remote_unlock: bool,
-        require_arm: bool,
-    },
-    SetupDone(Result<String, String>),
     ApplyLayout(Vec<String>),
-    Enable,
-    Disable,
-    Arm,
     Discover,
     Discovered(Result<Vec<limina_discovery::Discovered>, String>),
     Cancel,
-    Submit {
-        address: String,
-        code: String,
-    },
+    Submit { address: String, code: String },
     Quit,
 }
 
@@ -189,22 +155,6 @@ pub fn seed_layout(model: &mut Model) {
     model.layout_seeded = true;
 }
 
-pub fn populate_setup(model: &mut Model) {
-    model.setup_role = match model.status.role.as_str() {
-        "controlled" => "controlled".to_owned(),
-        _ => "controlling".to_owned(),
-    };
-    model.setup_peer = model.status.session_target.clone().unwrap_or_default();
-    model.setup_seat = if model.status.seat.is_empty() {
-        "seat0".to_owned()
-    } else {
-        model.status.seat.clone()
-    };
-    model.setup_auto_enable = model.status.auto_enable;
-    model.setup_remote_unlock = model.status.remote_unlock;
-    model.setup_require_arm = model.status.require_arm;
-}
-
 async fn control(socket: &Path, command: &Command) -> Result<Reply, String> {
     let timeout = match command {
         Command::Status => Duration::from_secs(2),
@@ -270,6 +220,11 @@ async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                     model.status = status;
                 }
                 model.link_error = None;
+                if !model.status.role.is_empty() {
+                    // A previous launch/setup error is no longer actionable once
+                    // the daemon answers with a real status.
+                    model.error = None;
+                }
                 let pairing = model.status.pairing.clone();
                 if let Some(error) = model.status.pairing_error.clone() {
                     model.error = Some(error);
@@ -312,19 +267,12 @@ async fn show_pair(socket: &Path, model: &Arc<Mutex<Model>>) {
         model.error = None;
     }
     refresh(socket, model).await;
-    let controlled = model.lock().map(|m| m.controlled()).unwrap_or(false);
-    if !controlled {
-        return;
-    }
-    let already_pairing = model
-        .lock()
-        .map(|model| model.pairing.is_some())
-        .unwrap_or(false);
-    if already_pairing {
-        return;
-    }
+}
+
+async fn start_pairing(socket: &Path, model: &Arc<Mutex<Model>>) {
     if let Ok(mut model) = model.lock() {
         model.busy = true;
+        model.error = None;
     }
     let reply = control(socket, &Command::PairStart { listen: None }).await;
     match reply {
@@ -351,22 +299,11 @@ async fn show_pair(socket: &Path, model: &Arc<Mutex<Model>>) {
 }
 
 async fn cancel(socket: &Path, model: &Arc<Mutex<Model>>) {
-    let controlled = model.lock().map(|m| m.controlled()).unwrap_or(false);
-    if controlled {
-        if let Ok(reply) = control(socket, &Command::PairCancel).await {
-            if let Ok(mut model) = model.lock() {
-                model.pairing = None;
-                model.notice = Some(reply.message);
-            }
+    if let Ok(reply) = control(socket, &Command::PairCancel).await {
+        if let Ok(mut model) = model.lock() {
+            model.pairing = None;
+            model.notice = Some(reply.message);
         }
-    }
-    if let Ok(mut model) = model.lock() {
-        model.view = View::Status;
-        if model.tray_available {
-            model.visible = false;
-        }
-        model.error = None;
-        model.last_pairing_result = None;
     }
 }
 
@@ -413,6 +350,7 @@ pub async fn worker(
                     }
                     Action::Refresh => refresh(&socket, &model).await,
                     Action::Pair => show_pair(&socket, &model).await,
+                    Action::StartPairing => start_pairing(&socket, &model).await,
                     Action::ShowLayout => {
                         refresh(&socket, &model).await;
                         if let Ok(mut model) = model.lock() {
@@ -422,87 +360,6 @@ pub async fn worker(
                             model.layout_seeded = false;
                             seed_layout(&mut model);
                         }
-                    }
-                    Action::ShowSetup => {
-                        refresh(&socket, &model).await;
-                        if let Ok(mut model) = model.lock() {
-                            model.visible = true;
-                            model.view = View::Setup;
-                            model.error = None;
-                            populate_setup(&mut model);
-                        }
-                    }
-                    Action::ApplySetup {
-                        role,
-                        peer,
-                        seat,
-                        auto_enable,
-                        remote_unlock,
-                        require_arm,
-                    } => {
-                        if let Ok(mut model) = model.lock() {
-                            model.setup_busy = true;
-                            model.error = None;
-                        }
-                        let actions_tx = actions_tx.clone();
-                        tokio::spawn(async move {
-                            let mut command = tokio::process::Command::new("pkexec");
-                            command
-                                .arg("/usr/local/bin/limina-setup")
-                                .arg("--noninteractive")
-                                .arg("--role")
-                                .arg(&role);
-                            if role == "controlling" {
-                                command.arg("--peer").arg(&peer);
-                            }
-                            command.arg("--seat").arg(&seat);
-                            if auto_enable {
-                                command.arg("--auto-enable");
-                            }
-                            if remote_unlock {
-                                command.arg("--remote-unlock");
-                            }
-                            if require_arm && role == "controlled" {
-                                command.arg("--require-arm");
-                            }
-                            let result = match command.output().await {
-                                Ok(output) if output.status.success() => Ok(
-                                    String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-                                ),
-                                Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
-                                Err(err) => Err(format!("could not launch pkexec: {err}")),
-                            };
-                            let _ = actions_tx.send(Action::SetupDone(result));
-                        });
-                    }
-                    Action::SetupDone(result) => {
-                        if let Ok(mut model) = model.lock() {
-                            model.setup_busy = false;
-                            model.view = View::Status;
-                            match result {
-                                Ok(message) => {
-                                    model.error = None;
-                                    let summary = message
-                                        .lines()
-                                        .rev()
-                                        .find(|line| {
-                                            line.contains("configured for")
-                                                || line.contains("The tray")
-                                        })
-                                        .map(ToOwned::to_owned)
-                                        .unwrap_or_else(|| "configuration applied".to_owned());
-                                    model.notice = Some(summary);
-                                }
-                                Err(message) => {
-                                    model.error = Some(if message.is_empty() {
-                                        "configuration failed".to_owned()
-                                    } else {
-                                        message
-                                    });
-                                }
-                            }
-                        }
-                        refresh(&socket, &model).await;
                     }
                     Action::ApplyLayout(specs) => {
                         match limina_layout::parse_edge_specs(&specs) {
@@ -567,23 +424,6 @@ pub async fn worker(
                                 Ok(peers) => model.discovered = peers,
                                 Err(err) => model.error = Some(err),
                             }
-                        }
-                    }
-                    Action::Enable => match control(&socket, &Command::Enable).await {
-                        Ok(reply) => apply_reply(&model, reply),
-                        Err(err) => set_error(&model, err),
-                    },
-                    Action::Arm => match control(&socket, &Command::Arm).await {
-                        Ok(reply) => {
-                            apply_reply(&model, reply);
-                            refresh(&socket, &model).await;
-                        }
-                        Err(err) => set_error(&model, err),
-                    },
-                    Action::Disable => {
-                        match control(&socket, &Command::Disable).await {
-                            Ok(reply) => apply_reply(&model, reply),
-                            Err(err) => set_error(&model, err),
                         }
                     }
                     Action::Cancel => cancel(&socket, &model).await,
@@ -672,7 +512,6 @@ mod tests {
         let model = Model::default();
         assert!(!model.visible);
         assert_eq!(model.view, View::Status);
-        assert!(!model.controlled());
     }
 
     #[test]
@@ -727,22 +566,5 @@ mod tests {
         });
         seed_layout(&mut single);
         assert_eq!(single.layout_sides[0].1, "right");
-    }
-
-    #[test]
-    fn setup_populates_from_daemon_status() {
-        let mut model = Model::default();
-        model.status.role = "controlled".to_owned();
-        model.status.session_target = Some("0.0.0.0:7381".to_owned());
-        model.status.seat = "seat1".to_owned();
-        model.status.auto_enable = true;
-        model.status.remote_unlock = true;
-        model.status.require_arm = true;
-        populate_setup(&mut model);
-        assert_eq!(model.setup_role, "controlled");
-        assert_eq!(model.setup_seat, "seat1");
-        assert!(model.setup_auto_enable);
-        assert!(model.setup_remote_unlock);
-        assert!(model.setup_require_arm);
     }
 }

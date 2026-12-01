@@ -13,12 +13,12 @@ TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 TARGET_UID="$(id -u "$TARGET_USER")"
 TARGET_GID="$(id -g "$TARGET_USER")"
 
-if [ ! -x target/release/liminad ] || [ ! -x target/release/limina ] \
+if [ ! -x target/release/limina-node ] || [ ! -x target/release/limina ] \
     || [ ! -x target/release/limina-bridge ] || [ ! -x target/release/limina-agent ] \
     || [ ! -x target/release/limina-helper ]; then
     CARGO="${CARGO:-$(command -v cargo 2>/dev/null || true)}"
     CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
-    "$CARGO" build --release -p liminad -p limina-cli -p limina-bridge -p limina-agent -p limina-helper
+    "$CARGO" build --release -p limina-node -p limina-cli -p limina-bridge -p limina-agent -p limina-helper
 fi
 
 sudo groupadd --system limina-helper 2>/dev/null || true
@@ -28,7 +28,7 @@ if ! id limina >/dev/null 2>&1; then
         --no-create-home --shell /usr/sbin/nologin limina
 fi
 
-sudo install -Dm755 target/release/liminad /usr/local/bin/liminad
+sudo install -Dm755 target/release/limina-node /usr/local/bin/liminad
 sudo install -Dm755 target/release/limina /usr/local/bin/limina
 sudo install -Dm755 target/release/limina-bridge /usr/local/bin/limina-bridge
 sudo install -Dm755 target/release/limina-agent /usr/local/bin/limina-agent
@@ -53,72 +53,17 @@ sudo rm -f /run/limina/helper.sock
 
 sudo install -d -m755 /etc/limina
 if [ ! -f /etc/limina/limina.env ]; then
-    ROLE="${LIMINA_ROLE:-}"
-    PEER="${LIMINA_PEER:-}"
-    SEAT="${LIMINA_SEAT:-}"
-    REMOTE_UNLOCK="${LIMINA_REMOTE_UNLOCK:-}"
-    REQUIRE_ARM="${LIMINA_REQUIRE_ARM:-}"
+    SEAT="${LIMINA_SEAT:-seat0}"
     if [ -t 0 ] && [ -z "${LIMINA_NONINTERACTIVE:-}" ]; then
-        if [ -z "$ROLE" ]; then
-            read -r -p "Role [controlling/controlled]: " ROLE
-        fi
-        case "$ROLE" in
-            controlling|controller)
-                ROLE=controlling
-                if [ -z "$PEER" ]; then
-                    read -r -p "Controlled address (host:7381): " PEER
-                fi
-                ;;
-            controlled|controlled)
-                ROLE=controlled
-                ;;
-            *)
-                echo "Unknown role '$ROLE'; leaving the template for manual editing." >&2
-                ROLE=""
-                ;;
-        esac
-        if [ -n "$ROLE" ] && [ -z "$SEAT" ]; then
-            SEAT_FROM_LOGIND="$(loginctl show-session "${XDG_SESSION_ID:-}" -p Seat --value 2>/dev/null || true)"
-            SEAT="${SEAT_FROM_LOGIND:-seat0}"
-            read -r -p "logind seat [$SEAT]: " SEAT_INPUT
-            SEAT="${SEAT_INPUT:-$SEAT}"
-        fi
-        if [ -n "$ROLE" ] && [ -z "$REMOTE_UNLOCK" ]; then
-            read -r -p "Allow remote unlock? [y/N]: " REMOTE_UNLOCK
-        fi
-        if [ "$ROLE" = controlled ] && [ -z "$REQUIRE_ARM" ]; then
-            read -r -p "Require local arm before remote focus? [y/N]: " REQUIRE_ARM
-        fi
+        read -r -p "logind seat [$SEAT]: " SEAT_INPUT
+        SEAT="${SEAT_INPUT:-$SEAT}"
     fi
-    if [ "$ROLE" = controlling ] && [ -z "$PEER" ]; then
-        ROLE=""
-    fi
-    if [ -n "$ROLE" ]; then
-        ARGS="--role $ROLE"
-        if [ "$ROLE" = controlling ]; then
-            ARGS="$ARGS --connect $PEER"
-        else
-            ARGS="$ARGS --listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382"
-        fi
-        case "$REMOTE_UNLOCK" in
-            y|Y|yes|YES|1|true) ARGS="$ARGS --allow-remote-unlock" ;;
-        esac
-        if [ "$ROLE" = controlled ]; then
-            case "$REQUIRE_ARM" in
-                y|Y|yes|YES|1|true) ARGS="$ARGS --require-arm" ;;
-            esac
-        fi
-        {
-            echo "LIMINA_TARGET_UID=$TARGET_UID"
-            echo "LIMINA_SEAT=${SEAT:-seat0}"
-            echo "LIMINAD_ARGS=$ARGS"
-        } | sudo tee /etc/limina/limina.env >/dev/null
-        echo "Wrote /etc/limina/limina.env for role $ROLE."
-    else
-        sudo install -m644 packaging/systemd/limina.env.example /etc/limina/limina.env
-        sudo sed -i "s/^LIMINA_TARGET_UID=.*/LIMINA_TARGET_UID=$TARGET_UID/" /etc/limina/limina.env
-        echo "Edit /etc/limina/limina.env (role, peer address, remote unlock) before pairing."
-    fi
+    {
+        echo "LIMINA_TARGET_UID=$TARGET_UID"
+        echo "LIMINA_SEAT=$SEAT"
+        echo "LIMINAD_ARGS=--listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382 --discovery"
+    } | sudo tee /etc/limina/limina.env >/dev/null
+    echo "Wrote /etc/limina/limina.env for symmetric node $TARGET_USER."
 fi
 if ! grep -q '^LIMINA_TARGET_UID=' /etc/limina/limina.env; then
     echo "LIMINA_TARGET_UID=$TARGET_UID" | sudo tee -a /etc/limina/limina.env >/dev/null

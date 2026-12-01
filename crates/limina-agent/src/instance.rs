@@ -19,7 +19,25 @@ pub enum Instance {
 }
 
 fn socket_path() -> Option<PathBuf> {
-    env::var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join("limina-agent.sock"))
+    let runtime = env::var_os("XDG_RUNTIME_DIR")?;
+    // Keep separate sessions independent: a test/agent on another display
+    // must never swallow the Show request from the real desktop session.
+    let session = env::var("XDG_SESSION_ID")
+        .ok()
+        .or_else(|| env::var("WAYLAND_DISPLAY").ok())
+        .or_else(|| env::var("DISPLAY").ok())
+        .unwrap_or_else(|| "default".to_owned());
+    let tag: String = session
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Some(PathBuf::from(runtime).join(format!("limina-agent-{tag}.sock")))
 }
 
 pub fn claim() -> Instance {
