@@ -288,12 +288,12 @@ pub async fn worker(
                 let Some(action) = action else { break; };
                 match action {
                     Action::Show => {
-                        refresh(&socket, &model).await;
                         if let Ok(mut model) = model.lock() {
                             model.visible = true;
                             model.view = View::Status;
                             model.error = None;
                         }
+                        refresh(&socket, &model).await;
                     }
                     Action::Hide => {
                         if !model.lock().map(|model| model.tray_available).unwrap_or(false) {
