@@ -181,9 +181,7 @@ impl SessionState {
         let previous = self.lock;
         self.lock = lock;
         if matches!(self.role, Role::Controlled) {
-            let remote_unlock_ok = self.remote_unlock
-                && matches!(lock, LockState::Locked)
-                && matches!(previous, LockState::Locked);
+            let remote_unlock_ok = self.remote_unlock && matches!(lock, LockState::Locked);
             if matches!(self.mode, Mode::Receiving)
                 && !matches!(lock, LockState::Unlocked)
                 && !remote_unlock_ok
@@ -525,17 +523,15 @@ mod tests {
     }
 
     #[test]
-    fn locking_during_remote_control_preempts_it() {
+    fn locking_during_remote_control_keeps_receiving_when_armed() {
         let mut state = SessionState::new(Role::Controlled);
         state.observe_lock(LockState::Unlocked);
         state.set_remote_unlock(true);
         state.enable().expect("enable");
         state.accept_focus(peer(), 1, 1).expect("accept");
-        assert_eq!(
-            state.observe_lock(LockState::Locked),
-            Transition::LeftReceiving(LeaveReason::Locked)
-        );
-        assert_eq!(state.mode(), Mode::Disarmed);
+        assert_eq!(state.observe_lock(LockState::Locked), Transition::Unchanged);
+        assert!(state.can_inject());
+        assert_eq!(state.mode(), Mode::Receiving);
     }
 
     #[test]
