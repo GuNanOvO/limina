@@ -13,6 +13,7 @@ path = "src/main.rs"
 clap.workspace = true
 limina-config = { path = "../limina-config" }
 limina-ipc = { path = "../limina-ipc" }
+limina-proto = { path = "../limina-proto" }
 limina-discovery = { path = "../limina-discovery" }
 limina-pair = { path = "../limina-pair" }
 serde_json.workspace = true

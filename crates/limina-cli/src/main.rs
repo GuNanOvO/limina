@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use limina_config::{Identity, Paths, PeerRecord, PeerStore};
 use limina_ipc::{Command, Reply, Status};
 use limina_pair::{PairTransportError, PairingCode, pair_controller};
+use limina_proto::{LayoutAnnounce, LayoutEdge, OutputAnnounce, PeerId, Side};
 use tokio::net::TcpStream;
 
 /// Limina control CLI.
@@ -49,6 +50,14 @@ enum CommandLine {
         /// Name to store for this peer.
         #[arg(long, default_value = "paired")]
         name: String,
+    },
+    /// Replace the N-machine layout graph.
+    Layout {
+        #[arg(long, default_value_t = 1)]
+        revision: u64,
+        /// Edge as FROM:SIDE:PEER_HEX:TO, repeatable.
+        #[arg(long = "edge", value_name = "FROM:SIDE:PEER:TO")]
+        edge: Vec<String>,
     },
     /// Discover Limina peers on the local LAN.
     Discover {
@@ -106,6 +115,37 @@ async fn main() -> ExitCode {
             }
         };
     }
+    if let CommandLine::Layout { revision, edge } = &cli.command {
+        let command = match layout_command(*revision, edge) {
+            Ok(command) => command,
+            Err(err) => {
+                eprintln!("limina: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let Some(socket) = cli
+            .control_socket
+            .clone()
+            .or_else(limina_ipc::default_control_socket)
+        else {
+            eprintln!("limina: no control socket configured");
+            return ExitCode::FAILURE;
+        };
+        return match send(&socket, &command) {
+            Ok(reply) => {
+                print_reply(&reply);
+                if reply.ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("limina: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let socket = match cli.control_socket {
         Some(socket) => socket,
         None => match limina_ipc::default_control_socket() {
@@ -135,7 +175,9 @@ async fn main() -> ExitCode {
             code,
             name,
         } => return pair(&connect, &code, &name).await,
-        CommandLine::Discover { .. } => unreachable!("discover handled before control socket"),
+        CommandLine::Discover { .. } | CommandLine::Layout { .. } => {
+            unreachable!("handled before control socket")
+        }
     };
     match send(&socket, &command) {
         Ok(reply) => {
@@ -151,6 +193,61 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn layout_command(revision: u64, raw_edges: &[String]) -> Result<Command, String> {
+    let mut edges = Vec::with_capacity(raw_edges.len());
+    for raw in raw_edges {
+        let mut fields = raw.split(':');
+        let from = fields
+            .next()
+            .ok_or("layout edge missing from-output")?
+            .parse::<u16>()
+            .map_err(|_| "invalid from-output")?;
+        let side = match fields.next().ok_or("layout edge missing side")? {
+            "left" | "Left" => Side::Left,
+            "right" | "Right" => Side::Right,
+            "top" | "Top" => Side::Top,
+            "bottom" | "Bottom" => Side::Bottom,
+            other => return Err(format!("invalid side: {other}")),
+        };
+        let peer_hex = fields.next().ok_or("layout edge missing peer")?;
+        if peer_hex.len() != 32 {
+            return Err("peer id must be 32 hex characters".to_owned());
+        }
+        let mut peer = [0u8; 16];
+        for (index, slot) in peer.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&peer_hex[index * 2..index * 2 + 2], 16)
+                .map_err(|_| "invalid peer id")?;
+        }
+        let to = fields
+            .next()
+            .ok_or("layout edge missing to-output")?
+            .parse::<u16>()
+            .map_err(|_| "invalid to-output")?;
+        if fields.next().is_some() {
+            return Err("too many layout edge fields".to_owned());
+        }
+        edges.push(LayoutEdge {
+            from_output: from,
+            side,
+            to_peer: PeerId(peer),
+            to_output: to,
+        });
+    }
+    Ok(Command::Layout {
+        announce: LayoutAnnounce {
+            revision,
+            outputs: vec![OutputAnnounce {
+                id: 0,
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+                seat: "seat0".to_owned(),
+            }],
+            edges,
+        },
+    })
 }
 
 async fn discover_peers(timeout: u64) -> Result<(), limina_discovery::DiscoveryError> {

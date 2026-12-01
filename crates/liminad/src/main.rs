@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::future::Future;
@@ -12,7 +13,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use limina_config::{BootPermit, ConfigError, Identity, Paths, PeerRecord, PeerStore, boot_id};
@@ -22,7 +23,8 @@ use limina_ipc::{Command, PairingInfo, Reply, Status};
 use limina_net::read_frame;
 use limina_pair::{PairingCode, pair_controlled, pair_controller};
 use limina_proto::{
-    Bounds, Capabilities, DeviceClass, Hello, InputEvent, PROTOCOL_VERSION, PeerId, Role, Side,
+    Bounds, Capabilities, DeviceClass, Hello, InputEvent, Message, PROTOCOL_VERSION, PeerId, Role,
+    Side,
 };
 use limina_session::{Effect, InputSink, NoInput, Session};
 use limina_tls::{
@@ -104,6 +106,9 @@ struct Args {
     /// Controlled side: require an explicit local arm before remote focus.
     #[arg(long)]
     require_arm: bool,
+    /// Controller side: dial every pinned peer with a session endpoint.
+    #[arg(long)]
+    multi: bool,
     /// Generate a one-time code, accept one pairing, pin it, and exit.
     #[arg(long)]
     pair: bool,
@@ -393,9 +398,14 @@ impl PairingService {
         match handshake {
             Ok(Ok(paired)) => {
                 let name = name.unwrap_or("paired");
+                let session_port = paired.session_port;
+                let host = address
+                    .rsplit_once(':')
+                    .map(|(host, _)| host)
+                    .unwrap_or(address);
                 let record =
                     PeerRecord::new_with_cert(paired.peer_id, name, None, Some(paired.cert))
-                        .and_then(|record| record.with_address(address.to_owned()));
+                        .and_then(|record| record.with_address(format!("{host}:{session_port}")));
                 match record {
                     Ok(record) => {
                         let mut store = self.store.lock().expect("peer store mutex");
@@ -625,6 +635,22 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut pre_watchdog = tokio::time::interval(Duration::from_secs(5));
     pre_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    if args.role == RoleArg::Controlling && args.multi {
+        return run_multi_controller(
+            args,
+            identity,
+            store,
+            status,
+            event_rx,
+            uid,
+            boot,
+            enabled,
+            initial_lock,
+            layout,
+        )
+        .await;
+    }
 
     let (stream, stream_fingerprint) = match args.role {
         RoleArg::Controlling => {
@@ -857,6 +883,516 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         args.helper_socket.clone(),
     )
     .await?;
+    Ok(())
+}
+
+struct MultiLink {
+    session: Session<ReadHalf<PeerStream>, WriteHalf<PeerStream>, Sink>,
+    last_seen: Instant,
+}
+
+enum ControllerCapture {
+    Helper(HelperClient),
+    Direct(Capture),
+}
+
+impl ControllerCapture {
+    async fn stop(&mut self) {
+        match self {
+            Self::Helper(helper) => {
+                let _ = helper.release().await;
+            }
+            Self::Direct(capture) => capture.stop(),
+        }
+    }
+}
+
+async fn start_controller_capture(
+    args: &Args,
+) -> Result<Option<(ControllerCapture, mpsc::Receiver<InputEvent>)>, Box<dyn std::error::Error>> {
+    if args.dry_run_input {
+        return Ok(None);
+    }
+    if let Some(path) = args.helper_socket.as_ref() {
+        let mut helper = HelperClient::connect(path).await?;
+        helper.grab().await?;
+        let events = helper
+            .take_events()
+            .ok_or("helper event stream unavailable")?;
+        return Ok(Some((ControllerCapture::Helper(helper), events)));
+    }
+    let devices = tokio::task::spawn_blocking(discover).await??;
+    if devices.is_empty() {
+        return Err("no keyboard or pointer devices found".into());
+    }
+    let mut capture = Capture::start(&devices).await?;
+    let events = capture
+        .take_events()
+        .ok_or("capture event stream unavailable")?;
+    Ok(Some((ControllerCapture::Direct(capture), events)))
+}
+
+async fn connect_multi_peer(
+    args: &Args,
+    identity: &Identity,
+    record: &PeerRecord,
+) -> Result<MultiLink, Box<dyn std::error::Error>> {
+    let address_text = record
+        .address
+        .as_deref()
+        .ok_or("peer has no session address")?;
+    let address: std::net::SocketAddr = address_text.parse()?;
+    let pin = record
+        .cert
+        .as_deref()
+        .map(fingerprint)
+        .ok_or("peer has no pinned certificate")?;
+    let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(address)).await??;
+    let config = client_config(identity.tls(), pin)?;
+    let tls =
+        tokio::time::timeout(Duration::from_secs(5), connect(tcp, Arc::new(config))).await??;
+    let actual = client_peer_fingerprint(&tls)?;
+    if actual != pin {
+        return Err("peer certificate changed".into());
+    }
+    let capabilities = if args.allow_remote_unlock {
+        Capabilities::EDGE_SWITCH.union(Capabilities::REMOTE_UNLOCK)
+    } else {
+        Capabilities::EDGE_SWITCH
+    };
+    let hello = make_hello(Role::Controlling, identity, capabilities)?;
+    let session = tokio::time::timeout(
+        Duration::from_secs(5),
+        Session::controller_with_sink(PeerStream::Client(tls), hello, Sink::Dry(NoInput)),
+    )
+    .await??;
+    Ok(MultiLink {
+        session,
+        last_seen: Instant::now(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_add_multi_link(
+    record: &PeerRecord,
+    links: &mut HashMap<PeerId, MultiLink>,
+    retry: &mut HashSet<PeerId>,
+    inbound_tx: &mpsc::Sender<(PeerId, Message)>,
+    args: &Args,
+    identity: &Identity,
+    initial_lock: limina_core::LockState,
+    enabled: bool,
+) -> bool {
+    let peer = record.peer_id;
+    match connect_multi_peer(args, identity, record).await {
+        Ok(mut link) => {
+            if let Some(mut reader) = link.session.take_reader() {
+                let tx = inbound_tx.clone();
+                tokio::spawn(async move {
+                    loop {
+                        match read_frame(&mut reader).await {
+                            Ok(message) => {
+                                if tx.send((peer, message)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::info!(%err, peer = %hex(&peer.0), "multi peer reader stopped");
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            if let Err(err) = link.session.observe_lock(initial_lock).await {
+                tracing::warn!(%err, "multi peer lock seed failed");
+            }
+            if enabled && initial_lock == limina_core::LockState::Unlocked {
+                if let Err(err) = link.session.enable() {
+                    tracing::warn!(%err, "multi peer enable failed");
+                }
+            }
+            links.insert(peer, link);
+            retry.remove(&peer);
+            true
+        }
+        Err(err) => {
+            tracing::warn!(%err, peer = %hex(&peer.0), "multi peer connect failed");
+            retry.insert(peer);
+            false
+        }
+    }
+}
+
+fn refresh_multi_status(
+    status: &Arc<Mutex<Status>>,
+    links: &HashMap<PeerId, MultiLink>,
+    owner: Option<PeerId>,
+    enabled: bool,
+    layout: &limina_layout::Layout,
+) {
+    if let Ok(mut status) = status.lock() {
+        status.connected = !links.is_empty();
+        status.enabled = enabled;
+        status.layout_revision = Some(layout.revision());
+        if let Some(owner) = owner.and_then(|peer| links.get(&peer)) {
+            status.mode = format!("{:?}", owner.session.state().mode());
+            status.lock = format!("{:?}", owner.session.state().lock());
+            status.peer = Some(hex(&owner.session.peer().0));
+            status.epoch = owner.session.state().epoch();
+            status.armed = owner.session.is_armed();
+            status.arm_required = owner.session.requires_arm();
+        } else {
+            status.mode = if links.is_empty() {
+                "Waiting"
+            } else {
+                "Disarmed"
+            }
+            .to_owned();
+            status.peer = None;
+            status.epoch = 0;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_multi_controller(
+    args: Args,
+    identity: Arc<Identity>,
+    store: Arc<Mutex<PeerStore>>,
+    status: Arc<Mutex<Status>>,
+    mut events: mpsc::Receiver<Event>,
+    uid: u32,
+    _boot: String,
+    mut enabled: bool,
+    initial_lock: limina_core::LockState,
+    layout: Arc<Mutex<limina_layout::Layout>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let target_records: HashMap<PeerId, PeerRecord> = store
+        .lock()
+        .expect("peer store mutex")
+        .targets()
+        .cloned()
+        .map(|record| (record.peer_id, record))
+        .collect();
+    if target_records.is_empty() {
+        return Err("--multi needs at least one pinned peer with a session address".into());
+    }
+    let (inbound_tx, mut inbound) = mpsc::channel(CONTROL_CHANNEL);
+    let mut links: HashMap<PeerId, MultiLink> = HashMap::new();
+    let mut retry: HashSet<PeerId> = HashSet::new();
+    for record in target_records.values() {
+        let _ = try_add_multi_link(
+            record,
+            &mut links,
+            &mut retry,
+            &inbound_tx,
+            &args,
+            &identity,
+            initial_lock,
+            enabled,
+        )
+        .await;
+    }
+    let (lock_tx, mut lock_rx) = mpsc::channel(4);
+    let lock_task = if args.assume_unlocked {
+        None
+    } else {
+        let seat = args.seat.clone();
+        Some(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(750));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if lock_tx.send(query_lock(uid, &seat).await).await.is_err() {
+                    break;
+                }
+            }
+        }))
+    };
+
+    let mut owner: Option<PeerId> = None;
+    let mut pending: Option<(PeerId, Instant)> = None;
+    let mut capture: Option<ControllerCapture> = None;
+    let mut input_events: Option<mpsc::Receiver<InputEvent>> = None;
+    let mut input_pending: Vec<InputEvent> = Vec::new();
+    let mut heartbeat_tick = tokio::time::interval(Duration::from_millis(500));
+    heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut retry_tick = tokio::time::interval(Duration::from_secs(2));
+    retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut watchdog_tick = tokio::time::interval(Duration::from_secs(5));
+    watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    refresh_multi_status(
+        &status,
+        &links,
+        owner,
+        enabled,
+        &layout.lock().expect("layout mutex"),
+    );
+
+    loop {
+        let input_future = async {
+            match input_events.as_mut() {
+                Some(events) => events.recv().await,
+                None => std::future::pending::<Option<InputEvent>>().await,
+            }
+        };
+        tokio::select! {
+            message = inbound.recv() => {
+                let Some((peer, message)) = message else { break; };
+                let Some(link) = links.get_mut(&peer) else { continue; };
+                link.last_seen = Instant::now();
+                let grant = if let Message::FocusGranted(grant) = &message {
+                    Some((grant.epoch, grant.applied_seq))
+                } else { None };
+                match link.session.handle(message).await {
+                    Ok(effects) => {
+                        log_effects(&effects);
+                        for effect in &effects {
+                            match effect {
+                                Effect::EnterHeld => {
+                                    let expected = grant.is_some_and(|(_, seq)| {
+                                        pending.is_some_and(|(target, _)| target == peer)
+                                            && link.session.state().epoch() > 0
+                                            && seq > 0
+                                    });
+                                    if expected {
+                                        owner = Some(peer);
+                                        pending = None;
+                                        match start_controller_capture(&args).await {
+                                            Ok(Some((new_capture, events))) => {
+                                                capture = Some(new_capture);
+                                                input_events = Some(events);
+                                            }
+                                            Ok(None) => {}
+                                            Err(err) => {
+                                                tracing::warn!(%err, "multi capture start failed");
+                                                let _ = link.session.release(limina_core::LeaveReason::LinkLost).await;
+                                                owner = None;
+                                            }
+                                        }
+                                        tracing::info!(peer = %hex(&peer.0), "multi owner acquired");
+                                    } else {
+                                        tracing::warn!(peer = %hex(&peer.0), "unexpected multi grant");
+                                        let _ = link.session.release(limina_core::LeaveReason::LinkLost).await;
+                                    }
+                                }
+                                Effect::LeftHeld(_) | Effect::HandoffCancelled | Effect::SafeLocal(_) | Effect::Disarmed => {
+                                    if owner == Some(peer) {
+                                        if let Some(mut cap) = capture.take() {
+                                            cap.stop().await;
+                                        }
+                                        input_events = None;
+                                        input_pending.clear();
+                                        owner = None;
+                                    }
+                                    if pending.is_some_and(|(target, _)| target == peer) {
+                                        pending = None;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        refresh_multi_status(&status, &links, owner, enabled, &layout.lock().expect("layout mutex"));
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, peer = %hex(&peer.0), "multi peer message failed");
+                        if let Some(mut cap) = capture.take() { cap.stop().await; }
+                        input_events = None;
+                        input_pending.clear();
+                        if owner == Some(peer) { owner = None; }
+                        if pending.is_some_and(|(target, _)| target == peer) { pending = None; }
+                        links.remove(&peer);
+                        retry.insert(peer);
+                        refresh_multi_status(&status, &links, owner, enabled, &layout.lock().expect("layout mutex"));
+                    }
+                }
+            }
+            event = events.recv() => {
+                let Some(event) = event else { break; };
+                match event {
+                    Event::Enable(reply) => {
+                        enabled = true;
+                        for link in links.values_mut() {
+                            if let Err(err) = link.session.enable() {
+                                tracing::warn!(%err, "multi enable failed");
+                            }
+                        }
+                        let _ = reply.send(Reply::ok("enabled", None));
+                    }
+                    Event::Disable(reply) => {
+                        if let Some(mut cap) = capture.take() { cap.stop().await; }
+                        input_events = None;
+                        input_pending.clear();
+                        owner = None;
+                        pending = None;
+                        for link in links.values_mut() { let _ = link.session.disable().await; }
+                        enabled = false;
+                        let _ = reply.send(Reply::ok("disabled", None));
+                    }
+                    Event::Edge { side, along, reply } => {
+                        if !enabled || pending.is_some() {
+                            let _ = reply.send(Reply::error("focus busy or disabled"));
+                            continue;
+                        }
+                        // A local edge while another peer owns the slot is a
+                        // switch: release the old owner before granting the new one.
+                        if let Some(previous) = owner.take() {
+                            if let Some(mut cap) = capture.take() {
+                                cap.stop().await;
+                            }
+                            input_events = None;
+                            input_pending.clear();
+                            if let Some(link) = links.get_mut(&previous) {
+                                let _ = link
+                                    .session
+                                    .release(limina_core::LeaveReason::UserRelease)
+                                    .await;
+                            }
+                        }
+                        let target = {
+                            let graph = layout.lock().expect("layout mutex");
+                            graph.resolve(0, side).map(|(peer, _)| peer).or_else(|| {
+                                if links.len() == 1 {
+                                    links.keys().next().copied()
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+                        let Some(target) = target else {
+                            let _ = reply.send(Reply::error("no layout target for edge"));
+                            continue;
+                        };
+                        let Some(link) = links.get_mut(&target) else {
+                            let _ = reply.send(Reply::error("layout target is not connected"));
+                            continue;
+                        };
+                        match link.session.on_edge(side, along).await {
+                            Ok(_) => {
+                                let seq = link.session.state().pending_seq().unwrap_or(0);
+                                pending = Some((target, Instant::now() + Duration::from_secs(2)));
+                                tracing::info!(peer = %hex(&target.0), seq, "multi handoff started");
+                                let _ = reply.send(Reply::ok("edge accepted", None));
+                            }
+                            Err(err) => { let _ = reply.send(Reply::error(format!("edge rejected: {err}"))); }
+                        }
+                    }
+                    Event::Arm(reply) => { let _ = reply.send(Reply::error("controller cannot arm")); }
+                }
+                refresh_multi_status(&status, &links, owner, enabled, &layout.lock().expect("layout mutex"));
+            }
+            lock = async {
+                match lock_rx.recv().await {
+                    Some(lock) => lock,
+                    None => std::future::pending::<limina_core::LockState>().await,
+                }
+            } => {
+                for link in links.values_mut() {
+                    if let Ok(effects) = link.session.observe_lock(lock).await {
+                        log_effects(&effects);
+                    }
+                }
+                if !matches!(lock, limina_core::LockState::Unlocked) && owner.is_some() {
+                    if let Some(mut cap) = capture.take() { cap.stop().await; }
+                    input_events = None;
+                    input_pending.clear();
+                    owner = None;
+                }
+                refresh_multi_status(&status, &links, owner, enabled, &layout.lock().expect("layout mutex"));
+            }
+            event = input_future => {
+                let Some(event) = event else {
+                    if let Some(mut cap) = capture.take() { cap.stop().await; }
+                    input_events = None;
+                    input_pending.clear();
+                    if let Some(owner_peer) = owner.take() {
+                        if let Some(link) = links.get_mut(&owner_peer) {
+                            let _ = link.session.release(limina_core::LeaveReason::LinkLost).await;
+                        }
+                    }
+                    continue;
+                };
+                input_pending.push(event);
+                if !input_pending.last().is_some_and(|event| event.kind == limina_input::EV_SYN && event.code == limina_input::SYN_REPORT) {
+                    continue;
+                }
+                let batch_events = std::mem::take(&mut input_pending);
+                let Some(owner_peer) = owner else { continue; };
+                let Some(link) = links.get_mut(&owner_peer) else { owner = None; continue; };
+                if let Some(batch) = link.session.input_batch(batch_events) {
+                    if let Err(err) = link.session.send_input(batch).await {
+                        tracing::warn!(%err, "multi input send failed");
+                        if let Some(mut cap) = capture.take() { cap.stop().await; }
+                        input_events = None;
+                        owner = None;
+                        let _ = link.session.release(limina_core::LeaveReason::LinkLost).await;
+                    }
+                }
+            }
+            _ = retry_tick.tick(), if !retry.is_empty() => {
+                let pending_retry: Vec<PeerId> = retry.iter().copied().collect();
+                for peer in pending_retry {
+                    if let Some(record) = target_records.get(&peer) {
+                        let _ = try_add_multi_link(
+                            record,
+                            &mut links,
+                            &mut retry,
+                            &inbound_tx,
+                            &args,
+                            &identity,
+                            initial_lock,
+                            enabled,
+                        )
+                        .await;
+                    } else {
+                        retry.remove(&peer);
+                    }
+                }
+                refresh_multi_status(&status, &links, owner, enabled, &layout.lock().expect("layout mutex"));
+            }
+            _ = heartbeat_tick.tick() => {
+                let mut dead = Vec::new();
+                for (peer, link) in links.iter_mut() {
+                    if link.last_seen.elapsed() > Duration::from_secs(2) {
+                        dead.push(*peer);
+                        continue;
+                    }
+                    if let Err(err) = link.session.send_heartbeat().await {
+                        tracing::warn!(%err, "multi heartbeat failed");
+                        dead.push(*peer);
+                    }
+                }
+                for peer in dead {
+                    if owner == Some(peer) {
+                        if let Some(mut cap) = capture.take() { cap.stop().await; }
+                        input_events = None;
+                        input_pending.clear();
+                        owner = None;
+                    }
+                    if pending.is_some_and(|(target, _)| target == peer) { pending = None; }
+                    links.remove(&peer);
+                    retry.insert(peer);
+                }
+                if let Some((peer, deadline)) = pending {
+                    if Instant::now() >= deadline {
+                        if let Some(link) = links.get_mut(&peer) {
+                            let _ = link.session.release(limina_core::LeaveReason::LinkLost).await;
+                        }
+                        pending = None;
+                    }
+                }
+                refresh_multi_status(&status, &links, owner, enabled, &layout.lock().expect("layout mutex"));
+            }
+            _ = watchdog_tick.tick() => { let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]); }
+        }
+    }
+    if let Some(mut cap) = capture.take() {
+        cap.stop().await;
+    }
+    if let Some(task) = lock_task {
+        task.abort();
+    }
     Ok(())
 }
 

@@ -1690,6 +1690,7 @@ dependencies = [
  "limina-discovery",
  "limina-ipc",
  "limina-pair",
+ "limina-proto",
  "serde_json",
  "tokio",
 ]

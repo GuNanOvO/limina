@@ -80,7 +80,18 @@ limina status
 limina discover       # if the daemon runs with --discovery
 ```
 
-If multiple peers are pinned, pass `--peer-id <32-hex>` to the controller.
+If multiple peers are pinned, pass `--peer-id <32-hex>` to the controller for the
+single-link mode. For N links, add `--multi` to the controller's
+`LIMINAD_ARGS`, configure edges with:
+
+```bash
+limina layout --revision 1 \
+  --edge 0:right:<peer-hex>:0 \
+  --edge 0:left:<other-peer-hex>:0
+```
+
+The daemon dials every pinned peer that has a session address and permits only
+one Held owner at a time. `--multi` mode is still experimental.
 
 ## Installation
 
