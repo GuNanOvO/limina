@@ -39,6 +39,7 @@ sudo install -Dm644 packaging/udev/70-limina.rules /etc/udev/rules.d/70-limina.r
 sudo install -Dm644 packaging/systemd/limina-helper.service /etc/systemd/system/limina-helper.service
 sudo install -Dm644 packaging/systemd/limina-system.service /etc/systemd/system/limina-system.service
 sudo install -Dm644 packaging/tmpfiles/limina.conf /etc/tmpfiles.d/limina.conf
+sudo install -Dm644 packaging/autostart/limina.desktop /etc/xdg/autostart/limina.desktop
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/limina.conf || true
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=input --action=change

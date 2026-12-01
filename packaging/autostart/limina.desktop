@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Limina
+Comment=Start the Limina tray and edge bridge
+Exec=/usr/bin/systemctl --user start limina-agent.service limina-bridge.service
+Terminal=false
+NoDisplay=true
+OnlyShowIn=KDE;
+X-KDE-autostart-after=panel

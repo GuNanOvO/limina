@@ -111,10 +111,12 @@ user and groups, installs root-owned `/etc/limina/limina.env`, the system
 daemon/helper units, the udev rules, and the per-user agent/bridge units.
 
 For Debian/Ubuntu, `packaging/deb/build.sh` builds an installable `.deb`, and
-`packaging/deb/make-repo.sh` creates a local file:// APT repository. After
-installation run `sudo limina-setup` for the role/peer/seat wizard; the unit
-chowns the control socket to the desktop UID, so no group re-login is needed.
-The tray's **Setup** and **Layout** pages expose the same choices after install.
+`packaging/deb/make-repo.sh` creates a local file:// APT repository. A KDE
+autostart entry starts the tray and bridge at graphical login, even before the
+daemon is configured, so the tray's **Setup** page can choose the role and
+address from the GUI. The unit chowns the control socket to the desktop UID;
+no group re-login is needed. `sudo limina-setup` remains available as a CLI
+fallback and the **Layout** page configures screen placement afterwards.
 
 For a two-machine test, set `LIMINA_TARGET_UID` to each desktop user's UID and
 choose one role in `/etc/limina/limina.env`; TLS is required unless an

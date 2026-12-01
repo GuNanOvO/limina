@@ -4,7 +4,7 @@
 
 use limina_proto::{LayoutAnnounce, Side};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Resolve the daemon control socket. A root-owned system daemon uses
 /// `/run/limina/control.sock`; a per-user development daemon falls back to
@@ -14,7 +14,12 @@ pub fn default_control_socket() -> Option<PathBuf> {
         return Some(PathBuf::from(path));
     }
     let system = PathBuf::from("/run/limina/control.sock");
-    if system.exists() {
+    // The packaged system unit may not have created its socket yet (for
+    // example the tray autostarts before the first-run setup). Prefer the
+    // system path whenever the packaged unit is installed, otherwise a
+    // graphical bootstrap would get stuck on the per-user development path.
+    let system_unit = Path::new("/etc/systemd/system/limina-system.service");
+    if system.exists() || system_unit.exists() {
         return Some(system);
     }
     std::env::var_os("XDG_RUNTIME_DIR")

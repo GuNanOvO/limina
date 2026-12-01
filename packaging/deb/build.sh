@@ -14,6 +14,7 @@ mkdir -p "$STAGE/DEBIAN" \
   "$STAGE/usr/local/sbin" \
   "$STAGE/etc/systemd/system" \
   "$STAGE/usr/lib/systemd/user" \
+  "$STAGE/etc/xdg/autostart" \
   "$STAGE/etc/udev/rules.d" \
   "$STAGE/etc/tmpfiles.d" \
   "$STAGE/usr/share/doc/limina" \
@@ -29,6 +30,7 @@ install -m644 packaging/systemd/limina-helper.service "$STAGE/etc/systemd/system
 install -m644 packaging/systemd/limina-system.service "$STAGE/etc/systemd/system/limina-system.service"
 install -m644 packaging/systemd/limina-agent.service "$STAGE/usr/lib/systemd/user/limina-agent.service"
 install -m644 packaging/systemd/limina-bridge.service "$STAGE/usr/lib/systemd/user/limina-bridge.service"
+install -m644 packaging/autostart/limina.desktop "$STAGE/etc/xdg/autostart/limina.desktop"
 install -m644 packaging/udev/70-limina.rules "$STAGE/etc/udev/rules.d/70-limina.rules"
 install -m644 packaging/tmpfiles/limina.conf "$STAGE/etc/tmpfiles.d/limina.conf"
 install -m644 README.md "$STAGE/usr/share/doc/limina/README.md"
