@@ -1661,6 +1661,7 @@ dependencies = [
  "clap",
  "eframe",
  "ksni",
+ "limina-discovery",
  "limina-ipc",
  "serde_json",
  "tokio",
@@ -1676,6 +1677,7 @@ dependencies = [
  "limina-ipc",
  "serde_json",
  "tokio",
+ "x11rb",
  "zbus",
 ]
 

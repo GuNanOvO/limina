@@ -26,6 +26,8 @@ pub struct Model {
     pub code: String,
     pub tray_available: bool,
     pub last_pairing_result: Option<String>,
+    pub discovered: Vec<limina_discovery::Discovered>,
+    pub discovery_busy: bool,
 }
 
 impl Default for Model {
@@ -42,6 +44,8 @@ impl Default for Model {
             code: String::new(),
             tray_available: false,
             last_pairing_result: None,
+            discovered: Vec::new(),
+            discovery_busy: false,
         }
     }
 }
@@ -68,6 +72,7 @@ pub enum Action {
     Enable,
     Disable,
     Arm,
+    Discover,
     Release,
     Cancel,
     Submit { address: String, code: String },
@@ -287,6 +292,31 @@ pub async fn worker(
                         set_visible(&model, false);
                     }
                     Action::Pair => show_pair(&socket, &model).await,
+                    Action::Discover => {
+                        if let Ok(mut model) = model.lock() {
+                            model.discovery_busy = true;
+                            model.error = None;
+                        }
+                        match limina_discovery::discover(
+                            Duration::from_secs(2),
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(peers) => {
+                                if let Ok(mut model) = model.lock() {
+                                    model.discovered = peers;
+                                    model.discovery_busy = false;
+                                }
+                            }
+                            Err(err) => {
+                                if let Ok(mut model) = model.lock() {
+                                    model.discovery_busy = false;
+                                    model.error = Some(format!("discovery failed: {err}"));
+                                }
+                            }
+                        }
+                    }
                     Action::Enable => match control(&socket, &Command::Enable).await {
                         Ok(reply) => apply_reply(&model, reply),
                         Err(err) => set_error(&model, err),

@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use serde_json::json;
@@ -21,6 +22,12 @@ struct Args {
     /// Session-bus service name.
     #[arg(long, default_value = "org.limina.Bridge")]
     bus_name: String,
+    /// Use X11 pointer polling instead of the KWin D-Bus script.
+    #[arg(long)]
+    x11: bool,
+    /// X11 edge repeat interval in milliseconds.
+    #[arg(long, default_value_t = 40)]
+    edge_repeat_ms: u64,
 }
 
 #[derive(Clone)]
@@ -95,6 +102,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(socket) => socket,
         None => limina_ipc::default_control_socket().ok_or("no control socket configured")?,
     };
+    let x11 = args.x11
+        || std::env::var("XDG_SESSION_TYPE")
+            .map(|value| value == "x11")
+            .unwrap_or(false);
+    if x11 {
+        println!("limina-bridge: X11 polling -> {}", socket.display());
+        match tokio::task::spawn_blocking(move || {
+            run_x11(socket, Duration::from_millis(args.edge_repeat_ms.max(10)))
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err.to_string().into()),
+            Err(err) => return Err(err.into()),
+        }
+        return Ok(());
+    }
     let connection = zbus::connection::Builder::session()?
         .name(args.bus_name.as_str())?
         .serve_at(
@@ -115,4 +139,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     tokio::signal::ctrl_c().await?;
     Ok(())
+}
+
+fn run_x11(
+    socket: PathBuf,
+    repeat: Duration,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+
+    let (connection, screen_num) = x11rb::connect(None)?;
+    let root = connection.setup().roots[screen_num].root;
+    let mut last = Instant::now() - repeat;
+    loop {
+        let geometry = connection.get_geometry(root)?.reply()?;
+        let pointer = connection.query_pointer(root)?.reply()?;
+        if !pointer.same_screen {
+            std::thread::sleep(Duration::from_millis(16));
+            continue;
+        }
+        let x = pointer.root_x as i32;
+        let y = pointer.root_y as i32;
+        let width = geometry.width as i32;
+        let height = geometry.height as i32;
+        let side = if x <= 0 {
+            Some("left")
+        } else if x >= width - 1 {
+            Some("right")
+        } else if y <= 0 {
+            Some("top")
+        } else if y >= height - 1 {
+            Some("bottom")
+        } else {
+            None
+        };
+        if let Some(side) = side {
+            if last.elapsed() >= repeat {
+                last = Instant::now();
+                let payload = json!({
+                    "cmd": "edge",
+                    "side": side,
+                    "x": x,
+                    "y": y,
+                    "width": width,
+                    "height": height,
+                });
+                if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&socket) {
+                    use std::io::Write as _;
+                    let mut line = serde_json::to_vec(&payload)?;
+                    line.push(b'\n');
+                    let _ = stream.write_all(&line);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
 }

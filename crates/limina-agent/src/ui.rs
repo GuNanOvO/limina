@@ -257,6 +257,36 @@ impl AgentApp {
                     .color(MUTED),
             );
             ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!model.discovery_busy, egui::Button::new("Scan LAN"))
+                    .clicked()
+                {
+                    let _ = actions.send(crate::model::Action::Discover);
+                }
+                if model.discovery_busy {
+                    ui.spinner();
+                    ui.label(egui::RichText::new("searching…").size(12.0).color(MUTED));
+                }
+            });
+            if !model.discovered.is_empty() {
+                ui.add_space(6.0);
+                for peer in &model.discovered {
+                    let address = format!("{}:{}", peer.address.ip(), peer.announcement.port);
+                    if ui
+                        .button(format!(
+                            "{}  {}  {}",
+                            peer.announcement.name,
+                            format!("{:?}", peer.announcement.role),
+                            address
+                        ))
+                        .clicked()
+                    {
+                        model.address = address;
+                    }
+                }
+            }
+            ui.add_space(18.0);
             Self::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(egui::RichText::new("Address").size(11.0).color(MUTED));

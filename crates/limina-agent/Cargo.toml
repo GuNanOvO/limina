@@ -14,6 +14,7 @@ clap.workspace = true
 eframe.workspace = true
 ksni.workspace = true
 limina-ipc = { path = "../limina-ipc" }
+limina-discovery = { path = "../limina-discovery" }
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
