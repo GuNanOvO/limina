@@ -13,6 +13,7 @@ if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = root ]; then
 fi
 TARGET_UID="$(id -u "$TARGET_USER")"
 TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+TARGET_GROUP="$(id -gn "$TARGET_USER")"
 
 usermod -aG limina "$TARGET_USER"
 
@@ -66,10 +67,23 @@ systemctl restart limina-helper.service
 systemctl enable limina-system.service
 systemctl restart limina-system.service
 
+if [ -d /usr/share/limina/kwin/limina-edge ]; then
+    KWIN_DIR="$TARGET_HOME/.local/share/kwin/scripts/limina-edge"
+    install -d -o "$TARGET_USER" -g "$TARGET_GROUP" "$KWIN_DIR"
+    cp -r /usr/share/limina/kwin/limina-edge/. "$KWIN_DIR/"
+    chown -R "$TARGET_USER:$TARGET_GROUP" "$KWIN_DIR"
+    if command -v kwriteconfig6 >/dev/null 2>&1; then
+        sudo -u "$TARGET_USER" kwriteconfig6 --file kwinrc --group Plugins --key limina-edgeEnabled true || true
+    fi
+fi
+
 if [ -S "/run/user/$TARGET_UID/bus" ]; then
     USER_ENV=(XDG_RUNTIME_DIR="/run/user/$TARGET_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus")
     sudo -u "$TARGET_USER" env "${USER_ENV[@]}" systemctl --user daemon-reload || true
     sudo -u "$TARGET_USER" env "${USER_ENV[@]}" systemctl --user enable limina-agent limina-bridge || true
+    if command -v qdbus6 >/dev/null 2>&1; then
+        sudo -u "$TARGET_USER" env "${USER_ENV[@]}" qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure || true
+    fi
 fi
 
 cat <<MSG
@@ -78,4 +92,8 @@ Limina configured for $TARGET_USER ($ROLE).
 Log out and back in so the "limina" group applies, then:
   systemctl --user start limina-agent limina-bridge
   limina status
+
+On a controlled machine open the tray and press "Enable input" once per boot;
+pairing alone does not forward input. On the controller, pair through the tray
+and cross a screen edge (the KWin edge plugin is installed for $TARGET_USER).
 MSG

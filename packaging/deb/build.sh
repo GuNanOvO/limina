@@ -16,7 +16,8 @@ mkdir -p "$STAGE/DEBIAN" \
   "$STAGE/usr/lib/systemd/user" \
   "$STAGE/etc/udev/rules.d" \
   "$STAGE/etc/tmpfiles.d" \
-  "$STAGE/usr/share/doc/limina"
+  "$STAGE/usr/share/doc/limina" \
+  "$STAGE/usr/share/limina/kwin"
 
 install -m755 target/release/liminad "$STAGE/usr/local/bin/liminad"
 install -m755 target/release/limina "$STAGE/usr/local/bin/limina"
@@ -31,6 +32,7 @@ install -m644 packaging/systemd/limina-bridge.service "$STAGE/usr/lib/systemd/us
 install -m644 packaging/udev/70-limina.rules "$STAGE/etc/udev/rules.d/70-limina.rules"
 install -m644 packaging/tmpfiles/limina.conf "$STAGE/etc/tmpfiles.d/limina.conf"
 install -m644 README.md "$STAGE/usr/share/doc/limina/README.md"
+cp -r assets/kwin/limina "$STAGE/usr/share/limina/kwin/limina-edge"
 
 cat >"$STAGE/DEBIAN/control" <<CONTROL
 Package: limina
