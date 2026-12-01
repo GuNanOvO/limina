@@ -49,6 +49,8 @@ pub enum MeshMessage {
         side: Option<String>,
         #[serde(default)]
         along: u16,
+        #[serde(default)]
+        takeover: bool,
     },
     /// A node's chosen side for a peer, used to repair stale/mirrored layouts.
     Placement {

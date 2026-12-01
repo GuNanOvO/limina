@@ -516,6 +516,16 @@ fn takeover_generation(current: u64) -> u64 {
 }
 
 fn focus_message(focus: PeerId, generation: u64, side: Option<Side>, along: u16) -> MeshMessage {
+    focus_message_with(focus, generation, side, along, false)
+}
+
+fn focus_message_with(
+    focus: PeerId,
+    generation: u64,
+    side: Option<Side>,
+    along: u16,
+    takeover: bool,
+) -> MeshMessage {
     MeshMessage::Focus {
         owner: hex(&focus.0),
         generation,
@@ -526,6 +536,7 @@ fn focus_message(focus: PeerId, generation: u64, side: Option<Side>, along: u16)
             Side::Bottom => "bottom".to_owned(),
         }),
         along,
+        takeover,
     }
 }
 
@@ -1111,7 +1122,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         generation = takeover_generation(generation);
                         focus_guard_until = Some(Instant::now() + Duration::from_millis(300));
                         send_helper(&helper, HelperCommand::ReleaseAll).await;
-                        let message = focus_message(focus, generation, None, 0);
+                        let message = focus_message_with(focus, generation, None, 0, true);
                         mesh.broadcast(message).await;
                         set_focus(&status, focus, generation, local, &focus_generation_path);
                         let _ = reply.send(Reply::ok("focus claimed", None));
@@ -1194,7 +1205,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 send_helper(&helper, HelperCommand::Apply(InputBatch { epoch, seq, events })).await;
                             }
-                            MeshMessage::Focus { owner, generation: incoming, side, along } => {
+                            MeshMessage::Focus { owner, generation: incoming, side, along, takeover } => {
                                 let Some(owner) = parse_peer(&owner) else { continue; };
                                 let guarded = focus_guard_until
                                     .is_some_and(|until| Instant::now() < until);
@@ -1203,16 +1214,21 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 // can keep reporting a stale edge for a few
                                 // frames after losing focus; accepting those
                                 // claims causes a ping-pong loop.
-                                let stale_owner_claim = focus == local && owner != local;
+                                let stale_owner_claim =
+                                    focus == local && owner != local && !takeover;
                                 // A handoff from the peer that currently owns
                                 // focus is authoritative even when clock skew
                                 // makes its generation look older. Without
                                 // this, source and target can both believe they
                                 // are the owner and inputs stop crossing.
+                                // An explicit takeover bypasses both the
+                                // stale-owner and guard checks; it is how the
+                                // operator recovers when both sides disagree.
                                 let from_current_owner = peer == focus;
-                                let adopt = !guarded
+                                let adopt = (takeover || !guarded)
                                     && !stale_owner_claim
-                                    && (from_current_owner
+                                    && (takeover
+                                        || from_current_owner
                                         || incoming > generation
                                         || (incoming == generation
                                             && owner != focus

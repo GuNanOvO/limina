@@ -212,8 +212,8 @@ fn main() -> eframe::Result<()> {
         hardware_acceleration: eframe::HardwareAcceleration::Preferred,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Limina")
-            .with_inner_size([520.0, 600.0])
-            .with_min_inner_size([420.0, 420.0])
+            .with_inner_size([560.0, 710.0])
+            .with_min_inner_size([476.0, 520.0])
             .with_visible(initially_visible)
             .with_active(initially_visible),
         ..Default::default()
