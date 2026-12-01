@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
-VERSION="${VERSION:-0.2.9}"
+VERSION="${VERSION:-0.3.0}"
 ARCH="${ARCH:-amd64}"
 OUT="$ROOT/dist/deb"
 STAGE="$OUT/limina_${VERSION}_${ARCH}"
@@ -77,6 +77,23 @@ timeout 15 systemctl restart limina-helper.service >/dev/null 2>&1 || true
 systemctl enable limina-system.service >/dev/null 2>&1 || true
 udevadm control --reload-rules >/dev/null 2>&1 || true
 udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1 || true
+if [ -f /etc/limina/limina.env ]; then
+    TARGET_UID="$(sed -n 's/^LIMINA_TARGET_UID=//p' /etc/limina/limina.env | head -1)"
+    TARGET_USER="$(getent passwd "${TARGET_UID:-1000}" | cut -d: -f1)"
+    TARGET_HOME="$(getent passwd "${TARGET_UID:-1000}" | cut -d: -f6)"
+    TARGET_GROUP="$(id -gn "$TARGET_USER" 2>/dev/null || true)"
+    if [ -n "$TARGET_USER" ] && [ -n "$TARGET_HOME" ] && [ -d /usr/share/limina/kwin/limina-edge ]; then
+        install -d -o "$TARGET_USER" -g "$TARGET_GROUP" "$TARGET_HOME/.local/share/kwin/scripts/limina-edge"
+        cp -r /usr/share/limina/kwin/limina-edge/. "$TARGET_HOME/.local/share/kwin/scripts/limina-edge/"
+        chown -R "$TARGET_USER:$TARGET_GROUP" "$TARGET_HOME/.local/share/kwin/scripts/limina-edge"
+        if command -v kwriteconfig6 >/dev/null 2>&1; then
+            sudo -u "$TARGET_USER" kwriteconfig6 --file kwinrc --group Plugins --key limina-edgeEnabled true || true
+        fi
+        if [ -S "/run/user/$TARGET_UID/bus" ] && command -v qdbus6 >/dev/null 2>&1; then
+            sudo -u "$TARGET_USER" env XDG_RUNTIME_DIR="/run/user/$TARGET_UID"                 DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus"                 qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure >/dev/null 2>&1 || true
+        fi
+    fi
+fi
 if [ -f /etc/limina/limina.env ] && grep -q -- '--role' /etc/limina/limina.env; then
     TARGET_UID="$(sed -n 's/^LIMINA_TARGET_UID=//p' /etc/limina/limina.env | head -1)"
     SEAT="$(sed -n 's/^LIMINA_SEAT=//p' /etc/limina/limina.env | head -1)"
@@ -86,7 +103,7 @@ if [ -f /etc/limina/limina.env ] && grep -q -- '--role' /etc/limina/limina.env; 
         echo "LIMINAD_ARGS=--listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382 --discovery"
     } >/etc/limina/limina.env
     chmod 644 /etc/limina/limina.env
-    rm -f /var/lib/limina/peers.toml /var/lib/limina/peers.lock
+    rm -f /var/lib/limina/peers.toml /var/lib/limina/peers.lock /var/lib/limina/layout.json
     timeout 15 systemctl restart limina-system.service >/dev/null 2>&1 || true
     echo "Migrated the old controller/controlled configuration to a symmetric node."
     echo "The old peer pins were cleared; pair the nodes again in the Limina window."

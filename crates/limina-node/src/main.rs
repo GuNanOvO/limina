@@ -442,6 +442,36 @@ fn focus_message(focus: PeerId, generation: u64, side: Option<Side>, along: u16)
     }
 }
 
+async fn warp_pointer(helper: &mut HelperClient, side: &str, along: u16) {
+    let (code, value) = match side {
+        "left" => (0, -1_000_000),
+        "right" => (0, 1_000_000),
+        "top" => (1, -1_000_000),
+        "bottom" => (1, 1_000_000),
+        _ => return,
+    };
+    let _ = along;
+    let events = vec![
+        InputEvent {
+            kind: 2, // EV_REL
+            code,
+            value,
+        },
+        InputEvent {
+            kind: 0, // EV_SYN / SYN_REPORT
+            code: 0,
+            value: 0,
+        },
+    ];
+    let _ = helper
+        .apply(&InputBatch {
+            epoch: 0,
+            seq: 0,
+            events,
+        })
+        .await;
+}
+
 fn next_generation(current: u64) -> u64 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -893,7 +923,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                     set_focus(&status, focus, generation, local);
                                     if focus == local {
-                                        let _ = (side, along);
+                                        if let (Some(helper), Some(side)) = (helper.as_mut(), side.as_deref()) {
+                                            warp_pointer(helper, side, along).await;
+                                        }
                                     }
                                 }
                             }
