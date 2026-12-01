@@ -982,14 +982,20 @@ impl eframe::App for AgentApp {
                 std::process::exit(0);
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            // Keep the mapped surface alive. Hiding a Wayland surface while
+            // cancelling close can leave the compositor showing a black window
+            // until the next frame; minimize instead.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             model.visible = false;
         }
         if model.visible != self.was_visible {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(model.visible));
             if model.visible {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 ctx.request_repaint();
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
             self.was_visible = model.visible;
         }

@@ -3,6 +3,8 @@ mod model;
 mod tray;
 mod ui;
 
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -29,6 +31,9 @@ struct Args {
     /// Open a specific view on start.
     #[arg(long, value_enum)]
     view: Option<StartView>,
+    /// Force the X11/XWayland backend; useful when a Wayland GL surface is black.
+    #[arg(long)]
+    x11: bool,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -43,11 +48,70 @@ fn default_socket() -> Option<PathBuf> {
     limina_ipc::default_control_socket()
 }
 
+fn log_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("LIMINA_AGENT_LOG") {
+        return PathBuf::from(path);
+    }
+    if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
+        return PathBuf::from(state).join("limina/agent.log");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".local/state/limina/agent.log");
+    }
+    std::env::temp_dir().join("limina-agent.log")
+}
+
+fn init_logging() -> PathBuf {
+    let path = log_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    match OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(file) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "limina-agent: logging to {}",
+                path.display()
+            );
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_target(false)
+                .with_writer(file)
+                .init();
+        }
+        Err(err) => {
+            eprintln!(
+                "limina-agent: cannot open log {}: {err}; logging to stderr",
+                path.display()
+            );
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_target(false)
+                .init();
+        }
+    }
+    path
+}
+
 fn main() -> eframe::Result<()> {
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .init();
+    let log = init_logging();
     let args = Args::parse();
+    if args.x11 && std::env::var_os("WINIT_UNIX_BACKEND").is_none() {
+        // SAFETY: this runs before any GUI thread is started; winit reads the
+        // backend override during initialization.
+        unsafe {
+            std::env::set_var("WINIT_UNIX_BACKEND", "x11");
+        }
+    }
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        log = %log.display(),
+        session = ?std::env::var_os("XDG_SESSION_TYPE"),
+        wayland = ?std::env::var_os("WAYLAND_DISPLAY"),
+        display = ?std::env::var_os("DISPLAY"),
+        "limina-agent starting"
+    );
     let Some(socket) = args.control_socket.or_else(default_socket) else {
         eprintln!("limina-agent: XDG_RUNTIME_DIR is not set");
         return Ok(());
@@ -112,13 +176,14 @@ fn main() -> eframe::Result<()> {
             .with_title("Limina")
             .with_inner_size([520.0, 600.0])
             .with_min_inner_size([420.0, 420.0])
-            .with_visible(initially_visible),
+            .with_visible(initially_visible)
+            .with_active(initially_visible),
         ..Default::default()
     };
     let model_for_app = model.clone();
     let actions_for_app = actions.clone();
     let repaint_for_app = repaint.clone();
-    eframe::run_native(
+    let result = eframe::run_native(
         "Limina",
         native,
         Box::new(move |cc| {
@@ -130,5 +195,10 @@ fn main() -> eframe::Result<()> {
                 initially_visible,
             )))
         }),
-    )
+    );
+    if let Err(err) = &result {
+        tracing::error!(%err, "limina-agent exited with an error");
+        eprintln!("limina-agent: {err}");
+    }
+    result
 }

@@ -1656,7 +1656,7 @@ dependencies = [
 
 [[package]]
 name = "limina-agent"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "eframe",
@@ -1673,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "limina-bridge"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "limina-ipc",
@@ -1685,7 +1685,7 @@ dependencies = [
 
 [[package]]
 name = "limina-cli"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "limina-discovery",
@@ -1697,7 +1697,7 @@ dependencies = [
 
 [[package]]
 name = "limina-config"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "fs2",
@@ -1712,14 +1712,14 @@ dependencies = [
 
 [[package]]
 name = "limina-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "limina-proto",
 ]
 
 [[package]]
 name = "limina-discovery"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "limina-proto",
  "serde",
@@ -1729,7 +1729,7 @@ dependencies = [
 
 [[package]]
 name = "limina-helper"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "limina-input",
@@ -1744,7 +1744,7 @@ dependencies = [
 
 [[package]]
 name = "limina-input"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "evdev",
  "limina-proto",
@@ -1753,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "limina-ipc"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "limina-proto",
  "serde",
@@ -1762,7 +1762,7 @@ dependencies = [
 
 [[package]]
 name = "limina-layout"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "limina-proto",
  "serde",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "limina-linux-kde"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "limina-core",
  "limina-proto",
@@ -1778,7 +1778,7 @@ dependencies = [
 
 [[package]]
 name = "limina-net"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "limina-proto",
  "tokio",
@@ -1786,7 +1786,7 @@ dependencies = [
 
 [[package]]
 name = "limina-pair"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "limina-proto"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "postcard",
  "serde",
@@ -1812,7 +1812,7 @@ dependencies = [
 
 [[package]]
 name = "limina-runtime"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "limina-core",
  "limina-layout",
@@ -1821,7 +1821,7 @@ dependencies = [
 
 [[package]]
 name = "limina-session"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "limina-core",
  "limina-net",
@@ -1831,7 +1831,7 @@ dependencies = [
 
 [[package]]
 name = "limina-tls"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "rcgen",
  "rustls",
@@ -1843,7 +1843,7 @@ dependencies = [
 
 [[package]]
 name = "liminad"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "getrandom 0.2.17",
