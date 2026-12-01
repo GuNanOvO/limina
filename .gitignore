@@ -2,3 +2,6 @@
 /target
 **/*.rs.bk
 .cache/
+
+# Packaging output
+/dist/

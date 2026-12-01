@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# First-run configuration for an installed .deb package.
+set -euo pipefail
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Run this through sudo from the desktop user." >&2
+    exit 1
+fi
+TARGET_USER="${SUDO_USER:-${LIMINA_TARGET_USER:-}}"
+if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = root ]; then
+    echo "Set LIMINA_TARGET_USER or run via sudo from the desktop user." >&2
+    exit 1
+fi
+TARGET_UID="$(id -u "$TARGET_USER")"
+TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+
+usermod -aG limina "$TARGET_USER"
+
+ROLE="${LIMINA_ROLE:-}"
+PEER="${LIMINA_PEER:-}"
+SEAT="${LIMINA_SEAT:-}"
+REMOTE_UNLOCK="${LIMINA_REMOTE_UNLOCK:-}"
+REQUIRE_ARM="${LIMINA_REQUIRE_ARM:-}"
+if [ -t 0 ] && [ -z "${LIMINA_NONINTERACTIVE:-}" ]; then
+    [ -n "$ROLE" ] || read -r -p "Role [controlling/controlled]: " ROLE
+    case "$ROLE" in
+        controlling|controller) ROLE=controlling ;;
+        controlled) ;;
+        *) echo "unknown role" >&2; exit 1 ;;
+    esac
+    if [ "$ROLE" = controlling ]; then
+        [ -n "$PEER" ] || read -r -p "Controlled address (host:7381): " PEER
+        [ -n "$PEER" ] || { echo "peer address required" >&2; exit 1; }
+    fi
+    [ -n "$SEAT" ] || SEAT=seat0
+    read -r -p "logind seat [$SEAT]: " SEAT_INPUT
+    SEAT="${SEAT_INPUT:-$SEAT}"
+    read -r -p "Allow remote unlock? [y/N]: " REMOTE_UNLOCK
+    if [ "$ROLE" = controlled ]; then
+        read -r -p "Require local arm before remote focus? [y/N]: " REQUIRE_ARM
+    fi
+fi
+
+ARGS="--role $ROLE"
+if [ "$ROLE" = controlling ]; then
+    ARGS="$ARGS --connect $PEER"
+else
+    ARGS="$ARGS --listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382"
+fi
+case "$REMOTE_UNLOCK" in y|Y|yes|YES|1|true) ARGS="$ARGS --allow-remote-unlock" ;; esac
+if [ "$ROLE" = controlled ]; then
+    case "$REQUIRE_ARM" in y|Y|yes|YES|1|true) ARGS="$ARGS --require-arm" ;; esac
+fi
+
+install -d -m755 /etc/limina
+{
+    echo "LIMINA_TARGET_UID=$TARGET_UID"
+    echo "LIMINA_SEAT=${SEAT:-seat0}"
+    echo "LIMINAD_ARGS=$ARGS"
+} >/etc/limina/limina.env
+chmod 644 /etc/limina/limina.env
+
+systemctl daemon-reload
+systemctl enable limina-helper.service
+systemctl restart limina-helper.service
+systemctl enable limina-system.service
+systemctl restart limina-system.service
+
+if [ -S "/run/user/$TARGET_UID/bus" ]; then
+    USER_ENV=(XDG_RUNTIME_DIR="/run/user/$TARGET_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus")
+    sudo -u "$TARGET_USER" env "${USER_ENV[@]}" systemctl --user daemon-reload || true
+    sudo -u "$TARGET_USER" env "${USER_ENV[@]}" systemctl --user enable limina-agent limina-bridge || true
+fi
+
+cat <<MSG
+
+Limina configured for $TARGET_USER ($ROLE).
+Log out and back in so the "limina" group applies, then:
+  systemctl --user start limina-agent limina-bridge
+  limina status
+MSG

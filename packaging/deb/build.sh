@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
+VERSION="${VERSION:-0.0.0}"
+ARCH="${ARCH:-amd64}"
+OUT="$ROOT/dist/deb"
+STAGE="$OUT/limina_${VERSION}_${ARCH}"
+
+rm -rf "$STAGE"
+mkdir -p "$STAGE/DEBIAN" \
+  "$STAGE/usr/local/bin" \
+  "$STAGE/usr/local/libexec" \
+  "$STAGE/usr/local/sbin" \
+  "$STAGE/etc/systemd/system" \
+  "$STAGE/etc/udev/rules.d" \
+  "$STAGE/etc/tmpfiles.d" \
+  "$STAGE/usr/share/doc/limina"
+
+install -m755 target/release/liminad "$STAGE/usr/local/bin/liminad"
+install -m755 target/release/limina "$STAGE/usr/local/bin/limina"
+install -m755 target/release/limina-agent "$STAGE/usr/local/bin/limina-agent"
+install -m755 target/release/limina-bridge "$STAGE/usr/local/bin/limina-bridge"
+install -m755 target/release/limina-helper "$STAGE/usr/local/libexec/limina-helper"
+install -m755 packaging/limina-setup.sh "$STAGE/usr/local/sbin/limina-setup"
+install -m644 packaging/systemd/limina-helper.service "$STAGE/etc/systemd/system/limina-helper.service"
+install -m644 packaging/systemd/limina-system.service "$STAGE/etc/systemd/system/limina-system.service"
+install -m644 packaging/udev/70-limina.rules "$STAGE/etc/udev/rules.d/70-limina.rules"
+install -m644 packaging/tmpfiles/limina.conf "$STAGE/etc/tmpfiles.d/limina.conf"
+install -m644 README.md "$STAGE/usr/share/doc/limina/README.md"
+
+cat >"$STAGE/DEBIAN/control" <<CONTROL
+Package: limina
+Version: $VERSION
+Architecture: $ARCH
+Maintainer: Limina <limina@localhost>
+Section: net
+Priority: optional
+Depends: libc6 (>= 2.39), libgcc-s1, systemd, udev
+Description: software KVM with explicit pairing and focus handoff
+ Limina forwards keyboard and pointer input between Linux/KDE hosts over
+ mutual TLS, with a privileged evdev/uinput helper, per-boot enable, and
+ opt-in post-login remote unlock.
+CONTROL
+
+cat >"$STAGE/DEBIAN/postinst" <<'POSTINST'
+#!/bin/sh
+set -e
+groupadd --system limina-helper 2>/dev/null || true
+groupadd --system limina 2>/dev/null || true
+if ! id limina >/dev/null 2>&1; then
+    useradd --system --gid limina --home-dir /var/lib/limina \
+        --no-create-home --shell /usr/sbin/nologin limina
+fi
+install -d -m700 -o limina -g limina /var/lib/limina
+install -d -m755 -o limina -g limina /run/limina
+install -d -m755 /run/limina-helper /etc/limina
+systemd-tmpfiles --create /etc/tmpfiles.d/limina.conf || true
+systemctl daemon-reload >/dev/null 2>&1 || true
+systemctl enable limina-helper.service >/dev/null 2>&1 || true
+systemctl restart limina-helper.service >/dev/null 2>&1 || true
+systemctl enable limina-system.service >/dev/null 2>&1 || true
+echo "Run: sudo limina-setup"
+POSTINST
+chmod 755 "$STAGE/DEBIAN/postinst"
+
+cat >"$STAGE/DEBIAN/prerm" <<'PRERM'
+#!/bin/sh
+set -e
+systemctl stop limina-system.service >/dev/null 2>&1 || true
+systemctl stop limina-helper.service >/dev/null 2>&1 || true
+PRERM
+chmod 755 "$STAGE/DEBIAN/prerm"
+
+dpkg-deb --build --root-owner-group "$STAGE" "$OUT/limina_${VERSION}_${ARCH}.deb"
+echo "$OUT/limina_${VERSION}_${ARCH}.deb"
