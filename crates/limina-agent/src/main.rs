@@ -49,6 +49,20 @@ enum StartView {
     Layout,
 }
 
+fn suspend_control(socket: &std::path::Path) {
+    use std::io::{Read, Write};
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket) else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+    if stream.write_all(b"{\"cmd\":\"suspend\"}\n").is_err() {
+        return;
+    }
+    let mut reply = [0u8; 1024];
+    let _ = stream.read(&mut reply);
+}
+
 fn default_socket() -> Option<PathBuf> {
     limina_ipc::default_control_socket()
 }
@@ -193,6 +207,28 @@ fn main() -> eframe::Result<()> {
         repaint.clone(),
         tray_handle,
     ));
+    #[cfg(unix)]
+    {
+        // A systemd stop or a plain SIGTERM must not leave the helper holding
+        // the local keyboard. The UI close path does this too; this catches
+        // process-manager kills and tray restarts.
+        let signal_socket = socket_for_app.clone();
+        runtime.spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+                return;
+            };
+            let Ok(mut interrupt) = signal(SignalKind::interrupt()) else {
+                return;
+            };
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+            suspend_control(&signal_socket);
+            std::process::exit(0);
+        });
+    }
     if args.pair || matches!(start_view, View::Pairing) {
         let _ = actions.send(Action::Pair);
     } else if matches!(start_view, View::Layout) {
