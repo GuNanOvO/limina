@@ -346,6 +346,15 @@ impl PeerStore {
         self.peers.iter()
     }
 
+    /// Pinned peers that can be dialed for a session: certificate and a
+    /// session endpoint are both required. Addresses are routing hints, never
+    /// authentication facts.
+    pub fn targets(&self) -> impl Iterator<Item = &PeerRecord> {
+        self.peers
+            .iter()
+            .filter(|peer| peer.cert.is_some() && peer.address.is_some())
+    }
+
     /// Merge a record after re-reading the pinned store, so a concurrently
     /// running CLI pairing is not overwritten by this process's stale copy.
     pub fn upsert_reloading(&mut self, record: PeerRecord) -> Result<(), ConfigError> {
