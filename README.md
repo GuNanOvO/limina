@@ -18,11 +18,12 @@ This repository implements the core of a two-machine system:
 - a privileged evdev/uinput helper;
 - a tray agent with a short-code pairing window;
 - a dedicated system daemon with root-owned configuration and state;
-- CLI, systemd units, and udev rules.
+- CLI, systemd units, udev rules, UDP discovery, and an N-machine layout graph.
 
-Not implemented yet: N-machine layout negotiation, local cursor hiding/edge
-pushback, and hotplug handling. Post-login remote unlock is implemented and was
-validated against a real Plasma Wayland lock screen in QEMU.
+In progress: the N-machine layout graph and announcements, UDP discovery, and
+hotplug-add capture exist; simultaneous multi-peer sessions and local cursor
+hiding/edge pushback are not complete. Post-login remote unlock is implemented
+and was validated against a real Plasma Wayland lock screen in QEMU.
 
 Two daemons have been exercised on separate hosts over a LAN with mutual TLS.
 A virtual evdev source and the laptop's physical keyboard were grabbed on the
@@ -75,6 +76,7 @@ the controller can take over. In system mode the CLI is read-only:
 
 ```bash
 limina status
+limina discover       # if the daemon runs with --discovery
 ```
 
 Pairing, enable/disable, and edge injection are restricted to the packaged
