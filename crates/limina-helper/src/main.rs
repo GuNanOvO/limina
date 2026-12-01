@@ -30,6 +30,8 @@ struct Args {
     require_exe: Option<PathBuf>,
     #[arg(long)]
     require_unit: Option<String>,
+    #[arg(long)]
+    require_user: Option<String>,
 }
 
 #[tokio::main]
@@ -75,6 +77,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn accept_client(listener: &UnixListener, args: &Args) -> io::Result<()> {
     let (stream, _) = listener.accept().await?;
     if let Ok(cred) = stream.peer_cred() {
+        if let Some(user) = args.require_user.as_deref() {
+            let expected = uid_for_name(user);
+            if expected != Some(cred.uid()) {
+                tracing::warn!(uid = cred.uid(), user, "helper client uid rejected");
+                return Ok(());
+            }
+        }
         if let Some(expected) = args.require_exe.as_deref() {
             let Some(pid) = cred.pid() else {
                 tracing::warn!("helper client has no pid");
@@ -141,13 +150,24 @@ fn cgroup_allowed(unit: &str, pid: u32) -> bool {
     cgroup.lines().any(|line| {
         let path = line.split_once("::").map(|(_, path)| path).unwrap_or(line);
         if unit.starts_with('/') {
-            line.contains(unit)
+            path == unit
         } else {
             path.rsplit('/')
                 .next()
                 .map(|name| name == unit || name.starts_with(&format!("{unit}/")))
                 .unwrap_or(false)
         }
+    })
+}
+
+fn uid_for_name(name: &str) -> Option<u32> {
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let entry = fields.next()?;
+        fields.next()?;
+        let uid = fields.next()?.parse().ok()?;
+        (entry == name).then_some(uid)
     })
 }
 

@@ -7,7 +7,7 @@ Requires=systemd-udevd.service
 [Service]
 WatchdogSec=30s
 Type=notify
-ExecStart=/usr/local/libexec/limina-helper --socket /run/limina-helper/helper.sock --socket-group limina --require-exe /usr/local/bin/liminad --require-unit /system.slice/limina-system.service
+ExecStart=/usr/local/libexec/limina-helper --socket /run/limina-helper/helper.sock --socket-group limina --require-user limina --require-unit /system.slice/limina-system.service
 Restart=on-failure
 RestartSec=2
 Group=limina-helper
@@ -26,7 +26,7 @@ RestrictAddressFamilies=AF_UNIX
 RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-CapabilityBoundingSet=CAP_CHOWN CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_CHOWN
 DeviceAllow=char-input rw
 DeviceAllow=/dev/uinput rw
 

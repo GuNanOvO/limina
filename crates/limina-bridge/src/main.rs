@@ -38,14 +38,46 @@ struct Bridge {
 #[zbus::interface(name = "org.limina.Bridge")]
 impl Bridge {
     /// Report an outer-edge cursor hint. `side` is left/right/top/bottom.
+    #[allow(clippy::too_many_arguments)]
     async fn edge(
         &self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
         side: String,
         x: i32,
         y: i32,
         width: i32,
         height: i32,
     ) -> zbus::fdo::Result<()> {
+        let Some(sender) = header.sender().map(ToString::to_string) else {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "missing D-Bus sender".to_owned(),
+            ));
+        };
+        let bus = zbus::Proxy::new(
+            connection,
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+        )
+        .await
+        .map_err(|err| zbus::fdo::Error::Failed(err.to_string()))?;
+        let pid: u32 = bus
+            .call("GetConnectionUnixProcessID", &(sender))
+            .await
+            .map_err(|err| zbus::fdo::Error::AccessDenied(err.to_string()))?;
+        let exe = std::fs::canonicalize(format!("/proc/{pid}/exe"))
+            .map_err(|err| zbus::fdo::Error::AccessDenied(err.to_string()))?;
+        let allowed = exe
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == "kwin_wayland" || name == "kwin_x11");
+        if !allowed {
+            return Err(zbus::fdo::Error::AccessDenied(format!(
+                "edge sender is not KWin: {}",
+                exe.display()
+            )));
+        }
         let side = match side.as_str() {
             "left" | "right" | "top" | "bottom" => side,
             _ => {

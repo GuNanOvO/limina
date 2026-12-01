@@ -13,6 +13,7 @@ mkdir -p "$STAGE/DEBIAN" \
   "$STAGE/usr/local/libexec" \
   "$STAGE/usr/local/sbin" \
   "$STAGE/etc/systemd/system" \
+  "$STAGE/usr/lib/systemd/user" \
   "$STAGE/etc/udev/rules.d" \
   "$STAGE/etc/tmpfiles.d" \
   "$STAGE/usr/share/doc/limina"
@@ -25,6 +26,8 @@ install -m755 target/release/limina-helper "$STAGE/usr/local/libexec/limina-help
 install -m755 packaging/limina-setup.sh "$STAGE/usr/local/sbin/limina-setup"
 install -m644 packaging/systemd/limina-helper.service "$STAGE/etc/systemd/system/limina-helper.service"
 install -m644 packaging/systemd/limina-system.service "$STAGE/etc/systemd/system/limina-system.service"
+install -m644 packaging/systemd/limina-agent.service "$STAGE/usr/lib/systemd/user/limina-agent.service"
+install -m644 packaging/systemd/limina-bridge.service "$STAGE/usr/lib/systemd/user/limina-bridge.service"
 install -m644 packaging/udev/70-limina.rules "$STAGE/etc/udev/rules.d/70-limina.rules"
 install -m644 packaging/tmpfiles/limina.conf "$STAGE/etc/tmpfiles.d/limina.conf"
 install -m644 README.md "$STAGE/usr/share/doc/limina/README.md"
@@ -60,6 +63,8 @@ systemctl daemon-reload >/dev/null 2>&1 || true
 systemctl enable limina-helper.service >/dev/null 2>&1 || true
 systemctl restart limina-helper.service >/dev/null 2>&1 || true
 systemctl enable limina-system.service >/dev/null 2>&1 || true
+udevadm control --reload-rules >/dev/null 2>&1 || true
+udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1 || true
 echo "Run: sudo limina-setup"
 POSTINST
 chmod 755 "$STAGE/DEBIAN/postinst"

@@ -5,7 +5,7 @@ This tree contains the system integration for the current build.
 ## Trust boundary
 
 - `limina-helper` runs as root, owns `/dev/input/event*` and `/dev/uinput`, and
-  accepts only `/usr/local/bin/liminad` in
+  requires the client to run as the dedicated `limina` user inside
   `/system.slice/limina-system.service`.
 - `limina-system.service` runs `liminad` as the dedicated `limina` system user.
   Its TLS key, pinned peers, and per-boot state live in `/var/lib/limina`
@@ -13,9 +13,8 @@ This tree contains the system integration for the current build.
 - `/etc/limina/limina.env` is root-owned. It selects the role, target desktop
   UID, peer address, and whether remote unlock is allowed.
 - The desktop user is in the `limina` group and may use
-  `/run/limina/control.sock` (0660) for `limina status`. Pairing and
-  enable/disable are accepted only from the packaged agent; edge hints only
-  from the packaged KWin bridge. The user does not get the helper socket.
+  `/run/limina/control.sock` (0660) for status, pairing, enable/disable, and
+  edge hints. The helper socket itself requires the `limina` system-user uid.
 
 ## Install
 

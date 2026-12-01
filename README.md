@@ -72,16 +72,13 @@ After login, the `limina-agent` tray icon opens a status window. On the
 controlled machine choose **Pair device…** to show the one-time code; on the
 controller enter the code there. On a controlled machine with
 `--require-arm` in `LIMINAD_ARGS`, press **Arm remote input** in the agent before
-the controller can take over. In system mode the CLI is read-only:
+the controller can take over. The CLI can query status/discovery and issue the
+same control commands as the agent:
 
 ```bash
 limina status
 limina discover       # if the daemon runs with --discovery
 ```
-
-Pairing, enable/disable, and edge injection are restricted to the packaged
-agent and KWin bridge executables; a development daemon run without
-`--restrict-control-exe` retains the synthetic CLI edge.
 
 If multiple peers are pinned, pass `--peer-id <32-hex>` to the controller.
 
@@ -122,25 +119,24 @@ explicit `--insecure-loopback` test is added to `LIMINAD_ARGS`.
 - The helper starts disarmed, owns all evdev/uinput access, and never decides
   focus. The daemon runs as a dedicated system user; desktop users only get
   the control socket group, not the helper socket or state directory.
-- The daemon and helper retain `CAP_SYS_PTRACE` solely to resolve
-  `/proc/<pid>/exe` for cross-uid client validation; the packaged system cgroup
-  is not writable by the desktop user.
+- The helper requires the client uid and exact system cgroup; it does not
+  authorize by executable path alone. Physical and virtual input nodes remove
+  `uaccess`.
 - `--insecure-loopback` is an explicit test-only escape hatch and requires a
   loopback address.
 
 The daemon, TLS private key, and peer pins are owned by the dedicated `limina`
-system user (`/var/lib/limina`, mode 0700). The helper accepts only
-`/usr/local/bin/liminad` inside `/system.slice/limina-system.service`; the
-desktop user cannot edit that unit or its environment file. System mode
-resolves the lock state from active logind sessions of `LIMINA_TARGET_UID` on
-`LIMINA_SEAT`, and rejects a mixed locked/unlocked result.
+system user (`/var/lib/limina`, mode 0700). The helper requires the connecting
+client to run as the dedicated `limina` system user inside
+`/system.slice/limina-system.service`; the desktop user cannot edit that unit or
+its environment file. System mode resolves the lock state from active logind
+sessions of `LIMINA_TARGET_UID` on `LIMINA_SEAT`, and rejects a mixed
+locked/unlocked result.
 
-Remaining boundary: the system daemon enforces a control-client executable
-allowlist (agent for pair/enable, bridge for edge), but a process running as the
-desktop user can still execute the packaged agent and drive those commands.
-Without `--require-arm`, the controlled side still trusts a paired controller's
-`TakeFocus`; only the post-preemption cooldown prevents an immediate re-grab.
-Physical event nodes also still carry `uaccess` for the compositor.
+The control socket is a UID/group API for the desktop user, not a process
+attestation boundary. Without `--require-arm`, the controlled side still trusts
+a paired controller's `TakeFocus`; only the post-preemption cooldown prevents an
+immediate re-grab.
 
 ## Development
 

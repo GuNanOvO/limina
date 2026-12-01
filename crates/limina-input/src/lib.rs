@@ -23,6 +23,10 @@ const BTN_FIRST: u16 = 0x100;
 const BTN_LAST: u16 = 0x11f;
 const KEY_LEFTCTRL: u16 = 29;
 const KEY_LEFTALT: u16 = 56;
+const KEY_RIGHTCTRL: u16 = 97;
+const KEY_RIGHTALT: u16 = 100;
+const KEY_DELETE: u16 = 111;
+const KEY_BACKSPACE: u16 = 14;
 const KEY_SYSRQ: u16 = 99;
 const KEY_POWER: u16 = 116;
 const KEY_SLEEP: u16 = 142;
@@ -448,9 +452,9 @@ pub fn is_blocked_key(event: &WireEvent, held: &HeldInput) -> bool {
         return true;
     }
     let vt_switch = matches!(event.code, 59..=68 | 87 | 88);
-    let ctrl = held.contains_key(KEY_LEFTCTRL);
-    let alt = held.contains_key(KEY_LEFTALT);
-    vt_switch && ctrl && alt
+    let ctrl = held.contains_key(KEY_LEFTCTRL) || held.contains_key(KEY_RIGHTCTRL);
+    let alt = held.contains_key(KEY_LEFTALT) || held.contains_key(KEY_RIGHTALT);
+    ctrl && alt && (vt_switch || matches!(event.code, KEY_DELETE | KEY_BACKSPACE))
 }
 
 /// Owns the virtual keyboard and pointer used for remote input.
@@ -491,6 +495,9 @@ impl Injector {
         let mut keyboard = std::mem::take(&mut self.keyboard_scratch);
         let mut pointer = std::mem::take(&mut self.pointer_scratch);
         for event in events {
+            if is_blocked_key(event, &self.held) {
+                continue;
+            }
             match event.kind {
                 EV_KEY if is_button(event.code) => pointer.push(from_wire(event)),
                 EV_KEY | EV_REL => keyboard_or_pointer(event, &mut keyboard, &mut pointer),
@@ -567,6 +574,19 @@ mod tests {
 
     fn event(kind: u16, code: u16, value: i32) -> WireEvent {
         WireEvent { kind, code, value }
+    }
+
+    #[test]
+    fn dangerous_keys_are_blocked_including_right_modifiers() {
+        let mut held = HeldInput::default();
+        held.observe(&event(EV_KEY, KEY_LEFTCTRL, 1));
+        held.observe(&event(EV_KEY, KEY_RIGHTALT, 1));
+        assert!(is_blocked_key(&event(EV_KEY, KEY_DELETE, 1), &held));
+        assert!(is_blocked_key(&event(EV_KEY, 59, 1), &held));
+        let mut held = HeldInput::default();
+        held.observe(&event(EV_KEY, KEY_RIGHTCTRL, 1));
+        held.observe(&event(EV_KEY, KEY_LEFTALT, 1));
+        assert!(is_blocked_key(&event(EV_KEY, KEY_BACKSPACE, 1), &held));
     }
 
     #[test]

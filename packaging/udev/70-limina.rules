@@ -1,6 +1,5 @@
-# The helper owns the device group; physical event nodes retain uaccess for the compositor.
-SUBSYSTEM=="input", KERNEL=="event*", GROUP="limina-helper", MODE="0660"
+# The helper owns all event nodes and injected devices. Remove the session
+# uaccess ACL so the desktop user cannot read physical keys directly; KWin
+# uses logind's TakeDevice path.
+SUBSYSTEM=="input", KERNEL=="event*", GROUP="limina-helper", MODE="0660", TAG-="uaccess"
 KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="limina-helper", MODE="0660", TAG-="uaccess"
-
-# Injected events must not be readable by the desktop user through uaccess.
-SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Limina virtual*", TAG-="uaccess"

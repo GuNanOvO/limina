@@ -655,8 +655,18 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
                 };
-                match connect(tcp, Arc::new(config)).await {
-                    Ok(tls) => match client_peer_fingerprint(&tls) {
+                match tokio::time::timeout(Duration::from_secs(5), connect(tcp, Arc::new(config)))
+                    .await
+                {
+                    Err(_) => {
+                        tracing::warn!("TLS handshake timed out; retrying");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(%err, "TLS handshake failed; retrying");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    Ok(Ok(tls)) => match client_peer_fingerprint(&tls) {
                         Ok(actual) if actual == pin => {
                             break (PeerStream::Client(tls), Some(actual));
                         }
@@ -669,10 +679,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             tokio::time::sleep(Duration::from_secs(1)).await;
                         }
                     },
-                    Err(err) => {
-                        tracing::warn!(%err, "TLS handshake failed; retrying");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
                 }
             }
         }
@@ -722,12 +728,15 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
                 };
-                match accept(tcp, Arc::new(config)).await {
-                    Ok(tls) => match server_peer_fingerprint(&tls) {
+                match tokio::time::timeout(Duration::from_secs(5), accept(tcp, Arc::new(config)))
+                    .await
+                {
+                    Err(_) => tracing::warn!("TLS accept timed out; retrying"),
+                    Ok(Err(err)) => tracing::warn!(%err, "TLS accept failed; retrying"),
+                    Ok(Ok(tls)) => match server_peer_fingerprint(&tls) {
                         Ok(actual) => break (PeerStream::Server(tls), Some(actual)),
                         Err(err) => tracing::warn!(%err, "peer TLS certificate missing; retrying"),
                     },
-                    Err(err) => tracing::warn!(%err, "TLS accept failed; retrying"),
                 }
             }
         }
@@ -747,10 +756,15 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         capabilities = capabilities.union(Capabilities::REMOTE_UNLOCK);
     }
     let hello = make_hello(args.role.role(), &identity, capabilities)?;
-    let mut session = match args.role {
-        RoleArg::Controlling => Session::controller_with_sink(stream, hello, sink).await?,
-        RoleArg::Controlled => Session::controlled(stream, hello, 1, sink).await?,
+    let session_future = async {
+        match args.role {
+            RoleArg::Controlling => Session::controller_with_sink(stream, hello, sink).await,
+            RoleArg::Controlled => Session::controlled(stream, hello, 1, sink).await,
+        }
     };
+    let mut session = tokio::time::timeout(Duration::from_secs(5), session_future)
+        .await
+        .map_err(|_| "peer handshake timed out")??;
 
     if let Some(bound_uid) = store
         .lock()
