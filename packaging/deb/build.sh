@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
-VERSION="${VERSION:-0.2.5}"
+VERSION="${VERSION:-0.2.6}"
 ARCH="${ARCH:-amd64}"
 OUT="$ROOT/dist/deb"
 STAGE="$OUT/limina_${VERSION}_${ARCH}"
@@ -47,10 +47,10 @@ Maintainer: Limina <limina@localhost>
 Section: net
 Priority: optional
 Depends: libc6 (>= 2.39), libgcc-s1, systemd, udev
-Description: software KVM with explicit pairing and focus handoff
- Limina forwards keyboard and pointer input between Linux/KDE hosts over
- mutual TLS, with a privileged evdev/uinput helper, per-boot enable, and
- opt-in post-login remote unlock.
+Description: symmetric software KVM mesh for KDE
+ Limina forwards physical keyboard and pointer input between equal Linux/KDE
+ nodes over mutual TLS. Every node captures local input; one logical focus
+ determines which node injects. Pairing is explicit; roles were removed.
 CONTROL
 
 cat >"$STAGE/DEBIAN/postinst" <<'POSTINST'
@@ -72,6 +72,20 @@ timeout 15 systemctl restart limina-helper.service >/dev/null 2>&1 || true
 systemctl enable limina-system.service >/dev/null 2>&1 || true
 udevadm control --reload-rules >/dev/null 2>&1 || true
 udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1 || true
+if [ -f /etc/limina/limina.env ] && grep -q -- '--role' /etc/limina/limina.env; then
+    TARGET_UID="$(sed -n 's/^LIMINA_TARGET_UID=//p' /etc/limina/limina.env | head -1)"
+    SEAT="$(sed -n 's/^LIMINA_SEAT=//p' /etc/limina/limina.env | head -1)"
+    {
+        echo "LIMINA_TARGET_UID=${TARGET_UID:-1000}"
+        echo "LIMINA_SEAT=${SEAT:-seat0}"
+        echo "LIMINAD_ARGS=--listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382 --discovery"
+    } >/etc/limina/limina.env
+    chmod 644 /etc/limina/limina.env
+    rm -f /var/lib/limina/peers.toml /var/lib/limina/peers.lock
+    timeout 15 systemctl restart limina-system.service >/dev/null 2>&1 || true
+    echo "Migrated the old controller/controlled configuration to a symmetric node."
+    echo "The old peer pins were cleared; pair the nodes again in the Limina window."
+fi
 echo "Run: sudo /usr/local/bin/limina-setup"
 echo "Or open the tray/app menu: limina-agent --show"
 POSTINST
