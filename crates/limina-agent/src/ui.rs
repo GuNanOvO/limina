@@ -275,10 +275,8 @@ impl AgentApp {
                     let address = format!("{}:{}", peer.address.ip(), peer.announcement.port);
                     if ui
                         .button(format!(
-                            "{}  {}  {}",
-                            peer.announcement.name,
-                            format!("{:?}", peer.announcement.role),
-                            address
+                            "{}  {:?}  {}",
+                            peer.announcement.name, peer.announcement.role, address
                         ))
                         .clicked()
                     {
