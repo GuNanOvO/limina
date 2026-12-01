@@ -1,15 +1,11 @@
 use std::io::{BufRead, BufReader, Write};
-use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use limina_config::{Identity, Paths, PeerRecord, PeerStore};
 use limina_ipc::{Command, Reply, Status};
-use limina_pair::{PairTransportError, PairingCode, pair_controller};
 use limina_proto::{LayoutAnnounce, LayoutEdge, OutputAnnounce, PeerId, Side};
-use tokio::net::TcpStream;
 
 /// Limina control CLI.
 #[derive(Debug, Parser)]
@@ -174,7 +170,11 @@ async fn main() -> ExitCode {
             connect,
             code,
             name,
-        } => return pair(&connect, &code, &name).await,
+        } => Command::PairConnect {
+            connect,
+            code,
+            name: Some(name),
+        },
         CommandLine::Discover { .. } | CommandLine::Layout { .. } => {
             unreachable!("handled before control socket")
         }
@@ -271,59 +271,6 @@ async fn discover_peers(timeout: u64) -> Result<(), limina_discovery::DiscoveryE
         );
     }
     Ok(())
-}
-
-async fn pair(connect: &str, code: &str, name: &str) -> ExitCode {
-    match pair_inner(connect, code, name).await {
-        Ok(peer) => {
-            println!("paired peer {peer}");
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("limina: pairing failed: {err}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-async fn pair_inner(connect: &str, code: &str, name: &str) -> Result<String, PairTransportError> {
-    let code = PairingCode::new(code).map_err(PairTransportError::Pair)?;
-    let address: SocketAddr = connect
-        .parse()
-        .map_err(|_| PairTransportError::Io(std::io::Error::other("invalid pairing address")))?;
-    let paths = Paths::from_env().map_err(config_error)?;
-    let identity = Identity::load_or_create(&paths.config_dir).map_err(config_error)?;
-    let mut store = PeerStore::load(paths.peers_path()).map_err(config_error)?;
-    let mut stream = TcpStream::connect(address)
-        .await
-        .map_err(PairTransportError::Io)?;
-    let cert = identity.tls().cert_der().to_vec();
-    let paired = pair_controller(
-        &mut stream,
-        &code,
-        identity.peer_id(),
-        cert,
-        identity.public_key(),
-        |message| identity.sign(message),
-    )
-    .await?;
-    let record = PeerRecord::new_with_cert(paired.peer_id, name, None, Some(paired.cert))
-        .map_err(config_error)?
-        .with_address(format!(
-            "{}:{}",
-            connect
-                .rsplit_once(':')
-                .map(|(host, _)| host)
-                .unwrap_or(connect),
-            paired.session_port
-        ))
-        .map_err(config_error)?;
-    store.upsert(record).map_err(config_error)?;
-    Ok(hex(&paired.peer_id.0))
-}
-
-fn config_error(err: limina_config::ConfigError) -> PairTransportError {
-    PairTransportError::Io(std::io::Error::other(err.to_string()))
 }
 
 fn hex(bytes: &[u8]) -> String {

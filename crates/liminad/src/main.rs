@@ -97,6 +97,9 @@ struct Args {
     /// Allow the controlled side to keep receiving while the login session is locked.
     #[arg(long)]
     allow_remote_unlock: bool,
+    /// Maximum key/button events accepted during one locked remote-unlock episode; 0 disables the budget.
+    #[arg(long, default_value_t = 200)]
+    remote_unlock_budget: u32,
     /// Allow starting without a per-boot enable token.
     #[arg(long)]
     allow_unenabled: bool,
@@ -139,6 +142,9 @@ struct Args {
     /// Bridge executable allowed to submit edge hints.
     #[arg(long, default_value = "/usr/local/bin/limina-bridge")]
     control_bridge_exe: PathBuf,
+    /// CLI executable allowed to enter a pairing code.
+    #[arg(long, default_value = "/usr/local/bin/limina")]
+    control_cli_exe: PathBuf,
 }
 
 enum Sink {
@@ -570,6 +576,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             strict: args.restrict_control_exe,
             agent_exe: args.control_agent_exe.clone(),
             bridge_exe: args.control_bridge_exe.clone(),
+            cli_exe: args.control_cli_exe.clone(),
         },
         layout.clone(),
         layout_path.clone(),
@@ -823,6 +830,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if args.role == RoleArg::Controlled && args.allow_remote_unlock {
         if session.common_caps().contains(Capabilities::REMOTE_UNLOCK) {
             session.set_remote_unlock(true);
+            session.set_remote_unlock_budget(args.remote_unlock_budget);
         } else {
             tracing::warn!("peer did not negotiate remote unlock; keeping it disabled");
         }
@@ -2160,10 +2168,10 @@ fn control_command_allowed(
         Command::Enable
         | Command::Disable
         | Command::PairStart { .. }
-        | Command::PairConnect { .. }
         | Command::PairCancel
         | Command::Arm
         | Command::Layout { .. } => exe == policy.agent_exe,
+        Command::PairConnect { .. } => exe == policy.agent_exe || exe == policy.cli_exe,
     }
 }
 
@@ -2172,6 +2180,7 @@ struct ControlPolicy {
     strict: bool,
     agent_exe: PathBuf,
     bridge_exe: PathBuf,
+    cli_exe: PathBuf,
 }
 
 #[allow(clippy::too_many_arguments)]

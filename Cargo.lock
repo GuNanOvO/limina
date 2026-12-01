@@ -1688,10 +1688,8 @@ name = "limina-cli"
 version = "0.0.0"
 dependencies = [
  "clap",
- "limina-config",
  "limina-discovery",
  "limina-ipc",
- "limina-pair",
  "limina-proto",
  "serde_json",
  "tokio",

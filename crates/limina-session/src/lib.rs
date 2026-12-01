@@ -143,6 +143,8 @@ pub struct Session<R, W, I = NoInput> {
     focus_cooldown: Option<Instant>,
     require_arm: bool,
     armed_until: Option<Instant>,
+    remote_unlock_budget: Option<u32>,
+    remote_unlock_events: u32,
 }
 
 impl<S> Session<tokio::io::ReadHalf<S>, tokio::io::WriteHalf<S>, NoInput>
@@ -167,6 +169,8 @@ where
             focus_cooldown: None,
             require_arm: false,
             armed_until: None,
+            remote_unlock_budget: None,
+            remote_unlock_events: 0,
         })
     }
 }
@@ -198,6 +202,8 @@ where
             focus_cooldown: None,
             require_arm: false,
             armed_until: None,
+            remote_unlock_budget: None,
+            remote_unlock_events: 0,
         })
     }
 
@@ -224,6 +230,8 @@ where
             focus_cooldown: None,
             require_arm: false,
             armed_until: None,
+            remote_unlock_budget: None,
+            remote_unlock_events: 0,
         })
     }
 }
@@ -262,7 +270,16 @@ where
         self.state.set_remote_unlock(enabled);
     }
 
+    /// Bound how many key/button events a locked peer may inject before the
+    /// controller must re-arm with a fresh lock episode.
+    pub fn set_remote_unlock_budget(&mut self, events: u32) {
+        self.remote_unlock_budget = (events != 0).then_some(events);
+    }
+
     pub async fn observe_lock(&mut self, lock: LockState) -> Result<Vec<Effect>, SessionError> {
+        if matches!(lock, LockState::Unlocked) {
+            self.remote_unlock_events = 0;
+        }
         let transition = self.state.observe_lock(lock);
         self.local_release_effects(transition).await
     }
@@ -560,6 +577,19 @@ where
                 if batch.seq == 0 || batch.seq <= self.last_input_seq {
                     return Err(SessionError::SequenceNotIncreasing);
                 }
+                if self.state.remote_unlock() && matches!(self.state.lock(), LockState::Locked) {
+                    let next = self
+                        .remote_unlock_events
+                        .saturating_add(batch.events.len() as u32);
+                    if self
+                        .remote_unlock_budget
+                        .is_some_and(|budget| next > budget)
+                    {
+                        let transition = self.state.release(LeaveReason::Locked);
+                        return self.local_release_effects(transition).await;
+                    }
+                    self.remote_unlock_events = next;
+                }
                 if let Err(err) = self.sink.apply(&batch).await {
                     let _ =
                         tokio::time::timeout(Duration::from_millis(100), self.sink.release_all())
@@ -775,6 +805,60 @@ mod tests {
         assert_eq!(effects, vec![Effect::EnterHeld]);
         let mode = controlled_task.await.expect("join");
         assert_eq!(mode, Mode::Receiving);
+    }
+
+    #[tokio::test]
+    async fn remote_unlock_budget_releases_after_limit() {
+        let (controller_io, controlled_io) = duplex(16 * 1024);
+        let controlled_task = tokio::spawn(async move {
+            let mut session = Session::controlled(
+                controlled_io,
+                hello(Role::Controlled, 2),
+                1,
+                FakeSink::default(),
+            )
+            .await
+            .expect("controlled handshake");
+            session.observe_lock(LockState::Locked).await.expect("lock");
+            session.set_remote_unlock(true);
+            session.set_remote_unlock_budget(1);
+            session.enable().expect("enable");
+            let take = session.next_message().await.expect("take focus");
+            session.handle(take).await.expect("accept focus");
+            let input = session.next_message().await.expect("first input");
+            session.handle(input).await.expect("first input");
+            let input = session.next_message().await.expect("second input");
+            let effects = session.handle(input).await.expect("budget release");
+            assert_eq!(effects, vec![Effect::LeftReceiving(LeaveReason::Locked)]);
+            assert!(!session.state().can_inject());
+            let sink = session.sink();
+            (sink.batches.len(), sink.releases)
+        });
+
+        let mut controller = Session::controller(controller_io, hello(Role::Controlling, 1))
+            .await
+            .expect("controller handshake");
+        controller
+            .observe_lock(LockState::Unlocked)
+            .await
+            .expect("unlock");
+        controller.enable().expect("enable");
+        controller.on_edge(Side::Right, 500).await.expect("edge");
+        let grant = controller.next_message().await.expect("grant");
+        controller.handle(grant).await.expect("grant");
+        controller
+            .send_input(batch(1, 1))
+            .await
+            .expect("first input");
+        let ack = controller.next_message().await.expect("ack");
+        controller.handle(ack).await.expect("ack");
+        controller
+            .send_input(batch(1, 2))
+            .await
+            .expect("second input");
+        let (applied, releases) = controlled_task.await.expect("join");
+        assert_eq!(applied, 1);
+        assert_eq!(releases, 1);
     }
 
     #[tokio::test]
