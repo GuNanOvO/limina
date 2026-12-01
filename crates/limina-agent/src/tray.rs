@@ -41,6 +41,8 @@ impl Tray for AgentTray {
             })
             .unwrap_or_else(|_| ("Limina unavailable".to_owned(), "none".to_owned(), false));
         let pair = self.actions.clone();
+        let setup = self.actions.clone();
+        let layout = self.actions.clone();
         let discover = self.actions.clone();
         let enable = self.actions.clone();
         let disable = self.actions.clone();
@@ -64,6 +66,24 @@ impl Tray for AgentTray {
                 icon_name: "network-connect".to_owned(),
                 activate: Box::new(move |_| {
                     let _ = pair.send(Action::Pair);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "This machine setup…".to_owned(),
+                icon_name: "preferences-system".to_owned(),
+                activate: Box::new(move |_| {
+                    let _ = setup.send(Action::ShowSetup);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Screen layout…".to_owned(),
+                icon_name: "preferences-desktop-display".to_owned(),
+                activate: Box::new(move |_| {
+                    let _ = layout.send(Action::ShowLayout);
                 }),
                 ..Default::default()
             }

@@ -19,7 +19,7 @@ use clap::{Parser, ValueEnum};
 use limina_config::{BootPermit, ConfigError, Identity, Paths, PeerRecord, PeerStore, boot_id};
 use limina_helper::HelperClient;
 use limina_input::{Capture, EV_SYN, Injector, SYN_REPORT, discover};
-use limina_ipc::{Command, PairingInfo, Reply, Status};
+use limina_ipc::{Command, PairingInfo, PeerView, Reply, Status};
 use limina_net::read_frame;
 use limina_pair::{PairingCode, pair_controlled, pair_controller};
 use limina_proto::{
@@ -543,6 +543,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         String::new()
     });
     let enabled = args.allow_unenabled || (!boot.is_empty() && permit.is_enabled(uid, &boot));
+    let initial_peers = peer_views(&store.lock().expect("peer store mutex"));
+    let initial_layout = layout.lock().expect("layout mutex").announcement();
 
     let status = Arc::new(Mutex::new(Status {
         role: args.role.to_string(),
@@ -554,7 +556,17 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         connected: false,
         armed: false,
         arm_required: false,
-        layout_revision: None,
+        layout_revision: Some(initial_layout.revision),
+        session_target: Some(match args.role {
+            RoleArg::Controlling => args.connect.clone(),
+            RoleArg::Controlled => args.listen.clone(),
+        }),
+        auto_enable: args.allow_unenabled,
+        remote_unlock: args.allow_remote_unlock,
+        require_arm: args.require_arm,
+        seat: args.seat.clone(),
+        peers: initial_peers,
+        layout: Some(initial_layout),
         pairing_active: false,
         pairing: None,
         pairing_error: None,
@@ -593,6 +605,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         event_tx,
         status.clone(),
         pairing.clone(),
+        store.clone(),
     ));
 
     if args.discovery {
@@ -1086,6 +1099,10 @@ fn refresh_multi_status(
         status.connected = !links.is_empty();
         status.enabled = enabled;
         status.layout_revision = Some(layout.revision());
+        status.layout = Some(layout.announcement());
+        for view in &mut status.peers {
+            view.connected = links.keys().any(|peer| hex(&peer.0) == view.peer_id);
+        }
         if let Some(owner) = owner.and_then(|peer| links.get(&peer)) {
             status.mode = format!("{:?}", owner.session.state().mode());
             status.lock = format!("{:?}", owner.session.state().lock());
@@ -2134,6 +2151,25 @@ fn log_effects(effects: &[Effect]) {
     }
 }
 
+fn peer_views(store: &PeerStore) -> Vec<PeerView> {
+    store
+        .iter()
+        .map(|record| PeerView {
+            peer_id: hex(&record.peer_id.0),
+            name: record.name.clone(),
+            address: record.address.clone(),
+            connected: false,
+        })
+        .collect()
+}
+
+fn refresh_peer_views(status: &Arc<Mutex<Status>>, store: &Arc<Mutex<PeerStore>>) {
+    let views = peer_views(&store.lock().expect("peer store mutex"));
+    if let Ok(mut status) = status.lock() {
+        status.peers = views;
+    }
+}
+
 fn refresh_status(
     status: &Arc<Mutex<Status>>,
     session: &Session<ReadHalf<PeerStream>, WriteHalf<PeerStream>, Sink>,
@@ -2150,6 +2186,10 @@ fn refresh_status(
         status.connected = connected;
         status.armed = session.is_armed();
         status.arm_required = session.requires_arm();
+        let peer = hex(&session.peer().0);
+        for view in &mut status.peers {
+            view.connected = view.peer_id == peer;
+        }
     }
 }
 
@@ -2204,6 +2244,7 @@ async fn serve_control(
     events: mpsc::Sender<Event>,
     status: Arc<Mutex<Status>>,
     pairing: PairingService,
+    store: Arc<Mutex<PeerStore>>,
 ) {
     if let Some(parent) = socket.parent() {
         if let Err(err) = fs::create_dir_all(parent) {
@@ -2284,6 +2325,7 @@ async fn serve_control(
         let policy = policy.clone();
         let layout = layout.clone();
         let layout_path = layout_path.clone();
+        let store = store.clone();
         tokio::spawn(async move {
             let _permit = permit;
             if let Err(err) = handle_control(
@@ -2294,6 +2336,7 @@ async fn serve_control(
                 policy,
                 layout,
                 layout_path,
+                store,
                 is_root,
                 client_exe,
             )
@@ -2314,6 +2357,7 @@ async fn handle_control(
     policy: ControlPolicy,
     layout: Arc<Mutex<limina_layout::Layout>>,
     layout_path: PathBuf,
+    store: Arc<Mutex<PeerStore>>,
     is_root: bool,
     client_exe: Option<PathBuf>,
 ) -> io::Result<()> {
@@ -2361,6 +2405,7 @@ async fn handle_control(
         } => {
             let reply = pairing.connect(&connect, &code, name.as_deref()).await;
             if reply.ok {
+                refresh_peer_views(&status, &store);
                 let _ = events.send(Event::ReloadPeers).await;
             }
             reply
@@ -2374,9 +2419,14 @@ async fn handle_control(
             let mut graph = layout.lock().expect("layout mutex");
             match graph.set(announce.outputs, announce.edges) {
                 Ok(()) => {
-                    if let Err(err) = persist_layout(&layout_path, &graph.announcement()) {
+                    let announcement = graph.announcement();
+                    if let Err(err) = persist_layout(&layout_path, &announcement) {
                         Reply::error(format!("layout saved in memory but not persisted: {err}"))
                     } else {
+                        if let Ok(mut status) = status.lock() {
+                            status.layout_revision = Some(graph.revision());
+                            status.layout = Some(announcement);
+                        }
                         Reply::ok(format!("layout revision {}", graph.revision()), None)
                     }
                 }

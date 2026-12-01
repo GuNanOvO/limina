@@ -5,11 +5,11 @@ mod ui;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use ksni::TrayMethods;
 use tokio::sync::mpsc;
 
-use crate::model::{Action, Model};
+use crate::model::{Action, Model, View};
 use crate::tray::AgentTray;
 use crate::ui::AgentApp;
 
@@ -25,6 +25,17 @@ struct Args {
     /// Open the pairing window on start.
     #[arg(long)]
     pair: bool,
+    /// Open a specific view on start.
+    #[arg(long, value_enum)]
+    view: Option<StartView>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum StartView {
+    Status,
+    Pair,
+    Layout,
+    Setup,
 }
 
 fn default_socket() -> Option<PathBuf> {
@@ -40,8 +51,15 @@ fn main() -> eframe::Result<()> {
         eprintln!("limina-agent: XDG_RUNTIME_DIR is not set");
         return Ok(());
     };
+    let start_view = match args.view {
+        Some(StartView::Status) | None => View::Status,
+        Some(StartView::Pair) => View::Pairing,
+        Some(StartView::Layout) => View::Layout,
+        Some(StartView::Setup) => View::Setup,
+    };
     let model = Arc::new(Mutex::new(Model {
-        visible: args.show || args.pair,
+        visible: args.show || args.pair || args.view.is_some(),
+        view: start_view,
         ..Model::default()
     }));
     let (actions, receiver) = mpsc::unbounded_channel::<Action>();
@@ -73,14 +91,18 @@ fn main() -> eframe::Result<()> {
         repaint.clone(),
         tray_handle,
     ));
-    if args.pair {
+    if args.pair || matches!(start_view, View::Pairing) {
         let _ = actions.send(Action::Pair);
+    } else if matches!(start_view, View::Layout) {
+        let _ = actions.send(Action::ShowLayout);
+    } else if matches!(start_view, View::Setup) {
+        let _ = actions.send(Action::ShowSetup);
     }
     let native = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Limina")
-            .with_inner_size([460.0, 380.0])
-            .with_min_inner_size([360.0, 260.0])
+            .with_inner_size([520.0, 600.0])
+            .with_min_inner_size([420.0, 420.0])
             .with_visible(false),
         ..Default::default()
     };

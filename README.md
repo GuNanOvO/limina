@@ -68,9 +68,18 @@ keys and peer pins in `/var/lib/limina`; role, target desktop UID, and the
 remote-unlock flag live in root-owned `/etc/limina/limina.env`. The desktop
 user controls it through `/run/limina/control.sock`, owned by the desktop UID.
 
-After login, the `limina-agent` tray icon opens a status window. On the
-controlled machine choose **Pair device…** to show the one-time code; on the
-controller enter the code there. Pairing alone does not forward input: each
+After login, the `limina-agent` tray icon opens a status window. The same
+window has **Setup** and **Layout** pages:
+
+- **Setup** chooses whether this machine controls or is controlled, the other
+  machine's session address, auto-enable, remote unlock, and arm policy. Applying
+  asks for administrator authentication and restarts the daemon.
+- **Layout** shows this screen with four edge slots. Put a paired machine on
+  any edge with the slot menu, then press **Apply arrangement**. The daemon uses
+  that graph to decide which edge is allowed to take focus.
+
+On the controlled machine choose **Pair device…** to show the one-time code; on
+the controller enter the code there. Pairing alone does not forward input: each
 boot begins disabled unless `--allow-unenabled` was selected in `limina-setup`
 or the desktop user presses **Enable input** in the tray. On a controlled machine with
 `--require-arm` in `LIMINAD_ARGS`, press **Arm remote input** in the agent before
@@ -84,7 +93,7 @@ limina discover       # if the daemon runs with --discovery
 
 If multiple peers are pinned, pass `--peer-id <32-hex>` to the controller for the
 single-link mode. For N links, add `--multi` to the controller's
-`LIMINAD_ARGS`, configure edges with:
+`LIMINAD_ARGS`, then use the visual **Layout** page or configure edges with:
 
 ```bash
 limina layout --revision 1 \
@@ -103,8 +112,9 @@ daemon/helper units, the udev rules, and the per-user agent/bridge units.
 
 For Debian/Ubuntu, `packaging/deb/build.sh` builds an installable `.deb`, and
 `packaging/deb/make-repo.sh` creates a local file:// APT repository. After
-installation run `sudo limina-setup` for the role/peer/seat wizard, then
-re-login so the `limina` group applies.
+installation run `sudo limina-setup` for the role/peer/seat wizard; the unit
+chowns the control socket to the desktop UID, so no group re-login is needed.
+The tray's **Setup** and **Layout** pages expose the same choices after install.
 
 For a two-machine test, set `LIMINA_TARGET_UID` to each desktop user's UID and
 choose one role in `/etc/limina/limina.env`; TLS is required unless an

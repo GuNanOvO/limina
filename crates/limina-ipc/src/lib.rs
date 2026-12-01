@@ -142,6 +142,26 @@ pub struct Status {
     pub arm_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_revision: Option<u64>,
+    /// Pairing/session address this daemon was started with, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_target: Option<String>,
+    /// Whether the per-boot input gate is bypassed by `--allow-unenabled`.
+    #[serde(default)]
+    pub auto_enable: bool,
+    /// Whether this daemon permits remote unlock.
+    #[serde(default)]
+    pub remote_unlock: bool,
+    /// Whether the controlled side requires a local arm window.
+    #[serde(default)]
+    pub require_arm: bool,
+    #[serde(default)]
+    pub seat: String,
+    /// Paired peers known to the daemon, with live connection state when available.
+    #[serde(default)]
+    pub peers: Vec<PeerView>,
+    /// Current local edge graph, when one has been loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LayoutAnnounce>,
     #[serde(default)]
     pub pairing_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -150,6 +170,16 @@ pub struct Status {
     pub pairing_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_result: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerView {
+    pub peer_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub connected: bool,
 }
 
 /// A pending controlled-side pairing listener.
@@ -252,6 +282,18 @@ mod tests {
                 armed: false,
                 arm_required: true,
                 layout_revision: Some(3),
+                session_target: Some("192.0.2.20:7381".to_owned()),
+                auto_enable: true,
+                remote_unlock: true,
+                require_arm: true,
+                seat: "seat0".to_owned(),
+                peers: vec![PeerView {
+                    peer_id: "01010101010101010101010101010101".to_owned(),
+                    name: "desk".to_owned(),
+                    address: Some("192.0.2.20:7381".to_owned()),
+                    connected: true,
+                }],
+                layout: None,
                 pairing_active: true,
                 pairing: Some(PairingInfo {
                     code: "12345678".to_owned(),

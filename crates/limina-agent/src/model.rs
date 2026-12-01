@@ -12,6 +12,7 @@ pub enum View {
     Status,
     Pairing,
     Layout,
+    Setup,
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +32,15 @@ pub struct Model {
     pub discovery_busy: bool,
     pub link_error: Option<String>,
     pub layout_text: String,
+    pub layout_sides: Vec<(String, String)>,
+    pub layout_seeded: bool,
+    pub setup_role: String,
+    pub setup_peer: String,
+    pub setup_seat: String,
+    pub setup_auto_enable: bool,
+    pub setup_remote_unlock: bool,
+    pub setup_require_arm: bool,
+    pub setup_busy: bool,
 }
 
 impl Default for Model {
@@ -51,6 +61,15 @@ impl Default for Model {
             discovery_busy: false,
             link_error: None,
             layout_text: String::new(),
+            layout_sides: Vec::new(),
+            layout_seeded: false,
+            setup_role: "controlling".to_owned(),
+            setup_peer: String::new(),
+            setup_seat: "seat0".to_owned(),
+            setup_auto_enable: false,
+            setup_remote_unlock: false,
+            setup_require_arm: false,
+            setup_busy: false,
         }
     }
 }
@@ -75,6 +94,16 @@ pub enum Action {
     Hide,
     Pair,
     ShowLayout,
+    ShowSetup,
+    ApplySetup {
+        role: String,
+        peer: String,
+        seat: String,
+        auto_enable: bool,
+        remote_unlock: bool,
+        require_arm: bool,
+    },
+    SetupDone(Result<String, String>),
     ApplyLayout(Vec<String>),
     Enable,
     Disable,
@@ -82,7 +111,10 @@ pub enum Action {
     Discover,
     Discovered(Result<Vec<limina_discovery::Discovered>, String>),
     Cancel,
-    Submit { address: String, code: String },
+    Submit {
+        address: String,
+        code: String,
+    },
     Quit,
 }
 
@@ -103,12 +135,73 @@ pub fn bind_address(address: &str) -> String {
     address.to_owned()
 }
 
+fn hex(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
 pub fn peer_short(peer: Option<&str>) -> String {
     match peer {
         Some(peer) if peer.len() > 8 => format!("{}…", &peer[..8]),
         Some(peer) => peer.to_owned(),
         None => "none".to_owned(),
     }
+}
+
+pub fn side_name(side: limina_proto::Side) -> &'static str {
+    match side {
+        limina_proto::Side::Left => "left",
+        limina_proto::Side::Right => "right",
+        limina_proto::Side::Top => "top",
+        limina_proto::Side::Bottom => "bottom",
+    }
+}
+
+fn edge_for_peer(
+    layout: Option<&limina_proto::LayoutAnnounce>,
+    peer_id: &str,
+) -> Option<limina_proto::Side> {
+    layout?
+        .edges
+        .iter()
+        .find(|edge| edge.from_output == 0 && hex(&edge.to_peer.0) == peer_id)
+        .map(|edge| edge.side)
+}
+
+pub fn seed_layout(model: &mut Model) {
+    let mut sides = Vec::with_capacity(model.status.peers.len());
+    for peer in &model.status.peers {
+        let side = edge_for_peer(model.status.layout.as_ref(), &peer.peer_id)
+            .map(side_name)
+            .unwrap_or("")
+            .to_owned();
+        sides.push((peer.peer_id.clone(), side));
+    }
+    if sides.len() == 1 && sides[0].1.is_empty() {
+        sides[0].1 = "right".to_owned();
+    }
+    model.layout_sides = sides;
+    model.layout_seeded = true;
+}
+
+pub fn populate_setup(model: &mut Model) {
+    model.setup_role = match model.status.role.as_str() {
+        "controlled" => "controlled".to_owned(),
+        _ => "controlling".to_owned(),
+    };
+    model.setup_peer = model.status.session_target.clone().unwrap_or_default();
+    model.setup_seat = if model.status.seat.is_empty() {
+        "seat0".to_owned()
+    } else {
+        model.status.seat.clone()
+    };
+    model.setup_auto_enable = model.status.auto_enable;
+    model.setup_remote_unlock = model.status.remote_unlock;
+    model.setup_require_arm = model.status.require_arm;
 }
 
 async fn control(socket: &Path, command: &Command) -> Result<Reply, String> {
@@ -319,25 +412,125 @@ pub async fn worker(
                     }
                     Action::Pair => show_pair(&socket, &model).await,
                     Action::ShowLayout => {
+                        refresh(&socket, &model).await;
                         if let Ok(mut model) = model.lock() {
                             model.visible = true;
                             model.view = View::Layout;
                             model.error = None;
+                            model.layout_seeded = false;
+                            seed_layout(&mut model);
                         }
+                    }
+                    Action::ShowSetup => {
+                        refresh(&socket, &model).await;
+                        if let Ok(mut model) = model.lock() {
+                            model.visible = true;
+                            model.view = View::Setup;
+                            model.error = None;
+                            populate_setup(&mut model);
+                        }
+                    }
+                    Action::ApplySetup {
+                        role,
+                        peer,
+                        seat,
+                        auto_enable,
+                        remote_unlock,
+                        require_arm,
+                    } => {
+                        if let Ok(mut model) = model.lock() {
+                            model.setup_busy = true;
+                            model.error = None;
+                        }
+                        let actions_tx = actions_tx.clone();
+                        tokio::spawn(async move {
+                            let mut command = tokio::process::Command::new("pkexec");
+                            command
+                                .arg("/usr/local/sbin/limina-setup")
+                                .arg("--noninteractive")
+                                .arg("--role")
+                                .arg(&role);
+                            if role == "controlling" {
+                                command.arg("--peer").arg(&peer);
+                            }
+                            command.arg("--seat").arg(&seat);
+                            if auto_enable {
+                                command.arg("--auto-enable");
+                            }
+                            if remote_unlock {
+                                command.arg("--remote-unlock");
+                            }
+                            if require_arm && role == "controlled" {
+                                command.arg("--require-arm");
+                            }
+                            let result = match command.output().await {
+                                Ok(output) if output.status.success() => Ok(
+                                    String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+                                ),
+                                Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+                                Err(err) => Err(format!("could not launch pkexec: {err}")),
+                            };
+                            let _ = actions_tx.send(Action::SetupDone(result));
+                        });
+                    }
+                    Action::SetupDone(result) => {
+                        if let Ok(mut model) = model.lock() {
+                            model.setup_busy = false;
+                            model.view = View::Status;
+                            match result {
+                                Ok(message) => {
+                                    model.error = None;
+                                    let summary = message
+                                        .lines()
+                                        .rev()
+                                        .find(|line| {
+                                            line.contains("configured for")
+                                                || line.contains("The tray")
+                                        })
+                                        .map(ToOwned::to_owned)
+                                        .unwrap_or_else(|| "configuration applied".to_owned());
+                                    model.notice = Some(summary);
+                                }
+                                Err(message) => {
+                                    model.error = Some(if message.is_empty() {
+                                        "configuration failed".to_owned()
+                                    } else {
+                                        message
+                                    });
+                                }
+                            }
+                        }
+                        refresh(&socket, &model).await;
                     }
                     Action::ApplyLayout(specs) => {
                         match limina_layout::parse_edge_specs(&specs) {
                             Ok(edges) => {
+                                let (revision, outputs) = model
+                                    .lock()
+                                    .map(|model| {
+                                        (
+                                            model.status.layout_revision.unwrap_or(0) + 1,
+                                            model
+                                                .status
+                                                .layout
+                                                .as_ref()
+                                                .map(|layout| layout.outputs.clone())
+                                                .unwrap_or_else(|| {
+                                                    vec![limina_proto::OutputAnnounce {
+                                                        id: 0,
+                                                        width: 1920,
+                                                        height: 1080,
+                                                        scale_milli: 1000,
+                                                        seat: "seat0".to_owned(),
+                                                    }]
+                                                }),
+                                        )
+                                    })
+                                    .unwrap_or((1, Vec::new()));
                                 let command = Command::Layout {
                                     announce: limina_proto::LayoutAnnounce {
-                                        revision: 1,
-                                        outputs: vec![limina_proto::OutputAnnounce {
-                                            id: 0,
-                                            width: 1920,
-                                            height: 1080,
-                                            scale_milli: 1000,
-                                            seat: "seat0".to_owned(),
-                                        }],
+                                        revision,
+                                        outputs,
                                         edges,
                                     },
                                 };
@@ -478,5 +671,76 @@ mod tests {
         assert!(!model.visible);
         assert_eq!(model.view, View::Status);
         assert!(!model.controlled());
+    }
+
+    #[test]
+    fn layout_seed_uses_persisted_edges_and_defaults_one_peer_right() {
+        let peer_a = limina_proto::PeerId([0x11; 16]);
+        let peer_b = limina_proto::PeerId([0x22; 16]);
+        let mut model = Model::default();
+        model.status.peers = vec![
+            limina_ipc::PeerView {
+                peer_id: "11111111111111111111111111111111".to_owned(),
+                name: "left".to_owned(),
+                address: None,
+                connected: true,
+            },
+            limina_ipc::PeerView {
+                peer_id: "22222222222222222222222222222222".to_owned(),
+                name: "right".to_owned(),
+                address: None,
+                connected: false,
+            },
+        ];
+        model.status.layout = Some(limina_proto::LayoutAnnounce {
+            revision: 2,
+            outputs: Vec::new(),
+            edges: vec![limina_proto::LayoutEdge {
+                from_output: 0,
+                side: limina_proto::Side::Left,
+                to_peer: peer_a,
+                to_output: 0,
+            }],
+        });
+        seed_layout(&mut model);
+        assert_eq!(model.layout_sides[0].1, "left");
+        assert_eq!(model.layout_sides[1].1, "");
+
+        let mut single = Model::default();
+        single.status.peers = vec![limina_ipc::PeerView {
+            peer_id: "22222222222222222222222222222222".to_owned(),
+            name: "only".to_owned(),
+            address: None,
+            connected: false,
+        }];
+        single.status.layout = Some(limina_proto::LayoutAnnounce {
+            revision: 1,
+            outputs: Vec::new(),
+            edges: vec![limina_proto::LayoutEdge {
+                from_output: 0,
+                side: limina_proto::Side::Right,
+                to_peer: peer_b,
+                to_output: 0,
+            }],
+        });
+        seed_layout(&mut single);
+        assert_eq!(single.layout_sides[0].1, "right");
+    }
+
+    #[test]
+    fn setup_populates_from_daemon_status() {
+        let mut model = Model::default();
+        model.status.role = "controlled".to_owned();
+        model.status.session_target = Some("0.0.0.0:7381".to_owned());
+        model.status.seat = "seat1".to_owned();
+        model.status.auto_enable = true;
+        model.status.remote_unlock = true;
+        model.status.require_arm = true;
+        populate_setup(&mut model);
+        assert_eq!(model.setup_role, "controlled");
+        assert_eq!(model.setup_seat, "seat1");
+        assert!(model.setup_auto_enable);
+        assert!(model.setup_remote_unlock);
+        assert!(model.setup_require_arm);
     }
 }

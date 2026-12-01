@@ -27,13 +27,13 @@ if ! id limina >/dev/null 2>&1; then
     sudo useradd --system --gid limina --home-dir /var/lib/limina \
         --no-create-home --shell /usr/sbin/nologin limina
 fi
-sudo usermod -aG limina "$TARGET_USER"
 
 sudo install -Dm755 target/release/liminad /usr/local/bin/liminad
 sudo install -Dm755 target/release/limina /usr/local/bin/limina
 sudo install -Dm755 target/release/limina-bridge /usr/local/bin/limina-bridge
 sudo install -Dm755 target/release/limina-agent /usr/local/bin/limina-agent
 sudo install -Dm755 target/release/limina-helper /usr/local/libexec/limina-helper
+sudo install -Dm755 packaging/limina-setup.sh /usr/local/sbin/limina-setup
 
 sudo install -Dm644 packaging/udev/70-limina.rules /etc/udev/rules.d/70-limina.rules
 sudo install -Dm644 packaging/systemd/limina-helper.service /etc/systemd/system/limina-helper.service
@@ -145,7 +145,7 @@ fi
 if [ -S "/run/user/$TARGET_UID/bus" ]; then
     USER_ENV=(XDG_RUNTIME_DIR="/run/user/$TARGET_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus")
     sudo -u "$TARGET_USER" env "${USER_ENV[@]}" systemctl --user daemon-reload || true
-    sudo -u "$TARGET_USER" env "${USER_ENV[@]}" systemctl --user enable limina-agent limina-bridge || true
+    sudo -u "$TARGET_USER" env "${USER_ENV[@]}" systemctl --user enable --now limina-agent limina-bridge || true
     if command -v qdbus6 >/dev/null 2>&1; then
         sudo -u "$TARGET_USER" env "${USER_ENV[@]}" qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure || true
     fi
@@ -160,8 +160,8 @@ cat <<EOF
 
 Limina system files installed for $TARGET_USER.
 
-Log out and back in so the new 'limina' group membership applies. Then
-review /etc/limina/limina.env and pair:
+The control socket is owned by $TARGET_USER, so no group re-login is needed.
+Review /etc/limina/limina.env and pair:
 
   journalctl -u limina-system -f
   limina status
@@ -170,7 +170,7 @@ The daemon runs as the dedicated 'limina' system user. Its TLS key and peer
 pins live in /var/lib/limina (0700, limina:limina), not in the desktop home.
 
 Agent and edge bridge are enabled when a user systemd bus was available.
-After the re-login they start automatically. If they did not:
+They start immediately when the bus is present. If they did not:
 
   systemctl --user daemon-reload
   systemctl --user enable --now limina-bridge limina-agent

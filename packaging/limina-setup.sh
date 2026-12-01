@@ -3,12 +3,39 @@
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
-    echo "Run this through sudo from the desktop user." >&2
+    echo "Run this through sudo or pkexec from the desktop user." >&2
     exit 1
 fi
-TARGET_USER="${SUDO_USER:-${LIMINA_TARGET_USER:-}}"
+
+ROLE="${LIMINA_ROLE:-}"
+PEER="${LIMINA_PEER:-}"
+SEAT="${LIMINA_SEAT:-}"
+REMOTE_UNLOCK="${LIMINA_REMOTE_UNLOCK:-}"
+REQUIRE_ARM="${LIMINA_REQUIRE_ARM:-}"
+AUTO_ENABLE="${LIMINA_AUTO_ENABLE:-}"
+NONINTERACTIVE="${LIMINA_NONINTERACTIVE:-}"
+TARGET_USER="${LIMINA_TARGET_USER:-}"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --noninteractive) NONINTERACTIVE=1; shift ;;
+        --role) ROLE="${2:-}"; shift 2 ;;
+        --peer) PEER="${2:-}"; shift 2 ;;
+        --seat) SEAT="${2:-}"; shift 2 ;;
+        --target-user) TARGET_USER="${2:-}"; shift 2 ;;
+        --remote-unlock) REMOTE_UNLOCK=1; shift ;;
+        --auto-enable) AUTO_ENABLE=1; shift ;;
+        --require-arm) REQUIRE_ARM=1; shift ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+if [ -z "$TARGET_USER" ]; then
+    TARGET_USER="${SUDO_USER:-}"
+fi
+if [ -z "$TARGET_USER" ] && [ -n "${PKEXEC_UID:-}" ]; then
+    TARGET_USER="$(getent passwd "$PKEXEC_UID" | cut -d: -f1)"
+fi
 if [ -z "$TARGET_USER" ] || [ "$TARGET_USER" = root ]; then
-    echo "Set LIMINA_TARGET_USER or run via sudo from the desktop user." >&2
+    echo "Set LIMINA_TARGET_USER, pass --target-user, or run via sudo/pkexec from the desktop user." >&2
     exit 1
 fi
 TARGET_UID="$(id -u "$TARGET_USER")"
@@ -18,13 +45,13 @@ TARGET_GROUP="$(id -gn "$TARGET_USER")"
 # The control socket is chowned to the desktop UID by the unit's
 # ExecStartPost, so no group re-login is required.
 
-ROLE="${LIMINA_ROLE:-}"
-PEER="${LIMINA_PEER:-}"
-SEAT="${LIMINA_SEAT:-}"
-REMOTE_UNLOCK="${LIMINA_REMOTE_UNLOCK:-}"
-REQUIRE_ARM="${LIMINA_REQUIRE_ARM:-}"
-AUTO_ENABLE="${LIMINA_AUTO_ENABLE:-}"
-if [ -t 0 ] && [ -z "${LIMINA_NONINTERACTIVE:-}" ]; then
+case "$ROLE" in
+    controlling|controller) ROLE=controlling ;;
+    controlled) ;;
+    "") ;;
+    *) echo "unknown role: $ROLE" >&2; exit 1 ;;
+esac
+if [ -t 0 ] && [ -z "$NONINTERACTIVE" ]; then
     [ -n "$ROLE" ] || read -r -p "Role [controlling/controlled]: " ROLE
     case "$ROLE" in
         controlling|controller) ROLE=controlling ;;
@@ -44,6 +71,19 @@ if [ -t 0 ] && [ -z "${LIMINA_NONINTERACTIVE:-}" ]; then
         read -r -p "Require local arm before remote focus? [y/N]: " REQUIRE_ARM
     fi
 fi
+if [ -z "$ROLE" ]; then
+    echo "role is required (--role controlling|controlled)" >&2
+    exit 1
+fi
+if [ "$ROLE" = controlling ]; then
+    case "$PEER" in
+        "") echo "controlled address is required for a controller" >&2; exit 1 ;;
+        *[!A-Za-z0-9.:_\[\]-]*) echo "invalid controlled address" >&2; exit 1 ;;
+    esac
+fi
+case "$SEAT" in
+    *[!A-Za-z0-9._-]*) echo "invalid seat" >&2; exit 1 ;;
+esac
 
 ARGS="--role $ROLE"
 if [ "$ROLE" = controlling ]; then

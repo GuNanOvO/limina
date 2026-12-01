@@ -4,7 +4,7 @@ use std::time::Duration;
 use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::model::{Action, Model, View, bind_address, grouped_code, peer_short};
+use crate::model::{Action, Model, View, bind_address, grouped_code, peer_short, seed_layout};
 
 const INK: egui::Color32 = egui::Color32::from_rgb(238, 233, 224);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(155, 149, 139);
@@ -94,6 +94,11 @@ impl AgentApp {
             ui.set_width(ui.available_width());
             Self::status_row(ui, "Lock", &model.status.lock);
             Self::status_row(ui, "Peer", &peer_short(model.status.peer.as_deref()));
+            Self::status_row(
+                ui,
+                "Machines",
+                &format!("{} paired", model.status.peers.len()),
+            );
             Self::status_row(ui, "Epoch", &model.status.epoch.to_string());
             Self::status_row(
                 ui,
@@ -126,9 +131,9 @@ impl AgentApp {
             }
         });
         ui.add_space(16.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let pair = ui.add_sized(
-                [150.0, 36.0],
+                [140.0, 36.0],
                 egui::Button::new(egui::RichText::new("Pair device…").strong()),
             );
             if pair.clicked() {
@@ -139,6 +144,12 @@ impl AgentApp {
                 .clicked()
             {
                 let _ = actions.send(Action::ShowLayout);
+            }
+            if ui
+                .add_sized([100.0, 36.0], egui::Button::new("Setup"))
+                .clicked()
+            {
+                let _ = actions.send(Action::ShowSetup);
             }
             let toggle = if model.status.enabled {
                 "Disable input"
@@ -151,7 +162,7 @@ impl AgentApp {
                 Action::Enable
             };
             if ui
-                .add_sized([130.0, 36.0], egui::Button::new(toggle))
+                .add_sized([122.0, 36.0], egui::Button::new(toggle))
                 .clicked()
             {
                 let _ = actions.send(action);
@@ -357,44 +368,516 @@ impl AgentApp {
     }
 }
 
+fn side_label(side: &str) -> &str {
+    match side {
+        "left" => "Left edge",
+        "right" => "Right edge",
+        "top" => "Top edge",
+        "bottom" => "Bottom edge",
+        _ => "Unplaced",
+    }
+}
+
+fn peer_by_id<'a>(model: &'a Model, peer_id: &str) -> Option<&'a limina_ipc::PeerView> {
+    model
+        .status
+        .peers
+        .iter()
+        .find(|peer| peer.peer_id == peer_id)
+}
+
+fn peer_label(peer: &limina_ipc::PeerView) -> String {
+    if peer.name.is_empty() || peer.name == "paired" {
+        peer_short(Some(&peer.peer_id))
+    } else {
+        format!("{}  {}", peer.name, peer_short(Some(&peer.peer_id)))
+    }
+}
+
+fn peer_chip_label(peer: &limina_ipc::PeerView) -> String {
+    if peer.name.is_empty() || peer.name == "paired" {
+        peer_short(Some(&peer.peer_id))
+    } else {
+        peer.name.clone()
+    }
+}
+
+fn assigned_peer(model: &Model, side: &str) -> Option<String> {
+    model
+        .layout_sides
+        .iter()
+        .find(|(_, assigned)| assigned == side)
+        .map(|(peer, _)| peer.clone())
+}
+
+fn assign_peer(model: &mut Model, side: &str, peer_id: String) {
+    for (id, assigned) in &mut model.layout_sides {
+        if *assigned == side {
+            *assigned = String::new();
+        }
+        if *id == peer_id {
+            *assigned = side.to_owned();
+        }
+    }
+}
+
+fn edge_slot(ui: &mut egui::Ui, model: &mut Model, side: &'static str, width: f32) {
+    let current = assigned_peer(model, side);
+    let current_label = current
+        .as_deref()
+        .and_then(|id| peer_by_id(model, id))
+        .map(peer_chip_label)
+        .unwrap_or_else(|| "Empty".to_owned());
+    let connected = current
+        .as_deref()
+        .and_then(|id| peer_by_id(model, id))
+        .is_some_and(|peer| peer.connected);
+    let mut chosen: Option<String> = None;
+
+    ui.allocate_ui_with_layout(
+        egui::vec2(width + 22.0, 104.0),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_clip_rect(ui.max_rect());
+            egui::Frame::new()
+                .fill(if current.is_some() { CARD } else { SURFACE })
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    if current.is_some() { ACCENT } else { BORDER },
+                ))
+                .corner_radius(12)
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.label(
+                        egui::RichText::new(side_label(side))
+                            .size(10.0)
+                            .color(MUTED),
+                    );
+                    ui.add_space(3.0);
+                    egui::ComboBox::from_id_salt(format!("layout-side-{side}"))
+                        .selected_text(egui::RichText::new(current_label).size(12.0))
+                        .width(width - 18.0)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(current.is_none(), "Empty").clicked() {
+                                chosen = Some(String::new());
+                            }
+                            for peer in &model.status.peers {
+                                let selected = current.as_deref() == Some(peer.peer_id.as_str());
+                                if ui.selectable_label(selected, peer_label(peer)).clicked() {
+                                    chosen = Some(peer.peer_id.clone());
+                                }
+                            }
+                        });
+                    if current.is_some() {
+                        ui.add_space(3.0);
+                        ui.label(
+                            egui::RichText::new(if connected { "connected" } else { "offline" })
+                                .size(9.0)
+                                .color(if connected { ACCENT } else { MUTED }),
+                        );
+                    }
+                });
+        },
+    );
+    if let Some(peer_id) = chosen {
+        assign_peer(model, side, peer_id);
+    }
+}
+
+fn layout_center(ui: &mut egui::Ui, model: &Model) {
+    let paired = model.status.peers.len();
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(egui::Stroke::new(1.0_f32, BORDER))
+        .corner_radius(12)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(120.0);
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new("THIS SCREEN").size(10.0).color(MUTED));
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Desktop").size(16.0).strong());
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{paired} paired machine{}",
+                        if paired == 1 { "" } else { "s" }
+                    ))
+                    .size(10.0)
+                    .color(MUTED),
+                );
+            });
+        });
+}
+
+fn setup_role_card(ui: &mut egui::Ui, selected: bool, title: &str, detail: &str) -> egui::Response {
+    let fill = if selected { CARD } else { SURFACE };
+    let stroke = if selected { ACCENT } else { BORDER };
+    let response = egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(
+            if selected { 2.0_f32 } else { 1.0_f32 },
+            stroke,
+        ))
+        .corner_radius(12)
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_min_height(72.0);
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new(title).size(15.0).strong());
+            ui.add_space(3.0);
+            ui.label(egui::RichText::new(detail).size(11.0).color(MUTED));
+        })
+        .response;
+    response.interact(egui::Sense::click())
+}
+
+fn setup_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new("This machine").size(28.0).strong());
+    ui.add_space(3.0);
+    ui.label(
+        egui::RichText::new(
+            "Choose what this computer does, then apply. The daemon restarts once.",
+        )
+        .size(12.0)
+        .color(MUTED),
+    );
+    ui.add_space(16.0);
+
+    ui.label(egui::RichText::new("Role").size(11.0).strong().color(MUTED));
+    ui.add_space(6.0);
+    ui.columns(2, |columns| {
+        if setup_role_card(
+            &mut columns[0],
+            model.setup_role == "controlling",
+            "Controls this desk",
+            "Its keyboard and pointer drive the other machine.",
+        )
+        .clicked()
+        {
+            model.setup_role = "controlling".to_owned();
+        }
+        if setup_role_card(
+            &mut columns[1],
+            model.setup_role == "controlled",
+            "Is controlled",
+            "Accepts keyboard and pointer from the controller.",
+        )
+        .clicked()
+        {
+            model.setup_role = "controlled".to_owned();
+        }
+    });
+    ui.add_space(16.0);
+
+    if model.setup_role == "controlling" {
+        ui.label(
+            egui::RichText::new("Other machine")
+                .size(11.0)
+                .strong()
+                .color(MUTED),
+        );
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut model.setup_peer)
+                .hint_text("192.0.2.20:7381")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!model.discovery_busy, egui::Button::new("Scan LAN"))
+                .clicked()
+            {
+                let _ = actions.send(Action::Discover);
+            }
+            if model.discovery_busy {
+                ui.spinner();
+                ui.label(egui::RichText::new("searching…").size(11.0).color(MUTED));
+            }
+        });
+        if !model.discovered.is_empty() {
+            ui.add_space(4.0);
+            for peer in &model.discovered {
+                if peer.announcement.role != limina_proto::Role::Controlled {
+                    continue;
+                }
+                let address = format!("{}:{}", peer.address.ip(), peer.announcement.port);
+                if ui
+                    .button(format!("{}  {}", peer.announcement.name, address))
+                    .clicked()
+                {
+                    model.setup_peer = address;
+                }
+            }
+        }
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("Use the controlled machine's session port (usually 7381).")
+                .size(10.0)
+                .color(MUTED),
+        );
+    } else {
+        egui::Frame::new()
+            .fill(CARD)
+            .stroke(egui::Stroke::new(1.0_f32, BORDER))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Listening for a controller")
+                        .size(13.0)
+                        .strong(),
+                );
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new("Session 0.0.0.0:7381 · pairing 0.0.0.0:7382")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            });
+    }
+    ui.add_space(16.0);
+
+    ui.checkbox(
+        &mut model.setup_auto_enable,
+        "Forward input automatically after reboot",
+    );
+    ui.label(
+        egui::RichText::new("Off by default. Enabling skips the per-boot local Enable step; only do this on a trusted LAN.")
+            .size(10.0)
+            .color(MUTED),
+    );
+    ui.add_space(8.0);
+    ui.checkbox(
+        &mut model.setup_remote_unlock,
+        "Allow remote unlock on the lock screen",
+    );
+    if model.setup_role == "controlled" {
+        ui.add_space(8.0);
+        ui.checkbox(
+            &mut model.setup_require_arm,
+            "Require local Arm before remote focus",
+        );
+    }
+
+    ui.add_space(12.0);
+    ui.collapsing("Advanced", |ui| {
+        ui.label(egui::RichText::new("logind seat").size(10.0).color(MUTED));
+        ui.add(egui::TextEdit::singleline(&mut model.setup_seat).hint_text("seat0"));
+    });
+    ui.add_space(14.0);
+
+    let ready = !model.setup_busy
+        && (model.setup_role == "controlled" || !model.setup_peer.trim().is_empty());
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                !model.setup_busy && ready,
+                egui::Button::new(egui::RichText::new("Apply & restart").strong())
+                    .min_size([160.0, 36.0].into()),
+            )
+            .clicked()
+        {
+            let _ = actions.send(Action::ApplySetup {
+                role: model.setup_role.clone(),
+                peer: model.setup_peer.trim().to_owned(),
+                seat: if model.setup_seat.trim().is_empty() {
+                    "seat0".to_owned()
+                } else {
+                    model.setup_seat.trim().to_owned()
+                },
+                auto_enable: model.setup_auto_enable,
+                remote_unlock: model.setup_remote_unlock,
+                require_arm: model.setup_require_arm,
+            });
+        }
+        if ui
+            .add_sized([90.0, 36.0], egui::Button::new("Back"))
+            .clicked()
+        {
+            let _ = actions.send(Action::Show);
+        }
+        if model.setup_busy {
+            ui.spinner();
+            ui.label(
+                egui::RichText::new("waiting for authentication…")
+                    .size(11.0)
+                    .color(MUTED),
+            );
+        }
+    });
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new(
+            "Applying asks for administrator authentication and restarts the Limina daemon.",
+        )
+        .size(10.0)
+        .color(MUTED),
+    );
+    if let Some(error) = model.error.as_ref() {
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new(error).size(12.0).color(ERROR));
+    }
+    if let Some(notice) = model.notice.as_ref() {
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new(notice).size(12.0).color(MUTED));
+    }
+}
+
 fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
     ui.add_space(4.0);
     ui.label(
-        egui::RichText::new("LIMINA / LAYOUT")
-            .size(11.0)
-            .strong()
-            .color(ACCENT),
+        egui::RichText::new("Screen arrangement")
+            .size(28.0)
+            .strong(),
     );
-    ui.add_space(2.0);
-    ui.label(egui::RichText::new("N-machine edges").size(28.0).strong());
-    ui.add_space(6.0);
+    ui.add_space(4.0);
+
+    if model.controlled() {
+        ui.label(
+            egui::RichText::new("Screen position is set on the controlling machine. This machine only shows its current connection.")
+                .size(12.0)
+                .color(MUTED),
+        );
+        ui.add_space(14.0);
+        let _ = ui
+            .button("Back")
+            .clicked()
+            .then(|| actions.send(Action::Show));
+        if let Some(error) = model.error.as_ref() {
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new(error).size(12.0).color(ERROR));
+        }
+        return;
+    }
+
+    if !model.layout_seeded || model.layout_sides.len() != model.status.peers.len() {
+        seed_layout(model);
+    }
+    if model.status.peers.is_empty() {
+        egui::Frame::new()
+            .fill(CARD)
+            .stroke(egui::Stroke::new(1.0_f32, BORDER))
+            .corner_radius(12)
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("No paired machines yet")
+                        .size(15.0)
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Pair a machine first, then place it on an edge of this screen.",
+                    )
+                    .size(12.0)
+                    .color(MUTED),
+                );
+                ui.add_space(10.0);
+                if ui.button("Pair a machine…").clicked() {
+                    let _ = actions.send(Action::Pair);
+                }
+            });
+        ui.add_space(10.0);
+        if ui.button("Back").clicked() {
+            let _ = actions.send(Action::Show);
+        }
+        return;
+    }
+
     ui.label(
-        egui::RichText::new("One edge per line: FROM:SIDE:PEER_HEX:TO")
-            .size(12.0)
-            .color(MUTED),
+        egui::RichText::new(
+            "Moving the pointer across an assigned edge switches keyboard and pointer control.",
+        )
+        .size(12.0)
+        .color(MUTED),
     );
-    ui.label(
-        egui::RichText::new("Example: 0:right:<peer-id>:0")
-            .size(11.0)
-            .color(MUTED),
-    );
-    ui.add_space(10.0);
-    egui::ScrollArea::vertical()
-        .max_height(220.0)
-        .show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut model.layout_text)
-                    .desired_rows(8)
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(f32::INFINITY),
-            );
-        });
     ui.add_space(12.0);
-    ui.horizontal(|ui| {
+    ui.vertical_centered(|ui| {
+        edge_slot(ui, model, "top", 200.0);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            edge_slot(ui, model, "left", 96.0);
+            ui.add_space(4.0);
+            layout_center(ui, model);
+            ui.add_space(4.0);
+            edge_slot(ui, model, "right", 96.0);
+        });
+        ui.add_space(6.0);
+        edge_slot(ui, model, "bottom", 200.0);
+    });
+    ui.add_space(12.0);
+    ui.horizontal_wrapped(|ui| {
+        let specs: Vec<String> = model
+            .layout_sides
+            .iter()
+            .filter(|(_, side)| !side.is_empty())
+            .map(|(peer, side)| format!("0:{side}:{peer}:0"))
+            .collect();
+        let has_duplicate = {
+            let mut sides: Vec<&str> = model
+                .layout_sides
+                .iter()
+                .map(|(_, side)| side.as_str())
+                .filter(|side| !side.is_empty())
+                .collect();
+            sides.sort_unstable();
+            sides.windows(2).any(|pair| pair[0] == pair[1])
+        };
         if ui
-            .add_sized([110.0, 36.0], egui::Button::new("Apply"))
+            .add_enabled(
+                !has_duplicate && !specs.is_empty(),
+                egui::Button::new(egui::RichText::new("Apply arrangement").strong())
+                    .min_size([160.0, 36.0].into()),
+            )
             .clicked()
         {
+            let _ = actions.send(Action::ApplyLayout(specs));
+        }
+        if ui
+            .add_sized([80.0, 36.0], egui::Button::new("Back"))
+            .clicked()
+        {
+            let _ = actions.send(Action::Show);
+        }
+        if has_duplicate {
+            ui.label(
+                egui::RichText::new("Each edge needs a different machine")
+                    .size(11.0)
+                    .color(ERROR),
+            );
+        }
+    });
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new(
+            "A machine can sit on only one edge. Unassigned edges do not trigger focus.",
+        )
+        .size(10.0)
+        .color(MUTED),
+    );
+    ui.add_space(10.0);
+    ui.collapsing("Advanced edge syntax", |ui| {
+        ui.label(
+            egui::RichText::new("FROM:SIDE:PEER_HEX:TO, one edge per line")
+                .size(10.0)
+                .color(MUTED),
+        );
+        egui::ScrollArea::vertical()
+            .max_height(120.0)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut model.layout_text)
+                        .desired_rows(4)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        if ui.button("Apply advanced text").clicked() {
             let specs = model
                 .layout_text
                 .lines()
@@ -404,16 +887,14 @@ fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<A
                 .collect();
             let _ = actions.send(Action::ApplyLayout(specs));
         }
-        if ui
-            .add_sized([110.0, 36.0], egui::Button::new("Back"))
-            .clicked()
-        {
-            let _ = actions.send(Action::Show);
-        }
     });
     if let Some(error) = model.error.as_ref() {
         ui.add_space(8.0);
         ui.label(egui::RichText::new(error).size(12.0).color(ERROR));
+    }
+    if let Some(notice) = model.notice.as_ref() {
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new(notice).size(11.0).color(MUTED));
     }
 }
 
@@ -456,11 +937,55 @@ impl eframe::App for AgentApp {
                     match model.view {
                         View::Pairing => Self::pairing_view(ui, &mut model, &self.actions),
                         View::Layout => layout_view(ui, &mut model, &self.actions),
+                        View::Setup => setup_view(ui, &mut model, &self.actions),
                         View::Status => Self::status_view(ui, &mut model, &self.actions),
                     }
                 });
             });
         drop(model);
         ctx.request_repaint_after(Duration::from_millis(900));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(id: &str, name: &str) -> limina_ipc::PeerView {
+        limina_ipc::PeerView {
+            peer_id: id.to_owned(),
+            name: name.to_owned(),
+            address: None,
+            connected: false,
+        }
+    }
+
+    #[test]
+    fn assigning_a_peer_moves_it_without_duplicating_a_side() {
+        let mut model = Model::default();
+        model.status.peers = vec![
+            peer("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "alpha"),
+            peer("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "beta"),
+        ];
+        model.layout_sides = vec![
+            (
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                "left".to_owned(),
+            ),
+            (
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                "right".to_owned(),
+            ),
+        ];
+        assign_peer(
+            &mut model,
+            "left",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+        );
+        assert_eq!(model.layout_sides[0].1, "");
+        assert_eq!(model.layout_sides[1].1, "left");
+        assign_peer(&mut model, "left", String::new());
+        assert_eq!(model.layout_sides[0].1, "");
+        assert_eq!(model.layout_sides[1].1, "");
     }
 }

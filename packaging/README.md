@@ -36,7 +36,10 @@ sudo limina-setup
 `limina-setup` is the first-run wizard; it writes `/etc/limina/limina.env`,
 installs/enables the KWin edge plugin for the desktop user, starts the tray and
 bridge when a graphical session bus exists, and asks for remote-unlock, arm,
-and auto-enable policy. No logout is required for the control socket.
+and auto-enable policy. The installed tray exposes the same role and screen
+arrangement controls through **Setup** and **Layout**; applying from the GUI
+uses `pkexec limina-setup` and restarts the daemon. No logout is required for
+the control socket.
 
 The installer creates the `limina` system user, installs the units, and, when
 run from a terminal, asks for the role, peer address, seat, remote-unlock, and
