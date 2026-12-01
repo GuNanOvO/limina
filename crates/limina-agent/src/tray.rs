@@ -29,12 +29,19 @@ impl Tray for AgentTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let (mode, peer) = self
+        let (mode, peer, capture_enabled) = self
             .model
             .lock()
-            .map(|model| (model.mode_line(), peer_short(model.status.peer.as_deref())))
-            .unwrap_or_else(|_| ("Limina unavailable".to_owned(), "none".to_owned()));
+            .map(|model| {
+                (
+                    model.mode_line(),
+                    peer_short(model.status.peer.as_deref()),
+                    model.status.enabled,
+                )
+            })
+            .unwrap_or_else(|_| ("Limina unavailable".to_owned(), "none".to_owned(), false));
         let pair = self.actions.clone();
+        let capture = self.actions.clone();
         let layout = self.actions.clone();
         let reconnect = self.actions.clone();
         let discover = self.actions.clone();
@@ -53,6 +60,27 @@ impl Tray for AgentTray {
             }
             .into(),
             MenuItem::Separator,
+            StandardItem {
+                label: if capture_enabled {
+                    "Stop capture".to_owned()
+                } else {
+                    "Resume capture".to_owned()
+                },
+                icon_name: if capture_enabled {
+                    "media-playback-pause".to_owned()
+                } else {
+                    "media-playback-start".to_owned()
+                },
+                activate: Box::new(move |_| {
+                    let _ = capture.send(if capture_enabled {
+                        Action::Suspend
+                    } else {
+                        Action::Resume
+                    });
+                }),
+                ..Default::default()
+            }
+            .into(),
             StandardItem {
                 label: "Pair device…".to_owned(),
                 icon_name: "network-connect".to_owned(),

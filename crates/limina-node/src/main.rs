@@ -80,6 +80,49 @@ enum Event {
     Reconnect {
         reply: oneshot::Sender<Reply>,
     },
+    Suspend {
+        reply: oneshot::Sender<Reply>,
+    },
+    Resume {
+        reply: oneshot::Sender<Reply>,
+    },
+}
+
+/// Local escape hatch for a single-keyboard setup: this chord is consumed by
+/// the daemon on every node, including a non-focus source, and reclaims focus
+/// locally with an explicit takeover.
+#[derive(Default)]
+struct FocusHotkey {
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    f12_down: bool,
+}
+
+impl FocusHotkey {
+    fn feed(&mut self, events: &[InputEvent]) -> bool {
+        let mut trigger = false;
+        for event in events {
+            if event.kind != 1 {
+                continue;
+            }
+            let pressed = event.value != 0;
+            match event.code {
+                29 | 97 => self.ctrl = pressed,  // KEY_LEFTCTRL / RIGHTCTRL
+                56 | 100 => self.alt = pressed,  // KEY_LEFTALT / RIGHTALT
+                42 | 54 => self.shift = pressed, // KEY_LEFTSHIFT / RIGHTSHIFT
+                88 => {
+                    // KEY_F12: trigger once on the initial press.
+                    if event.value == 1 && !self.f12_down && self.ctrl && self.alt && self.shift {
+                        trigger = true;
+                    }
+                    self.f12_down = pressed;
+                }
+                _ => {}
+            }
+        }
+        trigger
+    }
 }
 
 struct PairingService {
@@ -540,6 +583,8 @@ fn focus_message_with(
 enum HelperCommand {
     Apply(InputBatch),
     ReleaseAll,
+    ReleaseLocal,
+    GrabLocal,
     Warp { side: String, along: u16 },
 }
 
@@ -628,6 +673,24 @@ async fn helper_loop(
                                 break;
                             }
                         }
+                        Some(HelperCommand::ReleaseLocal) => {
+                            if helper.release().await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(HelperCommand::GrabLocal) => {
+                            match helper.grab().await {
+                                Ok(()) => {
+                                    if events.is_none() {
+                                        events = helper.take_events();
+                                    }
+                                }
+                                Err(err) if helper_has_no_devices(&err) => {
+                                    events = None;
+                                }
+                                Err(_) => break,
+                            }
+                        }
                         Some(HelperCommand::Warp { side, along }) => {
                             if helper_warp(&mut helper, &side, along).await.is_err() {
                                 break;
@@ -640,6 +703,20 @@ async fn helper_loop(
                     let Some(command) = command else { return; };
                     let ok = match command {
                         HelperCommand::ReleaseAll => helper.release_all().await.is_ok(),
+                        HelperCommand::ReleaseLocal => helper.release().await.is_ok(),
+                        HelperCommand::GrabLocal => match helper.grab().await {
+                            Ok(()) => {
+                                if events.is_none() {
+                                    events = helper.take_events();
+                                }
+                                true
+                            }
+                            Err(err) if helper_has_no_devices(&err) => {
+                                events = None;
+                                true
+                            }
+                            Err(_) => false,
+                        },
                         HelperCommand::Warp { side, along } => {
                             helper_warp(&mut helper, &side, along).await.is_ok()
                         }
@@ -897,6 +974,22 @@ async fn handle_control(
                 rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
             }
         }
+        Command::Suspend => {
+            let (tx, rx) = oneshot::channel();
+            if events.send(Event::Suspend { reply: tx }).await.is_err() {
+                Reply::error("daemon stopped")
+            } else {
+                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+            }
+        }
+        Command::Resume => {
+            let (tx, rx) = oneshot::channel();
+            if events.send(Event::Resume { reply: tx }).await.is_err() {
+                Reply::error("daemon stopped")
+            } else {
+                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+            }
+        }
         command @ Command::Edge { .. } => {
             let (side, along) = match (command.side(), command.along()) {
                 (Some(side), Some(along)) => (side, along),
@@ -1081,6 +1174,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut focus_announce = tokio::time::interval(Duration::from_secs(1));
     let mut edge_suppressed_until: Option<Instant> = None;
     let mut focus_guard_until: Option<Instant> = None;
+    let mut focus_hotkey = FocusHotkey::default();
+    let mut session_enabled = true;
 
     loop {
         tokio::select! {
@@ -1118,6 +1213,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 let Some(event) = event else { break; };
                 match event {
                     Event::Edge { side, along, reply } => {
+                        if !session_enabled {
+                            let _ = reply.send(Reply::error("capture is suspended"));
+                            continue;
+                        }
                         if edge_suppressed_until.is_some_and(|until| Instant::now() < until) {
                             let _ = reply.send(Reply::error("entry edge suppressed"));
                             continue;
@@ -1148,6 +1247,32 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     Event::Reconnect { reply } => {
                         mesh.reconnect();
                         let _ = reply.send(Reply::ok("mesh reconnect requested", None));
+                    }
+                    Event::Suspend { reply } => {
+                        if !session_enabled {
+                            let _ = reply.send(Reply::ok("capture already suspended", None));
+                            continue;
+                        }
+                        session_enabled = false;
+                        if let Ok(mut status) = status.lock() {
+                            status.enabled = false;
+                        }
+                        send_helper(&helper, HelperCommand::ReleaseLocal).await;
+                        focus = local;
+                        generation = takeover_generation(generation);
+                        focus_guard_until = Some(Instant::now() + Duration::from_millis(300));
+                        mesh.broadcast(focus_message_with(local, generation, None, 0, true))
+                            .await;
+                        set_focus(&status, local, generation, local, &focus_generation_path);
+                        let _ = reply.send(Reply::ok("capture suspended", None));
+                    }
+                    Event::Resume { reply } => {
+                        session_enabled = true;
+                        if let Ok(mut status) = status.lock() {
+                            status.enabled = true;
+                        }
+                        send_helper(&helper, HelperCommand::GrabLocal).await;
+                        let _ = reply.send(Reply::ok("capture resumed", None));
                     }
                     Event::TakeFocus { reply } => {
                         focus = local;
@@ -1232,7 +1357,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             MeshMessage::Input { source, epoch, seq, events } => {
                                 let Some(source) = parse_peer(&source) else { continue; };
                                 let _ = (epoch, generation);
-                                if source != peer || focus != local {
+                                if source != peer || focus != local || !session_enabled {
                                     continue;
                                 }
                                 send_helper(&helper, HelperCommand::Apply(InputBatch { epoch, seq, events })).await;
@@ -1322,6 +1447,22 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 if !frame_end { continue; }
                 let events = std::mem::take(&mut pending);
                 seq = seq.wrapping_add(1);
+                if !session_enabled {
+                    continue;
+                }
+                if focus != local && focus_hotkey.feed(&events) {
+                    // The source is non-focus, so its helper is already
+                    // forwarding this frame. Consume the chord locally and
+                    // take focus back with an explicit takeover.
+                    focus = local;
+                    generation = takeover_generation(generation);
+                    focus_guard_until = Some(Instant::now() + Duration::from_millis(300));
+                    send_helper(&helper, HelperCommand::ReleaseAll).await;
+                    mesh.broadcast(focus_message_with(local, generation, None, 0, true))
+                        .await;
+                    set_focus(&status, local, generation, local, &focus_generation_path);
+                    continue;
+                }
                 if focus == local {
                     send_helper(&helper, HelperCommand::Apply(InputBatch { epoch: generation as u32, seq, events })).await;
                 } else {
@@ -1350,4 +1491,33 @@ fn libc_getuid() -> u32 {
                 .and_then(|uid| uid.parse().ok())
         });
     uid.unwrap_or(0)
+}
+
+#[cfg(test)]
+mod focus_hotkey_tests {
+    use super::*;
+
+    fn key(code: u16, value: i32) -> InputEvent {
+        InputEvent {
+            kind: 1,
+            code,
+            value,
+        }
+    }
+
+    #[test]
+    fn ctrl_alt_shift_f12_claims_focus() {
+        let mut hotkey = FocusHotkey::default();
+        assert!(!hotkey.feed(&[key(29, 1)]));
+        assert!(!hotkey.feed(&[key(56, 1)]));
+        assert!(!hotkey.feed(&[key(42, 1)]));
+        assert!(hotkey.feed(&[key(88, 1)]));
+        assert!(!hotkey.feed(&[key(88, 1)]));
+    }
+
+    #[test]
+    fn incomplete_chord_does_not_trigger() {
+        let mut hotkey = FocusHotkey::default();
+        assert!(!hotkey.feed(&[key(29, 1), key(56, 1), key(88, 1)]));
+    }
 }

@@ -47,7 +47,9 @@ fn label(text: impl Into<String>) -> egui::RichText {
 }
 
 fn focus_title(model: &Model) -> String {
-    if model.status.peer.is_some() {
+    if !model.status.enabled {
+        "Limina is stopped".to_owned()
+    } else if model.status.peer.is_some() {
         "Remote screen has input".to_owned()
     } else {
         "This screen has input".to_owned()
@@ -55,7 +57,9 @@ fn focus_title(model: &Model) -> String {
 }
 
 fn focus_detail(model: &Model) -> String {
-    if model.status.peer.is_some() {
+    if !model.status.enabled {
+        "Capture and forwarding are off. Local input stays on this machine.".to_owned()
+    } else if model.status.peer.is_some() {
         "Keyboard and pointer are on the paired screen. Use the edge to bring them back.".to_owned()
     } else {
         "Keyboard and pointer stay on this machine.".to_owned()
@@ -66,6 +70,7 @@ pub struct AgentApp {
     model: Arc<Mutex<Model>>,
     actions: UnboundedSender<Action>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
+    socket: std::path::PathBuf,
     was_visible: bool,
     native_wayland: bool,
 }
@@ -75,6 +80,7 @@ impl AgentApp {
         model: Arc<Mutex<Model>>,
         actions: UnboundedSender<Action>,
         repaint: Arc<Mutex<Option<egui::Context>>>,
+        socket: std::path::PathBuf,
         initially_visible: bool,
         native_wayland: bool,
     ) -> Self {
@@ -82,9 +88,27 @@ impl AgentApp {
             model,
             actions,
             repaint,
+            socket,
             was_visible: initially_visible,
             native_wayland,
         }
+    }
+
+    /// A window close is a hard local stop: release the helper's grabs before
+    /// the process exits. Use a blocking Unix socket round trip so the daemon
+    /// has actually acknowledged the suspend, not merely queued an action.
+    fn suspend_now(&self) {
+        use std::io::{Read, Write};
+        let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&self.socket) else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+        if stream.write_all(b"{\"cmd\":\"suspend\"}\n").is_err() {
+            return;
+        }
+        let mut reply = [0u8; 1024];
+        let _ = stream.read(&mut reply);
     }
 
     /// Install the visual system once, before the first frame.
@@ -670,6 +694,16 @@ impl AgentApp {
             ui.set_width(ui.available_width());
             Self::status_row(
                 ui,
+                "CAPTURE",
+                if model.status.enabled {
+                    "active"
+                } else {
+                    "suspended"
+                },
+                !model.status.enabled,
+            );
+            Self::status_row(
+                ui,
                 "LINK",
                 if model.status.connected {
                     "connected"
@@ -700,22 +734,50 @@ impl AgentApp {
 
         ui.add_space(14.0);
         let primary_width = ui.available_width();
-        if Self::primary_button(ui, "Pair a device", primary_width).clicked() {
+        if !model.status.enabled {
+            if Self::primary_button(ui, "Resume capture", primary_width).clicked() {
+                let _ = actions.send(Action::Resume);
+            }
+        } else if Self::primary_button(ui, "Pair a device", primary_width).clicked() {
             let _ = actions.send(Action::Pair);
         }
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if Self::secondary_button(ui, "Reconnect", 112.0).clicked() {
-                let _ = actions.send(Action::Reconnect);
+            if model.status.enabled {
+                if Self::secondary_button(ui, "Stop", 72.0).clicked() {
+                    let _ = actions.send(Action::Suspend);
+                }
+                if Self::secondary_button(ui, "Reconnect", 112.0).clicked() {
+                    let _ = actions.send(Action::Reconnect);
+                }
             }
             if Self::secondary_button(ui, "Layout", 92.0).clicked() {
                 let _ = actions.send(Action::ShowLayout);
             }
             if Self::ghost_button(ui, "Close").clicked() {
+                let _ = actions.send(Action::Suspend);
                 let _ = actions.send(Action::Hide);
             }
         });
 
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.label(label(if model.status.enabled {
+                "EMERGENCY FOCUS"
+            } else {
+                "CAPTURE PAUSED"
+            }));
+            ui.label(
+                egui::RichText::new(if model.status.enabled {
+                    "Ctrl + Alt + Shift + F12"
+                } else {
+                    "Local input is not forwarded"
+                })
+                .family(semibold_family())
+                .size(10.0)
+                .color(MUTED),
+            );
+        });
         if let Some(error) = model.error.as_ref() {
             ui.add_space(14.0);
             ui.label(egui::RichText::new(error).size(11.0).color(ERROR));
@@ -1227,6 +1289,7 @@ impl eframe::App for AgentApp {
             return;
         };
         if ctx.input(|input| input.viewport().close_requested()) {
+            self.suspend_now();
             if self.native_wayland || !model.tray_available {
                 // winit cannot hide or unminimize a Wayland toplevel. Quitting
                 // is preferable to a permanently minimized or black window.

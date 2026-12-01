@@ -77,6 +77,8 @@ pub enum Action {
     Hide,
     Refresh,
     Reconnect,
+    Suspend,
+    Resume,
     Initialize,
     Initialized(Result<String, String>),
     Pair,
@@ -372,6 +374,28 @@ pub async fn worker(
                         }
                         refresh(&socket, &model).await;
                     }
+                    Action::Suspend => {
+                        let result = control(&socket, &Command::Suspend).await;
+                        if let Ok(mut model) = model.lock() {
+                            match result {
+                                Ok(reply) if reply.ok => model.error = None,
+                                Ok(reply) => model.error = Some(reply.message),
+                                Err(err) => model.error = Some(err),
+                            }
+                        }
+                        refresh(&socket, &model).await;
+                    }
+                    Action::Resume => {
+                        let result = control(&socket, &Command::Resume).await;
+                        if let Ok(mut model) = model.lock() {
+                            match result {
+                                Ok(reply) if reply.ok => model.error = None,
+                                Ok(reply) => model.error = Some(reply.message),
+                                Err(err) => model.error = Some(err),
+                            }
+                        }
+                        refresh(&socket, &model).await;
+                    }
                     Action::Initialize => {
                         if let Ok(mut model) = model.lock() {
                             model.busy = true;
@@ -596,7 +620,12 @@ pub async fn worker(
                             }
                         }
                     }
-                    Action::Quit => std::process::exit(0),
+                    Action::Quit => {
+                        // Quitting the agent is a local stop, not merely a UI
+                        // exit: release the helper's grabs first.
+                        let _ = control(&socket, &Command::Suspend).await;
+                        std::process::exit(0);
+                    }
                 }
                 if let Some(tray) = tray.as_ref() {
                     let _ = tray.update(|_| {}).await;

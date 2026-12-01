@@ -89,6 +89,13 @@ installs the KWin edge plugin.
 Set `LIMINA_TARGET_UID` to each desktop user's UID; every node uses
 `--listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382 --discovery`.
 
+Closing the Limina window, choosing **Stop capture**, or quitting the tray
+sends `Suspend` to the daemon before the UI exits. The daemon releases the
+helper's device grabs and keeps local input local; the next UI launch offers
+**Resume capture**. This is deliberately different from a tray hide. On a
+single-keyboard setup, `Ctrl+Alt+Shift+F12` is consumed locally even when this
+node is not the focus owner and reclaims focus with an explicit takeover.
+
 ## Security invariants
 
 - All inter-node input is sent only to the current focus node.

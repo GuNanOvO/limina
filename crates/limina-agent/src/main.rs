@@ -184,6 +184,7 @@ fn main() -> eframe::Result<()> {
             model.visible = true;
         }
     }
+    let socket_for_app = socket.clone();
     runtime.spawn(model::worker(
         socket,
         model.clone(),
@@ -230,6 +231,7 @@ fn main() -> eframe::Result<()> {
                 model_for_app,
                 actions_for_app,
                 repaint_for_app,
+                socket_for_app,
                 initially_visible,
                 native_wayland,
             )))

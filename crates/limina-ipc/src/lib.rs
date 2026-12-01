@@ -62,6 +62,10 @@ pub enum Command {
     TakeFocus,
     /// Drop all mesh sessions and let the reconnect loop dial again.
     Reconnect,
+    /// Stop local capture and forwarding; release the helper's grabs.
+    Suspend,
+    /// Re-enable local capture and forwarding.
+    Resume,
 }
 
 impl Command {
@@ -244,6 +248,8 @@ mod tests {
             Command::PairCancel,
             Command::TakeFocus,
             Command::Reconnect,
+            Command::Suspend,
+            Command::Resume,
         ] {
             let json = serde_json::to_string(&command).expect("encode");
             let decoded: Command = serde_json::from_str(&json).expect("decode");
