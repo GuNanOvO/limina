@@ -115,7 +115,8 @@ For Debian/Ubuntu, `packaging/deb/build.sh` builds an installable `.deb`, and
 autostart entry starts the tray and bridge at graphical login, even before the
 daemon is configured, so the tray's **Setup** page can choose the role and
 address from the GUI. The unit chowns the control socket to the desktop UID;
-no group re-login is needed. `sudo limina-setup` remains available as a CLI
+no group re-login is needed. The **Limina** application-menu entry opens the
+tray window; `sudo /usr/local/bin/limina-setup` remains available as a CLI
 fallback and the **Layout** page configures screen placement afterwards.
 
 For a two-machine test, set `LIMINA_TARGET_UID` to each desktop user's UID and

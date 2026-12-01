@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Limina
+GenericName=Keyboard and mouse sharing
+Comment=Configure, pair, and place machines sharing one keyboard and mouse
+Exec=/usr/local/bin/limina-agent --show
+TryExec=/usr/local/bin/limina-agent
+Icon=input-keyboard
+Terminal=false
+StartupNotify=true
+Categories=Utility;Network;
+Keywords=KVM;keyboard;mouse;sharing;
+OnlyShowIn=KDE;

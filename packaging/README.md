@@ -33,9 +33,10 @@ sudo apt install ./dist/deb/limina_0.0.0_amd64.deb
 sudo limina-setup
 ```
 
-A KDE autostart entry starts the tray and bridge at graphical login, so the
-tray's **Setup** page can bootstrap an unconfigured daemon through `pkexec`.
-`limina-setup` is also the first-run wizard; it writes `/etc/limina/limina.env`,
+A KDE autostart entry starts the tray and bridge at graphical login, and the
+application menu gets a **Limina** entry (`limina-agent --show`). The tray's
+**Setup** page can bootstrap an unconfigured daemon through `pkexec`.
+`/usr/local/bin/limina-setup` is also the first-run wizard; it writes `/etc/limina/limina.env`,
 installs/enables the KWin edge plugin for the desktop user, starts the tray and
 bridge when a graphical session bus exists, and asks for remote-unlock, arm,
 and auto-enable policy. The installed tray exposes the same role and screen

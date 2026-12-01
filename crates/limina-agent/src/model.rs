@@ -446,7 +446,7 @@ pub async fn worker(
                         tokio::spawn(async move {
                             let mut command = tokio::process::Command::new("pkexec");
                             command
-                                .arg("/usr/local/sbin/limina-setup")
+                                .arg("/usr/local/bin/limina-setup")
                                 .arg("--noninteractive")
                                 .arg("--role")
                                 .arg(&role);

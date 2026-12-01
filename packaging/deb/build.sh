@@ -12,6 +12,7 @@ mkdir -p "$STAGE/DEBIAN" \
   "$STAGE/usr/local/bin" \
   "$STAGE/usr/local/libexec" \
   "$STAGE/usr/local/sbin" \
+  "$STAGE/usr/share/applications" \
   "$STAGE/etc/systemd/system" \
   "$STAGE/usr/lib/systemd/user" \
   "$STAGE/etc/xdg/autostart" \
@@ -25,12 +26,14 @@ install -m755 target/release/limina "$STAGE/usr/local/bin/limina"
 install -m755 target/release/limina-agent "$STAGE/usr/local/bin/limina-agent"
 install -m755 target/release/limina-bridge "$STAGE/usr/local/bin/limina-bridge"
 install -m755 target/release/limina-helper "$STAGE/usr/local/libexec/limina-helper"
-install -m755 packaging/limina-setup.sh "$STAGE/usr/local/sbin/limina-setup"
+install -m755 packaging/limina-setup.sh "$STAGE/usr/local/bin/limina-setup"
+ln -s ../bin/limina-setup "$STAGE/usr/local/sbin/limina-setup"
 install -m644 packaging/systemd/limina-helper.service "$STAGE/etc/systemd/system/limina-helper.service"
 install -m644 packaging/systemd/limina-system.service "$STAGE/etc/systemd/system/limina-system.service"
 install -m644 packaging/systemd/limina-agent.service "$STAGE/usr/lib/systemd/user/limina-agent.service"
 install -m644 packaging/systemd/limina-bridge.service "$STAGE/usr/lib/systemd/user/limina-bridge.service"
 install -m644 packaging/autostart/limina.desktop "$STAGE/etc/xdg/autostart/limina.desktop"
+install -m644 packaging/desktop/limina-agent.desktop "$STAGE/usr/share/applications/limina-agent.desktop"
 install -m644 packaging/udev/70-limina.rules "$STAGE/etc/udev/rules.d/70-limina.rules"
 install -m644 packaging/tmpfiles/limina.conf "$STAGE/etc/tmpfiles.d/limina.conf"
 install -m644 README.md "$STAGE/usr/share/doc/limina/README.md"
@@ -69,7 +72,8 @@ systemctl restart limina-helper.service >/dev/null 2>&1 || true
 systemctl enable limina-system.service >/dev/null 2>&1 || true
 udevadm control --reload-rules >/dev/null 2>&1 || true
 udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1 || true
-echo "Run: sudo limina-setup"
+echo "Run: sudo /usr/local/bin/limina-setup"
+echo "Or open the tray/app menu: limina-agent --show"
 POSTINST
 chmod 755 "$STAGE/DEBIAN/postinst"
 
