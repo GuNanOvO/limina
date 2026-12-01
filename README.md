@@ -98,9 +98,9 @@ explicit `--insecure-loopback` test is added to `LIMINAD_ARGS`.
 - Local controlled-side input preempts remote injection and blocks immediate
   remote re-focus for two seconds.
 - Loss of the controller's capture stream or helper heartbeat releases focus.
-- Remote unlock is opt-in (`--allow-remote-unlock`), still requires the per-boot
-  enable permit, and only applies to a locked post-login session. Greeter, LUKS,
-  and pre-login screens are out of scope.
+- Remote unlock is opt-in (`--allow-remote-unlock` on both peers), still requires
+  the per-boot enable permit, and only applies to a locked post-login session.
+  Greeter, LUKS, and pre-login screens are out of scope.
 - `--require-arm` on the controlled side rejects `TakeFocus` until the local
   agent arms remote input for a 30-second window.
 - Input sequences must increase; the receiver acknowledges the applied sequence.
