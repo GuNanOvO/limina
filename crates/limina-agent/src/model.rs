@@ -359,25 +359,74 @@ pub async fn worker(
                         let actions_tx = actions_tx.clone();
                         tokio::spawn(async move {
                             let setup = "/usr/bin/limina-setup";
-                            let pkexec = "/usr/bin/pkexec";
-                            let mut command = if std::path::Path::new(pkexec).exists() {
-                                let mut command = tokio::process::Command::new(pkexec);
-                                command.arg(setup);
-                                command
-                            } else {
-                                let mut command = tokio::process::Command::new("/usr/bin/sudo");
-                                command
+                            let askpass = "/usr/lib/limina/limina-askpass";
+                            let mut failures = Vec::new();
+
+                            // Prefer sudo's native askpass integration; pkexec is
+                            // a fallback for systems without a working sudo
+                            // askpass or without sudo rights.
+                            if std::path::Path::new("/usr/bin/sudo").exists() {
+                                let output = tokio::process::Command::new("/usr/bin/sudo")
                                     .arg("-A")
-                                    .env("SUDO_ASKPASS", "/usr/lib/limina/limina-askpass")
-                                    .arg(setup);
-                                command
-                            };
-                            let result = match command.output().await {
-                                Ok(output) if output.status.success() => Ok(
-                                    String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-                                ),
-                                Ok(output) => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
-                                Err(err) => Err(format!("could not launch administrator prompt: {err}")),
+                                    .env("SUDO_ASKPASS", askpass)
+                                    .arg(setup)
+                                    .output()
+                                    .await;
+                                match output {
+                                    Ok(output) if output.status.success() => {
+                                        let message = String::from_utf8_lossy(&output.stdout)
+                                            .trim()
+                                            .to_owned();
+                                        tracing::info!(%message, "sudo setup completed");
+                                        let _ = actions_tx.send(Action::Initialized(Ok(message)));
+                                        return;
+                                    }
+                                    Ok(output) => {
+                                        let error = String::from_utf8_lossy(&output.stderr)
+                                            .trim()
+                                            .to_owned();
+                                        tracing::warn!(%error, "sudo setup failed");
+                                        failures.push(format!("sudo: {error}"));
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(%err, "could not launch sudo askpass");
+                                        failures.push(format!("sudo: {err}"));
+                                    }
+                                }
+                            }
+
+                            if std::path::Path::new("/usr/bin/pkexec").exists() {
+                                let output = tokio::process::Command::new("/usr/bin/pkexec")
+                                    .arg(setup)
+                                    .output()
+                                    .await;
+                                match output {
+                                    Ok(output) if output.status.success() => {
+                                        let message = String::from_utf8_lossy(&output.stdout)
+                                            .trim()
+                                            .to_owned();
+                                        tracing::info!(%message, "pkexec setup completed");
+                                        let _ = actions_tx.send(Action::Initialized(Ok(message)));
+                                        return;
+                                    }
+                                    Ok(output) => {
+                                        let error = String::from_utf8_lossy(&output.stderr)
+                                            .trim()
+                                            .to_owned();
+                                        tracing::warn!(%error, "pkexec setup failed");
+                                        failures.push(format!("pkexec: {error}"));
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(%err, "could not launch pkexec");
+                                        failures.push(format!("pkexec: {err}"));
+                                    }
+                                }
+                            }
+
+                            let result = if failures.is_empty() {
+                                Err("no sudo or pkexec authentication helper is available".to_owned())
+                            } else {
+                                Err(failures.join("\n"))
                             };
                             let _ = actions_tx.send(Action::Initialized(result));
                         });
