@@ -12,6 +12,7 @@ limina-core = { path = "../limina-core" }
 limina-input = { path = "../limina-input" }
 limina-helper = { path = "../limina-helper" }
 limina-ipc = { path = "../limina-ipc" }
+limina-layout = { path = "../limina-layout" }
 limina-net = { path = "../limina-net" }
 limina-pair = { path = "../limina-pair" }
 limina-proto = { path = "../limina-proto" }

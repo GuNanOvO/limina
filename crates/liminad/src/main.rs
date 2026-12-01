@@ -472,6 +472,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let identity = Arc::new(Identity::load_or_create(&paths.config_dir)?);
     let store = Arc::new(Mutex::new(PeerStore::load(paths.peers_path())?));
     let permit = BootPermit::new(paths.runtime_dir.clone());
+    let layout = Arc::new(Mutex::new(limina_layout::Layout::new()));
     let daemon_uid = rustix::process::getuid().as_raw();
     let uid = args.target_uid.unwrap_or(daemon_uid);
 
@@ -516,6 +517,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         connected: false,
         armed: false,
         arm_required: false,
+        layout_revision: None,
         pairing: None,
         pairing_error: None,
         pairing_result: None,
@@ -543,6 +545,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             agent_exe: args.control_agent_exe.clone(),
             bridge_exe: args.control_bridge_exe.clone(),
         },
+        layout.clone(),
         event_tx,
         status.clone(),
         pairing.clone(),
@@ -814,6 +817,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         args.assume_unlocked,
         args.seat.clone(),
         args.require_arm,
+        layout.clone(),
         enabled,
         args.dry_run_input,
         args.helper_socket.clone(),
@@ -834,6 +838,7 @@ async fn run_session(
     assume_unlocked: bool,
     seat: String,
     require_arm: bool,
+    layout: Arc<Mutex<limina_layout::Layout>>,
     mut enabled: bool,
     dry_run_input: bool,
     helper_socket: Option<PathBuf>,
@@ -931,7 +936,17 @@ async fn run_session(
             event = events.recv() => {
                 let Some(event) = event else { break; };
                 let effects =
-                    handle_event(event, &mut session, role, &mut enabled, &permit, uid, &boot).await;
+                    handle_event(
+                        event,
+                        &mut session,
+                        role,
+                        &mut enabled,
+                        &permit,
+                        uid,
+                        &boot,
+                        &layout,
+                    )
+                    .await;
                 apply_effects(
                     &effects,
                     &mut session,
@@ -1242,6 +1257,7 @@ async fn run_session(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_event(
     event: Event,
     session: &mut Session<ReadHalf<PeerStream>, WriteHalf<PeerStream>, Sink>,
@@ -1250,6 +1266,7 @@ async fn handle_event(
     permit: &BootPermit,
     uid: u32,
     boot: &str,
+    layout: &Arc<Mutex<limina_layout::Layout>>,
 ) -> Vec<Effect> {
     match event {
         Event::Enable(reply) => {
@@ -1292,6 +1309,12 @@ async fn handle_event(
             Vec::new()
         }
         Event::Edge { side, along, reply } => {
+            if let Some((target, _output)) = layout.lock().expect("layout mutex").resolve(0, side) {
+                if target != session.peer() {
+                    let _ = reply.send(Reply::error("layout target is not the connected peer"));
+                    return Vec::new();
+                }
+            }
             let (reply_value, effects) = match role {
                 RoleArg::Controlling => match session.on_edge(side, along).await {
                     Ok(effects) => {
@@ -1467,7 +1490,8 @@ fn control_command_allowed(
         | Command::PairStart { .. }
         | Command::PairConnect { .. }
         | Command::PairCancel
-        | Command::Arm => exe == policy.agent_exe,
+        | Command::Arm
+        | Command::Layout { .. } => exe == policy.agent_exe,
     }
 }
 
@@ -1478,11 +1502,13 @@ struct ControlPolicy {
     bridge_exe: PathBuf,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_control(
     socket: PathBuf,
     control_group: Option<String>,
     allowed_uid: u32,
     policy: ControlPolicy,
+    layout: Arc<Mutex<limina_layout::Layout>>,
     events: mpsc::Sender<Event>,
     status: Arc<Mutex<Status>>,
     pairing: PairingService,
@@ -1559,9 +1585,12 @@ async fn serve_control(
         let status = status.clone();
         let pairing = pairing.clone();
         let policy = policy.clone();
+        let layout = layout.clone();
         tokio::spawn(async move {
-            if let Err(err) =
-                handle_control(stream, events, status, pairing, policy, is_root, client_exe).await
+            if let Err(err) = handle_control(
+                stream, events, status, pairing, policy, layout, is_root, client_exe,
+            )
+            .await
             {
                 tracing::debug!(%err, "control connection failed");
             }
@@ -1569,12 +1598,14 @@ async fn serve_control(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_control(
     mut stream: UnixStream,
     events: mpsc::Sender<Event>,
     status: Arc<Mutex<Status>>,
     pairing: PairingService,
     policy: ControlPolicy,
+    layout: Arc<Mutex<limina_layout::Layout>>,
     is_root: bool,
     client_exe: Option<PathBuf>,
 ) -> io::Result<()> {
@@ -1615,6 +1646,13 @@ async fn handle_control(
             Reply::ok("pairing cancelled", pairing.snapshot())
         }
         Command::Arm => request(&events, Event::Arm).await,
+        Command::Layout { announce } => {
+            let mut graph = layout.lock().expect("layout mutex");
+            match graph.apply(announce) {
+                Ok(()) => Reply::ok(format!("layout revision {}", graph.revision()), None),
+                Err(err) => Reply::error(format!("layout rejected: {err:?}")),
+            }
+        }
         command @ Command::Edge { .. } => {
             let (Some(side), Some(along)) = (command.side(), command.along()) else {
                 let reply = Reply::error("invalid edge hint");

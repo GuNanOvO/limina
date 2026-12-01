@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use limina_proto::Side;
+use limina_proto::{LayoutAnnounce, Side};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -41,6 +41,10 @@ pub enum Command {
     PairStart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         listen: Option<String>,
+    },
+    /// Replace the local N-machine layout graph.
+    Layout {
+        announce: LayoutAnnounce,
     },
     /// Controller side: connect to a peer's pairing listener and enter its code.
     PairConnect {
@@ -137,6 +141,8 @@ pub struct Status {
     #[serde(default)]
     pub arm_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing: Option<PairingInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_error: Option<String>,
@@ -205,6 +211,31 @@ mod tests {
     }
 
     #[test]
+    fn layout_command_round_trips() {
+        let command = Command::Layout {
+            announce: limina_proto::LayoutAnnounce {
+                revision: 4,
+                outputs: vec![limina_proto::OutputAnnounce {
+                    id: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_milli: 1000,
+                    seat: "seat0".to_owned(),
+                }],
+                edges: vec![limina_proto::LayoutEdge {
+                    from_output: 0,
+                    side: Side::Right,
+                    to_peer: limina_proto::PeerId([3; 16]),
+                    to_output: 0,
+                }],
+            },
+        };
+        let json = serde_json::to_string(&command).expect("encode");
+        let decoded: Command = serde_json::from_str(&json).expect("decode");
+        assert_eq!(decoded, command);
+    }
+
+    #[test]
     fn status_round_trips() {
         let reply = Reply::ok(
             "running",
@@ -218,6 +249,7 @@ mod tests {
                 connected: true,
                 armed: false,
                 arm_required: true,
+                layout_revision: Some(3),
                 pairing: Some(PairingInfo {
                     code: "12345678".to_owned(),
                     address: "127.0.0.1:7382".to_owned(),
