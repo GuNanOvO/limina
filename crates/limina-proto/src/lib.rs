@@ -41,7 +41,7 @@ pub enum Role {
 }
 
 /// Screen side on which the pointer left a machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Side {
     Left,
     Right,
@@ -197,10 +197,35 @@ pub struct Heartbeat {
     pub seq: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputAnnounce {
+    pub id: u16,
+    pub width: u16,
+    pub height: u16,
+    pub scale_milli: u16,
+    pub seat: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutEdge {
+    pub from_output: u16,
+    pub side: Side,
+    pub to_peer: PeerId,
+    pub to_output: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutAnnounce {
+    pub revision: u64,
+    pub outputs: Vec<OutputAnnounce>,
+    pub edges: Vec<LayoutEdge>,
+}
+
 /// Application-level messages. Append-only; do not reorder variants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
     Hello(Hello),
+    Layout(LayoutAnnounce),
     HelloAck(HelloAck),
     EdgeCrossed(EdgeCrossed),
     TakeFocus(TakeFocus),
@@ -368,6 +393,22 @@ mod tests {
         round_trip(&Message::KeyUpAll(KeyUpAll { peer, epoch: 2 }));
         round_trip(&Message::InputApplied(InputApplied { epoch: 2, seq: 9 }));
         round_trip(&Message::Heartbeat(Heartbeat { epoch: 2, seq: 10 }));
+        round_trip(&Message::Layout(LayoutAnnounce {
+            revision: 1,
+            outputs: vec![OutputAnnounce {
+                id: 0,
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+                seat: "seat0".to_owned(),
+            }],
+            edges: vec![LayoutEdge {
+                from_output: 0,
+                side: Side::Right,
+                to_peer: PeerId([9; 16]),
+                to_output: 0,
+            }],
+        }));
         round_trip(&Message::Input(InputBatch {
             epoch: 2,
             seq: 11,

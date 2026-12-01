@@ -501,7 +501,7 @@ where
                 self.last_ack = applied.seq;
                 Ok(vec![Effect::InputAcknowledged(applied.seq)])
             }
-            Message::Heartbeat(_) => Ok(Vec::new()),
+            Message::Heartbeat(_) | Message::Layout(_) => Ok(Vec::new()),
             _ => Err(SessionError::UnexpectedMessage("handoff or input control")),
         }
     }
@@ -587,7 +587,7 @@ where
                     tokio::time::timeout(Duration::from_millis(100), self.sink.release_all()).await;
                 Ok(transition_effect(transition).into_iter().collect())
             }
-            Message::Heartbeat(_) => Ok(Vec::new()),
+            Message::Heartbeat(_) | Message::Layout(_) => Ok(Vec::new()),
             _ => Err(SessionError::UnexpectedMessage("focus request or input")),
         }
     }
