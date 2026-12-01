@@ -580,7 +580,7 @@ impl AgentApp {
             egui::pos2(rect.right() - 20.0 - node_w, rect.center().y - node_h / 2.0),
             egui::vec2(node_w, node_h),
         );
-        for (node, title) in [(left, "THIS NODE"), (right, "OTHER NODE")] {
+        for (node, title) in [(left, "THIS  NODE"), (right, "OTHER  NODE")] {
             painter.rect_stroke(
                 node,
                 0.0,
@@ -761,7 +761,7 @@ impl AgentApp {
                     ui.label(
                         egui::RichText::new("SHOW THIS CODE ON THE OTHER NODE")
                             .family(semibold_family())
-                            .size(10.0)
+                            .size(11.0)
                             .color(INK),
                     );
                     ui.add_space(10.0);
@@ -781,6 +781,8 @@ impl AgentApp {
                         .color(INK),
                     );
                 });
+            ui.add_space(14.0);
+            Self::pair_map(ui);
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 if Self::secondary_button(ui, "Cancel", 100.0).clicked() {
