@@ -608,18 +608,21 @@ fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<A
         .color(MUTED),
     );
     ui.add_space(12.0);
+    let available = ui.available_width().max(300.0);
+    let side_width = ((available - 142.0 - 16.0 - 44.0) / 2.0).clamp(80.0, 140.0);
+    let horizontal_width = (available - 30.0).clamp(170.0, 260.0);
     ui.vertical_centered(|ui| {
-        edge_slot(ui, model, "top", 200.0);
+        edge_slot(ui, model, "top", horizontal_width);
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            edge_slot(ui, model, "left", 96.0);
+            edge_slot(ui, model, "left", side_width);
             ui.add_space(4.0);
             layout_center(ui, model);
             ui.add_space(4.0);
-            edge_slot(ui, model, "right", 96.0);
+            edge_slot(ui, model, "right", side_width);
         });
         ui.add_space(6.0);
-        edge_slot(ui, model, "bottom", 200.0);
+        edge_slot(ui, model, "bottom", horizontal_width);
     });
     ui.add_space(12.0);
     ui.horizontal_wrapped(|ui| {

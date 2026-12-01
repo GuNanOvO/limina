@@ -151,7 +151,13 @@ pub fn seed_layout(model: &mut Model) {
         sides.push((peer.peer_id.clone(), side));
     }
     if sides.len() == 1 && sides[0].1.is_empty() {
-        sides[0].1 = "right".to_owned();
+        let local = model.status.local_peer_id.as_str();
+        let peer = sides[0].0.as_str();
+        sides[0].1 = if !local.is_empty() && local > peer {
+            "left".to_owned()
+        } else {
+            "right".to_owned()
+        };
     }
     model.layout_sides = sides;
     model.layout_seeded = true;
@@ -527,7 +533,16 @@ pub async fn worker(
                         if let Ok(mut model) = model.lock() {
                             model.discovery_busy = false;
                             match result {
-                                Ok(peers) => model.discovered = peers,
+                                Ok(peers) => {
+                                    let local = model.status.local_peer_id.clone();
+                                    model.discovered = peers
+                                        .into_iter()
+                                        .filter(|peer| {
+                                            local.is_empty()
+                                                || hex(&peer.announcement.peer_id.0) != local
+                                        })
+                                        .collect();
+                                }
                                 Err(err) => model.error = Some(err),
                             }
                         }

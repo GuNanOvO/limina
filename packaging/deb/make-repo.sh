@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
-VERSION="${VERSION:-0.2.8}"
+VERSION="${VERSION:-0.2.9}"
 ARCH="${ARCH:-amd64}"
 DEB="$ROOT/dist/deb/limina_${VERSION}_${ARCH}.deb"
 REPO="$ROOT/dist/apt"

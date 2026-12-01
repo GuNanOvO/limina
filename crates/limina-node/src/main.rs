@@ -22,7 +22,9 @@ use limina_layout::Layout;
 use limina_mesh::{MeshEvent, MeshHandle, MeshMessage, start as start_mesh};
 use limina_pair::{PairingCode, pair_controlled, pair_controller_with_port};
 use limina_proto::Role;
-use limina_proto::{InputBatch, InputEvent, LayoutAnnounce, PeerId, Side};
+use limina_proto::{
+    InputBatch, InputEvent, LayoutAnnounce, LayoutEdge, OutputAnnounce, PeerId, Side,
+};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
@@ -78,11 +80,57 @@ struct PairingService {
     identity: Arc<Identity>,
     store: Arc<Mutex<PeerStore>>,
     status: Arc<Mutex<Status>>,
+    layout: Arc<Mutex<Layout>>,
+    layout_path: PathBuf,
+    local: PeerId,
     default_listen: String,
     session_port: u16,
     task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     events: mpsc::Sender<Event>,
     operation: Arc<tokio::sync::Mutex<()>>,
+}
+
+fn apply_default_layout(
+    layout: &Arc<Mutex<Layout>>,
+    layout_path: &std::path::Path,
+    status: &Arc<Mutex<Status>>,
+    local: PeerId,
+    peer: PeerId,
+) {
+    let mut graph = layout.lock().expect("layout mutex");
+    if !graph.edges().is_empty() {
+        return;
+    }
+    let side = if local.0 < peer.0 {
+        Side::Right
+    } else {
+        Side::Left
+    };
+    let outputs = vec![OutputAnnounce {
+        id: 0,
+        width: 1920,
+        height: 1080,
+        scale_milli: 1000,
+        seat: "seat0".to_owned(),
+    }];
+    let edges = vec![LayoutEdge {
+        from_output: 0,
+        side,
+        to_peer: peer,
+        to_output: 0,
+    }];
+    if let Err(err) = graph.set(outputs, edges) {
+        tracing::warn!(?err, "default layout rejected");
+        return;
+    }
+    let announcement = graph.announcement();
+    if let Err(err) = persist_layout(layout_path, &announcement) {
+        tracing::warn!(%err, "default layout not persisted");
+    }
+    if let Ok(mut status) = status.lock() {
+        status.layout_revision = Some(announcement.revision);
+        status.layout = Some(announcement);
+    }
 }
 
 impl PairingService {
@@ -130,6 +178,9 @@ impl PairingService {
         let identity = self.identity.clone();
         let store = self.store.clone();
         let status = self.status.clone();
+        let layout = self.layout.clone();
+        let layout_path = self.layout_path.clone();
+        let local = self.local;
         let events = self.events.clone();
         let session_port = self.session_port;
         let code_display = code.to_string();
@@ -171,7 +222,17 @@ impl PairingService {
                                 Ok(record) => {
                                     let mut store = store.lock().expect("peer store mutex");
                                     match store.upsert_reloading(record) {
-                                        Ok(()) => Ok(paired.peer_id),
+                                        Ok(()) => {
+                                            drop(store);
+                                            apply_default_layout(
+                                                &layout,
+                                                &layout_path,
+                                                &status,
+                                                local,
+                                                paired.peer_id,
+                                            );
+                                            Ok(paired.peer_id)
+                                        }
                                         Err(err) => Err(err.to_string()),
                                     }
                                 }
@@ -267,6 +328,13 @@ impl PairingService {
                                 return Reply::error(format!("pin failed: {err}"));
                             }
                         }
+                        apply_default_layout(
+                            &self.layout,
+                            &self.layout_path,
+                            &self.status,
+                            self.local,
+                            paired.peer_id,
+                        );
                         let _ = self.events.send(Event::PairDone).await;
                         Reply::ok(
                             format!("paired peer {}", hex(&paired.peer_id.0)),
@@ -580,6 +648,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let initial_layout = layout.lock().expect("layout mutex").announcement();
     let status = Arc::new(Mutex::new(Status {
         role: "node".to_owned(),
+        local_peer_id: hex(&local.0),
         mode: "Focus: self".to_owned(),
         lock: "Unknown".to_owned(),
         peer: None,
@@ -606,6 +675,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         identity: identity.clone(),
         store: store.clone(),
         status: status.clone(),
+        layout: layout.clone(),
+        layout_path: layout_path.clone(),
+        local,
         default_listen: args.pair_listen.clone(),
         session_port: args
             .listen

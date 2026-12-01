@@ -130,6 +130,8 @@ impl Reply {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub role: String,
+    #[serde(default)]
+    pub local_peer_id: String,
     pub mode: String,
     pub lock: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,8 +275,9 @@ mod tests {
         let reply = Reply::ok(
             "running",
             Some(Status {
-                role: "controlling".to_owned(),
-                mode: "Held".to_owned(),
+                role: "node".to_owned(),
+                local_peer_id: "01010101010101010101010101010101".to_owned(),
+                mode: "Focus: self".to_owned(),
                 lock: "Unlocked".to_owned(),
                 peer: Some("01010101010101010101010101010101".to_owned()),
                 epoch: 3,

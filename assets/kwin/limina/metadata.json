@@ -1,12 +1,12 @@
 {
+  "KPackageStructure": "KWin/Script",
   "KPlugin": {
     "Id": "limina-edge",
     "Name": "Limina Edge Bridge",
     "Description": "Reports outer screen-edge crossings to the Limina daemon",
-    "Version": "0.1.0",
+    "Version": "0.2.9",
     "License": "MIT",
     "EnabledByDefault": false
   },
-  "X-Plasma-API": "javascript",
-  "X-Plasma-MainScript": "code/main.js"
+  "X-Plasma-API": "javascript"
 }

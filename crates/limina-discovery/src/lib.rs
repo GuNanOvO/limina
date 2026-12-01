@@ -4,7 +4,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::process::Command;
 use std::time::Duration;
 
 use limina_proto::{PeerId, Role};
@@ -92,6 +93,65 @@ pub async fn serve(socket: UdpSocket, announcement: Announcement) -> std::io::Re
     }
 }
 
+fn is_virtual_interface(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "lo"
+        || name.starts_with("docker")
+        || name.starts_with("br-")
+        || name.starts_with("veth")
+        || name.starts_with("virbr")
+        || name.starts_with("tun")
+        || name.starts_with("tap")
+        || name.starts_with("wg")
+        || name.starts_with("tailscale")
+        || name.starts_with("zt")
+        || name.starts_with("cni")
+        || name.starts_with("flannel")
+        || name.starts_with("podman")
+        || name.starts_with("lxc")
+        || name == "meta"
+}
+
+/// Every IPv4 subnet broadcast address on a physical-looking interface.
+fn broadcast_targets() -> Vec<SocketAddr> {
+    let Ok(output) = Command::new("ip")
+        .args(["-o", "-4", "addr", "show"])
+        .output()
+    else {
+        return vec![SocketAddr::from(([255, 255, 255, 255], DISCOVERY_PORT))];
+    };
+    if !output.status.success() {
+        return vec![SocketAddr::from(([255, 255, 255, 255], DISCOVERY_PORT))];
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut targets = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let _index = fields.next();
+        let name = fields.next().unwrap_or_default().trim_end_matches(':');
+        if is_virtual_interface(name) {
+            continue;
+        }
+        let fields: Vec<&str> = fields.collect();
+        for (index, field) in fields.iter().enumerate() {
+            if *field == "brd" {
+                if let Some(address) = fields.get(index + 1) {
+                    if let Ok(ip) = address.parse::<Ipv4Addr>() {
+                        targets.push(SocketAddr::from((ip, DISCOVERY_PORT)));
+                    }
+                }
+                break;
+            }
+        }
+    }
+    targets.sort();
+    targets.dedup();
+    if targets.is_empty() {
+        targets.push(SocketAddr::from(([255, 255, 255, 255], DISCOVERY_PORT)));
+    }
+    targets
+}
+
 /// Broadcast a query and collect valid announcements for `timeout`.
 pub async fn discover(
     timeout: Duration,
@@ -99,8 +159,13 @@ pub async fn discover(
 ) -> std::io::Result<Vec<Discovered>> {
     let socket = UdpSocket::bind(("0.0.0.0", 0)).await?;
     socket.set_broadcast(true)?;
-    let target = target.unwrap_or_else(|| SocketAddr::from(([255, 255, 255, 255], DISCOVERY_PORT)));
-    socket.send_to(QUERY, target).await?;
+    let targets = match target {
+        Some(target) => vec![target],
+        None => broadcast_targets(),
+    };
+    for target in targets {
+        let _ = socket.send_to(QUERY, target).await;
+    }
     let deadline = Instant::now() + timeout;
     let mut peers = Vec::new();
     let mut buffer = [0u8; 1024];
