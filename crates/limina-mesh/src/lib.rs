@@ -50,6 +50,11 @@ pub enum MeshMessage {
         #[serde(default)]
         along: u16,
     },
+    /// A node's chosen side for a peer, used to repair stale/mirrored layouts.
+    Placement {
+        from: String,
+        side: String,
+    },
     Ping,
 }
 

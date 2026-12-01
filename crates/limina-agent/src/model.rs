@@ -33,6 +33,7 @@ pub struct Model {
     pub layout_text: String,
     pub layout_sides: Vec<(String, String)>,
     pub layout_seeded: bool,
+    pub layout_revision_seen: u64,
 }
 
 impl Default for Model {
@@ -55,6 +56,7 @@ impl Default for Model {
             layout_text: String::new(),
             layout_sides: Vec::new(),
             layout_seeded: false,
+            layout_revision_seen: 0,
         }
     }
 }
@@ -161,6 +163,7 @@ pub fn seed_layout(model: &mut Model) {
     }
     model.layout_sides = sides;
     model.layout_seeded = true;
+    model.layout_revision_seen = model.status.layout_revision.unwrap_or(0);
 }
 
 async fn control(socket: &Path, command: &Command) -> Result<Reply, String> {

@@ -90,6 +90,41 @@ struct PairingService {
     operation: Arc<tokio::sync::Mutex<()>>,
 }
 
+fn flip_layout_side(
+    layout: &Arc<Mutex<Layout>>,
+    layout_path: &std::path::Path,
+    status: &Arc<Mutex<Status>>,
+    peer: PeerId,
+) {
+    let mut graph = layout.lock().expect("layout mutex");
+    let mut edges = graph.edges().to_vec();
+    let Some(edge) = edges
+        .iter_mut()
+        .find(|edge| edge.from_output == 0 && edge.to_peer == peer)
+    else {
+        return;
+    };
+    edge.side = match edge.side {
+        Side::Left => Side::Right,
+        Side::Right => Side::Left,
+        Side::Top => Side::Bottom,
+        Side::Bottom => Side::Top,
+    };
+    let outputs = graph.outputs().to_vec();
+    if let Err(err) = graph.set(outputs, edges) {
+        tracing::warn!(?err, "layout flip rejected");
+        return;
+    }
+    let announcement = graph.announcement();
+    if let Err(err) = persist_layout(layout_path, &announcement) {
+        tracing::warn!(%err, "layout flip not persisted");
+    }
+    if let Ok(mut status) = status.lock() {
+        status.layout_revision = Some(announcement.revision);
+        status.layout = Some(announcement);
+    }
+}
+
 fn apply_default_layout(
     layout: &Arc<Mutex<Layout>>,
     layout_path: &std::path::Path,
@@ -728,7 +763,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         uid,
         status.clone(),
         layout.clone(),
-        layout_path,
+        layout_path.clone(),
         pairing.clone(),
         events_tx.clone(),
     ));
@@ -811,6 +846,30 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             }
             _ = focus_announce.tick() => {
                 mesh.broadcast(focus_message(focus, generation, None, 0)).await;
+                let placements: Vec<(PeerId, String)> = {
+                    let graph = layout.lock().expect("layout mutex");
+                    graph
+                        .edges()
+                        .iter()
+                        .filter(|edge| edge.from_output == 0)
+                        .map(|edge| {
+                            let side = match edge.side {
+                                Side::Left => "left",
+                                Side::Right => "right",
+                                Side::Top => "top",
+                                Side::Bottom => "bottom",
+                            };
+                            (edge.to_peer, side.to_owned())
+                        })
+                        .collect()
+                };
+                for (peer, side) in placements {
+                    mesh.send(peer, MeshMessage::Placement {
+                        from: hex(&local.0),
+                        side,
+                    })
+                    .await;
+                }
             }
             event = events_rx.recv() => {
                 let Some(event) = event else { break; };
@@ -927,6 +986,27 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                             warp_pointer(helper, side, along).await;
                                         }
                                     }
+                                }
+                            }
+                            MeshMessage::Placement { from, side } => {
+                                let Some(from) = parse_peer(&from) else { continue; };
+                                let local_side = {
+                                    let graph = layout.lock().expect("layout mutex");
+                                    graph
+                                        .edges()
+                                        .iter()
+                                        .find(|edge| {
+                                            edge.from_output == 0 && edge.to_peer == from
+                                        })
+                                        .map(|edge| match edge.side {
+                                            Side::Left => "left",
+                                            Side::Right => "right",
+                                            Side::Top => "top",
+                                            Side::Bottom => "bottom",
+                                        })
+                                };
+                                if local_side == Some(side.as_str()) && local.0 > from.0 {
+                                    flip_layout_side(&layout, &layout_path, &status, from);
                                 }
                             }
                             MeshMessage::Ping | MeshMessage::Hello { .. } => {}

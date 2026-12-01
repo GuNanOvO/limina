@@ -569,7 +569,10 @@ fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<A
     );
     ui.add_space(4.0);
 
-    if !model.layout_seeded || model.layout_sides.len() != model.status.peers.len() {
+    if !model.layout_seeded
+        || model.layout_sides.len() != model.status.peers.len()
+        || model.layout_revision_seen != model.status.layout_revision.unwrap_or(0)
+    {
         seed_layout(model);
     }
     if model.status.peers.is_empty() {
