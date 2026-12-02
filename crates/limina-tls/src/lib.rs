@@ -328,6 +328,41 @@ where
     Ok(acceptor.accept(stream).await?)
 }
 
+/// Derive a per-connection key for the optional UDP pointer fast path.
+/// The exporter binds the key to the authenticated TLS session, so reconnects
+/// rotate it and no secret is sent over UDP.
+pub fn client_udp_key<S>(
+    stream: &tokio_rustls::client::TlsStream<S>,
+) -> Result<[u8; 32], TlsError> {
+    let mut key = [0u8; 32];
+    stream
+        .get_ref()
+        .1
+        .export_keying_material(
+            &mut key,
+            b"limina/udp/pointer/v1",
+            Some(b"limina-udp-pointer"),
+        )
+        .map_err(TlsError::Rustls)?;
+    Ok(key)
+}
+
+pub fn server_udp_key<S>(
+    stream: &tokio_rustls::server::TlsStream<S>,
+) -> Result<[u8; 32], TlsError> {
+    let mut key = [0u8; 32];
+    stream
+        .get_ref()
+        .1
+        .export_keying_material(
+            &mut key,
+            b"limina/udp/pointer/v1",
+            Some(b"limina-udp-pointer"),
+        )
+        .map_err(TlsError::Rustls)?;
+    Ok(key)
+}
+
 pub fn client_peer_certificate<S>(stream: &tokio_rustls::client::TlsStream<S>) -> Option<Vec<u8>> {
     stream
         .get_ref()
@@ -395,6 +430,26 @@ mod tests {
             server_pin
         );
         server.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn udp_exporter_matches_both_sides() {
+        let server_id = TlsIdentity::generate().expect("server cert");
+        let client_id = TlsIdentity::generate().expect("client cert");
+        let server_config =
+            Arc::new(server_config(&server_id, &[client_id.fingerprint()]).expect("server config"));
+        let client_config =
+            Arc::new(client_config(&client_id, server_id.fingerprint()).expect("client config"));
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let stream = accept(server_io, server_config).await.expect("accept");
+            server_udp_key(&stream).expect("server exporter")
+        });
+        let stream = connect(client_io, client_config).await.expect("connect");
+        let client_key = client_udp_key(&stream).expect("client exporter");
+        let server_key = server.await.expect("server join");
+        assert_eq!(client_key, server_key);
+        assert_ne!(client_key, [0u8; 32]);
     }
 
     #[tokio::test]

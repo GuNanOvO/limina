@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use limina_proto::{LayoutAnnounce, Side};
+use limina_proto::{LayoutAnnounce, Side, TopologyAnnounce};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -31,6 +31,30 @@ pub fn default_control_socket() -> Option<PathBuf> {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
     Status,
+    /// Create a new network. It becomes active only when none is active.
+    NetworkCreate {
+        name: Option<String>,
+    },
+    /// Make a stored network active. Capture stays suspended until Resume.
+    NetworkActivate {
+        id: String,
+    },
+    /// Leave a network and delete its local memberships. The id must still be
+    /// the active network when the daemon processes the request.
+    NetworkLeave {
+        network: String,
+    },
+    /// Dissolve a network for every member (tombstoned).
+    NetworkClose {
+        network: String,
+    },
+    /// Replace the active network's topology. The daemon stamps the author.
+    SetTopology {
+        topology: TopologyAnnounce,
+    },
+    /// Cursor is within the approach zone of an outer edge. The daemon may
+    /// open local device handles, but must not grab or forward input yet.
+    EdgePrepare,
     /// Cursor hint from the KWin bridge. Coordinates are relative to the
     /// active output.
     Edge {
@@ -66,6 +90,8 @@ pub enum Command {
     Suspend,
     /// Re-enable local capture and forwarding.
     Resume,
+    /// Stop helper capture and exit the daemon and helper cleanly.
+    Shutdown,
 }
 
 impl Command {
@@ -173,6 +199,15 @@ pub struct Status {
     /// Current local edge graph, when one has been loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<LayoutAnnounce>,
+    /// Active network id, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_network: Option<String>,
+    /// Every stored network, including closed tombstones.
+    #[serde(default)]
+    pub networks: Vec<NetworkView>,
+    /// Network-wide topology for the active network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<TopologyAnnounce>,
     #[serde(default)]
     pub pairing_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,11 +228,27 @@ pub struct PeerView {
     pub connected: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkView {
+    pub id: String,
+    pub name: String,
+    pub active: bool,
+    pub closed: bool,
+    pub membership_epoch: u64,
+    pub members: Vec<PeerView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<TopologyAnnounce>,
+}
+
 /// A pending pairing listener.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingInfo {
     pub code: String,
     pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_name: Option<String>,
 }
 
 #[cfg(test)]
@@ -310,10 +361,15 @@ mod tests {
                     connected: true,
                 }],
                 layout: None,
+                active_network: Some("01010101010101010101010101010101".to_owned()),
+                networks: Vec::new(),
+                topology: None,
                 pairing_active: true,
                 pairing: Some(PairingInfo {
                     code: "12345678".to_owned(),
                     address: "127.0.0.1:7382".to_owned(),
+                    network_id: None,
+                    network_name: None,
                 }),
                 pairing_error: None,
                 pairing_result: None,

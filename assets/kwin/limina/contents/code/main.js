@@ -9,12 +9,33 @@ const SERVICE = "org.limina.Bridge";
 const PATH = "/org/limina/Bridge";
 const INTERFACE = "org.limina.Bridge";
 const EDGE_TOLERANCE = 1;
+const EDGE_APPROACH = 8;
 const EDGE_REPEAT_MS = 40;
+const APPROACH_REPEAT_MS = 100;
 
 let lastEdgeAt = 0;
+let lastApproachAt = 0;
+let lastApproachSide = "";
+let lastScreen = null;
 
 function screens() {
     return workspace.screens || [];
+}
+
+function screenFor(point) {
+    const cached = lastScreen;
+    if (cached && cached.geometry && point.x >= cached.geometry.x
+        && point.x < cached.geometry.x + cached.geometry.width
+        && point.y >= cached.geometry.y
+        && point.y < cached.geometry.y + cached.geometry.height) {
+        return cached;
+    }
+    lastScreen = workspace.screenAt(point);
+    return lastScreen;
+}
+
+function nearSide(screen, point) {
+    return outerSideAt(screen, point, EDGE_APPROACH);
 }
 
 function hasNeighbour(screen, side) {
@@ -44,23 +65,47 @@ function hasNeighbour(screen, side) {
 }
 
 function outerSide(screen, point) {
+    return outerSideAt(screen, point, EDGE_TOLERANCE);
+}
+
+function outerSideAt(screen, point, tolerance) {
     const g = screen.geometry;
-    if (point.x <= g.x + EDGE_TOLERANCE && !hasNeighbour(screen, "left")) {
+    if (point.x <= g.x + tolerance && !hasNeighbour(screen, "left")) {
         return "left";
     }
-    if (point.x >= g.x + g.width - 1 - EDGE_TOLERANCE && !hasNeighbour(screen, "right")) {
+    if (point.x >= g.x + g.width - 1 - tolerance && !hasNeighbour(screen, "right")) {
         return "right";
     }
-    if (point.y <= g.y + EDGE_TOLERANCE && !hasNeighbour(screen, "top")) {
+    if (point.y <= g.y + tolerance && !hasNeighbour(screen, "top")) {
         return "top";
     }
-    if (point.y >= g.y + g.height - 1 - EDGE_TOLERANCE && !hasNeighbour(screen, "bottom")) {
+    if (point.y >= g.y + g.height - 1 - tolerance && !hasNeighbour(screen, "bottom")) {
         return "bottom";
     }
     return "";
 }
 
-function report(screen, side, point) {
+function onCursorChanged() {
+    const point = workspace.cursorPos;
+    const screen = screenFor(point);
+    if (!screen) {
+        return;
+    }
+    const near = nearSide(screen, point);
+    if (near !== "") {
+        const approachNow = Date.now();
+        if (near !== lastApproachSide || approachNow - lastApproachAt >= APPROACH_REPEAT_MS) {
+            lastApproachAt = approachNow;
+            lastApproachSide = near;
+            callDBus(SERVICE, PATH, INTERFACE, "Approach");
+        }
+    } else {
+        lastApproachSide = "";
+    }
+    const side = outerSide(screen, point);
+    if (side === "") {
+        return;
+    }
     const now = Date.now();
     if (now - lastEdgeAt < EDGE_REPEAT_MS) {
         return;
@@ -80,18 +125,7 @@ function report(screen, side, point) {
     );
 }
 
-function onCursorChanged() {
-    const point = workspace.cursorPos;
-    const screen = workspace.screenAt(point);
-    if (!screen) {
-        return;
-    }
-    const side = outerSide(screen, point);
-    if (side !== "") {
-        report(screen, side, point);
-    }
-}
-
 workspace.cursorPosChanged.connect(onCursorChanged);
+workspace.screensChanged.connect(function () { lastScreen = null; });
 callDBus(SERVICE, PATH, INTERFACE, "Hello");
 onCursorChanged();

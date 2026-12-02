@@ -41,7 +41,6 @@ sudo install -Dm644 packaging/udev/70-limina.rules /etc/udev/rules.d/70-limina.r
 sudo install -Dm644 packaging/systemd/limina-helper.service /etc/systemd/system/limina-helper.service
 sudo install -Dm644 packaging/systemd/limina-system.service /etc/systemd/system/limina-system.service
 sudo install -Dm644 packaging/tmpfiles/limina.conf /etc/tmpfiles.d/limina.conf
-sudo install -Dm644 packaging/autostart/limina.desktop /etc/xdg/autostart/limina.desktop
 sudo install -Dm644 packaging/desktop/limina-agent.desktop /usr/share/applications/limina-agent.desktop
 sudo install -Dm755 packaging/limina-askpass.sh /usr/lib/limina/limina-askpass
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/limina.conf || true
@@ -100,21 +99,26 @@ cp -r assets/kwin/limina/. "$TARGET_HOME/.local/share/kwin/scripts/limina-edge/"
 chown -R "$TARGET_USER:$TARGET_GID" "$TARGET_HOME/.local/share/kwin/scripts/limina-edge"
 
 if command -v kwriteconfig6 >/dev/null 2>&1; then
-    sudo -u "$TARGET_USER" kwriteconfig6 --file kwinrc --group Plugins --key limina-edgeEnabled true || true
+    KWIN_CONFIG="$TARGET_HOME/.config"
+    install -d -m755 -o "$TARGET_USER" -g "$TARGET_GID" "$KWIN_CONFIG"
+    if ! sudo -u "$TARGET_USER" env HOME="$TARGET_HOME" XDG_CONFIG_HOME="$KWIN_CONFIG" \
+            kwriteconfig6 --file kwinrc --group Plugins --key limina-edgeEnabled true; then
+        env HOME="$TARGET_HOME" XDG_CONFIG_HOME="$KWIN_CONFIG" \
+            kwriteconfig6 --file kwinrc --group Plugins --key limina-edgeEnabled true || true
+    fi
+    chown "$TARGET_USER:$TARGET_GID" "$KWIN_CONFIG/kwinrc" 2>/dev/null || true
 fi
 if [ -S "/run/user/$TARGET_UID/bus" ]; then
     USER_ENV=(XDG_RUNTIME_DIR="/run/user/$TARGET_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus")
     sudo -u "$TARGET_USER" env "${USER_ENV[@]}" systemctl --user daemon-reload || true
-    sudo -u "$TARGET_USER" env "${USER_ENV[@]}" systemctl --user enable --now limina-agent limina-bridge || true
     if command -v qdbus6 >/dev/null 2>&1; then
+        sudo -u "$TARGET_USER" env "${USER_ENV[@]}" qdbus6 org.kde.KWin /Scripting unloadScript limina-edge || true
+        sudo -u "$TARGET_USER" env "${USER_ENV[@]}" qdbus6 org.kde.KWin /Scripting start || true
         sudo -u "$TARGET_USER" env "${USER_ENV[@]}" qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure || true
     fi
 fi
 
 sudo systemctl daemon-reload
-sudo systemctl enable --now limina-helper
-sudo systemctl enable limina-system
-sudo systemctl restart limina-system
 
 cat <<EOF
 
@@ -129,11 +133,10 @@ Review /etc/limina/limina.env and pair:
 The daemon runs as the dedicated 'limina' system user. Its TLS key and peer
 pins live in /var/lib/limina (0700, limina:limina), not in the desktop home.
 
-Agent and edge bridge are enabled when a user systemd bus was available.
-They start immediately when the bus is present. If they did not:
+Services installed but not enabled or started. Start them explicitly:
 
   systemctl --user daemon-reload
-  systemctl --user enable --now limina-bridge limina-agent
+  systemctl --user start limina-bridge limina-agent
 
 Check the helper:
   systemctl status limina-helper

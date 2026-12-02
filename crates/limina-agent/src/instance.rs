@@ -52,10 +52,7 @@ pub fn claim() -> Instance {
     let _ = fs::remove_file(&path);
     match UnixListener::bind(&path) {
         Ok(listener) => Instance::Primary(listener),
-        Err(err) => {
-            eprintln!("limina-agent: cannot claim instance socket: {err}");
-            Instance::Unavailable
-        }
+        Err(_err) => Instance::Unavailable,
     }
 }
 

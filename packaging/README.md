@@ -16,6 +16,17 @@ This tree contains the system integration for the current build.
   `LIMINA_TARGET_UID`) and may use it for status, pairing, enable/disable, and
   edge hints. The helper socket itself requires the `limina` system-user uid.
 
+## Transport
+
+The control, keyboard, focus, topology, and warp path uses mutual TLS over
+TCP (port 7381). Pointer motion and scroll frames use an authenticated
+ChaCha20-Poly1305 UDP fast path on port 7383. The UDP key is exported from
+the TLS session, is rotated on reconnect, and packets have sequence/replay
+protection. If UDP is unavailable, pointer frames fall back to TCP. Allow
+UDP 7383 on the local firewall for the fast path. When a node is behind
+port forwarding, pass `--udp-advertise-port <public-port>` so peers send
+pointer datagrams to the forwarded port.
+
 ## Install
 
 From a tarball/source tree:
@@ -29,16 +40,18 @@ Or build a Debian package and local APT repository:
 ```bash
 packaging/deb/build.sh
 packaging/deb/make-repo.sh
-sudo apt install ./dist/deb/limina_0.3.25_amd64.deb
+sudo apt install ./dist/deb/limina_0.3.36_amd64.deb
 sudo limina-setup
 ```
 
-A KDE autostart entry starts the tray and bridge at graphical login, and the
-application menu gets a **Limina** entry (`limina-agent --show`).
-`/usr/local/bin/limina-setup` writes the common node configuration, installs
-and enables the KWin edge plugin, and starts the tray/bridge. The tray exposes
-symmetric pairing and screen arrangement through **Pair** and **Layout**. No
-logout is required for the control socket.
+No autostart entry is installed by default. The application menu gets a
+**Limina** entry (`limina-agent --show`), and the Settings page can create a
+per-user autostart entry. `/usr/local/bin/limina-setup` is the explicit
+privileged setup step: it writes the common node configuration, installs and
+enables the KWin edge plugin, and starts the system daemon/helper plus the
+user tray/bridge. The tray exposes symmetric pairing and shared network
+topology through **Pair** and **Layout**. No logout is required for the control
+socket.
 
 The installer creates the `limina` system user, installs the units, and, when
 run from a terminal, asks for the role, peer address, seat, remote-unlock, and
@@ -67,6 +80,23 @@ After editing:
 sudo systemctl restart limina-system
 journalctl -u limina-system -f
 ```
+
+### Upgrade an installed package
+
+Reinstalling is enough; no manual `systemctl restart` is needed:
+
+```bash
+sudo apt install ./dist/deb/limina_0.3.36_amd64.deb
+```
+
+The package restarts only services that are already active (or enabled),
+reloads the KWin edge script, and leaves a fresh/disabled installation stopped.
+It also asks the old tray/bridge processes to exit before restarting the
+daemon; the agent's SIGTERM path releases any local capture lease, so an old
+window cannot keep the keyboard/mouse grabbed. If the tray was started
+manually rather than by `limina-agent.service`, reopen it. The KWin script
+cache occasionally survives even `unloadScript`; log out and back in once if
+the edge behavior does not change.
 
 X11 sessions use the same bridge binary; it switches to root-pointer polling
 automatically when `XDG_SESSION_TYPE=x11` (or with `--x11`).

@@ -34,6 +34,7 @@ pub enum PairingError {
     Random,
     ConfirmMismatch,
     InvalidCertificate,
+    InvalidNetwork,
     PeerProof,
 }
 
@@ -48,6 +49,7 @@ impl fmt::Display for PairingError {
             Self::Random => "could not obtain randomness",
             Self::ConfirmMismatch => "pairing confirmation failed",
             Self::InvalidCertificate => "pairing certificate is empty or too large",
+            Self::InvalidNetwork => "pairing network id is invalid",
             Self::PeerProof => "peer identity proof is invalid",
         };
         f.write_str(message)
@@ -113,6 +115,12 @@ pub struct PairingHello {
     pub session_port: u16,
     /// Ed25519 key whose hash is `peer_id`.
     pub public_key: [u8; 32],
+    /// Network the inviter is admitting this peer into. Empty means the
+    /// pre-network `legacy` group.
+    #[serde(default)]
+    pub network_id: String,
+    #[serde(default)]
+    pub network_name: String,
     /// Signature over the certificate and PAKE transcript fields.
     pub proof: Vec<u8>,
 }
@@ -128,6 +136,8 @@ pub struct PairedPeer {
     pub peer_id: PeerId,
     pub cert: Vec<u8>,
     pub session_port: u16,
+    pub network_id: String,
+    pub network_name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +213,40 @@ impl PairingSession {
     where
         F: FnOnce(&[u8]) -> [u8; 64],
     {
+        Self::start_with_session_port_network(
+            code,
+            local_peer,
+            cert,
+            role,
+            public_key,
+            session_port,
+            String::new(),
+            String::new(),
+            sign,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_session_port_network<F>(
+        code: &PairingCode,
+        local_peer: PeerId,
+        cert: Vec<u8>,
+        role: PairingRole,
+        public_key: [u8; 32],
+        session_port: u16,
+        network_id: String,
+        network_name: String,
+        sign: F,
+    ) -> Result<(Self, PairingHello), PairingError>
+    where
+        F: FnOnce(&[u8]) -> [u8; 64],
+    {
+        if network_id.len() > 64 || network_id.chars().any(|ch| ch.is_whitespace()) {
+            return Err(PairingError::InvalidNetwork);
+        }
+        if network_name.len() > 128 {
+            return Err(PairingError::InvalidNetwork);
+        }
         if cert.is_empty() || cert.len() > 2048 {
             return Err(PairingError::InvalidCertificate);
         }
@@ -222,6 +266,8 @@ impl PairingSession {
             &spake_msg,
             &cert,
             session_port,
+            &network_id,
+            &network_name,
         ));
         let local = PairingHello {
             peer_id: local_peer,
@@ -231,6 +277,8 @@ impl PairingSession {
             session_port,
             public_key,
             proof: proof.to_vec(),
+            network_id,
+            network_name,
         };
         Ok((
             Self {
@@ -269,6 +317,8 @@ impl PairingSession {
                     &remote.spake_msg,
                     &remote.cert,
                     remote.session_port,
+                    &remote.network_id,
+                    &remote.network_name,
                 ),
                 &signature,
             )
@@ -332,6 +382,7 @@ impl Drop for PairingSession {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn proof_message(
     role: PairingRole,
     peer_id: PeerId,
@@ -339,8 +390,22 @@ fn proof_message(
     spake_msg: &[u8],
     cert: &[u8],
     session_port: u16,
+    network_id: &str,
+    network_name: &str,
 ) -> Vec<u8> {
-    let mut message = Vec::with_capacity(1 + 1 + 16 + 16 + 4 + spake_msg.len() + 4 + cert.len());
+    let mut message = Vec::with_capacity(
+        1 + 1
+            + 16
+            + 16
+            + 4
+            + spake_msg.len()
+            + 4
+            + cert.len()
+            + 4
+            + network_id.len()
+            + 4
+            + network_name.len(),
+    );
     message.extend_from_slice(PROOF_DOMAIN);
     message.push(role.tag_byte());
     message.extend_from_slice(&peer_id.0);
@@ -350,6 +415,10 @@ fn proof_message(
     message.extend_from_slice(&(cert.len() as u32).to_be_bytes());
     message.extend_from_slice(cert);
     message.extend_from_slice(&session_port.to_be_bytes());
+    message.extend_from_slice(&(network_id.len() as u32).to_be_bytes());
+    message.extend_from_slice(network_id.as_bytes());
+    message.extend_from_slice(&(network_name.len() as u32).to_be_bytes());
+    message.extend_from_slice(network_name.as_bytes());
     message
 }
 
@@ -368,6 +437,10 @@ fn transcript(a: &PairingHello, b: &PairingHello) -> [u8; 32] {
     hasher.update((first.cert.len() as u32).to_be_bytes());
     hasher.update(&first.cert);
     hasher.update(first.session_port.to_be_bytes());
+    hasher.update((first.network_id.len() as u32).to_be_bytes());
+    hasher.update(first.network_id.as_bytes());
+    hasher.update((first.network_name.len() as u32).to_be_bytes());
+    hasher.update(first.network_name.as_bytes());
     hasher.update(first.public_key);
     hasher.update(&first.proof);
     hasher.update(second.peer_id.0);
@@ -377,6 +450,10 @@ fn transcript(a: &PairingHello, b: &PairingHello) -> [u8; 32] {
     hasher.update((second.cert.len() as u32).to_be_bytes());
     hasher.update(&second.cert);
     hasher.update(second.session_port.to_be_bytes());
+    hasher.update((second.network_id.len() as u32).to_be_bytes());
+    hasher.update(second.network_id.as_bytes());
+    hasher.update((second.network_name.len() as u32).to_be_bytes());
+    hasher.update(second.network_name.as_bytes());
     hasher.update(second.public_key);
     hasher.update(&second.proof);
     let digest = hasher.finalize();
@@ -540,6 +617,125 @@ where
         peer_id: remote.peer_id,
         cert: remote.cert.clone(),
         session_port: remote.session_port,
+        network_id: remote.network_id.clone(),
+        network_name: remote.network_name.clone(),
+    };
+    let confirm = session.finish(remote)?;
+    write_pairing(stream, &confirm).await?;
+    let peer_confirm: PairingConfirm = read_pairing(stream).await?;
+    session.verify_confirm(peer_confirm, PairingRole::Controlled)?;
+    Ok(paired)
+}
+
+/// Controller side that joins the inviter's network. The local network id is
+/// deliberately empty; the inviter's authenticated hello supplies it.
+pub async fn pair_controller_with_port_network<S, F>(
+    stream: &mut S,
+    code: &PairingCode,
+    local: PeerId,
+    cert: Vec<u8>,
+    public_key: [u8; 32],
+    session_port: u16,
+    sign: F,
+) -> Result<PairedPeer, PairTransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&[u8]) -> [u8; 64],
+{
+    pair_controller_inner(
+        stream,
+        code,
+        local,
+        cert,
+        public_key,
+        session_port,
+        String::new(),
+        String::new(),
+        sign,
+    )
+    .await
+}
+
+/// Controlled/inviter side that stamps its active network id into the
+/// authenticated pairing transcript.
+#[allow(clippy::too_many_arguments)]
+pub async fn pair_controlled_with_network<S, F>(
+    stream: &mut S,
+    code: &PairingCode,
+    local: PeerId,
+    cert: Vec<u8>,
+    public_key: [u8; 32],
+    session_port: u16,
+    network_id: String,
+    network_name: String,
+    sign: F,
+) -> Result<PairedPeer, PairTransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&[u8]) -> [u8; 64],
+{
+    let remote: PairingHello = read_pairing(stream).await?;
+    let paired = PairedPeer {
+        peer_id: remote.peer_id,
+        cert: remote.cert.clone(),
+        session_port: remote.session_port,
+        network_id: remote.network_id.clone(),
+        network_name: remote.network_name.clone(),
+    };
+    let (mut session, hello) = PairingSession::start_with_session_port_network(
+        code,
+        local,
+        cert,
+        PairingRole::Controlled,
+        public_key,
+        session_port,
+        network_id,
+        network_name,
+        sign,
+    )?;
+    write_pairing(stream, &hello).await?;
+    let confirm = session.finish(remote)?;
+    write_pairing(stream, &confirm).await?;
+    let peer_confirm: PairingConfirm = read_pairing(stream).await?;
+    session.verify_confirm(peer_confirm, PairingRole::Controller)?;
+    Ok(paired)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pair_controller_inner<S, F>(
+    stream: &mut S,
+    code: &PairingCode,
+    local: PeerId,
+    cert: Vec<u8>,
+    public_key: [u8; 32],
+    session_port: u16,
+    network_id: String,
+    network_name: String,
+    sign: F,
+) -> Result<PairedPeer, PairTransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&[u8]) -> [u8; 64],
+{
+    let (mut session, hello) = PairingSession::start_with_session_port_network(
+        code,
+        local,
+        cert,
+        PairingRole::Controller,
+        public_key,
+        session_port,
+        network_id,
+        network_name,
+        sign,
+    )?;
+    write_pairing(stream, &hello).await?;
+    let remote: PairingHello = read_pairing(stream).await?;
+    let paired = PairedPeer {
+        peer_id: remote.peer_id,
+        cert: remote.cert.clone(),
+        session_port: remote.session_port,
+        network_id: remote.network_id.clone(),
+        network_name: remote.network_name.clone(),
     };
     let confirm = session.finish(remote)?;
     write_pairing(stream, &confirm).await?;
@@ -567,6 +763,8 @@ where
         peer_id: remote.peer_id,
         cert: remote.cert.clone(),
         session_port: remote.session_port,
+        network_id: remote.network_id.clone(),
+        network_name: remote.network_name.clone(),
     };
     let (mut session, hello) = PairingSession::start_with_session_port(
         code,

@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -15,16 +15,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use limina_config::{Identity, Paths, PeerRecord, PeerStore};
+use limina_config::{Identity, NetworkStore, Paths, PeerRecord, PeerStore};
+mod network;
 use limina_helper::HelperClient;
-use limina_ipc::{Command, PairingInfo, PeerView, Reply, Status};
+use limina_ipc::{Command, NetworkView, PairingInfo, PeerView, Reply, Status};
 use limina_layout::Layout;
-use limina_mesh::{MeshEvent, MeshHandle, MeshMessage, start as start_mesh};
-use limina_pair::{PairingCode, pair_controlled, pair_controller_with_port};
+use limina_mesh::{MemberInfo, MeshEvent, MeshHandle, MeshMessage, start as start_mesh};
+use limina_pair::{PairingCode, pair_controlled_with_network, pair_controller_with_port_network};
 use limina_proto::Role;
 use limina_proto::{
     InputBatch, InputEvent, LayoutAnnounce, LayoutEdge, OutputAnnounce, PeerId, Side,
+    TopologyAnnounce,
 };
+use network::NetworkState;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
@@ -41,6 +44,13 @@ struct Args {
     /// Pairing listener address.
     #[arg(long, default_value = "0.0.0.0:7382")]
     pair_listen: String,
+    /// Authenticated pointer-only UDP fast path bind port. 0 disables it.
+    #[arg(long, default_value_t = limina_mesh::POINTER_UDP_PORT)]
+    udp_port: u16,
+    /// Port advertised to peers when the UDP bind is behind NAT/port
+    /// forwarding. Defaults to the bound port.
+    #[arg(long)]
+    udp_advertise_port: Option<u16>,
     #[arg(long)]
     config_dir: Option<PathBuf>,
     #[arg(long)]
@@ -68,12 +78,41 @@ struct Args {
 }
 
 enum Event {
+    EdgePrepare,
     Edge {
         side: Side,
         along: u16,
         reply: oneshot::Sender<Reply>,
     },
     PairDone,
+    PeerPaired {
+        peer: PeerId,
+        network: String,
+        inviter: bool,
+    },
+    NetworkPrepared {
+        id: String,
+    },
+    NetworkCreate {
+        name: Option<String>,
+        reply: oneshot::Sender<Reply>,
+    },
+    NetworkActivate {
+        id: String,
+        reply: oneshot::Sender<Reply>,
+    },
+    NetworkLeave {
+        network: String,
+        reply: oneshot::Sender<Reply>,
+    },
+    NetworkClose {
+        network: String,
+        reply: oneshot::Sender<Reply>,
+    },
+    SetTopology {
+        topology: TopologyAnnounce,
+        reply: oneshot::Sender<Reply>,
+    },
     TakeFocus {
         reply: oneshot::Sender<Reply>,
     },
@@ -84,6 +123,9 @@ enum Event {
         reply: oneshot::Sender<Reply>,
     },
     Resume {
+        reply: oneshot::Sender<Reply>,
+    },
+    Shutdown {
         reply: oneshot::Sender<Reply>,
     },
 }
@@ -137,41 +179,8 @@ struct PairingService {
     task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     events: mpsc::Sender<Event>,
     operation: Arc<tokio::sync::Mutex<()>>,
-}
-
-fn flip_layout_side(
-    layout: &Arc<Mutex<Layout>>,
-    layout_path: &std::path::Path,
-    status: &Arc<Mutex<Status>>,
-    peer: PeerId,
-) {
-    let mut graph = layout.lock().expect("layout mutex");
-    let mut edges = graph.edges().to_vec();
-    let Some(edge) = edges
-        .iter_mut()
-        .find(|edge| edge.from_output == 0 && edge.to_peer == peer)
-    else {
-        return;
-    };
-    edge.side = match edge.side {
-        Side::Left => Side::Right,
-        Side::Right => Side::Left,
-        Side::Top => Side::Bottom,
-        Side::Bottom => Side::Top,
-    };
-    let outputs = graph.outputs().to_vec();
-    if let Err(err) = graph.set(outputs, edges) {
-        tracing::warn!(?err, "layout flip rejected");
-        return;
-    }
-    let announcement = graph.announcement();
-    if let Err(err) = persist_layout(layout_path, &announcement) {
-        tracing::warn!(%err, "layout flip not persisted");
-    }
-    if let Ok(mut status) = status.lock() {
-        status.layout_revision = Some(announcement.revision);
-        status.layout = Some(announcement);
-    }
+    networks: Arc<Mutex<NetworkState>>,
+    local_name: String,
 }
 
 fn apply_default_layout(
@@ -245,6 +254,19 @@ impl PairingService {
             Ok(actual) => actual,
             Err(err) => return Reply::error(format!("pairing address failed: {err}")),
         };
+        let (network_id, network_name) = {
+            let mut networks = self.networks.lock().expect("network state mutex");
+            let id = match networks.ensure_active(&self.local_name) {
+                Ok(id) => id,
+                Err(err) => return Reply::error(format!("network setup failed: {err}")),
+            };
+            let name = networks
+                .store()
+                .get(&id)
+                .map(|network| network.name.clone())
+                .unwrap_or_else(|| "Network".to_owned());
+            (id, name)
+        };
         let code = match PairingCode::generate() {
             Ok(code) => code,
             Err(err) => return Reply::error(format!("pairing code failed: {err}")),
@@ -252,7 +274,16 @@ impl PairingService {
         let info = PairingInfo {
             code: code.to_string(),
             address: actual.to_string(),
+            network_id: Some(network_id.clone()),
+            network_name: Some(network_name.clone()),
         };
+        let _ = self
+            .events
+            .send(Event::NetworkPrepared {
+                id: network_id.clone(),
+            })
+            .await;
+        refresh_network_status(&self.status, &self.networks, &self.store, &HashSet::new());
         if let Ok(mut status) = self.status.lock() {
             status.pairing = Some(info.clone());
             status.pairing_active = true;
@@ -267,6 +298,9 @@ impl PairingService {
         let local = self.local;
         let events = self.events.clone();
         let session_port = self.session_port;
+        let networks = self.networks.clone();
+        let network_id_for_task = network_id.clone();
+        let network_name_for_task = network_name.clone();
         let code_display = code.to_string();
         let task = tokio::spawn(async move {
             let accepted = tokio::time::timeout(Duration::from_secs(120), listener.accept()).await;
@@ -275,13 +309,15 @@ impl PairingService {
                     let cert = identity.tls().cert_der().to_vec();
                     let handshake = tokio::time::timeout(
                         Duration::from_secs(15),
-                        pair_controlled(
+                        pair_controlled_with_network(
                             &mut stream,
                             &code,
                             identity.peer_id(),
                             cert,
                             identity.public_key(),
                             session_port,
+                            network_id_for_task.clone(),
+                            network_name_for_task.clone(),
                             |message| identity.sign(message),
                         ),
                     )
@@ -300,15 +336,35 @@ impl PairingService {
                                 } else {
                                     paired.session_port
                                 };
-                                record.with_address(format!("{}:{port}", peer.ip()))
+                                record
+                                    .with_address(format!("{}:{port}", peer.ip()))
+                                    .and_then(|record| {
+                                        record.with_network(network_id_for_task.clone())
+                                    })
                             });
                             match record {
                                 Ok(record) => {
-                                    let mut store = store.lock().expect("peer store mutex");
-                                    match store.upsert_reloading(record) {
-                                        Ok(()) => {
+                                    let pinned = {
+                                        let mut store = store.lock().expect("peer store mutex");
+                                        let result = store.upsert_reloading(record);
+                                        if result.is_ok() {
                                             refresh_peer_views(&status, &store);
-                                            drop(store);
+                                        }
+                                        result
+                                    };
+                                    match pinned {
+                                        Ok(()) => {
+                                            {
+                                                let mut state =
+                                                    networks.lock().expect("network state mutex");
+                                                if state.active()
+                                                    == Some(network_id_for_task.as_str())
+                                                {
+                                                    let _ =
+                                                        state.add_member(paired.peer_id, "paired");
+                                                    let _ = state.place_new_member(paired.peer_id);
+                                                }
+                                            }
                                             apply_default_layout(
                                                 &layout,
                                                 &layout_path,
@@ -316,6 +372,13 @@ impl PairingService {
                                                 local,
                                                 paired.peer_id,
                                             );
+                                            let _ = events
+                                                .send(Event::PeerPaired {
+                                                    peer: paired.peer_id,
+                                                    network: network_id_for_task.clone(),
+                                                    inviter: true,
+                                                })
+                                                .await;
                                             Ok(paired.peer_id)
                                         }
                                         Err(err) => Err(err.to_string()),
@@ -368,7 +431,7 @@ impl PairingService {
         let cert = self.identity.tls().cert_der().to_vec();
         let handshake = tokio::time::timeout(
             Duration::from_secs(15),
-            pair_controller_with_port(
+            pair_controller_with_port_network(
                 &mut stream,
                 &code,
                 self.identity.peer_id(),
@@ -385,6 +448,19 @@ impl PairingService {
                     .rsplit_once(':')
                     .map(|(host, _)| host)
                     .unwrap_or(address);
+                if paired.network_id == limina_config::INACTIVE_NETWORK {
+                    return Reply::error("inviter supplied the reserved inactive network id");
+                }
+                let network_id = if paired.network_id.is_empty() {
+                    limina_config::LEGACY_NETWORK.to_owned()
+                } else {
+                    paired.network_id.clone()
+                };
+                let network_name = if paired.network_name.is_empty() {
+                    format!("Network {}", short_network(&network_id))
+                } else {
+                    paired.network_name.clone()
+                };
                 let record = PeerRecord::new_with_cert(
                     paired.peer_id,
                     name.unwrap_or("paired"),
@@ -392,14 +468,16 @@ impl PairingService {
                     Some(paired.cert),
                 )
                 .and_then(|record| {
-                    record.with_address(format!(
-                        "{host}:{}",
-                        if paired.session_port == 0 {
-                            SESSION_PORT
-                        } else {
-                            paired.session_port
-                        }
-                    ))
+                    record
+                        .with_address(format!(
+                            "{host}:{}",
+                            if paired.session_port == 0 {
+                                SESSION_PORT
+                            } else {
+                                paired.session_port
+                            }
+                        ))
+                        .and_then(|record| record.with_network(network_id.clone()))
                 });
                 match record {
                     Ok(record) => {
@@ -409,25 +487,52 @@ impl PairingService {
                                 return Reply::error(format!("pin failed: {err}"));
                             }
                         }
-                        {
-                            let store = self.store.lock().expect("peer store mutex");
-                            refresh_peer_views(&self.status, &store);
-                        }
+                        let joined_active = {
+                            let mut state = self.networks.lock().expect("network state mutex");
+                            let mut topology =
+                                limina_layout::Topology::empty(self.local, &self.local_name);
+                            let joined_name = name.unwrap_or("paired");
+                            let _ = topology.upsert_node(paired.peer_id, joined_name);
+                            match state.join(&network_id, &network_name, topology.announcement()) {
+                                Ok(active) => active,
+                                Err(err) => {
+                                    return Reply::error(format!("network join failed: {err}"));
+                                }
+                            }
+                        };
+                        refresh_network_status(
+                            &self.status,
+                            &self.networks,
+                            &self.store,
+                            &HashSet::new(),
+                        );
                         if let Ok(mut status) = self.status.lock() {
                             status.pairing_error = None;
-                            status.pairing_result =
-                                Some(format!("paired peer {}", hex(&paired.peer_id.0)));
+                            status.pairing_result = Some(format!(
+                                "joined network {} with peer {}",
+                                short_network(&network_id),
+                                hex(&paired.peer_id.0)
+                            ));
                         }
-                        apply_default_layout(
-                            &self.layout,
-                            &self.layout_path,
-                            &self.status,
-                            self.local,
-                            paired.peer_id,
-                        );
-                        let _ = self.events.send(Event::PairDone).await;
+                        if joined_active {
+                            apply_default_layout(
+                                &self.layout,
+                                &self.layout_path,
+                                &self.status,
+                                self.local,
+                                paired.peer_id,
+                            );
+                        }
+                        let _ = self
+                            .events
+                            .send(Event::PeerPaired {
+                                peer: paired.peer_id,
+                                network: network_id.clone(),
+                                inviter: false,
+                            })
+                            .await;
                         Reply::ok(
-                            format!("paired peer {}", hex(&paired.peer_id.0)),
+                            format!("joined network with peer {}", hex(&paired.peer_id.0)),
                             self.snapshot(),
                         )
                     }
@@ -472,6 +577,69 @@ fn peer_views(store: &PeerStore, connected: &HashSet<PeerId>) -> Vec<PeerView> {
         .collect()
 }
 
+fn peer_view(record: &PeerRecord, connected: &HashSet<PeerId>) -> PeerView {
+    PeerView {
+        peer_id: hex(&record.peer_id.0),
+        name: record.name.clone(),
+        address: record.address.clone(),
+        connected: connected.contains(&record.peer_id),
+    }
+}
+
+fn network_views(
+    networks: &NetworkStore,
+    store: &Arc<Mutex<PeerStore>>,
+    connected: &HashSet<PeerId>,
+    active: Option<&str>,
+) -> Vec<NetworkView> {
+    let store = store.lock().expect("peer store mutex");
+    networks
+        .iter()
+        .map(|network| NetworkView {
+            id: network.id.clone(),
+            name: network.name.clone(),
+            active: active == Some(network.id.as_str()),
+            closed: network.closed,
+            membership_epoch: network.membership_epoch,
+            members: store
+                .iter_network(&network.id)
+                .map(|record| peer_view(record, connected))
+                .collect(),
+            topology: network.topology.clone(),
+        })
+        .collect()
+}
+
+fn refresh_network_status(
+    status: &Arc<Mutex<Status>>,
+    networks: &Arc<Mutex<NetworkState>>,
+    store: &Arc<Mutex<PeerStore>>,
+    connected: &HashSet<PeerId>,
+) {
+    let state = networks.lock().expect("network state mutex");
+    let active = state.active().map(ToOwned::to_owned);
+    let topology = state.topology().map(|topology| topology.announcement());
+    let views = network_views(state.store(), store, connected, active.as_deref());
+    let active_peers = active
+        .as_deref()
+        .map(|id| {
+            store
+                .lock()
+                .expect("peer store mutex")
+                .iter_network(id)
+                .map(|record| peer_view(record, connected))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Ok(mut status) = status.lock() {
+        status.active_network = active;
+        status.networks = views;
+        status.topology = topology;
+        status.peers = active_peers;
+        status.connected = !connected.is_empty();
+    }
+}
+
 fn refresh_peer_views(status: &Arc<Mutex<Status>>, store: &PeerStore) {
     if let Ok(mut status) = status.lock() {
         let previous = status.peers.clone();
@@ -487,6 +655,117 @@ fn refresh_peer_views(status: &Arc<Mutex<Status>>, store: &PeerStore) {
                     .is_some_and(|view| view.connected),
             })
             .collect();
+    }
+}
+
+fn short_network(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(text.len() / 2);
+    for index in (0..text.len()).step_by(2) {
+        bytes.push(u8::from_str_radix(&text[index..index + 2], 16).ok()?);
+    }
+    Some(bytes)
+}
+
+fn member_info(record: &PeerRecord) -> MemberInfo {
+    MemberInfo {
+        peer_id: hex(&record.peer_id.0),
+        name: record.name.clone(),
+        address: record.address.clone(),
+        cert: record.cert.as_deref().map(hex),
+        session_port: record
+            .address
+            .as_deref()
+            .and_then(|address| address.rsplit_once(':').map(|(_, port)| port))
+            .and_then(|port| port.parse().ok())
+            .unwrap_or(SESSION_PORT),
+    }
+}
+
+fn member_record(info: &MemberInfo, network: &str) -> Option<PeerRecord> {
+    let peer_id = parse_peer(&info.peer_id)?;
+    let cert = info.cert.as_deref().and_then(hex_decode)?;
+    let record = PeerRecord::new_with_cert(peer_id, info.name.clone(), None, Some(cert)).ok()?;
+    let record = match info.address.as_ref() {
+        Some(address) => record.with_address(address.clone()).ok()?,
+        None => record,
+    };
+    record.with_network(network).ok()
+}
+
+fn build_snapshot(
+    networks: &Arc<Mutex<NetworkState>>,
+    store: &Arc<Mutex<PeerStore>>,
+    local: PeerId,
+    local_name: &str,
+    cert: &[u8],
+) -> Option<MeshMessage> {
+    let state = networks.lock().expect("network state mutex");
+    let network = state.active()?.to_owned();
+    let topology = state.topology().map(|topology| topology.announcement());
+    let epoch = state
+        .store()
+        .get(&network)
+        .map(|record| record.membership_epoch)
+        .unwrap_or(1);
+    let mut members = Vec::new();
+    members.push(MemberInfo {
+        peer_id: hex(&local.0),
+        name: local_name.to_owned(),
+        address: None,
+        cert: Some(hex(cert)),
+        session_port: SESSION_PORT,
+    });
+    for record in store
+        .lock()
+        .expect("peer store mutex")
+        .iter_network(&network)
+    {
+        if record.peer_id != local {
+            members.push(member_info(record));
+        }
+    }
+    tracing::info!(%network, members=members.len(), "network snapshot built");
+    Some(MeshMessage::NetworkSnapshot {
+        network,
+        epoch,
+        members,
+        topology,
+    })
+}
+
+fn sync_layout_from_topology(
+    networks: &Arc<Mutex<NetworkState>>,
+    layout: &Arc<Mutex<Layout>>,
+    layout_path: &Path,
+    status: &Arc<Mutex<Status>>,
+    local: PeerId,
+) {
+    let announcement = {
+        let state = networks.lock().expect("network state mutex");
+        state
+            .topology()
+            .map(|topology| topology.local_layout(local))
+    };
+    let Some(announcement) = announcement else {
+        return;
+    };
+    let mut graph = layout.lock().expect("layout mutex");
+    if graph.set(announcement.outputs, announcement.edges).is_ok() {
+        let announcement = graph.announcement();
+        if let Err(err) = persist_layout(layout_path, &announcement) {
+            tracing::warn!(%err, "layout projection not persisted");
+        }
+        if let Ok(mut status) = status.lock() {
+            status.layout_revision = Some(announcement.revision);
+            status.layout = Some(announcement);
+        }
     }
 }
 
@@ -584,7 +863,10 @@ enum HelperCommand {
     Apply(InputBatch),
     ReleaseAll,
     ReleaseLocal,
+    ReleaseLocalAck(oneshot::Sender<bool>),
+    PrepareLocal,
     GrabLocal,
+    Shutdown,
     Warp { side: String, along: u16 },
 }
 
@@ -598,12 +880,28 @@ fn helper_has_no_devices(err: &io::Error) -> bool {
     err.to_string().contains("no keyboard or pointer found")
 }
 
+async fn apply_pending(helper: &mut HelperClient, pending: &mut Vec<InputEvent>) -> bool {
+    if pending.is_empty() {
+        return true;
+    }
+    let events = std::mem::take(pending);
+    helper
+        .apply(&InputBatch {
+            epoch: 0,
+            seq: 0,
+            events,
+        })
+        .await
+        .is_ok()
+}
+
 async fn helper_loop(
     path: PathBuf,
     input_tx: mpsc::Sender<InputEvent>,
     mut commands: mpsc::Receiver<HelperCommand>,
     mut critical: mpsc::UnboundedReceiver<HelperCommand>,
 ) {
+    let mut capture_requested = false;
     loop {
         let mut helper = match HelperClient::connect(&path).await {
             Ok(helper) => helper,
@@ -618,32 +916,38 @@ async fn helper_loop(
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }
-        // A node may legitimately have no local keyboard or pointer: the
-        // laptop owns the only set, while this node still needs to inject
-        // remote input. Keep the helper connection alive in injection-only
-        // mode instead of dropping it forever on Grab(NoDevices).
+        // Capture is opt-in: at boot/login the daemon and helper may be
+        // running before any GUI exists. A reconnect must, however, restore a
+        // capture the user already requested.
         let mut events: Option<mpsc::Receiver<InputEvent>> = None;
-        match helper.grab().await {
-            Ok(()) => {
-                events = helper.take_events();
-                if events.is_none() {
-                    tracing::warn!("helper did not expose capture events; retrying");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
+        let mut captured = false;
+        if capture_requested {
+            match helper.grab().await {
+                Ok(()) => {
+                    captured = true;
+                    events = helper.take_events();
+                    if events.is_none() {
+                        tracing::warn!("helper reconnect did not expose an event stream");
+                        break;
+                    }
                 }
-                tracing::info!("helper connected and grabbing local input");
+                Err(err) if helper_has_no_devices(&err) => {
+                    tracing::info!("helper reconnect has no input devices yet");
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "helper reconnect grab failed");
+                    break;
+                }
             }
-            Err(err) if helper_has_no_devices(&err) => {
-                tracing::info!("helper connected in injection-only mode (no local devices)");
-            }
-            Err(err) => {
-                tracing::warn!(%err, "helper grab failed; retrying");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            }
+        } else if let Err(err) = helper.release().await {
+            tracing::debug!(%err, "startup helper release was a no-op");
         }
+        tracing::info!("helper connected; local capture requested={capture_requested}");
         let mut regrab = tokio::time::interval(Duration::from_secs(5));
         regrab.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut apply_timer = tokio::time::interval(Duration::from_millis(2));
+        apply_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pending_apply: Vec<InputEvent> = Vec::new();
         loop {
             tokio::select! {
                 event = async {
@@ -664,36 +968,90 @@ async fn helper_loop(
                 command = commands.recv() => {
                     match command {
                         Some(HelperCommand::Apply(batch)) => {
-                            if helper.apply(&batch).await.is_err() {
+                            pending_apply.extend(batch.events);
+                            if pending_apply.len() >= 512
+                                && !apply_pending(&mut helper, &mut pending_apply).await
+                            {
                                 break;
                             }
                         }
-                        Some(HelperCommand::ReleaseAll) => {
-                            if helper.release_all().await.is_err() {
+                        Some(command) => {
+                            if !apply_pending(&mut helper, &mut pending_apply).await {
                                 break;
                             }
-                        }
-                        Some(HelperCommand::ReleaseLocal) => {
-                            if helper.release().await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(HelperCommand::GrabLocal) => {
-                            match helper.grab().await {
-                                Ok(()) => {
-                                    if events.is_none() {
-                                        events = helper.take_events();
+                            match command {
+                                HelperCommand::ReleaseAll => {
+                                    if helper.release_all().await.is_err() {
+                                        break;
                                     }
                                 }
-                                Err(err) if helper_has_no_devices(&err) => {
-                                    events = None;
+                                HelperCommand::PrepareLocal => {
+                                    if !captured {
+                                        if let Err(err) = helper.prepare().await {
+                                            tracing::debug!(%err, "helper prepare failed");
+                                        }
+                                    }
                                 }
-                                Err(_) => break,
-                            }
-                        }
-                        Some(HelperCommand::Warp { side, along }) => {
-                            if helper_warp(&mut helper, &side, along).await.is_err() {
-                                break;
+                                HelperCommand::GrabLocal => {
+                                    capture_requested = true;
+                                    match helper.grab().await {
+                                        Ok(()) => {
+                                            captured = true;
+                                            tracing::info!("local capture grabbed");
+                                            if events.is_none() {
+                                                events = helper.take_events();
+                                            }
+                                            if events.is_none() {
+                                                tracing::warn!(
+                                                    "helper grab succeeded without an event stream"
+                                                );
+                                                break;
+                                            }
+                                        }
+                                        Err(err) if helper_has_no_devices(&err) => {
+                                            captured = false;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                HelperCommand::ReleaseLocal => {
+                                    capture_requested = false;
+                                    captured = false;
+                                    if let Some(rx) = events.as_mut() {
+                                        while rx.try_recv().is_ok() {}
+                                    }
+                                    if helper.release().await.is_err() {
+                                        break;
+                                    }
+                                }
+                                HelperCommand::ReleaseLocalAck(ack) => {
+                                    capture_requested = false;
+                                    captured = false;
+                                    if let Some(rx) = events.as_mut() {
+                                        while rx.try_recv().is_ok() {}
+                                    }
+                                    let ok = helper.release().await.is_ok();
+                                    let _ = ack.send(ok);
+                                    if !ok {
+                                        break;
+                                    }
+                                }
+                                HelperCommand::Shutdown => {
+                                    let _ = helper.shutdown().await;
+                                    return;
+                                }
+                                HelperCommand::Warp { side, along } => {
+                                    let warp_started = Instant::now();
+                                    if helper_warp(&mut helper, &side, along).await.is_err() {
+                                        break;
+                                    }
+                                    tracing::info!(
+                                        elapsed_us = warp_started.elapsed().as_micros() as u64,
+                                        side,
+                                        "edge warp completed"
+                                    );
+                                }
+                                HelperCommand::Apply(_) => {}
                             }
                         }
                         None => return,
@@ -701,24 +1059,67 @@ async fn helper_loop(
                 }
                 command = critical.recv() => {
                     let Some(command) = command else { return; };
+                    if !apply_pending(&mut helper, &mut pending_apply).await {
+                        break;
+                    }
                     let ok = match command {
                         HelperCommand::ReleaseAll => helper.release_all().await.is_ok(),
-                        HelperCommand::ReleaseLocal => helper.release().await.is_ok(),
-                        HelperCommand::GrabLocal => match helper.grab().await {
-                            Ok(()) => {
-                                if events.is_none() {
-                                    events = helper.take_events();
+                        HelperCommand::ReleaseLocal => {
+                            capture_requested = false;
+                            captured = false;
+                            if let Some(rx) = events.as_mut() {
+                                while rx.try_recv().is_ok() {}
+                            }
+                            helper.release().await.is_ok()
+                        }
+                        HelperCommand::ReleaseLocalAck(ack) => {
+                            capture_requested = false;
+                            captured = false;
+                            if let Some(rx) = events.as_mut() {
+                                while rx.try_recv().is_ok() {}
+                            }
+                            let ok = helper.release().await.is_ok();
+                            let _ = ack.send(ok);
+                            ok
+                        }
+                        HelperCommand::PrepareLocal => {
+                            if !captured {
+                                if let Err(err) = helper.prepare().await {
+                                    tracing::debug!(%err, "helper prepare failed");
                                 }
-                                true
                             }
-                            Err(err) if helper_has_no_devices(&err) => {
-                                events = None;
-                                true
+                            true
+                        }
+                        HelperCommand::GrabLocal => {
+                            capture_requested = true;
+                            match helper.grab().await {
+                                Ok(()) => {
+                                    captured = true;
+                                    if events.is_none() {
+                                        events = helper.take_events();
+                                    }
+                                    events.is_some()
+                                }
+                                Err(err) if helper_has_no_devices(&err) => {
+                                    captured = false;
+                                    true
+                                }
+                                Err(_) => false,
                             }
-                            Err(_) => false,
-                        },
+                        }
+                        HelperCommand::Shutdown => {
+                            let _ = helper.shutdown().await;
+                            false
+                        }
                         HelperCommand::Warp { side, along } => {
-                            helper_warp(&mut helper, &side, along).await.is_ok()
+                            let warp_started = Instant::now();
+                            let ok = helper_warp(&mut helper, &side, along).await.is_ok();
+                            tracing::info!(
+                                elapsed_us = warp_started.elapsed().as_micros() as u64,
+                                side,
+                                "edge warp completed"
+                            );
+                            ok
                         }
                         HelperCommand::Apply(_) => true,
                     };
@@ -726,12 +1127,22 @@ async fn helper_loop(
                         break;
                     }
                 }
-                _ = regrab.tick(), if events.is_none() => {
+                _ = apply_timer.tick(), if !pending_apply.is_empty() => {
+                    if !apply_pending(&mut helper, &mut pending_apply).await {
+                        break;
+                    }
+                }
+                _ = regrab.tick(), if capture_requested && !captured => {
                     match helper.grab().await {
                         Ok(()) => {
-                            if let Some(capture) = helper.take_events() {
+                            captured = true;
+                            if events.is_none() {
+                                events = helper.take_events();
+                            }
+                            if events.is_some() {
                                 tracing::info!("local input devices appeared; grabbing");
-                                events = Some(capture);
+                            } else {
+                                break;
                             }
                         }
                         Err(err) if helper_has_no_devices(&err) => {}
@@ -757,44 +1168,38 @@ async fn helper_warp(helper: &mut HelperClient, side: &str, along: u16) -> std::
         _ => return Ok(()),
     };
     let _ = along;
-    // REL axes are coalesced per SYN frame. Sending the large jump and the
-    // inward nudge in one frame would sum them and leave the target cursor
-    // pinned to the edge; deliver them as two distinct frames instead.
-    for events in [
-        vec![
-            InputEvent {
-                kind: 2,
-                code,
-                value: direction,
-            },
-            InputEvent {
-                kind: 0,
-                code: 0,
-                value: 0,
-            },
-        ],
-        vec![
-            InputEvent {
-                kind: 2,
-                code,
-                value: inward,
-            },
-            InputEvent {
-                kind: 0,
-                code: 0,
-                value: 0,
-            },
-        ],
-    ] {
-        helper
-            .apply(&InputBatch {
-                epoch: 0,
-                seq: 0,
-                events,
-            })
-            .await?;
-        tokio::time::sleep(Duration::from_millis(4)).await;
-    }
+    // REL axes are coalesced per SYN frame. The large jump and the inward
+    // nudge must remain two frames, but they can travel in one helper request;
+    // the injector flushes the pointer on each SYN.
+    let events = vec![
+        InputEvent {
+            kind: 2,
+            code,
+            value: direction,
+        },
+        InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        },
+        InputEvent {
+            kind: 2,
+            code,
+            value: inward,
+        },
+        InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        },
+    ];
+    helper
+        .apply(&InputBatch {
+            epoch: 0,
+            seq: 0,
+            events,
+        })
+        .await?;
     Ok(())
 }
 
@@ -806,10 +1211,17 @@ async fn send_helper(helper: &Option<HelperHandle>, command: HelperCommand) {
         // are droppable and must never delay those commands.
         match command {
             HelperCommand::Apply(batch) => {
+                let has_key = batch.events.iter().any(|event| event.kind == 1);
                 if helper.apply.try_send(HelperCommand::Apply(batch)).is_err() {
-                    // A dropped frame can leave a key or button logically
-                    // down; release everything before dropping input.
-                    let _ = helper.critical.send(HelperCommand::ReleaseAll);
+                    if has_key {
+                        // A dropped key event can leave a key/button down.
+                        let _ = helper.critical.send(HelperCommand::ReleaseAll);
+                    } else {
+                        // Pure pointer motion is safely droppable; releasing
+                        // keys on every overloaded mouse frame caused visible
+                        // stutter in normal use.
+                        tracing::debug!("input queue full; dropping pointer batch");
+                    }
                 }
             }
             command => {
@@ -817,6 +1229,44 @@ async fn send_helper(helper: &Option<HelperHandle>, command: HelperCommand) {
             }
         }
     }
+}
+
+async fn set_local_capture(
+    helper: &Option<HelperHandle>,
+    capture: &mut bool,
+    desired: bool,
+    enabled: bool,
+) {
+    let desired = desired && enabled;
+    if desired && !*capture {
+        send_helper(helper, HelperCommand::GrabLocal).await;
+        *capture = true;
+    } else if !desired && *capture {
+        send_helper(helper, HelperCommand::ReleaseAll).await;
+        send_helper(helper, HelperCommand::ReleaseLocal).await;
+        *capture = false;
+    }
+}
+
+struct FocusClaim {
+    takeover: bool,
+    guarded: bool,
+    direct_edge: bool,
+    stale_owner_claim: bool,
+    from_current_owner: bool,
+    incoming: u64,
+    generation: u64,
+    owner_before_focus: bool,
+}
+
+fn adopt_focus_claim(claim: FocusClaim) -> bool {
+    (claim.takeover || !claim.guarded || claim.direct_edge)
+        && !claim.stale_owner_claim
+        && (claim.takeover
+            || claim.from_current_owner
+            || claim.direct_edge
+            || claim.incoming > claim.generation
+            || (claim.incoming == claim.generation && claim.owner_before_focus))
 }
 
 fn next_generation(current: u64) -> u64 {
@@ -958,6 +1408,69 @@ async fn handle_control(
                 Err(err) => Reply::error(format!("layout rejected: {err:?}")),
             }
         }
+        Command::NetworkCreate { name } => {
+            let (tx, rx) = oneshot::channel();
+            if events
+                .send(Event::NetworkCreate { name, reply: tx })
+                .await
+                .is_err()
+            {
+                Reply::error("daemon stopped")
+            } else {
+                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+            }
+        }
+        Command::NetworkActivate { id } => {
+            let (tx, rx) = oneshot::channel();
+            if events
+                .send(Event::NetworkActivate { id, reply: tx })
+                .await
+                .is_err()
+            {
+                Reply::error("daemon stopped")
+            } else {
+                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+            }
+        }
+        Command::NetworkLeave { network } => {
+            let (tx, rx) = oneshot::channel();
+            if events
+                .send(Event::NetworkLeave { network, reply: tx })
+                .await
+                .is_err()
+            {
+                Reply::error("daemon stopped")
+            } else {
+                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+            }
+        }
+        Command::NetworkClose { network } => {
+            let (tx, rx) = oneshot::channel();
+            if events
+                .send(Event::NetworkClose { network, reply: tx })
+                .await
+                .is_err()
+            {
+                Reply::error("daemon stopped")
+            } else {
+                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+            }
+        }
+        Command::SetTopology { topology } => {
+            let (tx, rx) = oneshot::channel();
+            if events
+                .send(Event::SetTopology {
+                    topology,
+                    reply: tx,
+                })
+                .await
+                .is_err()
+            {
+                Reply::error("daemon stopped")
+            } else {
+                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+            }
+        }
         Command::TakeFocus => {
             let (tx, rx) = oneshot::channel();
             if events.send(Event::TakeFocus { reply: tx }).await.is_err() {
@@ -989,6 +1502,18 @@ async fn handle_control(
             } else {
                 rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
             }
+        }
+        Command::Shutdown => {
+            let (tx, rx) = oneshot::channel();
+            if events.send(Event::Shutdown { reply: tx }).await.is_err() {
+                Reply::error("daemon stopped")
+            } else {
+                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+            }
+        }
+        Command::EdgePrepare => {
+            let _ = events.send(Event::EdgePrepare).await;
+            Reply::ok("edge approach acknowledged", None)
         }
         command @ Command::Edge { .. } => {
             let (side, along) = match (command.side(), command.along()) {
@@ -1053,8 +1578,29 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .name
         .clone()
         .unwrap_or_else(|| std::env::var("HOSTNAME").unwrap_or_else(|_| "limina".to_owned()));
+    let mut network_state = NetworkState::load(NetworkStore::load(paths.networks_path())?, local)?;
+    {
+        let peers = store.lock().expect("peer store mutex");
+        if network_state.store().is_empty() && peers.iter().next().is_some() {
+            let legacy_layout = layout.lock().expect("layout mutex").announcement();
+            network_state.migrate_legacy(&peers, Some(&legacy_layout))?;
+        }
+    }
+    if let Some(topology) = network_state.topology() {
+        let announcement = topology.local_layout(local);
+        let _ = layout.lock().expect("layout mutex").apply(announcement);
+    }
+    network_state.set_local_name(&name);
+    let network_state = Arc::new(Mutex::new(network_state));
     let initial_peers = peer_views(&store.lock().expect("peer store mutex"), &HashSet::new());
     let initial_layout = layout.lock().expect("layout mutex").announcement();
+    let (initial_active, initial_networks, initial_topology) = {
+        let state = network_state.lock().expect("network state mutex");
+        let active = state.active().map(ToOwned::to_owned);
+        let networks = network_views(state.store(), &store, &HashSet::new(), active.as_deref());
+        let topology = state.topology().map(|topology| topology.announcement());
+        (active, networks, topology)
+    };
     let status = Arc::new(Mutex::new(Status {
         role: "node".to_owned(),
         local_peer_id: hex(&local.0),
@@ -1062,7 +1608,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         lock: "Unknown".to_owned(),
         peer: None,
         epoch: 0,
-        enabled: true,
+        enabled: false,
         connected: false,
         armed: false,
         arm_required: false,
@@ -1074,6 +1620,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         seat: "seat0".to_owned(),
         peers: initial_peers,
         layout: Some(initial_layout),
+        active_network: initial_active,
+        networks: initial_networks,
+        topology: initial_topology,
         pairing_active: false,
         pairing: None,
         pairing_error: None,
@@ -1096,6 +1645,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         task: Arc::new(Mutex::new(None)),
         events: events_tx.clone(),
         operation: Arc::new(tokio::sync::Mutex::new(())),
+        networks: network_state.clone(),
+        local_name: name.clone(),
     });
     let socket = args
         .control_socket
@@ -1137,12 +1688,27 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => tracing::warn!(%err, "discovery port unavailable"),
         }
     }
-    let (mesh_tx, mut mesh_rx) = mpsc::channel::<MeshEvent>(256);
-    let mesh: MeshHandle =
-        start_mesh(identity.clone(), name, store.clone(), listen, mesh_tx).await?;
+    let active_network_for_mesh = network_state
+        .lock()
+        .expect("network state mutex")
+        .active()
+        .unwrap_or("__inactive__")
+        .to_owned();
+    let (mesh_tx, mut mesh_rx) = mpsc::channel::<MeshEvent>(1024);
+    let mesh: MeshHandle = start_mesh(
+        identity.clone(),
+        name.clone(),
+        active_network_for_mesh.clone(),
+        store.clone(),
+        listen,
+        args.udp_port,
+        args.udp_advertise_port,
+        mesh_tx,
+    )
+    .await?;
 
     let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(1024);
-    let (helper_tx, helper_rx) = mpsc::channel::<HelperCommand>(256);
+    let (helper_tx, helper_rx) = mpsc::channel::<HelperCommand>(1024);
     let (helper_critical_tx, helper_critical_rx) = mpsc::unbounded_channel::<HelperCommand>();
     let helper = if args.dry_run_input {
         None
@@ -1167,15 +1733,23 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|text| text.trim().parse().ok())
         .unwrap_or(0u64);
     let mut focus_initialized = false;
+    let mut force_focus_takeover = false;
     let mut connected: HashSet<PeerId> = HashSet::new();
     let mut seq = 0u32;
     let mut pending: Vec<InputEvent> = Vec::new();
+    let mut last_input: HashMap<PeerId, (u32, u32)> = HashMap::new();
     let mut watchdog = tokio::time::interval(Duration::from_secs(5));
     let mut focus_announce = tokio::time::interval(Duration::from_secs(1));
     let mut edge_suppressed_until: Option<Instant> = None;
+    let mut last_warp: Option<(Instant, String)> = None;
     let mut focus_guard_until: Option<Instant> = None;
     let mut focus_hotkey = FocusHotkey::default();
-    let mut session_enabled = true;
+    // Safe boot state: no capture and no forwarding until the user explicitly
+    // presses Resume. This prevents a headless/background daemon from stealing
+    // input before the GUI exists.
+    let mut session_enabled = false;
+    let mut local_capture = false;
+    let mut shutdown_requested = false;
 
     loop {
         tokio::select! {
@@ -1184,35 +1758,25 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             }
             _ = focus_announce.tick() => {
                 mesh.broadcast(focus_message(focus, generation, None, 0)).await;
-                let placements: Vec<(PeerId, String)> = {
-                    let graph = layout.lock().expect("layout mutex");
-                    graph
-                        .edges()
-                        .iter()
-                        .filter(|edge| edge.from_output == 0)
-                        .map(|edge| {
-                            let side = match edge.side {
-                                Side::Left => "left",
-                                Side::Right => "right",
-                                Side::Top => "top",
-                                Side::Bottom => "bottom",
-                            };
-                            (edge.to_peer, side.to_owned())
-                        })
-                        .collect()
-                };
-                for (peer, side) in placements {
-                    mesh.send(peer, MeshMessage::Placement {
-                        from: hex(&local.0),
-                        side,
-                    })
-                    .await;
-                }
             }
             event = events_rx.recv() => {
                 let Some(event) = event else { break; };
                 match event {
+                    Event::EdgePrepare => {
+                        if session_enabled && focus == local {
+                            let active = network_state
+                                .lock()
+                                .expect("network state mutex")
+                                .active()
+                                .is_some();
+                            if active {
+                                tracing::info!("edge approach: preparing local devices");
+                                send_helper(&helper, HelperCommand::PrepareLocal).await;
+                            }
+                        }
+                    }
                     Event::Edge { side, along, reply } => {
+                        let edge_started = Instant::now();
                         if !session_enabled {
                             let _ = reply.send(Reply::error("capture is suspended"));
                             continue;
@@ -1236,16 +1800,408 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         focus = target;
                         generation = next_generation(generation);
-                        focus_guard_until = Some(Instant::now() + Duration::from_millis(300));
+                        focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
                         let message = focus_message(focus, generation, Some(side), along);
                         mesh.broadcast(message).await;
                         send_helper(&helper, HelperCommand::ReleaseAll).await;
+                        set_local_capture(&helper, &mut local_capture, true, session_enabled).await;
                         set_focus(&status, focus, generation, local, &focus_generation_path);
+                        tracing::info!(
+                            elapsed_us = edge_started.elapsed().as_micros() as u64,
+                            side = side.as_str(),
+                            "edge switch completed"
+                        );
                         let _ = reply.send(Reply::ok("focus moved", None));
                     }
                     Event::PairDone => mesh.reload(),
-                    Event::Reconnect { reply } => {
+                    Event::PeerPaired {
+                        peer,
+                        network,
+                        inviter,
+                    } => {
+                        tracing::info!(peer=%hex(&peer.0), %network, inviter, "peer paired event");
+                        if inviter {
+                            // Pairing may finish after the operator switched
+                            // networks. Do not touch the new active network.
+                            let active = network_state
+                                .lock()
+                                .expect("network state mutex")
+                                .active()
+                                .map(ToOwned::to_owned);
+                            if active.as_deref() == Some(network.as_str()) {
+                                if mesh.network() != network {
+                                    mesh.set_network(network.clone());
+                                    mesh.reconnect();
+                                }
+                                if let Some(snapshot) = build_snapshot(
+                                    &network_state,
+                                    &store,
+                                    local,
+                                    &name,
+                                    identity.tls().cert_der(),
+                                ) {
+                                    mesh.broadcast(snapshot.clone()).await;
+                                    mesh.send(peer, snapshot).await;
+                                }
+                            }
+                        } else {
+                            let active = network_state
+                                .lock()
+                                .expect("network state mutex")
+                                .active()
+                                .map(ToOwned::to_owned);
+                            if active.as_deref() == Some(network.as_str())
+                                && mesh.network() != network
+                            {
+                                mesh.set_network(network.clone());
+                                mesh.reconnect();
+                            }
+                        }
+                        refresh_network_status(
+                            &status,
+                            &network_state,
+                            &store,
+                            &connected,
+                        );
+                        sync_layout_from_topology(
+                            &network_state,
+                            &layout,
+                            &layout_path,
+                            &status,
+                            local,
+                        );
+                    }
+                    Event::NetworkPrepared { id } => {
+                        let active = network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .active()
+                            .map(ToOwned::to_owned);
+                        if active.as_deref() == Some(id.as_str()) {
+                            if mesh.network() != id {
+                                force_focus_takeover = true;
+                                mesh.set_network(id.clone());
+                                mesh.reconnect();
+                                connected.clear();
+                            }
+                            refresh_network_status(
+                                &status,
+                                &network_state,
+                                &store,
+                                &connected,
+                            );
+                            sync_layout_from_topology(
+                                &network_state,
+                                &layout,
+                                &layout_path,
+                                &status,
+                                local,
+                            );
+                        }
+                    }
+                    Event::NetworkCreate { name, reply } => {
+                        let name = name.unwrap_or_else(|| {
+                            format!("Network {}", network_state
+                                .lock()
+                                .expect("network state mutex")
+                                .store()
+                                .iter()
+                                .count() + 1)
+                        });
+                        let created = network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .create(&name);
+                        match created {
+                            Ok((id, active)) => {
+                                if active {
+                                    mesh.set_network(id.clone());
+                                    mesh.reconnect();
+                                }
+                                refresh_network_status(
+                                    &status,
+                                    &network_state,
+                                    &store,
+                                    &connected,
+                                );
+                                sync_layout_from_topology(
+                                    &network_state,
+                                    &layout,
+                                    &layout_path,
+                                    &status,
+                                    local,
+                                );
+                                let _ = reply.send(Reply::ok(
+                                    if active {
+                                        format!("network {name} created and active")
+                                    } else {
+                                        format!("network {name} created inactive")
+                                    },
+                                    None,
+                                ));
+                            }
+                            Err(err) => {
+                                let _ = reply.send(Reply::error(err.to_string()));
+                            }
+                        }
+                    }
+                    Event::NetworkActivate { id, reply } => {
+                        let already_active = network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .active()
+                            .map(ToOwned::to_owned)
+                            == Some(id.clone());
+                        if already_active {
+                            let _ = reply.send(Reply::ok("network already active", None));
+                            continue;
+                        }
+                        session_enabled = false;
+                        if let Ok(mut status) = status.lock() {
+                            status.enabled = false;
+                        }
+                        send_helper(&helper, HelperCommand::ReleaseAll).await;
+                        send_helper(&helper, HelperCommand::ReleaseLocal).await;
+                        local_capture = false;
+                        focus = local;
+                        generation = takeover_generation(generation);
+                        set_focus(&status, local, generation, local, &focus_generation_path);
+                        let activated = {
+                            let mut state =
+                                network_state.lock().expect("network state mutex");
+                            state.activate(&id)
+                        };
+                        match activated {
+                            Ok(()) => {
+                                force_focus_takeover = true;
+                                mesh.set_network(id.clone());
+                                mesh.reconnect();
+                                connected.clear();
+                                last_input.clear();
+                                refresh_network_status(
+                                    &status,
+                                    &network_state,
+                                    &store,
+                                    &connected,
+                                );
+                                sync_layout_from_topology(
+                                    &network_state,
+                                    &layout,
+                                    &layout_path,
+                                    &status,
+                                    local,
+                                );
+                                let _ = reply.send(Reply::ok(
+                                    format!("network {id} activated"),
+                                    None,
+                                ));
+                            }
+                            Err(err) => {
+                                let _ = reply.send(Reply::error(err.to_string()));
+                            }
+                        }
+                    }
+                    Event::NetworkLeave { network, reply } => {
+                        let active = network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .active()
+                            .map(ToOwned::to_owned);
+                        if active.as_deref() != Some(network.as_str()) {
+                            let _ = reply.send(Reply::error(
+                                "requested network is no longer active",
+                            ));
+                            continue;
+                        }
+                        let epoch = network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .store()
+                            .get(&network)
+                            .map(|record| record.membership_epoch)
+                            .unwrap_or(1);
+                        mesh.broadcast(MeshMessage::NetworkMemberLeft {
+                            network: network.clone(),
+                            epoch,
+                            peer: hex(&local.0),
+                        })
+                        .await;
+                        session_enabled = false;
+                        if let Ok(mut status) = status.lock() {
+                            status.enabled = false;
+                        }
+                        send_helper(&helper, HelperCommand::ReleaseAll).await;
+                        send_helper(&helper, HelperCommand::ReleaseLocal).await;
+                        local_capture = false;
+                        focus = local;
+                        generation = takeover_generation(generation);
+                        set_focus(&status, local, generation, local, &focus_generation_path);
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        let _ = network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .leave_active();
+                        {
+                            let mut store = store.lock().expect("peer store mutex");
+                            let _ = store.remove_network(&network);
+                        }
+                        connected.clear();
+                        last_input.clear();
+                        mesh.set_network("__inactive__");
                         mesh.reconnect();
+                        refresh_network_status(
+                            &status,
+                            &network_state,
+                            &store,
+                            &connected,
+                        );
+                        let _ = reply.send(Reply::ok(
+                            format!("left network {network}"),
+                            None,
+                        ));
+                    }
+                    Event::NetworkClose { network, reply } => {
+                        let active = network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .active()
+                            .map(ToOwned::to_owned);
+                        if active.as_deref() != Some(network.as_str()) {
+                            let _ = reply.send(Reply::error(
+                                "requested network is no longer active",
+                            ));
+                            continue;
+                        }
+                        let epoch = network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .store()
+                            .get(&network)
+                            .map(|record| record.membership_epoch + 1)
+                            .unwrap_or(2);
+                        mesh.broadcast(MeshMessage::NetworkClosed {
+                            network: network.clone(),
+                            epoch,
+                            by: hex(&local.0),
+                        })
+                        .await;
+                        session_enabled = false;
+                        if let Ok(mut status) = status.lock() {
+                            status.enabled = false;
+                        }
+                        send_helper(&helper, HelperCommand::ReleaseAll).await;
+                        send_helper(&helper, HelperCommand::ReleaseLocal).await;
+                        local_capture = false;
+                        focus = local;
+                        generation = takeover_generation(generation);
+                        set_focus(&status, local, generation, local, &focus_generation_path);
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        let _ = network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .close_active(epoch);
+                        {
+                            let mut store = store.lock().expect("peer store mutex");
+                            let _ = store.remove_network(&network);
+                        }
+                        connected.clear();
+                        last_input.clear();
+                        mesh.set_network("__inactive__");
+                        mesh.reconnect();
+                        refresh_network_status(
+                            &status,
+                            &network_state,
+                            &store,
+                            &connected,
+                        );
+                        let _ = reply.send(Reply::ok(
+                            format!("network {network} closed"),
+                            None,
+                        ));
+                    }
+                    Event::SetTopology { topology, reply } => {
+                        let active = network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .active()
+                            .map(ToOwned::to_owned);
+                        let Some(network) = active else {
+                            let _ = reply.send(Reply::error("no active network"));
+                            continue;
+                        };
+                        let allowed: std::collections::HashSet<PeerId> = {
+                            let store = store.lock().expect("peer store mutex");
+                            std::iter::once(local)
+                                .chain(store.iter_network(&network).map(|peer| peer.peer_id))
+                                .collect()
+                        };
+                        let nodes: std::collections::HashSet<PeerId> =
+                            topology.nodes.iter().map(|node| node.peer).collect();
+                        if nodes != allowed {
+                            let _ = reply.send(Reply::error(
+                                "topology must include exactly the active network members",
+                            ));
+                            continue;
+                        }
+                        let mut topology = topology;
+                        topology.author = local;
+                        let current_revision = network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .topology()
+                            .map(|graph| graph.revision())
+                            .unwrap_or(0);
+                        if topology.revision <= current_revision {
+                            topology.revision = current_revision.saturating_add(1);
+                        }
+                        let stored = {
+                            let mut state =
+                                network_state.lock().expect("network state mutex");
+                            state.replace_topology(topology.clone())
+                        };
+                        match stored {
+                            Ok(()) => {
+                                mesh.broadcast(MeshMessage::Topology {
+                                    network: network.clone(),
+                                    topology,
+                                })
+                                .await;
+                                refresh_network_status(
+                                    &status,
+                                    &network_state,
+                                    &store,
+                                    &connected,
+                                );
+                                sync_layout_from_topology(
+                                    &network_state,
+                                    &layout,
+                                    &layout_path,
+                                    &status,
+                                    local,
+                                );
+                                let _ = reply.send(Reply::ok("topology updated", None));
+                            }
+                            Err(err) => {
+                                let _ = reply.send(Reply::error(err.to_string()));
+                            }
+                        }
+                    }
+                    Event::Reconnect { reply } => {
+                        force_focus_takeover = true;
+                        connected.clear();
+                        last_input.clear();
+                        focus = local;
+                        generation = takeover_generation(generation);
+                        set_focus(&status, local, generation, local, &focus_generation_path);
+                        send_helper(&helper, HelperCommand::ReleaseAll).await;
+                        local_capture = false;
+                        mesh.reconnect();
+                        refresh_network_status(
+                            &status,
+                            &network_state,
+                            &store,
+                            &connected,
+                        );
                         let _ = reply.send(Reply::ok("mesh reconnect requested", None));
                     }
                     Event::Suspend { reply } => {
@@ -1257,47 +2213,127 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         if let Ok(mut status) = status.lock() {
                             status.enabled = false;
                         }
-                        send_helper(&helper, HelperCommand::ReleaseLocal).await;
-                        focus = local;
-                        generation = takeover_generation(generation);
-                        focus_guard_until = Some(Instant::now() + Duration::from_millis(300));
-                        mesh.broadcast(focus_message_with(local, generation, None, 0, true))
-                            .await;
-                        set_focus(&status, local, generation, local, &focus_generation_path);
+                        // Release injected keys/buttons before dropping the
+                        // grab, then release the physical devices. Both use the
+                        // critical FIFO so a queued Apply cannot re-press a key.
+                        send_helper(&helper, HelperCommand::ReleaseAll).await;
+                        if helper.is_some() {
+                            let (ack_tx, ack_rx) = oneshot::channel();
+                            send_helper(&helper, HelperCommand::ReleaseLocalAck(ack_tx)).await;
+                            let _ = tokio::time::timeout(Duration::from_millis(250), ack_rx).await;
+                        } else {
+                            send_helper(&helper, HelperCommand::ReleaseLocal).await;
+                        }
+                        local_capture = false;
+                        focus_hotkey = FocusHotkey::default();
                         let _ = reply.send(Reply::ok("capture suspended", None));
                     }
                     Event::Resume { reply } => {
+                        if network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .active()
+                            .is_none()
+                        {
+                            let _ = reply.send(Reply::error("no active network"));
+                            continue;
+                        }
                         session_enabled = true;
+                        focus_hotkey = FocusHotkey::default();
+                        set_local_capture(&helper, &mut local_capture, focus != local, session_enabled).await;
                         if let Ok(mut status) = status.lock() {
                             status.enabled = true;
                         }
                         send_helper(&helper, HelperCommand::GrabLocal).await;
                         let _ = reply.send(Reply::ok("capture resumed", None));
                     }
+                    Event::Shutdown { reply } => {
+                        session_enabled = false;
+                        if let Ok(mut status) = status.lock() {
+                            status.enabled = false;
+                        }
+                        send_helper(&helper, HelperCommand::Shutdown).await;
+                        let _ = reply.send(Reply::ok("limina stopped", None));
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        shutdown_requested = true;
+                    }
                     Event::TakeFocus { reply } => {
+                        if network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .active()
+                            .is_none()
+                        {
+                            let _ = reply.send(Reply::error("no active network"));
+                            continue;
+                        }
                         focus = local;
                         generation = takeover_generation(generation);
-                        focus_guard_until = Some(Instant::now() + Duration::from_millis(300));
+                        focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
                         send_helper(&helper, HelperCommand::ReleaseAll).await;
+                        set_local_capture(&helper, &mut local_capture, false, session_enabled).await;
                         let message = focus_message_with(focus, generation, None, 0, true);
                         mesh.broadcast(message).await;
                         set_focus(&status, focus, generation, local, &focus_generation_path);
                         let _ = reply.send(Reply::ok("focus claimed", None));
                     }
                 }
+                if shutdown_requested {
+                    return Ok(());
+                }
             }
             event = mesh_rx.recv() => {
                 let Some(event) = event else { break; };
                 match event {
-                    MeshEvent::Connected { peer, .. } => {
+                    MeshEvent::Connected {
+                        peer,
+                        name: peer_name,
+                        network,
+                    } => {
+                        let active = network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .active()
+                            .map(ToOwned::to_owned);
+                        let member = store
+                            .lock()
+                            .expect("peer store mutex")
+                            .contains_in(&network, peer);
+                        if active.as_deref() != Some(network.as_str()) || !member {
+                            tracing::warn!(peer=%hex(&peer.0), %network, "ignoring stale connected event");
+                            continue;
+                        }
+                        tracing::info!(peer=%hex(&peer.0), "mesh connected");
                         connected.insert(peer);
-                        let views = peer_views(
-                            &store.lock().expect("peer store mutex"),
+                        last_input.remove(&peer);
+                        let named = {
+                            let mut state =
+                                network_state.lock().expect("network state mutex");
+                            state.add_member(peer, &peer_name)
+                        };
+                        let active_network = network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .active()
+                            .map(ToOwned::to_owned);
+                        if let (Ok(Some(topology)), Some(network)) = (named, active_network) {
+                            mesh.broadcast(MeshMessage::Topology { network, topology })
+                                .await;
+                        }
+                        refresh_network_status(
+                            &status,
+                            &network_state,
+                            &store,
                             &connected,
                         );
-                        if let Ok(mut status) = status.lock() {
-                            status.connected = true;
-                            status.peers = views;
+                        if let Some(snapshot) = build_snapshot(
+                            &network_state,
+                            &store,
+                            local,
+                            &name,
+                            identity.tls().cert_der(),
+                        ) {
+                            mesh.send(peer, snapshot).await;
                         }
                         if !focus_initialized {
                             focus_initialized = true;
@@ -1313,27 +2349,51 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             // Sending generation 0 lets a peer with an older claim
                             // keep focus indefinitely across restarts.
                             generation = takeover_generation(generation);
-                            focus_guard_until = Some(Instant::now() + Duration::from_millis(300));
+                            focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
                             if owner_changed {
                                 send_helper(&helper, HelperCommand::ReleaseAll).await;
                             }
                             let message = focus_message(focus, generation, None, 0);
                             mesh.broadcast(message).await;
                             set_focus(&status, focus, generation, local, &focus_generation_path);
+                            set_local_capture(&helper, &mut local_capture, focus != local, session_enabled).await;
                         } else {
                             mesh.send(peer, focus_message(focus, generation, None, 0)).await;
                         }
+                        if force_focus_takeover && focus == local {
+                            // A reconnect/activate reset focus locally. A normal
+                            // claim is rejected by a peer that still believes it
+                            // owns focus, so publish an explicit takeover.
+                            mesh.broadcast(focus_message_with(
+                                local,
+                                generation,
+                                None,
+                                0,
+                                true,
+                            ))
+                            .await;
+                            force_focus_takeover = false;
+                        }
+                        set_local_capture(&helper, &mut local_capture, focus != local, session_enabled).await;
                     }
-                    MeshEvent::Disconnected { peer } => {
+                    MeshEvent::Disconnected { peer, network } => {
+                        let active = network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .active()
+                            .map(ToOwned::to_owned);
+                        if active.as_deref() != Some(network.as_str()) {
+                            continue;
+                        }
+                        tracing::info!(peer=%hex(&peer.0), "mesh disconnected");
                         connected.remove(&peer);
-                        let views = peer_views(
-                            &store.lock().expect("peer store mutex"),
+                        last_input.remove(&peer);
+                        refresh_network_status(
+                            &status,
+                            &network_state,
+                            &store,
                             &connected,
                         );
-                        if let Ok(mut status) = status.lock() {
-                            status.connected = !connected.is_empty();
-                            status.peers = views;
-                        }
                         // A source that disappears can leave a held key or
                         // button in the local injector; always release them.
                         send_helper(&helper, HelperCommand::ReleaseAll).await;
@@ -1346,24 +2406,105 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             }
                             focus = lowest;
                             generation = next_generation(generation);
-                            focus_guard_until = Some(Instant::now() + Duration::from_millis(300));
+                            focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
                             mesh.broadcast(focus_message(focus, generation, None, 0)).await;
                             send_helper(&helper, HelperCommand::ReleaseAll).await;
                             set_focus(&status, focus, generation, local, &focus_generation_path);
                         }
+                        set_local_capture(&helper, &mut local_capture, focus != local, session_enabled).await;
                     }
-                    MeshEvent::Message { peer, message } => {
+                    MeshEvent::Pointer {
+                        peer,
+                        network,
+                        epoch,
+                        seq,
+                        events,
+                    } => {
+                        let active = network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .active()
+                            .map(ToOwned::to_owned);
+                        if active.as_deref() != Some(network.as_str())
+                            || !connected.contains(&peer)
+                            || focus != local
+                            || events.len() > 64
+                            || events
+                                .iter()
+                                .any(|event| event.kind != 0 && event.kind != 2)
+                        {
+                            continue;
+                        }
+                        let last = last_input.entry(peer).or_insert((epoch, 0));
+                        if last.0 == epoch && seq <= last.1 as u64 {
+                            continue;
+                        }
+                        *last = (epoch, seq as u32);
+                        send_helper(
+                            &helper,
+                            HelperCommand::Apply(InputBatch {
+                                epoch,
+                                seq: seq as u32,
+                                events,
+                            }),
+                        )
+                        .await;
+                    }
+                    MeshEvent::Message {
+                        peer,
+                        network,
+                        message,
+                    } => {
+                        // Events can be queued behind a network switch or a
+                        // replaced session. Only a currently connected peer in
+                        // the active network may drive focus, input, or membership.
+                        let active = network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .active()
+                            .map(ToOwned::to_owned);
+                        if active.as_deref() != Some(network.as_str())
+                            || !connected.contains(&peer)
+                        {
+                            continue;
+                        }
                         match message {
                             MeshMessage::Input { source, epoch, seq, events } => {
                                 let Some(source) = parse_peer(&source) else { continue; };
-                                let _ = (epoch, generation);
-                                if source != peer || focus != local || !session_enabled {
+                                if source != peer || focus != local || events.len() > 512 {
                                     continue;
                                 }
+                                let last = last_input.entry(source).or_insert((epoch, 0));
+                                if last.0 == epoch && seq <= last.1 {
+                                    continue;
+                                }
+                                *last = (epoch, seq);
                                 send_helper(&helper, HelperCommand::Apply(InputBatch { epoch, seq, events })).await;
                             }
                             MeshMessage::Focus { owner, generation: incoming, side, along, takeover } => {
                                 let Some(owner) = parse_peer(&owner) else { continue; };
+                                let active = network_state
+                                    .lock()
+                                    .expect("network state mutex")
+                                    .active()
+                                    .map(ToOwned::to_owned);
+                                let owner_member = active.as_deref().is_some_and(|network| {
+                                    owner == local
+                                        || (connected.contains(&owner)
+                                            && store
+                                                .lock()
+                                                .expect("peer store mutex")
+                                                .contains_in(network, owner))
+                                });
+                                if !owner_member {
+                                    continue;
+                                }
+                                // A takeover may only name the sender or the
+                                // receiver; arbitrary third-party seizures are
+                                // rejected.
+                                if takeover && owner != peer && owner != local {
+                                    continue;
+                                }
                                 let guarded = focus_guard_until
                                     .is_some_and(|until| Instant::now() < until);
                                 // The focus owner is the only node whose edge
@@ -1371,6 +2512,16 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 // can keep reporting a stale edge for a few
                                 // frames after losing focus; accepting those
                                 // claims causes a ping-pong loop.
+                                // A target may still believe it owns a
+                                // remote focus when the return edge arrives.
+                                // An edge claim that names this node as the
+                                // new owner is authoritative regardless of the
+                                // old local focus bit; otherwise the return
+                                // crossing is rejected and the two nodes
+                                // disagree about ownership.
+                                let direct_edge_claim = owner == local
+                                    && side.is_some()
+                                    && (focus == local || peer == focus);
                                 let stale_owner_claim =
                                     focus == local && owner != local && !takeover;
                                 // A handoff from the peer that currently owns
@@ -1382,54 +2533,396 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 // stale-owner and guard checks; it is how the
                                 // operator recovers when both sides disagree.
                                 let from_current_owner = peer == focus;
-                                let adopt = (takeover || !guarded)
-                                    && !stale_owner_claim
-                                    && (takeover
-                                        || from_current_owner
-                                        || incoming > generation
-                                        || (incoming == generation
-                                            && owner != focus
-                                            && owner.0 < focus.0));
-                                if incoming > generation {
-                                    generation = incoming;
-                                }
+                                let adopt = adopt_focus_claim(FocusClaim {
+                                    takeover,
+                                    guarded,
+                                    direct_edge: direct_edge_claim,
+                                    stale_owner_claim,
+                                    from_current_owner,
+                                    incoming,
+                                    generation,
+                                    owner_before_focus: owner != focus && owner.0 < focus.0,
+                                });
                                 if adopt {
+                                    if incoming > generation {
+                                        generation = incoming;
+                                    }
                                     let owner_changed = focus != owner;
                                     focus = owner;
                                     if owner_changed {
                                         send_helper(&helper, HelperCommand::ReleaseAll).await;
                                         focus_guard_until =
-                                            Some(Instant::now() + Duration::from_millis(300));
+                                            Some(Instant::now() + Duration::from_millis(40));
                                     }
                                     set_focus(&status, focus, generation, local, &focus_generation_path);
-                                    if owner_changed && focus == local {
+                                    set_local_capture(&helper, &mut local_capture, focus != local, session_enabled).await;
+                                    if focus == local {
+                                        // A peer can enter an edge of a node that
+                                        // already owns focus (for example the
+                                        // first crossing after a manual takeover).
+                                        // Warp on every edge-side handoff, not only
+                                        // when the local focus bit changed.
                                         if let Some(side) = side.as_deref() {
-                                            edge_suppressed_until =
-                                                Some(Instant::now() + Duration::from_millis(150));
-                                            send_helper(&helper, HelperCommand::Warp { side: side.to_owned(), along }).await;
+                                            // A warp leaves the target cursor
+                                            // on the outer pixel. KWin can
+                                            // emit one delayed entry edge after
+                                            // the compositor catches up; a 40ms
+                                            // guard is too short under load and
+                                            // causes a ping-pong crossing.
+                                            let duplicate_warp = last_warp.as_ref().is_some_and(
+                                                |(at, previous)| {
+                                                    *previous == side
+                                                        && at.elapsed()
+                                                            < Duration::from_millis(250)
+                                                },
+                                            );
+                                            if !duplicate_warp {
+                                                edge_suppressed_until =
+                                                    Some(Instant::now() + Duration::from_millis(250));
+                                                send_helper(
+                                                    &helper,
+                                                    HelperCommand::Warp {
+                                                        side: side.to_owned(),
+                                                        along,
+                                                    },
+                                                )
+                                                .await;
+                                                last_warp = Some((Instant::now(), side.to_owned()));
+                                            }
                                         }
                                     }
                                 }
                             }
-                            MeshMessage::Placement { from, side } => {
-                                let Some(from) = parse_peer(&from) else { continue; };
-                                let local_side = {
-                                    let graph = layout.lock().expect("layout mutex");
-                                    graph
-                                        .edges()
-                                        .iter()
-                                        .find(|edge| {
-                                            edge.from_output == 0 && edge.to_peer == from
+                            MeshMessage::Placement { .. } => {
+                                // Legacy placement gossip was a remote layout
+                                // mutation channel. Topology is authoritative now.
+                            }
+                            MeshMessage::NetworkSnapshot {
+                                network,
+                                members,
+                                topology,
+                                ..
+                            } => {
+                                tracing::info!(peer=%hex(&peer.0), %network, members=members.len(), "network snapshot received");
+                                let active = network_state
+                                    .lock()
+                                    .expect("network state mutex")
+                                    .active()
+                                    .map(ToOwned::to_owned);
+                                if active.as_deref() != Some(network.as_str())
+                                    || !limina_mesh::validate_snapshot(&members)
+                                {
+                                    tracing::warn!(peer=%hex(&peer.0), active=?active, %network, "snapshot rejected by network/validation");
+                                    continue;
+                                }
+                                let sender_is_member = store
+                                    .lock()
+                                    .expect("peer store mutex")
+                                    .contains_in(&network, peer);
+                                if !sender_is_member {
+                                    tracing::warn!(peer=%hex(&peer.0), %network, "snapshot sender not a member");
+                                    continue;
+                                }
+                                for info in &members {
+                                    if info.peer_id == hex(&local.0) {
+                                        continue;
+                                    }
+                                    let Some(record) = member_record(info, &network) else {
+                                        continue;
+                                    };
+                                    let mut store = store.lock().expect("peer store mutex");
+                                    if !store.contains_in(&network, record.peer_id) {
+                                        let _ = store.insert_if_absent(record);
+                                    }
+                                }
+                                if let Some(topology) = topology {
+                                    let allowed: std::collections::HashSet<PeerId> = {
+                                        let store = store.lock().expect("peer store mutex");
+                                        std::iter::once(local)
+                                            .chain(
+                                                store
+                                                    .iter_network(&network)
+                                                    .map(|peer| peer.peer_id),
+                                            )
+                                            .collect()
+                                    };
+                                    let nodes: std::collections::HashSet<PeerId> =
+                                        topology.nodes.iter().map(|node| node.peer).collect();
+                                    // A newly joined node starts with a two-node
+                                    // topology of its own. Never let that
+                                    // smaller snapshot overwrite an established
+                                    // network merely because its author id wins
+                                    // the revision tie.
+                                    let state = network_state.lock().expect("network state mutex");
+                                    let current_nodes: std::collections::HashSet<PeerId> = state
+                                        .topology()
+                                        .map(|graph| {
+                                            graph.nodes().iter().map(|node| node.peer).collect()
                                         })
-                                        .map(|edge| match edge.side {
-                                            Side::Left => "left",
-                                            Side::Right => "right",
-                                            Side::Top => "top",
-                                            Side::Bottom => "bottom",
-                                        })
+                                        .unwrap_or_default();
+                                    let grow_only =
+                                        current_nodes.iter().all(|node| nodes.contains(node));
+                                    drop(state);
+                                    if nodes.is_subset(&allowed) && grow_only {
+                                        let mut state =
+                                            network_state.lock().expect("network state mutex");
+                                        let _ = state.apply_topology(topology);
+                                        let _ = state.add_member(local, &name);
+                                    }
+                                }
+                                refresh_network_status(
+                                    &status,
+                                    &network_state,
+                                    &store,
+                                    &connected,
+                                );
+                                sync_layout_from_topology(
+                                    &network_state,
+                                    &layout,
+                                    &layout_path,
+                                    &status,
+                                    local,
+                                );
+                                mesh.reload();
+                            }
+                            MeshMessage::NetworkMemberJoined {
+                                network,
+                                inviter,
+                                member,
+                                ..
+                            } => {
+                                let active = network_state
+                                    .lock()
+                                    .expect("network state mutex")
+                                    .active()
+                                    .map(ToOwned::to_owned);
+                                if active.as_deref() != Some(network.as_str()) {
+                                    continue;
+                                }
+                                let sender = parse_peer(&inviter);
+                                if sender != Some(peer) {
+                                    continue;
+                                }
+                                let inviter_is_member = store
+                                    .lock()
+                                    .expect("peer store mutex")
+                                    .contains_in(&network, peer);
+                                if !inviter_is_member {
+                                    continue;
+                                }
+                                if member.peer_id == hex(&local.0) {
+                                    continue;
+                                }
+                                let Some(record) = member_record(&member, &network) else {
+                                    continue;
                                 };
-                                if local_side == Some(side.as_str()) && local.0 > from.0 {
-                                    flip_layout_side(&layout, &layout_path, &status, from);
+                                {
+                                    let mut store = store.lock().expect("peer store mutex");
+                                    if store.contains_in(&network, record.peer_id) {
+                                        continue;
+                                    }
+                                    let _ = store.insert_if_absent(record);
+                                }
+                                {
+                                    let mut state =
+                                        network_state.lock().expect("network state mutex");
+                                    let _ = state.add_member(
+                                        parse_peer(&member.peer_id).unwrap_or(peer),
+                                        &member.name,
+                                    );
+                                }
+                                refresh_network_status(
+                                    &status,
+                                    &network_state,
+                                    &store,
+                                    &connected,
+                                );
+                                sync_layout_from_topology(
+                                    &network_state,
+                                    &layout,
+                                    &layout_path,
+                                    &status,
+                                    local,
+                                );
+                                mesh.reload();
+                            }
+                            MeshMessage::NetworkMemberLeft {
+                                network,
+                                peer: left,
+                                ..
+                            } => {
+                                let Some(left) = parse_peer(&left) else { continue; };
+                                if left != peer {
+                                    continue;
+                                }
+                                let active = network_state
+                                    .lock()
+                                    .expect("network state mutex")
+                                    .active()
+                                    .map(ToOwned::to_owned);
+                                if active.as_deref() != Some(network.as_str()) {
+                                    continue;
+                                }
+                                {
+                                    let mut store = store.lock().expect("peer store mutex");
+                                    let _ = store.remove_in(&network, left);
+                                }
+                                {
+                                    let mut state =
+                                        network_state.lock().expect("network state mutex");
+                                    let _ = state.remove_member(left);
+                                }
+                                connected.remove(&left);
+                                last_input.remove(&left);
+                                send_helper(&helper, HelperCommand::ReleaseAll).await;
+                                if focus == left {
+                                    focus = local;
+                                    generation = takeover_generation(generation);
+                                    focus_guard_until =
+                                        Some(Instant::now() + Duration::from_millis(40));
+                                    mesh.broadcast(focus_message(
+                                        focus,
+                                        generation,
+                                        None,
+                                        0,
+                                    ))
+                                    .await;
+                                    set_focus(
+                                        &status,
+                                        focus,
+                                        generation,
+                                        local,
+                                        &focus_generation_path,
+                                    );
+                                    set_local_capture(
+                                        &helper,
+                                        &mut local_capture,
+                                        focus != local,
+                                        session_enabled,
+                                    )
+                                    .await;
+                                }
+                                refresh_network_status(
+                                    &status,
+                                    &network_state,
+                                    &store,
+                                    &connected,
+                                );
+                                sync_layout_from_topology(
+                                    &network_state,
+                                    &layout,
+                                    &layout_path,
+                                    &status,
+                                    local,
+                                );
+                                mesh.reload();
+                            }
+                            MeshMessage::NetworkClosed { network, epoch, by } => {
+                                let Some(sender) = parse_peer(&by) else { continue; };
+                                if sender != peer {
+                                    continue;
+                                }
+                                let is_member = store
+                                    .lock()
+                                    .expect("peer store mutex")
+                                    .contains_in(&network, sender);
+                                if !is_member {
+                                    continue;
+                                }
+                                let active = network_state
+                                    .lock()
+                                    .expect("network state mutex")
+                                    .active()
+                                    .map(ToOwned::to_owned);
+                                if active.as_deref() != Some(network.as_str()) {
+                                    continue;
+                                }
+                                session_enabled = false;
+                                if let Ok(mut status) = status.lock() {
+                                    status.enabled = false;
+                                    status.pairing_error = Some(format!(
+                                        "network closed by {}",
+                                        hex(&sender.0)
+                                    ));
+                                }
+                                send_helper(&helper, HelperCommand::ReleaseAll).await;
+                                send_helper(&helper, HelperCommand::ReleaseLocal).await;
+                                local_capture = false;
+                                focus = local;
+                                generation = takeover_generation(generation);
+                                set_focus(
+                                    &status,
+                                    local,
+                                    generation,
+                                    local,
+                                    &focus_generation_path,
+                                );
+                                {
+                                    let mut store = store.lock().expect("peer store mutex");
+                                    let _ = store.remove_network(&network);
+                                }
+                                {
+                                    let mut state =
+                                        network_state.lock().expect("network state mutex");
+                                    let _ = state.close_remote(&network, epoch);
+                                }
+                                connected.clear();
+                                last_input.clear();
+                                mesh.set_network("__inactive__");
+                                mesh.reconnect();
+                                refresh_network_status(
+                                    &status,
+                                    &network_state,
+                                    &store,
+                                    &connected,
+                                );
+                            }
+                            MeshMessage::Topology { network, topology } => {
+                                let active = network_state
+                                    .lock()
+                                    .expect("network state mutex")
+                                    .active()
+                                    .map(ToOwned::to_owned);
+                                if active.as_deref() != Some(network.as_str())
+                                    || topology.author != peer
+                                {
+                                    continue;
+                                }
+                                let allowed: std::collections::HashSet<PeerId> = {
+                                    let store = store.lock().expect("peer store mutex");
+                                    if !store.contains_in(&network, peer) {
+                                        continue;
+                                    }
+                                    std::iter::once(local)
+                                        .chain(
+                                            store
+                                                .iter_network(&network)
+                                                .map(|record| record.peer_id),
+                                        )
+                                        .collect()
+                                };
+                                if !topology.nodes.iter().all(|node| allowed.contains(&node.peer)) {
+                                    continue;
+                                }
+                                let applied = {
+                                    let mut state =
+                                        network_state.lock().expect("network state mutex");
+                                    state.apply_topology(topology).is_ok()
+                                };
+                                if applied {
+                                    refresh_network_status(
+                                        &status,
+                                        &network_state,
+                                        &store,
+                                        &connected,
+                                    );
+                                    sync_layout_from_topology(
+                                        &network_state,
+                                        &layout,
+                                        &layout_path,
+                                        &status,
+                                        local,
+                                    );
                                 }
                             }
                             MeshMessage::Ping | MeshMessage::Hello { .. } => {}
@@ -1447,31 +2940,60 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 if !frame_end { continue; }
                 let events = std::mem::take(&mut pending);
                 seq = seq.wrapping_add(1);
+                // Track the chord in both focus states; otherwise key releases
+                // while local leave stale modifiers and a later bare F12 seizes
+                // focus.
+                let emergency = focus_hotkey.feed(&events);
                 if !session_enabled {
                     continue;
                 }
-                if focus != local && focus_hotkey.feed(&events) {
+                if focus != local && emergency {
                     // The source is non-focus, so its helper is already
                     // forwarding this frame. Consume the chord locally and
                     // take focus back with an explicit takeover.
                     focus = local;
                     generation = takeover_generation(generation);
-                    focus_guard_until = Some(Instant::now() + Duration::from_millis(300));
+                    focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
                     send_helper(&helper, HelperCommand::ReleaseAll).await;
+                    set_local_capture(&helper, &mut local_capture, false, session_enabled).await;
                     mesh.broadcast(focus_message_with(local, generation, None, 0, true))
                         .await;
                     set_focus(&status, local, generation, local, &focus_generation_path);
                     continue;
                 }
                 if focus == local {
-                    send_helper(&helper, HelperCommand::Apply(InputBatch { epoch: generation as u32, seq, events })).await;
+                    send_helper(
+                        &helper,
+                        HelperCommand::Apply(InputBatch {
+                            epoch: generation as u32,
+                            seq,
+                            events,
+                        }),
+                    )
+                    .await;
+                } else if !events.is_empty()
+                    && events.iter().all(|event| event.kind == 0 || event.kind == 2)
+                {
+                    mesh.send_pointer(
+                        focus,
+                        InputBatch {
+                            epoch: generation as u32,
+                            seq,
+                            events,
+                        },
+                    )
+                    .await;
                 } else {
-                    mesh.send(focus, MeshMessage::Input {
-                        source: hex(&local.0),
-                        epoch: generation as u32,
-                        seq,
-                        events,
-                    }).await;
+                    mesh.send(
+                        focus,
+                        MeshMessage::Input {
+                            source: hex(&local.0),
+                            epoch: generation as u32,
+                            seq,
+                            events,
+                        },
+                    )
+                    .await;
                 }
             }
         }
@@ -1519,5 +3041,66 @@ mod focus_hotkey_tests {
     fn incomplete_chord_does_not_trigger() {
         let mut hotkey = FocusHotkey::default();
         assert!(!hotkey.feed(&[key(29, 1), key(56, 1), key(88, 1)]));
+    }
+}
+
+#[cfg(test)]
+mod focus_claim_tests {
+    use super::{FocusClaim, adopt_focus_claim};
+
+    #[test]
+    fn direct_edge_claim_wins_even_when_old_generation_is_equal() {
+        assert!(adopt_focus_claim(FocusClaim {
+            takeover: false,
+            guarded: true,
+            direct_edge: true,
+            stale_owner_claim: false,
+            from_current_owner: false,
+            incoming: 7,
+            generation: 7,
+            owner_before_focus: false,
+        }));
+    }
+
+    #[test]
+    fn stale_owner_claim_is_rejected() {
+        assert!(!adopt_focus_claim(FocusClaim {
+            takeover: false,
+            guarded: false,
+            direct_edge: false,
+            stale_owner_claim: true,
+            from_current_owner: true,
+            incoming: 99,
+            generation: 1,
+            owner_before_focus: true,
+        }));
+    }
+
+    #[test]
+    fn guard_rejects_non_edge_claim() {
+        assert!(!adopt_focus_claim(FocusClaim {
+            takeover: false,
+            guarded: true,
+            direct_edge: false,
+            stale_owner_claim: false,
+            from_current_owner: true,
+            incoming: 99,
+            generation: 1,
+            owner_before_focus: true,
+        }));
+    }
+
+    #[test]
+    fn takeover_bypasses_guard() {
+        assert!(adopt_focus_claim(FocusClaim {
+            takeover: true,
+            guarded: true,
+            direct_edge: false,
+            stale_owner_claim: false,
+            from_current_owner: false,
+            incoming: 1,
+            generation: 99,
+            owner_before_focus: false,
+        }));
     }
 }

@@ -17,12 +17,14 @@ use tokio::task::JoinHandle;
 pub enum Request {
     Ping,
     Warmup,
+    Prepare,
     Grab,
     MonitorLocal,
     MonitorStop,
     Release,
     Apply { batch: InputBatch },
     ReleaseAll,
+    Shutdown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,6 +32,7 @@ pub enum Request {
 pub enum WireMessage {
     Reply { ok: bool, message: String },
     Event { event: InputEvent },
+    Events { events: Vec<InputEvent> },
     LocalActivity,
     MonitorLost,
 }
@@ -70,6 +73,11 @@ impl HelperClient {
                             // Never block the reader on the event backlog: a
                             // liveness reply must remain reachable.
                             let _ = event_tx.try_send(event);
+                        }
+                        Ok(WireMessage::Events { events }) => {
+                            for event in events {
+                                let _ = event_tx.try_send(event);
+                            }
                         }
                         Ok(WireMessage::LocalActivity) => {
                             let _ = activity_tx.try_send(());
@@ -128,6 +136,10 @@ impl HelperClient {
         self.request(Request::Ping).await.map(|_| ())
     }
 
+    pub async fn prepare(&mut self) -> io::Result<()> {
+        self.request(Request::Prepare).await.map(|_| ())
+    }
+
     pub async fn grab(&mut self) -> io::Result<()> {
         self.request(Request::Grab).await.map(|_| ())
     }
@@ -148,6 +160,10 @@ impl HelperClient {
         self.request(Request::ReleaseAll).await.map(|_| ())
     }
 
+    pub async fn shutdown(&mut self) -> io::Result<()> {
+        self.request(Request::Shutdown).await.map(|_| ())
+    }
+
     async fn request(&mut self, request: Request) -> io::Result<String> {
         let mut line = serde_json::to_vec(&request).map_err(io::Error::other)?;
         line.push(b'\n');
@@ -161,6 +177,7 @@ impl HelperClient {
                     return Err(io::Error::other(message));
                 }
                 Ok(Some(WireMessage::Event { .. }))
+                | Ok(Some(WireMessage::Events { .. }))
                 | Ok(Some(WireMessage::LocalActivity))
                 | Ok(Some(WireMessage::MonitorLost)) => continue,
                 Ok(None) => return Err(io::Error::other("helper closed the connection")),

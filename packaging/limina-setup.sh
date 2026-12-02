@@ -34,6 +34,20 @@ install -d -m755 /etc/limina
 chmod 644 /etc/limina/limina.env
 
 systemctl daemon-reload
+# Stop stale GUI clients before restarting the capture owner. Their SIGTERM
+# handler releases any capture lease through the still-running daemon.
+if [ -S "/run/user/$TARGET_UID/bus" ]; then
+    pkill -TERM -u "$TARGET_UID" -x limina-agent >/dev/null 2>&1 || true
+    pkill -TERM -u "$TARGET_UID" -x limina-bridge >/dev/null 2>&1 || true
+    i=0
+    while pgrep -u "$TARGET_UID" -x limina-agent >/dev/null 2>&1 ||           pgrep -u "$TARGET_UID" -x limina-bridge >/dev/null 2>&1; do
+        i=$((i + 1))
+        [ "$i" -ge 20 ] && break
+        sleep 0.1
+    done
+    pkill -KILL -u "$TARGET_UID" -x limina-agent >/dev/null 2>&1 || true
+    pkill -KILL -u "$TARGET_UID" -x limina-bridge >/dev/null 2>&1 || true
+fi
 systemctl enable limina-helper.service
 systemctl restart limina-helper.service
 systemctl enable limina-system.service
@@ -45,7 +59,14 @@ if [ -d /usr/share/limina/kwin/limina-edge ]; then
     cp -r /usr/share/limina/kwin/limina-edge/. "$KWIN_DIR/"
     chown -R "$TARGET_USER:$TARGET_GROUP" "$KWIN_DIR"
     if command -v kwriteconfig6 >/dev/null 2>&1; then
-        sudo -u "$TARGET_USER" kwriteconfig6 --file kwinrc --group Plugins --key limina-edgeEnabled true || true
+        KWIN_CONFIG="$TARGET_HOME/.config"
+        install -d -m755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$KWIN_CONFIG"
+        if ! sudo -u "$TARGET_USER" env HOME="$TARGET_HOME" XDG_CONFIG_HOME="$KWIN_CONFIG" \
+                kwriteconfig6 --file kwinrc --group Plugins --key limina-edgeEnabled true; then
+            env HOME="$TARGET_HOME" XDG_CONFIG_HOME="$KWIN_CONFIG" \
+                kwriteconfig6 --file kwinrc --group Plugins --key limina-edgeEnabled true || true
+        fi
+        chown "$TARGET_USER:$TARGET_GROUP" "$KWIN_CONFIG/kwinrc" 2>/dev/null || true
     fi
 fi
 
@@ -54,6 +75,8 @@ if [ -S "/run/user/$TARGET_UID/bus" ]; then
     sudo -u "$TARGET_USER" env "${USER_ENV[@]}" systemctl --user daemon-reload || true
     sudo -u "$TARGET_USER" env "${USER_ENV[@]}" systemctl --user enable --now limina-agent limina-bridge || true
     if command -v qdbus6 >/dev/null 2>&1; then
+        sudo -u "$TARGET_USER" env "${USER_ENV[@]}" qdbus6 org.kde.KWin /Scripting unloadScript limina-edge || true
+        sudo -u "$TARGET_USER" env "${USER_ENV[@]}" qdbus6 org.kde.KWin /Scripting start || true
         sudo -u "$TARGET_USER" env "${USER_ENV[@]}" qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure || true
     fi
 fi

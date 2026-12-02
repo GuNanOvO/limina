@@ -12,6 +12,7 @@ pub enum View {
     Status,
     Pairing,
     Layout,
+    Settings,
 }
 
 #[derive(Debug, Clone)]
@@ -30,10 +31,14 @@ pub struct Model {
     pub discovered: Vec<limina_discovery::Discovered>,
     pub discovery_busy: bool,
     pub link_error: Option<String>,
-    pub layout_text: String,
-    pub layout_sides: Vec<(String, String)>,
-    pub layout_seeded: bool,
-    pub layout_revision_seen: u64,
+    pub confirm: Option<ConfirmKind>,
+    pub auto_resume_pending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmKind {
+    LeaveNetwork { id: String, name: String },
+    CloseNetwork { id: String, name: String },
 }
 
 impl Default for Model {
@@ -53,10 +58,8 @@ impl Default for Model {
             discovered: Vec::new(),
             discovery_busy: false,
             link_error: None,
-            layout_text: String::new(),
-            layout_sides: Vec::new(),
-            layout_seeded: false,
-            layout_revision_seen: 0,
+            confirm: None,
+            auto_resume_pending: false,
         }
     }
 }
@@ -74,17 +77,24 @@ impl Model {
 #[derive(Debug, Clone)]
 pub enum Action {
     Show,
+    Minimize,
     Hide,
     Refresh,
     Reconnect,
     Suspend,
     Resume,
+    AutoResume,
     Initialize,
     Initialized(Result<String, String>),
     Pair,
     StartPairing,
     ShowLayout,
-    ApplyLayout(Vec<String>),
+    ShowSettings,
+    SetTopology(limina_proto::TopologyAnnounce),
+    NetworkCreate,
+    NetworkActivate(String),
+    NetworkLeave(String),
+    NetworkClose(String),
     Discover,
     Discovered(Result<Vec<limina_discovery::Discovered>, String>),
     Cancel,
@@ -124,49 +134,6 @@ pub fn peer_short(peer: Option<&str>) -> String {
         Some(peer) => peer.to_owned(),
         None => "none".to_owned(),
     }
-}
-
-pub fn side_name(side: limina_proto::Side) -> &'static str {
-    match side {
-        limina_proto::Side::Left => "left",
-        limina_proto::Side::Right => "right",
-        limina_proto::Side::Top => "top",
-        limina_proto::Side::Bottom => "bottom",
-    }
-}
-
-fn edge_for_peer(
-    layout: Option<&limina_proto::LayoutAnnounce>,
-    peer_id: &str,
-) -> Option<limina_proto::Side> {
-    layout?
-        .edges
-        .iter()
-        .find(|edge| edge.from_output == 0 && hex(&edge.to_peer.0) == peer_id)
-        .map(|edge| edge.side)
-}
-
-pub fn seed_layout(model: &mut Model) {
-    let mut sides = Vec::with_capacity(model.status.peers.len());
-    for peer in &model.status.peers {
-        let side = edge_for_peer(model.status.layout.as_ref(), &peer.peer_id)
-            .map(side_name)
-            .unwrap_or("")
-            .to_owned();
-        sides.push((peer.peer_id.clone(), side));
-    }
-    if sides.len() == 1 && sides[0].1.is_empty() {
-        let local = model.status.local_peer_id.as_str();
-        let peer = sides[0].0.as_str();
-        sides[0].1 = if !local.is_empty() && local > peer {
-            "left".to_owned()
-        } else {
-            "right".to_owned()
-        };
-    }
-    model.layout_sides = sides;
-    model.layout_seeded = true;
-    model.layout_revision_seen = model.status.layout_revision.unwrap_or(0);
 }
 
 async fn control(socket: &Path, command: &Command) -> Result<Reply, String> {
@@ -234,11 +201,6 @@ async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                     model.status = status;
                 }
                 model.link_error = None;
-                if !model.status.role.is_empty() {
-                    // A previous launch/setup error is no longer actionable once
-                    // the daemon answers with a real status.
-                    model.error = None;
-                }
                 let pairing = model.status.pairing.clone();
                 if let Some(error) = model.status.pairing_error.clone() {
                     model.error = Some(error);
@@ -247,7 +209,9 @@ async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                 } else if let Some(result) = model.status.pairing_result.clone() {
                     if model.last_pairing_result.as_deref() != Some(result.as_str()) {
                         model.notice = Some(result.clone());
-                        model.view = View::Status;
+                        if model.view == View::Pairing {
+                            model.view = View::Status;
+                        }
                         model.last_pairing_result = Some(result);
                     }
                     model.pairing = pairing;
@@ -333,6 +297,20 @@ fn wake(repaint: &Arc<Mutex<Option<eframe::egui::Context>>>, visible: bool) {
     }
 }
 
+async fn attempt_resume(socket: &Path, model: &Arc<Mutex<Model>>) {
+    let result = control(socket, &Command::Resume).await;
+    if let Ok(mut model) = model.lock() {
+        match result {
+            Ok(reply) if reply.ok => {
+                model.error = None;
+                model.auto_resume_pending = false;
+            }
+            Ok(reply) => model.error = Some(reply.message),
+            Err(err) => model.error = Some(err),
+        }
+    }
+}
+
 pub async fn worker(
     socket: PathBuf,
     model: Arc<Mutex<Model>>,
@@ -356,6 +334,9 @@ pub async fn worker(
                         }
                         refresh(&socket, &model).await;
                     }
+                    Action::Minimize => {
+                        set_visible(&model, false);
+                    }
                     Action::Hide => {
                         if !model.lock().map(|model| model.tray_available).unwrap_or(false) {
                             std::process::exit(0);
@@ -375,6 +356,9 @@ pub async fn worker(
                         refresh(&socket, &model).await;
                     }
                     Action::Suspend => {
+                        if let Ok(mut model) = model.lock() {
+                            model.auto_resume_pending = false;
+                        }
                         let result = control(&socket, &Command::Suspend).await;
                         if let Ok(mut model) = model.lock() {
                             match result {
@@ -385,15 +369,18 @@ pub async fn worker(
                         }
                         refresh(&socket, &model).await;
                     }
-                    Action::Resume => {
-                        let result = control(&socket, &Command::Resume).await;
+                    Action::AutoResume => {
                         if let Ok(mut model) = model.lock() {
-                            match result {
-                                Ok(reply) if reply.ok => model.error = None,
-                                Ok(reply) => model.error = Some(reply.message),
-                                Err(err) => model.error = Some(err),
-                            }
+                            model.auto_resume_pending = true;
                         }
+                        attempt_resume(&socket, &model).await;
+                        refresh(&socket, &model).await;
+                    }
+                    Action::Resume => {
+                        if let Ok(mut model) = model.lock() {
+                            model.auto_resume_pending = false;
+                        }
+                        attempt_resume(&socket, &model).await;
                         refresh(&socket, &model).await;
                     }
                     Action::Initialize => {
@@ -502,55 +489,97 @@ pub async fn worker(
                     }
                     Action::Pair => show_pair(&socket, &model).await,
                     Action::StartPairing => start_pairing(&socket, &model).await,
+                    Action::ShowSettings => {
+                        if let Ok(mut model) = model.lock() {
+                            model.visible = true;
+                            model.view = View::Settings;
+                            model.error = None;
+                        }
+                        refresh(&socket, &model).await;
+                    }
                     Action::ShowLayout => {
                         refresh(&socket, &model).await;
                         if let Ok(mut model) = model.lock() {
                             model.visible = true;
                             model.view = View::Layout;
                             model.error = None;
-                            model.layout_seeded = false;
-                            seed_layout(&mut model);
                         }
                     }
-                    Action::ApplyLayout(specs) => {
-                        match limina_layout::parse_edge_specs(&specs) {
-                            Ok(edges) => {
-                                let (revision, outputs) = model
-                                    .lock()
-                                    .map(|model| {
-                                        (
-                                            model.status.layout_revision.unwrap_or(0) + 1,
-                                            model
-                                                .status
-                                                .layout
-                                                .as_ref()
-                                                .map(|layout| layout.outputs.clone())
-                                                .unwrap_or_else(|| {
-                                                    vec![limina_proto::OutputAnnounce {
-                                                        id: 0,
-                                                        width: 1920,
-                                                        height: 1080,
-                                                        scale_milli: 1000,
-                                                        seat: "seat0".to_owned(),
-                                                    }]
-                                                }),
-                                        )
-                                    })
-                                    .unwrap_or((1, Vec::new()));
-                                let command = Command::Layout {
-                                    announce: limina_proto::LayoutAnnounce {
-                                        revision,
-                                        outputs,
-                                        edges,
-                                    },
-                                };
-                                match control(&socket, &command).await {
-                                    Ok(reply) => apply_reply(&model, reply),
-                                    Err(err) => set_error(&model, err),
+                    Action::SetTopology(topology) => {
+                        let result = control(&socket, &Command::SetTopology { topology }).await;
+                        match result {
+                            Ok(reply) if reply.ok => {
+                                if let Ok(mut model) = model.lock() {
+                                    model.error = None;
+                                    model.notice = Some(reply.message);
                                 }
                             }
+                            Ok(reply) => set_error(&model, reply.message),
                             Err(err) => set_error(&model, err),
                         }
+                        refresh(&socket, &model).await;
+                    }
+                    Action::NetworkCreate => {
+                        let result = control(
+                            &socket,
+                            &Command::NetworkCreate { name: None },
+                        )
+                        .await;
+                        match result {
+                            Ok(reply) if reply.ok => {
+                                if let Ok(mut model) = model.lock() {
+                                    model.error = None;
+                                    model.notice = Some(reply.message);
+                                }
+                            }
+                            Ok(reply) => set_error(&model, reply.message),
+                            Err(err) => set_error(&model, err),
+                        }
+                        refresh(&socket, &model).await;
+                    }
+                    Action::NetworkActivate(id) => {
+                        let result = control(&socket, &Command::NetworkActivate { id }).await;
+                        match result {
+                            Ok(reply) if reply.ok => {
+                                if let Ok(mut model) = model.lock() {
+                                    model.error = None;
+                                    model.notice = Some(reply.message);
+                                }
+                            }
+                            Ok(reply) => set_error(&model, reply.message),
+                            Err(err) => set_error(&model, err),
+                        }
+                        refresh(&socket, &model).await;
+                    }
+                    Action::NetworkLeave(network) => {
+                        let result =
+                            control(&socket, &Command::NetworkLeave { network }).await;
+                        match result {
+                            Ok(reply) if reply.ok => {
+                                if let Ok(mut model) = model.lock() {
+                                    model.error = None;
+                                    model.notice = Some(reply.message);
+                                }
+                            }
+                            Ok(reply) => set_error(&model, reply.message),
+                            Err(err) => set_error(&model, err),
+                        }
+                        refresh(&socket, &model).await;
+                    }
+                    Action::NetworkClose(network) => {
+                        let result =
+                            control(&socket, &Command::NetworkClose { network }).await;
+                        match result {
+                            Ok(reply) if reply.ok => {
+                                if let Ok(mut model) = model.lock() {
+                                    model.error = None;
+                                    model.notice = Some(reply.message);
+                                }
+                            }
+                            Ok(reply) => set_error(&model, reply.message),
+                            Err(err) => set_error(&model, err),
+                        }
+                        refresh(&socket, &model).await;
                     }
                     Action::Discover => {
                         if let Ok(mut model) = model.lock() {
@@ -621,9 +650,12 @@ pub async fn worker(
                         }
                     }
                     Action::Quit => {
-                        // Quitting the agent is a local stop, not merely a UI
-                        // exit: release the helper's grabs first.
-                        let _ = control(&socket, &Command::Suspend).await;
+                        // A tray Quit stops capture and tears down the daemon
+                        // and helper, so no privileged process is left behind.
+                        let _ = control(&socket, &Command::Shutdown).await;
+                        let _ = std::process::Command::new("systemctl")
+                            .args(["--user", "stop", "limina-bridge.service"])
+                            .status();
                         std::process::exit(0);
                     }
                 }
@@ -634,6 +666,19 @@ pub async fn worker(
             }
             _ = tick.tick() => {
                 refresh(&socket, &model).await;
+                let retry_resume = model
+                    .lock()
+                    .map(|model| {
+                        model.auto_resume_pending
+                            && !model.status.enabled
+                            && model.link_error.is_none()
+                            && !model.status.role.is_empty()
+                    })
+                    .unwrap_or(false);
+                if retry_resume {
+                    attempt_resume(&socket, &model).await;
+                    refresh(&socket, &model).await;
+                }
                 if let Some(tray) = tray.as_ref() {
                     let _ = tray.update(|_| {}).await;
                 }
@@ -677,59 +722,5 @@ mod tests {
         let model = Model::default();
         assert!(!model.visible);
         assert_eq!(model.view, View::Status);
-    }
-
-    #[test]
-    fn layout_seed_uses_persisted_edges_and_defaults_one_peer_right() {
-        let peer_a = limina_proto::PeerId([0x11; 16]);
-        let peer_b = limina_proto::PeerId([0x22; 16]);
-        let mut model = Model::default();
-        model.status.peers = vec![
-            limina_ipc::PeerView {
-                peer_id: "11111111111111111111111111111111".to_owned(),
-                name: "left".to_owned(),
-                address: None,
-                connected: true,
-            },
-            limina_ipc::PeerView {
-                peer_id: "22222222222222222222222222222222".to_owned(),
-                name: "right".to_owned(),
-                address: None,
-                connected: false,
-            },
-        ];
-        model.status.layout = Some(limina_proto::LayoutAnnounce {
-            revision: 2,
-            outputs: Vec::new(),
-            edges: vec![limina_proto::LayoutEdge {
-                from_output: 0,
-                side: limina_proto::Side::Left,
-                to_peer: peer_a,
-                to_output: 0,
-            }],
-        });
-        seed_layout(&mut model);
-        assert_eq!(model.layout_sides[0].1, "left");
-        assert_eq!(model.layout_sides[1].1, "");
-
-        let mut single = Model::default();
-        single.status.peers = vec![limina_ipc::PeerView {
-            peer_id: "22222222222222222222222222222222".to_owned(),
-            name: "only".to_owned(),
-            address: None,
-            connected: false,
-        }];
-        single.status.layout = Some(limina_proto::LayoutAnnounce {
-            revision: 1,
-            outputs: Vec::new(),
-            edges: vec![limina_proto::LayoutEdge {
-                from_output: 0,
-                side: limina_proto::Side::Right,
-                to_peer: peer_b,
-                to_output: 0,
-            }],
-        });
-        seed_layout(&mut single);
-        assert_eq!(single.layout_sides[0].1, "right");
     }
 }

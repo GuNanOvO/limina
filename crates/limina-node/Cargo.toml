@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+getrandom.workspace = true
 limina-config = { path = "../limina-config" }
 limina-discovery = { path = "../limina-discovery" }
 limina-helper = { path = "../limina-helper" }
@@ -25,3 +26,6 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

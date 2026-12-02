@@ -49,6 +49,36 @@ pub enum Side {
     Bottom,
 }
 
+impl Side {
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "left" | "Left" => Some(Self::Left),
+            "right" | "Right" => Some(Self::Right),
+            "top" | "Top" => Some(Self::Top),
+            "bottom" | "Bottom" => Some(Self::Bottom),
+            _ => None,
+        }
+    }
+}
+
 /// Virtual-desktop bounds in logical pixels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bounds {
@@ -219,6 +249,32 @@ pub struct LayoutAnnounce {
     pub revision: u64,
     pub outputs: Vec<OutputAnnounce>,
     pub edges: Vec<LayoutEdge>,
+}
+
+/// One machine in the network-wide physical arrangement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopologyNode {
+    pub peer: PeerId,
+    pub name: String,
+}
+
+/// A directed side assignment. A valid graph always carries the reciprocal
+/// edge: if `A.right = B`, then `B.left = A`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopologyEdge {
+    pub from: PeerId,
+    pub side: Side,
+    pub to: PeerId,
+}
+
+/// Full authoritative topology. Revisions are Lamport counters; ties are
+/// broken by the author peer id so concurrent edits converge deterministically.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopologyAnnounce {
+    pub revision: u64,
+    pub author: PeerId,
+    pub nodes: Vec<TopologyNode>,
+    pub edges: Vec<TopologyEdge>,
 }
 
 /// Application-level messages. Append-only; do not reorder variants.

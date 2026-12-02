@@ -14,6 +14,7 @@ use limina_ipc::{Reply, Status};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
+use tokio::sync::Mutex;
 
 #[derive(Debug, Parser)]
 #[command(name = "limina-bridge", version, about = "Limina KWin D-Bus bridge")]
@@ -35,6 +36,7 @@ struct Args {
 #[derive(Clone)]
 struct Bridge {
     socket: Arc<PathBuf>,
+    control: Arc<Mutex<Option<BufReader<UnixStream>>>>,
 }
 
 #[zbus::interface(name = "org.limina.Bridge")]
@@ -71,6 +73,11 @@ impl Bridge {
         Ok(())
     }
 
+    async fn approach(&self) -> zbus::fdo::Result<()> {
+        self.forward(json!({ "cmd": "edge_prepare" })).await;
+        Ok(())
+    }
+
     async fn hello(&self) -> String {
         eprintln!("limina-bridge: KWin bridge connected");
         "limina-bridge".to_owned()
@@ -79,13 +86,6 @@ impl Bridge {
 
 impl Bridge {
     async fn forward(&self, payload: serde_json::Value) {
-        let mut stream = match UnixStream::connect(self.socket.as_path()).await {
-            Ok(stream) => stream,
-            Err(err) => {
-                eprintln!("limina-bridge: control socket unavailable: {err}");
-                return;
-            }
-        };
         let mut line = match serde_json::to_vec(&payload) {
             Ok(line) => line,
             Err(err) => {
@@ -94,8 +94,47 @@ impl Bridge {
             }
         };
         line.push(b'\n');
-        if let Err(err) = stream.write_all(&line).await {
-            eprintln!("limina-bridge: forward failed: {err}");
+        // Keep one long-lived control connection. Opening a fresh Unix socket
+        // for every edge hint adds a connect/accept round trip directly to the
+        // handoff latency.
+        let mut control = self.control.lock().await;
+        for attempt in 0..2 {
+            if control.is_none() {
+                match UnixStream::connect(self.socket.as_path()).await {
+                    Ok(stream) => *control = Some(BufReader::new(stream)),
+                    Err(err) => {
+                        if attempt == 1 {
+                            eprintln!("limina-bridge: control socket unavailable: {err}");
+                        }
+                        continue;
+                    }
+                }
+            }
+            let Some(stream) = control.as_mut() else {
+                continue;
+            };
+            let result = async {
+                stream.get_mut().write_all(&line).await?;
+                // Drain the one JSON reply. Keeping a persistent connection
+                // without reading would eventually fill the daemon's socket
+                // buffer and stall later edge hints.
+                let mut reply = String::new();
+                let n = stream.read_line(&mut reply).await?;
+                if n == 0 {
+                    return Err(std::io::Error::other("daemon closed the connection"));
+                }
+                Ok::<(), std::io::Error>(())
+            }
+            .await;
+            match result {
+                Ok(()) => return,
+                Err(err) => {
+                    if attempt == 1 {
+                        eprintln!("limina-bridge: forward failed: {err}");
+                    }
+                    *control = None;
+                }
+            }
         }
     }
 }
@@ -130,6 +169,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/org/limina/Bridge",
             Bridge {
                 socket: Arc::new(socket.clone()),
+                control: Arc::new(Mutex::new(None)),
             },
         )?
         .build()
@@ -293,7 +333,7 @@ async fn cursor_visibility_loop(
         match read_status(&socket).await {
             Some(status) => {
                 status_misses = 0;
-                let want_hidden = status.peer.is_some();
+                let want_hidden = status.enabled && status.peer.is_some();
                 if want_hidden != hidden {
                     if want_hidden {
                         let already: bool = proxy

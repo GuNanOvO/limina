@@ -17,6 +17,7 @@ limina-ipc = { path = "../limina-ipc" }
 limina-layout = { path = "../limina-layout" }
 limina-proto = { path = "../limina-proto" }
 limina-discovery = { path = "../limina-discovery" }
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true

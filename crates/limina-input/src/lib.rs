@@ -259,21 +259,43 @@ fn spawn_capture_reader(
     })
 }
 
+/// Device handles opened ahead of a handoff but deliberately left ungrabbed.
+/// Opening is the expensive part; an edge can grab and start readers without
+/// enumerating and reopening every input node.
+pub struct PreparedCapture {
+    devices: Vec<(PathBuf, Device)>,
+}
+
 impl Capture {
-    pub async fn start(infos: &[DeviceInfo]) -> io::Result<Self> {
-        let (events, receiver) = tokio::sync::mpsc::channel(512);
-        let mut streams = Vec::with_capacity(infos.len());
+    pub fn prepare(infos: &[DeviceInfo]) -> io::Result<PreparedCapture> {
+        let mut devices = Vec::with_capacity(infos.len());
         for info in infos {
-            let mut device = Device::open(&info.path)?;
-            device.grab()?;
-            streams.push((info.path.clone(), device.into_event_stream()?));
+            devices.push((info.path.clone(), Device::open(&info.path)?));
         }
+        Ok(PreparedCapture { devices })
+    }
+
+    pub async fn start_prepared(prepared: PreparedCapture) -> io::Result<Self> {
+        let mut streams = Vec::with_capacity(prepared.devices.len());
+        for (path, mut device) in prepared.devices {
+            device.grab()?;
+            streams.push((path, device.into_event_stream()?));
+        }
+        Self::start_streams(streams).await
+    }
+
+    pub async fn start(infos: &[DeviceInfo]) -> io::Result<Self> {
+        let prepared = Self::prepare(infos)?;
+        Self::start_prepared(prepared).await
+    }
+
+    async fn start_streams(streams: Vec<(PathBuf, evdev::EventStream)>) -> io::Result<Self> {
+        let (events, receiver) = tokio::sync::mpsc::channel(2048);
+        let known_paths: BTreeSet<PathBuf> = streams.iter().map(|(path, _)| path.clone()).collect();
         let sender = Arc::new(tokio::sync::Mutex::new(Some(events)));
         let active = Arc::new(AtomicUsize::new(streams.len()));
         let closed = Arc::new(AtomicBool::new(streams.is_empty()));
-        let known = Arc::new(StdMutex::new(
-            infos.iter().map(|info| info.path.clone()).collect(),
-        ));
+        let known = Arc::new(StdMutex::new(known_paths));
         let tasks = Arc::new(StdMutex::new(Vec::with_capacity(streams.len() + 1)));
         for (path, stream) in streams {
             let handle = spawn_capture_reader(
@@ -355,7 +377,6 @@ impl Capture {
             events: Some(receiver),
         })
     }
-
     pub async fn next_event(&mut self) -> Option<WireEvent> {
         match self.events.as_mut() {
             Some(events) => events.recv().await,
@@ -375,6 +396,13 @@ impl Capture {
         for task in handles {
             task.abort();
         }
+    }
+
+    /// Abort readers and give their futures one scheduler turn to drop the
+    /// device fds. A blocking hotplug rescan must not delay the actual grab.
+    pub async fn stop_and_drain(&mut self) {
+        self.stop();
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
 }
 

@@ -4,7 +4,9 @@ use std::time::Duration;
 use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::model::{Action, Model, View, bind_address, grouped_code, peer_short, seed_layout};
+use crate::i18n::{Lang, set_lang, t, tr};
+use crate::model::{Action, Model, View, bind_address, grouped_code, peer_short};
+use crate::settings::Settings;
 
 const CANVAS: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);
 const INK: egui::Color32 = egui::Color32::from_rgb(17, 17, 17);
@@ -22,25 +24,25 @@ fn display_family() -> egui::FontFamily {
 }
 
 fn semibold(text: impl Into<String>, size: f32) -> egui::RichText {
-    egui::RichText::new(text)
+    egui::RichText::new(t(text.into()))
         .family(semibold_family())
         .size(size)
         .color(INK)
 }
 
 fn display(text: impl Into<String>, size: f32) -> egui::RichText {
-    egui::RichText::new(text)
+    egui::RichText::new(t(text.into()))
         .family(display_family())
         .size(size)
         .color(INK)
 }
 
 fn muted(text: impl Into<String>, size: f32) -> egui::RichText {
-    egui::RichText::new(text).size(size).color(MUTED)
+    egui::RichText::new(t(text.into())).size(size).color(MUTED)
 }
 
 fn label(text: impl Into<String>) -> egui::RichText {
-    egui::RichText::new(text)
+    egui::RichText::new(t(text.into()))
         .family(semibold_family())
         .size(10.0)
         .color(MUTED)
@@ -71,6 +73,9 @@ pub struct AgentApp {
     actions: UnboundedSender<Action>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
     socket: std::path::PathBuf,
+    settings: Settings,
+    close_prompt: bool,
+    quitting: bool,
     was_visible: bool,
     native_wayland: bool,
 }
@@ -81,6 +86,7 @@ impl AgentApp {
         actions: UnboundedSender<Action>,
         repaint: Arc<Mutex<Option<egui::Context>>>,
         socket: std::path::PathBuf,
+        settings: Settings,
         initially_visible: bool,
         native_wayland: bool,
     ) -> Self {
@@ -89,6 +95,9 @@ impl AgentApp {
             actions,
             repaint,
             socket,
+            settings,
+            close_prompt: false,
+            quitting: false,
             was_visible: initially_visible,
             native_wayland,
         }
@@ -109,6 +118,179 @@ impl AgentApp {
         }
         let mut reply = [0u8; 1024];
         let _ = stream.read(&mut reply);
+    }
+
+    fn shutdown_now(socket: std::path::PathBuf) {
+        use std::io::{Read, Write};
+        let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&socket) else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        if stream.write_all(b"{\"cmd\":\"shutdown\"}\n").is_err() {
+            return;
+        }
+        let mut reply = [0u8; 1024];
+        let _ = stream.read(&mut reply);
+    }
+
+    fn close_dialog(&mut self, ctx: &egui::Context) {
+        let tray = !self.native_wayland
+            && self
+                .model
+                .lock()
+                .map(|model| model.tray_available)
+                .unwrap_or(false);
+        let mut choice = None;
+        let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        egui::Modal::new(egui::Id::new("close-limina-modal"))
+            .frame(
+                egui::Frame::new()
+                    .fill(CANVAS)
+                    .stroke(egui::Stroke::new(1.5_f32, INK))
+                    .inner_margin(egui::Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.label(display(tr("Close Limina?", "关闭 Limina？"), 24.0));
+                ui.add_space(6.0);
+                ui.label(muted(
+                    "Quit stops the daemon and input helper. Keeping it in the tray leaves a background process.",
+                    12.0,
+                ));
+                ui.add_space(16.0);
+                ui.vertical(|ui| {
+                    if AgentApp::primary_button(ui, "Quit Limina", 360.0).clicked() {
+                        choice = Some(true);
+                    }
+                    if tray && Self::secondary_button(ui, "Keep in tray", 360.0).clicked() {
+                        choice = Some(false);
+                    }
+                    if Self::ghost_button(ui, "Cancel").clicked() || escape {
+                        self.close_prompt = false;
+                    }
+                });
+            });
+        match choice {
+            Some(true) => {
+                self.close_prompt = false;
+                self.quitting = true;
+                let socket = self.socket.clone();
+                std::thread::spawn(move || {
+                    Self::shutdown_now(socket);
+                    let _ = std::process::Command::new("systemctl")
+                        .args(["--user", "stop", "limina-bridge.service"])
+                        .status();
+                    std::process::exit(0);
+                });
+            }
+            Some(false) => {
+                self.suspend_now();
+                let _ = self.actions.send(Action::Hide);
+                self.close_prompt = false;
+            }
+            None => {}
+        }
+    }
+
+    fn title_bar(
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        model: &Model,
+        actions: &UnboundedSender<Action>,
+        native_wayland: bool,
+    ) {
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 36.0),
+            egui::Sense::click_and_drag(),
+        );
+        ui.painter().rect_filled(rect, 0.0, CANVAS);
+        ui.painter().text(
+            egui::pos2(rect.left() + 2.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "LIMINA",
+            egui::FontId::new(12.0, display_family()),
+            INK,
+        );
+        let mode = if !model.status.enabled {
+            tr("capture paused", "捕获已暂停")
+        } else {
+            tr("session active", "会话运行中")
+        };
+        ui.painter().text(
+            egui::pos2(rect.left() + 64.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            mode,
+            egui::FontId::new(10.0, semibold_family()),
+            MUTED,
+        );
+        if response.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        let button = 32.0;
+        let close_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - button, rect.top() + 2.0),
+            egui::vec2(button, button),
+        );
+        let min_rect = close_rect.translate(egui::vec2(-button, 0.0));
+        let close = ui.interact(
+            close_rect,
+            egui::Id::new("window-close"),
+            egui::Sense::click(),
+        );
+        let minimize = (!native_wayland && model.tray_available).then(|| {
+            ui.interact(
+                min_rect,
+                egui::Id::new("window-minimize"),
+                egui::Sense::click(),
+            )
+        });
+        if close.hovered() {
+            ui.painter().rect_filled(close_rect, 0.0, ACCENT);
+        }
+        if minimize.as_ref().is_some_and(|response| response.hovered()) {
+            ui.painter().rect_filled(min_rect, 0.0, INK);
+        }
+        let stroke = if close.hovered() {
+            egui::Stroke::new(1.5_f32, CANVAS)
+        } else {
+            egui::Stroke::new(1.5_f32, INK)
+        };
+        let c = close_rect.center();
+        ui.painter().line_segment(
+            [
+                egui::pos2(c.x - 5.0, c.y - 5.0),
+                egui::pos2(c.x + 5.0, c.y + 5.0),
+            ],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [
+                egui::pos2(c.x + 5.0, c.y - 5.0),
+                egui::pos2(c.x - 5.0, c.y + 5.0),
+            ],
+            stroke,
+        );
+        if let Some(minimize) = minimize.as_ref() {
+            let m = min_rect.center();
+            ui.painter().line_segment(
+                [egui::pos2(m.x - 5.0, m.y), egui::pos2(m.x + 5.0, m.y)],
+                egui::Stroke::new(1.5_f32, if minimize.hovered() { CANVAS } else { INK }),
+            );
+        }
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left(), rect.bottom()),
+                egui::pos2(rect.right(), rect.bottom()),
+            ],
+            egui::Stroke::new(1.0_f32, INK),
+        );
+        if close.clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if minimize.as_ref().is_some_and(|response| response.clicked()) {
+            let _ = actions.send(Action::Minimize);
+        }
     }
 
     /// Install the visual system once, before the first frame.
@@ -132,8 +314,19 @@ impl AgentApp {
                 "../assets/Inter-Bold.ttf"
             ))),
         );
-        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            family.insert(0, "inter".to_owned());
+        let cjk_paths = [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        ];
+        let cjk = cjk_paths.iter().find_map(|path| std::fs::read(path).ok());
+        if let Some(bytes) = cjk {
+            fonts.font_data.insert(
+                "cjk".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
         }
         fonts.families.insert(
             egui::FontFamily::Name(std::sync::Arc::from("inter-semibold")),
@@ -143,6 +336,22 @@ impl AgentApp {
             egui::FontFamily::Name(std::sync::Arc::from("inter-display")),
             vec!["inter-display".to_owned()],
         );
+        if fonts.font_data.contains_key("cjk") {
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                family.insert(0, "inter".to_owned());
+                family.push("cjk".to_owned());
+            }
+            for name in ["inter-semibold", "inter-display"] {
+                if let Some(family) = fonts
+                    .families
+                    .get_mut(&egui::FontFamily::Name(std::sync::Arc::from(name)))
+                {
+                    family.push("cjk".to_owned());
+                }
+            }
+        } else if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            family.insert(0, "inter".to_owned());
+        }
         ctx.set_fonts(fonts);
 
         ctx.set_visuals(Self::visuals());
@@ -263,7 +472,7 @@ impl AgentApp {
             ui.add_enabled(
                 enabled,
                 egui::Button::new(
-                    egui::RichText::new(text)
+                    egui::RichText::new(t(text.into()))
                         .family(semibold_family())
                         .size(14.0),
                 )
@@ -281,7 +490,7 @@ impl AgentApp {
     ) -> egui::Response {
         ui.add(
             egui::Button::new(
-                egui::RichText::new(text)
+                egui::RichText::new(t(text.into()))
                     .family(semibold_family())
                     .size(13.0),
             )
@@ -309,7 +518,7 @@ impl AgentApp {
             ui.style_mut().visuals = visuals;
             ui.add(
                 egui::Button::new(
-                    egui::RichText::new(text)
+                    egui::RichText::new(t(text.into()))
                         .family(semibold_family())
                         .size(12.0),
                 )
@@ -329,7 +538,7 @@ impl AgentApp {
             ui.style_mut().visuals = visuals;
             ui.add(
                 egui::Button::new(
-                    egui::RichText::new(text)
+                    egui::RichText::new(t(text.into()))
                         .family(semibold_family())
                         .size(13.0),
                 )
@@ -347,14 +556,14 @@ impl AgentApp {
         painter.text(
             egui::pos2(rect.left(), rect.center().y),
             egui::Align2::LEFT_CENTER,
-            label_text,
+            t(label_text),
             egui::FontId::new(10.0, semibold_family()),
             MUTED,
         );
         painter.text(
             egui::pos2(rect.right(), rect.center().y),
             egui::Align2::RIGHT_CENTER,
-            value,
+            t(value),
             egui::FontId::new(13.0, semibold_family()),
             if accent { ACCENT_DARK } else { INK },
         );
@@ -377,7 +586,7 @@ impl AgentApp {
             ui.style_mut().visuals = visuals;
             ui.add(
                 egui::Button::new(
-                    egui::RichText::new(text)
+                    egui::RichText::new(t(text))
                         .family(semibold_family())
                         .size(11.0),
                 )
@@ -425,14 +634,28 @@ impl AgentApp {
                     egui::Stroke::new(2.0_f32, ACCENT),
                 );
             }
+            let settings_tab = Self::nav_tab(ui, "Settings", model.view == View::Settings, 62.0);
+            if settings_tab.clicked() {
+                let _ = actions.send(Action::ShowSettings);
+            }
+            if model.view == View::Settings {
+                let rect = settings_tab.rect;
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left(), rect.bottom() - 1.0),
+                        egui::pos2(rect.right(), rect.bottom() - 1.0),
+                    ],
+                    egui::Stroke::new(2.0_f32, ACCENT),
+                );
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let ready = model.link_error.is_none() && !model.status.role.is_empty();
                 let response = ui.label(
-                    egui::RichText::new(if ready {
+                    egui::RichText::new(t(if ready {
                         "daemon online"
                     } else {
                         "daemon offline"
-                    })
+                    }))
                     .size(10.0)
                     .color(MUTED),
                 );
@@ -536,7 +759,7 @@ impl AgentApp {
         painter.text(
             egui::pos2(rect.left() + 24.0, rect.top() + 16.0),
             egui::Align2::LEFT_TOP,
-            caption,
+            t(caption),
             egui::FontId::new(10.0, semibold_family()),
             MUTED,
         );
@@ -570,14 +793,14 @@ impl AgentApp {
         painter.text(
             egui::pos2(rect.left() + 10.0, rect.top() + 9.0),
             egui::Align2::LEFT_TOP,
-            eyebrow,
+            t(eyebrow),
             egui::FontId::new(10.0, semibold_family()),
             if active { INK } else { MUTED },
         );
         painter.text(
             egui::pos2(rect.left() + 10.0, rect.top() + 28.0),
             egui::Align2::LEFT_TOP,
-            value,
+            t(value),
             egui::FontId::new(14.0, semibold_family()),
             text,
         );
@@ -614,7 +837,7 @@ impl AgentApp {
             painter.text(
                 node.center(),
                 egui::Align2::CENTER_CENTER,
-                title,
+                t(title),
                 egui::FontId::new(10.0, semibold_family()),
                 INK,
             );
@@ -715,9 +938,23 @@ impl AgentApp {
             Self::status_row(
                 ui,
                 "MACHINES",
-                &format!("{} paired", model.status.peers.len()),
+                &format!("{} {}", model.status.peers.len(), tr("paired", "已配对")),
                 false,
             );
+            let network_name = model
+                .status
+                .active_network
+                .as_deref()
+                .and_then(|id| {
+                    model
+                        .status
+                        .networks
+                        .iter()
+                        .find(|network| network.id == id)
+                })
+                .map(|network| network.name.clone())
+                .unwrap_or_else(|| "none".to_owned());
+            Self::status_row(ui, "NETWORK", &network_name, false);
             let peer = model
                 .status
                 .peer
@@ -734,7 +971,11 @@ impl AgentApp {
 
         ui.add_space(14.0);
         let primary_width = ui.available_width();
-        if !model.status.enabled {
+        if model.status.active_network.is_none() {
+            if Self::primary_button(ui, "Pair a device", primary_width).clicked() {
+                let _ = actions.send(Action::Pair);
+            }
+        } else if !model.status.enabled {
             if Self::primary_button(ui, "Resume capture", primary_width).clicked() {
                 let _ = actions.send(Action::Resume);
             }
@@ -742,13 +983,42 @@ impl AgentApp {
             let _ = actions.send(Action::Pair);
         }
         ui.add_space(6.0);
+        let active_network = model
+            .status
+            .active_network
+            .as_deref()
+            .and_then(|id| {
+                model
+                    .status
+                    .networks
+                    .iter()
+                    .find(|network| network.id == id)
+            })
+            .map(|network| (network.id.clone(), network.name.clone()));
         ui.horizontal_wrapped(|ui| {
             if model.status.enabled {
-                if Self::secondary_button(ui, "Stop", 72.0).clicked() {
+                if Self::secondary_button(ui, "Pause", 92.0).clicked() {
                     let _ = actions.send(Action::Suspend);
                 }
                 if Self::secondary_button(ui, "Reconnect", 112.0).clicked() {
                     let _ = actions.send(Action::Reconnect);
+                }
+            }
+            if let Some((id, name)) = active_network.clone() {
+                if Self::secondary_button(ui, "Leave network", 130.0).clicked() {
+                    model.confirm = Some(crate::model::ConfirmKind::LeaveNetwork { id, name });
+                }
+                if Self::secondary_button(ui, "Close network", 130.0).clicked() {
+                    model.confirm = Some(crate::model::ConfirmKind::CloseNetwork {
+                        id: active_network
+                            .as_ref()
+                            .map(|value| value.0.clone())
+                            .unwrap_or_default(),
+                        name: active_network
+                            .as_ref()
+                            .map(|value| value.1.clone())
+                            .unwrap_or_default(),
+                    });
                 }
             }
             if Self::secondary_button(ui, "Layout", 92.0).clicked() {
@@ -760,6 +1030,26 @@ impl AgentApp {
             }
         });
 
+        let inactive: Vec<_> = model
+            .status
+            .networks
+            .iter()
+            .filter(|network| !network.active && !network.closed)
+            .cloned()
+            .collect();
+        if !inactive.is_empty() {
+            ui.add_space(10.0);
+            ui.label(label("OTHER NETWORKS"));
+            ui.add_space(4.0);
+            for network in inactive {
+                ui.horizontal(|ui| {
+                    ui.label(semibold(&network.name, 12.0));
+                    if Self::secondary_button(ui, "Activate", 86.0).clicked() {
+                        let _ = actions.send(Action::NetworkActivate(network.id.clone()));
+                    }
+                });
+            }
+        }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.label(label(if model.status.enabled {
@@ -792,6 +1082,102 @@ impl AgentApp {
         }
     }
 
+    fn settings_view(
+        ui: &mut egui::Ui,
+        model: &Model,
+        settings: &mut Settings,
+        actions: &UnboundedSender<Action>,
+    ) {
+        ui.add_space(20.0);
+        ui.label(display("Settings", 29.0));
+        ui.add_space(6.0);
+        ui.label(muted(
+            "Control how Limina starts and how it resumes capture.",
+            13.0,
+        ));
+        ui.add_space(18.0);
+
+        let mut changed = false;
+        let mut autostart_error = None;
+        egui::Frame::new()
+            .fill(CANVAS)
+            .stroke(egui::Stroke::new(1.5_f32, INK))
+            .corner_radius(0)
+            .inner_margin(egui::Margin::same(18))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(label(tr("STARTUP", "启动")));
+                ui.add_space(6.0);
+                if ui
+                    .checkbox(&mut settings.autostart, t("Start Limina at login"))
+                    .changed()
+                {
+                    if let Err(err) = settings.set_autostart(settings.autostart) {
+                        autostart_error = Some(err.to_string());
+                    }
+                    changed = true;
+                }
+                ui.add_space(8.0);
+                if ui
+                    .checkbox(&mut settings.auto_resume, t("Resume capture on launch"))
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.add_space(12.0);
+                ui.label(label(tr("LANGUAGE", "语言")));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(settings.lang() == Lang::Zh, "简体中文")
+                        .clicked()
+                    {
+                        settings.language = "zh".to_owned();
+                        set_lang(Lang::Zh);
+                        changed = true;
+                    }
+                    if ui
+                        .selectable_label(settings.lang() == Lang::En, "English")
+                        .clicked()
+                    {
+                        settings.language = "en".to_owned();
+                        set_lang(Lang::En);
+                        changed = true;
+                    }
+                });
+                ui.add_space(12.0);
+                ui.label(muted(
+                    "Autostart launches the tray and edge bridge only. The privileged daemon/helper stay off until explicit setup or a manual start.",
+                    10.0,
+                ));
+                if let Some(error) = autostart_error.as_ref() {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(error).size(10.0).color(ERROR));
+                }
+            });
+        if changed {
+            settings.apply_language();
+            let _ = settings.save();
+        }
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            if Self::secondary_button(ui, "Status", 100.0).clicked() {
+                let _ = actions.send(Action::Show);
+            }
+            if Self::ghost_button(ui, "Close").clicked() {
+                let _ = actions.send(Action::Suspend);
+                let _ = actions.send(Action::Hide);
+            }
+        });
+        if !model.status.enabled {
+            ui.add_space(10.0);
+            ui.label(muted(
+                "Capture is suspended. Resume from Status after closing Settings.",
+                11.0,
+            ));
+        }
+    }
+
     fn pairing_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
         ui.horizontal(|ui| {
             if Self::ghost_button(ui, "Back").clicked() {
@@ -802,7 +1188,7 @@ impl AgentApp {
         ui.label(display("Pair a device", 32.0));
         ui.add_space(6.0);
         ui.label(muted(
-            "Pair two equal nodes. One shows a code; the other enters it.",
+            "Any member of the active network can show a code; the joiner enters it and is admitted to the whole network.",
             13.0,
         ));
         if model.pairing.is_none() {
@@ -820,11 +1206,22 @@ impl AgentApp {
                 .inner_margin(egui::Margin::same(24))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    if let Some(network) = pairing.network_name.as_deref() {
+                        ui.label(
+                            egui::RichText::new(format!("{}: {network}", tr("NETWORK", "网络")))
+                                .size(10.0)
+                                .color(INK),
+                        );
+                        ui.add_space(6.0);
+                    }
                     ui.label(
-                        egui::RichText::new("SHOW THIS CODE ON THE OTHER NODE")
-                            .family(semibold_family())
-                            .size(11.0)
-                            .color(INK),
+                        egui::RichText::new(tr(
+                            "SHOW THIS CODE ON THE OTHER NODE",
+                            "在另一台设备上输入此配对码",
+                        ))
+                        .family(semibold_family())
+                        .size(11.0)
+                        .color(INK),
                     );
                     ui.add_space(10.0);
                     ui.label(
@@ -836,7 +1233,8 @@ impl AgentApp {
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(format!(
-                            "Listening on {}",
+                            "{} {}",
+                            tr("Listening on", "监听于"),
                             bind_address(&pairing.address)
                         ))
                         .size(11.0)
@@ -952,324 +1350,272 @@ impl AgentApp {
     }
 }
 
-fn side_label(side: &str) -> &str {
+fn peer_hex(peer: limina_proto::PeerId) -> String {
+    let mut out = String::with_capacity(32);
+    for byte in peer.0 {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn parse_peer_id(text: &str) -> Option<limina_proto::PeerId> {
+    if text.len() != 32 {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for index in (0..text.len()).step_by(2) {
+        id[index / 2] = u8::from_str_radix(&text[index..index + 2], 16).ok()?;
+    }
+    Some(limina_proto::PeerId(id))
+}
+
+fn topology_neighbour(
+    topology: &limina_layout::Topology,
+    from: limina_proto::PeerId,
+    side: limina_proto::Side,
+) -> Option<limina_proto::PeerId> {
+    topology
+        .edges()
+        .iter()
+        .find(|edge| edge.from == from && edge.side == side)
+        .map(|edge| edge.to)
+}
+
+fn topology_label(topology: &limina_layout::Topology, peer: limina_proto::PeerId) -> String {
+    let name = topology.node_name(peer).unwrap_or("node");
+    let short = peer_short(Some(&peer_hex(peer)));
+    if name == "paired" || name == "node" || name.is_empty() {
+        short
+    } else {
+        format!("{name}  {short}")
+    }
+}
+
+fn side_display(side: limina_proto::Side) -> &'static str {
     match side {
-        "left" => "Left edge",
-        "right" => "Right edge",
-        "top" => "Top edge",
-        "bottom" => "Bottom edge",
-        _ => "Unplaced",
+        limina_proto::Side::Left => tr("Left", "左"),
+        limina_proto::Side::Right => tr("Right", "右"),
+        limina_proto::Side::Top => tr("Top", "上"),
+        limina_proto::Side::Bottom => tr("Bottom", "下"),
     }
-}
-
-fn peer_by_id<'a>(model: &'a Model, peer_id: &str) -> Option<&'a limina_ipc::PeerView> {
-    model
-        .status
-        .peers
-        .iter()
-        .find(|peer| peer.peer_id == peer_id)
-}
-
-fn peer_label(peer: &limina_ipc::PeerView) -> String {
-    if peer.name.is_empty() || peer.name == "paired" {
-        peer_short(Some(&peer.peer_id))
-    } else {
-        format!("{}  {}", peer.name, peer_short(Some(&peer.peer_id)))
-    }
-}
-
-fn peer_chip_label(peer: &limina_ipc::PeerView) -> String {
-    if peer.name.is_empty() || peer.name == "paired" {
-        peer_short(Some(&peer.peer_id))
-    } else {
-        peer.name.clone()
-    }
-}
-
-fn assigned_peer(model: &Model, side: &str) -> Option<String> {
-    model
-        .layout_sides
-        .iter()
-        .find(|(_, assigned)| assigned == side)
-        .map(|(peer, _)| peer.clone())
-}
-
-fn assign_peer(model: &mut Model, side: &str, peer_id: String) {
-    for (id, assigned) in &mut model.layout_sides {
-        if *assigned == side {
-            *assigned = String::new();
-        }
-        if *id == peer_id {
-            *assigned = side.to_owned();
-        }
-    }
-}
-
-fn edge_row(ui: &mut egui::Ui, model: &mut Model, side: &'static str) {
-    let current = assigned_peer(model, side);
-    let current_label = current
-        .as_deref()
-        .and_then(|id| peer_by_id(model, id))
-        .map(peer_chip_label)
-        .unwrap_or_else(|| "Unassigned".to_owned());
-    let connected = current
-        .as_deref()
-        .and_then(|id| peer_by_id(model, id))
-        .is_some_and(|peer| peer.connected);
-    let mut chosen: Option<String> = None;
-    let row_width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(row_width, 44.0), egui::Sense::hover());
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect.shrink2(egui::vec2(0.0, 4.0)))
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    child.add_sized(
-        [80.0, 26.0],
-        egui::Label::new(label(side_label(side).to_uppercase())).truncate(),
-    );
-    child.add_space(4.0);
-    let combo_width = (row_width - 198.0).max(100.0);
-    let response = egui::ComboBox::from_id_salt(format!("layout-side-{side}"))
-        .selected_text(
-            egui::RichText::new(current_label)
-                .family(semibold_family())
-                .size(12.0),
-        )
-        .width(combo_width)
-        .height(220.0)
-        .show_ui(&mut child, |ui| {
-            if ui
-                .selectable_label(current.is_none(), "Unassigned")
-                .clicked()
-            {
-                chosen = Some(String::new());
-            }
-            for peer in &model.status.peers {
-                let selected = current.as_deref() == Some(peer.peer_id.as_str());
-                if ui.selectable_label(selected, peer_label(peer)).clicked() {
-                    chosen = Some(peer.peer_id.clone());
-                }
-            }
-        });
-    let _ = response;
-    child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if current.is_some() {
-            let pulse = 0.55 + 0.45 * (ui.ctx().input(|i| i.time) as f32 * 2.2).sin().abs();
-            let (dot, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
-            ui.painter().rect_filled(
-                dot,
-                0.0,
-                if connected {
-                    ACCENT.gamma_multiply(pulse)
-                } else {
-                    MUTED
-                },
-            );
-        }
-        ui.label(
-            egui::RichText::new(if current.is_some() && !connected {
-                "offline"
-            } else if current.is_some() {
-                "connected"
-            } else {
-                ""
-            })
-            .size(10.0)
-            .color(if connected { ACCENT_DARK } else { MUTED }),
-        );
-    });
-    ui.painter().line_segment(
-        [
-            egui::pos2(rect.left(), rect.bottom()),
-            egui::pos2(rect.right(), rect.bottom()),
-        ],
-        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(232, 227, 227)),
-    );
-    if let Some(peer_id) = chosen {
-        assign_peer(model, side, peer_id);
-    }
-}
-
-fn layout_center(ui: &mut egui::Ui, model: &Model) {
-    let paired = model.status.peers.len();
-    let pulse = 0.35 + 0.65 * (ui.ctx().input(|i| i.time) as f32 * 2.0).sin().abs();
-    egui::Frame::new()
-        .fill(INK)
-        .corner_radius(0)
-        .inner_margin(egui::Margin::symmetric(16, 18))
-        .show(ui, |ui| {
-            ui.set_width(124.0);
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    egui::RichText::new("THIS SCREEN")
-                        .family(semibold_family())
-                        .size(10.0)
-                        .color(egui::Color32::from_rgb(190, 184, 184)),
-                );
-                ui.add_space(10.0);
-                ui.label(
-                    egui::RichText::new("Local")
-                        .family(display_family())
-                        .size(21.0)
-                        .color(CANVAS),
-                );
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{paired} linked machine{}",
-                        if paired == 1 { "" } else { "s" }
-                    ))
-                    .size(10.0)
-                    .color(egui::Color32::from_rgb(190, 184, 184)),
-                );
-                ui.add_space(14.0);
-                let (dot, _) = ui.allocate_exact_size(egui::vec2(24.0, 4.0), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(dot, 0.0, ACCENT.gamma_multiply(pulse));
-            });
-        });
 }
 
 fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
     ui.add_space(16.0);
-    ui.label(display("Screen arrangement", 29.0));
+    ui.label(display("Device topology", 29.0));
     ui.add_space(6.0);
     ui.label(muted(
-        "Moving the pointer across an assigned edge moves keyboard and pointer control.",
+        "Each machine is a device card. Its four sides show the neighbour on that edge; the list is shared by every member.",
         13.0,
     ));
-    ui.add_space(14.0);
-
-    if !model.layout_seeded
-        || model.layout_sides.len() != model.status.peers.len()
-        || model.layout_revision_seen != model.status.layout_revision.unwrap_or(0)
-    {
-        seed_layout(model);
-    }
-    if model.status.peers.is_empty() {
+    ui.add_space(12.0);
+    let Some(active) = model.status.active_network.clone() else {
         egui::Frame::new()
             .fill(CANVAS)
             .stroke(egui::Stroke::new(1.5_f32, INK))
             .corner_radius(0)
             .inner_margin(egui::Margin::same(20))
             .show(ui, |ui| {
-                ui.label(semibold("No paired machines", 16.0));
+                ui.label(semibold("No active network", 16.0));
                 ui.add_space(4.0);
                 ui.label(muted(
-                    "Pair a machine first, then place it on an edge of this screen.",
+                    "Pair a device to create a network, or activate a stored one below.",
                     12.0,
                 ));
                 ui.add_space(12.0);
                 if AgentApp::primary_button(ui, "Pair a device", 170.0).clicked() {
                     let _ = actions.send(Action::Pair);
                 }
-            });
-        return;
-    }
-
-    let edge_list = |ui: &mut egui::Ui, model: &mut Model| {
-        ui.label(label("ASSIGNED EDGES"));
-        ui.add_space(4.0);
-        egui::Frame::new()
-            .fill(CANVAS)
-            .stroke(egui::Stroke::new(1.5_f32, INK))
-            .corner_radius(0)
-            .inner_margin(egui::Margin::symmetric(12, 6))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                for side in ["top", "left", "right", "bottom"] {
-                    edge_row(ui, model, side);
+                if AgentApp::secondary_button(ui, "New network", 130.0).clicked() {
+                    let _ = actions.send(Action::NetworkCreate);
                 }
             });
+        network_switcher(ui, model, actions);
+        return;
     };
-    if ui.available_width() < 470.0 {
-        layout_center(ui, model);
-        ui.add_space(12.0);
-        edge_list(ui, model);
-    } else {
-        ui.horizontal(|ui| {
-            layout_center(ui, model);
-            ui.add_space(14.0);
-            ui.vertical(|ui| {
-                edge_list(ui, model);
-            });
-        });
-    }
-    ui.add_space(12.0);
-    let specs: Vec<String> = model
-        .layout_sides
+    let Some(network) = model
+        .status
+        .networks
         .iter()
-        .filter(|(_, side)| !side.is_empty())
-        .map(|(peer, side)| format!("0:{side}:{peer}:0"))
-        .collect();
-    let has_duplicate = {
-        let mut sides: Vec<&str> = model
-            .layout_sides
-            .iter()
-            .map(|(_, side)| side.as_str())
-            .filter(|side| !side.is_empty())
-            .collect();
-        sides.sort_unstable();
-        sides.windows(2).any(|pair| pair[0] == pair[1])
+        .find(|network| network.id == active)
+        .cloned()
+    else {
+        return;
     };
-    if AgentApp::primary_button_enabled(
-        ui,
-        "Apply arrangement",
-        190.0,
-        !has_duplicate && !specs.is_empty(),
-    )
-    .clicked()
-    {
-        let _ = actions.send(Action::ApplyLayout(specs));
-    }
-    if has_duplicate {
-        ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new("Each edge needs a different machine")
-                .size(11.0)
-                .color(ERROR),
-        );
-    }
-    ui.add_space(8.0);
-    ui.label(muted(
-        "A machine can sit on only one edge. Unassigned edges do not trigger focus.",
-        10.0,
-    ));
-    ui.add_space(12.0);
-    egui::CollapsingHeader::new(
-        egui::RichText::new("Advanced edge syntax")
-            .family(semibold_family())
-            .size(11.0)
-            .color(MUTED),
-    )
-    .show(ui, |ui| {
-        ui.label(muted("FROM:SIDE:PEER_HEX:TO, one edge per line", 10.0));
-        egui::Frame::new()
-            .fill(CANVAS)
-            .stroke(egui::Stroke::new(1.5_f32, INK))
-            .corner_radius(0)
-            .inner_margin(egui::Margin::symmetric(10, 7))
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut model.layout_text)
-                        .desired_rows(4)
-                        .font(egui::FontId::new(12.0, egui::FontFamily::Monospace))
-                        .frame(false)
-                        .desired_width(f32::INFINITY),
-                );
-            });
-        if AgentApp::secondary_button(ui, "Apply advanced text", 170.0).clicked() {
-            let specs = model
-                .layout_text
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
-            let _ = actions.send(Action::ApplyLayout(specs));
+    let Some(announce) = model.status.topology.clone() else {
+        ui.label(muted("Topology is not available yet.", 12.0));
+        return;
+    };
+    let topology = match limina_layout::Topology::from_announcement(announce) {
+        Ok(topology) => topology,
+        Err(err) => {
+            ui.label(egui::RichText::new(format!("Topology rejected: {err}")).color(ERROR));
+            return;
+        }
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label("ACTIVE NETWORK"));
+        ui.label(semibold(&network.name, 13.0));
+        ui.label(muted(
+            format!("{} {}", topology.nodes().len(), tr("members", "台设备")),
+            11.0,
+        ));
+        if AgentApp::secondary_button(ui, "Reconnect", 100.0).clicked() {
+            let _ = actions.send(Action::Reconnect);
         }
     });
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        if AgentApp::secondary_button(ui, "Pair a device", 130.0).clicked() {
+            let _ = actions.send(Action::Pair);
+        }
+        if AgentApp::secondary_button(ui, "New network", 116.0).clicked() {
+            let _ = actions.send(Action::NetworkCreate);
+        }
+        if AgentApp::secondary_button(ui, "Leave network", 130.0).clicked() {
+            model.confirm = Some(crate::model::ConfirmKind::LeaveNetwork {
+                id: network.id.clone(),
+                name: network.name.clone(),
+            });
+        }
+        if AgentApp::secondary_button(ui, "Close network for everyone", 210.0).clicked() {
+            model.confirm = Some(crate::model::ConfirmKind::CloseNetwork {
+                id: network.id.clone(),
+                name: network.name.clone(),
+            });
+        }
+    });
+    ui.add_space(14.0);
+    ui.label(label("DEVICES"));
+    ui.add_space(6.0);
+
+    let local = parse_peer_id(&model.status.local_peer_id);
+    let mut nodes = topology.nodes().to_vec();
+    nodes.sort_by_key(|node| {
+        (
+            local != Some(node.peer),
+            node.name.to_ascii_lowercase(),
+            peer_hex(node.peer),
+        )
+    });
+    let mut edit: Option<(
+        limina_proto::PeerId,
+        limina_proto::Side,
+        Option<limina_proto::PeerId>,
+    )> = None;
+    for node in &nodes {
+        let is_local = local == Some(node.peer);
+        let connected = is_local
+            || model
+                .status
+                .peers
+                .iter()
+                .any(|peer| peer.peer_id == peer_hex(node.peer) && peer.connected);
+        egui::Frame::new()
+            .fill(if is_local {
+                egui::Color32::from_rgb(251, 244, 245)
+            } else {
+                CANVAS
+            })
+            .stroke(egui::Stroke::new(
+                if is_local { 2.0_f32 } else { 1.2_f32 },
+                if is_local { ACCENT } else { INK },
+            ))
+            .corner_radius(0)
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let name = if node.name.is_empty() {
+                        "node"
+                    } else {
+                        node.name.as_str()
+                    };
+                    ui.label(semibold(name, 15.0));
+                    ui.label(muted(peer_short(Some(&peer_hex(node.peer))), 10.0));
+                    if is_local {
+                        ui.label(label(tr("THIS NODE", "本机")));
+                    }
+                    let status = if connected {
+                        tr("online", "在线")
+                    } else {
+                        tr("offline", "离线")
+                    };
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(muted(status, 10.0));
+                    });
+                });
+                ui.add_space(6.0);
+                egui::Grid::new(("device-sides", node.peer.0))
+                    .num_columns(4)
+                    .spacing(egui::vec2(8.0, 8.0))
+                    .show(ui, |ui| {
+                        for pair in [
+                            [limina_proto::Side::Left, limina_proto::Side::Right],
+                            [limina_proto::Side::Top, limina_proto::Side::Bottom],
+                        ] {
+                            for side in pair {
+                                ui.label(label(side_display(side)));
+                                let current = topology_neighbour(&topology, node.peer, side);
+                                let current_label = current
+                                    .map(|peer| topology_label(&topology, peer))
+                                    .unwrap_or_else(|| t("Unassigned"));
+                                egui::ComboBox::from_id_salt((
+                                    "device-side",
+                                    node.peer.0,
+                                    side as u8,
+                                ))
+                                .selected_text(current_label.clone())
+                                .width(175.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(current.is_none(), t("Unassigned"))
+                                        .clicked()
+                                    {
+                                        edit = Some((node.peer, side, None));
+                                    }
+                                    for other in &nodes {
+                                        if other.peer == node.peer {
+                                            continue;
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                current == Some(other.peer),
+                                                topology_label(&topology, other.peer),
+                                            )
+                                            .clicked()
+                                        {
+                                            edit = Some((node.peer, side, Some(other.peer)));
+                                        }
+                                    }
+                                });
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        ui.add_space(8.0);
+    }
+
+    if let Some((from, side, target)) = edit {
+        let author = local.unwrap_or(from);
+        let mut edited = topology.clone();
+        let result = match target {
+            Some(to) => edited.set_edge(author, from, side, to).map(Some),
+            None => edited.clear_edge(author, from, side),
+        };
+        match result {
+            Ok(Some(announce)) => {
+                let _ = actions.send(Action::SetTopology(announce));
+            }
+            Ok(None) => {}
+            Err(err) => model.error = Some(format!("topology rejected: {err}")),
+        }
+    }
+
+    ui.add_space(6.0);
+    network_switcher(ui, model, actions);
     if let Some(error) = model.error.as_ref() {
         ui.add_space(10.0);
         ui.label(egui::RichText::new(error).size(11.0).color(ERROR));
@@ -1277,6 +1623,103 @@ fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<A
     if let Some(notice) = model.notice.as_ref() {
         ui.add_space(8.0);
         ui.label(muted(notice, 11.0));
+    }
+}
+
+fn network_switcher(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
+    let inactive: Vec<_> = model
+        .status
+        .networks
+        .iter()
+        .filter(|network| !network.active && !network.closed)
+        .cloned()
+        .collect();
+    if inactive.is_empty() {
+        return;
+    }
+    ui.add_space(16.0);
+    ui.label(label("OTHER NETWORKS"));
+    ui.add_space(4.0);
+    for network in inactive {
+        egui::Frame::new()
+            .fill(CANVAS)
+            .stroke(egui::Stroke::new(1.0_f32, MUTED))
+            .corner_radius(0)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(semibold(&network.name, 12.0));
+                    ui.label(muted(
+                        format!(
+                            "{} {} · {}",
+                            network.members.len(),
+                            tr("members", "台设备"),
+                            tr("inactive", "未激活")
+                        ),
+                        10.0,
+                    ));
+                    if AgentApp::secondary_button(ui, "Activate", 86.0).clicked() {
+                        let _ = actions.send(Action::NetworkActivate(network.id.clone()));
+                    }
+                });
+            });
+    }
+}
+
+fn network_confirm_dialog(
+    ctx: &egui::Context,
+    model: &mut Model,
+    actions: &UnboundedSender<Action>,
+) {
+    let Some(kind) = model.confirm.clone() else {
+        return;
+    };
+    let (id, name, is_leave) = match &kind {
+        crate::model::ConfirmKind::LeaveNetwork { id, name } => (id.clone(), name.clone(), true),
+        crate::model::ConfirmKind::CloseNetwork { id, name } => (id.clone(), name.clone(), false),
+    };
+    let mut confirmed = false;
+    let mut cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+    egui::Modal::new(egui::Id::new("network-confirm-modal"))
+        .frame(
+            egui::Frame::new()
+                .fill(CANVAS)
+                .stroke(egui::Stroke::new(1.5_f32, INK))
+                .inner_margin(egui::Margin::same(20)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(display(tr("Confirm network action", "确认网络操作"), 24.0));
+            ui.add_space(6.0);
+            ui.label(semibold(&name, 15.0));
+            ui.add_space(4.0);
+            ui.label(muted(
+                if is_leave {
+                    "This node leaves the active network and removes its local pairings for it. Other stored networks stay inactive."
+                } else {
+                    "This dissolves the network for every member. All members disconnect and the network id becomes a permanent tombstone."
+                },
+                12.0,
+            ));
+            ui.add_space(16.0);
+            ui.vertical(|ui| {
+                if AgentApp::primary_button(ui, "Confirm", 380.0).clicked() {
+                    confirmed = true;
+                }
+                if AgentApp::ghost_button(ui, "Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    if confirmed {
+        if is_leave {
+            let _ = actions.send(Action::NetworkLeave(id));
+        } else {
+            let _ = actions.send(Action::NetworkClose(id));
+        }
+        model.confirm = None;
+    } else if cancel {
+        model.confirm = None;
     }
 }
 
@@ -1289,15 +1732,8 @@ impl eframe::App for AgentApp {
             return;
         };
         if ctx.input(|input| input.viewport().close_requested()) {
-            self.suspend_now();
-            if self.native_wayland || !model.tray_available {
-                // winit cannot hide or unminimize a Wayland toplevel. Quitting
-                // is preferable to a permanently minimized or black window.
-                std::process::exit(0);
-            }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            model.visible = false;
+            self.close_prompt = true;
         }
         if model.visible != self.was_visible {
             if model.visible {
@@ -1312,6 +1748,13 @@ impl eframe::App for AgentApp {
             }
             self.was_visible = model.visible;
         }
+        if !model.visible && self.native_wayland {
+            // winit cannot hide/unminimize a native Wayland toplevel. Treat a
+            // Hide request as the close prompt instead of freezing this frame.
+            model.visible = true;
+            self.was_visible = true;
+            self.close_prompt = true;
+        }
         if !model.visible {
             return;
         }
@@ -1322,20 +1765,49 @@ impl eframe::App for AgentApp {
                     .inner_margin(egui::Margin::same(28)),
             )
             .show(ctx, |ui| {
-                if matches!(model.view, View::Status | View::Layout) {
+                Self::title_bar(ui, ctx, &model, &self.actions, self.native_wayland);
+                if matches!(model.view, View::Status | View::Layout | View::Settings) {
                     Self::nav_bar(ui, &model, &self.actions);
                 }
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    match model.view {
-                        View::Pairing => Self::pairing_view(ui, &mut model, &self.actions),
-                        View::Layout => layout_view(ui, &mut model, &self.actions),
-                        View::Status => Self::status_view(ui, &mut model, &self.actions),
-                    }
-                });
+                egui::ScrollArea::vertical()
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        match model.view {
+                            View::Pairing => Self::pairing_view(ui, &mut model, &self.actions),
+                            View::Layout => layout_view(ui, &mut model, &self.actions),
+                            View::Settings => {
+                                Self::settings_view(ui, &model, &mut self.settings, &self.actions)
+                            }
+                            View::Status => Self::status_view(ui, &mut model, &self.actions),
+                        }
+                    });
             });
+        network_confirm_dialog(ctx, &mut model, &self.actions);
+        if self.quitting {
+            egui::Modal::new(egui::Id::new("quitting-modal"))
+                .frame(
+                    egui::Frame::new()
+                        .fill(CANVAS)
+                        .stroke(egui::Stroke::new(1.5_f32, INK))
+                        .inner_margin(egui::Margin::same(20)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(300.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(semibold("Stopping Limina…", 15.0));
+                    });
+                });
+        }
+        let busy = model.busy;
         drop(model);
-        ctx.request_repaint_after(Duration::from_millis(33));
+        if self.close_prompt {
+            self.close_dialog(ctx);
+        }
+        if self.quitting || busy {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
     }
 }
 
@@ -1343,41 +1815,11 @@ impl eframe::App for AgentApp {
 mod tests {
     use super::*;
 
-    fn peer(id: &str, name: &str) -> limina_ipc::PeerView {
-        limina_ipc::PeerView {
-            peer_id: id.to_owned(),
-            name: name.to_owned(),
-            address: None,
-            connected: false,
-        }
-    }
-
     #[test]
-    fn assigning_a_peer_moves_it_without_duplicating_a_side() {
-        let mut model = Model::default();
-        model.status.peers = vec![
-            peer("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "alpha"),
-            peer("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "beta"),
-        ];
-        model.layout_sides = vec![
-            (
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-                "left".to_owned(),
-            ),
-            (
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
-                "right".to_owned(),
-            ),
-        ];
-        assign_peer(
-            &mut model,
-            "left",
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
-        );
-        assert_eq!(model.layout_sides[0].1, "");
-        assert_eq!(model.layout_sides[1].1, "left");
-        assign_peer(&mut model, "left", String::new());
-        assert_eq!(model.layout_sides[0].1, "");
-        assert_eq!(model.layout_sides[1].1, "");
+    fn topology_hex_round_trips() {
+        let peer = limina_proto::PeerId([0xab; 16]);
+        let text = peer_hex(peer);
+        assert_eq!(text.len(), 32);
+        assert_eq!(parse_peer_id(&text), Some(peer));
     }
 }

@@ -13,14 +13,17 @@ peer mesh, and sends input to the node that currently holds the logical focus.
 The focus node is the only node that injects input and owns the visible pointer.
 
 - SPAKE2 one-time-code pairing with pinned Ed25519 identities and mutual TLS;
-- full-mesh peer sessions, with one deterministic dialer per pair;
-- one logical focus shared by the peer set; focus moves when the pointer crosses
-  a configured screen edge;
+- network objects with member snapshots and full-mesh peer sessions; a node may
+  store several networks but only one is active;
+- one logical focus shared by the active network; focus moves when the pointer
+  crosses a configured screen edge;
+- network-wide topology: every machine has at most one neighbour on each side,
+  reciprocal edges are validated, and edits converge by Lamport revision/author;
 - physical input from any node can move the one logical pointer or type on the
   focused node;
 - KDE KWin edge script and D-Bus bridge;
 - privileged evdev/uinput helper that captures local devices on every node;
-- tray agent with symmetric pairing, status, and a visual four-edge layout;
+- tray agent with network invitations, status, and a shared topology graph;
 - root-owned system daemon and state.
 
 Verified in two QEMU Debian nodes with real Plasma Wayland sessions and the
@@ -39,8 +42,8 @@ two-host field testing remains open.
 | `limina-pair` | SPAKE2 pairing and pinned identity proofs |
 | `limina-config` | Identity, TLS certificate, pinned peers |
 | `limina-helper` | Root-owned evdev grab / uinput injection service |
-| `limina-layout` | Local screen-edge graph |
-| `limina-agent` | Tray, pairing, status, and visual layout UI |
+| `limina-layout` | Validated device topology and local edge projection |
+| `limina-agent` | Tray, networks, pairing, status, and topology UI |
 | `limina-bridge` | KWin D-Bus edge bridge |
 | `limina-ipc` | JSON-line control protocol |
 | `limina-cli` | `limina` CLI |
@@ -54,11 +57,15 @@ message to the peer on that edge.
 All machines use the same configuration. Install, run `sudo limina-setup` once,
 then open the tray:
 
-- **Pair device**: one node shows a code; the other enters the address and code.
-- **Layout**: place paired machines on the four edges of this screen. The graph
-  is local to each node and persisted under `/var/lib/limina/layout.json`.
-- Every node captures its local keyboard and pointer all the time. There is no
-  controller role and no per-boot Enable step.
+- **Pair device**: any member of the active network can show a code; the joining
+  device enters the address and code and is admitted to the whole network.
+- **Layout**: each machine is a card with Left/Right/Top/Bottom neighbours. The
+  graph is network-wide and synchronized; a node can edit any member's sides.
+- **Networks**: a node can keep multiple networks, but only one is active.
+  *Pause* stops local capture. *Leave network* removes this node's membership.
+  *Close network* dissolves it for every connected member (a tombstone prevents
+  an old invitation from resurrecting it).
+- Capture is opt-in per session; there is no per-boot Enable step.
 
 The CLI can query status, discovery, pair, and layout:
 
@@ -79,22 +86,24 @@ user and groups, installs root-owned `/etc/limina/limina.env`, the system
 daemon/helper units, the udev rules, and the per-user agent/bridge units.
 
 For Debian/Ubuntu, `packaging/deb/build.sh` builds an installable `.deb`, and
-`packaging/deb/make-repo.sh` creates a local file:// APT repository. A KDE
-autostart entry starts the tray and bridge at graphical login. The unit chowns
-the control socket to the desktop UID; no group re-login is needed. The
-**Limina** application-menu entry opens the tray window. `sudo
-/usr/local/bin/limina-setup` writes the one common node configuration and
-installs the KWin edge plugin.
+`packaging/deb/make-repo.sh` creates a local file:// APT repository. No
+autostart entry is installed by default; the Settings page can enable a
+per-user one. The unit chowns the control socket to the desktop UID; no group
+re-login is needed. The **Limina** application-menu entry opens the tray
+window. `sudo /usr/local/bin/limina-setup` is the explicit setup step: it
+writes the common node configuration, installs the KWin edge plugin, and starts
+the services.
 
 Set `LIMINA_TARGET_UID` to each desktop user's UID; every node uses
 `--listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382 --discovery`.
 
-Closing the Limina window, choosing **Stop capture**, or quitting the tray
-sends `Suspend` to the daemon before the UI exits. The daemon releases the
-helper's device grabs and keeps local input local; the next UI launch offers
-**Resume capture**. This is deliberately different from a tray hide. On a
-single-keyboard setup, `Ctrl+Alt+Shift+F12` is consumed locally even when this
-node is not the focus owner and reclaims focus with an explicit takeover.
+Closing the Limina window asks whether to keep it in the tray or quit. Keeping
+it in the tray sends `Suspend` and leaves the services running; quitting sends
+`Shutdown`, stops the system daemon/helper, and stops the user bridge. A
+signal from a logout or user-unit restart only sends `Suspend`, so the system
+services survive the session. On a single-keyboard setup,
+`Ctrl+Alt+Shift+F12` is consumed locally even when this node is not the focus
+owner and reclaims focus with an explicit takeover.
 
 ## Security invariants
 

@@ -1,10 +1,11 @@
+mod i18n;
 mod instance;
 mod model;
+mod settings;
 mod tray;
 mod ui;
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +14,7 @@ use ksni::TrayMethods;
 use tokio::sync::mpsc;
 
 use crate::model::{Action, Model, View};
+use crate::settings::Settings;
 use crate::tray::AgentTray;
 use crate::ui::AgentApp;
 
@@ -47,6 +49,7 @@ enum StartView {
     Status,
     Pair,
     Layout,
+    Settings,
 }
 
 fn suspend_control(socket: &std::path::Path) {
@@ -91,32 +94,25 @@ fn init_logging() -> PathBuf {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        match OpenOptions::new().create(true).append(true).open(&path) {
-            Ok(file) => {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "limina-agent: logging to {}",
-                    path.display()
-                );
-                tracing_subscriber::fmt()
-                    .with_max_level(tracing::Level::INFO)
-                    .with_ansi(false)
-                    .with_target(false)
-                    .with_writer(file)
-                    .init();
-                return path;
-            }
-            Err(err) => {
-                eprintln!("limina-agent: cannot open log {}: {err}", path.display());
-            }
+        if let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) {
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_target(false)
+                .with_writer(file)
+                .init();
+            return path;
         }
     }
-    eprintln!("limina-agent: file logging unavailable; logging to stderr");
+    // Never write diagnostics to the terminal that launched the tray. A
+    // missing writable log directory is not a reason to clobber the user's
+    // desktop output; logs simply stay disabled.
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .with_target(false)
+        .with_writer(std::io::sink)
         .init();
-    PathBuf::from("stderr")
+    PathBuf::from("disabled")
 }
 
 fn main() -> eframe::Result<()> {
@@ -157,17 +153,23 @@ fn main() -> eframe::Result<()> {
         "limina-agent starting"
     );
     let Some(socket) = args.control_socket.or_else(default_socket) else {
-        eprintln!("limina-agent: XDG_RUNTIME_DIR is not set");
+        tracing::error!("XDG_RUNTIME_DIR is not set");
         return Ok(());
     };
     let instance = instance::claim();
     if matches!(instance, instance::Instance::Secondary) {
         return Ok(());
     }
+    let mut settings = Settings::load();
+    settings.apply_language();
+    // Keep the user's autostart choice and the user autostart file in sync;
+    // packages no longer install one by default.
+    let _ = settings.set_autostart(settings.autostart);
     let start_view = match args.view {
         Some(StartView::Status) | None => View::Status,
         Some(StartView::Pair) => View::Pairing,
         Some(StartView::Layout) => View::Layout,
+        Some(StartView::Settings) => View::Settings,
     };
     let model = Arc::new(Mutex::new(Model {
         visible: args.show || args.pair || args.view.is_some(),
@@ -190,7 +192,7 @@ fn main() -> eframe::Result<()> {
     let tray_handle = runtime.block_on(tray.spawn()).ok();
     let tray_available = tray_handle.is_some();
     if !tray_available {
-        eprintln!("limina-agent: system tray unavailable; opening the status window");
+        tracing::warn!("system tray unavailable; opening the status window");
     }
     if let Ok(mut model) = model.lock() {
         model.tray_available = tray_available;
@@ -209,9 +211,9 @@ fn main() -> eframe::Result<()> {
     ));
     #[cfg(unix)]
     {
-        // A systemd stop or a plain SIGTERM must not leave the helper holding
-        // the local keyboard. The UI close path does this too; this catches
-        // process-manager kills and tray restarts.
+        // A user-service restart, logout, or plain SIGTERM must release local
+        // capture but leave the system daemon and helper running for the next
+        // login/session. Only the explicit Quit dialog requests Shutdown.
         let signal_socket = socket_for_app.clone();
         runtime.spawn(async move {
             use tokio::signal::unix::{SignalKind, signal};
@@ -229,10 +231,15 @@ fn main() -> eframe::Result<()> {
             std::process::exit(0);
         });
     }
+    if settings.auto_resume {
+        let _ = actions.send(Action::AutoResume);
+    }
     if args.pair || matches!(start_view, View::Pairing) {
         let _ = actions.send(Action::Pair);
     } else if matches!(start_view, View::Layout) {
         let _ = actions.send(Action::ShowLayout);
+    } else if matches!(start_view, View::Settings) {
+        let _ = actions.send(Action::ShowSettings);
     }
     if native_wayland {
         // A native Wayland toplevel cannot be hidden or unminimized reliably.
@@ -249,8 +256,9 @@ fn main() -> eframe::Result<()> {
         hardware_acceleration: eframe::HardwareAcceleration::Preferred,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Limina")
-            .with_inner_size([560.0, 710.0])
-            .with_min_inner_size([476.0, 520.0])
+            .with_inner_size([620.0, 760.0])
+            .with_min_inner_size([540.0, 560.0])
+            .with_decorations(false)
             .with_visible(initially_visible)
             .with_active(initially_visible),
         ..Default::default()
@@ -258,6 +266,7 @@ fn main() -> eframe::Result<()> {
     let model_for_app = model.clone();
     let actions_for_app = actions.clone();
     let repaint_for_app = repaint.clone();
+    let settings_for_app = settings.clone();
     let result = eframe::run_native(
         "Limina",
         native,
@@ -268,6 +277,7 @@ fn main() -> eframe::Result<()> {
                 actions_for_app,
                 repaint_for_app,
                 socket_for_app,
+                settings_for_app,
                 initially_visible,
                 native_wayland,
             )))
@@ -275,7 +285,7 @@ fn main() -> eframe::Result<()> {
     );
     if let Err(err) = &result {
         tracing::error!(%err, "limina-agent exited with an error");
-        eprintln!("limina-agent: {err}");
+        tracing::error!(%err, "limina-agent exited with an error");
     }
     result
 }

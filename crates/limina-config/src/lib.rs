@@ -10,13 +10,16 @@ use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signer, SigningKey};
 use fs2::FileExt;
-use limina_proto::{PeerId, peer_id_from_public_key};
+use limina_proto::{PeerId, TopologyAnnounce, peer_id_from_public_key};
 use limina_tls::TlsIdentity;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 const IDENTITY_FILE: &str = "identity.key";
 const PEERS_FILE: &str = "peers.toml";
+const NETWORKS_FILE: &str = "networks.toml";
+pub const LEGACY_NETWORK: &str = "legacy";
+pub const INACTIVE_NETWORK: &str = "__inactive__";
 const ENABLED_FILE: &str = "enabled";
 const TLS_CERT_FILE: &str = "tls.cert";
 const TLS_KEY_FILE: &str = "tls.key";
@@ -38,6 +41,11 @@ pub enum ConfigError {
     InvalidPermit,
     InvalidCertificate,
     InvalidPeerAddress,
+    InvalidNetworkId,
+    InvalidNetworkName,
+    DuplicateNetwork,
+    UnknownNetwork,
+    NetworkClosed,
     Tls(limina_tls::TlsError),
 }
 
@@ -57,6 +65,11 @@ impl fmt::Display for ConfigError {
             Self::InvalidPermit => f.write_str("invalid enable permit"),
             Self::InvalidCertificate => f.write_str("invalid pinned certificate"),
             Self::InvalidPeerAddress => f.write_str("peer address must be 1..=256 bytes"),
+            Self::InvalidNetworkId => f.write_str("network id must be 1..=64 bytes"),
+            Self::InvalidNetworkName => f.write_str("network name must be 1..=128 bytes"),
+            Self::DuplicateNetwork => f.write_str("duplicate network id"),
+            Self::UnknownNetwork => f.write_str("unknown network"),
+            Self::NetworkClosed => f.write_str("network is closed"),
             Self::Tls(err) => write!(f, "TLS setup error: {err}"),
         }
     }
@@ -149,6 +162,10 @@ impl Paths {
     pub fn layout_path(&self) -> PathBuf {
         self.config_dir.join("layout.json")
     }
+
+    pub fn networks_path(&self) -> PathBuf {
+        self.config_dir.join(NETWORKS_FILE)
+    }
 }
 
 /// Long-lived Ed25519 identity. The secret is only loaded from a private file.
@@ -229,6 +246,8 @@ pub struct PeerRecord {
     pub uid: Option<u32>,
     pub cert: Option<Vec<u8>>,
     pub address: Option<String>,
+    /// Network this membership belongs to. Older stores migrate to `legacy`.
+    pub network_id: String,
 }
 
 impl PeerRecord {
@@ -262,6 +281,7 @@ impl PeerRecord {
             uid,
             cert,
             address: None,
+            network_id: LEGACY_NETWORK.to_owned(),
         })
     }
 
@@ -274,6 +294,16 @@ impl PeerRecord {
             return Err(ConfigError::InvalidPeerAddress);
         }
         self.address = Some(address.to_owned());
+        Ok(self)
+    }
+
+    pub fn with_network(mut self, network_id: impl Into<String>) -> Result<Self, ConfigError> {
+        let network_id = network_id.into();
+        let network_id = network_id.trim();
+        if network_id.is_empty() || network_id.len() > 64 || network_id == INACTIVE_NETWORK {
+            return Err(ConfigError::InvalidPeerAddress);
+        }
+        self.network_id = network_id.to_owned();
         Ok(self)
     }
 }
@@ -294,6 +324,12 @@ struct StoredPeer {
     cert: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     address: Option<String>,
+    #[serde(default = "legacy_network")]
+    network_id: String,
+}
+
+fn legacy_network() -> String {
+    LEGACY_NETWORK.to_owned()
 }
 
 pub struct PeerStore {
@@ -329,6 +365,7 @@ impl PeerStore {
                 Some(address) => record.with_address(address)?,
                 None => record,
             };
+            let record = record.with_network(stored.network_id)?;
             peers.push(record);
         }
         Ok(Self { path, peers })
@@ -338,12 +375,24 @@ impl PeerStore {
         &self.path
     }
 
+    /// Compatibility lookup across all networks. Network-aware callers must
+    /// use `get_in`, because the same peer may belong to several networks.
     pub fn get(&self, peer_id: PeerId) -> Option<&PeerRecord> {
         self.peers.iter().find(|peer| peer.peer_id == peer_id)
     }
 
+    pub fn get_in(&self, network: &str, peer_id: PeerId) -> Option<&PeerRecord> {
+        self.peers
+            .iter()
+            .find(|peer| peer.network_id == network && peer.peer_id == peer_id)
+    }
+
     pub fn contains(&self, peer_id: PeerId) -> bool {
         self.get(peer_id).is_some()
+    }
+
+    pub fn contains_in(&self, network: &str, peer_id: PeerId) -> bool {
+        self.get_in(network, peer_id).is_some()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &PeerRecord> {
@@ -359,8 +408,54 @@ impl PeerStore {
             .filter(|peer| peer.cert.is_some() && peer.address.is_some())
     }
 
+    /// Records belonging to one network. Inactive networks are stored but must
+    /// not be dialed or pinned by the active mesh.
+    pub fn iter_network(&self, network: &str) -> impl Iterator<Item = &PeerRecord> {
+        self.peers
+            .iter()
+            .filter(move |peer| peer.network_id == network)
+    }
+
+    pub fn targets_network(&self, network: &str) -> impl Iterator<Item = &PeerRecord> {
+        self.iter_network(network)
+            .filter(|peer| peer.cert.is_some() && peer.address.is_some())
+    }
+
+    pub fn remove_network(&mut self, network: &str) -> Result<usize, ConfigError> {
+        let _lock = self.lock()?;
+        let previous = self.peers.clone();
+        let before = self.peers.len();
+        self.peers.retain(|peer| peer.network_id != network);
+        let removed = before - self.peers.len();
+        if removed > 0 {
+            if let Err(err) = self.save() {
+                self.peers = previous;
+                return Err(err);
+            }
+        }
+        Ok(removed)
+    }
+
     /// Merge a record after re-reading the pinned store, so a concurrently
     /// running CLI pairing is not overwritten by this process's stale copy.
+    /// Add a gossip-discovered membership only when the pin is absent. A
+    /// snapshot must never replace a certificate or address that the local
+    /// node learned through explicit pairing.
+    pub fn insert_if_absent(&mut self, record: PeerRecord) -> Result<bool, ConfigError> {
+        let _lock = self.lock()?;
+        let disk = PeerStore::load(&self.path)?;
+        self.peers = disk.peers;
+        if self.contains_in(&record.network_id, record.peer_id) {
+            return Ok(false);
+        }
+        self.peers.push(record);
+        if let Err(err) = self.save() {
+            self.peers.pop();
+            return Err(err);
+        }
+        Ok(true)
+    }
+
     pub fn upsert_reloading(&mut self, record: PeerRecord) -> Result<(), ConfigError> {
         let _lock = self.lock()?;
         let disk = PeerStore::load(&self.path)?;
@@ -378,7 +473,7 @@ impl PeerStore {
         if let Some(existing) = self
             .peers
             .iter_mut()
-            .find(|peer| peer.peer_id == record.peer_id)
+            .find(|peer| peer.peer_id == record.peer_id && peer.network_id == record.network_id)
         {
             *existing = record;
         } else {
@@ -396,6 +491,22 @@ impl PeerStore {
         let previous = self.peers.clone();
         let before = self.peers.len();
         self.peers.retain(|peer| peer.peer_id != peer_id);
+        let removed = self.peers.len() != before;
+        if removed {
+            if let Err(err) = self.save() {
+                self.peers = previous;
+                return Err(err);
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn remove_in(&mut self, network: &str, peer_id: PeerId) -> Result<bool, ConfigError> {
+        let _lock = self.lock()?;
+        let previous = self.peers.clone();
+        let before = self.peers.len();
+        self.peers
+            .retain(|peer| !(peer.network_id == network && peer.peer_id == peer_id));
         let removed = self.peers.len() != before;
         if removed {
             if let Err(err) = self.save() {
@@ -436,8 +547,215 @@ impl PeerStore {
                     uid: peer.uid,
                     cert: peer.cert.as_deref().map(hex_encode),
                     address: peer.address.clone(),
+                    network_id: peer.network_id.clone(),
                 })
                 .collect(),
+        };
+        let text = toml::to_string_pretty(&file)?;
+        write_private(&self.path, text.as_bytes())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkRecord {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub closed: bool,
+    #[serde(default)]
+    pub membership_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<TopologyAnnounce>,
+}
+
+impl NetworkRecord {
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Result<Self, ConfigError> {
+        let id = id.into();
+        let name = name.into();
+        if id.is_empty()
+            || id.len() > 64
+            || id == INACTIVE_NETWORK
+            || id.chars().any(char::is_whitespace)
+        {
+            return Err(ConfigError::InvalidNetworkId);
+        }
+        let name = name.trim();
+        if name.is_empty() || name.len() > 128 {
+            return Err(ConfigError::InvalidNetworkName);
+        }
+        Ok(Self {
+            id,
+            name: name.to_owned(),
+            closed: false,
+            membership_epoch: 1,
+            topology: None,
+        })
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct NetworksFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active: Option<String>,
+    #[serde(default)]
+    networks: Vec<NetworkRecord>,
+}
+
+/// Durable set of networks. At most one is active. Closed networks remain as
+/// tombstones so a stale invitation or snapshot cannot resurrect them.
+pub struct NetworkStore {
+    path: PathBuf,
+    active: Option<String>,
+    networks: Vec<NetworkRecord>,
+}
+
+impl NetworkStore {
+    pub fn load(path: impl Into<PathBuf>) -> Result<Self, ConfigError> {
+        let path = path.into();
+        if !path.exists() {
+            return Ok(Self {
+                path,
+                active: None,
+                networks: Vec::new(),
+            });
+        }
+        let text = fs::read_to_string(&path)?;
+        let file: NetworksFile = toml::from_str(&text)?;
+        let mut store = Self {
+            path,
+            active: file.active,
+            networks: file.networks,
+        };
+        store.validate()?;
+        Ok(store)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn active(&self) -> Option<&str> {
+        self.active.as_deref()
+    }
+
+    pub fn active_record(&self) -> Option<&NetworkRecord> {
+        self.active.as_deref().and_then(|id| self.get(id))
+    }
+
+    pub fn get(&self, id: &str) -> Option<&NetworkRecord> {
+        self.networks.iter().find(|network| network.id == id)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &NetworkRecord> {
+        self.networks.iter()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.networks.is_empty()
+    }
+
+    pub fn set_active(&mut self, id: Option<String>) -> Result<(), ConfigError> {
+        if let Some(id) = id.as_deref() {
+            let network = self.get(id).ok_or(ConfigError::UnknownNetwork)?;
+            if network.closed {
+                return Err(ConfigError::NetworkClosed);
+            }
+        }
+        self.active = id;
+        self.save()
+    }
+
+    pub fn ensure(
+        &mut self,
+        id: impl Into<String>,
+        name: impl Into<String>,
+    ) -> Result<&mut NetworkRecord, ConfigError> {
+        let id = id.into();
+        if self.get(&id).is_none() {
+            self.networks.push(NetworkRecord::new(id.clone(), name)?);
+        }
+        Ok(self
+            .networks
+            .iter_mut()
+            .find(|network| network.id == id)
+            .expect("network inserted"))
+    }
+
+    pub fn upsert(&mut self, record: NetworkRecord) -> Result<(), ConfigError> {
+        if record.id.is_empty() || record.id.len() > 64 || record.id == INACTIVE_NETWORK {
+            return Err(ConfigError::InvalidNetworkId);
+        }
+        if let Some(existing) = self
+            .networks
+            .iter_mut()
+            .find(|network| network.id == record.id)
+        {
+            *existing = record;
+        } else {
+            self.networks.push(record);
+        }
+        self.save()
+    }
+
+    pub fn remove(&mut self, id: &str) -> Result<bool, ConfigError> {
+        let before = self.networks.len();
+        self.networks.retain(|network| network.id != id);
+        let removed = self.networks.len() != before;
+        if self.active.as_deref() == Some(id) {
+            self.active = None;
+        }
+        if removed {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
+    pub fn mark_closed(&mut self, id: &str, epoch: u64) -> Result<(), ConfigError> {
+        let network = self
+            .networks
+            .iter_mut()
+            .find(|network| network.id == id)
+            .ok_or(ConfigError::UnknownNetwork)?;
+        network.closed = true;
+        network.membership_epoch = network.membership_epoch.max(epoch);
+        network.topology = None;
+        if self.active.as_deref() == Some(id) {
+            self.active = None;
+        }
+        self.save()
+    }
+
+    fn validate(&mut self) -> Result<(), ConfigError> {
+        let mut ids = std::collections::HashSet::new();
+        for network in &self.networks {
+            if network.id.is_empty()
+                || network.id.len() > 64
+                || network.id == INACTIVE_NETWORK
+                || network.id.chars().any(char::is_whitespace)
+            {
+                return Err(ConfigError::InvalidNetworkId);
+            }
+            if !ids.insert(network.id.as_str()) {
+                return Err(ConfigError::DuplicateNetwork);
+            }
+        }
+        if let Some(active) = self.active.as_deref() {
+            let valid = self.get(active).is_some_and(|network| !network.closed);
+            if !valid {
+                // A tombstone or a missing id must not become an active
+                // capture network after an interrupted write.
+                self.active = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn save(&self) -> Result<(), ConfigError> {
+        let mut networks: Vec<&NetworkRecord> = self.networks.iter().collect();
+        networks.sort_by(|left, right| left.id.cmp(&right.id));
+        let file = NetworksFile {
+            active: self.active.clone(),
+            networks: networks.into_iter().cloned().collect(),
         };
         let text = toml::to_string_pretty(&file)?;
         write_private(&self.path, text.as_bytes())
@@ -729,6 +1047,70 @@ mod tests {
             permit.enable(1000, "bad boot"),
             Err(ConfigError::InvalidPermit)
         );
+    }
+
+    #[test]
+    fn gossip_cannot_replace_an_existing_pin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peers.toml");
+        let mut store = PeerStore::load(&path).expect("load");
+        let peer = PeerId([9; 16]);
+        let explicit = PeerRecord::new_with_cert(peer, "trusted", None, Some(vec![1, 2, 3]))
+            .expect("record")
+            .with_network("one")
+            .expect("network");
+        store.upsert(explicit).expect("explicit");
+        let gossip = PeerRecord::new_with_cert(peer, "evil", None, Some(vec![9, 9, 9]))
+            .expect("record")
+            .with_network("one")
+            .expect("network");
+        assert!(!store.insert_if_absent(gossip).expect("gossip"));
+        assert_eq!(store.get_in("one", peer).expect("record").name, "trusted");
+    }
+
+    #[test]
+    fn same_peer_can_join_two_networks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peers.toml");
+        let mut store = PeerStore::load(&path).expect("load");
+        let peer = PeerId([7; 16]);
+        store
+            .upsert(
+                PeerRecord::new(peer, "same", None)
+                    .expect("record")
+                    .with_network("one")
+                    .expect("network"),
+            )
+            .expect("first");
+        store
+            .upsert(
+                PeerRecord::new(peer, "same", None)
+                    .expect("record")
+                    .with_network("two")
+                    .expect("network"),
+            )
+            .expect("second");
+        assert!(store.contains_in("one", peer));
+        assert!(store.contains_in("two", peer));
+        store.remove_in("one", peer).expect("remove");
+        assert!(!store.contains_in("one", peer));
+        assert!(store.contains_in("two", peer));
+    }
+
+    #[test]
+    fn network_tombstone_survives_reload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("networks.toml");
+        let mut store = NetworkStore::load(&path).expect("load");
+        store.ensure("one", "One").expect("network");
+        store.set_active(Some("one".to_owned())).expect("active");
+        store.mark_closed("one", 2).expect("close");
+        assert!(store.active().is_none());
+        assert!(store.get("one").is_some_and(|network| network.closed));
+        drop(store);
+        let reloaded = NetworkStore::load(&path).expect("reload");
+        assert!(reloaded.active().is_none());
+        assert!(reloaded.get("one").is_some_and(|network| network.closed));
     }
 
     #[test]

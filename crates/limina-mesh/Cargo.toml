@@ -9,6 +9,7 @@ rust-version.workspace = true
 limina-config = { path = "../limina-config" }
 limina-proto = { path = "../limina-proto" }
 limina-tls = { path = "../limina-tls" }
+chacha20poly1305.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

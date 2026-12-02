@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use limina_helper::{Request, WireMessage};
-use limina_input::{Capture, Injector, LocalMonitor, discover};
+use limina_input::{Capture, Injector, LocalMonitor, PreparedCapture, discover};
 use limina_proto::InputEvent;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -246,6 +246,7 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
     });
 
     let mut injector: Option<Injector> = None;
+    let mut prepared: Option<PreparedCapture> = None;
     let mut capture: Option<Capture> = None;
     let mut capture_events: Option<mpsc::Receiver<InputEvent>> = None;
     let mut monitor: Option<LocalMonitor> = None;
@@ -274,25 +275,35 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                                 }
                             }
                         }
+                        if prepared.is_none() {
+                            if let Ok(devices) = discover() {
+                                if !devices.is_empty() {
+                                    prepared = Capture::prepare(&devices).ok();
+                                }
+                            }
+                        }
                         reply(&out_tx, true, "warm").await;
                     }
-                    Request::Grab => {
-                        if let Some(mut old) = capture.take() {
-                            old.stop();
+                    Request::Prepare => {
+                        if capture.is_some() {
+                            reply(&out_tx, true, "already grabbing").await;
+                            continue;
                         }
-                        capture_events = None;
+                        if prepared.is_some() {
+                            reply(&out_tx, true, "already prepared").await;
+                            continue;
+                        }
                         match discover() {
                             Ok(devices) if devices.is_empty() => {
                                 reply(&out_tx, false, "no keyboard or pointer found").await;
                             }
-                            Ok(devices) => match Capture::start(&devices).await {
-                                Ok(mut new_capture) => {
-                                    capture_events = new_capture.take_events();
-                                    capture = Some(new_capture);
-                                    reply(&out_tx, true, "grabbed").await;
+                            Ok(devices) => match Capture::prepare(&devices) {
+                                Ok(new_prepared) => {
+                                    prepared = Some(new_prepared);
+                                    reply(&out_tx, true, "prepared").await;
                                 }
                                 Err(err) => {
-                                    reply(&out_tx, false, format!("grab failed: {err}")).await;
+                                    reply(&out_tx, false, format!("prepare failed: {err}")).await;
                                 }
                             },
                             Err(err) => {
@@ -300,9 +311,63 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                             }
                         }
                     }
+                    Request::Grab => {
+                        if let Some(mut old) = capture.take() {
+                            old.stop_and_drain().await;
+                        }
+                        capture_events = None;
+                        let prepared_capture = prepared.take();
+                        let result = if let Some(prepared_capture) = prepared_capture {
+                            match Capture::start_prepared(prepared_capture).await {
+                                Ok(capture) => Ok(capture),
+                                Err(err) => {
+                                    tracing::warn!(%err, "prepared capture failed; re-discovering");
+                                    match discover() {
+                                        Ok(devices) if devices.is_empty() => {
+                                            reply(&out_tx, false, "no keyboard or pointer found")
+                                                .await;
+                                            continue;
+                                        }
+                                        Ok(devices) => Capture::start(&devices).await,
+                                        Err(err) => {
+                                            reply(
+                                                &out_tx,
+                                                false,
+                                                format!("discover failed: {err}"),
+                                            )
+                                            .await;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            match discover() {
+                                Ok(devices) if devices.is_empty() => {
+                                    reply(&out_tx, false, "no keyboard or pointer found").await;
+                                    continue;
+                                }
+                                Ok(devices) => Capture::start(&devices).await,
+                                Err(err) => {
+                                    reply(&out_tx, false, format!("discover failed: {err}")).await;
+                                    continue;
+                                }
+                            }
+                        };
+                        match result {
+                            Ok(mut new_capture) => {
+                                capture_events = new_capture.take_events();
+                                capture = Some(new_capture);
+                                reply(&out_tx, true, "grabbed").await;
+                            }
+                            Err(err) => {
+                                reply(&out_tx, false, format!("grab failed: {err}")).await;
+                            }
+                        }
+                    }
                     Request::Release => {
                         if let Some(mut old) = capture.take() {
-                            old.stop();
+                            old.stop_and_drain().await;
                         }
                         capture_events = None;
                         reply(&out_tx, true, "released").await;
@@ -359,6 +424,11 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                             Err(err) => reply(&out_tx, false, format!("apply failed: {err}")).await,
                         }
                     }
+                    Request::Shutdown => {
+                        reply(&out_tx, true, "shutting down").await;
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        std::process::exit(0);
+                    }
                     Request::ReleaseAll => {
                         let result = match injector.as_mut() {
                             Some(injector) => injector.release_all(),
@@ -381,9 +451,17 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
             } => {
                 match event {
                     Some(event) => {
+                        let mut events = Vec::with_capacity(32);
+                        events.push(event);
+                        while events.len() < 64 {
+                            match capture_events.as_mut().and_then(|rx| rx.try_recv().ok()) {
+                                Some(event) => events.push(event),
+                                None => break,
+                            }
+                        }
                         if tokio::time::timeout(
                             std::time::Duration::from_secs(2),
-                            out_tx.send(WireMessage::Event { event }),
+                            out_tx.send(WireMessage::Events { events }),
                         )
                         .await
                         .is_err()
@@ -486,7 +564,7 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
     }
 
     if let Some(mut capture) = capture {
-        capture.stop();
+        capture.stop_and_drain().await;
     }
     if let Some(mut monitor) = monitor {
         monitor.stop();
