@@ -104,6 +104,14 @@ function onCursorChanged() {
     }
     const side = outerSide(screen, point);
     if (side === "") {
+        // Re-arm only after the pointer has left the edge zone. Without this,
+        // a target pinned at the outer pixel emits Edge on every tiny cursor
+        // update and the two nodes can ping-pong forever.
+        edgeArmed = true;
+        lastEdgeSide = "";
+        return;
+    }
+    if (!edgeArmed || side === lastEdgeSide) {
         return;
     }
     const now = Date.now();

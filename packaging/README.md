@@ -17,6 +17,7 @@ This tree contains the system integration for the current build.
   edge hints. The helper socket itself requires the `limina` system-user uid.
 
 ## Transport
+## Trust boundary
 
 The control, keyboard, focus, topology, and warp path uses mutual TLS over
 TCP (port 7381). Pointer motion and scroll frames use an authenticated
@@ -26,6 +27,17 @@ protection. If UDP is unavailable, pointer frames fall back to TCP. Allow
 UDP 7383 on the local firewall for the fast path. When a node is behind
 port forwarding, pass `--udp-advertise-port <public-port>` so peers send
 pointer datagrams to the forwarded port.
+- `limina-helper` runs as root, owns `/dev/input/event*` and `/dev/uinput`, and
+  requires the client to run as the dedicated `limina` user inside
+  `/system.slice/limina-system.service`.
+- `limina-system.service` runs `liminad` as the dedicated `limina` system user.
+  Its TLS key, pinned peers, and per-boot state live in `/var/lib/limina`
+  (0700, `limina:limina`). The desktop user cannot read them.
+- `/etc/limina/limina.env` is root-owned. It selects the target desktop UID and
+  the common mesh listen/pair addresses; there is no controller role.
+- The desktop user owns `/run/limina/control.sock` (the unit chowns it to
+  `LIMINA_TARGET_UID`) and may use it for status, pairing, enable/disable, and
+  edge hints. The helper socket itself requires the `limina` system-user uid.
 
 ## Install
 
@@ -41,6 +53,7 @@ Or build a Debian package and local APT repository:
 packaging/deb/build.sh
 packaging/deb/make-repo.sh
 sudo apt install ./dist/deb/limina_0.3.36_amd64.deb
+sudo apt install ./dist/deb/limina_0.3.43_amd64.deb
 sudo limina-setup
 ```
 
