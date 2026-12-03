@@ -80,6 +80,7 @@ struct Args {
 enum Event {
     EdgePrepare,
     WarpStarted,
+    WarpCompleted,
     Edge {
         side: Side,
         along: u16,
@@ -977,6 +978,7 @@ async fn helper_loop(
                         side,
                         "edge warp completed"
                     );
+                    let _ = node_events.send(Event::WarpCompleted).await;
                 }
                 command = commands.recv() => {
                     match command {
@@ -1064,6 +1066,7 @@ async fn helper_loop(
                                         side,
                                         "edge warp completed"
                                     );
+                                    let _ = node_events.send(Event::WarpCompleted).await;
                                 }
                                 HelperCommand::Apply(_) => {}
                             }
@@ -1781,6 +1784,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut focus_announce = tokio::time::interval(Duration::from_secs(1));
     let mut edge_suppressed_until: Option<Instant> = None;
     let mut last_warp: Option<(Instant, String)> = None;
+    let mut warp_pending = false;
     let mut focus_guard_until: Option<Instant> = None;
     let mut focus_hotkey = FocusHotkey::default();
     // Safe boot state: no capture and no forwarding until the user explicitly
@@ -1819,6 +1823,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         // a capture transition is in flight. Suppress from
                         // immediately before the cursor is placed on the
                         // target edge, not only from the focus packet.
+                        if focus == local {
+                            edge_suppressed_until =
+                                Some(Instant::now() + Duration::from_millis(250));
+                        }
+                    }
+                    Event::WarpCompleted => {
+                        warp_pending = false;
                         if focus == local {
                             edge_suppressed_until =
                                 Some(Instant::now() + Duration::from_millis(250));
@@ -2443,6 +2454,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         tracing::info!(peer=%hex(&peer.0), "mesh disconnected");
                         connected.remove(&peer);
                         last_input.remove(&peer);
+                        warp_pending = false;
                         refresh_network_status(
                             &status,
                             &network_state,
@@ -2491,11 +2503,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         {
                             continue;
                         }
-                        let last = last_input.entry(peer).or_insert((epoch, 0));
-                        if last.0 == epoch && seq <= last.1 as u64 {
+                        // UDP has its own replay window and relative motion is
+                        // additive; the strict TCP sequence ordering below
+                        // must not discard an out-of-order UDP frame. Doing so
+                        // drops real relative displacement.
+                        if warp_pending {
                             continue;
                         }
-                        *last = (epoch, seq as u32);
                         send_helper(
                             &helper,
                             HelperCommand::Apply(InputBatch {
@@ -2531,6 +2545,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     || focus != local
                                     || epoch != generation as u32
                                     || events.len() > 512
+                                {
+                                    continue;
+                                }
+                                if warp_pending
+                                    && events.iter().all(|event| event.kind == 0 || event.kind == 2)
                                 {
                                     continue;
                                 }
@@ -2609,6 +2628,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                     let owner_changed = focus != owner;
                                     focus = owner;
+                                    if focus != local || side.is_none() {
+                                        warp_pending = false;
+                                    }
                                     if owner_changed {
                                         send_helper(&helper, HelperCommand::ReleaseAll).await;
                                         focus_guard_until =
@@ -2644,6 +2666,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                                 },
                                             );
                                             if !duplicate_warp {
+                                                warp_pending = true;
                                                 send_helper(
                                                     &helper,
                                                     HelperCommand::Warp {
