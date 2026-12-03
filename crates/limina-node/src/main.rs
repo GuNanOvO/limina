@@ -953,8 +953,10 @@ async fn helper_loop(
         apply_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pending_apply: Vec<InputEvent> = Vec::new();
         loop {
+            // Fair selection: a continuous local capture stream must not
+            // starve release/grab/warp commands. Warp still has a dedicated
+            // channel and is never mixed into the apply queue.
             tokio::select! {
-                biased;
                 command = warps.recv() => {
                     let Some(HelperCommand::Warp { side, along }) = command else {
                         return;
@@ -975,21 +977,6 @@ async fn helper_loop(
                         side,
                         "edge warp completed"
                     );
-                }
-                event = async {
-                    match events.as_mut() {
-                        Some(events) => events.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    match event {
-                        Some(event) => {
-                            if input_tx.send(event).await.is_err() {
-                                return;
-                            }
-                        }
-                        None => break,
-                    }
                 }
                 command = commands.recv() => {
                     match command {
@@ -1152,6 +1139,24 @@ async fn helper_loop(
                     };
                     if !ok {
                         break;
+                    }
+                }
+                event = async {
+                    match events.as_mut() {
+                        Some(events) => events.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match event {
+                        Some(event) => {
+                            // Local capture must never block the control
+                            // path. If the node is temporarily behind, drop a
+                            // pointer frame rather than delaying release/warp.
+                            if input_tx.try_send(event).is_err() {
+                                tracing::debug!("local input queue full; dropping frame");
+                            }
+                        }
+                        None => break,
                     }
                 }
                 _ = apply_timer.tick(), if !pending_apply.is_empty() => {
@@ -1775,7 +1780,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut watchdog = tokio::time::interval(Duration::from_secs(5));
     let mut focus_announce = tokio::time::interval(Duration::from_secs(1));
     let mut edge_suppressed_until: Option<Instant> = None;
-    let mut handoff_guard_until: Option<Instant> = None;
     let mut last_warp: Option<(Instant, String)> = None;
     let mut focus_guard_until: Option<Instant> = None;
     let mut focus_hotkey = FocusHotkey::default();
@@ -1852,7 +1856,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         focus = target;
                         generation = next_generation(generation);
                         focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
-                        handoff_guard_until = Some(Instant::now() + Duration::from_millis(120));
                         let message = focus_message(focus, generation, Some(side), along);
                         mesh.broadcast(message).await;
                         send_helper(&helper, HelperCommand::ReleaseAll).await;
@@ -2560,17 +2563,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 // receiver; arbitrary third-party seizures are
                                 // rejected.
                                 if takeover && owner != peer && owner != local {
-                                    continue;
-                                }
-                                if handoff_guard_until
-                                    .is_some_and(|until| Instant::now() < until)
-                                    && side.is_some()
-                                {
-                                    tracing::info!(
-                                        peer = %hex(&peer.0),
-                                        owner = %hex(&owner.0),
-                                        "ignoring edge claim during local handoff guard"
-                                    );
                                     continue;
                                 }
                                 let guarded = focus_guard_until
