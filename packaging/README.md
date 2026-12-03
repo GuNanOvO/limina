@@ -40,7 +40,7 @@ Or build a Debian package and local APT repository:
 ```bash
 packaging/deb/build.sh
 packaging/deb/make-repo.sh
-sudo apt install ./dist/deb/limina_0.3.44_amd64.deb
+sudo apt install ./dist/deb/limina_0.3.45_amd64.deb
 sudo limina-setup
 ```
 
@@ -86,17 +86,16 @@ journalctl -u limina-system -f
 Reinstalling is enough; no manual `systemctl restart` is needed:
 
 ```bash
-sudo apt install ./dist/deb/limina_0.3.44_amd64.deb
+sudo apt install ./dist/deb/limina_0.3.45_amd64.deb
 ```
 
-The package restarts only services that are already active (or enabled),
-reloads the KWin edge script, and leaves a fresh/disabled installation stopped.
-It also asks the old tray/bridge processes to exit before restarting the
-daemon; the agent's SIGTERM path releases any local capture lease, so an old
-window cannot keep the keyboard/mouse grabbed. If the tray was started
-manually rather than by `limina-agent.service`, reopen it. The KWin script
-cache occasionally survives even `unloadScript`; log out and back in once if
-the edge behavior does not change.
+The package restarts only components that were running before the upgrade:
+an active daemon/helper pair, bridge, and tray are stopped, replaced, and
+started again from the new package binaries. If no Limina process was running,
+the install leaves every service stopped and does not open the GUI. Manual tray
+or bridge processes are detected as running too. The KWin edge script is
+refreshed independently. The KWin script cache occasionally survives even
+`unloadScript`; log out and back in once if the edge behavior does not change.
 
 X11 sessions use the same bridge binary; it switches to root-pointer polling
 automatically when `XDG_SESSION_TYPE=x11` (or with `--x11`).

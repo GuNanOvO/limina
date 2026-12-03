@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
-VERSION="${VERSION:-0.3.44}"
+VERSION="${VERSION:-0.3.45}"
 ARCH="${ARCH:-amd64}"
 OUT="$ROOT/dist/deb"
 STAGE="$OUT/limina_${VERSION}_${ARCH}"
@@ -72,6 +72,55 @@ systemd-tmpfiles --create /etc/tmpfiles.d/limina.conf || true
 systemctl daemon-reload >/dev/null 2>&1 || true
 udevadm control --reload-rules >/dev/null 2>&1 || true
 udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1 || true
+
+# Capture the "was running" state before stopping anything. An install when
+# Limina is idle must remain idle; an install while it is running must replace
+# every running companion with the new binary, including the GUI.
+TARGET_UID=""
+TARGET_USER=""
+TARGET_HOME=""
+TARGET_GROUP=""
+USER_ENV=""
+if [ -f /etc/limina/limina.env ]; then
+    TARGET_UID="$(sed -n 's/^LIMINA_TARGET_UID=//p' /etc/limina/limina.env | head -1)"
+    TARGET_USER="$(getent passwd "${TARGET_UID:-1000}" | cut -d: -f1)"
+    TARGET_HOME="$(getent passwd "${TARGET_UID:-1000}" | cut -d: -f6)"
+    TARGET_GROUP="$(id -gn "$TARGET_USER" 2>/dev/null || true)"
+    if [ -n "$TARGET_UID" ] && [ -S "/run/user/$TARGET_UID/bus" ]; then
+        USER_ENV="XDG_RUNTIME_DIR=/run/user/$TARGET_UID DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$TARGET_UID/bus"
+    fi
+fi
+SYSTEM_WAS_ACTIVE=0
+HELPER_WAS_ACTIVE=0
+AGENT_WAS_ACTIVE=0
+BRIDGE_WAS_ACTIVE=0
+if systemctl is-active --quiet limina-system.service 2>/dev/null; then
+    SYSTEM_WAS_ACTIVE=1
+fi
+if systemctl is-active --quiet limina-helper.service 2>/dev/null; then
+    HELPER_WAS_ACTIVE=1
+fi
+if [ -n "$TARGET_USER" ] && [ -n "$USER_ENV" ]; then
+    user_systemctl() {
+        sudo -u "$TARGET_USER" env $USER_ENV systemctl --user "$@"
+    }
+    if user_systemctl is-active --quiet limina-agent.service 2>/dev/null; then
+        AGENT_WAS_ACTIVE=1
+    fi
+    if user_systemctl is-active --quiet limina-bridge.service 2>/dev/null; then
+        BRIDGE_WAS_ACTIVE=1
+    fi
+fi
+# A manually started GUI or bridge is still Limina running; include it.
+if [ -n "$TARGET_UID" ]; then
+    if pgrep -u "$TARGET_UID" -x limina-agent >/dev/null 2>&1; then
+        AGENT_WAS_ACTIVE=1
+    fi
+    if pgrep -u "$TARGET_UID" -x limina-bridge >/dev/null 2>&1; then
+        BRIDGE_WAS_ACTIVE=1
+    fi
+fi
+
 # A package upgrade must not leave the previous GUI process holding a stale
 # control connection or a capture lease. Ask the old tray/bridge to exit
 # before restarting the daemon and helper; the agent's SIGTERM path releases
@@ -79,6 +128,11 @@ udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1 || true
 if [ -f /etc/limina/limina.env ]; then
     TARGET_UID="$(sed -n 's/^LIMINA_TARGET_UID=//p' /etc/limina/limina.env | head -1)"
     if [ -n "$TARGET_UID" ] && [ -S "/run/user/$TARGET_UID/bus" ]; then
+        # Stop the units before pkill so Restart=on-failure cannot race the
+        # upgrade by launching the old binary again.
+        if [ "$AGENT_WAS_ACTIVE" = 1 ] || [ "$BRIDGE_WAS_ACTIVE" = 1 ]; then
+            user_systemctl stop limina-agent.service limina-bridge.service >/dev/null 2>&1 || true
+        fi
         pkill -TERM -u "$TARGET_UID" -x limina-agent >/dev/null 2>&1 || true
         pkill -TERM -u "$TARGET_UID" -x limina-bridge >/dev/null 2>&1 || true
         i=0
@@ -91,17 +145,14 @@ if [ -f /etc/limina/limina.env ]; then
         pkill -KILL -u "$TARGET_UID" -x limina-bridge >/dev/null 2>&1 || true
     fi
 fi
-# Upgrade semantics: restart services that were already running, but never
-# enable/start a service that the user deliberately stopped.
-systemctl try-restart limina-helper.service >/dev/null 2>&1 || true
-systemctl try-restart limina-system.service >/dev/null 2>&1 || true
-# The 0.3.27 prerm stopped services during upgrades. Restart only units the
-# administrator had enabled; never enable or start a fresh/disabled install.
-if systemctl is-enabled --quiet limina-helper.service 2>/dev/null; then
-    systemctl start limina-helper.service >/dev/null 2>&1 || true
+# Restart only units that were active before this install. Restart, rather
+# than try-restart, so a unit that was stopped by the package upgrade is
+# started again with the new binary. Inactive units stay inactive.
+if [ "$HELPER_WAS_ACTIVE" = 1 ]; then
+    systemctl restart limina-helper.service >/dev/null 2>&1 || true
 fi
-if systemctl is-enabled --quiet limina-system.service 2>/dev/null; then
-    systemctl start limina-system.service >/dev/null 2>&1 || true
+if [ "$SYSTEM_WAS_ACTIVE" = 1 ]; then
+    systemctl restart limina-system.service >/dev/null 2>&1 || true
 fi
 if [ -f /etc/limina/limina.env ]; then
     TARGET_UID="$(sed -n 's/^LIMINA_TARGET_UID=//p' /etc/limina/limina.env | head -1)"
@@ -130,15 +181,22 @@ if [ -f /etc/limina/limina.env ]; then
             sudo -u "$TARGET_USER" env $USER_ENV qdbus6 org.kde.KWin /Scripting unloadScript limina-edge >/dev/null 2>&1 || true
             sudo -u "$TARGET_USER" env $USER_ENV qdbus6 org.kde.KWin /Scripting start >/dev/null 2>&1 || true
             sudo -u "$TARGET_USER" env $USER_ENV qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure >/dev/null 2>&1 || true
-            # Restart the headless bridge, but never reopen the GUI. Upgrading
-            # a package must not pop a window over the user's current work;
-            # the upgrade already terminates the old agent above, and the
-            # user reopens it explicitly to pick up the new version.
-            sudo -u "$TARGET_USER" env $USER_ENV systemctl --user try-restart limina-bridge.service >/dev/null 2>&1 || true
-            if sudo -u "$TARGET_USER" env $USER_ENV systemctl --user is-enabled --quiet limina-bridge.service 2>/dev/null; then
-                sudo -u "$TARGET_USER" env $USER_ENV systemctl --user start limina-bridge.service >/dev/null 2>&1 || true
-            fi
+            # User units are restarted after the system daemon below so the
+            # new bridge/agent connects to the new daemon.
+            sudo -u "$TARGET_USER" env $USER_ENV systemctl --user daemon-reload >/dev/null 2>&1 || true
         fi
+    fi
+fi
+# Start user companions only if they were running before the upgrade. The
+# explicit starts also cover units that were killed rather than stopped by
+# systemd; the binaries on disk are already the new package version.
+if [ -n "$TARGET_USER" ] && [ -n "$USER_ENV" ]; then
+    user_systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ "$BRIDGE_WAS_ACTIVE" = 1 ]; then
+        user_systemctl start limina-bridge.service >/dev/null 2>&1 || true
+    fi
+    if [ "$AGENT_WAS_ACTIVE" = 1 ]; then
+        user_systemctl start limina-agent.service >/dev/null 2>&1 || true
     fi
 fi
 if [ -f /etc/limina/limina.env ] && grep -q -- '--role' /etc/limina/limina.env; then
