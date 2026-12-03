@@ -79,6 +79,7 @@ struct Args {
 
 enum Event {
     EdgePrepare,
+    WarpStarted,
     Edge {
         side: Side,
         along: u16,
@@ -874,6 +875,7 @@ enum HelperCommand {
 struct HelperHandle {
     apply: mpsc::Sender<HelperCommand>,
     critical: mpsc::UnboundedSender<HelperCommand>,
+    warp: mpsc::UnboundedSender<HelperCommand>,
 }
 
 fn helper_has_no_devices(err: &io::Error) -> bool {
@@ -900,6 +902,8 @@ async fn helper_loop(
     input_tx: mpsc::Sender<InputEvent>,
     mut commands: mpsc::Receiver<HelperCommand>,
     mut critical: mpsc::UnboundedReceiver<HelperCommand>,
+    mut warps: mpsc::UnboundedReceiver<HelperCommand>,
+    node_events: mpsc::Sender<Event>,
 ) {
     let mut capture_requested = false;
     loop {
@@ -950,6 +954,28 @@ async fn helper_loop(
         let mut pending_apply: Vec<InputEvent> = Vec::new();
         loop {
             tokio::select! {
+                biased;
+                command = warps.recv() => {
+                    let Some(HelperCommand::Warp { side, along }) = command else {
+                        return;
+                    };
+                    if !apply_pending(&mut helper, &mut pending_apply).await {
+                        break;
+                    }
+                    // Suppress the entry edge before the cursor moves: the
+                    // compositor can report the edge before this task would
+                    // otherwise finish logging the warp.
+                    let _ = node_events.send(Event::WarpStarted).await;
+                    let warp_started = Instant::now();
+                    if helper_warp(&mut helper, &side, along).await.is_err() {
+                        break;
+                    }
+                    tracing::info!(
+                        elapsed_us = warp_started.elapsed().as_micros() as u64,
+                        side,
+                        "edge warp completed"
+                    );
+                }
                 event = async {
                     match events.as_mut() {
                         Some(events) => events.recv().await,
@@ -1041,6 +1067,7 @@ async fn helper_loop(
                                     return;
                                 }
                                 HelperCommand::Warp { side, along } => {
+                                    let _ = node_events.send(Event::WarpStarted).await;
                                     let warp_started = Instant::now();
                                     if helper_warp(&mut helper, &side, along).await.is_err() {
                                         break;
@@ -1216,6 +1243,11 @@ async fn send_helper(helper: &Option<HelperHandle>, command: HelperCommand) {
                         tracing::debug!("input queue full; dropping pointer batch");
                     }
                 }
+            }
+            // Warp is the handoff critical path. Keep it out of the FIFO so
+            // queued approach/prepare work cannot delay it by a second.
+            warp @ HelperCommand::Warp { .. } => {
+                let _ = helper.warp.send(warp);
             }
             command => {
                 let _ = helper.critical.send(command);
@@ -1703,14 +1735,23 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(1024);
     let (helper_tx, helper_rx) = mpsc::channel::<HelperCommand>(1024);
     let (helper_critical_tx, helper_critical_rx) = mpsc::unbounded_channel::<HelperCommand>();
+    let (helper_warp_tx, helper_warp_rx) = mpsc::unbounded_channel::<HelperCommand>();
     let helper = if args.dry_run_input {
         None
     } else if let Some(path) = args.helper_socket.clone() {
         let input_tx = input_tx.clone();
-        tokio::spawn(helper_loop(path, input_tx, helper_rx, helper_critical_rx));
+        tokio::spawn(helper_loop(
+            path,
+            input_tx,
+            helper_rx,
+            helper_critical_rx,
+            helper_warp_rx,
+            events_tx.clone(),
+        ));
         Some(HelperHandle {
             apply: helper_tx,
             critical: helper_critical_tx,
+            warp: helper_warp_tx,
         })
     } else {
         None
@@ -1767,6 +1808,16 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 tracing::info!("edge approach: preparing local devices");
                                 send_helper(&helper, HelperCommand::PrepareLocal).await;
                             }
+                        }
+                    }
+                    Event::WarpStarted => {
+                        // The warp can run later than the focus message while
+                        // a capture transition is in flight. Suppress from
+                        // immediately before the cursor is placed on the
+                        // target edge, not only from the focus packet.
+                        if focus == local {
+                            edge_suppressed_until =
+                                Some(Instant::now() + Duration::from_millis(250));
                         }
                     }
                     Event::Edge { side, along, reply } => {
