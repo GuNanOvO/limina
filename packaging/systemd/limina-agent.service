@@ -7,8 +7,8 @@ After=graphical-session.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/limina-agent
-Restart=on-failure
-RestartSec=2
+# A Wayland/winit crash must not auto-reopen the GUI in a loop.
+Restart=no
 
 [Install]
 WantedBy=graphical-session.target

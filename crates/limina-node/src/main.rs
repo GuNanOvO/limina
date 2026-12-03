@@ -1157,47 +1157,45 @@ async fn helper_loop(
 }
 
 async fn helper_warp(helper: &mut HelperClient, side: &str, along: u16) -> std::io::Result<()> {
-    // `side` is the edge crossed on the old focus node; enter the target from
-    // the opposite edge and move a few pixels inward so the target's KWin
-    // script does not immediately report the entry edge again.
-    let (code, direction, inward) = match side {
-        "right" => (0, -1_000_000, 48),
-        "left" => (0, 1_000_000, -48),
-        "top" => (1, 1_000_000, -48),
-        "bottom" => (1, -1_000_000, 48),
+    // Use an absolute pointer frame instead of a huge REL jump plus a nudge.
+    // KWin can clamp/coalesce relative motion at the outer pixel, leaving the
+    // target cursor exactly on the edge and immediately producing a return
+    // edge. ABS lands deterministically inside the target edge.
+    // Enter exactly on the boundary. The target's edge script is disarmed
+    // after its first entry report and the daemon suppresses that report, so
+    // an artificial inward jump is no longer needed. Keeping the entry exact
+    // preserves the straight-line path and pointer velocity.
+    const INWARD: i32 = 0;
+    const MAX: i32 = 32_767;
+    let along = ((along.min(1000) as i32 * MAX) / 1000).clamp(0, MAX);
+    let (x, y) = match side {
+        "right" => (INWARD, along),
+        "left" => (MAX - INWARD, along),
+        "top" => (along, MAX - INWARD),
+        "bottom" => (along, INWARD),
         _ => return Ok(()),
     };
-    let _ = along;
-    // REL axes are coalesced per SYN frame. The large jump and the inward
-    // nudge must remain two frames, but they can travel in one helper request;
-    // the injector flushes the pointer on each SYN.
-    let events = vec![
-        InputEvent {
-            kind: 2,
-            code,
-            value: direction,
-        },
-        InputEvent {
-            kind: 0,
-            code: 0,
-            value: 0,
-        },
-        InputEvent {
-            kind: 2,
-            code,
-            value: inward,
-        },
-        InputEvent {
-            kind: 0,
-            code: 0,
-            value: 0,
-        },
-    ];
     helper
         .apply(&InputBatch {
             epoch: 0,
             seq: 0,
-            events,
+            events: vec![
+                InputEvent {
+                    kind: 3,
+                    code: 0,
+                    value: x,
+                },
+                InputEvent {
+                    kind: 3,
+                    code: 1,
+                    value: y,
+                },
+                InputEvent {
+                    kind: 0,
+                    code: 0,
+                    value: 0,
+                },
+            ],
         })
         .await?;
     Ok(())
@@ -1741,6 +1739,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut watchdog = tokio::time::interval(Duration::from_secs(5));
     let mut focus_announce = tokio::time::interval(Duration::from_secs(1));
     let mut edge_suppressed_until: Option<Instant> = None;
+    let mut handoff_guard_until: Option<Instant> = None;
     let mut last_warp: Option<(Instant, String)> = None;
     let mut focus_guard_until: Option<Instant> = None;
     let mut focus_hotkey = FocusHotkey::default();
@@ -1798,9 +1797,16 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             let _ = reply.send(Reply::error("edge peer is not connected"));
                             continue;
                         }
+                        // Input already queued before the handoff belongs to
+                        // the old local cursor. Forwarding it after warp makes
+                        // the target overshoot and can immediately re-trigger
+                        // the entry edge; drop the stale frames.
+                        pending.clear();
+                        while input_rx.try_recv().is_ok() {}
                         focus = target;
                         generation = next_generation(generation);
                         focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
+                        handoff_guard_until = Some(Instant::now() + Duration::from_millis(120));
                         let message = focus_message(focus, generation, Some(side), along);
                         mesh.broadcast(message).await;
                         send_helper(&helper, HelperCommand::ReleaseAll).await;
@@ -2428,6 +2434,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         if active.as_deref() != Some(network.as_str())
                             || !connected.contains(&peer)
                             || focus != local
+                            || epoch != generation as u32
                             || events.len() > 64
                             || events
                                 .iter()
@@ -2471,7 +2478,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         match message {
                             MeshMessage::Input { source, epoch, seq, events } => {
                                 let Some(source) = parse_peer(&source) else { continue; };
-                                if source != peer || focus != local || events.len() > 512 {
+                                if source != peer
+                                    || focus != local
+                                    || epoch != generation as u32
+                                    || events.len() > 512
+                                {
                                     continue;
                                 }
                                 let last = last_input.entry(source).or_insert((epoch, 0));
@@ -2503,6 +2514,17 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 // receiver; arbitrary third-party seizures are
                                 // rejected.
                                 if takeover && owner != peer && owner != local {
+                                    continue;
+                                }
+                                if handoff_guard_until
+                                    .is_some_and(|until| Instant::now() < until)
+                                    && side.is_some()
+                                {
+                                    tracing::info!(
+                                        peer = %hex(&peer.0),
+                                        owner = %hex(&owner.0),
+                                        "ignoring edge claim during local handoff guard"
+                                    );
                                     continue;
                                 }
                                 let guarded = focus_guard_until
@@ -2573,12 +2595,12 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                                 |(at, previous)| {
                                                     *previous == side
                                                         && at.elapsed()
-                                                            < Duration::from_millis(250)
+                                                            < Duration::from_millis(120)
                                                 },
                                             );
                                             if !duplicate_warp {
                                                 edge_suppressed_until =
-                                                    Some(Instant::now() + Duration::from_millis(250));
+                                                    Some(Instant::now() + Duration::from_millis(120));
                                                 send_helper(
                                                     &helper,
                                                     HelperCommand::Warp {

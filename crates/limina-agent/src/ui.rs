@@ -14,6 +14,7 @@ const MUTED: egui::Color32 = egui::Color32::from_rgb(92, 88, 88);
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(199, 90, 107);
 const ACCENT_DARK: egui::Color32 = egui::Color32::from_rgb(166, 66, 82);
 const ERROR: egui::Color32 = egui::Color32::from_rgb(157, 38, 44);
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn semibold_family() -> egui::FontFamily {
     egui::FontFamily::Name(std::sync::Arc::from("inter-semibold"))
@@ -227,6 +228,13 @@ impl AgentApp {
         if response.drag_started() {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
+        ui.painter().text(
+            egui::pos2(rect.right() - 118.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            format!("v{VERSION}"),
+            egui::FontId::new(9.0, semibold_family()),
+            MUTED,
+        );
         let button = 32.0;
         let close_rect = egui::Rect::from_min_size(
             egui::pos2(rect.right() - button, rect.top() + 2.0),
@@ -1176,6 +1184,8 @@ impl AgentApp {
                 11.0,
             ));
         }
+        ui.add_space(10.0);
+        ui.label(muted(format!("Limina v{VERSION}"), 10.0));
     }
 
     fn pairing_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {

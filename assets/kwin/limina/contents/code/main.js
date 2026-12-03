@@ -14,6 +14,8 @@ const EDGE_REPEAT_MS = 40;
 const APPROACH_REPEAT_MS = 100;
 
 let lastEdgeAt = 0;
+let lastEdgeSide = "";
+let edgeArmed = true;
 let lastApproachAt = 0;
 let lastApproachSide = "";
 let lastScreen = null;
@@ -118,6 +120,8 @@ function onCursorChanged() {
     if (now - lastEdgeAt < EDGE_REPEAT_MS) {
         return;
     }
+    edgeArmed = false;
+    lastEdgeSide = side;
     lastEdgeAt = now;
     const g = screen.geometry;
     callDBus(
