@@ -11,10 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use evdev::uinput::VirtualDevice;
-use evdev::{
-    AbsInfo, AbsoluteAxisCode, AttributeSet, Device, InputEvent as EvdevEvent, KeyCode, PropType,
-    RelativeAxisCode, UinputAbsSetup,
-};
+use evdev::{AttributeSet, Device, InputEvent as EvdevEvent, KeyCode, RelativeAxisCode};
 use limina_proto::InputEvent as WireEvent;
 
 pub const EV_SYN: u16 = 0;
@@ -493,11 +490,9 @@ pub fn is_blocked_key(event: &WireEvent, held: &HeldInput) -> bool {
 pub struct Injector {
     keyboard: VirtualDevice,
     pointer: VirtualDevice,
-    warp: VirtualDevice,
     held: HeldInput,
     keyboard_scratch: Vec<EvdevEvent>,
     pointer_scratch: Vec<EvdevEvent>,
-    warp_scratch: Vec<EvdevEvent>,
 }
 
 impl Injector {
@@ -505,11 +500,9 @@ impl Injector {
         Ok(Self {
             keyboard: build_keyboard()?,
             pointer: build_pointer()?,
-            warp: build_warp_pointer()?,
             held: HeldInput::default(),
             keyboard_scratch: Vec::with_capacity(32),
             pointer_scratch: Vec::with_capacity(32),
-            warp_scratch: Vec::with_capacity(8),
         })
     }
 
@@ -530,14 +523,13 @@ impl Injector {
         }
         let mut keyboard = std::mem::take(&mut self.keyboard_scratch);
         let mut pointer = std::mem::take(&mut self.pointer_scratch);
-        let mut warp = std::mem::take(&mut self.warp_scratch);
         for event in events {
             if is_blocked_key(event, &self.held) {
                 continue;
             }
             match event.kind {
                 EV_KEY if is_button(event.code) => pointer.push(from_wire(event)),
-                EV_KEY | EV_REL | EV_ABS => keyboard_or_pointer(event, &mut keyboard, &mut pointer),
+                EV_KEY | EV_REL => keyboard_or_pointer(event, &mut keyboard, &mut pointer),
                 EV_SYN => {
                     flush(&mut self.keyboard, &mut keyboard)?;
                     flush(&mut self.pointer, &mut pointer)?;
@@ -546,11 +538,9 @@ impl Injector {
             }
         }
         let result = flush(&mut self.keyboard, &mut keyboard)
-            .and_then(|()| flush(&mut self.pointer, &mut pointer))
-            .and_then(|()| flush(&mut self.warp, &mut warp));
+            .and_then(|()| flush(&mut self.pointer, &mut pointer));
         self.keyboard_scratch = keyboard;
         self.pointer_scratch = pointer;
-        self.warp_scratch = warp;
         result
     }
 
@@ -604,26 +594,6 @@ fn build_pointer() -> io::Result<VirtualDevice> {
         .name("Limina virtual pointer")
         .with_keys(&keys)?
         .with_relative_axes(&axes)?
-        .build()
-}
-
-fn build_warp_pointer() -> io::Result<VirtualDevice> {
-    let abs_x = UinputAbsSetup::new(AbsoluteAxisCode::ABS_X, AbsInfo::new(0, 0, 32_767, 0, 0, 0));
-    let abs_y = UinputAbsSetup::new(AbsoluteAxisCode::ABS_Y, AbsInfo::new(0, 0, 32_767, 0, 0, 0));
-    // A bare ABS device can be classified as a tablet by libinput/KWin and
-    // ignored for cursor movement. Advertise pointer properties and normal
-    // pointer buttons so the compositor treats this as an absolute pointer.
-    let keys: AttributeSet<KeyCode> = [BTN_FIRST, BTN_FIRST + 1, BTN_FIRST + 2]
-        .into_iter()
-        .map(KeyCode::new)
-        .collect();
-    let props: AttributeSet<PropType> = [PropType::POINTER].into_iter().collect();
-    VirtualDevice::builder()?
-        .name("Limina virtual warp")
-        .with_keys(&keys)?
-        .with_properties(&props)?
-        .with_absolute_axis(&abs_x)?
-        .with_absolute_axis(&abs_y)?
         .build()
 }
 

@@ -1156,23 +1156,18 @@ async fn helper_loop(
     }
 }
 
-async fn helper_warp(helper: &mut HelperClient, side: &str, along: u16) -> std::io::Result<()> {
-    // Use an absolute pointer frame instead of a huge REL jump plus a nudge.
-    // KWin can clamp/coalesce relative motion at the outer pixel, leaving the
-    // target cursor exactly on the edge and immediately producing a return
-    // edge. ABS lands deterministically inside the target edge.
-    // Enter exactly on the boundary. The target's edge script is disarmed
-    // after its first entry report and the daemon suppresses that report, so
-    // an artificial inward jump is no longer needed. Keeping the entry exact
-    // preserves the straight-line path and pointer velocity.
-    const INWARD: i32 = 0;
-    const MAX: i32 = 32_767;
-    let along = ((along.min(1000) as i32 * MAX) / 1000).clamp(0, MAX);
+async fn helper_warp(helper: &mut HelperClient, side: &str, _along: u16) -> std::io::Result<()> {
+    // The dedicated absolute uinput device is ignored by KWin even with
+    // pointer properties. Use the proven relative pointer instead: a jump
+    // larger than any screen clamps the cursor to the requested outer edge.
+    // The target edge script is disarmed on entry and the daemon suppresses
+    // the queued entry report, so no inward nudge is needed.
+    const JUMP: i32 = 32_767;
     let (x, y) = match side {
-        "right" => (INWARD, along),
-        "left" => (MAX - INWARD, along),
-        "top" => (along, MAX - INWARD),
-        "bottom" => (along, INWARD),
+        "right" => (-JUMP, 0),
+        "left" => (JUMP, 0),
+        "top" => (0, JUMP),
+        "bottom" => (0, -JUMP),
         _ => return Ok(()),
     };
     helper
@@ -1181,12 +1176,12 @@ async fn helper_warp(helper: &mut HelperClient, side: &str, along: u16) -> std::
             seq: 0,
             events: vec![
                 InputEvent {
-                    kind: 3,
+                    kind: 2,
                     code: 0,
                     value: x,
                 },
                 InputEvent {
-                    kind: 3,
+                    kind: 2,
                     code: 1,
                     value: y,
                 },
@@ -2591,6 +2586,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                             // the compositor catches up; a 40ms
                                             // guard is too short under load and
                                             // causes a ping-pong crossing.
+                                            // The entry edge can arrive after the
+                                            // warp. Suppress it even when the
+                                            // warp itself is de-duplicated;
+                                            // otherwise a queued target edge
+                                            // immediately bounces focus back.
+                                            edge_suppressed_until =
+                                                Some(Instant::now() + Duration::from_millis(250));
                                             let duplicate_warp = last_warp.as_ref().is_some_and(
                                                 |(at, previous)| {
                                                     *previous == side
@@ -2599,8 +2601,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                                 },
                                             );
                                             if !duplicate_warp {
-                                                edge_suppressed_until =
-                                                    Some(Instant::now() + Duration::from_millis(120));
                                                 send_helper(
                                                     &helper,
                                                     HelperCommand::Warp {

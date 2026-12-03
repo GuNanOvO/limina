@@ -1817,6 +1817,11 @@ impl eframe::App for AgentApp {
         }
         if self.quitting || busy {
             ctx.request_repaint_after(Duration::from_millis(100));
+        } else {
+            // The focus-map dot and node pulse are time-driven. Without a
+            // repaint request they only advance on the 900ms status poll,
+            // which looks like stutter while input is on the other node.
+            ctx.request_repaint_after(Duration::from_millis(33));
         }
     }
 }

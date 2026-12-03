@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
-VERSION="${VERSION:-0.3.43}"
+VERSION="${VERSION:-0.3.44}"
 ARCH="${ARCH:-amd64}"
 OUT="$ROOT/dist/deb"
 STAGE="$OUT/limina_${VERSION}_${ARCH}"
@@ -130,13 +130,13 @@ if [ -f /etc/limina/limina.env ]; then
             sudo -u "$TARGET_USER" env $USER_ENV qdbus6 org.kde.KWin /Scripting unloadScript limina-edge >/dev/null 2>&1 || true
             sudo -u "$TARGET_USER" env $USER_ENV qdbus6 org.kde.KWin /Scripting start >/dev/null 2>&1 || true
             sudo -u "$TARGET_USER" env $USER_ENV qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure >/dev/null 2>&1 || true
-            # Restart already-running user services; inactive ones stay off.
-            sudo -u "$TARGET_USER" env $USER_ENV systemctl --user try-restart limina-bridge.service limina-agent.service >/dev/null 2>&1 || true
+            # Restart the headless bridge, but never reopen the GUI. Upgrading
+            # a package must not pop a window over the user's current work;
+            # the upgrade already terminates the old agent above, and the
+            # user reopens it explicitly to pick up the new version.
+            sudo -u "$TARGET_USER" env $USER_ENV systemctl --user try-restart limina-bridge.service >/dev/null 2>&1 || true
             if sudo -u "$TARGET_USER" env $USER_ENV systemctl --user is-enabled --quiet limina-bridge.service 2>/dev/null; then
                 sudo -u "$TARGET_USER" env $USER_ENV systemctl --user start limina-bridge.service >/dev/null 2>&1 || true
-            fi
-            if sudo -u "$TARGET_USER" env $USER_ENV systemctl --user is-enabled --quiet limina-agent.service 2>/dev/null; then
-                sudo -u "$TARGET_USER" env $USER_ENV systemctl --user start limina-agent.service >/dev/null 2>&1 || true
             fi
         fi
     fi
