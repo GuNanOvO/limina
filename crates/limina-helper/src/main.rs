@@ -6,6 +6,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use limina_helper::{Request, WireMessage};
@@ -248,6 +249,9 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
     let mut injector: Option<Injector> = None;
     let mut prepared: Option<PreparedCapture> = None;
     let mut capture: Option<Capture> = None;
+    // Input-less targets would otherwise rescan every /dev/input/event* on
+    // every Approach (up to 10 Hz), blocking injection and warp.
+    let mut no_input_until: Option<Instant> = None;
     let mut capture_events: Option<mpsc::Receiver<InputEvent>> = None;
     let mut monitor: Option<LocalMonitor> = None;
     let mut local_activity: Option<mpsc::Receiver<()>> = None;
@@ -277,7 +281,11 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                         }
                         if prepared.is_none() {
                             if let Ok(devices) = discover() {
-                                if !devices.is_empty() {
+                                if devices.is_empty() {
+                                    no_input_until =
+                                        Some(Instant::now() + Duration::from_secs(5));
+                                } else {
+                                    no_input_until = None;
                                     prepared = Capture::prepare(&devices).ok();
                                 }
                             }
@@ -293,25 +301,42 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                             reply(&out_tx, true, "already prepared").await;
                             continue;
                         }
+                        if no_input_until.is_some_and(|until| Instant::now() < until) {
+                            reply(&out_tx, false, "no keyboard or pointer found").await;
+                            continue;
+                        }
                         match discover() {
                             Ok(devices) if devices.is_empty() => {
+                                no_input_until =
+                                    Some(Instant::now() + Duration::from_secs(5));
                                 reply(&out_tx, false, "no keyboard or pointer found").await;
                             }
-                            Ok(devices) => match Capture::prepare(&devices) {
-                                Ok(new_prepared) => {
-                                    prepared = Some(new_prepared);
-                                    reply(&out_tx, true, "prepared").await;
+                            Ok(devices) => {
+                                no_input_until = None;
+                                match Capture::prepare(&devices) {
+                                    Ok(new_prepared) => {
+                                        prepared = Some(new_prepared);
+                                        reply(&out_tx, true, "prepared").await;
+                                    }
+                                    Err(err) => {
+                                        reply(&out_tx, false, format!("prepare failed: {err}"))
+                                            .await;
+                                    }
                                 }
-                                Err(err) => {
-                                    reply(&out_tx, false, format!("prepare failed: {err}")).await;
-                                }
-                            },
+                            }
                             Err(err) => {
                                 reply(&out_tx, false, format!("discover failed: {err}")).await;
                             }
                         }
                     }
                     Request::Grab => {
+                        if capture.is_none()
+                            && prepared.is_none()
+                            && no_input_until.is_some_and(|until| Instant::now() < until)
+                        {
+                            reply(&out_tx, false, "no keyboard or pointer found").await;
+                            continue;
+                        }
                         if let Some(mut old) = capture.take() {
                             old.stop_and_drain().await;
                         }
@@ -324,6 +349,8 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                                     tracing::warn!(%err, "prepared capture failed; re-discovering");
                                     match discover() {
                                         Ok(devices) if devices.is_empty() => {
+                                            no_input_until =
+                                                Some(Instant::now() + Duration::from_secs(5));
                                             reply(&out_tx, false, "no keyboard or pointer found")
                                                 .await;
                                             continue;
@@ -344,6 +371,8 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                         } else {
                             match discover() {
                                 Ok(devices) if devices.is_empty() => {
+                                    no_input_until =
+                                        Some(Instant::now() + Duration::from_secs(5));
                                     reply(&out_tx, false, "no keyboard or pointer found").await;
                                     continue;
                                 }
@@ -356,6 +385,7 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                         };
                         match result {
                             Ok(mut new_capture) => {
+                                no_input_until = None;
                                 capture_events = new_capture.take_events();
                                 capture = Some(new_capture);
                                 reply(&out_tx, true, "grabbed").await;
@@ -422,6 +452,24 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                         match result {
                             Ok(()) => reply(&out_tx, true, "applied").await,
                             Err(err) => reply(&out_tx, false, format!("apply failed: {err}")).await,
+                        }
+                    }
+                    Request::ApplyFast { batch } => {
+                        if injector.is_none() {
+                            match Injector::new() {
+                                Ok(new_injector) => injector = Some(new_injector),
+                                Err(err) => {
+                                    tracing::warn!(%err, "uinput initialization failed");
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Err(err) = injector
+                            .as_mut()
+                            .expect("injector initialized")
+                            .apply(&batch.events)
+                        {
+                            tracing::warn!(%err, "fast input apply failed");
                         }
                     }
                     Request::Shutdown => {

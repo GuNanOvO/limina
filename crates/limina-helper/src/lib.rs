@@ -23,6 +23,7 @@ pub enum Request {
     MonitorStop,
     Release,
     Apply { batch: InputBatch },
+    ApplyFast { batch: InputBatch },
     ReleaseAll,
     Shutdown,
 }
@@ -154,6 +155,18 @@ impl HelperClient {
         })
         .await
         .map(|_| ())
+    }
+
+    /// Queue an input batch without waiting for a helper reply. The reply
+    /// round-trip is on the hot path and used to stall release/warp commands.
+    pub async fn apply_fast(&mut self, batch: &InputBatch) -> io::Result<()> {
+        let mut line = serde_json::to_vec(&Request::ApplyFast {
+            batch: batch.clone(),
+        })
+        .map_err(io::Error::other)?;
+        line.push(b'\n');
+        self.writer.write_all(&line).await?;
+        self.writer.flush().await
     }
 
     pub async fn release_all(&mut self) -> io::Result<()> {

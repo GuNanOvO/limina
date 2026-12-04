@@ -889,7 +889,7 @@ async fn apply_pending(helper: &mut HelperClient, pending: &mut Vec<InputEvent>)
     }
     let events = std::mem::take(pending);
     helper
-        .apply(&InputBatch {
+        .apply_fast(&InputBatch {
             epoch: 0,
             seq: 0,
             events,
@@ -1785,6 +1785,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut edge_suppressed_until: Option<Instant> = None;
     let mut last_warp: Option<(Instant, String)> = None;
     let mut warp_pending = false;
+    let mut deferred_pointer: Vec<InputEvent> = Vec::new();
     let mut focus_guard_until: Option<Instant> = None;
     let mut focus_hotkey = FocusHotkey::default();
     // Safe boot state: no capture and no forwarding until the user explicitly
@@ -1825,14 +1826,26 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         // target edge, not only from the focus packet.
                         if focus == local {
                             edge_suppressed_until =
-                                Some(Instant::now() + Duration::from_millis(250));
+                                Some(Instant::now() + Duration::from_millis(120));
                         }
                     }
                     Event::WarpCompleted => {
                         warp_pending = false;
                         if focus == local {
                             edge_suppressed_until =
-                                Some(Instant::now() + Duration::from_millis(250));
+                                Some(Instant::now() + Duration::from_millis(120));
+                        }
+                        if !deferred_pointer.is_empty() {
+                            let events = std::mem::take(&mut deferred_pointer);
+                            send_helper(
+                                &helper,
+                                HelperCommand::Apply(InputBatch {
+                                    epoch: generation as u32,
+                                    seq: 0,
+                                    events,
+                                }),
+                            )
+                            .await;
                         }
                     }
                     Event::Edge { side, along, reply } => {
@@ -2310,7 +2323,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         if let Ok(mut status) = status.lock() {
                             status.enabled = true;
                         }
-                        send_helper(&helper, HelperCommand::GrabLocal).await;
                         let _ = reply.send(Reply::ok("capture resumed", None));
                     }
                     Event::Shutdown { reply } => {
@@ -2455,6 +2467,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         connected.remove(&peer);
                         last_input.remove(&peer);
                         warp_pending = false;
+                        deferred_pointer.clear();
                         refresh_network_status(
                             &status,
                             &network_state,
@@ -2508,6 +2521,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         // must not discard an out-of-order UDP frame. Doing so
                         // drops real relative displacement.
                         if warp_pending {
+                            if deferred_pointer.len() < 2048 {
+                                deferred_pointer.extend(events);
+                            }
                             continue;
                         }
                         send_helper(
@@ -2551,6 +2567,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 if warp_pending
                                     && events.iter().all(|event| event.kind == 0 || event.kind == 2)
                                 {
+                                    if deferred_pointer.len() < 2048 {
+                                        deferred_pointer.extend(events);
+                                    }
                                     continue;
                                 }
                                 let last = last_input.entry(source).or_insert((epoch, 0));
@@ -2630,6 +2649,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     focus = owner;
                                     if focus != local || side.is_none() {
                                         warp_pending = false;
+                                        deferred_pointer.clear();
                                     }
                                     if owner_changed {
                                         send_helper(&helper, HelperCommand::ReleaseAll).await;
@@ -2657,7 +2677,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                             // otherwise a queued target edge
                                             // immediately bounces focus back.
                                             edge_suppressed_until =
-                                                Some(Instant::now() + Duration::from_millis(250));
+                                                Some(Instant::now() + Duration::from_millis(120));
                                             let duplicate_warp = last_warp.as_ref().is_some_and(
                                                 |(at, previous)| {
                                                     *previous == side
@@ -2667,6 +2687,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                             );
                                             if !duplicate_warp {
                                                 warp_pending = true;
+                                                deferred_pointer.clear();
                                                 send_helper(
                                                     &helper,
                                                     HelperCommand::Warp {
