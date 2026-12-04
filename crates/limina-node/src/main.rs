@@ -2521,9 +2521,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         // must not discard an out-of-order UDP frame. Doing so
                         // drops real relative displacement.
                         if warp_pending {
-                            if deferred_pointer.len() < 2048 {
-                                deferred_pointer.extend(events);
-                            }
+                            let room = 2048usize.saturating_sub(deferred_pointer.len());
+                            deferred_pointer.extend(events.into_iter().take(room));
                             continue;
                         }
                         send_helper(
@@ -2567,9 +2566,8 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 if warp_pending
                                     && events.iter().all(|event| event.kind == 0 || event.kind == 2)
                                 {
-                                    if deferred_pointer.len() < 2048 {
-                                        deferred_pointer.extend(events);
-                                    }
+                                    let room = 2048usize.saturating_sub(deferred_pointer.len());
+                                    deferred_pointer.extend(events.into_iter().take(room));
                                     continue;
                                 }
                                 let last = last_input.entry(source).or_insert((epoch, 0));
@@ -2642,7 +2640,16 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     owner_before_focus: owner != focus && owner.0 < focus.0,
                                 });
                                 if adopt {
-                                    if incoming > generation {
+                                    // For an edge handoff or a claim from the
+                                    // current owner, the peer's generation is
+                                    // authoritative even if local logical-clock
+                                    // skew made it numerically smaller. Without
+                                    // this, the target drops every pointer UDP
+                                    // packet until the 1s focus announcement.
+                                    if incoming > generation
+                                        || direct_edge_claim
+                                        || from_current_owner
+                                    {
                                         generation = incoming;
                                     }
                                     let owner_changed = focus != owner;

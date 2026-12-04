@@ -393,7 +393,10 @@ async fn cursor_visibility_loop(
                 }
             }
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Focus handoffs must unhide the target cursor well before a user
+        // perceives the pointer as stuck. 500ms polling was visible as a
+        // one-second freeze after crossing.
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
