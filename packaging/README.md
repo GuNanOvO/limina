@@ -40,7 +40,7 @@ Or build a Debian package and local APT repository:
 ```bash
 packaging/deb/build.sh
 packaging/deb/make-repo.sh
-sudo apt install ./dist/deb/limina_0.3.52_amd64.deb
+sudo apt install ./dist/deb/limina_0.3.53_amd64.deb
 sudo limina-setup
 ```
 
@@ -86,7 +86,7 @@ journalctl -u limina-system -f
 Reinstalling is enough; no manual `systemctl restart` is needed:
 
 ```bash
-sudo apt install ./dist/deb/limina_0.3.52_amd64.deb
+sudo apt install ./dist/deb/limina_0.3.53_amd64.deb
 ```
 
 The package restarts only components that were running before the upgrade:

@@ -11,7 +11,7 @@ const INTERFACE = "org.limina.Bridge";
 const EDGE_TOLERANCE = 1;
 const EDGE_APPROACH = 8;
 const EDGE_REPEAT_MS = 40;
-const APPROACH_REPEAT_MS = 100;
+const APPROACH_REPEAT_MS = 250;
 
 let lastEdgeAt = 0;
 let lastEdgeSide = "";

@@ -1817,14 +1817,10 @@ impl eframe::App for AgentApp {
         }
         if self.quitting || busy {
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else if ctx.input(|input| input.focused && input.pointer.has_pointer()) {
-            // Animate only while the pointer is actually over this window.
-            // A focused-but-background window must not hold a software-GL
-            // core just to animate a decorative focus map.
-            ctx.request_repaint_after(Duration::from_millis(33));
         } else {
-            // A background window must not burn a software-GL core at 30fps;
-            // the normal status poll is enough until it regains focus.
+            // The focus map is informational, not worth a continuous
+            // software-GL repaint. It updates with the 900ms status poll and
+            // with real input events.
             ctx.request_repaint_after(Duration::from_millis(900));
         }
     }

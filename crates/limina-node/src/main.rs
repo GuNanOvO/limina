@@ -2618,8 +2618,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 let direct_edge_claim = owner == local
                                     && side.is_some()
                                     && (focus == local || peer == focus);
-                                let stale_owner_claim =
-                                    focus == local && owner != local && !takeover;
+                                // A newer remote claim must be able to break a
+                                // split where both nodes believe they hold
+                                // focus; only an older/equal claim is stale.
+                                let stale_owner_claim = focus == local
+                                    && owner != local
+                                    && !takeover
+                                    && incoming < generation;
                                 // A handoff from the peer that currently owns
                                 // focus is authoritative even when clock skew
                                 // makes its generation look older. Without
