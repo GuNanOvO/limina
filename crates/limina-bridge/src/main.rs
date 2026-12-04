@@ -246,7 +246,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn read_status(socket: &PathBuf) -> Option<Status> {
-    tokio::time::timeout(Duration::from_millis(800), async {
+    tokio::time::timeout(Duration::from_millis(100), async {
         let mut stream = UnixStream::connect(socket).await.ok()?;
         stream.write_all(b"{\"cmd\":\"status\"}\n").await.ok()?;
         let mut line = String::new();

@@ -1781,7 +1781,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut pending: Vec<InputEvent> = Vec::new();
     let mut last_input: HashMap<PeerId, (u32, u32)> = HashMap::new();
     let mut watchdog = tokio::time::interval(Duration::from_secs(5));
-    let mut focus_announce = tokio::time::interval(Duration::from_secs(1));
+    let mut focus_announce = tokio::time::interval(Duration::from_millis(200));
     let mut edge_suppressed_until: Option<Instant> = None;
     let mut last_warp: Option<(Instant, String)> = None;
     let mut warp_pending = false;
@@ -2651,12 +2651,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     // skew made it numerically smaller. Without
                                     // this, the target drops every pointer UDP
                                     // packet until the 1s focus announcement.
-                                    if incoming > generation
-                                        || direct_edge_claim
-                                        || from_current_owner
-                                    {
-                                        generation = incoming;
-                                    }
+                                    // A successfully adopted claim defines the
+                                    // epoch the peers will use for pointer UDP.
+                                    // Align unconditionally, even if the peer's
+                                    // logical clock is numerically behind.
+                                    generation = incoming;
                                     let owner_changed = focus != owner;
                                     focus = owner;
                                     if focus != local || side.is_none() {
