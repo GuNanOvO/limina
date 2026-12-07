@@ -1413,17 +1413,18 @@ fn workspace_extent(layout: &Arc<Mutex<Layout>>) -> (u16, u16) {
 }
 
 fn warp_entry_position(side: &str, along: u16, width: u16, height: u16) -> Option<(i32, i32)> {
-    let w = i32::from(width.max(5));
-    let h = i32::from(height.max(5));
-    let along = i32::from(along);
-    // Keep two logical pixels of inset on both axes. Without it a corner
-    // crossing lands exactly on the perpendicular edge, where KWin's
-    // left/right-first precedence reports the wrong side.
+    const INSET: i32 = 8;
+    let w = i32::from(width.max(2 * INSET as u16 + 1));
+    let h = i32::from(height.max(2 * INSET as u16 + 1));
+    let along = i32::from(along.min(1000));
+    let position = |extent: i32| (along * extent / 1000).clamp(INSET, extent - INSET - 1);
+    // Eight logical pixels stay clear of KWin's 1px edge trigger zone after
+    // the 0..32767 rounding, and leave room at corners.
     Some(match side {
-        "right" => (2, along.clamp(2, h - 3)),
-        "left" => (w - 3, along.clamp(2, h - 3)),
-        "top" => (along.clamp(2, w - 3), h - 3),
-        "bottom" => (along.clamp(2, w - 3), 2),
+        "right" => (INSET, position(h)),
+        "left" => (w - INSET - 1, position(h)),
+        "top" => (position(w), h - INSET - 1),
+        "bottom" => (position(w), INSET),
         _ => return None,
     })
 }
@@ -1431,9 +1432,20 @@ fn warp_entry_position(side: &str, along: u16, width: u16, height: u16) -> Optio
 fn absolute_warp_position(side: &str, along: u16, width: u16, height: u16) -> Option<(i32, i32)> {
     const MAX: i32 = 32_767;
     let (x, y) = warp_entry_position(side, along, width, height)?;
-    let w = i32::from(width.max(5) - 1);
-    let h = i32::from(height.max(5) - 1);
+    let w = i32::from(width.max(17) - 1);
+    let h = i32::from(height.max(17) - 1);
     Some(((x * MAX / w).clamp(0, MAX), (y * MAX / h).clamp(0, MAX)))
+}
+
+fn relative_warp_slam(side: &str) -> Option<(i32, i32)> {
+    Some(match side {
+        "right" => (-32_767, 0),
+        "left" => (32_767, 0),
+        // The side is the source edge; the target entry is opposite.
+        "top" => (0, 32_767),
+        "bottom" => (0, -32_767),
+        _ => return None,
+    })
 }
 
 async fn helper_warp(
@@ -1473,12 +1485,8 @@ async fn helper_warp(
         // Last-resort fallback: the relative pointer is always available, so
         // slam it into the requested target edge. This loses the along-edge
         // position but keeps the handoff usable without an ABS device.
-        let (dx, dy) = match side {
-            "right" => (-32_767, 0),
-            "left" => (32_767, 0),
-            "top" => (0, -32_767),
-            "bottom" => (0, 32_767),
-            _ => return Ok(()),
+        let Some((dx, dy)) = relative_warp_slam(side) else {
+            return Ok(());
         };
         helper
             .apply(&InputBatch {
@@ -1714,18 +1722,24 @@ async fn handle_control(
             }
             Command::ReportOutputs { outputs } => {
                 let mut graph = layout.lock().expect("layout mutex");
-                let edges = remap_output_edges(&outputs, graph.edges());
-                match graph.set(outputs, edges) {
-                    Ok(()) => {
-                        let announcement = graph.announcement();
-                        let _ = persist_layout(&layout_path, &announcement);
-                        if let Ok(mut status) = status.lock() {
-                            status.layout_revision = Some(announcement.revision);
-                            status.layout = Some(announcement);
+                if graph.outputs() == outputs.as_slice() {
+                    // KWin can re-report identical geometry on cursor movement.
+                    // Do not bump the revision or synchronously rewrite disk.
+                    Reply::ok("outputs unchanged", None)
+                } else {
+                    let edges = remap_output_edges(&outputs, graph.edges());
+                    match graph.set(outputs, edges) {
+                        Ok(()) => {
+                            let announcement = graph.announcement();
+                            let _ = persist_layout(&layout_path, &announcement);
+                            if let Ok(mut status) = status.lock() {
+                                status.layout_revision = Some(announcement.revision);
+                                status.layout = Some(announcement);
+                            }
+                            Reply::ok("outputs updated", None)
                         }
-                        Reply::ok("outputs updated", None)
+                        Err(err) => Reply::error(format!("outputs rejected: {err:?}")),
                     }
-                    Err(err) => Reply::error(format!("outputs rejected: {err:?}")),
                 }
             }
             Command::Layout { announce } => {
@@ -3695,27 +3709,51 @@ mod pointer_coalesce_tests {
 
 #[cfg(test)]
 mod warp_tests {
-    use super::absolute_warp_position;
+    use super::{absolute_warp_position, relative_warp_slam, warp_entry_position};
 
     #[test]
-    fn entry_edge_is_two_pixels_inward() {
+    fn entry_edge_stays_clear_of_trigger_zone() {
         assert_eq!(
             absolute_warp_position("right", 0, 1920, 1080),
-            Some((34, 60))
+            Some((136, 242))
         );
         assert_eq!(
             absolute_warp_position("left", 500, 1920, 1080),
-            Some((32_732, 15_183))
+            Some((32_630, 16_398))
         );
         assert_eq!(
             absolute_warp_position("top", 0, 1920, 1080),
-            Some((34, 32_706))
+            Some((136, 32_524))
         );
         assert_eq!(
             absolute_warp_position("bottom", 1000, 1920, 1080),
-            Some((17_075, 60))
+            Some((32_630, 242))
         );
         assert_eq!(absolute_warp_position("sideways", 0, 1920, 1080), None);
+    }
+
+    #[test]
+    fn proportional_mapping_matches_center_on_landscape_and_portrait() {
+        assert_eq!(
+            warp_entry_position("right", 500, 1920, 1080).unwrap().1,
+            540
+        );
+        assert_eq!(
+            warp_entry_position("right", 500, 1080, 1920).unwrap().1,
+            960
+        );
+        assert_eq!(
+            warp_entry_position("bottom", 500, 1920, 1080).unwrap().0,
+            960
+        );
+    }
+
+    #[test]
+    fn relative_fallback_moves_toward_opposite_edge() {
+        assert_eq!(relative_warp_slam("right"), Some((-32_767, 0)));
+        assert_eq!(relative_warp_slam("left"), Some((32_767, 0)));
+        assert_eq!(relative_warp_slam("top"), Some((0, 32_767)));
+        assert_eq!(relative_warp_slam("bottom"), Some((0, -32_767)));
     }
 
     #[test]

@@ -121,7 +121,7 @@ impl Command {
         }
     }
 
-    /// Along-edge position in output pixels.
+    /// Normalize the along-edge position to 0..=1000.
     pub fn along(&self) -> Option<u16> {
         match self {
             Self::Edge {
@@ -141,7 +141,7 @@ impl Command {
                     return None;
                 }
                 let clamped = position.clamp(0, extent);
-                Some(clamped.min(i32::from(u16::MAX)) as u16)
+                Some(((clamped as i64 * 1000) / extent as i64) as u16)
             }
             _ => None,
         }
@@ -280,7 +280,7 @@ mod tests {
             height: 1080,
         };
         assert_eq!(command.side(), Some(Side::Right));
-        assert_eq!(command.along(), Some(540));
+        assert_eq!(command.along(), Some(500));
         let json = serde_json::to_string(&command).expect("encode");
         let decoded: Command = serde_json::from_str(&json).expect("decode");
         assert_eq!(decoded, command);

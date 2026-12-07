@@ -37,6 +37,7 @@ struct Args {
 struct Bridge {
     socket: Arc<PathBuf>,
     control: Arc<Mutex<Option<BufReader<UnixStream>>>>,
+    screens_control: Arc<Mutex<Option<BufReader<UnixStream>>>>,
     approach_control: Arc<Mutex<Option<BufReader<UnixStream>>>>,
 }
 
@@ -57,7 +58,7 @@ impl Bridge {
         y: i32,
         width: i32,
         height: i32,
-    ) -> zbus::fdo::Result<()> {
+    ) -> zbus::fdo::Result<bool> {
         let side = match side.as_str() {
             "left" | "right" | "top" | "bottom" => side,
             _ => {
@@ -68,20 +69,24 @@ impl Bridge {
         };
         let output = u16::try_from(output)
             .map_err(|_| zbus::fdo::Error::InvalidArgs(format!("invalid output id: {output}")))?;
-        self.forward(json!({
-            "cmd": "edge",
-            "output": output,
-            "side": side,
-            "x": x,
-            "y": y,
-            "width": width,
-            "height": height,
-        }))
-        .await;
-        Ok(())
+        let reply = self
+            .forward_on(
+                &self.control,
+                json!({
+                    "cmd": "edge",
+                    "output": output,
+                    "side": side,
+                    "x": x,
+                    "y": y,
+                    "width": width,
+                    "height": height,
+                }),
+            )
+            .await;
+        Ok(reply.is_some_and(|reply| reply.ok))
     }
 
-    async fn screens(&self, json: String) -> zbus::fdo::Result<()> {
+    async fn screens(&self, json: String) -> zbus::fdo::Result<bool> {
         let outputs: serde_json::Value = serde_json::from_str(&json)
             .map_err(|err| zbus::fdo::Error::InvalidArgs(format!("invalid screens JSON: {err}")))?;
         if !outputs.is_array() {
@@ -89,13 +94,18 @@ impl Bridge {
                 "screens payload must be an array".to_owned(),
             ));
         }
-        self.forward(json!({ "cmd": "report_outputs", "outputs": outputs }))
+        let reply = self
+            .forward_on(
+                &self.screens_control,
+                json!({ "cmd": "report_outputs", "outputs": outputs }),
+            )
             .await;
-        Ok(())
+        Ok(reply.is_some_and(|reply| reply.ok))
     }
 
     async fn approach(&self) -> zbus::fdo::Result<()> {
-        self.forward_on(&self.approach_control, json!({ "cmd": "edge_prepare" }))
+        let _ = self
+            .forward_on(&self.approach_control, json!({ "cmd": "edge_prepare" }))
             .await;
         Ok(())
     }
@@ -107,20 +117,16 @@ impl Bridge {
 }
 
 impl Bridge {
-    async fn forward(&self, payload: serde_json::Value) {
-        self.forward_on(&self.control, payload).await;
-    }
-
     async fn forward_on(
         &self,
         control: &Arc<Mutex<Option<BufReader<UnixStream>>>>,
         payload: serde_json::Value,
-    ) {
+    ) -> Option<Reply> {
         let mut line = match serde_json::to_vec(&payload) {
             Ok(line) => line,
             Err(err) => {
                 eprintln!("limina-bridge: encode failed: {err}");
-                return;
+                return None;
             }
         };
         line.push(b'\n');
@@ -153,11 +159,11 @@ impl Bridge {
                 if n == 0 {
                     return Err(std::io::Error::other("daemon closed the connection"));
                 }
-                Ok::<(), std::io::Error>(())
+                Ok::<String, std::io::Error>(reply)
             })
             .await;
             match result {
-                Ok(Ok(())) => return,
+                Ok(Ok(reply)) => return serde_json::from_str::<Reply>(reply.trim()).ok(),
                 Ok(Err(err)) => {
                     if attempt == 1 {
                         eprintln!("limina-bridge: forward failed: {err}");
@@ -172,6 +178,7 @@ impl Bridge {
                 }
             }
         }
+        None
     }
 }
 
@@ -206,6 +213,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Bridge {
                 socket: Arc::new(socket.clone()),
                 control: Arc::new(Mutex::new(None)),
+                screens_control: Arc::new(Mutex::new(None)),
                 approach_control: Arc::new(Mutex::new(None)),
             },
         )?

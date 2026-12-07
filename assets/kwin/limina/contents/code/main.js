@@ -20,7 +20,9 @@ let edgeArmed = true;
 let lastApproachAt = 0;
 let lastApproachSide = "";
 let lastScreen = null;
-let lastScreensAt = 0;
+let lastScreensJson = "";
+let edgePending = false;
+let edgePendingAt = 0;
 
 function screens() {
     return workspace.screens || [];
@@ -127,8 +129,15 @@ function screenList() {
 }
 
 function reportScreens() {
-    lastScreensAt = Date.now();
-    callDBus(SERVICE, PATH, INTERFACE, "Screens", JSON.stringify(screenList()));
+    const json = JSON.stringify(screenList());
+    if (json === lastScreensJson) {
+        return;
+    }
+    callDBus(SERVICE, PATH, INTERFACE, "Screens", json, function (ok) {
+        if (ok) {
+            lastScreensJson = json;
+        }
+    });
 }
 
 function screenIdFor(screen) {
@@ -145,12 +154,9 @@ function screenIdFor(screen) {
 }
 
 function onCursorChanged() {
-    // The bridge service can start after this script. Re-report geometry
-    // occasionally on cursor activity so a startup report lost before the
-    // bridge connected is eventually delivered.
-    if (Date.now() - lastScreensAt > 5000) {
-        reportScreens();
-    }
+    // Retry a report the bridge missed at startup, but only when the output
+    // geometry actually changed; never contend with Edge every five seconds.
+    reportScreens();
     const point = workspace.cursorPos;
     const screen = screenFor(point);
     if (!screen) {
@@ -176,15 +182,19 @@ function onCursorChanged() {
         lastEdgeSide = "";
         return;
     }
-    if (!edgeArmed || side === lastEdgeSide) {
+    const now = Date.now();
+    if (edgePending && now - edgePendingAt > 500) {
+        // A lost/never-called D-Bus callback must not latch the edge forever.
+        edgePending = false;
+    }
+    if (!edgeArmed || edgePending || side === lastEdgeSide) {
         return;
     }
-    const now = Date.now();
     if (now - lastEdgeAt < EDGE_REPEAT_MS) {
         return;
     }
-    edgeArmed = false;
-    lastEdgeSide = side;
+    edgePending = true;
+    edgePendingAt = now;
     lastEdgeAt = now;
     const g = screen.geometry;
     callDBus(
@@ -197,13 +207,27 @@ function onCursorChanged() {
         Math.round(point.x - g.x),
         Math.round(point.y - g.y),
         Math.round(g.width),
-        Math.round(g.height)
+        Math.round(g.height),
+        function (accepted) {
+            edgePending = false;
+            if (accepted) {
+                edgeArmed = false;
+                lastEdgeSide = side;
+            } else {
+                // No neighbour, daemon suppressed the entry edge, or the
+                // forward failed. Stay armed so the next cursor event can
+                // retry instead of requiring a retreat and re-hit.
+                edgeArmed = true;
+                lastEdgeSide = "";
+            }
+        }
     );
 }
 
 workspace.cursorPosChanged.connect(onCursorChanged);
 workspace.screensChanged.connect(function () {
     lastScreen = null;
+    lastScreensJson = "";
     reportScreens();
 });
 callDBus(SERVICE, PATH, INTERFACE, "Hello");
