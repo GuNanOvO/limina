@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1501,6 +1502,8 @@ fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<A
     ui.add_space(6.0);
 
     let local = parse_peer_id(&model.status.local_peer_id);
+    topology_canvas(ui, &topology, local, actions, &mut model.error);
+    ui.add_space(10.0);
     let mut nodes = topology.nodes().to_vec();
     nodes.sort_by_key(|node| {
         (
@@ -1633,6 +1636,135 @@ fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<A
     if let Some(notice) = model.notice.as_ref() {
         ui.add_space(8.0);
         ui.label(muted(notice, 11.0));
+    }
+}
+
+fn topology_canvas(
+    ui: &mut egui::Ui,
+    topology: &limina_layout::Topology,
+    local: Option<limina_proto::PeerId>,
+    actions: &UnboundedSender<Action>,
+    error: &mut Option<String>,
+) {
+    let nodes = topology.nodes().to_vec();
+    if nodes.len() < 2 {
+        return;
+    }
+    // Persist drag positions in egui's temp store between frames; the
+    // authoritative topology is only updated on drop.
+    let state_id = egui::Id::new("limina-layout-canvas-positions");
+    let moved_id = egui::Id::new("limina-layout-canvas-moved");
+    let mut positions: BTreeMap<[u8; 16], (i32, i32)> =
+        ui.data(|data| data.get_temp(state_id)).unwrap_or_default();
+    let mut moved: BTreeMap<[u8; 16], (i32, i32)> =
+        ui.data(|data| data.get_temp(moved_id)).unwrap_or_default();
+    // Reconcile the cache with authoritative positions, but never overwrite
+    // a card the user is currently dragging.
+    for node in &nodes {
+        if (node.x != 0 || node.y != 0) && !moved.contains_key(&node.peer.0) {
+            positions.insert(node.peer.0, (node.x, node.y));
+        }
+    }
+    let unplaced = positions.is_empty() && nodes.iter().all(|node| node.x == 0 && node.y == 0);
+    for (index, node) in nodes.iter().enumerate() {
+        positions.entry(node.peer.0).or_insert_with(|| {
+            if unplaced {
+                ((index % 2) as i32 * 260, (index / 2) as i32 * 150)
+            } else {
+                (node.x, node.y)
+            }
+        });
+    }
+    ui.data_mut(|data| data.insert_temp(state_id, positions.clone()));
+
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 230.0),
+        egui::Sense::hover(),
+    );
+    ui.painter()
+        .rect_filled(rect, 0.0, egui::Color32::from_rgb(248, 245, 246));
+    ui.painter().rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(1.0_f32, INK),
+        egui::StrokeKind::Inside,
+    );
+    let min_x = positions.values().map(|(x, _)| *x).min().unwrap_or(0);
+    let min_y = positions.values().map(|(_, y)| *y).min().unwrap_or(0);
+    let max_x = positions.values().map(|(x, _)| *x + 240).max().unwrap_or(1);
+    let max_y = positions.values().map(|(_, y)| *y + 120).max().unwrap_or(1);
+    let scale = ((rect.width() - 40.0) / (max_x - min_x).max(1) as f32)
+        .min((rect.height() - 40.0) / (max_y - min_y).max(1) as f32)
+        .clamp(0.05, 0.55);
+    let origin = egui::pos2(rect.left() + 20.0, rect.top() + 20.0);
+    let mut released = false;
+    for node in &nodes {
+        let Some(&(x, y)) = positions.get(&node.peer.0) else {
+            continue;
+        };
+        let card = egui::Rect::from_min_size(
+            origin + egui::vec2((x - min_x) as f32 * scale, (y - min_y) as f32 * scale),
+            egui::vec2((220.0 * scale).max(90.0), (110.0 * scale).max(46.0)),
+        );
+        let response = ui.interact(
+            card,
+            egui::Id::new(("topology-node", node.peer.0)),
+            egui::Sense::drag(),
+        );
+        if response.dragged() {
+            let delta = ui.input(|input| input.pointer.delta()) / scale.max(0.05);
+            if let Some(position) = positions.get_mut(&node.peer.0) {
+                position.0 += delta.x as i32;
+                position.1 += delta.y as i32;
+                moved.insert(node.peer.0, *position);
+                ui.data_mut(|data| {
+                    data.insert_temp(state_id, positions.clone());
+                    data.insert_temp(moved_id, moved.clone());
+                });
+            }
+        }
+        if response.drag_stopped() {
+            released = true;
+        }
+        let active = local == Some(node.peer);
+        ui.painter()
+            .rect_filled(card, 0.0, if active { ACCENT } else { CANVAS });
+        ui.painter().rect_stroke(
+            card,
+            0.0,
+            egui::Stroke::new(if active { 2.0_f32 } else { 1.2_f32 }, INK),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            card.left_top() + egui::vec2(8.0, 8.0),
+            egui::Align2::LEFT_TOP,
+            topology_label(topology, node.peer),
+            egui::FontId::new(12.0, semibold_family()),
+            INK,
+        );
+        ui.painter().text(
+            card.left_top() + egui::vec2(8.0, 28.0),
+            egui::Align2::LEFT_TOP,
+            if active {
+                tr("THIS NODE", "本机").to_owned()
+            } else {
+                peer_short(Some(&peer_hex(node.peer)))
+            },
+            egui::FontId::new(9.0, semibold_family()),
+            MUTED,
+        );
+    }
+    if released && !moved.is_empty() {
+        let author = local.unwrap_or(nodes[0].peer);
+        let mut edited = topology.clone();
+        for (peer, (x, y)) in &moved {
+            if let Err(err) = edited.set_position(author, limina_proto::PeerId(*peer), *x, *y) {
+                *error = Some(err.to_string());
+            }
+        }
+        let _ = actions.send(Action::SetTopology(edited.announcement()));
+        moved.clear();
+        ui.data_mut(|data| data.insert_temp(moved_id, moved.clone()));
     }
 }
 

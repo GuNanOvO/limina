@@ -230,6 +230,10 @@ pub struct Heartbeat {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputAnnounce {
     pub id: u16,
+    #[serde(default)]
+    pub x: i32,
+    #[serde(default)]
+    pub y: i32,
     pub width: u16,
     pub height: u16,
     pub scale_milli: u16,
@@ -256,6 +260,11 @@ pub struct LayoutAnnounce {
 pub struct TopologyNode {
     pub peer: PeerId,
     pub name: String,
+    /// Desktop origin in the shared logical-pixel canvas.
+    #[serde(default)]
+    pub x: i32,
+    #[serde(default)]
+    pub y: i32,
 }
 
 /// A directed side assignment. A valid graph always carries the reciprocal
@@ -453,6 +462,8 @@ mod tests {
             revision: 1,
             outputs: vec![OutputAnnounce {
                 id: 0,
+                x: 0,
+                y: 0,
                 width: 1920,
                 height: 1080,
                 scale_milli: 1000,

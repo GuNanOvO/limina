@@ -70,6 +70,7 @@ impl SideArg {
     fn wire(self) -> Command {
         match self {
             Self::Left | Self::Right => Command::Edge {
+                output: 0,
                 side: match self {
                     Self::Left => "left".to_owned(),
                     Self::Right => "right".to_owned(),
@@ -81,6 +82,7 @@ impl SideArg {
                 height: 1000,
             },
             Self::Top | Self::Bottom => Command::Edge {
+                output: 0,
                 side: match self {
                     Self::Top => "top".to_owned(),
                     Self::Bottom => "bottom".to_owned(),
@@ -234,6 +236,8 @@ fn layout_command(revision: u64, raw_edges: &[String]) -> Result<Command, String
             revision,
             outputs: vec![OutputAnnounce {
                 id: 0,
+                x: 0,
+                y: 0,
                 width: 1920,
                 height: 1080,
                 scale_milli: 1000,

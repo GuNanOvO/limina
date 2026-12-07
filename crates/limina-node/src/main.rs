@@ -81,13 +81,13 @@ enum Event {
     EdgePrepare,
     InputDevicesUnavailable,
     WarpStarted {
-        side: String,
         generation: u32,
     },
     WarpCompleted {
         generation: u32,
     },
     Edge {
+        output: u16,
         side: Side,
         along: u16,
         reply: oneshot::Sender<Reply>,
@@ -207,19 +207,28 @@ fn apply_default_layout(
     } else {
         Side::Left
     };
-    let outputs = vec![OutputAnnounce {
-        id: 0,
-        width: 1920,
-        height: 1080,
-        scale_milli: 1000,
-        seat: "seat0".to_owned(),
-    }];
-    let edges = vec![LayoutEdge {
-        from_output: 0,
-        side,
-        to_peer: peer,
-        to_output: 0,
-    }];
+    let outputs = if graph.outputs().is_empty() {
+        vec![OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        }]
+    } else {
+        graph.outputs().to_vec()
+    };
+    let edges = outputs
+        .iter()
+        .map(|output| LayoutEdge {
+            from_output: output.id,
+            side,
+            to_peer: peer,
+            to_output: 0,
+        })
+        .collect();
     if let Err(err) = graph.set(outputs, edges) {
         tracing::warn!(?err, "default layout rejected");
         return;
@@ -748,6 +757,34 @@ fn build_snapshot(
     })
 }
 
+fn remap_output_edges(outputs: &[OutputAnnounce], edges: &[LayoutEdge]) -> Vec<LayoutEdge> {
+    let mut remapped = Vec::new();
+    for output in outputs {
+        let own: Vec<LayoutEdge> = edges
+            .iter()
+            .filter(|edge| edge.from_output == output.id)
+            .cloned()
+            .collect();
+        if !own.is_empty() {
+            remapped.extend(own);
+        } else if output.id != 0 {
+            // A topology names one edge per side for the primary output.
+            // Every additional monitor inherits that side mapping until it
+            // gets its own.
+            remapped.extend(
+                edges
+                    .iter()
+                    .filter(|edge| edge.from_output == 0)
+                    .map(|edge| LayoutEdge {
+                        from_output: output.id,
+                        ..edge.clone()
+                    }),
+            );
+        }
+    }
+    remapped
+}
+
 fn sync_layout_from_topology(
     networks: &Arc<Mutex<NetworkState>>,
     layout: &Arc<Mutex<Layout>>,
@@ -765,7 +802,13 @@ fn sync_layout_from_topology(
         return;
     };
     let mut graph = layout.lock().expect("layout mutex");
-    if graph.set(announcement.outputs, announcement.edges).is_ok() {
+    let outputs = if graph.outputs().is_empty() {
+        announcement.outputs
+    } else {
+        graph.outputs().to_vec()
+    };
+    let edges = remap_output_edges(&outputs, &announcement.edges);
+    if graph.set(outputs, edges).is_ok() {
         let announcement = graph.announcement();
         if let Err(err) = persist_layout(layout_path, &announcement) {
             tracing::warn!(%err, "layout projection not persisted");
@@ -883,19 +926,6 @@ fn focus_message_with(
     }
 }
 
-fn opposite_side(side: &str) -> Option<String> {
-    Some(
-        match side {
-            "left" => "right",
-            "right" => "left",
-            "top" => "bottom",
-            "bottom" => "top",
-            _ => return None,
-        }
-        .to_owned(),
-    )
-}
-
 #[derive(Debug)]
 enum HelperCommand {
     Apply(InputBatch),
@@ -910,6 +940,8 @@ enum HelperCommand {
         side: String,
         along: u16,
         generation: u32,
+        width: u16,
+        height: u16,
     },
 }
 
@@ -917,7 +949,7 @@ enum HelperCommand {
 struct HelperHandle {
     apply: mpsc::Sender<HelperCommand>,
     critical: mpsc::UnboundedSender<HelperCommand>,
-    warp: mpsc::UnboundedSender<HelperCommand>,
+    warp: mpsc::Sender<HelperCommand>,
 }
 
 fn helper_has_no_devices(err: &io::Error) -> bool {
@@ -926,6 +958,12 @@ fn helper_has_no_devices(err: &io::Error) -> bool {
 
 fn helper_is_prewarming(err: &io::Error) -> bool {
     err.to_string().contains("capture prewarm in progress")
+}
+
+fn inbound_input_allowed(events: &[InputEvent]) -> bool {
+    // EV_ABS is reserved for the explicit absolute-warp command created by
+    // this node. Peer input may never address the warp device directly.
+    events.iter().all(|event| matches!(event.kind, 0..=2))
 }
 
 fn coalesce_pointer_events(events: Vec<InputEvent>) -> Vec<InputEvent> {
@@ -984,7 +1022,7 @@ async fn helper_loop(
     input_tx: mpsc::Sender<InputEvent>,
     mut commands: mpsc::Receiver<HelperCommand>,
     mut critical: mpsc::UnboundedReceiver<HelperCommand>,
-    mut warps: mpsc::UnboundedReceiver<HelperCommand>,
+    mut warps: mpsc::Receiver<HelperCommand>,
     node_events: mpsc::Sender<Event>,
 ) {
     let mut capture_requested = false;
@@ -1043,10 +1081,13 @@ async fn helper_loop(
             tokio::select! {
                 biased;
                 command = warps.recv(), if critical.is_empty() => {
-                    let Some(HelperCommand::Warp { side, along, generation }) = command else {
+                    let Some(HelperCommand::Warp { side, along, generation, width, height }) = command else {
                         return;
                     };
                     if !apply_pending(&mut helper, &mut pending_apply).await {
+                        let _ = node_events
+                            .send(Event::WarpCompleted { generation })
+                            .await;
                         break;
                     }
                     // Suppress the entry edge before the cursor moves: the
@@ -1054,23 +1095,26 @@ async fn helper_loop(
                     // otherwise finish logging the warp.
                     let _ = node_events
                         .send(Event::WarpStarted {
-                            side: side.clone(),
                             generation,
                         })
                         .await;
                     let warp_started = Instant::now();
-                    let warp_result = helper_warp(&mut helper, &side, along).await;
+                    let warp_result = helper_warp(&mut helper, &side, along, width, height).await;
                     let _ = node_events
                         .send(Event::WarpCompleted { generation })
                         .await;
-                    if warp_result.is_err() {
-                        break;
+                    if let Err(err) = warp_result {
+                        // A warp failure must not tear down a healthy helper:
+                        // keyboard/pointer input continues even if the
+                        // compositor rejected this one placement.
+                        tracing::warn!(%err, "edge warp failed");
+                    } else {
+                        tracing::info!(
+                            elapsed_us = warp_started.elapsed().as_micros() as u64,
+                            side,
+                            "edge warp completed"
+                        );
                     }
-                    tracing::info!(
-                        elapsed_us = warp_started.elapsed().as_micros() as u64,
-                        side,
-                        "edge warp completed"
-                    );
                 }
                 command = commands.recv(), if critical.is_empty() => {
                     match command {
@@ -1173,26 +1217,26 @@ async fn helper_loop(
                                     let _ = helper.shutdown().await;
                                     return;
                                 }
-                                HelperCommand::Warp { side, along, generation } => {
+                                HelperCommand::Warp { side, along, generation, width, height } => {
                                     let _ = node_events
                                         .send(Event::WarpStarted {
-                                            side: side.clone(),
                                             generation,
                                         })
                                         .await;
                                     let warp_started = Instant::now();
-                                    let warp_result = helper_warp(&mut helper, &side, along).await;
+                                    let warp_result = helper_warp(&mut helper, &side, along, width, height).await;
                                     let _ = node_events
                                         .send(Event::WarpCompleted { generation })
                                         .await;
-                                    if warp_result.is_err() {
-                                        break;
+                                    if let Err(err) = warp_result {
+                                        tracing::warn!(%err, "edge warp failed");
+                                    } else {
+                                        tracing::info!(
+                                            elapsed_us = warp_started.elapsed().as_micros() as u64,
+                                            side,
+                                            "edge warp completed"
+                                        );
                                     }
-                                    tracing::info!(
-                                        elapsed_us = warp_started.elapsed().as_micros() as u64,
-                                        side,
-                                        "edge warp completed"
-                                    );
                                 }
                                 HelperCommand::Apply(_) => {}
                                 HelperCommand::ApplyNow(batch) => {
@@ -1271,15 +1315,14 @@ async fn helper_loop(
                             let _ = helper.shutdown().await;
                             false
                         }
-                        HelperCommand::Warp { side, along, generation } => {
+                        HelperCommand::Warp { side, along, generation, width, height } => {
                             let _ = node_events
                                 .send(Event::WarpStarted {
-                                    side: side.clone(),
                                     generation,
                                 })
                                 .await;
                             let warp_started = Instant::now();
-                            let ok = helper_warp(&mut helper, &side, along).await.is_ok();
+                            let ok = helper_warp(&mut helper, &side, along, width, height).await.is_ok();
                             let _ = node_events
                                 .send(Event::WarpCompleted { generation })
                                 .await;
@@ -1348,34 +1391,75 @@ async fn helper_loop(
     }
 }
 
-async fn helper_warp(helper: &mut HelperClient, side: &str, _along: u16) -> std::io::Result<()> {
-    // The dedicated absolute uinput device is ignored by KWin even with
-    // pointer properties. Use the proven relative pointer instead: a jump
-    // larger than any screen clamps the cursor to the requested outer edge.
-    // The target edge script is disarmed on entry and the daemon suppresses
-    // the queued entry report, so no inward nudge is needed.
-    const JUMP: i32 = 32_767;
-    let (x, y) = match side {
-        "right" => (-JUMP, 0),
-        "left" => (JUMP, 0),
-        "top" => (0, JUMP),
-        "bottom" => (0, -JUMP),
-        _ => return Ok(()),
+fn workspace_extent(layout: &Arc<Mutex<Layout>>) -> (u16, u16) {
+    let graph = layout.lock().expect("layout mutex");
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for output in graph.outputs() {
+        min_x = min_x.min(output.x);
+        min_y = min_y.min(output.y);
+        max_x = max_x.max(output.x + i32::from(output.width));
+        max_y = max_y.max(output.y + i32::from(output.height));
+    }
+    if max_x <= min_x || max_y <= min_y {
+        return (1920, 1080);
+    }
+    (
+        (max_x - min_x).clamp(1, i32::from(u16::MAX)) as u16,
+        (max_y - min_y).clamp(1, i32::from(u16::MAX)) as u16,
+    )
+}
+
+fn warp_entry_position(side: &str, along: u16, width: u16, height: u16) -> Option<(i32, i32)> {
+    let w = i32::from(width.max(5));
+    let h = i32::from(height.max(5));
+    let along = i32::from(along);
+    // Keep two logical pixels of inset on both axes. Without it a corner
+    // crossing lands exactly on the perpendicular edge, where KWin's
+    // left/right-first precedence reports the wrong side.
+    Some(match side {
+        "right" => (2, along.clamp(2, h - 3)),
+        "left" => (w - 3, along.clamp(2, h - 3)),
+        "top" => (along.clamp(2, w - 3), h - 3),
+        "bottom" => (along.clamp(2, w - 3), 2),
+        _ => return None,
+    })
+}
+
+fn absolute_warp_position(side: &str, along: u16, width: u16, height: u16) -> Option<(i32, i32)> {
+    const MAX: i32 = 32_767;
+    let (x, y) = warp_entry_position(side, along, width, height)?;
+    let w = i32::from(width.max(5) - 1);
+    let h = i32::from(height.max(5) - 1);
+    Some(((x * MAX / w).clamp(0, MAX), (y * MAX / h).clamp(0, MAX)))
+}
+
+async fn helper_warp(
+    helper: &mut HelperClient,
+    side: &str,
+    along: u16,
+    width: u16,
+    height: u16,
+) -> std::io::Result<()> {
+    let Some((abs_x, abs_y)) = absolute_warp_position(side, along, width, height) else {
+        return Ok(());
     };
-    helper
+    let result = helper
         .apply(&InputBatch {
             epoch: 0,
             seq: 0,
             events: vec![
                 InputEvent {
-                    kind: 2,
+                    kind: 3,
                     code: 0,
-                    value: x,
+                    value: abs_x,
                 },
                 InputEvent {
-                    kind: 2,
+                    kind: 3,
                     code: 1,
-                    value: y,
+                    value: abs_y,
                 },
                 InputEvent {
                     kind: 0,
@@ -1384,40 +1468,84 @@ async fn helper_warp(helper: &mut HelperClient, side: &str, _along: u16) -> std:
                 },
             ],
         })
-        .await?;
+        .await;
+    if result.is_err() {
+        // Last-resort fallback: the relative pointer is always available, so
+        // slam it into the requested target edge. This loses the along-edge
+        // position but keeps the handoff usable without an ABS device.
+        let (dx, dy) = match side {
+            "right" => (-32_767, 0),
+            "left" => (32_767, 0),
+            "top" => (0, -32_767),
+            "bottom" => (0, 32_767),
+            _ => return Ok(()),
+        };
+        helper
+            .apply(&InputBatch {
+                epoch: 0,
+                seq: 0,
+                events: vec![
+                    InputEvent {
+                        kind: 2,
+                        code: 0,
+                        value: dx,
+                    },
+                    InputEvent {
+                        kind: 2,
+                        code: 1,
+                        value: dy,
+                    },
+                    InputEvent {
+                        kind: 0,
+                        code: 0,
+                        value: 0,
+                    },
+                ],
+            })
+            .await?;
+    }
     Ok(())
 }
 
-async fn send_helper(helper: &Option<HelperHandle>, command: HelperCommand) {
-    if let Some(helper) = helper {
-        // The main loop must never block on a full helper queue: a helper
-        // restart or a burst of input would otherwise stall focus handling.
-        // Focus/edge commands use an unbounded critical queue; input batches
-        // are droppable and must never delay those commands.
-        match command {
-            HelperCommand::Apply(batch) => {
-                let has_key = batch.events.iter().any(|event| event.kind == 1);
-                if helper.apply.try_send(HelperCommand::Apply(batch)).is_err() {
-                    if has_key {
-                        // A dropped key event can leave a key/button down.
-                        let _ = helper.critical.send(HelperCommand::ReleaseAll);
-                    } else {
-                        // Pure pointer motion is safely droppable; releasing
-                        // keys on every overloaded mouse frame caused visible
-                        // stutter in normal use.
-                        tracing::debug!("input queue full; dropping pointer batch");
-                    }
+async fn send_helper(helper: &Option<HelperHandle>, command: HelperCommand) -> bool {
+    let Some(helper) = helper else {
+        return false;
+    };
+    // The main loop must never block on a full helper queue: a helper
+    // restart or a burst of input would otherwise stall focus handling.
+    // Focus/edge commands use an unbounded critical queue; input batches
+    // are droppable and must never delay those commands.
+    match command {
+        HelperCommand::Apply(batch) => {
+            let has_key = batch.events.iter().any(|event| event.kind == 1);
+            if helper.apply.try_send(HelperCommand::Apply(batch)).is_err() {
+                if has_key {
+                    // A dropped key event can leave a key/button down.
+                    let _ = helper.critical.send(HelperCommand::ReleaseAll);
+                } else {
+                    // Pure pointer motion is safely droppable; releasing
+                    // keys on every overloaded mouse frame caused visible
+                    // stutter in normal use.
+                    tracing::debug!("input queue full; dropping pointer batch");
                 }
-            }
-            // Warp is the handoff critical path. Keep it out of the FIFO so
-            // queued approach/prepare work cannot delay it by a second.
-            warp @ HelperCommand::Warp { .. } => {
-                let _ = helper.warp.send(warp);
-            }
-            command => {
-                let _ = helper.critical.send(command);
+                false
+            } else {
+                true
             }
         }
+        // Warp is the handoff critical path. Keep it out of the FIFO so
+        // queued approach/prepare work cannot delay it by a second. The
+        // queue is bounded: a peer alternating sides must not grow it
+        // without limit.
+        warp @ HelperCommand::Warp { .. } => {
+            if helper.warp.try_send(warp).is_err() {
+                tracing::warn!("warp queue full; dropping warp");
+                false
+            } else {
+                true
+            }
+        }
+        command => helper.critical.send(command).is_ok(),
     }
 }
 
@@ -1584,6 +1712,22 @@ async fn handle_control(
                 pairing.cancel().await;
                 Reply::ok("pairing cancelled", pairing.snapshot())
             }
+            Command::ReportOutputs { outputs } => {
+                let mut graph = layout.lock().expect("layout mutex");
+                let edges = remap_output_edges(&outputs, graph.edges());
+                match graph.set(outputs, edges) {
+                    Ok(()) => {
+                        let announcement = graph.announcement();
+                        let _ = persist_layout(&layout_path, &announcement);
+                        if let Ok(mut status) = status.lock() {
+                            status.layout_revision = Some(announcement.revision);
+                            status.layout = Some(announcement);
+                        }
+                        Reply::ok("outputs updated", None)
+                    }
+                    Err(err) => Reply::error(format!("outputs rejected: {err:?}")),
+                }
+            }
             Command::Layout { announce } => {
                 let mut graph = layout.lock().expect("layout mutex");
                 match graph.set(announce.outputs, announce.edges) {
@@ -1720,6 +1864,7 @@ async fn handle_control(
                 let (tx, rx) = oneshot::channel();
                 if events
                     .send(Event::Edge {
+                        output: command.output(),
                         side,
                         along,
                         reply: tx,
@@ -1908,7 +2053,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(1024);
     let (helper_tx, helper_rx) = mpsc::channel::<HelperCommand>(1024);
     let (helper_critical_tx, helper_critical_rx) = mpsc::unbounded_channel::<HelperCommand>();
-    let (helper_warp_tx, helper_warp_rx) = mpsc::unbounded_channel::<HelperCommand>();
+    let (helper_warp_tx, helper_warp_rx) = mpsc::channel::<HelperCommand>(4);
     let helper = if args.dry_run_input {
         None
     } else if let Some(path) = args.helper_socket.clone() {
@@ -1948,7 +2093,6 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut watchdog = tokio::time::interval(Duration::from_secs(5));
     let mut focus_announce = tokio::time::interval(Duration::from_millis(200));
     let mut edge_suppressed_until: Option<Instant> = None;
-    let mut edge_suppressed_side: Option<String> = None;
     let mut last_warp: Option<(Instant, String)> = None;
     let mut warp_pending = false;
     let mut deferred_pointer: Vec<InputEvent> = Vec::new();
@@ -1998,14 +2142,17 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         // request capture again if devices appear.
                         local_capture = false;
                     }
-                    Event::WarpStarted { side, generation: warp_generation } => {
+                    Event::WarpStarted { generation: warp_generation } => {
                         // Suppress only the side the warp lands on, briefly.
                         // Resetting three times for 120ms made rapid return
                         // crossings hit a locked edge.
                         if focus == local && warp_generation == generation as u32 {
+                            // Suppress every edge on the target briefly. At a
+                            // corner the compositor may report the
+                            // perpendicular edge first, so suppressing only
+                            // the side opposite the source is not enough.
                             edge_suppressed_until =
-                                Some(Instant::now() + Duration::from_millis(40));
-                            edge_suppressed_side = opposite_side(&side);
+                                Some(Instant::now() + Duration::from_millis(80));
                         }
                     }
                     Event::WarpCompleted { generation: warp_generation } => {
@@ -2025,15 +2172,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
-                    Event::Edge { side, along, reply } => {
+                    Event::Edge { output, side, along, reply } => {
                         let edge_started = Instant::now();
                         if !session_enabled {
                             let _ = reply.send(Reply::error("capture is suspended"));
                             continue;
                         }
-                        if edge_suppressed_until.is_some_and(|until| Instant::now() < until)
-                            && edge_suppressed_side.as_deref() == Some(side.as_str())
-                        {
+                        if edge_suppressed_until.is_some_and(|until| Instant::now() < until) {
                             let _ = reply.send(Reply::error("entry edge suppressed"));
                             continue;
                         }
@@ -2041,7 +2186,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             let _ = reply.send(Reply::error("this node does not hold focus"));
                             continue;
                         }
-                        let target = layout.lock().expect("layout mutex").resolve(0, side).map(|(peer, _)| peer);
+                        let target = layout
+                            .lock()
+                            .expect("layout mutex")
+                            .resolve(output, side)
+                            .map(|(peer, _)| peer);
                         let Some(target) = target else {
                             let _ = reply.send(Reply::error("no peer on that edge"));
                             continue;
@@ -2757,6 +2906,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                     || focus != local
                                     || epoch != generation as u32
                                     || events.len() > 512
+                                    || !inbound_input_allowed(&events)
                                 {
                                     continue;
                                 }
@@ -2909,23 +3059,35 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                                 },
                                             );
                                             if !duplicate_warp {
-                                                warp_pending = true;
                                                 deferred_pointer.clear();
-                                                send_helper(
+                                                let (warp_width, warp_height) =
+                                                    workspace_extent(&layout);
+                                                let queued = send_helper(
                                                     &helper,
                                                     HelperCommand::Warp {
                                                         side: side.to_owned(),
                                                         along,
                                                         generation: generation as u32,
+                                                        width: warp_width,
+                                                        height: warp_height,
                                                     },
                                                 )
                                                 .await;
-                                                last_warp = Some((Instant::now(), side.to_owned()));
+                                                warp_pending = queued;
+                                                if queued {
+                                                    last_warp = Some((
+                                                        Instant::now(),
+                                                        side.to_owned(),
+                                                    ));
+                                                } else {
+                                                    tracing::warn!(
+                                                        "warp not queued; cursor stays on the source edge"
+                                                    );
+                                                }
                                             } else {
                                                 edge_suppressed_until = Some(
-                                                    Instant::now() + Duration::from_millis(40),
+                                                    Instant::now() + Duration::from_millis(80),
                                                 );
-                                                edge_suppressed_side = opposite_side(side);
                                             }
                                         }
                                     }
@@ -3528,5 +3690,110 @@ mod pointer_coalesce_tests {
                 sync()
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod warp_tests {
+    use super::absolute_warp_position;
+
+    #[test]
+    fn entry_edge_is_two_pixels_inward() {
+        assert_eq!(
+            absolute_warp_position("right", 0, 1920, 1080),
+            Some((34, 60))
+        );
+        assert_eq!(
+            absolute_warp_position("left", 500, 1920, 1080),
+            Some((32_732, 15_183))
+        );
+        assert_eq!(
+            absolute_warp_position("top", 0, 1920, 1080),
+            Some((34, 32_706))
+        );
+        assert_eq!(
+            absolute_warp_position("bottom", 1000, 1920, 1080),
+            Some((17_075, 60))
+        );
+        assert_eq!(absolute_warp_position("sideways", 0, 1920, 1080), None);
+    }
+
+    #[test]
+    fn degenerate_extents_do_not_panic() {
+        assert!(absolute_warp_position("right", 0, 1, 1).is_some());
+        assert!(absolute_warp_position("top", 1000, 4, 4).is_some());
+    }
+
+    #[test]
+    fn along_stays_inside_selected_edge() {
+        let (_, y) = absolute_warp_position("right", 5000, 1920, 1080).unwrap();
+        assert!(y > 32_000);
+        let (x, _) = absolute_warp_position("bottom", 5000, 1920, 1080).unwrap();
+        assert!(x > 32_000);
+    }
+}
+
+#[cfg(test)]
+mod inbound_input_tests {
+    use super::inbound_input_allowed;
+    use limina_proto::InputEvent;
+
+    fn event(kind: u16) -> InputEvent {
+        InputEvent {
+            kind,
+            code: 0,
+            value: 0,
+        }
+    }
+
+    #[test]
+    fn peer_events_cannot_address_the_warp_device() {
+        assert!(inbound_input_allowed(&[event(0), event(1), event(2)]));
+        assert!(!inbound_input_allowed(&[event(3)]));
+        assert!(!inbound_input_allowed(&[event(1), event(3)]));
+    }
+}
+
+#[cfg(test)]
+mod output_remap_tests {
+    use super::remap_output_edges;
+    use limina_proto::{LayoutEdge, OutputAnnounce, PeerId, Side};
+
+    fn output(id: u16) -> OutputAnnounce {
+        OutputAnnounce {
+            id,
+            x: i32::from(id) * 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        }
+    }
+
+    fn edge(from: u16) -> LayoutEdge {
+        LayoutEdge {
+            from_output: from,
+            side: Side::Right,
+            to_peer: PeerId([7; 16]),
+            to_output: 0,
+        }
+    }
+
+    #[test]
+    fn new_outputs_inherit_edges_from_output_zero() {
+        let outputs = [output(0), output(1)];
+        let edges = remap_output_edges(&outputs, &[edge(0), edge(2)]);
+        assert_eq!(edges.len(), 2);
+        assert_eq!(edges[0].from_output, 0);
+        assert_eq!(edges[1].from_output, 1);
+        assert!(edges.iter().all(|edge| edge.from_output != 2));
+    }
+
+    #[test]
+    fn output_specific_edges_are_preserved() {
+        let outputs = [output(1)];
+        let edges = remap_output_edges(&outputs, &[edge(1)]);
+        assert_eq!(edges, vec![edge(1)]);
     }
 }

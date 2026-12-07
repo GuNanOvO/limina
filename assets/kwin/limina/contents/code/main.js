@@ -20,6 +20,7 @@ let edgeArmed = true;
 let lastApproachAt = 0;
 let lastApproachSide = "";
 let lastScreen = null;
+let lastScreensAt = 0;
 
 function screens() {
     return workspace.screens || [];
@@ -101,7 +102,55 @@ function outerSideAt(screen, point, tolerance) {
     return "";
 }
 
+
+function screenList() {
+    const list = [];
+    const all = screens();
+    for (let i = 0; i < all.length; i++) {
+        const screen = all[i];
+        const g = screen.geometry;
+        list.push({
+            name: screen.name || String(i),
+            x: Math.round(g.x),
+            y: Math.round(g.y),
+            width: Math.max(1, Math.round(g.width)),
+            height: Math.max(1, Math.round(g.height)),
+            scale_milli: Math.max(1, Math.round((screen.devicePixelRatio || 1) * 1000)),
+        });
+    }
+    list.sort(function (a, b) { return a.x - b.x || a.y - b.y || a.name.localeCompare(b.name); });
+    for (let i = 0; i < list.length; i++) {
+        list[i].id = i;
+        list[i].seat = "seat0";
+    }
+    return list;
+}
+
+function reportScreens() {
+    lastScreensAt = Date.now();
+    callDBus(SERVICE, PATH, INTERFACE, "Screens", JSON.stringify(screenList()));
+}
+
+function screenIdFor(screen) {
+    const list = screenList();
+    const g = screen.geometry;
+    for (let i = 0; i < list.length; i++) {
+        if (list[i].x === Math.round(g.x) && list[i].y === Math.round(g.y)
+            && list[i].width === Math.max(1, Math.round(g.width))
+            && list[i].height === Math.max(1, Math.round(g.height))) {
+            return list[i].id;
+        }
+    }
+    return 0;
+}
+
 function onCursorChanged() {
+    // The bridge service can start after this script. Re-report geometry
+    // occasionally on cursor activity so a startup report lost before the
+    // bridge connected is eventually delivered.
+    if (Date.now() - lastScreensAt > 5000) {
+        reportScreens();
+    }
     const point = workspace.cursorPos;
     const screen = screenFor(point);
     if (!screen) {
@@ -143,6 +192,7 @@ function onCursorChanged() {
         PATH,
         INTERFACE,
         "Edge",
+        screenIdFor(screen),
         side,
         Math.round(point.x - g.x),
         Math.round(point.y - g.y),
@@ -152,6 +202,10 @@ function onCursorChanged() {
 }
 
 workspace.cursorPosChanged.connect(onCursorChanged);
-workspace.screensChanged.connect(function () { lastScreen = null; });
+workspace.screensChanged.connect(function () {
+    lastScreen = null;
+    reportScreens();
+});
 callDBus(SERVICE, PATH, INTERFACE, "Hello");
+reportScreens();
 onCursorChanged();

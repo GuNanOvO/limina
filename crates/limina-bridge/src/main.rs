@@ -48,6 +48,7 @@ impl Bridge {
     /// boundary. It only forwards hints; the daemon still owns focus policy.
     async fn edge(
         &self,
+        output: u16,
         side: String,
         x: i32,
         y: i32,
@@ -64,6 +65,7 @@ impl Bridge {
         };
         self.forward(json!({
             "cmd": "edge",
+            "output": output,
             "side": side,
             "x": x,
             "y": y,
@@ -71,6 +73,19 @@ impl Bridge {
             "height": height,
         }))
         .await;
+        Ok(())
+    }
+
+    async fn screens(&self, json: String) -> zbus::fdo::Result<()> {
+        let outputs: serde_json::Value = serde_json::from_str(&json)
+            .map_err(|err| zbus::fdo::Error::InvalidArgs(format!("invalid screens JSON: {err}")))?;
+        if !outputs.is_array() {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "screens payload must be an array".to_owned(),
+            ));
+        }
+        self.forward(json!({ "cmd": "report_outputs", "outputs": outputs }))
+            .await;
         Ok(())
     }
 

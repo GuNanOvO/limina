@@ -485,22 +485,46 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                         reply(&out_tx, true, "monitor stopped").await;
                     }
                     Request::Apply { batch } => {
+                        let has_absolute = batch.events.iter().any(|event| event.kind == 3);
                         if injector.is_none() {
                             match Injector::new() {
                                 Ok(new_injector) => injector = Some(new_injector),
                                 Err(err) => {
-                                    reply(&out_tx, false, format!("uinput failed: {err}")).await;
-                                    continue;
+                                    if !has_absolute {
+                                        reply(&out_tx, false, format!("uinput failed: {err}"))
+                                            .await;
+                                        continue;
+                                    }
                                 }
                             }
                         }
                         let result = injector
                             .as_mut()
-                            .expect("injector initialized")
-                            .apply(&batch.events);
+                            .map(|injector| injector.apply(&batch.events));
                         match result {
-                            Ok(()) => reply(&out_tx, true, "applied").await,
-                            Err(err) => reply(&out_tx, false, format!("apply failed: {err}")).await,
+                            Some(Ok(())) => {
+                                if has_absolute {
+                                    // The compositor may accept the ABS
+                                    // device but ignore its events. Try the
+                                    // X11 warp as well; on Wayland it is a
+                                    // no-op, on X11 it is the fallback.
+                                    if let Err(err) = x11_warp_absolute(&batch.events) {
+                                        tracing::debug!(%err, "X11 absolute warp fallback was a no-op");
+                                    }
+                                }
+                                reply(&out_tx, true, "applied").await
+                            }
+                            _ if has_absolute => match x11_warp_absolute(&batch.events) {
+                                Ok(()) => reply(&out_tx, true, "applied via X11").await,
+                                Err(err) => {
+                                    reply(&out_tx, false, format!("absolute warp failed: {err}"))
+                                        .await
+                                }
+                            },
+                            Some(Err(err)) => {
+                                reply(&out_tx, false, format!("apply failed: {err}")).await
+                            }
+                            None => reply(&out_tx, false, "uinput unavailable").await,
                         }
                     }
                     Request::ApplyFast { batch } => {
@@ -709,6 +733,47 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
     writer.abort();
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
     Ok(())
+}
+
+fn x11_warp_absolute(events: &[InputEvent]) -> io::Result<()> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let mut absolute = [None; 2];
+    for event in events {
+        if event.kind == 3 && event.code < 2 {
+            absolute[event.code as usize] = Some(event.value);
+        }
+    }
+    let (connection, screen_number) =
+        x11rb::connect(None).map_err(|err| io::Error::other(format!("X11 connect: {err}")))?;
+    let root = connection.setup().roots[screen_number].root;
+    let geometry = connection
+        .get_geometry(root)
+        .map_err(|err| io::Error::other(format!("X11 geometry: {err}")))?
+        .reply()
+        .map_err(|err| io::Error::other(format!("X11 geometry: {err}")))?;
+    let map = |value: Option<i32>, extent: u16| -> i16 {
+        let extent = i32::from(extent.max(2) - 1);
+        let value = value.unwrap_or(0).clamp(0, 32_767);
+        ((value * extent / 32_767).clamp(0, i32::from(i16::MAX))) as i16
+    };
+    connection
+        .warp_pointer(
+            x11rb::NONE,
+            root,
+            0,
+            0,
+            0,
+            0,
+            map(absolute[0], geometry.width),
+            map(absolute[1], geometry.height),
+        )
+        .map_err(|err| io::Error::other(format!("X11 warp: {err}")))?
+        .check()
+        .map_err(|err| io::Error::other(format!("X11 warp: {err}")))?;
+    connection
+        .flush()
+        .map_err(|err| io::Error::other(format!("X11 flush: {err}")))
 }
 
 async fn reply(out: &mpsc::Sender<WireMessage>, ok: bool, message: impl Into<String>) {

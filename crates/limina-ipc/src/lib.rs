@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use limina_proto::{LayoutAnnounce, Side, TopologyAnnounce};
+use limina_proto::{LayoutAnnounce, OutputAnnounce, Side, TopologyAnnounce};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -52,12 +52,18 @@ pub enum Command {
     SetTopology {
         topology: TopologyAnnounce,
     },
+    /// Current monitor topology reported by the compositor.
+    ReportOutputs {
+        outputs: Vec<OutputAnnounce>,
+    },
     /// Cursor is within the approach zone of an outer edge. The daemon may
     /// open local device handles, but must not grab or forward input yet.
     EdgePrepare,
     /// Cursor hint from the KWin bridge. Coordinates are relative to the
     /// active output.
     Edge {
+        #[serde(default)]
+        output: u16,
         side: String,
         x: i32,
         y: i32,
@@ -108,7 +114,14 @@ impl Command {
         }
     }
 
-    /// Normalize the along-edge position to 0..=1000.
+    pub fn output(&self) -> u16 {
+        match self {
+            Self::Edge { output, .. } => *output,
+            _ => 0,
+        }
+    }
+
+    /// Along-edge position in output pixels.
     pub fn along(&self) -> Option<u16> {
         match self {
             Self::Edge {
@@ -117,6 +130,7 @@ impl Command {
                 y,
                 width,
                 height,
+                ..
             } => {
                 let (position, extent) = match side.as_str() {
                     "left" | "right" => (*y, *height),
@@ -127,7 +141,7 @@ impl Command {
                     return None;
                 }
                 let clamped = position.clamp(0, extent);
-                Some(((clamped as i64 * 1000) / extent as i64) as u16)
+                Some(clamped.min(i32::from(u16::MAX)) as u16)
             }
             _ => None,
         }
@@ -258,6 +272,7 @@ mod tests {
     #[test]
     fn edge_command_round_trips_and_normalizes() {
         let command = Command::Edge {
+            output: 0,
             side: "right".to_owned(),
             x: 1920,
             y: 540,
@@ -265,7 +280,7 @@ mod tests {
             height: 1080,
         };
         assert_eq!(command.side(), Some(Side::Right));
-        assert_eq!(command.along(), Some(500));
+        assert_eq!(command.along(), Some(540));
         let json = serde_json::to_string(&command).expect("encode");
         let decoded: Command = serde_json::from_str(&json).expect("decode");
         assert_eq!(decoded, command);
@@ -274,6 +289,7 @@ mod tests {
     #[test]
     fn invalid_side_and_extent_are_rejected() {
         let command = Command::Edge {
+            output: 0,
             side: "diagonal".to_owned(),
             x: 0,
             y: 0,
@@ -297,6 +313,17 @@ mod tests {
                 name: Some("laptop".to_owned()),
             },
             Command::PairCancel,
+            Command::ReportOutputs {
+                outputs: vec![limina_proto::OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_milli: 1000,
+                    seat: "seat0".to_owned(),
+                }],
+            },
             Command::TakeFocus,
             Command::Reconnect,
             Command::Suspend,
@@ -315,6 +342,8 @@ mod tests {
                 revision: 4,
                 outputs: vec![limina_proto::OutputAnnounce {
                     id: 0,
+                    x: 0,
+                    y: 0,
                     width: 1920,
                     height: 1080,
                     scale_milli: 1000,

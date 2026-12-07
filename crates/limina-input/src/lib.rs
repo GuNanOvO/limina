@@ -11,7 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use evdev::uinput::VirtualDevice;
-use evdev::{AttributeSet, Device, InputEvent as EvdevEvent, KeyCode, RelativeAxisCode};
+use evdev::{
+    AbsInfo, AbsoluteAxisCode, AttributeSet, Device, InputEvent as EvdevEvent, KeyCode, PropType,
+    RelativeAxisCode, UinputAbsSetup,
+};
 use limina_proto::InputEvent as WireEvent;
 
 pub const EV_SYN: u16 = 0;
@@ -672,10 +675,12 @@ pub fn is_blocked_key(event: &WireEvent, held: &HeldInput) -> bool {
 pub struct Injector {
     keyboard: VirtualDevice,
     pointer: VirtualDevice,
+    warp: Option<VirtualDevice>,
     held: HeldInput,
     allowed_scratch: Vec<WireEvent>,
     keyboard_scratch: Vec<EvdevEvent>,
     pointer_scratch: Vec<EvdevEvent>,
+    warp_scratch: Vec<EvdevEvent>,
 }
 
 impl Injector {
@@ -683,10 +688,12 @@ impl Injector {
         Ok(Self {
             keyboard: build_keyboard()?,
             pointer: build_pointer()?,
+            warp: build_warp_pointer().ok(),
             held: HeldInput::default(),
             allowed_scratch: Vec::with_capacity(32),
             keyboard_scratch: Vec::with_capacity(32),
             pointer_scratch: Vec::with_capacity(32),
+            warp_scratch: Vec::with_capacity(8),
         })
     }
 
@@ -712,22 +719,43 @@ impl Injector {
         }
         let mut keyboard = std::mem::take(&mut self.keyboard_scratch);
         let mut pointer = std::mem::take(&mut self.pointer_scratch);
+        let mut warp = std::mem::take(&mut self.warp_scratch);
         for event in &allowed {
             match event.kind {
                 EV_KEY if is_button(event.code) => pointer.push(from_wire(event)),
                 EV_KEY | EV_REL => keyboard_or_pointer(event, &mut keyboard, &mut pointer),
+                EV_ABS => {
+                    if self.warp.is_none() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "absolute warp device unavailable",
+                        ));
+                    }
+                    warp.push(from_wire(event));
+                }
                 EV_SYN => {
                     flush(&mut self.keyboard, &mut keyboard)?;
                     flush(&mut self.pointer, &mut pointer)?;
+                    if let Some(device) = self.warp.as_mut() {
+                        flush(device, &mut warp)?;
+                    }
                 }
                 _ => {}
             }
         }
         let result = flush(&mut self.keyboard, &mut keyboard)
-            .and_then(|()| flush(&mut self.pointer, &mut pointer));
+            .and_then(|()| flush(&mut self.pointer, &mut pointer))
+            .and_then(|()| {
+                if let Some(device) = self.warp.as_mut() {
+                    flush(device, &mut warp)
+                } else {
+                    Ok(())
+                }
+            });
         self.allowed_scratch = allowed;
         self.keyboard_scratch = keyboard;
         self.pointer_scratch = pointer;
+        self.warp_scratch = warp;
         result
     }
 
@@ -752,7 +780,7 @@ fn keyboard_or_pointer(
     keyboard: &mut Vec<EvdevEvent>,
     pointer: &mut Vec<EvdevEvent>,
 ) {
-    if event.kind == EV_REL || event.kind == EV_ABS {
+    if event.kind == EV_REL {
         pointer.push(from_wire(event));
     } else {
         keyboard.push(from_wire(event));
@@ -792,8 +820,22 @@ fn build_keyboard() -> io::Result<VirtualDevice> {
         .build()
 }
 
+fn build_warp_pointer() -> io::Result<VirtualDevice> {
+    let abs_x = UinputAbsSetup::new(AbsoluteAxisCode::ABS_X, AbsInfo::new(0, 0, 32_767, 0, 0, 0));
+    let abs_y = UinputAbsSetup::new(AbsoluteAxisCode::ABS_Y, AbsInfo::new(0, 0, 32_767, 0, 0, 0));
+    let keys: AttributeSet<KeyCode> = (0x110..=0x112).map(KeyCode::new).collect();
+    let props: AttributeSet<PropType> = [PropType::DIRECT].into_iter().collect();
+    VirtualDevice::builder()?
+        .name("Limina virtual warp")
+        .with_keys(&keys)?
+        .with_properties(&props)?
+        .with_absolute_axis(&abs_x)?
+        .with_absolute_axis(&abs_y)?
+        .build()
+}
+
 fn build_pointer() -> io::Result<VirtualDevice> {
-    let keys: AttributeSet<KeyCode> = (BTN_FIRST..=BTN_LAST).map(KeyCode::new).collect();
+    let keys: AttributeSet<KeyCode> = (0x110..=0x112).map(KeyCode::new).collect();
     let axes: AttributeSet<RelativeAxisCode> = (0..=0x0f).map(RelativeAxisCode).collect();
     VirtualDevice::builder()?
         .name("Limina virtual pointer")

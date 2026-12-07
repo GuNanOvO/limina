@@ -102,6 +102,8 @@ impl Topology {
                 nodes: vec![TopologyNode {
                     peer: local,
                     name: sanitize_name(name.into()),
+                    x: 0,
+                    y: 0,
                 }],
                 edges: Vec::new(),
             },
@@ -181,9 +183,41 @@ impl Topology {
             if self.announce.nodes.len() >= MAX_TOPOLOGY_NODES {
                 return Err(LayoutError::TooManyNodes);
             }
-            self.announce.nodes.push(TopologyNode { peer, name });
+            self.announce.nodes.push(TopologyNode {
+                peer,
+                name,
+                x: 0,
+                y: 0,
+            });
             self.announce.nodes.sort_by_key(|node| node.peer.0);
         }
+        self.bump();
+        Ok(Some(self.announcement()))
+    }
+
+    /// Move a node in the shared 2D canvas. Positions are advisory display
+    /// coordinates until the compositor reports real output geometry.
+    pub fn set_position(
+        &mut self,
+        local: PeerId,
+        peer: PeerId,
+        x: i32,
+        y: i32,
+    ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        let Some(node) = self
+            .announce
+            .nodes
+            .iter_mut()
+            .find(|node| node.peer == peer)
+        else {
+            return Err(LayoutError::UnknownNode(peer));
+        };
+        if node.x == x && node.y == y {
+            return Ok(None);
+        }
+        node.x = x;
+        node.y = y;
+        self.announce.author = local;
         self.bump();
         Ok(Some(self.announcement()))
     }
@@ -313,6 +347,8 @@ impl Topology {
             revision: self.announce.revision.max(1),
             outputs: vec![OutputAnnounce {
                 id: 0,
+                x: 0,
+                y: 0,
                 width: 1920,
                 height: 1080,
                 scale_milli: 1000,
@@ -499,6 +535,54 @@ impl Default for Layout {
     }
 }
 
+/// Shared perpendicular extent of two outputs that touch on `side`.
+/// Returns global coordinates on the perpendicular axis. A two-pixel seam
+/// tolerance absorbs compositor rounding; no overlap means the outputs are
+/// diagonal neighbours and cannot be crossed directly.
+pub fn edge_overlap(from: &OutputAnnounce, side: Side, to: &OutputAnnounce) -> Option<(i32, i32)> {
+    const TOLERANCE: i32 = 2;
+    let from_right = from.x + i32::from(from.width);
+    let from_bottom = from.y + i32::from(from.height);
+    let to_right = to.x + i32::from(to.width);
+    let to_bottom = to.y + i32::from(to.height);
+    let (touches, from_start, from_end, to_start, to_end) = match side {
+        Side::Right => (
+            (to.x - from_right).abs() <= TOLERANCE,
+            from.y,
+            from_bottom,
+            to.y,
+            to_bottom,
+        ),
+        Side::Left => (
+            (from.x - to_right).abs() <= TOLERANCE,
+            from.y,
+            from_bottom,
+            to.y,
+            to_bottom,
+        ),
+        Side::Bottom => (
+            (to.y - from_bottom).abs() <= TOLERANCE,
+            from.x,
+            from_right,
+            to.x,
+            to_right,
+        ),
+        Side::Top => (
+            (from.y - to_bottom).abs() <= TOLERANCE,
+            from.x,
+            from_right,
+            to.x,
+            to_right,
+        ),
+    };
+    if !touches {
+        return None;
+    }
+    let start = from_start.max(to_start);
+    let end = from_end.min(to_end);
+    (end > start).then_some((start, end))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,6 +594,8 @@ mod tests {
     fn output(id: u16) -> OutputAnnounce {
         OutputAnnounce {
             id,
+            x: 0,
+            y: 0,
             width: 1920,
             height: 1080,
             scale_milli: 1000,
@@ -611,10 +697,14 @@ mod tests {
                 TopologyNode {
                     peer: a,
                     name: "a".into(),
+                    x: 0,
+                    y: 0,
                 },
                 TopologyNode {
                     peer: b,
                     name: "b".into(),
+                    x: 0,
+                    y: 0,
                 },
             ],
             edges: vec![TopologyEdge {
@@ -682,5 +772,41 @@ mod tests {
             }),
             Err(LayoutError::UnknownOutput(1))
         );
+    }
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::*;
+
+    fn output(id: u16, x: i32, y: i32, width: u16, height: u16) -> OutputAnnounce {
+        OutputAnnounce {
+            id,
+            x,
+            y,
+            width,
+            height,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        }
+    }
+
+    #[test]
+    fn shared_edge_reports_perpendicular_intersection() {
+        let left = output(0, 0, 0, 1920, 1080);
+        let right = output(1, 1920, 200, 1920, 1080);
+        assert_eq!(edge_overlap(&left, Side::Right, &right), Some((200, 1080)));
+        assert_eq!(edge_overlap(&right, Side::Left, &left), Some((200, 1080)));
+        let below = output(2, 0, 1080, 1920, 1080);
+        assert_eq!(edge_overlap(&left, Side::Bottom, &below), Some((0, 1920)));
+    }
+
+    #[test]
+    fn diagonal_or_detached_outputs_do_not_share_an_edge() {
+        let left = output(0, 0, 0, 1920, 1080);
+        let diagonal = output(1, 1920, 1081, 1920, 1080);
+        assert_eq!(edge_overlap(&left, Side::Right, &diagonal), None);
+        let detached = output(2, 1930, 0, 1920, 1080);
+        assert_eq!(edge_overlap(&left, Side::Right, &detached), None);
     }
 }
