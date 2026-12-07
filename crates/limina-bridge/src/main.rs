@@ -43,12 +43,15 @@ struct Bridge {
 #[zbus::interface(name = "org.limina.Bridge")]
 impl Bridge {
     /// Report an outer-edge cursor hint. `side` is left/right/top/bottom.
+    /// The output id is `i32` on purpose: KWin's `callDBus` marshals a JS
+    /// number as an `int`, and refusing that for a `q`/ushort parameter makes
+    /// every real edge report fail while synthetic `qdbus` calls still work.
     /// The D-Bus session is per-user and the control socket already accepts
     /// that same user, so the bridge does not pretend to be a security
     /// boundary. It only forwards hints; the daemon still owns focus policy.
     async fn edge(
         &self,
-        output: u16,
+        output: i32,
         side: String,
         x: i32,
         y: i32,
@@ -63,6 +66,8 @@ impl Bridge {
                 )));
             }
         };
+        let output = u16::try_from(output)
+            .map_err(|_| zbus::fdo::Error::InvalidArgs(format!("invalid output id: {output}")))?;
         self.forward(json!({
             "cmd": "edge",
             "output": output,

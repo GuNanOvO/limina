@@ -1711,7 +1711,7 @@ dependencies = [
 
 [[package]]
 name = "limina-agent"
-version = "0.3.64"
+version = "0.3.65"
 dependencies = [
  "clap",
  "eframe",
@@ -1729,7 +1729,7 @@ dependencies = [
 
 [[package]]
 name = "limina-bridge"
-version = "0.3.64"
+version = "0.3.65"
 dependencies = [
  "clap",
  "limina-ipc",
@@ -1741,7 +1741,7 @@ dependencies = [
 
 [[package]]
 name = "limina-cli"
-version = "0.3.64"
+version = "0.3.65"
 dependencies = [
  "clap",
  "limina-discovery",
@@ -1753,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "limina-config"
-version = "0.3.64"
+version = "0.3.65"
 dependencies = [
  "ed25519-dalek",
  "fs2",
@@ -1768,7 +1768,7 @@ dependencies = [
 
 [[package]]
 name = "limina-discovery"
-version = "0.3.64"
+version = "0.3.65"
 dependencies = [
  "limina-proto",
  "serde",
@@ -1778,7 +1778,7 @@ dependencies = [
 
 [[package]]
 name = "limina-helper"
-version = "0.3.64"
+version = "0.3.65"
 dependencies = [
  "clap",
  "limina-input",
@@ -1794,7 +1794,7 @@ dependencies = [
 
 [[package]]
 name = "limina-input"
-version = "0.3.64"
+version = "0.3.65"
 dependencies = [
  "evdev",
  "limina-proto",
@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "limina-ipc"
-version = "0.3.64"
+version = "0.3.65"
 dependencies = [
  "limina-proto",
  "serde",
@@ -1812,7 +1812,7 @@ dependencies = [
 
 [[package]]
 name = "limina-layout"
-version = "0.3.64"
+version = "0.3.65"
 dependencies = [
  "limina-proto",
  "serde",
@@ -1820,7 +1820,7 @@ dependencies = [
 
 [[package]]
 name = "limina-mesh"
-version = "0.3.64"
+version = "0.3.65"
 dependencies = [
  "chacha20poly1305",
  "limina-config",
@@ -1834,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "limina-node"
-version = "0.3.64"
+version = "0.3.65"
 dependencies = [
  "clap",
  "getrandom 0.2.17",
@@ -1857,7 +1857,7 @@ dependencies = [
 
 [[package]]
 name = "limina-pair"
-version = "0.3.64"
+version = "0.3.65"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
@@ -1874,7 +1874,7 @@ dependencies = [
 
 [[package]]
 name = "limina-proto"
-version = "0.3.64"
+version = "0.3.65"
 dependencies = [
  "postcard",
  "serde",
@@ -1883,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "limina-tls"
-version = "0.3.64"
+version = "0.3.65"
 dependencies = [
  "rcgen",
  "rustls",
