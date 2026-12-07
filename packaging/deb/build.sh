@@ -2,10 +2,35 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
-VERSION="${VERSION:-0.3.63}"
+VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
 ARCH="${ARCH:-amd64}"
+CARGO="${CARGO:-cargo}"
 OUT="$ROOT/dist/deb"
 STAGE="$OUT/limina_${VERSION}_${ARCH}"
+
+# Always rebuild. The previous script copied whatever happened to be in
+# target/release, which shipped a package whose binaries still reported the
+# old version and did not match the KWin script in the same package.
+"$CARGO" build --release --locked \
+    --bin limina-node \
+    --bin limina \
+    --bin limina-agent \
+    --bin limina-bridge \
+    --bin limina-helper
+
+check_version() {
+    binary="$1"
+    reported="$("$ROOT/target/release/$binary" --version | awk '{print $NF}')"
+    if [ "$reported" != "$VERSION" ]; then
+        echo "error: $binary reports $reported, expected $VERSION" >&2
+        exit 1
+    fi
+}
+check_version limina-node
+check_version limina
+check_version limina-agent
+check_version limina-bridge
+check_version limina-helper
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE/DEBIAN" \
