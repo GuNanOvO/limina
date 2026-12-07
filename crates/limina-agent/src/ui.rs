@@ -1720,15 +1720,12 @@ fn topology_canvas(
         ui.data(|data| data.get_temp(state_id)).unwrap_or_default();
     let mut moved: BTreeMap<[u8; 16], (i32, i32)> =
         ui.data(|data| data.get_temp(moved_id)).unwrap_or_default();
-    for node in &nodes {
-        if (node.x != 0 || node.y != 0) && !moved.contains_key(&node.peer.0) {
-            positions.insert(node.peer.0, (node.x, node.y));
-        }
-    }
-    let unplaced = positions.is_empty() && nodes.iter().all(|node| node.x == 0 && node.y == 0);
-    if unplaced {
-        // Center-aligned default row: landscape/portrait cards share a
-        // vertical midline instead of top-aligning at y=0.
+    let auto_layout = moved.is_empty() && nodes.iter().all(|node| node.x == 0 && node.y == 0);
+    if auto_layout {
+        // Auto placement is geometry-dependent. Recompute it whenever the
+        // reported monitor sizes change so a late portrait report does not
+        // leave a card sized for the 16:9 fallback position.
+        positions.clear();
         let gap = 180;
         let total: i32 = nodes
             .iter()
@@ -1750,11 +1747,13 @@ fn topology_canvas(
             positions.insert(node.peer.0, (cursor, (max_h - height) / 2));
             cursor += width + gap;
         }
-    }
-    for node in &nodes {
-        positions
-            .entry(node.peer.0)
-            .or_insert_with(|| if unplaced { (0, 0) } else { (node.x, node.y) });
+    } else {
+        for node in &nodes {
+            if (node.x != 0 || node.y != 0) && !moved.contains_key(&node.peer.0) {
+                positions.insert(node.peer.0, (node.x, node.y));
+            }
+            positions.entry(node.peer.0).or_insert((node.x, node.y));
+        }
     }
     ui.data_mut(|data| data.insert_temp(state_id, positions.clone()));
 
@@ -1780,7 +1779,7 @@ fn topology_canvas(
     }
 
     let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 270.0),
+        egui::vec2(ui.available_width(), 300.0),
         egui::Sense::hover(),
     );
     ui.painter()
@@ -1822,10 +1821,12 @@ fn topology_canvas(
         .max()
         .unwrap_or(1);
     let scale = ((rect.width() - 56.0) / (max_x - min_x).max(1) as f32)
-        .min((rect.height() - 52.0) / (max_y - min_y).max(1) as f32)
+        .min((rect.height() - 64.0) / (max_y - min_y).max(1) as f32)
         .clamp(0.02, 0.45);
-    let origin = egui::pos2(rect.left() + 28.0, rect.top() + 26.0);
+    let origin = egui::pos2(rect.left() + 28.0, rect.top() + 28.0);
     let mut released = false;
+    let mut guide_x: Option<f32> = None;
+    let mut guide_y: Option<f32> = None;
     for node in &nodes {
         let Some(&(x, y)) = positions.get(&node.peer.0) else {
             continue;
@@ -1858,36 +1859,44 @@ fn topology_canvas(
                 position.1 += delta.y as i32;
                 // Magnetic alignment against the other device outlines:
                 // nearest edges or center, in canvas units.
-                let snap = (14.0 / scale.max(0.02)) as i32;
+                let snap = (10.0 / scale.max(0.02)) as i32;
                 let mut best_x = position.0;
                 let mut best_dx = snap + 1;
+                let mut best_x_line = position.0 as f32;
                 let mut best_y = position.1;
                 let mut best_dy = snap + 1;
+                let mut best_y_line = position.1 as f32;
                 for &(ox, oy, other_w, other_h) in &others {
-                    for candidate in [ox, ox + other_w] {
+                    // Edges, adjacent placement, and center alignment all
+                    // participate; the nearest candidate wins on each axis.
+                    for candidate in [ox, ox + other_w, ox + other_w / 2 - shape.width / 2] {
                         for target in [position.0, position.0 + shape.width] {
                             let d = (candidate - target).abs();
                             if d < best_dx {
                                 best_dx = d;
                                 best_x = position.0 + candidate - target;
+                                best_x_line = candidate as f32;
                             }
                         }
                     }
-                    for candidate in [oy, oy + other_h] {
+                    for candidate in [oy, oy + other_h, oy + other_h / 2 - shape.height / 2] {
                         for target in [position.1, position.1 + shape.height] {
                             let d = (candidate - target).abs();
                             if d < best_dy {
                                 best_dy = d;
                                 best_y = position.1 + candidate - target;
+                                best_y_line = candidate as f32;
                             }
                         }
                     }
                 }
                 if best_dx <= snap {
                     position.0 = best_x;
+                    guide_x = Some(best_x_line);
                 }
                 if best_dy <= snap {
                     position.1 = best_y;
+                    guide_y = Some(best_y_line);
                 }
                 moved.insert(node.peer.0, *position);
                 ui.data_mut(|data| {
@@ -1900,41 +1909,53 @@ fn topology_canvas(
             released = true;
         }
         let active = local == Some(node.peer);
-        ui.painter().rect_filled(card, 0.0, CANVAS);
-        for (index, (ox, oy, ow, oh)) in shape.outputs.iter().enumerate() {
+        let bezel = egui::Color32::from_rgb(42, 41, 45);
+        ui.painter().rect_filled(card, 2.0, bezel);
+        for (ox, oy, ow, oh) in &shape.outputs {
             let output_rect = egui::Rect::from_min_size(
                 card.min + egui::vec2(*ox as f32 * scale, *oy as f32 * scale),
                 egui::vec2(f32::from(*ow) * scale, f32::from(*oh) * scale),
-            );
+            )
+            .shrink(4.0_f32.min(rect.width() / 5.0).min(card.height() / 5.0));
             let fill = if active {
-                egui::Color32::from_rgba_unmultiplied(199, 90, 107, 28 + (index as u8 % 2) * 10)
+                egui::Color32::from_rgb(255, 247, 249)
             } else {
-                egui::Color32::from_rgba_unmultiplied(92, 88, 88, 10 + (index as u8 % 2) * 8)
+                egui::Color32::from_rgb(250, 249, 249)
             };
-            ui.painter().rect_filled(output_rect, 0.0, fill);
+            ui.painter().rect_filled(output_rect, 1.0, fill);
             ui.painter().rect_stroke(
                 output_rect,
-                0.0,
-                egui::Stroke::new(0.8_f32, MUTED),
+                1.0,
+                egui::Stroke::new(1.0_f32, if active { ACCENT } else { MUTED }),
                 egui::StrokeKind::Inside,
             );
         }
         ui.painter().rect_stroke(
             card,
-            0.0,
-            egui::Stroke::new(if active { 2.0_f32 } else { 1.2_f32 }, INK),
+            2.0,
+            egui::Stroke::new(
+                if active { 2.0_f32 } else { 1.2_f32 },
+                if active { ACCENT } else { INK },
+            ),
             egui::StrokeKind::Inside,
         );
         ui.painter().text(
-            card.left_top() + egui::vec2(6.0, -18.0),
+            card.left_top() + egui::vec2(4.0, -17.0),
             egui::Align2::LEFT_TOP,
             topology_label(topology, node.peer),
             egui::FontId::new(11.0, semibold_family()),
             INK,
         );
-        if card.height() > 34.0 {
+        ui.painter().text(
+            card.left_bottom() + egui::vec2(5.0, -13.0),
+            egui::Align2::LEFT_TOP,
+            format!("{}×{}", shape.width, shape.height),
+            egui::FontId::new(8.0, egui::FontFamily::Monospace),
+            MUTED,
+        );
+        if card.height() > 52.0 {
             ui.painter().text(
-                card.left_top() + egui::vec2(6.0, 5.0),
+                card.left_top() + egui::vec2(6.0, 6.0),
                 egui::Align2::LEFT_TOP,
                 if active {
                     tr("THIS NODE", "本机").to_owned()
@@ -1945,6 +1966,32 @@ fn topology_canvas(
                 MUTED,
             );
         }
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if response.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+    }
+    if let Some(x) = guide_x {
+        let line_x = origin.x + (x - min_x as f32) * scale;
+        ui.painter().line_segment(
+            [
+                egui::pos2(line_x, rect.top() + 4.0),
+                egui::pos2(line_x, rect.bottom() - 4.0),
+            ],
+            egui::Stroke::new(1.0_f32, ACCENT),
+        );
+    }
+    if let Some(y) = guide_y {
+        let line_y = origin.y + (y - min_y as f32) * scale;
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left() + 4.0, line_y),
+                egui::pos2(rect.right() - 4.0, line_y),
+            ],
+            egui::Stroke::new(1.0_f32, ACCENT),
+        );
     }
     if released && !moved.is_empty() {
         let author = local.unwrap_or(nodes[0].peer);
