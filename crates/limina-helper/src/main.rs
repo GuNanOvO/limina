@@ -308,8 +308,17 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                         reply(&out_tx, true, "warm").await;
                     }
                     Request::Prepare => {
-                        if capture.is_some() {
-                            reply(&out_tx, true, "already grabbing").await;
+                        if let Some(capture) = capture.as_ref() {
+                            reply(
+                                &out_tx,
+                                true,
+                                if capture.is_paused() {
+                                    "already prepared"
+                                } else {
+                                    "already grabbing"
+                                },
+                            )
+                            .await;
                             continue;
                         }
                         if prepared.is_some() {
@@ -329,6 +338,25 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                         reply(&out_tx, true, "capture prewarm started").await;
                     }
                     Request::Grab => {
+                        if let Some(capture) = capture.as_mut() {
+                            if capture.is_paused() {
+                                match capture.resume().await {
+                                    Ok(()) => {
+                                        // The event receiver was taken when this
+                                        // capture was first created; resume
+                                        // keeps using the same channel.
+                                        reply(&out_tx, true, "grabbed").await;
+                                    }
+                                    Err(err) => {
+                                        reply(&out_tx, false, format!("grab failed: {err}"))
+                                            .await;
+                                    }
+                                }
+                            } else {
+                                reply(&out_tx, true, "already grabbing").await;
+                            }
+                            continue;
+                        }
                         if capture.is_none() && prepared.is_none() {
                             if pending_grab.is_some() {
                                 reply(&out_tx, false, "grab already pending").await;
@@ -347,10 +375,6 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                             start_prewarm(&prewarm_tx);
                             continue;
                         }
-                        if let Some(mut old) = capture.take() {
-                            old.stop_and_drain().await;
-                        }
-                        capture_events = None;
                         let prepared_capture = prepared.take();
                         let result = if let Some(prepared_capture) = prepared_capture {
                             match Capture::start_prepared(prepared_capture).await {
@@ -406,12 +430,15 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                         }
                     }
                     Request::Release => {
-                        if let Some(mut old) = capture.take() {
-                            old.stop_and_drain().await;
+                        if let Some(capture) = capture.as_mut() {
+                            let _ = capture.pause().await;
                         }
-                        capture_events = None;
+                        if let Some(events) = capture_events.as_mut() {
+                            while events.try_recv().is_ok() {}
+                        }
                         reply(&out_tx, true, "released").await;
-                        if !prewarm_pending
+                        if capture.is_none()
+                            && !prewarm_pending
                             && prepared.is_none()
                             && !no_input_until.is_some_and(|until| Instant::now() < until)
                         {
