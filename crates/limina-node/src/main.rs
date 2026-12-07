@@ -821,9 +821,26 @@ fn set_focus(
             format!("Focus: {}", &hex(&focus.0)[..8])
         };
     }
-    // Persist the logical clock so a restart can outvote a peer whose wall
-    // clock is ahead instead of adopting its older focus claim.
-    let _ = fs::write(persist, generation.to_string());
+    // Persist outside the async main loop. A synchronous disk write here
+    // delayed focus/input processing on the handoff path.
+    persist_focus(persist.to_path_buf(), generation);
+}
+
+fn persist_focus(path: PathBuf, generation: u64) {
+    static PERSIST: std::sync::OnceLock<std::sync::mpsc::Sender<(PathBuf, u64)>> =
+        std::sync::OnceLock::new();
+    let tx = PERSIST.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, u64)>();
+        let _ = std::thread::Builder::new()
+            .name("limina-focus-persist".to_owned())
+            .spawn(move || {
+                while let Ok((path, generation)) = rx.recv() {
+                    let _ = fs::write(path, generation.to_string());
+                }
+            });
+        tx
+    });
+    let _ = tx.send((path, generation));
 }
 
 /// A fresh claim must outrun a peer whose wall clock is ahead. The generation
@@ -2682,6 +2699,12 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                         send_helper(&helper, HelperCommand::ReleaseAll).await;
                                         focus_guard_until =
                                             Some(Instant::now() + Duration::from_millis(40));
+                                    }
+                                    if focus == local {
+                                        // Old local frames must not be applied
+                                        // after the target warp.
+                                        pending.clear();
+                                        while input_rx.try_recv().is_ok() {}
                                     }
                                     set_focus(&status, focus, generation, local, &focus_generation_path);
                                     set_local_capture(&helper, &mut local_capture, focus != local, session_enabled).await;

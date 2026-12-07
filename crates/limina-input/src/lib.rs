@@ -280,6 +280,7 @@ impl Capture {
         let mut streams = Vec::with_capacity(prepared.devices.len());
         for (path, mut device) in prepared.devices {
             device.grab()?;
+            drain_pending_events(&mut device)?;
             streams.push((path, device.into_event_stream()?));
         }
         Self::start_streams(streams).await
@@ -494,6 +495,7 @@ pub struct Injector {
     keyboard: VirtualDevice,
     pointer: VirtualDevice,
     held: HeldInput,
+    allowed_scratch: Vec<WireEvent>,
     keyboard_scratch: Vec<EvdevEvent>,
     pointer_scratch: Vec<EvdevEvent>,
 }
@@ -504,6 +506,7 @@ impl Injector {
             keyboard: build_keyboard()?,
             pointer: build_pointer()?,
             held: HeldInput::default(),
+            allowed_scratch: Vec::with_capacity(32),
             keyboard_scratch: Vec::with_capacity(32),
             pointer_scratch: Vec::with_capacity(32),
         })
@@ -517,19 +520,21 @@ impl Injector {
     /// guessed at; the caller must reject them at the protocol boundary.
     pub fn apply(&mut self, events: &[WireEvent]) -> io::Result<()> {
         // Track intent before emitting: if a flush fails mid-batch, release_all
-        // must still know which keys/buttons may have reached the kernel.
+        // must still know which keys/buttons may have reached the kernel. The
+        // accepted events are kept so the emission pass cannot make a second,
+        // different blocked-key decision from the post-batch held state.
+        let mut allowed = std::mem::take(&mut self.allowed_scratch);
+        allowed.clear();
         for event in events {
             if is_blocked_key(event, &self.held) {
                 continue;
             }
             self.held.observe(event);
+            allowed.push(*event);
         }
         let mut keyboard = std::mem::take(&mut self.keyboard_scratch);
         let mut pointer = std::mem::take(&mut self.pointer_scratch);
-        for event in events {
-            if is_blocked_key(event, &self.held) {
-                continue;
-            }
+        for event in &allowed {
             match event.kind {
                 EV_KEY if is_button(event.code) => pointer.push(from_wire(event)),
                 EV_KEY | EV_REL => keyboard_or_pointer(event, &mut keyboard, &mut pointer),
@@ -542,6 +547,7 @@ impl Injector {
         }
         let result = flush(&mut self.keyboard, &mut keyboard)
             .and_then(|()| flush(&mut self.pointer, &mut pointer));
+        self.allowed_scratch = allowed;
         self.keyboard_scratch = keyboard;
         self.pointer_scratch = pointer;
         result
@@ -570,6 +576,21 @@ fn keyboard_or_pointer(
     } else {
         keyboard.push(from_wire(event));
     }
+}
+
+/// Drop events that accumulated in the kernel queue while the device was
+/// opened but not yet grabbed. Forwarding them after a handoff would leak
+/// stale pre-crossing movement onto the target.
+fn drain_pending_events(device: &mut Device) -> io::Result<()> {
+    device.set_nonblocking(true)?;
+    loop {
+        match device.fetch_events() {
+            Ok(events) => for _ in events {},
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 fn flush(device: &mut VirtualDevice, events: &mut Vec<EvdevEvent>) -> io::Result<()> {

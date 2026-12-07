@@ -113,7 +113,7 @@ impl Bridge {
             let Some(stream) = control.as_mut() else {
                 continue;
             };
-            let result = async {
+            let result = tokio::time::timeout(Duration::from_millis(500), async {
                 stream.get_mut().write_all(&line).await?;
                 // Drain the one JSON reply. Keeping a persistent connection
                 // without reading would eventually fill the daemon's socket
@@ -124,13 +124,19 @@ impl Bridge {
                     return Err(std::io::Error::other("daemon closed the connection"));
                 }
                 Ok::<(), std::io::Error>(())
-            }
+            })
             .await;
             match result {
-                Ok(()) => return,
-                Err(err) => {
+                Ok(Ok(())) => return,
+                Ok(Err(err)) => {
                     if attempt == 1 {
                         eprintln!("limina-bridge: forward failed: {err}");
+                    }
+                    *control = None;
+                }
+                Err(_) => {
+                    if attempt == 1 {
+                        eprintln!("limina-bridge: forward timed out");
                     }
                     *control = None;
                 }
