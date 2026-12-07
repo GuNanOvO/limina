@@ -1704,6 +1704,13 @@ struct CanvasDrag {
     viewport: CanvasViewport,
 }
 
+#[derive(Clone, Debug, Default)]
+struct CanvasState {
+    positions: BTreeMap<[u8; 16], egui::Pos2>,
+    drag: Option<CanvasDrag>,
+    pending: Option<CanvasPending>,
+}
+
 #[derive(Clone, Debug)]
 struct CanvasPending {
     revision: u64,
@@ -1881,14 +1888,11 @@ fn topology_canvas(
         })
         .collect();
 
-    let positions_id = egui::Id::new("limina-layout-canvas-positions");
-    let drag_id = egui::Id::new("limina-layout-canvas-drag");
-    let pending_id = egui::Id::new("limina-layout-canvas-pending");
-    let mut positions: BTreeMap<[u8; 16], egui::Pos2> = ui
-        .data(|data| data.get_temp(positions_id))
-        .unwrap_or_default();
-    let mut drag: Option<CanvasDrag> = ui.data(|data| data.get_temp(drag_id));
-    let mut pending: Option<CanvasPending> = ui.data(|data| data.get_temp(pending_id));
+    let state_id = egui::Id::new("limina-layout-canvas-state");
+    let mut state: CanvasState = ui.data(|data| data.get_temp(state_id)).unwrap_or_default();
+    let mut positions = std::mem::take(&mut state.positions);
+    let mut drag = state.drag.take();
+    let mut pending = state.pending.take();
 
     if let Some(commit) = pending.as_ref() {
         if topology.revision() >= commit.revision || commit.since.elapsed() > Duration::from_secs(3)
@@ -2303,9 +2307,14 @@ fn topology_canvas(
     }
 
     ui.data_mut(|data| {
-        data.insert_temp(positions_id, positions);
-        data.insert_temp(drag_id, drag);
-        data.insert_temp(pending_id, pending);
+        data.insert_temp(
+            state_id,
+            CanvasState {
+                positions,
+                drag,
+                pending,
+            },
+        );
     });
 }
 
@@ -2562,5 +2571,101 @@ mod canvas_tests {
         let overlap_x = (pa.x + 100.0).min(pb.x + 100.0) - pa.x.max(pb.x);
         let overlap_y = (pa.y + 100.0).min(pb.y + 100.0) - pa.y.max(pb.y);
         assert!(overlap_x <= 0.0 || overlap_y <= 0.0);
+    }
+}
+
+#[cfg(test)]
+mod canvas_drag_tests {
+    use super::*;
+    use limina_ipc::PeerOutputs;
+    use limina_proto::{OutputAnnounce, PeerId};
+    use tokio::sync::mpsc::unbounded_channel;
+
+    fn output(id: u16, width: u16, height: u16) -> OutputAnnounce {
+        OutputAnnounce {
+            id,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        }
+    }
+
+    #[test]
+    fn dragging_a_card_commits_new_positions_and_edges() {
+        let local = PeerId([1; 16]);
+        let remote = PeerId([2; 16]);
+        let mut topology = limina_layout::Topology::empty(local, "portrait");
+        topology.upsert_node(remote, "landscape").expect("remote");
+        let peer_outputs = vec![
+            PeerOutputs {
+                peer_id: "01".repeat(16),
+                revision: 1,
+                outputs: vec![output(0, 1067, 1707)],
+            },
+            PeerOutputs {
+                peer_id: "02".repeat(16),
+                revision: 1,
+                outputs: vec![output(0, 1920, 1080)],
+            },
+        ];
+        let (actions, mut received) = unbounded_channel();
+        let mut error = None;
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let mut run = |events: Vec<egui::Event>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        topology_canvas(
+                            ui,
+                            &topology,
+                            &peer_outputs,
+                            Some(local),
+                            &actions,
+                            &mut error,
+                        );
+                    });
+                },
+            );
+        };
+        run(vec![egui::Event::PointerMoved(egui::pos2(260.0, 150.0))]);
+        run(vec![egui::Event::PointerButton {
+            pos: egui::pos2(260.0, 150.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        }]);
+        run(vec![egui::Event::PointerMoved(egui::pos2(340.0, 150.0))]);
+        run(vec![egui::Event::PointerMoved(egui::pos2(520.0, 150.0))]);
+        run(vec![egui::Event::PointerButton {
+            pos: egui::pos2(520.0, 150.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        }]);
+        assert!(error.is_none(), "canvas error: {error:?}");
+        let mut announcements = Vec::new();
+        while let Ok(action) = received.try_recv() {
+            if let crate::model::Action::SetTopology(announce) = action {
+                announcements.push(announce);
+            }
+        }
+        assert!(!announcements.is_empty(), "drag did not commit");
+        let announce = announcements.last().unwrap();
+        assert_eq!(announce.nodes.len(), 2);
+        assert!(
+            announce.edges.len() >= 2,
+            "rearranged cards did not derive an edge: {:?}",
+            announce.edges
+        );
     }
 }
