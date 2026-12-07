@@ -28,7 +28,7 @@ use limina_proto::{
     TopologyAnnounce,
 };
 use network::NetworkState;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
@@ -863,6 +863,7 @@ fn focus_message_with(
 #[derive(Debug)]
 enum HelperCommand {
     Apply(InputBatch),
+    ApplyNow(InputBatch),
     ReleaseAll,
     ReleaseLocal,
     ReleaseLocalAck(oneshot::Sender<bool>),
@@ -948,7 +949,7 @@ async fn helper_loop(
             tracing::debug!(%err, "startup helper release was a no-op");
         }
         tracing::info!("helper connected; local capture requested={capture_requested}");
-        let mut regrab = tokio::time::interval(Duration::from_secs(5));
+        let mut regrab = tokio::time::interval(Duration::from_secs(15));
         regrab.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut apply_timer = tokio::time::interval(Duration::from_millis(2));
         apply_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -982,6 +983,11 @@ async fn helper_loop(
                 }
                 command = commands.recv() => {
                     match command {
+                        Some(HelperCommand::ApplyNow(batch)) => {
+                            if helper.apply_fast(&batch).await.is_err() {
+                                break;
+                            }
+                        }
                         Some(HelperCommand::Apply(batch)) => {
                             pending_apply.extend(batch.events);
                             if pending_apply.len() >= 512
@@ -1069,6 +1075,11 @@ async fn helper_loop(
                                     let _ = node_events.send(Event::WarpCompleted).await;
                                 }
                                 HelperCommand::Apply(_) => {}
+                                HelperCommand::ApplyNow(batch) => {
+                                    if helper.apply_fast(&batch).await.is_err() {
+                                        break;
+                                    }
+                                }
                             }
                         }
                         None => return,
@@ -1139,6 +1150,7 @@ async fn helper_loop(
                             ok
                         }
                         HelperCommand::Apply(_) => true,
+                        HelperCommand::ApplyNow(batch) => helper.apply_fast(&batch).await.is_ok(),
                     };
                     if !ok {
                         break;
@@ -1387,195 +1399,199 @@ async fn serve_control(
 }
 
 async fn handle_control(
-    mut stream: UnixStream,
+    stream: UnixStream,
     status: Arc<Mutex<Status>>,
     layout: Arc<Mutex<Layout>>,
     layout_path: PathBuf,
     pairing: Arc<PairingService>,
     events: mpsc::Sender<Event>,
 ) -> io::Result<()> {
-    let mut line = String::new();
-    {
-        let mut reader = BufReader::new(&mut stream);
-        let mut limited = (&mut reader).take(64 * 1024);
-        limited.read_line(&mut line).await?;
-    }
-    let command: Command = match serde_json::from_str(line.trim()) {
-        Ok(command) => command,
-        Err(err) => {
-            write_reply(
-                &mut stream,
-                &Reply::error(format!("invalid command: {err}")),
-            )
-            .await?;
+    // Keep the control connection alive. The desktop bridge deliberately uses
+    // one long-lived socket for Approach/Edge; closing after one request made
+    // every edge hint pay a reconnect.
+    let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read);
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await? == 0 {
             return Ok(());
         }
-    };
-    let reply = match command {
-        Command::Status => Reply::ok("status", status.lock().ok().map(|status| status.clone())),
-        Command::PairStart { listen } => pairing.start(listen.as_deref()).await,
-        Command::PairConnect {
-            connect,
-            code,
-            name,
-        } => pairing.connect(&connect, &code, name.as_deref()).await,
-        Command::PairCancel => {
-            pairing.cancel().await;
-            Reply::ok("pairing cancelled", pairing.snapshot())
-        }
-        Command::Layout { announce } => {
-            let mut graph = layout.lock().expect("layout mutex");
-            match graph.set(announce.outputs, announce.edges) {
-                Ok(()) => {
-                    let announcement = graph.announcement();
-                    if let Err(err) = persist_layout(&layout_path, &announcement) {
-                        Reply::error(format!("layout not persisted: {err}"))
-                    } else {
-                        if let Ok(mut status) = status.lock() {
-                            status.layout_revision = Some(announcement.revision);
-                            status.layout = Some(announcement);
+        let command: Command = match serde_json::from_str(line.trim()) {
+            Ok(command) => command,
+            Err(err) => {
+                write_reply(&mut write, &Reply::error(format!("invalid command: {err}"))).await?;
+                return Ok(());
+            }
+        };
+        let reply = match command {
+            Command::Status => Reply::ok("status", status.lock().ok().map(|status| status.clone())),
+            Command::PairStart { listen } => pairing.start(listen.as_deref()).await,
+            Command::PairConnect {
+                connect,
+                code,
+                name,
+            } => pairing.connect(&connect, &code, name.as_deref()).await,
+            Command::PairCancel => {
+                pairing.cancel().await;
+                Reply::ok("pairing cancelled", pairing.snapshot())
+            }
+            Command::Layout { announce } => {
+                let mut graph = layout.lock().expect("layout mutex");
+                match graph.set(announce.outputs, announce.edges) {
+                    Ok(()) => {
+                        let announcement = graph.announcement();
+                        if let Err(err) = persist_layout(&layout_path, &announcement) {
+                            Reply::error(format!("layout not persisted: {err}"))
+                        } else {
+                            if let Ok(mut status) = status.lock() {
+                                status.layout_revision = Some(announcement.revision);
+                                status.layout = Some(announcement);
+                            }
+                            Reply::ok(format!("layout revision {}", graph.revision()), None)
                         }
-                        Reply::ok(format!("layout revision {}", graph.revision()), None)
                     }
+                    Err(err) => Reply::error(format!("layout rejected: {err:?}")),
                 }
-                Err(err) => Reply::error(format!("layout rejected: {err:?}")),
             }
-        }
-        Command::NetworkCreate { name } => {
-            let (tx, rx) = oneshot::channel();
-            if events
-                .send(Event::NetworkCreate { name, reply: tx })
-                .await
-                .is_err()
-            {
-                Reply::error("daemon stopped")
-            } else {
-                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
-            }
-        }
-        Command::NetworkActivate { id } => {
-            let (tx, rx) = oneshot::channel();
-            if events
-                .send(Event::NetworkActivate { id, reply: tx })
-                .await
-                .is_err()
-            {
-                Reply::error("daemon stopped")
-            } else {
-                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
-            }
-        }
-        Command::NetworkLeave { network } => {
-            let (tx, rx) = oneshot::channel();
-            if events
-                .send(Event::NetworkLeave { network, reply: tx })
-                .await
-                .is_err()
-            {
-                Reply::error("daemon stopped")
-            } else {
-                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
-            }
-        }
-        Command::NetworkClose { network } => {
-            let (tx, rx) = oneshot::channel();
-            if events
-                .send(Event::NetworkClose { network, reply: tx })
-                .await
-                .is_err()
-            {
-                Reply::error("daemon stopped")
-            } else {
-                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
-            }
-        }
-        Command::SetTopology { topology } => {
-            let (tx, rx) = oneshot::channel();
-            if events
-                .send(Event::SetTopology {
-                    topology,
-                    reply: tx,
-                })
-                .await
-                .is_err()
-            {
-                Reply::error("daemon stopped")
-            } else {
-                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
-            }
-        }
-        Command::TakeFocus => {
-            let (tx, rx) = oneshot::channel();
-            if events.send(Event::TakeFocus { reply: tx }).await.is_err() {
-                Reply::error("daemon stopped")
-            } else {
-                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
-            }
-        }
-        Command::Reconnect => {
-            let (tx, rx) = oneshot::channel();
-            if events.send(Event::Reconnect { reply: tx }).await.is_err() {
-                Reply::error("daemon stopped")
-            } else {
-                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
-            }
-        }
-        Command::Suspend => {
-            let (tx, rx) = oneshot::channel();
-            if events.send(Event::Suspend { reply: tx }).await.is_err() {
-                Reply::error("daemon stopped")
-            } else {
-                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
-            }
-        }
-        Command::Resume => {
-            let (tx, rx) = oneshot::channel();
-            if events.send(Event::Resume { reply: tx }).await.is_err() {
-                Reply::error("daemon stopped")
-            } else {
-                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
-            }
-        }
-        Command::Shutdown => {
-            let (tx, rx) = oneshot::channel();
-            if events.send(Event::Shutdown { reply: tx }).await.is_err() {
-                Reply::error("daemon stopped")
-            } else {
-                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
-            }
-        }
-        Command::EdgePrepare => {
-            let _ = events.send(Event::EdgePrepare).await;
-            Reply::ok("edge approach acknowledged", None)
-        }
-        command @ Command::Edge { .. } => {
-            let (side, along) = match (command.side(), command.along()) {
-                (Some(side), Some(along)) => (side, along),
-                _ => {
-                    write_reply(&mut stream, &Reply::error("invalid edge hint")).await?;
-                    return Ok(());
+            Command::NetworkCreate { name } => {
+                let (tx, rx) = oneshot::channel();
+                if events
+                    .send(Event::NetworkCreate { name, reply: tx })
+                    .await
+                    .is_err()
+                {
+                    Reply::error("daemon stopped")
+                } else {
+                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
                 }
-            };
-            let (tx, rx) = oneshot::channel();
-            if events
-                .send(Event::Edge {
-                    side,
-                    along,
-                    reply: tx,
-                })
-                .await
-                .is_err()
-            {
-                Reply::error("daemon stopped")
-            } else {
-                rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
             }
-        }
-    };
-    write_reply(&mut stream, &reply).await
+            Command::NetworkActivate { id } => {
+                let (tx, rx) = oneshot::channel();
+                if events
+                    .send(Event::NetworkActivate { id, reply: tx })
+                    .await
+                    .is_err()
+                {
+                    Reply::error("daemon stopped")
+                } else {
+                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                }
+            }
+            Command::NetworkLeave { network } => {
+                let (tx, rx) = oneshot::channel();
+                if events
+                    .send(Event::NetworkLeave { network, reply: tx })
+                    .await
+                    .is_err()
+                {
+                    Reply::error("daemon stopped")
+                } else {
+                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                }
+            }
+            Command::NetworkClose { network } => {
+                let (tx, rx) = oneshot::channel();
+                if events
+                    .send(Event::NetworkClose { network, reply: tx })
+                    .await
+                    .is_err()
+                {
+                    Reply::error("daemon stopped")
+                } else {
+                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                }
+            }
+            Command::SetTopology { topology } => {
+                let (tx, rx) = oneshot::channel();
+                if events
+                    .send(Event::SetTopology {
+                        topology,
+                        reply: tx,
+                    })
+                    .await
+                    .is_err()
+                {
+                    Reply::error("daemon stopped")
+                } else {
+                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                }
+            }
+            Command::TakeFocus => {
+                let (tx, rx) = oneshot::channel();
+                if events.send(Event::TakeFocus { reply: tx }).await.is_err() {
+                    Reply::error("daemon stopped")
+                } else {
+                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                }
+            }
+            Command::Reconnect => {
+                let (tx, rx) = oneshot::channel();
+                if events.send(Event::Reconnect { reply: tx }).await.is_err() {
+                    Reply::error("daemon stopped")
+                } else {
+                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                }
+            }
+            Command::Suspend => {
+                let (tx, rx) = oneshot::channel();
+                if events.send(Event::Suspend { reply: tx }).await.is_err() {
+                    Reply::error("daemon stopped")
+                } else {
+                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                }
+            }
+            Command::Resume => {
+                let (tx, rx) = oneshot::channel();
+                if events.send(Event::Resume { reply: tx }).await.is_err() {
+                    Reply::error("daemon stopped")
+                } else {
+                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                }
+            }
+            Command::Shutdown => {
+                let (tx, rx) = oneshot::channel();
+                if events.send(Event::Shutdown { reply: tx }).await.is_err() {
+                    Reply::error("daemon stopped")
+                } else {
+                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                }
+            }
+            Command::EdgePrepare => {
+                let _ = events.send(Event::EdgePrepare).await;
+                Reply::ok("edge approach acknowledged", None)
+            }
+            command @ Command::Edge { .. } => {
+                let (side, along) = match (command.side(), command.along()) {
+                    (Some(side), Some(along)) => (side, along),
+                    _ => {
+                        write_reply(&mut write, &Reply::error("invalid edge hint")).await?;
+                        return Ok(());
+                    }
+                };
+                let (tx, rx) = oneshot::channel();
+                if events
+                    .send(Event::Edge {
+                        side,
+                        along,
+                        reply: tx,
+                    })
+                    .await
+                    .is_err()
+                {
+                    Reply::error("daemon stopped")
+                } else {
+                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                }
+            }
+        };
+        write_reply(&mut write, &reply).await?;
+    }
 }
 
-async fn write_reply(stream: &mut UnixStream, reply: &Reply) -> io::Result<()> {
+async fn write_reply<W: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut W,
+    reply: &Reply,
+) -> io::Result<()> {
     let mut line = serde_json::to_vec(reply).map_err(io::Error::other)?;
     line.push(b'\n');
     stream.write_all(&line).await?;
@@ -1839,7 +1855,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             let events = std::mem::take(&mut deferred_pointer);
                             send_helper(
                                 &helper,
-                                HelperCommand::Apply(InputBatch {
+                                HelperCommand::ApplyNow(InputBatch {
                                     epoch: generation as u32,
                                     seq: 0,
                                     events,
@@ -2633,7 +2649,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 // An explicit takeover bypasses both the
                                 // stale-owner and guard checks; it is how the
                                 // operator recovers when both sides disagree.
-                                let from_current_owner = peer == focus;
+                                let from_current_owner = peer == focus && side.is_some();
                                 let adopt = adopt_focus_claim(FocusClaim {
                                     takeover,
                                     guarded,

@@ -318,6 +318,9 @@ impl Capture {
             let rescan = tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                // The first interval tick is immediate; do not spend it on a
+                // full input-device rescan during the grab handoff.
+                tick.tick().await;
                 loop {
                     tick.tick().await;
                     if rescan_closed.load(Ordering::Acquire) {

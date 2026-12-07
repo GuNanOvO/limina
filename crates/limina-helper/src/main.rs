@@ -252,6 +252,8 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
     // Input-less targets would otherwise rescan every /dev/input/event* on
     // every Approach (up to 10 Hz), blocking injection and warp.
     let mut no_input_until: Option<Instant> = None;
+    let (prewarm_tx, mut prewarm_rx) = mpsc::channel::<(Option<PreparedCapture>, bool)>(1);
+    let mut prewarm_pending = false;
     let mut capture_events: Option<mpsc::Receiver<InputEvent>> = None;
     let mut monitor: Option<LocalMonitor> = None;
     let mut local_activity: Option<mpsc::Receiver<()>> = None;
@@ -401,6 +403,21 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                         }
                         capture_events = None;
                         reply(&out_tx, true, "released").await;
+                        if !prewarm_pending
+                            && prepared.is_none()
+                            && !no_input_until.is_some_and(|until| Instant::now() < until)
+                        {
+                            prewarm_pending = true;
+                            let tx = prewarm_tx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let result = match discover() {
+                                    Ok(devices) if devices.is_empty() => (None, true),
+                                    Ok(devices) => (Capture::prepare(&devices).ok(), false),
+                                    Err(_) => (None, false),
+                                };
+                                let _ = tx.blocking_send(result);
+                            });
+                        }
                     }
                     Request::MonitorLocal => {
                         if let Some(mut old) = monitor.take() {
@@ -487,6 +504,20 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                             Err(err) => {
                                 reply(&out_tx, false, format!("release failed: {err}")).await;
                             }
+                        }
+                    }
+                }
+            }
+            prepared_new = prewarm_rx.recv() => {
+                prewarm_pending = false;
+                if let Some((candidate, empty)) = prepared_new {
+                    if empty {
+                        no_input_until =
+                            Some(Instant::now() + Duration::from_secs(5));
+                    } else if let Some(candidate) = candidate {
+                        no_input_until = None;
+                        if prepared.is_none() && capture.is_none() {
+                            prepared = Some(candidate);
                         }
                     }
                 }
