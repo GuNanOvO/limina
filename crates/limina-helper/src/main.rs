@@ -200,6 +200,18 @@ fn gid_for_name(name: &str) -> Option<u32> {
     })
 }
 
+fn start_prewarm(tx: &mpsc::Sender<(Option<PreparedCapture>, bool)>) {
+    let tx = tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let result = match discover() {
+            Ok(devices) if devices.is_empty() => (None, true),
+            Ok(devices) => (Capture::prepare(&devices).ok(), false),
+            Err(_) => (None, false),
+        };
+        let _ = tx.blocking_send(result);
+    });
+}
+
 async fn handle_client(stream: UnixStream) -> io::Result<()> {
     let (read, write) = stream.into_split();
     let (out_tx, mut out_rx) = mpsc::channel(512);
@@ -311,36 +323,23 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                             reply(&out_tx, false, "no keyboard or pointer found").await;
                             continue;
                         }
-                        match discover() {
-                            Ok(devices) if devices.is_empty() => {
-                                no_input_until =
-                                    Some(Instant::now() + Duration::from_secs(5));
-                                reply(&out_tx, false, "no keyboard or pointer found").await;
-                            }
-                            Ok(devices) => {
-                                no_input_until = None;
-                                match Capture::prepare(&devices) {
-                                    Ok(new_prepared) => {
-                                        prepared = Some(new_prepared);
-                                        reply(&out_tx, true, "prepared").await;
-                                    }
-                                    Err(err) => {
-                                        reply(&out_tx, false, format!("prepare failed: {err}"))
-                                            .await;
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                reply(&out_tx, false, format!("discover failed: {err}")).await;
-                            }
-                        }
+                        prewarm_pending = true;
+                        start_prewarm(&prewarm_tx);
+                        reply(&out_tx, true, "capture prewarm started").await;
                     }
                     Request::Grab => {
-                        if capture.is_none()
-                            && prepared.is_none()
-                            && no_input_until.is_some_and(|until| Instant::now() < until)
-                        {
-                            reply(&out_tx, false, "no keyboard or pointer found").await;
+                        if capture.is_none() && prepared.is_none() {
+                            if prewarm_pending {
+                                reply(&out_tx, false, "capture prewarm in progress").await;
+                                continue;
+                            }
+                            if no_input_until.is_some_and(|until| Instant::now() < until) {
+                                reply(&out_tx, false, "no keyboard or pointer found").await;
+                                continue;
+                            }
+                            prewarm_pending = true;
+                            start_prewarm(&prewarm_tx);
+                            reply(&out_tx, false, "capture prewarm in progress").await;
                             continue;
                         }
                         if let Some(mut old) = capture.take() {
@@ -412,15 +411,7 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                             && !no_input_until.is_some_and(|until| Instant::now() < until)
                         {
                             prewarm_pending = true;
-                            let tx = prewarm_tx.clone();
-                            tokio::task::spawn_blocking(move || {
-                                let result = match discover() {
-                                    Ok(devices) if devices.is_empty() => (None, true),
-                                    Ok(devices) => (Capture::prepare(&devices).ok(), false),
-                                    Err(_) => (None, false),
-                                };
-                                let _ = tx.blocking_send(result);
-                            });
+                            start_prewarm(&prewarm_tx);
                         }
                     }
                     Request::MonitorLocal => {

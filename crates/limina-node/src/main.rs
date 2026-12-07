@@ -902,6 +902,10 @@ fn helper_has_no_devices(err: &io::Error) -> bool {
     err.to_string().contains("no keyboard or pointer found")
 }
 
+fn helper_is_prewarming(err: &io::Error) -> bool {
+    err.to_string().contains("capture prewarm in progress")
+}
+
 async fn apply_pending(helper: &mut HelperClient, pending: &mut Vec<InputEvent>) -> bool {
     if pending.is_empty() {
         return true;
@@ -958,6 +962,9 @@ async fn helper_loop(
                 Err(err) if helper_has_no_devices(&err) => {
                     tracing::info!("helper reconnect has no input devices yet");
                 }
+                Err(err) if helper_is_prewarming(&err) => {
+                    tracing::info!("helper reconnect is prewarming capture");
+                }
                 Err(err) => {
                     tracing::warn!(%err, "helper reconnect grab failed");
                     break;
@@ -967,7 +974,7 @@ async fn helper_loop(
             tracing::debug!(%err, "startup helper release was a no-op");
         }
         tracing::info!("helper connected; local capture requested={capture_requested}");
-        let mut regrab = tokio::time::interval(Duration::from_secs(15));
+        let mut regrab = tokio::time::interval(Duration::from_millis(250));
         regrab.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut apply_timer = tokio::time::interval(Duration::from_millis(2));
         apply_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1055,6 +1062,9 @@ async fn helper_loop(
                                             let _ = node_events
                                                 .send(Event::InputDevicesUnavailable)
                                                 .await;
+                                        }
+                                        Err(err) if helper_is_prewarming(&err) => {
+                                            captured = false;
                                         }
                                         Err(_) => break,
                                     }
@@ -1158,6 +1168,10 @@ async fn helper_loop(
                                     let _ = node_events
                                         .send(Event::InputDevicesUnavailable)
                                         .await;
+                                    true
+                                }
+                                Err(err) if helper_is_prewarming(&err) => {
+                                    captured = false;
                                     true
                                 }
                                 Err(_) => false,
