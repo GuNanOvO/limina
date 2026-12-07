@@ -303,6 +303,10 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                             reply(&out_tx, true, "already prepared").await;
                             continue;
                         }
+                        if prewarm_pending {
+                            reply(&out_tx, false, "capture prewarm in progress").await;
+                            continue;
+                        }
                         if no_input_until.is_some_and(|until| Instant::now() < until) {
                             reply(&out_tx, false, "no keyboard or pointer found").await;
                             continue;

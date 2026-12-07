@@ -79,6 +79,7 @@ struct Args {
 
 enum Event {
     EdgePrepare,
+    InputDevicesUnavailable,
     WarpStarted,
     WarpCompleted,
     Edge {
@@ -972,10 +973,12 @@ async fn helper_loop(
         apply_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pending_apply: Vec<InputEvent> = Vec::new();
         loop {
-            // Fair selection: a continuous local capture stream must not
-            // starve release/grab/warp commands. Warp still has a dedicated
-            // channel and is never mixed into the apply queue.
+            // Warp and critical control commands outrank both the apply
+            // batch queue and local capture. The bounded apply channel only
+            // runs when no critical command is waiting, so it cannot starve
+            // release/grab during a handoff.
             tokio::select! {
+                biased;
                 command = warps.recv() => {
                     let Some(HelperCommand::Warp { side, along }) = command else {
                         return;
@@ -998,7 +1001,7 @@ async fn helper_loop(
                     );
                     let _ = node_events.send(Event::WarpCompleted).await;
                 }
-                command = commands.recv() => {
+                command = commands.recv(), if critical.is_empty() => {
                     match command {
                         Some(HelperCommand::ApplyNow(batch)) => {
                             if helper.apply_fast(&batch).await.is_err() {
@@ -1048,6 +1051,10 @@ async fn helper_loop(
                                         }
                                         Err(err) if helper_has_no_devices(&err) => {
                                             captured = false;
+                                            capture_requested = false;
+                                            let _ = node_events
+                                                .send(Event::InputDevicesUnavailable)
+                                                .await;
                                         }
                                         Err(_) => break,
                                     }
@@ -1147,6 +1154,10 @@ async fn helper_loop(
                                 }
                                 Err(err) if helper_has_no_devices(&err) => {
                                     captured = false;
+                                    capture_requested = false;
+                                    let _ = node_events
+                                        .send(Event::InputDevicesUnavailable)
+                                        .await;
                                     true
                                 }
                                 Err(_) => false,
@@ -1851,6 +1862,12 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 send_helper(&helper, HelperCommand::PrepareLocal).await;
                             }
                         }
+                    }
+                    Event::InputDevicesUnavailable => {
+                        // Stop the 15s regrab loop from repeatedly scanning an
+                        // input-less machine. A later focus transition will
+                        // request capture again if devices appear.
+                        local_capture = false;
                     }
                     Event::WarpStarted => {
                         // The warp can run later than the focus message while
@@ -2696,7 +2713,12 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                         deferred_pointer.clear();
                                     }
                                     if owner_changed {
-                                        send_helper(&helper, HelperCommand::ReleaseAll).await;
+                                        // If capture is active, set_local_capture's
+                                        // release path already queues ReleaseAll;
+                                        // avoid a duplicate helper round trip.
+                                        if !local_capture {
+                                            send_helper(&helper, HelperCommand::ReleaseAll).await;
+                                        }
                                         focus_guard_until =
                                             Some(Instant::now() + Duration::from_millis(40));
                                     }
