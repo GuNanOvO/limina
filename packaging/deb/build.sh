@@ -64,6 +64,7 @@ install -m755 packaging/limina-askpass.sh "$STAGE/usr/lib/limina/limina-askpass"
 install -m644 packaging/udev/70-limina.rules "$STAGE/etc/udev/rules.d/70-limina.rules"
 install -m644 packaging/tmpfiles/limina.conf "$STAGE/etc/tmpfiles.d/limina.conf"
 install -m644 README.md "$STAGE/usr/share/doc/limina/README.md"
+printf '%s\n' "$VERSION" >"$STAGE/usr/share/doc/limina/VERSION"
 cp -r assets/kwin/limina "$STAGE/usr/share/limina/kwin/limina-edge"
 
 cat >"$STAGE/DEBIAN/control" <<CONTROL
@@ -84,6 +85,18 @@ CONTROL
 cat >"$STAGE/DEBIAN/postinst" <<'POSTINST'
 #!/bin/sh
 set -e
+EXPECTED_VERSION="$(cat /usr/share/doc/limina/VERSION 2>/dev/null || true)"
+if [ -n "$EXPECTED_VERSION" ]; then
+    for binary in /usr/local/bin/liminad /usr/local/bin/limina /usr/local/bin/limina-agent \
+        /usr/local/bin/limina-bridge /usr/local/libexec/limina-helper; do
+        reported="$("$binary" --version 2>/dev/null | awk '{print $NF}')"
+        if [ "$reported" != "$EXPECTED_VERSION" ]; then
+            echo "limina: $binary reports ${reported:-nothing}, expected $EXPECTED_VERSION" >&2
+            echo "limina: package contains stale binaries; refusing to configure." >&2
+            exit 1
+        fi
+    done
+fi
 groupadd --system limina-helper 2>/dev/null || true
 groupadd --system limina 2>/dev/null || true
 if ! id limina >/dev/null 2>&1; then
