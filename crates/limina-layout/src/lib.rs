@@ -200,6 +200,95 @@ impl Topology {
         self.announce.aligned
     }
 
+    /// Recompute reciprocal adjacency edges from the canvas rectangles.
+    /// Each side chooses at most one neighbour, preferring the smallest gap
+    /// and then the largest perpendicular overlap. Only pairs that choose each
+    /// other are committed, so the result always satisfies the topology
+    /// invariants. Sizes are `(peer, width, height)` in canvas units.
+    pub fn sync_edges_from_positions(
+        &mut self,
+        local: PeerId,
+        sizes: &[(PeerId, i32, i32)],
+    ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        use std::collections::HashMap;
+        let mut rectangles: HashMap<PeerId, (i32, i32, i32, i32)> = HashMap::new();
+        for node in &self.announce.nodes {
+            let (width, height) = sizes
+                .iter()
+                .find(|(peer, _, _)| *peer == node.peer)
+                .map(|(_, width, height)| (*width, *height))
+                .unwrap_or((1920, 1080));
+            rectangles.insert(node.peer, (node.x, node.y, width.max(1), height.max(1)));
+        }
+
+        let mut chosen: HashMap<(PeerId, Side), (PeerId, i64, i64)> = HashMap::new();
+        for &from in &self
+            .announce
+            .nodes
+            .iter()
+            .map(|node| node.peer)
+            .collect::<Vec<_>>()
+        {
+            let Some(&(ax, ay, aw, ah)) = rectangles.get(&from) else {
+                continue;
+            };
+            for &to in &self
+                .announce
+                .nodes
+                .iter()
+                .map(|node| node.peer)
+                .collect::<Vec<_>>()
+            {
+                if from == to {
+                    continue;
+                }
+                let Some(&(bx, by, bw, bh)) = rectangles.get(&to) else {
+                    continue;
+                };
+                let horizontal_overlap = (ay + ah).min(by + bh) - ay.max(by);
+                let vertical_overlap = (ax + aw).min(bx + bw) - ax.max(bx);
+                let candidates = [
+                    (Side::Right, bx - (ax + aw), i64::from(horizontal_overlap)),
+                    (Side::Left, ax - (bx + bw), i64::from(horizontal_overlap)),
+                    (Side::Bottom, by - (ay + ah), i64::from(vertical_overlap)),
+                    (Side::Top, ay - (by + bh), i64::from(vertical_overlap)),
+                ];
+                for (side, gap, overlap) in candidates {
+                    if overlap <= 0 || gap < 0 {
+                        continue;
+                    }
+                    let gap = i64::from(gap);
+                    let entry = chosen.entry((from, side)).or_insert((to, gap, overlap));
+                    if (gap, -overlap, to.0) < (entry.1, -entry.2, entry.0.0) {
+                        *entry = (to, gap, overlap);
+                    }
+                }
+            }
+        }
+
+        let mut edges = Vec::new();
+        for ((from, side), (to, _, _)) in &chosen {
+            if chosen
+                .get(&(*to, side.opposite()))
+                .is_some_and(|(back, _, _)| back == from)
+            {
+                edges.push(TopologyEdge {
+                    from: *from,
+                    side: *side,
+                    to: *to,
+                });
+            }
+        }
+        edges.sort_by_key(|edge| (edge.from.0, edge.side as u8));
+        if self.announce.edges == edges {
+            return Ok(None);
+        }
+        self.announce.edges = edges;
+        self.announce.author = local;
+        self.bump();
+        Ok(Some(self.announcement()))
+    }
+
     pub fn set_aligned(
         &mut self,
         local: PeerId,
@@ -828,5 +917,104 @@ mod overlap_tests {
         assert_eq!(edge_overlap(&left, Side::Right, &diagonal), None);
         let detached = output(2, 1930, 0, 1920, 1080);
         assert_eq!(edge_overlap(&left, Side::Right, &detached), None);
+    }
+}
+
+#[cfg(test)]
+mod position_edges_tests {
+    use super::*;
+
+    fn peer(value: u8) -> PeerId {
+        PeerId([value; 16])
+    }
+
+    fn setup() -> (Topology, PeerId, PeerId) {
+        let a = peer(1);
+        let b = peer(2);
+        let mut topology = Topology::empty(a, "a");
+        topology.upsert_node(b, "b").expect("add b");
+        (topology, a, b)
+    }
+
+    fn sync(topology: &mut Topology, a: PeerId, b: PeerId) {
+        topology
+            .sync_edges_from_positions(a, &[(a, 1000, 800), (b, 1000, 800)])
+            .expect("sync");
+    }
+
+    fn sides(topology: &Topology) -> Vec<(u8, Side, u8)> {
+        let mut sides: Vec<(u8, Side, u8)> = topology
+            .edges()
+            .iter()
+            .map(|edge| (edge.from.0[0], edge.side, edge.to.0[0]))
+            .collect();
+        sides.sort_by_key(|edge| (edge.0, edge.1 as u8));
+        sides
+    }
+
+    #[test]
+    fn derives_all_four_cardinal_directions() {
+        for (dx, dy, expected) in [
+            (1100, 0, vec![(1, Side::Right, 2), (2, Side::Left, 1)]),
+            (-1100, 0, vec![(1, Side::Left, 2), (2, Side::Right, 1)]),
+            (0, 900, vec![(1, Side::Bottom, 2), (2, Side::Top, 1)]),
+            (0, -900, vec![(1, Side::Top, 2), (2, Side::Bottom, 1)]),
+        ] {
+            let (mut topology, a, b) = setup();
+            topology.set_position(a, a, 0, 0).expect("a");
+            topology.set_position(a, b, dx, dy).expect("b");
+            sync(&mut topology, a, b);
+            assert_eq!(sides(&topology), expected, "delta {dx},{dy}");
+        }
+    }
+
+    #[test]
+    fn moving_a_node_replaces_the_old_edge() {
+        let (mut topology, a, b) = setup();
+        topology.set_position(a, a, 0, 0).expect("a");
+        topology.set_position(a, b, 1100, 0).expect("right");
+        sync(&mut topology, a, b);
+        assert_eq!(sides(&topology).len(), 2);
+
+        topology.set_position(a, b, -1100, 0).expect("left");
+        sync(&mut topology, a, b);
+        assert_eq!(
+            sides(&topology),
+            vec![(1, Side::Left, 2), (2, Side::Right, 1)]
+        );
+    }
+
+    #[test]
+    fn three_nodes_form_a_symmetric_chain() {
+        let a = peer(1);
+        let b = peer(2);
+        let c = peer(3);
+        let mut topology = Topology::empty(a, "a");
+        topology.upsert_node(b, "b").expect("b");
+        topology.upsert_node(c, "c").expect("c");
+        topology.set_position(a, a, 0, 0).expect("a");
+        topology.set_position(a, b, 1100, 0).expect("b");
+        topology.set_position(a, c, 2200, 0).expect("c");
+        topology
+            .sync_edges_from_positions(a, &[(a, 1000, 800), (b, 1000, 800), (c, 1000, 800)])
+            .expect("sync");
+        assert_eq!(
+            sides(&topology),
+            vec![
+                (1, Side::Right, 2),
+                (2, Side::Left, 1),
+                (2, Side::Right, 3),
+                (3, Side::Left, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn diagonal_nodes_have_no_edge() {
+        let (mut topology, a, b) = setup();
+        topology.set_position(a, a, 0, 0).expect("a");
+        topology.set_position(a, b, 1100, 900).expect("b");
+        sync(&mut topology, a, b);
+        assert!(sides(&topology).is_empty());
     }
 }

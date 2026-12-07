@@ -1621,6 +1621,25 @@ fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<A
     if let Some((from, side, target)) = edit {
         let author = local.unwrap_or(from);
         let mut edited = topology.clone();
+        if let Some(to) = target {
+            let shapes = canvas_shapes(&nodes, &model.status.peer_outputs);
+            let from_pos = edited
+                .nodes()
+                .iter()
+                .find(|node| node.peer == from)
+                .map(|node| (node.x, node.y));
+            if let (Some(from_pos), Some(from_shape), Some(to_shape)) =
+                (from_pos, shapes.get(&from.0), shapes.get(&to.0))
+            {
+                let (x, y) = side_aligned_position(
+                    from_pos,
+                    (from_shape.width, from_shape.height),
+                    (to_shape.width, to_shape.height),
+                    side,
+                );
+                let _ = edited.set_position(author, to, x, y);
+            }
+        }
         let result = match target {
             Some(to) => edited.set_edge(author, from, side, to).map(Some),
             None => edited.clear_edge(author, from, side),
@@ -1646,28 +1665,63 @@ fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<A
     }
 }
 
-fn topology_canvas(
-    ui: &mut egui::Ui,
-    topology: &limina_layout::Topology,
+fn side_aligned_position(
+    from: (i32, i32),
+    from_size: (i32, i32),
+    to_size: (i32, i32),
+    side: limina_proto::Side,
+) -> (i32, i32) {
+    match side {
+        limina_proto::Side::Right => (from.0 + from_size.0, from.1 + (from_size.1 - to_size.1) / 2),
+        limina_proto::Side::Left => (from.0 - to_size.0, from.1 + (from_size.1 - to_size.1) / 2),
+        limina_proto::Side::Bottom => {
+            (from.0 + (from_size.0 - to_size.0) / 2, from.1 + from_size.1)
+        }
+        limina_proto::Side::Top => (from.0 + (from_size.0 - to_size.0) / 2, from.1 - to_size.1),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DeviceShape {
+    outputs: Vec<(i32, i32, u16, u16)>,
+    width: i32,
+    height: i32,
+}
+
+#[derive(Clone, Debug)]
+struct CanvasViewport {
+    min_x: f32,
+    min_y: f32,
+    scale: f32,
+    origin: egui::Pos2,
+}
+
+#[derive(Clone, Debug)]
+struct CanvasDrag {
+    peer: [u8; 16],
+    start: egui::Pos2,
+    pointer: egui::Pos2,
+    viewport: CanvasViewport,
+}
+
+#[derive(Clone, Debug)]
+struct CanvasPending {
+    revision: u64,
+    positions: BTreeMap<[u8; 16], egui::Pos2>,
+    edges: Vec<(
+        limina_proto::PeerId,
+        limina_proto::Side,
+        limina_proto::PeerId,
+    )>,
+    since: std::time::Instant,
+}
+
+fn canvas_shapes(
+    nodes: &[limina_proto::TopologyNode],
     peer_outputs: &[limina_ipc::PeerOutputs],
-    local: Option<limina_proto::PeerId>,
-    actions: &UnboundedSender<Action>,
-    error: &mut Option<String>,
-) {
-    let nodes = topology.nodes().to_vec();
-    if nodes.len() < 2 {
-        return;
-    }
-    // Each machine is rendered from its real monitor rectangles. The union is
-    // normalized to a local origin so multi-monitor machines keep their
-    // internal gaps and aspect ratio.
-    struct Shape {
-        outputs: Vec<(i32, i32, u16, u16)>,
-        width: i32,
-        height: i32,
-    }
-    let mut shapes: BTreeMap<[u8; 16], Shape> = BTreeMap::new();
-    for node in &nodes {
+) -> BTreeMap<[u8; 16], DeviceShape> {
+    let mut shapes = BTreeMap::new();
+    for node in nodes {
         let hex_peer = peer_hex(node.peer);
         let mut outputs: Vec<(i32, i32, u16, u16)> = peer_outputs
             .iter()
@@ -1704,233 +1758,429 @@ fn topology_canvas(
             .max(1);
         shapes.insert(
             node.peer.0,
-            Shape {
+            DeviceShape {
                 outputs,
                 width,
                 height,
             },
         );
     }
+    shapes
+}
 
-    // Persist drag positions in egui's temp store between frames; the
-    // authoritative topology is only updated on drop.
-    let state_id = egui::Id::new("limina-layout-canvas-positions");
-    let moved_id = egui::Id::new("limina-layout-canvas-moved");
-    let mut positions: BTreeMap<[u8; 16], (i32, i32)> =
-        ui.data(|data| data.get_temp(state_id)).unwrap_or_default();
-    let mut moved: BTreeMap<[u8; 16], (i32, i32)> =
-        ui.data(|data| data.get_temp(moved_id)).unwrap_or_default();
-    let auto_layout = moved.is_empty() && nodes.iter().all(|node| node.x == 0 && node.y == 0);
-    if auto_layout {
-        // Auto placement is geometry-dependent. Recompute it whenever the
-        // reported monitor sizes change so a late portrait report does not
-        // leave a card sized for the 16:9 fallback position.
-        positions.clear();
-        let gap = 180;
-        let total: i32 = nodes
-            .iter()
-            .filter_map(|node| shapes.get(&node.peer.0))
-            .map(|shape| shape.width)
-            .sum::<i32>()
-            + gap * (nodes.len().saturating_sub(1) as i32);
-        let max_h = nodes
-            .iter()
-            .filter_map(|node| shapes.get(&node.peer.0))
-            .map(|shape| shape.height)
-            .max()
-            .unwrap_or(1080);
-        let mut cursor = -total / 2;
-        for node in &nodes {
-            let shape = shapes.get(&node.peer.0);
-            let width = shape.map(|shape| shape.width).unwrap_or(1920);
-            let height = shape.map(|shape| shape.height).unwrap_or(1080);
-            positions.insert(node.peer.0, (cursor, (max_h - height) / 2));
-            cursor += width + gap;
-        }
-    } else {
-        for node in &nodes {
-            if (node.x != 0 || node.y != 0) && !moved.contains_key(&node.peer.0) {
-                positions.insert(node.peer.0, (node.x, node.y));
-            }
-            positions.entry(node.peer.0).or_insert((node.x, node.y));
-        }
+fn canvas_viewport(
+    rect: egui::Rect,
+    positions: &BTreeMap<[u8; 16], egui::Pos2>,
+    shapes: &BTreeMap<[u8; 16], DeviceShape>,
+) -> CanvasViewport {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (peer, position) in positions {
+        let Some(shape) = shapes.get(peer) else {
+            continue;
+        };
+        min_x = min_x.min(position.x);
+        min_y = min_y.min(position.y);
+        max_x = max_x.max(position.x + shape.width as f32);
+        max_y = max_y.max(position.y + shape.height as f32);
     }
-    ui.data_mut(|data| data.insert_temp(state_id, positions.clone()));
+    if !min_x.is_finite() || max_x <= min_x || max_y <= min_y {
+        return CanvasViewport {
+            min_x: 0.0,
+            min_y: 0.0,
+            scale: 0.2,
+            origin: rect.min + egui::vec2(28.0, 28.0),
+        };
+    }
+    let scale = ((rect.width() - 56.0) / (max_x - min_x).max(1.0))
+        .min((rect.height() - 64.0) / (max_y - min_y).max(1.0))
+        .clamp(0.02, 0.45);
+    let used_w = (max_x - min_x) * scale;
+    let used_h = (max_y - min_y) * scale;
+    CanvasViewport {
+        min_x,
+        min_y,
+        scale,
+        origin: egui::pos2(
+            rect.left() + 28.0 + (rect.width() - 56.0 - used_w).max(0.0) / 2.0,
+            rect.top() + 28.0 + (rect.height() - 64.0 - used_h).max(0.0) / 2.0,
+        ),
+    }
+}
 
-    let mut aligned = topology.aligned();
-    if ui
-        .checkbox(
-            &mut aligned,
-            tr("Align edges by canvas position", "按画布位置对齐"),
-        )
-        .changed()
-    {
-        let author = local.unwrap_or(nodes[0].peer);
-        let mut edited = topology.clone();
-        for node in &nodes {
-            if let Some(&(x, y)) = positions.get(&node.peer.0) {
-                if let Err(err) = edited.set_position(author, node.peer, x, y) {
-                    *error = Some(err.to_string());
+fn resolve_canvas_overlaps(
+    positions: &mut BTreeMap<[u8; 16], egui::Pos2>,
+    shapes: &BTreeMap<[u8; 16], DeviceShape>,
+) {
+    const GAP: f32 = 40.0;
+    let peers: Vec<[u8; 16]> = positions.keys().copied().collect();
+    for _ in 0..12 {
+        let mut moved = false;
+        for (index, a) in peers.iter().enumerate() {
+            for b in peers.iter().skip(index + 1) {
+                let (Some(pa), Some(pb), Some(sa), Some(sb)) = (
+                    positions.get(a),
+                    positions.get(b),
+                    shapes.get(a),
+                    shapes.get(b),
+                ) else {
+                    continue;
+                };
+                let overlap_x =
+                    (pa.x + sa.width as f32).min(pb.x + sb.width as f32) - pa.x.max(pb.x);
+                let overlap_y =
+                    (pa.y + sa.height as f32).min(pb.y + sb.height as f32) - pa.y.max(pb.y);
+                if overlap_x <= 0.0 || overlap_y <= 0.0 {
+                    continue;
+                }
+                moved = true;
+                let a_x = pa.x;
+                let a_y = pa.y;
+                if let Some(pb) = positions.get_mut(b) {
+                    if overlap_x <= overlap_y {
+                        if pb.x >= a_x {
+                            pb.x += overlap_x + GAP;
+                        } else {
+                            pb.x -= overlap_x + GAP;
+                        }
+                    } else if pb.y >= a_y {
+                        pb.y += overlap_y + GAP;
+                    } else {
+                        pb.y -= overlap_y + GAP;
+                    }
                 }
             }
         }
-        let _ = edited.set_aligned(author, aligned);
-        let _ = actions.send(Action::SetTopology(edited.announcement()));
+        if !moved {
+            break;
+        }
+    }
+}
+
+fn topology_canvas(
+    ui: &mut egui::Ui,
+    topology: &limina_layout::Topology,
+    peer_outputs: &[limina_ipc::PeerOutputs],
+    local: Option<limina_proto::PeerId>,
+    actions: &UnboundedSender<Action>,
+    error: &mut Option<String>,
+) {
+    let nodes = topology.nodes().to_vec();
+    if nodes.len() < 2 {
+        return;
+    }
+    let shapes = canvas_shapes(&nodes, peer_outputs);
+    let sizes: Vec<(limina_proto::PeerId, i32, i32)> = nodes
+        .iter()
+        .filter_map(|node| {
+            shapes
+                .get(&node.peer.0)
+                .map(|shape| (node.peer, shape.width, shape.height))
+        })
+        .collect();
+
+    let positions_id = egui::Id::new("limina-layout-canvas-positions");
+    let drag_id = egui::Id::new("limina-layout-canvas-drag");
+    let pending_id = egui::Id::new("limina-layout-canvas-pending");
+    let mut positions: BTreeMap<[u8; 16], egui::Pos2> = ui
+        .data(|data| data.get_temp(positions_id))
+        .unwrap_or_default();
+    let mut drag: Option<CanvasDrag> = ui.data(|data| data.get_temp(drag_id));
+    let mut pending: Option<CanvasPending> = ui.data(|data| data.get_temp(pending_id));
+
+    if let Some(commit) = pending.as_ref() {
+        if topology.revision() >= commit.revision || commit.since.elapsed() > Duration::from_secs(3)
+        {
+            pending = None;
+        } else {
+            positions = commit.positions.clone();
+        }
+    }
+    if pending.is_none() {
+        if drag.is_some() {
+            // Keep the drag accumulator stable while the pointer is down.
+        } else if nodes.iter().all(|node| node.x == 0 && node.y == 0) {
+            positions.clear();
+            let gap = 180;
+            let total: i32 = nodes
+                .iter()
+                .filter_map(|node| shapes.get(&node.peer.0))
+                .map(|shape| shape.width)
+                .sum::<i32>()
+                + gap * (nodes.len().saturating_sub(1) as i32);
+            let max_h = nodes
+                .iter()
+                .filter_map(|node| shapes.get(&node.peer.0))
+                .map(|shape| shape.height)
+                .max()
+                .unwrap_or(1080);
+            let mut cursor = -total / 2;
+            for node in &nodes {
+                let shape = shapes.get(&node.peer.0);
+                let width = shape.map(|shape| shape.width).unwrap_or(1920);
+                let height = shape.map(|shape| shape.height).unwrap_or(1080);
+                positions.insert(
+                    node.peer.0,
+                    egui::pos2(cursor as f32, ((max_h - height) / 2) as f32),
+                );
+                cursor += width + gap;
+            }
+        } else {
+            for node in &nodes {
+                positions.insert(node.peer.0, egui::pos2(node.x as f32, node.y as f32));
+            }
+        }
     }
 
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), 300.0),
         egui::Sense::hover(),
     );
-    ui.painter()
-        .rect_filled(rect, 0.0, egui::Color32::from_rgb(248, 245, 246));
-    ui.painter().rect_stroke(
-        rect,
-        0.0,
-        egui::Stroke::new(1.0_f32, INK),
-        egui::StrokeKind::Inside,
-    );
-    let min_x = nodes
-        .iter()
-        .filter_map(|node| positions.get(&node.peer.0).copied())
-        .map(|(x, _)| x)
-        .min()
-        .unwrap_or(0);
-    let min_y = nodes
-        .iter()
-        .filter_map(|node| positions.get(&node.peer.0).copied())
-        .map(|(_, y)| y)
-        .min()
-        .unwrap_or(0);
-    let max_x = nodes
-        .iter()
-        .filter_map(|node| {
-            positions
-                .get(&node.peer.0)
-                .map(|(x, _)| x + shapes.get(&node.peer.0).map_or(1920, |shape| shape.width))
-        })
-        .max()
-        .unwrap_or(1);
-    let max_y = nodes
-        .iter()
-        .filter_map(|node| {
-            positions
-                .get(&node.peer.0)
-                .map(|(_, y)| y + shapes.get(&node.peer.0).map_or(1080, |shape| shape.height))
-        })
-        .max()
-        .unwrap_or(1);
-    let scale = ((rect.width() - 56.0) / (max_x - min_x).max(1) as f32)
-        .min((rect.height() - 64.0) / (max_y - min_y).max(1) as f32)
-        .clamp(0.02, 0.45);
-    let origin = egui::pos2(rect.left() + 28.0, rect.top() + 28.0);
-    let mut released = false;
+    let idle_viewport = canvas_viewport(rect, &positions, &shapes);
+    let viewport = drag
+        .as_ref()
+        .map(|drag| drag.viewport.clone())
+        .unwrap_or_else(|| idle_viewport.clone());
     let mut guide_x: Option<f32> = None;
     let mut guide_y: Option<f32> = None;
+    let mut released = false;
+
     for node in &nodes {
-        let Some(&(x, y)) = positions.get(&node.peer.0) else {
-            continue;
-        };
         let Some(shape) = shapes.get(&node.peer.0) else {
             continue;
         };
+        let Some(position) = positions.get(&node.peer.0).copied() else {
+            continue;
+        };
         let card = egui::Rect::from_min_size(
-            origin + egui::vec2((x - min_x) as f32 * scale, (y - min_y) as f32 * scale),
-            egui::vec2(shape.width as f32 * scale, shape.height as f32 * scale),
+            viewport.origin
+                + egui::vec2(
+                    (position.x - viewport.min_x) * viewport.scale,
+                    (position.y - viewport.min_y) * viewport.scale,
+                ),
+            egui::vec2(
+                shape.width as f32 * viewport.scale,
+                shape.height as f32 * viewport.scale,
+            ),
         );
         let response = ui.interact(
             card,
             egui::Id::new(("topology-node", node.peer.0)),
             egui::Sense::drag(),
         );
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if response.drag_started() && drag.is_none() {
+            pending = None;
+            let pointer = response
+                .interact_pointer_pos()
+                .or_else(|| ui.input(|input| input.pointer.interact_pos()))
+                .unwrap_or(card.center());
+            drag = Some(CanvasDrag {
+                peer: node.peer.0,
+                start: position,
+                pointer,
+                viewport: idle_viewport.clone(),
+            });
+        }
         if response.dragged() {
-            let delta = ui.input(|input| input.pointer.delta()) / scale.max(0.02);
-            let others: Vec<(i32, i32, i32, i32)> = nodes
-                .iter()
-                .filter(|other| other.peer != node.peer)
-                .filter_map(|other| {
-                    let (ox, oy) = *positions.get(&other.peer.0)?;
-                    let other_shape = shapes.get(&other.peer.0)?;
-                    Some((ox, oy, other_shape.width, other_shape.height))
-                })
-                .collect();
-            if let Some(position) = positions.get_mut(&node.peer.0) {
-                position.0 += delta.x as i32;
-                position.1 += delta.y as i32;
-                // Magnetic alignment against the other device outlines:
-                // nearest edges or center, in canvas units.
-                let snap = (10.0 / scale.max(0.02)) as i32;
-                let mut best_x = position.0;
-                let mut best_dx = snap + 1;
-                let mut best_x_line = position.0 as f32;
-                let mut best_y = position.1;
-                let mut best_dy = snap + 1;
-                let mut best_y_line = position.1 as f32;
-                for &(ox, oy, other_w, other_h) in &others {
-                    // Edges, adjacent placement, and center alignment all
-                    // participate; the nearest candidate wins on each axis.
-                    for candidate in [ox, ox + other_w, ox + other_w / 2 - shape.width / 2] {
-                        for target in [position.0, position.0 + shape.width] {
-                            let d = (candidate - target).abs();
-                            if d < best_dx {
-                                best_dx = d;
-                                best_x = position.0 + candidate - target;
-                                best_x_line = candidate as f32;
+            if let Some(current) = drag.as_mut() {
+                if current.peer == node.peer.0 {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    let pointer = response
+                        .interact_pointer_pos()
+                        .or_else(|| ui.input(|input| input.pointer.interact_pos()))
+                        .unwrap_or(current.pointer);
+                    let raw = current.start
+                        + (pointer - current.pointer) / current.viewport.scale.max(0.02);
+                    let snap = (10.0 / current.viewport.scale.max(0.02)).max(1.0);
+                    let mut snapped = raw;
+                    let mut best_dx = snap + 1.0;
+                    let mut best_dy = snap + 1.0;
+                    let mut best_x_line = raw.x;
+                    let mut best_y_line = raw.y;
+                    for other in &nodes {
+                        if other.peer == node.peer {
+                            continue;
+                        }
+                        let (Some(other_pos), Some(other_shape)) =
+                            (positions.get(&other.peer.0), shapes.get(&other.peer.0))
+                        else {
+                            continue;
+                        };
+                        for candidate in [other_pos.x, other_pos.x + other_shape.width as f32] {
+                            for target in [raw.x, raw.x + shape.width as f32] {
+                                let distance = (candidate - target).abs();
+                                if distance < best_dx {
+                                    best_dx = distance;
+                                    snapped.x = raw.x + candidate - target;
+                                    best_x_line = candidate;
+                                }
                             }
                         }
-                    }
-                    for candidate in [oy, oy + other_h, oy + other_h / 2 - shape.height / 2] {
-                        for target in [position.1, position.1 + shape.height] {
-                            let d = (candidate - target).abs();
-                            if d < best_dy {
-                                best_dy = d;
-                                best_y = position.1 + candidate - target;
-                                best_y_line = candidate as f32;
+                        let center_x =
+                            other_pos.x + other_shape.width as f32 / 2.0 - shape.width as f32 / 2.0;
+                        let distance = (center_x - raw.x).abs();
+                        if distance < best_dx {
+                            best_dx = distance;
+                            snapped.x = center_x;
+                            best_x_line = other_pos.x + other_shape.width as f32 / 2.0;
+                        }
+                        for candidate in [other_pos.y, other_pos.y + other_shape.height as f32] {
+                            for target in [raw.y, raw.y + shape.height as f32] {
+                                let distance = (candidate - target).abs();
+                                if distance < best_dy {
+                                    best_dy = distance;
+                                    snapped.y = raw.y + candidate - target;
+                                    best_y_line = candidate;
+                                }
                             }
                         }
+                        let center_y = other_pos.y + other_shape.height as f32 / 2.0
+                            - shape.height as f32 / 2.0;
+                        let distance = (center_y - raw.y).abs();
+                        if distance < best_dy {
+                            best_dy = distance;
+                            snapped.y = center_y;
+                            best_y_line = other_pos.y + other_shape.height as f32 / 2.0;
+                        }
+                    }
+                    positions.insert(node.peer.0, snapped);
+                    if best_dx <= snap {
+                        guide_x = Some(best_x_line);
+                    }
+                    if best_dy <= snap {
+                        guide_y = Some(best_y_line);
                     }
                 }
-                if best_dx <= snap {
-                    position.0 = best_x;
-                    guide_x = Some(best_x_line);
-                }
-                if best_dy <= snap {
-                    position.1 = best_y;
-                    guide_y = Some(best_y_line);
-                }
-                moved.insert(node.peer.0, *position);
-                ui.data_mut(|data| {
-                    data.insert_temp(state_id, positions.clone());
-                    data.insert_temp(moved_id, moved.clone());
-                });
             }
         }
-        if response.drag_stopped() {
+        if response.drag_stopped() && drag.as_ref().is_some_and(|drag| drag.peer == node.peer.0) {
             released = true;
         }
+    }
+
+    if drag.is_some() && !released && !ui.input(|input| input.pointer.any_down()) {
+        // The window can lose the release event (focus change/overlay). Never
+        // leave the viewport and drag accumulator frozen forever.
+        drag = None;
+    }
+    if released {
+        resolve_canvas_overlaps(&mut positions, &shapes);
+        if let Some(min_x) = positions
+            .values()
+            .map(|position| position.x)
+            .reduce(f32::min)
+        {
+            if let Some(min_y) = positions
+                .values()
+                .map(|position| position.y)
+                .reduce(f32::min)
+            {
+                for position in positions.values_mut() {
+                    position.x -= min_x;
+                    position.y -= min_y;
+                }
+            }
+        }
+        let author = local.unwrap_or(nodes[0].peer);
+        let mut edited = topology.clone();
+        for node in &nodes {
+            if let Some(position) = positions.get(&node.peer.0) {
+                let x = position.x.round() as i32;
+                let y = position.y.round() as i32;
+                if let Err(err) = edited.set_position(author, node.peer, x, y) {
+                    *error = Some(err.to_string());
+                }
+                positions.insert(node.peer.0, egui::pos2(x as f32, y as f32));
+            }
+        }
+        let synced = match edited.sync_edges_from_positions(author, &sizes) {
+            Ok(Some(announce)) => announce,
+            Ok(None) => edited.announcement(),
+            Err(err) => {
+                *error = Some(err.to_string());
+                edited.announcement()
+            }
+        };
+        let pending_edges = synced
+            .edges
+            .iter()
+            .map(|edge| (edge.from, edge.side, edge.to))
+            .collect();
+        pending = Some(CanvasPending {
+            revision: synced.revision,
+            positions: positions.clone(),
+            edges: pending_edges,
+            since: std::time::Instant::now(),
+        });
+        let _ = actions.send(Action::SetTopology(synced));
+        drag = None;
+    }
+
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(248, 245, 246));
+    painter.rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(1.0_f32, INK),
+        egui::StrokeKind::Inside,
+    );
+
+    let active_peer = drag.as_ref().map(|drag| drag.peer);
+    let mut order: Vec<usize> = (0..nodes.len()).collect();
+    order.sort_by_key(|index| active_peer == Some(nodes[*index].peer.0));
+    for index in order {
+        let node = &nodes[index];
+        let Some(shape) = shapes.get(&node.peer.0) else {
+            continue;
+        };
+        let Some(position) = positions.get(&node.peer.0).copied() else {
+            continue;
+        };
+        let card = egui::Rect::from_min_size(
+            viewport.origin
+                + egui::vec2(
+                    (position.x - viewport.min_x) * viewport.scale,
+                    (position.y - viewport.min_y) * viewport.scale,
+                ),
+            egui::vec2(
+                shape.width as f32 * viewport.scale,
+                shape.height as f32 * viewport.scale,
+            ),
+        );
         let active = local == Some(node.peer);
         let bezel = egui::Color32::from_rgb(42, 41, 45);
-        ui.painter().rect_filled(card, 2.0, bezel);
+        painter.rect_filled(card, 2.0, bezel);
         for (ox, oy, ow, oh) in &shape.outputs {
             let output_rect = egui::Rect::from_min_size(
-                card.min + egui::vec2(*ox as f32 * scale, *oy as f32 * scale),
-                egui::vec2(f32::from(*ow) * scale, f32::from(*oh) * scale),
+                card.min + egui::vec2(*ox as f32 * viewport.scale, *oy as f32 * viewport.scale),
+                egui::vec2(
+                    f32::from(*ow) * viewport.scale,
+                    f32::from(*oh) * viewport.scale,
+                ),
             )
-            .shrink(4.0_f32.min(rect.width() / 5.0).min(card.height() / 5.0));
-            let fill = if active {
-                egui::Color32::from_rgb(255, 247, 249)
-            } else {
-                egui::Color32::from_rgb(250, 249, 249)
-            };
-            ui.painter().rect_filled(output_rect, 1.0, fill);
-            ui.painter().rect_stroke(
+            .shrink(4.0_f32.min(card.width() / 5.0).min(card.height() / 5.0));
+            painter.rect_filled(
+                output_rect,
+                1.0,
+                if active {
+                    egui::Color32::from_rgb(255, 247, 249)
+                } else {
+                    egui::Color32::from_rgb(250, 249, 249)
+                },
+            );
+            painter.rect_stroke(
                 output_rect,
                 1.0,
                 egui::Stroke::new(1.0_f32, if active { ACCENT } else { MUTED }),
                 egui::StrokeKind::Inside,
             );
         }
-        ui.painter().rect_stroke(
+        painter.rect_stroke(
             card,
             2.0,
             egui::Stroke::new(
@@ -1939,14 +2189,14 @@ fn topology_canvas(
             ),
             egui::StrokeKind::Inside,
         );
-        ui.painter().text(
+        painter.text(
             card.left_top() + egui::vec2(4.0, -17.0),
             egui::Align2::LEFT_TOP,
             topology_label(topology, node.peer),
             egui::FontId::new(11.0, semibold_family()),
             INK,
         );
-        ui.painter().text(
+        painter.text(
             card.left_bottom() + egui::vec2(5.0, -13.0),
             egui::Align2::LEFT_TOP,
             format!("{}×{}", shape.width, shape.height),
@@ -1954,7 +2204,7 @@ fn topology_canvas(
             MUTED,
         );
         if card.height() > 52.0 {
-            ui.painter().text(
+            painter.text(
                 card.left_top() + egui::vec2(6.0, 6.0),
                 egui::Align2::LEFT_TOP,
                 if active {
@@ -1966,16 +2216,74 @@ fn topology_canvas(
                 MUTED,
             );
         }
-        if response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-        }
-        if response.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        }
     }
+
+    let seams: Vec<(
+        limina_proto::PeerId,
+        limina_proto::Side,
+        limina_proto::PeerId,
+    )> = pending
+        .as_ref()
+        .map(|pending| pending.edges.clone())
+        .unwrap_or_else(|| {
+            topology
+                .edges()
+                .iter()
+                .map(|edge| (edge.from, edge.side, edge.to))
+                .collect()
+        });
+    for (from, side, to) in seams {
+        let (Some(from_pos), Some(from_shape), Some(to_pos), Some(to_shape)) = (
+            positions.get(&from.0),
+            shapes.get(&from.0),
+            positions.get(&to.0),
+            shapes.get(&to.0),
+        ) else {
+            continue;
+        };
+        let (start, end) = match side {
+            limina_proto::Side::Right | limina_proto::Side::Left => {
+                let top = from_pos.y.max(to_pos.y);
+                let bottom =
+                    (from_pos.y + from_shape.height as f32).min(to_pos.y + to_shape.height as f32);
+                let x = if side == limina_proto::Side::Right {
+                    from_pos.x + from_shape.width as f32
+                } else {
+                    from_pos.x
+                };
+                (egui::pos2(x, top), egui::pos2(x, bottom))
+            }
+            limina_proto::Side::Top | limina_proto::Side::Bottom => {
+                let left = from_pos.x.max(to_pos.x);
+                let right =
+                    (from_pos.x + from_shape.width as f32).min(to_pos.x + to_shape.width as f32);
+                let y = if side == limina_proto::Side::Bottom {
+                    from_pos.y + from_shape.height as f32
+                } else {
+                    from_pos.y
+                };
+                (egui::pos2(left, y), egui::pos2(right, y))
+            }
+        };
+        if end.x <= start.x && end.y <= start.y {
+            continue;
+        }
+        let screen = |point: egui::Pos2| {
+            viewport.origin
+                + egui::vec2(
+                    (point.x - viewport.min_x) * viewport.scale,
+                    (point.y - viewport.min_y) * viewport.scale,
+                )
+        };
+        painter.line_segment(
+            [screen(start), screen(end)],
+            egui::Stroke::new(2.0_f32, ACCENT),
+        );
+    }
+
     if let Some(x) = guide_x {
-        let line_x = origin.x + (x - min_x as f32) * scale;
-        ui.painter().line_segment(
+        let line_x = viewport.origin.x + (x - viewport.min_x) * viewport.scale;
+        painter.line_segment(
             [
                 egui::pos2(line_x, rect.top() + 4.0),
                 egui::pos2(line_x, rect.bottom() - 4.0),
@@ -1984,8 +2292,8 @@ fn topology_canvas(
         );
     }
     if let Some(y) = guide_y {
-        let line_y = origin.y + (y - min_y as f32) * scale;
-        ui.painter().line_segment(
+        let line_y = viewport.origin.y + (y - viewport.min_y) * viewport.scale;
+        painter.line_segment(
             [
                 egui::pos2(rect.left() + 4.0, line_y),
                 egui::pos2(rect.right() - 4.0, line_y),
@@ -1993,18 +2301,12 @@ fn topology_canvas(
             egui::Stroke::new(1.0_f32, ACCENT),
         );
     }
-    if released && !moved.is_empty() {
-        let author = local.unwrap_or(nodes[0].peer);
-        let mut edited = topology.clone();
-        for (peer, (x, y)) in &moved {
-            if let Err(err) = edited.set_position(author, limina_proto::PeerId(*peer), *x, *y) {
-                *error = Some(err.to_string());
-            }
-        }
-        let _ = actions.send(Action::SetTopology(edited.announcement()));
-        moved.clear();
-        ui.data_mut(|data| data.insert_temp(moved_id, moved.clone()));
-    }
+
+    ui.data_mut(|data| {
+        data.insert_temp(positions_id, positions);
+        data.insert_temp(drag_id, drag);
+        data.insert_temp(pending_id, pending);
+    });
 }
 
 fn network_switcher(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
@@ -2207,5 +2509,58 @@ mod tests {
         let text = peer_hex(peer);
         assert_eq!(text.len(), 32);
         assert_eq!(parse_peer_id(&text), Some(peer));
+    }
+}
+
+#[cfg(test)]
+mod canvas_tests {
+    use super::*;
+
+    #[test]
+    fn dropdown_alignment_places_target_flush() {
+        let from = (100, 200);
+        let from_size = (1920, 1080);
+        let to_size = (1067, 1707);
+        assert_eq!(
+            side_aligned_position(from, from_size, to_size, limina_proto::Side::Right),
+            (2020, 200 - (1707 - 1080) / 2)
+        );
+        assert_eq!(
+            side_aligned_position(from, from_size, to_size, limina_proto::Side::Left),
+            (100 - 1067, 200 - (1707 - 1080) / 2)
+        );
+        assert_eq!(
+            side_aligned_position(from, from_size, to_size, limina_proto::Side::Bottom),
+            (100 + (1920 - 1067) / 2, 1280)
+        );
+        assert_eq!(
+            side_aligned_position(from, from_size, to_size, limina_proto::Side::Top),
+            (100 + (1920 - 1067) / 2, 200 - 1707)
+        );
+    }
+
+    #[test]
+    fn overlapping_cards_are_pushed_apart() {
+        let a = [1u8; 16];
+        let b = [2u8; 16];
+        let mut positions =
+            BTreeMap::from([(a, egui::pos2(0.0, 0.0)), (b, egui::pos2(50.0, 50.0))]);
+        let mut shapes = BTreeMap::new();
+        for peer in [a, b] {
+            shapes.insert(
+                peer,
+                DeviceShape {
+                    outputs: vec![(0, 0, 100, 100)],
+                    width: 100,
+                    height: 100,
+                },
+            );
+        }
+        resolve_canvas_overlaps(&mut positions, &shapes);
+        let pa = positions[&a];
+        let pb = positions[&b];
+        let overlap_x = (pa.x + 100.0).min(pb.x + 100.0) - pa.x.max(pb.x);
+        let overlap_y = (pa.y + 100.0).min(pb.y + 100.0) - pa.y.max(pb.y);
+        assert!(overlap_x <= 0.0 || overlap_y <= 0.0);
     }
 }
