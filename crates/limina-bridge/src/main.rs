@@ -357,12 +357,20 @@ async fn cursor_visibility_loop(
     let mut hidden = false;
     let mut reported_error = false;
     let mut status_misses = 0u8;
+    let mut remote_since: Option<Instant> = None;
     let mut status_connection: Option<BufReader<UnixStream>> = None;
     loop {
         match read_status(&socket, &mut status_connection).await {
             Some(status) => {
                 status_misses = 0;
-                let want_hidden = status.enabled && status.peer.is_some();
+                let remote = status.enabled && status.peer.is_some();
+                let want_hidden = if remote {
+                    remote_since.get_or_insert_with(Instant::now).elapsed()
+                        >= Duration::from_millis(300)
+                } else {
+                    remote_since = None;
+                    false
+                };
                 if want_hidden != hidden {
                     if want_hidden {
                         let already: bool = proxy

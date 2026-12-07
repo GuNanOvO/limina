@@ -80,8 +80,13 @@ struct Args {
 enum Event {
     EdgePrepare,
     InputDevicesUnavailable,
-    WarpStarted,
-    WarpCompleted,
+    WarpStarted {
+        side: String,
+        generation: u32,
+    },
+    WarpCompleted {
+        generation: u32,
+    },
     Edge {
         side: Side,
         along: u16,
@@ -878,6 +883,19 @@ fn focus_message_with(
     }
 }
 
+fn opposite_side(side: &str) -> Option<String> {
+    Some(
+        match side {
+            "left" => "right",
+            "right" => "left",
+            "top" => "bottom",
+            "bottom" => "top",
+            _ => return None,
+        }
+        .to_owned(),
+    )
+}
+
 #[derive(Debug)]
 enum HelperCommand {
     Apply(InputBatch),
@@ -888,7 +906,11 @@ enum HelperCommand {
     PrepareLocal,
     GrabLocal,
     Shutdown,
-    Warp { side: String, along: u16 },
+    Warp {
+        side: String,
+        along: u16,
+        generation: u32,
+    },
 }
 
 #[derive(Clone)]
@@ -1020,8 +1042,8 @@ async fn helper_loop(
             // release/grab during a handoff.
             tokio::select! {
                 biased;
-                command = warps.recv() => {
-                    let Some(HelperCommand::Warp { side, along }) = command else {
+                command = warps.recv(), if critical.is_empty() => {
+                    let Some(HelperCommand::Warp { side, along, generation }) = command else {
                         return;
                     };
                     if !apply_pending(&mut helper, &mut pending_apply).await {
@@ -1030,7 +1052,12 @@ async fn helper_loop(
                     // Suppress the entry edge before the cursor moves: the
                     // compositor can report the edge before this task would
                     // otherwise finish logging the warp.
-                    let _ = node_events.send(Event::WarpStarted).await;
+                    let _ = node_events
+                        .send(Event::WarpStarted {
+                            side: side.clone(),
+                            generation,
+                        })
+                        .await;
                     let warp_started = Instant::now();
                     if helper_warp(&mut helper, &side, along).await.is_err() {
                         break;
@@ -1040,7 +1067,9 @@ async fn helper_loop(
                         side,
                         "edge warp completed"
                     );
-                    let _ = node_events.send(Event::WarpCompleted).await;
+                    let _ = node_events
+                        .send(Event::WarpCompleted { generation })
+                        .await;
                 }
                 command = commands.recv(), if critical.is_empty() => {
                     match command {
@@ -1143,8 +1172,13 @@ async fn helper_loop(
                                     let _ = helper.shutdown().await;
                                     return;
                                 }
-                                HelperCommand::Warp { side, along } => {
-                                    let _ = node_events.send(Event::WarpStarted).await;
+                                HelperCommand::Warp { side, along, generation } => {
+                                    let _ = node_events
+                                        .send(Event::WarpStarted {
+                                            side: side.clone(),
+                                            generation,
+                                        })
+                                        .await;
                                     let warp_started = Instant::now();
                                     if helper_warp(&mut helper, &side, along).await.is_err() {
                                         break;
@@ -1154,7 +1188,9 @@ async fn helper_loop(
                                         side,
                                         "edge warp completed"
                                     );
-                                    let _ = node_events.send(Event::WarpCompleted).await;
+                                    let _ = node_events
+                                        .send(Event::WarpCompleted { generation })
+                                        .await;
                                 }
                                 HelperCommand::Apply(_) => {}
                                 HelperCommand::ApplyNow(batch) => {
@@ -1233,7 +1269,13 @@ async fn helper_loop(
                             let _ = helper.shutdown().await;
                             false
                         }
-                        HelperCommand::Warp { side, along } => {
+                        HelperCommand::Warp { side, along, generation } => {
+                            let _ = node_events
+                                .send(Event::WarpStarted {
+                                    side: side.clone(),
+                                    generation,
+                                })
+                                .await;
                             let warp_started = Instant::now();
                             let ok = helper_warp(&mut helper, &side, along).await.is_ok();
                             tracing::info!(
@@ -1241,6 +1283,11 @@ async fn helper_loop(
                                 side,
                                 "edge warp completed"
                             );
+                            if ok {
+                                let _ = node_events
+                                    .send(Event::WarpCompleted { generation })
+                                    .await;
+                            }
                             ok
                         }
                         HelperCommand::Apply(_) => true,
@@ -1901,6 +1948,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut watchdog = tokio::time::interval(Duration::from_secs(5));
     let mut focus_announce = tokio::time::interval(Duration::from_millis(200));
     let mut edge_suppressed_until: Option<Instant> = None;
+    let mut edge_suppressed_side: Option<String> = None;
     let mut last_warp: Option<(Instant, String)> = None;
     let mut warp_pending = false;
     let mut deferred_pointer: Vec<InputEvent> = Vec::new();
@@ -1925,6 +1973,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 let Some(event) = event else { break; };
                 match event {
                     Event::EdgePrepare => {
+                        if warp_pending
+                            || edge_suppressed_until.is_some_and(|until| Instant::now() < until)
+                        {
+                            continue;
+                        }
                         if session_enabled && focus == local {
                             let active = network_state
                                 .lock()
@@ -1943,33 +1996,31 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         // request capture again if devices appear.
                         local_capture = false;
                     }
-                    Event::WarpStarted => {
-                        // The warp can run later than the focus message while
-                        // a capture transition is in flight. Suppress from
-                        // immediately before the cursor is placed on the
-                        // target edge, not only from the focus packet.
-                        if focus == local {
+                    Event::WarpStarted { side, generation: warp_generation } => {
+                        // Suppress only the side the warp lands on, briefly.
+                        // Resetting three times for 120ms made rapid return
+                        // crossings hit a locked edge.
+                        if focus == local && warp_generation == generation as u32 {
                             edge_suppressed_until =
-                                Some(Instant::now() + Duration::from_millis(120));
+                                Some(Instant::now() + Duration::from_millis(40));
+                            edge_suppressed_side = opposite_side(&side);
                         }
                     }
-                    Event::WarpCompleted => {
-                        warp_pending = false;
-                        if focus == local {
-                            edge_suppressed_until =
-                                Some(Instant::now() + Duration::from_millis(120));
-                        }
-                        if !deferred_pointer.is_empty() {
-                            let events = std::mem::take(&mut deferred_pointer);
-                            send_helper(
-                                &helper,
-                                HelperCommand::ApplyNow(InputBatch {
-                                    epoch: generation as u32,
-                                    seq: 0,
-                                    events,
-                                }),
-                            )
-                            .await;
+                    Event::WarpCompleted { generation: warp_generation } => {
+                        if focus == local && warp_generation == generation as u32 {
+                            warp_pending = false;
+                            if !deferred_pointer.is_empty() {
+                                let events = std::mem::take(&mut deferred_pointer);
+                                send_helper(
+                                    &helper,
+                                    HelperCommand::ApplyNow(InputBatch {
+                                        epoch: generation as u32,
+                                        seq: 0,
+                                        events,
+                                    }),
+                                )
+                                .await;
+                            }
                         }
                     }
                     Event::Edge { side, along, reply } => {
@@ -1978,7 +2029,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             let _ = reply.send(Reply::error("capture is suspended"));
                             continue;
                         }
-                        if edge_suppressed_until.is_some_and(|until| Instant::now() < until) {
+                        if edge_suppressed_until.is_some_and(|until| Instant::now() < until)
+                            && edge_suppressed_side.as_deref() == Some(side.as_str())
+                        {
                             let _ = reply.send(Reply::error("entry edge suppressed"));
                             continue;
                         }
@@ -1995,6 +2048,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                             let _ = reply.send(Reply::error("edge peer is not connected"));
                             continue;
                         }
+                        // A new outgoing edge invalidates any warp still in
+                        // flight for the old direction.
+                        warp_pending = false;
+                        deferred_pointer.clear();
                         // Input already queued before the handoff belongs to
                         // the old local cursor. Forwarding it after warp makes
                         // the target overshoot and can immediately re-trigger
@@ -2786,6 +2843,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                         warp_pending = false;
                                         deferred_pointer.clear();
                                     }
+                                    if focus != local {
+                                        last_warp = None;
+                                    }
                                     if owner_changed {
                                         // If set_local_capture is about to
                                         // release a live grab, it already
@@ -2825,13 +2885,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                             // warp itself is de-duplicated;
                                             // otherwise a queued target edge
                                             // immediately bounces focus back.
-                                            edge_suppressed_until =
-                                                Some(Instant::now() + Duration::from_millis(120));
                                             let duplicate_warp = last_warp.as_ref().is_some_and(
                                                 |(at, previous)| {
                                                     *previous == side
                                                         && at.elapsed()
-                                                            < Duration::from_millis(120)
+                                                            < Duration::from_millis(40)
                                                 },
                                             );
                                             if !duplicate_warp {
@@ -2842,6 +2900,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                                     HelperCommand::Warp {
                                                         side: side.to_owned(),
                                                         along,
+                                                        generation: generation as u32,
                                                     },
                                                 )
                                                 .await;
