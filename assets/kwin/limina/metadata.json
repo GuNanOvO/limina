@@ -4,7 +4,7 @@
     "Id": "limina-edge",
     "Name": "Limina Edge Bridge",
     "Description": "Reports outer screen-edge crossings to the Limina daemon",
-    "Version": "0.3.61",
+    "Version": "0.3.62",
     "License": "MIT",
     "EnabledByDefault": false
   },

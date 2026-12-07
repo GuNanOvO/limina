@@ -10,6 +10,7 @@ const PATH = "/org/limina/Bridge";
 const INTERFACE = "org.limina.Bridge";
 const EDGE_TOLERANCE = 1;
 const EDGE_APPROACH = 48;
+const SEAM_TOLERANCE = 4;
 const EDGE_REPEAT_MS = 20;
 const APPROACH_REPEAT_MS = 250;
 
@@ -40,26 +41,39 @@ function nearSide(screen, point) {
     return outerSideAt(screen, point, EDGE_APPROACH);
 }
 
-function hasNeighbour(screen, side) {
+function hasNeighbour(screen, side, point) {
     const a = screen.geometry;
     const all = screens();
     for (let i = 0; i < all.length; i++) {
-        const b = all[i].geometry;
-        if (b === a) {
+        if (all[i] === screen) {
             continue;
         }
-        const overlapY = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
-        const overlapX = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
-        if (side === "left" && b.x + b.width === a.x && overlapY > 0) {
+        const b = all[i].geometry;
+        if (b.x === a.x && b.y === a.y && b.width === a.width && b.height === a.height) {
+            continue;
+        }
+        // Fractional scaling and Qt rect rounding commonly leave a 1-2px
+        // logical gap/overlap on an internal seam. Treat a point on that seam
+        // as covered when the neighbour is within a few pixels and spans the
+        // cursor's perpendicular coordinate.
+        const leftAdjacent = Math.abs((b.x + b.width) - a.x) <= SEAM_TOLERANCE;
+        const rightAdjacent = Math.abs(b.x - (a.x + a.width)) <= SEAM_TOLERANCE;
+        const topAdjacent = Math.abs((b.y + b.height) - a.y) <= SEAM_TOLERANCE;
+        const bottomAdjacent = Math.abs(b.y - (a.y + a.height)) <= SEAM_TOLERANCE;
+        const coversY = point.y >= b.y - SEAM_TOLERANCE
+            && point.y <= b.y + b.height + SEAM_TOLERANCE;
+        const coversX = point.x >= b.x - SEAM_TOLERANCE
+            && point.x <= b.x + b.width + SEAM_TOLERANCE;
+        if (side === "left" && leftAdjacent && coversY) {
             return true;
         }
-        if (side === "right" && b.x === a.x + a.width && overlapY > 0) {
+        if (side === "right" && rightAdjacent && coversY) {
             return true;
         }
-        if (side === "top" && b.y + b.height === a.y && overlapX > 0) {
+        if (side === "top" && topAdjacent && coversX) {
             return true;
         }
-        if (side === "bottom" && b.y === a.y + a.height && overlapX > 0) {
+        if (side === "bottom" && bottomAdjacent && coversX) {
             return true;
         }
     }
@@ -72,16 +86,16 @@ function outerSide(screen, point) {
 
 function outerSideAt(screen, point, tolerance) {
     const g = screen.geometry;
-    if (point.x <= g.x + tolerance && !hasNeighbour(screen, "left")) {
+    if (point.x <= g.x + tolerance && !hasNeighbour(screen, "left", point)) {
         return "left";
     }
-    if (point.x >= g.x + g.width - 1 - tolerance && !hasNeighbour(screen, "right")) {
+    if (point.x >= g.x + g.width - 1 - tolerance && !hasNeighbour(screen, "right", point)) {
         return "right";
     }
-    if (point.y <= g.y + tolerance && !hasNeighbour(screen, "top")) {
+    if (point.y <= g.y + tolerance && !hasNeighbour(screen, "top", point)) {
         return "top";
     }
-    if (point.y >= g.y + g.height - 1 - tolerance && !hasNeighbour(screen, "bottom")) {
+    if (point.y >= g.y + g.height - 1 - tolerance && !hasNeighbour(screen, "bottom", point)) {
         return "bottom";
     }
     return "";

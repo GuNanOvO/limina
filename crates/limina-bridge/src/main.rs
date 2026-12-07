@@ -37,6 +37,7 @@ struct Args {
 struct Bridge {
     socket: Arc<PathBuf>,
     control: Arc<Mutex<Option<BufReader<UnixStream>>>>,
+    approach_control: Arc<Mutex<Option<BufReader<UnixStream>>>>,
 }
 
 #[zbus::interface(name = "org.limina.Bridge")]
@@ -74,7 +75,8 @@ impl Bridge {
     }
 
     async fn approach(&self) -> zbus::fdo::Result<()> {
-        self.forward(json!({ "cmd": "edge_prepare" })).await;
+        self.forward_on(&self.approach_control, json!({ "cmd": "edge_prepare" }))
+            .await;
         Ok(())
     }
 
@@ -86,6 +88,14 @@ impl Bridge {
 
 impl Bridge {
     async fn forward(&self, payload: serde_json::Value) {
+        self.forward_on(&self.control, payload).await;
+    }
+
+    async fn forward_on(
+        &self,
+        control: &Arc<Mutex<Option<BufReader<UnixStream>>>>,
+        payload: serde_json::Value,
+    ) {
         let mut line = match serde_json::to_vec(&payload) {
             Ok(line) => line,
             Err(err) => {
@@ -97,7 +107,7 @@ impl Bridge {
         // Keep one long-lived control connection. Opening a fresh Unix socket
         // for every edge hint adds a connect/accept round trip directly to the
         // handoff latency.
-        let mut control = self.control.lock().await;
+        let mut control = control.lock().await;
         for attempt in 0..2 {
             if control.is_none() {
                 match UnixStream::connect(self.socket.as_path()).await {
@@ -176,6 +186,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Bridge {
                 socket: Arc::new(socket.clone()),
                 control: Arc::new(Mutex::new(None)),
+                approach_control: Arc::new(Mutex::new(None)),
             },
         )?
         .build()

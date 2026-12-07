@@ -278,6 +278,7 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
 
     loop {
         tokio::select! {
+            biased;
             request = requests.recv() => {
                 let Some(request) = request else { break; };
                 match request {
@@ -360,6 +361,10 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                         if capture.is_none() && prepared.is_none() {
                             if pending_grab.is_some() {
                                 reply(&out_tx, false, "grab already pending").await;
+                                continue;
+                            }
+                            if prewarm_pending {
+                                pending_grab = Some(out_tx.clone());
                                 continue;
                             }
                             if no_input_until.is_some_and(|until| Instant::now() < until) {

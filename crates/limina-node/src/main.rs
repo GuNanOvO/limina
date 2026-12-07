@@ -1059,7 +1059,11 @@ async fn helper_loop(
                         })
                         .await;
                     let warp_started = Instant::now();
-                    if helper_warp(&mut helper, &side, along).await.is_err() {
+                    let warp_result = helper_warp(&mut helper, &side, along).await;
+                    let _ = node_events
+                        .send(Event::WarpCompleted { generation })
+                        .await;
+                    if warp_result.is_err() {
                         break;
                     }
                     tracing::info!(
@@ -1067,9 +1071,6 @@ async fn helper_loop(
                         side,
                         "edge warp completed"
                     );
-                    let _ = node_events
-                        .send(Event::WarpCompleted { generation })
-                        .await;
                 }
                 command = commands.recv(), if critical.is_empty() => {
                     match command {
@@ -1180,7 +1181,11 @@ async fn helper_loop(
                                         })
                                         .await;
                                     let warp_started = Instant::now();
-                                    if helper_warp(&mut helper, &side, along).await.is_err() {
+                                    let warp_result = helper_warp(&mut helper, &side, along).await;
+                                    let _ = node_events
+                                        .send(Event::WarpCompleted { generation })
+                                        .await;
+                                    if warp_result.is_err() {
                                         break;
                                     }
                                     tracing::info!(
@@ -1188,9 +1193,6 @@ async fn helper_loop(
                                         side,
                                         "edge warp completed"
                                     );
-                                    let _ = node_events
-                                        .send(Event::WarpCompleted { generation })
-                                        .await;
                                 }
                                 HelperCommand::Apply(_) => {}
                                 HelperCommand::ApplyNow(batch) => {
@@ -1278,16 +1280,14 @@ async fn helper_loop(
                                 .await;
                             let warp_started = Instant::now();
                             let ok = helper_warp(&mut helper, &side, along).await.is_ok();
+                            let _ = node_events
+                                .send(Event::WarpCompleted { generation })
+                                .await;
                             tracing::info!(
                                 elapsed_us = warp_started.elapsed().as_micros() as u64,
                                 side,
                                 "edge warp completed"
                             );
-                            if ok {
-                                let _ = node_events
-                                    .send(Event::WarpCompleted { generation })
-                                    .await;
-                            }
                             ok
                         }
                         HelperCommand::Apply(_) => true,
@@ -1952,6 +1952,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut last_warp: Option<(Instant, String)> = None;
     let mut warp_pending = false;
     let mut deferred_pointer: Vec<InputEvent> = Vec::new();
+    let mut early_pointer: Vec<(u32, Instant, Vec<InputEvent>)> = Vec::new();
     let mut focus_guard_until: Option<Instant> = None;
     let mut focus_hotkey = FocusHotkey::default();
     // Safe boot state: no capture and no forwarding until the user explicitly
@@ -1967,6 +1968,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
             }
             _ = focus_announce.tick() => {
+                early_pointer.retain(|(_, at, _)| at.elapsed() < Duration::from_millis(100));
                 mesh.broadcast(focus_message(focus, generation, None, 0)).await;
             }
             event = events_rx.recv() => {
@@ -2689,12 +2691,26 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         if active.as_deref() != Some(network.as_str())
                             || !connected.contains(&peer)
                             || focus != local
-                            || epoch != generation as u32
                             || events.len() > 64
                             || events
                                 .iter()
                                 .any(|event| event.kind != 0 && event.kind != 2)
                         {
+                            continue;
+                        }
+                        if epoch != generation as u32 {
+                            // UDP can arrive before the reliable TCP Focus
+                            // message that establishes the new epoch. Hold it
+                            // briefly instead of dropping the first motion.
+                            if let Some(entry) = early_pointer
+                                .iter_mut()
+                                .find(|(candidate, _, _)| *candidate == epoch)
+                            {
+                                let room = 2048usize.saturating_sub(entry.2.len());
+                                entry.2.extend(events.into_iter().take(room));
+                            } else if early_pointer.len() < 16 {
+                                early_pointer.push((epoch, Instant::now(), events));
+                            }
                             continue;
                         }
                         // UDP has its own replay window and relative motion is
@@ -2905,8 +2921,46 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                                 )
                                                 .await;
                                                 last_warp = Some((Instant::now(), side.to_owned()));
+                                            } else {
+                                                edge_suppressed_until = Some(
+                                                    Instant::now() + Duration::from_millis(40),
+                                                );
+                                                edge_suppressed_side = opposite_side(side);
                                             }
                                         }
+                                    }
+                                    // Replay pointer packets that arrived
+                                    // before the TCP Focus message established
+                                    // this epoch.
+                                    if focus == local {
+                                    let expected = generation as u32;
+                                    let mut early = Vec::new();
+                                    let mut remaining = Vec::new();
+                                    for (epoch, at, events) in early_pointer.drain(..) {
+                                        if epoch == expected {
+                                            early.extend(events);
+                                        } else {
+                                            remaining.push((epoch, at, events));
+                                        }
+                                    }
+                                    early_pointer = remaining;
+                                    if !early.is_empty() {
+                                        if warp_pending {
+                                            let room =
+                                                2048usize.saturating_sub(deferred_pointer.len());
+                                            deferred_pointer.extend(early.into_iter().take(room));
+                                        } else {
+                                            send_helper(
+                                                &helper,
+                                                HelperCommand::ApplyNow(InputBatch {
+                                                    epoch: expected,
+                                                    seq: 0,
+                                                    events: early,
+                                                }),
+                                            )
+                                            .await;
+                                        }
+                                    }
                                     }
                                 }
                             }

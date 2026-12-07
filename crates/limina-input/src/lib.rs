@@ -265,6 +265,10 @@ fn spawn_capture_reader(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut stream = stream;
+        let event_tx = sender.lock().await.clone();
+        let Some(event_tx) = event_tx else {
+            return;
+        };
         let mut paused = false;
         'outer: loop {
             if paused {
@@ -286,6 +290,7 @@ fn spawn_capture_reader(
                 continue;
             }
             tokio::select! {
+                biased;
                 command = control.recv() => {
                     match command {
                         Some(CaptureCommand::Pause(ack)) => {
@@ -305,10 +310,10 @@ fn spawn_capture_reader(
                     if !is_forwardable(&wire) {
                         continue;
                     }
-                    let tx = sender.lock().await.clone();
-                    let Some(tx) = tx else { break };
-                    if tx.send(wire).await.is_err() {
-                        break;
+                    if event_tx.try_send(wire).is_err() {
+                        // The helper should be draining this channel; drop a
+                        // frame rather than blocking the ungrab control path.
+                        continue;
                     }
                 }
             }
@@ -388,7 +393,7 @@ impl Capture {
             let rescan_closed = closed.clone();
             let rescan_known = known.clone();
             let rescan = tokio::spawn(async move {
-                let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 // The first interval tick is immediate; do not spend it on a
                 // full input-device rescan during the grab handoff.
@@ -421,6 +426,9 @@ impl Capture {
                         let Ok(mut device) = Device::open(&info.path) else {
                             continue;
                         };
+                        if rescan_paused.load(Ordering::Acquire) {
+                            continue;
+                        }
                         if device.grab().is_err() {
                             continue;
                         }
@@ -481,16 +489,19 @@ impl Capture {
             .lock()
             .expect("capture controls mutex")
             .clone();
+        let mut alive = Vec::with_capacity(controls.len());
         let mut acks = Vec::with_capacity(controls.len());
         for control in controls {
             let (ack, receiver) = tokio::sync::oneshot::channel();
             if control.send(CaptureCommand::Pause(ack)).is_ok() {
+                alive.push(control);
                 acks.push(receiver);
             }
         }
         for ack in acks {
             let _ = tokio::time::timeout(std::time::Duration::from_millis(250), ack).await;
         }
+        *self.controls.lock().expect("capture controls mutex") = alive;
         Ok(())
     }
 
@@ -503,27 +514,48 @@ impl Capture {
             .lock()
             .expect("capture controls mutex")
             .clone();
-        let mut acks = Vec::with_capacity(controls.len());
+        let mut pending = Vec::with_capacity(controls.len());
         for control in controls {
             let (ack, receiver) = tokio::sync::oneshot::channel();
             if control.send(CaptureCommand::Resume(ack)).is_ok() {
-                acks.push(receiver);
+                pending.push((control, receiver));
             }
         }
-        let mut result = Ok(());
-        for ack in acks {
+        let attempted = pending.len();
+        let mut alive = Vec::with_capacity(pending.len());
+        let mut first_error = None;
+        let mut succeeded = 0usize;
+        for (control, ack) in pending {
             match tokio::time::timeout(std::time::Duration::from_millis(500), ack).await {
-                Ok(Ok(Ok(()))) => {}
-                Ok(Ok(Err(err))) => result = Err(err),
-                Ok(Err(_)) => result = Err(io::Error::other("capture reader stopped")),
-                Err(_) => result = Err(io::Error::other("capture resume timed out")),
+                Ok(Ok(Ok(()))) => {
+                    alive.push(control);
+                    succeeded += 1;
+                }
+                Ok(Ok(Err(err))) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+                Ok(Err(_)) => {
+                    if first_error.is_none() {
+                        first_error = Some(io::Error::other("capture reader stopped"));
+                    }
+                }
+                Err(_) => {
+                    if first_error.is_none() {
+                        first_error = Some(io::Error::other("capture resume timed out"));
+                    }
+                }
             }
         }
-        if result.is_ok() {
-            self.is_paused = false;
-            self.paused.store(false, Ordering::Release);
+        *self.controls.lock().expect("capture controls mutex") = alive;
+        if succeeded == 0 && attempted > 0 {
+            // No surviving device: keep the pool paused and report the error.
+            return Err(first_error.unwrap_or_else(|| io::Error::other("no capture devices")));
         }
-        result
+        self.is_paused = false;
+        self.paused.store(false, Ordering::Release);
+        Ok(())
     }
     pub async fn next_event(&mut self) -> Option<WireEvent> {
         match self.events.as_mut() {
