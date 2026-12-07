@@ -266,6 +266,7 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
     let mut no_input_until: Option<Instant> = None;
     let (prewarm_tx, mut prewarm_rx) = mpsc::channel::<(Option<PreparedCapture>, bool)>(1);
     let mut prewarm_pending = false;
+    let mut pending_grab: Option<mpsc::Sender<WireMessage>> = None;
     let mut capture_events: Option<mpsc::Receiver<InputEvent>> = None;
     let mut monitor: Option<LocalMonitor> = None;
     let mut local_activity: Option<mpsc::Receiver<()>> = None;
@@ -329,17 +330,21 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                     }
                     Request::Grab => {
                         if capture.is_none() && prepared.is_none() {
-                            if prewarm_pending {
-                                reply(&out_tx, false, "capture prewarm in progress").await;
+                            if pending_grab.is_some() {
+                                reply(&out_tx, false, "grab already pending").await;
                                 continue;
                             }
                             if no_input_until.is_some_and(|until| Instant::now() < until) {
                                 reply(&out_tx, false, "no keyboard or pointer found").await;
                                 continue;
                             }
+                            // Keep this request's reply channel open. The
+                            // prewarm completion below starts the grab and
+                            // replies immediately instead of making liminad
+                            // poll every 250ms.
                             prewarm_pending = true;
+                            pending_grab = Some(out_tx.clone());
                             start_prewarm(&prewarm_tx);
-                            reply(&out_tx, false, "capture prewarm in progress").await;
                             continue;
                         }
                         if let Some(mut old) = capture.take() {
@@ -509,11 +514,31 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                     if empty {
                         no_input_until =
                             Some(Instant::now() + Duration::from_secs(5));
+                        if let Some(tx) = pending_grab.take() {
+                            reply(&tx, false, "no keyboard or pointer found").await;
+                        }
                     } else if let Some(candidate) = candidate {
                         no_input_until = None;
-                        if prepared.is_none() && capture.is_none() {
+                        if let Some(tx) = pending_grab.take() {
+                            if capture.is_none() {
+                                match Capture::start_prepared(candidate).await {
+                                    Ok(mut new_capture) => {
+                                        capture_events = new_capture.take_events();
+                                        capture = Some(new_capture);
+                                        reply(&tx, true, "grabbed").await;
+                                    }
+                                    Err(err) => {
+                                        reply(&tx, false, format!("grab failed: {err}")).await;
+                                    }
+                                }
+                            } else {
+                                reply(&tx, false, "already capturing").await;
+                            }
+                        } else if prepared.is_none() && capture.is_none() {
                             prepared = Some(candidate);
                         }
+                    } else if let Some(tx) = pending_grab.take() {
+                        reply(&tx, false, "capture prewarm failed").await;
                     }
                 }
             }

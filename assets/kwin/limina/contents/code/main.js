@@ -9,7 +9,7 @@ const SERVICE = "org.limina.Bridge";
 const PATH = "/org/limina/Bridge";
 const INTERFACE = "org.limina.Bridge";
 const EDGE_TOLERANCE = 1;
-const EDGE_APPROACH = 8;
+const EDGE_APPROACH = 48;
 const EDGE_REPEAT_MS = 40;
 const APPROACH_REPEAT_MS = 250;
 

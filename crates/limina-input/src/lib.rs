@@ -555,6 +555,9 @@ impl Injector {
 
     /// Release everything this process may have pressed.
     pub fn release_all(&mut self) -> io::Result<()> {
+        if self.held.keys().next().is_none() && self.held.buttons().next().is_none() {
+            return Ok(());
+        }
         let events = self.held.release_events();
         self.apply(&events)
     }

@@ -906,11 +906,47 @@ fn helper_is_prewarming(err: &io::Error) -> bool {
     err.to_string().contains("capture prewarm in progress")
 }
 
+fn coalesce_pointer_events(events: Vec<InputEvent>) -> Vec<InputEvent> {
+    use std::collections::BTreeMap;
+    let mut out = Vec::with_capacity(events.len());
+    let mut relative: BTreeMap<u16, i32> = BTreeMap::new();
+    let flush = |out: &mut Vec<InputEvent>, relative: &mut BTreeMap<u16, i32>| {
+        if relative.is_empty() {
+            return;
+        }
+        for (code, value) in std::mem::take(relative) {
+            out.push(InputEvent {
+                kind: 2,
+                code,
+                value,
+            });
+        }
+        out.push(InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        });
+    };
+    for event in events {
+        match event.kind {
+            2 => *relative.entry(event.code).or_insert(0) += event.value,
+            0 if relative.is_empty() => out.push(event),
+            0 => {}
+            _ => {
+                flush(&mut out, &mut relative);
+                out.push(event);
+            }
+        }
+    }
+    flush(&mut out, &mut relative);
+    out
+}
+
 async fn apply_pending(helper: &mut HelperClient, pending: &mut Vec<InputEvent>) -> bool {
     if pending.is_empty() {
         return true;
     }
-    let events = std::mem::take(pending);
+    let events = coalesce_pointer_events(std::mem::take(pending));
     helper
         .apply_fast(&InputBatch {
             epoch: 0,
@@ -976,8 +1012,6 @@ async fn helper_loop(
         tracing::info!("helper connected; local capture requested={capture_requested}");
         let mut regrab = tokio::time::interval(Duration::from_millis(250));
         regrab.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut apply_timer = tokio::time::interval(Duration::from_millis(2));
-        apply_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pending_apply: Vec<InputEvent> = Vec::new();
         loop {
             // Warp and critical control commands outrank both the apply
@@ -1011,15 +1045,29 @@ async fn helper_loop(
                 command = commands.recv(), if critical.is_empty() => {
                     match command {
                         Some(HelperCommand::ApplyNow(batch)) => {
+                            let batch = InputBatch {
+                                events: coalesce_pointer_events(batch.events),
+                                ..batch
+                            };
                             if helper.apply_fast(&batch).await.is_err() {
                                 break;
                             }
                         }
                         Some(HelperCommand::Apply(batch)) => {
                             pending_apply.extend(batch.events);
-                            if pending_apply.len() >= 512
-                                && !apply_pending(&mut helper, &mut pending_apply).await
-                            {
+                            // Drain all already-queued apply batches so a
+                            // 1000Hz source becomes one coalesced frame, not
+                            // one SYN per packet.
+                            while let Ok(next) = commands.try_recv() {
+                                match next {
+                                    HelperCommand::Apply(batch)
+                                    | HelperCommand::ApplyNow(batch) => {
+                                        pending_apply.extend(batch.events);
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if !apply_pending(&mut helper, &mut pending_apply).await {
                                 break;
                             }
                         }
@@ -1110,6 +1158,10 @@ async fn helper_loop(
                                 }
                                 HelperCommand::Apply(_) => {}
                                 HelperCommand::ApplyNow(batch) => {
+                                    let batch = InputBatch {
+                                        events: coalesce_pointer_events(batch.events),
+                                        ..batch
+                                    };
                                     if helper.apply_fast(&batch).await.is_err() {
                                         break;
                                     }
@@ -1192,7 +1244,13 @@ async fn helper_loop(
                             ok
                         }
                         HelperCommand::Apply(_) => true,
-                        HelperCommand::ApplyNow(batch) => helper.apply_fast(&batch).await.is_ok(),
+                        HelperCommand::ApplyNow(batch) => {
+                            let batch = InputBatch {
+                                events: coalesce_pointer_events(batch.events),
+                                ..batch
+                            };
+                            helper.apply_fast(&batch).await.is_ok()
+                        }
                     };
                     if !ok {
                         break;
@@ -1216,11 +1274,6 @@ async fn helper_loop(
                         None => break,
                     }
                 }
-                _ = apply_timer.tick(), if !pending_apply.is_empty() => {
-                    if !apply_pending(&mut helper, &mut pending_apply).await {
-                        break;
-                    }
-                }
                 _ = regrab.tick(), if capture_requested && !captured => {
                     match helper.grab().await {
                         Ok(()) => {
@@ -1234,7 +1287,10 @@ async fn helper_loop(
                                 break;
                             }
                         }
-                        Err(err) if helper_has_no_devices(&err) => {}
+                        Err(err) if helper_has_no_devices(&err) => {
+                            capture_requested = false;
+                            let _ = node_events.send(Event::InputDevicesUnavailable).await;
+                        }
                         Err(err) => tracing::warn!(%err, "helper re-grab failed"),
                     }
                 }
@@ -1456,6 +1512,10 @@ async fn handle_control(
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).await? == 0 {
+            return Ok(());
+        }
+        if line.len() > 64 * 1024 {
+            write_reply(&mut write, &Reply::error("command too large")).await?;
             return Ok(());
         }
         let command: Command = match serde_json::from_str(line.trim()) {
@@ -2727,10 +2787,13 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                         deferred_pointer.clear();
                                     }
                                     if owner_changed {
-                                        // If capture is active, set_local_capture's
-                                        // release path already queues ReleaseAll;
-                                        // avoid a duplicate helper round trip.
-                                        if !local_capture {
+                                        // If set_local_capture is about to
+                                        // release a live grab, it already
+                                        // queues ReleaseAll. Remote->remote
+                                        // changes still need an explicit one.
+                                        let will_release = local_capture
+                                            && (focus == local || !session_enabled);
+                                        if !will_release {
                                             send_helper(&helper, HelperCommand::ReleaseAll).await;
                                         }
                                         focus_guard_until =
@@ -3297,5 +3360,60 @@ mod focus_claim_tests {
             generation: 99,
             owner_before_focus: false,
         }));
+    }
+}
+
+#[cfg(test)]
+mod pointer_coalesce_tests {
+    use super::coalesce_pointer_events;
+    use limina_proto::InputEvent;
+
+    fn rel(code: u16, value: i32) -> InputEvent {
+        InputEvent {
+            kind: 2,
+            code,
+            value,
+        }
+    }
+    fn sync() -> InputEvent {
+        InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        }
+    }
+    fn key(value: i32) -> InputEvent {
+        InputEvent {
+            kind: 1,
+            code: 30,
+            value,
+        }
+    }
+
+    #[test]
+    fn relative_frames_merge_but_keys_keep_boundaries() {
+        let out = coalesce_pointer_events(vec![
+            rel(0, 2),
+            rel(1, 3),
+            sync(),
+            rel(0, 4),
+            sync(),
+            key(1),
+            sync(),
+            rel(1, -1),
+            sync(),
+        ]);
+        assert_eq!(
+            out,
+            vec![
+                rel(0, 6),
+                rel(1, 3),
+                sync(),
+                key(1),
+                sync(),
+                rel(1, -1),
+                sync()
+            ]
+        );
     }
 }

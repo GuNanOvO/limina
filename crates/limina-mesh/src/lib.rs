@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -231,6 +231,38 @@ impl MeshHandle {
     pub fn network(&self) -> String {
         self.network.lock().expect("mesh network mutex").clone()
     }
+}
+
+fn coalesce_pointer_events(events: &[InputEvent]) -> Vec<InputEvent> {
+    use std::collections::BTreeMap;
+    let mut relative: BTreeMap<u16, i32> = BTreeMap::new();
+    let mut out = Vec::with_capacity(8);
+    for event in events {
+        match event.kind {
+            2 => *relative.entry(event.code).or_insert(0) += event.value,
+            0 => {}
+            _ => {
+                // Pointer batches should be pure REL/SYN, but preserve any
+                // unexpected event rather than silently losing it.
+                out.push(*event);
+            }
+        }
+    }
+    for (code, value) in relative {
+        out.push(InputEvent {
+            kind: 2,
+            code,
+            value,
+        });
+    }
+    if !out.is_empty() {
+        out.push(InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        });
+    }
+    out
 }
 
 fn reliable_message(message: &MeshMessage) -> bool {
@@ -798,7 +830,36 @@ pub async fn start(
         let pointer_local = local;
         let pointer_socket = udp_socket.clone();
         tokio::spawn(async move {
-            while let Some((target, batch)) = pointer_rx.recv().await {
+            let mut carried: VecDeque<(PeerId, InputBatch)> = VecDeque::new();
+            loop {
+                let (target, mut batch) = if let Some(item) = carried.pop_front() {
+                    item
+                } else {
+                    let Some(item) = pointer_rx.recv().await else {
+                        break;
+                    };
+                    item
+                };
+                // Drain already-queued pointer batches. A 1kHz mouse can
+                // otherwise put 1000 tiny UDP datagrams on the wire; merging
+                // their relative deltas is lossless and keeps control input
+                // separate.
+                while let Ok((next_target, next)) = pointer_rx.try_recv() {
+                    if next_target == target && next.epoch == batch.epoch {
+                        batch.events.extend(next.events);
+                        batch.seq = next.seq;
+                    } else {
+                        carried.push_back((next_target, next));
+                    }
+                    if batch.events.len() >= 512 {
+                        break;
+                    }
+                }
+                let events = coalesce_pointer_events(&batch.events);
+                if events.is_empty() {
+                    continue;
+                }
+                batch.events = events;
                 let session = pointer_sessions
                     .lock()
                     .expect("mesh sessions mutex")
@@ -1081,7 +1142,64 @@ pub async fn start(
 
 #[cfg(test)]
 mod priority_tests {
-    use super::{MeshMessage, reliable_message};
+    use super::{MeshMessage, coalesce_pointer_events, reliable_message};
+
+    #[test]
+    fn pointer_relative_deltas_coalesce_to_one_frame() {
+        let events = vec![
+            limina_proto::InputEvent {
+                kind: 2,
+                code: 0,
+                value: 3,
+            },
+            limina_proto::InputEvent {
+                kind: 2,
+                code: 1,
+                value: -2,
+            },
+            limina_proto::InputEvent {
+                kind: 0,
+                code: 0,
+                value: 0,
+            },
+            limina_proto::InputEvent {
+                kind: 2,
+                code: 0,
+                value: 4,
+            },
+            limina_proto::InputEvent {
+                kind: 2,
+                code: 1,
+                value: 5,
+            },
+            limina_proto::InputEvent {
+                kind: 0,
+                code: 0,
+                value: 0,
+            },
+        ];
+        let out = coalesce_pointer_events(&events);
+        assert_eq!(
+            out,
+            vec![
+                limina_proto::InputEvent {
+                    kind: 2,
+                    code: 0,
+                    value: 7
+                },
+                limina_proto::InputEvent {
+                    kind: 2,
+                    code: 1,
+                    value: 3
+                },
+                limina_proto::InputEvent {
+                    kind: 0,
+                    code: 0,
+                    value: 0
+                },
+            ]
+        );
+    }
 
     #[test]
     fn input_is_not_reliable_control() {

@@ -251,17 +251,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn read_status(socket: &PathBuf) -> Option<Status> {
-    tokio::time::timeout(Duration::from_millis(100), async {
-        let mut stream = UnixStream::connect(socket).await.ok()?;
-        stream.write_all(b"{\"cmd\":\"status\"}\n").await.ok()?;
+async fn read_status(
+    socket: &PathBuf,
+    connection: &mut Option<BufReader<UnixStream>>,
+) -> Option<Status> {
+    let result = tokio::time::timeout(Duration::from_millis(100), async {
+        if connection.is_none() {
+            *connection = Some(BufReader::new(UnixStream::connect(socket).await.ok()?));
+        }
+        let stream = connection.as_mut()?;
+        stream
+            .get_mut()
+            .write_all(b"{\"cmd\":\"status\"}\n")
+            .await
+            .ok()?;
         let mut line = String::new();
-        BufReader::new(stream).read_line(&mut line).await.ok()?;
+        if stream.read_line(&mut line).await.ok()? == 0 {
+            return None;
+        }
         serde_json::from_str::<Reply>(line.trim()).ok()?.status
     })
-    .await
-    .ok()
-    .flatten()
+    .await;
+    match result {
+        Ok(status) => {
+            if status.is_none() {
+                *connection = None;
+            }
+            status
+        }
+        Err(_) => {
+            *connection = None;
+            None
+        }
+    }
 }
 
 fn kwin_setting() -> Option<Option<String>> {
@@ -335,8 +357,9 @@ async fn cursor_visibility_loop(
     let mut hidden = false;
     let mut reported_error = false;
     let mut status_misses = 0u8;
+    let mut status_connection: Option<BufReader<UnixStream>> = None;
     loop {
-        match read_status(&socket).await {
+        match read_status(&socket, &mut status_connection).await {
             Some(status) => {
                 status_misses = 0;
                 let want_hidden = status.enabled && status.peer.is_some();
