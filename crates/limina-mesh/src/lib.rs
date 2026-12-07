@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use limina_config::{Identity, PeerStore};
-use limina_proto::{InputBatch, InputEvent, PeerId, TopologyAnnounce};
+use limina_proto::{InputBatch, InputEvent, OutputAnnounce, PeerId, TopologyAnnounce};
 use limina_tls::{
     accept, client_config, client_peer_fingerprint, client_udp_key, connect, fingerprint,
     server_config, server_peer_fingerprint, server_udp_key,
@@ -71,6 +71,8 @@ pub enum MeshMessage {
         #[serde(default)]
         along: u16,
         #[serde(default)]
+        to_output: u16,
+        #[serde(default)]
         takeover: bool,
     },
     /// A node's chosen side for a peer, used to repair stale/mirrored layouts.
@@ -109,6 +111,14 @@ pub enum MeshMessage {
     Topology {
         network: String,
         topology: TopologyAnnounce,
+    },
+    /// One node's current monitor geometry. Advisory metadata, not topology.
+    Outputs {
+        peer: String,
+        #[serde(default)]
+        revision: u64,
+        #[serde(default)]
+        outputs: Vec<OutputAnnounce>,
     },
     Ping,
 }
@@ -1218,6 +1228,7 @@ mod priority_tests {
             generation: 1,
             side: Some("right".to_owned()),
             along: 500,
+            to_output: 0,
             takeover: false,
         }));
         assert!(reliable_message(&MeshMessage::NetworkClosed {

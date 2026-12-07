@@ -222,6 +222,9 @@ pub struct Status {
     /// Network-wide topology for the active network.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<TopologyAnnounce>,
+    /// Per-node monitor geometry, including peers, for the 2D layout canvas.
+    #[serde(default)]
+    pub peer_outputs: Vec<PeerOutputs>,
     #[serde(default)]
     pub pairing_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,6 +233,15 @@ pub struct Status {
     pub pairing_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_result: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerOutputs {
+    pub peer_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub outputs: Vec<OutputAnnounce>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -393,6 +405,7 @@ mod tests {
                 active_network: Some("01010101010101010101010101010101".to_owned()),
                 networks: Vec::new(),
                 topology: None,
+                peer_outputs: Vec::new(),
                 pairing_active: true,
                 pairing: Some(PairingInfo {
                     code: "12345678".to_owned(),

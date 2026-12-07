@@ -1502,7 +1502,14 @@ fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<A
     ui.add_space(6.0);
 
     let local = parse_peer_id(&model.status.local_peer_id);
-    topology_canvas(ui, &topology, local, actions, &mut model.error);
+    topology_canvas(
+        ui,
+        &topology,
+        &model.status.peer_outputs,
+        local,
+        actions,
+        &mut model.error,
+    );
     ui.add_space(10.0);
     let mut nodes = topology.nodes().to_vec();
     nodes.sort_by_key(|node| {
@@ -1642,6 +1649,7 @@ fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<A
 fn topology_canvas(
     ui: &mut egui::Ui,
     topology: &limina_layout::Topology,
+    peer_outputs: &[limina_ipc::PeerOutputs],
     local: Option<limina_proto::PeerId>,
     actions: &UnboundedSender<Action>,
     error: &mut Option<String>,
@@ -1650,6 +1658,61 @@ fn topology_canvas(
     if nodes.len() < 2 {
         return;
     }
+
+    // Each machine is rendered from its real monitor rectangles. The union is
+    // normalized to a local origin so multi-monitor machines keep their
+    // internal gaps and aspect ratio.
+    struct Shape {
+        outputs: Vec<(i32, i32, u16, u16)>,
+        width: i32,
+        height: i32,
+    }
+    let mut shapes: BTreeMap<[u8; 16], Shape> = BTreeMap::new();
+    for node in &nodes {
+        let hex_peer = peer_hex(node.peer);
+        let mut outputs: Vec<(i32, i32, u16, u16)> = peer_outputs
+            .iter()
+            .find(|report| report.peer_id == hex_peer)
+            .map(|report| {
+                report
+                    .outputs
+                    .iter()
+                    .filter(|output| output.width > 0 && output.height > 0)
+                    .map(|output| (output.x, output.y, output.width, output.height))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if outputs.is_empty() {
+            outputs.push((0, 0, 1920, 1080));
+        }
+        let min_x = outputs.iter().map(|(x, _, _, _)| *x).min().unwrap_or(0);
+        let min_y = outputs.iter().map(|(_, y, _, _)| *y).min().unwrap_or(0);
+        for output in &mut outputs {
+            output.0 -= min_x;
+            output.1 -= min_y;
+        }
+        let width = outputs
+            .iter()
+            .map(|(x, _, w, _)| x + i32::from(*w))
+            .max()
+            .unwrap_or(1920)
+            .max(1);
+        let height = outputs
+            .iter()
+            .map(|(_, y, _, h)| y + i32::from(*h))
+            .max()
+            .unwrap_or(1080)
+            .max(1);
+        shapes.insert(
+            node.peer.0,
+            Shape {
+                outputs,
+                width,
+                height,
+            },
+        );
+    }
+
     // Persist drag positions in egui's temp store between frames; the
     // authoritative topology is only updated on drop.
     let state_id = egui::Id::new("limina-layout-canvas-positions");
@@ -1658,27 +1721,46 @@ fn topology_canvas(
         ui.data(|data| data.get_temp(state_id)).unwrap_or_default();
     let mut moved: BTreeMap<[u8; 16], (i32, i32)> =
         ui.data(|data| data.get_temp(moved_id)).unwrap_or_default();
-    // Reconcile the cache with authoritative positions, but never overwrite
-    // a card the user is currently dragging.
     for node in &nodes {
         if (node.x != 0 || node.y != 0) && !moved.contains_key(&node.peer.0) {
             positions.insert(node.peer.0, (node.x, node.y));
         }
     }
     let unplaced = positions.is_empty() && nodes.iter().all(|node| node.x == 0 && node.y == 0);
-    for (index, node) in nodes.iter().enumerate() {
-        positions.entry(node.peer.0).or_insert_with(|| {
-            if unplaced {
-                ((index % 2) as i32 * 260, (index / 2) as i32 * 150)
-            } else {
-                (node.x, node.y)
-            }
-        });
+    if unplaced {
+        // Center-aligned default row: landscape/portrait cards share a
+        // vertical midline instead of top-aligning at y=0.
+        let gap = 180;
+        let total: i32 = nodes
+            .iter()
+            .filter_map(|node| shapes.get(&node.peer.0))
+            .map(|shape| shape.width)
+            .sum::<i32>()
+            + gap * (nodes.len().saturating_sub(1) as i32);
+        let max_h = nodes
+            .iter()
+            .filter_map(|node| shapes.get(&node.peer.0))
+            .map(|shape| shape.height)
+            .max()
+            .unwrap_or(1080);
+        let mut cursor = -total / 2;
+        for node in &nodes {
+            let shape = shapes.get(&node.peer.0);
+            let width = shape.map(|shape| shape.width).unwrap_or(1920);
+            let height = shape.map(|shape| shape.height).unwrap_or(1080);
+            positions.insert(node.peer.0, (cursor, (max_h - height) / 2));
+            cursor += width + gap;
+        }
+    }
+    for node in &nodes {
+        positions
+            .entry(node.peer.0)
+            .or_insert_with(|| if unplaced { (0, 0) } else { (node.x, node.y) });
     }
     ui.data_mut(|data| data.insert_temp(state_id, positions.clone()));
 
     let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 230.0),
+        egui::vec2(ui.available_width(), 270.0),
         egui::Sense::hover(),
     );
     ui.painter()
@@ -1689,22 +1771,51 @@ fn topology_canvas(
         egui::Stroke::new(1.0_f32, INK),
         egui::StrokeKind::Inside,
     );
-    let min_x = positions.values().map(|(x, _)| *x).min().unwrap_or(0);
-    let min_y = positions.values().map(|(_, y)| *y).min().unwrap_or(0);
-    let max_x = positions.values().map(|(x, _)| *x + 240).max().unwrap_or(1);
-    let max_y = positions.values().map(|(_, y)| *y + 120).max().unwrap_or(1);
-    let scale = ((rect.width() - 40.0) / (max_x - min_x).max(1) as f32)
-        .min((rect.height() - 40.0) / (max_y - min_y).max(1) as f32)
-        .clamp(0.05, 0.55);
-    let origin = egui::pos2(rect.left() + 20.0, rect.top() + 20.0);
+    let min_x = nodes
+        .iter()
+        .filter_map(|node| positions.get(&node.peer.0).copied())
+        .map(|(x, _)| x)
+        .min()
+        .unwrap_or(0);
+    let min_y = nodes
+        .iter()
+        .filter_map(|node| positions.get(&node.peer.0).copied())
+        .map(|(_, y)| y)
+        .min()
+        .unwrap_or(0);
+    let max_x = nodes
+        .iter()
+        .filter_map(|node| {
+            positions
+                .get(&node.peer.0)
+                .map(|(x, _)| x + shapes.get(&node.peer.0).map_or(1920, |shape| shape.width))
+        })
+        .max()
+        .unwrap_or(1);
+    let max_y = nodes
+        .iter()
+        .filter_map(|node| {
+            positions
+                .get(&node.peer.0)
+                .map(|(_, y)| y + shapes.get(&node.peer.0).map_or(1080, |shape| shape.height))
+        })
+        .max()
+        .unwrap_or(1);
+    let scale = ((rect.width() - 56.0) / (max_x - min_x).max(1) as f32)
+        .min((rect.height() - 52.0) / (max_y - min_y).max(1) as f32)
+        .clamp(0.02, 0.45);
+    let origin = egui::pos2(rect.left() + 28.0, rect.top() + 26.0);
     let mut released = false;
     for node in &nodes {
         let Some(&(x, y)) = positions.get(&node.peer.0) else {
             continue;
         };
+        let Some(shape) = shapes.get(&node.peer.0) else {
+            continue;
+        };
         let card = egui::Rect::from_min_size(
             origin + egui::vec2((x - min_x) as f32 * scale, (y - min_y) as f32 * scale),
-            egui::vec2((220.0 * scale).max(90.0), (110.0 * scale).max(46.0)),
+            egui::vec2(shape.width as f32 * scale, shape.height as f32 * scale),
         );
         let response = ui.interact(
             card,
@@ -1712,10 +1823,52 @@ fn topology_canvas(
             egui::Sense::drag(),
         );
         if response.dragged() {
-            let delta = ui.input(|input| input.pointer.delta()) / scale.max(0.05);
+            let delta = ui.input(|input| input.pointer.delta()) / scale.max(0.02);
+            let others: Vec<(i32, i32, i32, i32)> = nodes
+                .iter()
+                .filter(|other| other.peer != node.peer)
+                .filter_map(|other| {
+                    let (ox, oy) = *positions.get(&other.peer.0)?;
+                    let other_shape = shapes.get(&other.peer.0)?;
+                    Some((ox, oy, other_shape.width, other_shape.height))
+                })
+                .collect();
             if let Some(position) = positions.get_mut(&node.peer.0) {
                 position.0 += delta.x as i32;
                 position.1 += delta.y as i32;
+                // Magnetic alignment against the other device outlines:
+                // nearest edges or center, in canvas units.
+                let snap = (14.0 / scale.max(0.02)) as i32;
+                let mut best_x = position.0;
+                let mut best_dx = snap + 1;
+                let mut best_y = position.1;
+                let mut best_dy = snap + 1;
+                for &(ox, oy, other_w, other_h) in &others {
+                    for candidate in [ox, ox + other_w] {
+                        for target in [position.0, position.0 + shape.width] {
+                            let d = (candidate - target).abs();
+                            if d < best_dx {
+                                best_dx = d;
+                                best_x = position.0 + candidate - target;
+                            }
+                        }
+                    }
+                    for candidate in [oy, oy + other_h] {
+                        for target in [position.1, position.1 + shape.height] {
+                            let d = (candidate - target).abs();
+                            if d < best_dy {
+                                best_dy = d;
+                                best_y = position.1 + candidate - target;
+                            }
+                        }
+                    }
+                }
+                if best_dx <= snap {
+                    position.0 = best_x;
+                }
+                if best_dy <= snap {
+                    position.1 = best_y;
+                }
                 moved.insert(node.peer.0, *position);
                 ui.data_mut(|data| {
                     data.insert_temp(state_id, positions.clone());
@@ -1727,8 +1880,25 @@ fn topology_canvas(
             released = true;
         }
         let active = local == Some(node.peer);
-        ui.painter()
-            .rect_filled(card, 0.0, if active { ACCENT } else { CANVAS });
+        ui.painter().rect_filled(card, 0.0, CANVAS);
+        for (index, (ox, oy, ow, oh)) in shape.outputs.iter().enumerate() {
+            let output_rect = egui::Rect::from_min_size(
+                card.min + egui::vec2(*ox as f32 * scale, *oy as f32 * scale),
+                egui::vec2(f32::from(*ow) * scale, f32::from(*oh) * scale),
+            );
+            let fill = if active {
+                egui::Color32::from_rgba_unmultiplied(199, 90, 107, 28 + (index as u8 % 2) * 10)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(92, 88, 88, 10 + (index as u8 % 2) * 8)
+            };
+            ui.painter().rect_filled(output_rect, 0.0, fill);
+            ui.painter().rect_stroke(
+                output_rect,
+                0.0,
+                egui::Stroke::new(0.8_f32, MUTED),
+                egui::StrokeKind::Inside,
+            );
+        }
         ui.painter().rect_stroke(
             card,
             0.0,
@@ -1736,23 +1906,25 @@ fn topology_canvas(
             egui::StrokeKind::Inside,
         );
         ui.painter().text(
-            card.left_top() + egui::vec2(8.0, 8.0),
+            card.left_top() + egui::vec2(6.0, -18.0),
             egui::Align2::LEFT_TOP,
             topology_label(topology, node.peer),
-            egui::FontId::new(12.0, semibold_family()),
+            egui::FontId::new(11.0, semibold_family()),
             INK,
         );
-        ui.painter().text(
-            card.left_top() + egui::vec2(8.0, 28.0),
-            egui::Align2::LEFT_TOP,
-            if active {
-                tr("THIS NODE", "本机").to_owned()
-            } else {
-                peer_short(Some(&peer_hex(node.peer)))
-            },
-            egui::FontId::new(9.0, semibold_family()),
-            MUTED,
-        );
+        if card.height() > 34.0 {
+            ui.painter().text(
+                card.left_top() + egui::vec2(6.0, 5.0),
+                egui::Align2::LEFT_TOP,
+                if active {
+                    tr("THIS NODE", "本机").to_owned()
+                } else {
+                    peer_short(Some(&peer_hex(node.peer)))
+                },
+                egui::FontId::new(8.5, semibold_family()),
+                MUTED,
+            );
+        }
     }
     if released && !moved.is_empty() {
         let author = local.unwrap_or(nodes[0].peer);
