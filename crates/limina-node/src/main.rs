@@ -951,15 +951,21 @@ fn focus_message(
     along: u16,
     to_output: u16,
 ) -> MeshMessage {
-    focus_message_with(focus, generation, side, along, to_output, false)
+    focus_message_with(
+        focus, generation, side, along, to_output, 0, 0, false, false,
+    )
 }
 
+#[allow(clippy::too_many_arguments)] // One privacy-preserving constructor for every Focus variant.
 fn focus_message_with(
     focus: PeerId,
     generation: u64,
     side: Option<Side>,
     along: u16,
     to_output: u16,
+    global_x: i32,
+    global_y: i32,
+    aligned: bool,
     takeover: bool,
 ) -> MeshMessage {
     MeshMessage::Focus {
@@ -973,6 +979,9 @@ fn focus_message_with(
         }),
         along,
         to_output,
+        global_x,
+        global_y,
+        aligned,
         takeover,
     }
 }
@@ -993,6 +1002,7 @@ enum HelperCommand {
         generation: u32,
         output: (i32, i32, u16, u16),
         workspace: (i32, i32, u16, u16),
+        entry: Option<(i32, i32)>,
     },
 }
 
@@ -1132,7 +1142,7 @@ async fn helper_loop(
             tokio::select! {
                 biased;
                 command = warps.recv(), if critical.is_empty() => {
-                    let Some(HelperCommand::Warp { side, along, generation, output, workspace }) = command else {
+                    let Some(HelperCommand::Warp { side, along, generation, output, workspace, entry }) = command else {
                         return;
                     };
                     if !apply_pending(&mut helper, &mut pending_apply).await {
@@ -1150,7 +1160,7 @@ async fn helper_loop(
                         })
                         .await;
                     let warp_started = Instant::now();
-                    let warp_result = helper_warp(&mut helper, &side, along, output, workspace).await;
+                    let warp_result = helper_warp(&mut helper, &side, along, output, workspace, entry).await;
                     let _ = node_events
                         .send(Event::WarpCompleted { generation })
                         .await;
@@ -1268,14 +1278,14 @@ async fn helper_loop(
                                     let _ = helper.shutdown().await;
                                     return;
                                 }
-                                HelperCommand::Warp { side, along, generation, output, workspace } => {
+                                HelperCommand::Warp { side, along, generation, output, workspace, entry } => {
                                     let _ = node_events
                                         .send(Event::WarpStarted {
                                             generation,
                                         })
                                         .await;
                                     let warp_started = Instant::now();
-                                    let warp_result = helper_warp(&mut helper, &side, along, output, workspace).await;
+                                    let warp_result = helper_warp(&mut helper, &side, along, output, workspace, entry).await;
                                     let _ = node_events
                                         .send(Event::WarpCompleted { generation })
                                         .await;
@@ -1366,14 +1376,14 @@ async fn helper_loop(
                             let _ = helper.shutdown().await;
                             false
                         }
-                        HelperCommand::Warp { side, along, generation, output, workspace } => {
+                        HelperCommand::Warp { side, along, generation, output, workspace, entry } => {
                             let _ = node_events
                                 .send(Event::WarpStarted {
                                     generation,
                                 })
                                 .await;
                             let warp_started = Instant::now();
-                            let ok = helper_warp(&mut helper, &side, along, output, workspace).await.is_ok();
+                            let ok = helper_warp(&mut helper, &side, along, output, workspace, entry).await.is_ok();
                             let _ = node_events
                                 .send(Event::WarpCompleted { generation })
                                 .await;
@@ -1497,11 +1507,18 @@ fn absolute_warp_position(
     along: u16,
     output: (i32, i32, u16, u16),
     workspace: (i32, i32, u16, u16),
+    entry: Option<(i32, i32)>,
 ) -> Option<(i32, i32)> {
     const MAX: i32 = 32_767;
     let (output_x, output_y, output_width, output_height) = output;
     let (workspace_x, workspace_y, workspace_width, workspace_height) = workspace;
-    let (x, y) = warp_entry_position(side, along, output_width, output_height)?;
+    let (x, y) = match entry {
+        Some(entry) => (
+            entry.0.clamp(0, i32::from(output_width.max(1)) - 1),
+            entry.1.clamp(0, i32::from(output_height.max(1)) - 1),
+        ),
+        None => warp_entry_position(side, along, output_width, output_height)?,
+    };
     let global_x = output_x + x - workspace_x;
     let global_y = output_y + y - workspace_y;
     let w = i32::from(workspace_width.max(17) - 1);
@@ -1528,8 +1545,9 @@ async fn helper_warp(
     along: u16,
     output: (i32, i32, u16, u16),
     workspace: (i32, i32, u16, u16),
+    entry: Option<(i32, i32)>,
 ) -> std::io::Result<()> {
-    let Some((abs_x, abs_y)) = absolute_warp_position(side, along, output, workspace) else {
+    let Some((abs_x, abs_y)) = absolute_warp_position(side, along, output, workspace, entry) else {
         return Ok(());
     };
     let result = helper
@@ -2318,11 +2336,45 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         // the entry edge; drop the stale frames.
                         pending.clear();
                         while input_rx.try_recv().is_ok() {}
+                        let (source_x, source_y, aligned) = {
+                            let state = network_state
+                                .lock()
+                                .expect("network state mutex");
+                            state
+                                .topology()
+                                .and_then(|topology| {
+                                    topology
+                                        .nodes()
+                                        .iter()
+                                        .find(|node| node.peer == local)
+                                        .map(|node| (node.x, node.y, topology.aligned()))
+                                })
+                                .unwrap_or((0, 0, false))
+                        };
+                        let source_output =
+                            output_rect(&layout, output).unwrap_or_else(|| workspace_geometry(&layout));
+                        let local_x = i32::from(along.min(1000))
+                            * i32::from(source_output.2)
+                            / 1000;
+                        let local_y = i32::from(along.min(1000))
+                            * i32::from(source_output.3)
+                            / 1000;
+                        let global_x = source_x + source_output.0 + local_x;
+                        let global_y = source_y + source_output.1 + local_y;
                         focus = target;
                         generation = next_generation(generation);
                         focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
-                        let message =
-                            focus_message(focus, generation, Some(side), along, target_output);
+                        let message = focus_message_with(
+                            focus,
+                            generation,
+                            Some(side),
+                            along,
+                            target_output,
+                            global_x,
+                            global_y,
+                            aligned,
+                            false,
+                        );
                         mesh.broadcast(message).await;
                         send_helper(&helper, HelperCommand::ReleaseAll).await;
                         set_local_capture(&helper, &mut local_capture, true, session_enabled).await;
@@ -2802,7 +2854,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                         focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
                         send_helper(&helper, HelperCommand::ReleaseAll).await;
                         set_local_capture(&helper, &mut local_capture, false, session_enabled).await;
-                        let message = focus_message_with(focus, generation, None, 0, 0, true);
+                        let message = focus_message_with(focus, generation, None, 0, 0, 0, 0, false, true);
                         mesh.broadcast(message).await;
                         set_focus(&status, focus, generation, local, &focus_generation_path);
                         let _ = reply.send(Reply::ok("focus claimed", None));
@@ -2909,6 +2961,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 None,
                                 0,
                                 0,
+                                0,
+                                0,
+                                false,
                                 true,
                             ))
                             .await;
@@ -3054,7 +3109,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                 *last = (epoch, seq);
                                 send_helper(&helper, HelperCommand::Apply(InputBatch { epoch, seq, events })).await;
                             }
-                            MeshMessage::Focus { owner, generation: incoming, side, along, to_output, takeover } => {
+                            MeshMessage::Focus { owner, generation: incoming, side, along, to_output, global_x, global_y, aligned, takeover } => {
                                 let Some(owner) = parse_peer(&owner) else { continue; };
                                 let active = network_state
                                     .lock()
@@ -3193,6 +3248,50 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                                 let workspace = workspace_geometry(&layout);
                                                 let output = output_rect(&layout, to_output)
                                                     .unwrap_or(workspace);
+                                                let entry = if aligned {
+                                                    let (node_x, node_y) = {
+                                                        let state = network_state
+                                                            .lock()
+                                                            .expect("network state mutex");
+                                                        state
+                                                            .topology()
+                                                            .and_then(|topology| {
+                                                                topology
+                                                                    .nodes()
+                                                                    .iter()
+                                                                    .find(|node| node.peer == local)
+                                                                    .map(|node| (node.x, node.y))
+                                                            })
+                                                            .unwrap_or((0, 0))
+                                                    };
+                                                    let width = i32::from(output.2.max(17));
+                                                    let height = i32::from(output.3.max(17));
+                                                    match side {
+                                                        "right" => Some((
+                                                            8,
+                                                            (global_y - node_y - output.1)
+                                                                .clamp(8, height - 9),
+                                                        )),
+                                                        "left" => Some((
+                                                            width - 9,
+                                                            (global_y - node_y - output.1)
+                                                                .clamp(8, height - 9),
+                                                        )),
+                                                        "top" => Some((
+                                                            (global_x - node_x - output.0)
+                                                                .clamp(8, width - 9),
+                                                            height - 9,
+                                                        )),
+                                                        "bottom" => Some((
+                                                            (global_x - node_x - output.0)
+                                                                .clamp(8, width - 9),
+                                                            8,
+                                                        )),
+                                                        _ => None,
+                                                    }
+                                                } else {
+                                                    None
+                                                };
                                                 let queued = send_helper(
                                                     &helper,
                                                     HelperCommand::Warp {
@@ -3201,6 +3300,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                                                         generation: generation as u32,
                                                         output,
                                                         workspace,
+                                                        entry,
                                                     },
                                                 )
                                                 .await;
@@ -3653,7 +3753,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
                     send_helper(&helper, HelperCommand::ReleaseAll).await;
                     set_local_capture(&helper, &mut local_capture, false, session_enabled).await;
-                    mesh.broadcast(focus_message_with(local, generation, None, 0, 0, true))
+                    mesh.broadcast(focus_message_with(local, generation, None, 0, 0, 0, 0, false, true))
                         .await;
                     set_focus(&status, local, generation, local, &focus_generation_path);
                     continue;
@@ -3862,7 +3962,13 @@ mod warp_tests {
     use super::{absolute_warp_position, relative_warp_slam, warp_entry_position};
 
     fn warp(side: &str, along: u16, width: u16, height: u16) -> Option<(i32, i32)> {
-        absolute_warp_position(side, along, (0, 0, width, height), (0, 0, width, height))
+        absolute_warp_position(
+            side,
+            along,
+            (0, 0, width, height),
+            (0, 0, width, height),
+            None,
+        )
     }
 
     #[test]
@@ -3877,8 +3983,29 @@ mod warp_tests {
     #[test]
     fn target_output_origin_is_applied_before_workspace_mapping() {
         assert_eq!(
-            absolute_warp_position("right", 500, (1920, 0, 1920, 1080), (0, 0, 3840, 1080),),
+            absolute_warp_position(
+                "right",
+                500,
+                (1920, 0, 1920, 1080),
+                (0, 0, 3840, 1080),
+                None
+            ),
             Some((16_456, 16_398))
+        );
+    }
+
+    #[test]
+    fn aligned_entry_overrides_proportional_position() {
+        assert_eq!(warp("right", 500, 1920, 1080,).map(|_| ()), Some(()));
+        assert_eq!(
+            super::absolute_warp_position(
+                "right",
+                500,
+                (0, 0, 1920, 1080),
+                (0, 0, 1920, 1080),
+                Some((100, 200)),
+            ),
+            Some((1_707, 6_073))
         );
     }
 

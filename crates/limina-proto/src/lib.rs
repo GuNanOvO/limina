@@ -284,6 +284,10 @@ pub struct TopologyAnnounce {
     pub author: PeerId,
     pub nodes: Vec<TopologyNode>,
     pub edges: Vec<TopologyEdge>,
+    /// Optional routing mode: align edge positions by the canvas coordinates
+    /// instead of proportional 0..1000 mapping.
+    #[serde(default)]
+    pub aligned: bool,
 }
 
 /// Application-level messages. Append-only; do not reorder variants.

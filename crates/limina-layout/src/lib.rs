@@ -106,6 +106,7 @@ impl Topology {
                     y: 0,
                 }],
                 edges: Vec::new(),
+                aligned: false,
             },
         }
     }
@@ -191,6 +192,24 @@ impl Topology {
             });
             self.announce.nodes.sort_by_key(|node| node.peer.0);
         }
+        self.bump();
+        Ok(Some(self.announcement()))
+    }
+
+    pub fn aligned(&self) -> bool {
+        self.announce.aligned
+    }
+
+    pub fn set_aligned(
+        &mut self,
+        local: PeerId,
+        aligned: bool,
+    ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        if self.announce.aligned == aligned {
+            return Ok(None);
+        }
+        self.announce.aligned = aligned;
+        self.announce.author = local;
         self.bump();
         Ok(Some(self.announcement()))
     }
@@ -712,6 +731,7 @@ mod tests {
                 side: Side::Right,
                 to: b,
             }],
+            aligned: false,
         };
         assert!(matches!(
             Topology::from_announcement(half),

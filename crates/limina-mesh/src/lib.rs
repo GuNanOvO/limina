@@ -73,6 +73,12 @@ pub enum MeshMessage {
         #[serde(default)]
         to_output: u16,
         #[serde(default)]
+        global_x: i32,
+        #[serde(default)]
+        global_y: i32,
+        #[serde(default)]
+        aligned: bool,
+        #[serde(default)]
         takeover: bool,
     },
     /// A node's chosen side for a peer, used to repair stale/mirrored layouts.
@@ -1229,6 +1235,9 @@ mod priority_tests {
             side: Some("right".to_owned()),
             along: 500,
             to_output: 0,
+            global_x: 0,
+            global_y: 0,
+            aligned: false,
             takeover: false,
         }));
         assert!(reliable_message(&MeshMessage::NetworkClosed {

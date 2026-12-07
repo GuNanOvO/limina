@@ -1658,7 +1658,6 @@ fn topology_canvas(
     if nodes.len() < 2 {
         return;
     }
-
     // Each machine is rendered from its real monitor rectangles. The union is
     // normalized to a local origin so multi-monitor machines keep their
     // internal gaps and aspect ratio.
@@ -1758,6 +1757,27 @@ fn topology_canvas(
             .or_insert_with(|| if unplaced { (0, 0) } else { (node.x, node.y) });
     }
     ui.data_mut(|data| data.insert_temp(state_id, positions.clone()));
+
+    let mut aligned = topology.aligned();
+    if ui
+        .checkbox(
+            &mut aligned,
+            tr("Align edges by canvas position", "按画布位置对齐"),
+        )
+        .changed()
+    {
+        let author = local.unwrap_or(nodes[0].peer);
+        let mut edited = topology.clone();
+        for node in &nodes {
+            if let Some(&(x, y)) = positions.get(&node.peer.0) {
+                if let Err(err) = edited.set_position(author, node.peer, x, y) {
+                    *error = Some(err.to_string());
+                }
+            }
+        }
+        let _ = edited.set_aligned(author, aligned);
+        let _ = actions.send(Action::SetTopology(edited.announcement()));
+    }
 
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), 270.0),
