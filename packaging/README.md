@@ -49,19 +49,22 @@ sudo limina-setup
 
 No autostart entry is installed by default. The application menu gets a
 **Limina** entry (`limina-agent --show`), and the Settings page can create a
-per-user autostart entry. `/usr/local/bin/limina-setup` is the explicit
-privileged setup step: it writes the common node configuration, installs and
-enables the KWin edge plugin, and starts the system daemon/helper plus the
-user tray/bridge. The tray exposes symmetric pairing and shared network
-topology through **Pair** and **Layout**. No logout is required for the control
-socket.
+per-user autostart entry. Both entries are desktop-neutral (no `OnlyShowIn`
+restriction), so they also appear and run on GNOME, wlroots, and plain X11
+sessions. `/usr/local/bin/limina-setup` is the explicit privileged setup step:
+it writes the common node configuration, installs the KWin edge plugin for KDE
+Plasma, and starts the system daemon/helper plus the user tray/bridge. The
+session bridge selects its backend at runtime: the KWin D-Bus script on KDE
+Plasma and pointer polling on X11. The tray exposes symmetric pairing and
+shared network topology through **Pair** and **Layout**. No logout is required
+for the control socket.
 
 The installer creates the `limina` system user, installs the units, and, when
 run from a terminal, asks for the role, peer address, seat, remote-unlock, and
-arm policy. It enables the agent/bridge and KWin edge plugin when a user systemd
-bus is available. To avoid prompts, set `LIMINA_ROLE`, `LIMINA_PEER`,
-`LIMINA_SEAT`, `LIMINA_REMOTE_UNLOCK=1`, and `LIMINA_REQUIRE_ARM=1` (or
-`LIMINA_NONINTERACTIVE=1`).
+arm policy. It enables the agent/bridge when a user systemd bus is available,
+and enables the KWin edge plugin when KDE tooling is present. To avoid prompts,
+set `LIMINA_ROLE`, `LIMINA_PEER`, `LIMINA_SEAT`, `LIMINA_REMOTE_UNLOCK=1`, and
+`LIMINA_REQUIRE_ARM=1` (or `LIMINA_NONINTERACTIVE=1`).
 
 If `/etc/limina/limina.env` already exists it is left untouched. Edit it as
 root:
@@ -102,7 +105,9 @@ refreshed independently. The KWin script cache occasionally survives even
 `unloadScript`; log out and back in once if the edge behavior does not change.
 
 X11 sessions use the same bridge binary; it switches to root-pointer polling
-automatically when `XDG_SESSION_TYPE=x11` (or with `--x11`).
+automatically when `XDG_SESSION_TYPE=x11` (or with `--x11`). KDE Plasma
+sessions use the KWin D-Bus script instead; the backend is chosen at runtime,
+so the same package and autostart entry serve every supported desktop.
 
 The wizard starts the per-user pieces when it can reach the user systemd bus;
 otherwise start them after login:

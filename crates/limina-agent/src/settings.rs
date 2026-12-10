@@ -90,4 +90,44 @@ fn autostart_path() -> Option<PathBuf> {
         .map(|base| base.join("autostart/limina.desktop"))
 }
 
-const AUTOSTART_ENTRY: &str = "[Desktop Entry]\nType=Application\nName=Limina\nComment=Start the Limina tray, edge bridge, and session\nExec=/usr/bin/systemctl --user start limina-agent.service limina-bridge.service\nTerminal=false\nNoDisplay=true\nOnlyShowIn=KDE;\nX-KDE-autostart-after=panel\n";
+const AUTOSTART_ENTRY: &str = "[Desktop Entry]\nType=Application\nName=Limina\nComment=Start the Limina tray, edge bridge, and session\nExec=/usr/bin/systemctl --user start limina-agent.service limina-bridge.service\nTerminal=false\nNoDisplay=true\n";
+
+#[cfg(test)]
+mod tests {
+    use super::AUTOSTART_ENTRY;
+
+    fn entry_pairs(entry: &str) -> Vec<(&str, &str)> {
+        entry
+            .lines()
+            .skip(1)
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| line.split_once('=').expect("desktop entry line has a key"))
+            .collect()
+    }
+
+    #[test]
+    fn autostart_entry_is_a_valid_desktop_neutral_xdg_entry() {
+        assert_eq!(AUTOSTART_ENTRY.lines().next(), Some("[Desktop Entry]"));
+        let pairs = entry_pairs(AUTOSTART_ENTRY);
+        assert!(
+            !pairs
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("OnlyShowIn")),
+            "autostart entry must not restrict itself to one desktop"
+        );
+        assert!(
+            !pairs.iter().any(|(key, _)| key.starts_with("X-KDE-")),
+            "autostart entry must not carry KDE-only ordering keys"
+        );
+        let value = |name: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| *value)
+        };
+        assert_eq!(value("Type"), Some("Application"));
+        assert!(value("Name").is_some_and(|name| !name.is_empty()));
+        assert!(value("Exec").is_some_and(|exec| !exec.is_empty()));
+    }
+}

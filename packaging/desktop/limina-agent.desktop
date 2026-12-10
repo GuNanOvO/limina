@@ -14,4 +14,3 @@ StartupNotify=true
 Categories=Utility;Network;
 Keywords=KVM;keyboard;mouse;sharing;
 Keywords[zh_CN]=KVM;键盘;鼠标;共享;
-OnlyShowIn=KDE;

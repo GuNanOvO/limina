@@ -7,5 +7,3 @@ Comment[zh_CN]=启动 Limina 托盘和边缘桥接
 Exec=/usr/bin/systemctl --user start limina-agent.service limina-bridge.service
 Terminal=false
 NoDisplay=true
-OnlyShowIn=KDE;
-X-KDE-autostart-after=panel

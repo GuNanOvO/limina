@@ -79,10 +79,12 @@ Section: net
 Priority: optional
 Depends: libc6 (>= 2.39), libgcc-s1, systemd, udev, sudo
 Recommends: pkexec | policykit-1, kdialog | zenity, fonts-noto-cjk
-Description: symmetric software KVM mesh for KDE
- Limina forwards physical keyboard and pointer input between equal Linux/KDE
+Description: symmetric software KVM mesh for Linux desktops
+ Limina forwards physical keyboard and pointer input between equal Linux
  nodes over mutual TLS. Every node captures local input; one logical focus
  determines which node injects. Pairing is explicit; roles were removed.
+ The session bridge selects its KWin D-Bus or X11 pointer-polling backend
+ at runtime for the running desktop session.
 CONTROL
 
 cat >"$STAGE/DEBIAN/postinst" <<'POSTINST'

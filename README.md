@@ -25,7 +25,8 @@ The focus node is the only node that injects input and owns the visible pointer.
   reciprocal edges are validated, and edits converge by Lamport revision/author;
 - physical input from any node can move the one logical pointer or type on the
   focused node;
-- KDE KWin edge script and D-Bus bridge;
+- session edge bridge: KWin D-Bus script on KDE Plasma, pointer polling on X11,
+  selected at runtime;
 - privileged evdev/uinput helper that captures local devices on every node;
 - tray agent with network invitations, status, and a shared topology graph;
 - root-owned system daemon and state.
@@ -48,13 +49,13 @@ two-host field testing remains open.
 | `limina-helper` | Socket-activated, unprivileged evdev grab / uinput injection service |
 | `limina-layout` | Validated device topology and local edge projection |
 | `limina-agent` | Tray, networks, pairing, status, and topology UI |
-| `limina-bridge` | KWin D-Bus edge bridge |
+| `limina-bridge` | Session edge bridge; backend selected at runtime |
 | `limina-ipc` | JSON-line control protocol |
 | `limina-cli` | `limina` CLI |
 
 Flow: every node's helper grabs local input → `limina-node` routes events to the
-focus node → focus node injects through uinput → KWin edge event → focus
-message to the peer on that edge.
+focus node → focus node injects through uinput → edge event from the session
+bridge → focus message to the peer on that edge.
 
 ## Pair and run
 
@@ -95,8 +96,8 @@ autostart entry is installed by default; the Settings page can enable a
 per-user one. The unit chowns the control socket to the desktop UID; no group
 re-login is needed. The **Limina** application-menu entry opens the tray
 window. `sudo /usr/local/bin/limina-setup` is the explicit setup step: it
-writes the common node configuration, installs the KWin edge plugin, and starts
-the services.
+writes the common node configuration, installs the KWin edge plugin for KDE
+Plasma, and starts the services.
 
 Set `LIMINA_TARGET_UID` to each desktop user's UID; every node uses
 `--listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382 --discovery`.
