@@ -80,7 +80,15 @@ limina status
 limina discover
 limina pair --connect 192.0.2.20:7382 --code 12345678
 limina layout --revision 1 --edge 0:right:<peer-hex>:0
+limina discover --interface tailscale0 --target 100.64.0.2:7384
 ```
+
+Discovery skips loopback and default container bridges. Overlay/VPN interfaces
+can be selected explicitly with `--interface PATTERN` or
+`LIMINA_DISCOVERY_INCLUDE`; `LIMINA_DISCOVERY_EXCLUDE` removes interfaces.
+Because Tailscale/WireGuard/TUN are usually point-to-point, use
+`--target IP:PORT` (or `LIMINA_DISCOVERY_TARGET`) for directed discovery.
+The agent UI follows the same environment configuration.
 
 A focus edge is only honored on the node that currently holds focus. Input from
 any other node is routed to that focus node.
