@@ -48,8 +48,18 @@ if [ -S "/run/user/$TARGET_UID/bus" ]; then
     pkill -KILL -u "$TARGET_UID" -x limina-agent >/dev/null 2>&1 || true
     pkill -KILL -u "$TARGET_UID" -x limina-bridge >/dev/null 2>&1 || true
 fi
-systemctl enable limina-helper.service
-systemctl restart limina-helper.service
+# Migrate away from the old directly started helper. Its process owns the
+# listen path until it stops, so clear the stale socket before the socket
+# unit takes over. The socket unit is the only long-lived listener now.
+systemctl disable limina-helper.service >/dev/null 2>&1 || true
+systemctl stop limina-helper.service >/dev/null 2>&1 || true
+systemctl stop limina-helper.socket >/dev/null 2>&1 || true
+install -d -m755 /run/limina-helper
+rm -f /run/limina-helper/helper.sock 2>/dev/null || true
+systemctl enable limina-helper.socket
+systemctl start limina-helper.socket
+# Do not start limina-helper.service here: the socket unit starts it when
+# liminad connects, and it should not stay running without a client.
 systemctl enable limina-system.service
 systemctl restart limina-system.service
 

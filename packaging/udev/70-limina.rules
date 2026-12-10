@@ -1,5 +1,10 @@
-# The helper owns all event nodes and injected devices. Remove the session
-# uaccess ACL so the desktop user cannot read physical keys directly; KWin
-# uses logind's TakeDevice path.
-SUBSYSTEM=="input", KERNEL=="event*", GROUP="limina-helper", MODE="0660", TAG-="uaccess"
+# The helper owns physical keyboard, mouse, and touchpad event nodes. Remove
+# the session uaccess ACL so the desktop user cannot read physical keys
+# directly; KWin uses logind's TakeDevice path. Gamepads, sensors, and other
+# input devices keep their existing group, mode, and uaccess ACL.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_JOYSTICK}!="1", ENV{ID_INPUT_KEYBOARD}=="1", GROUP="limina-helper", MODE="0660", TAG-="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_JOYSTICK}!="1", ENV{ID_INPUT_MOUSE}=="1", GROUP="limina-helper", MODE="0660", TAG-="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_JOYSTICK}!="1", ENV{ID_INPUT_TOUCHPAD}=="1", GROUP="limina-helper", MODE="0660", TAG-="uaccess"
+
+# Injection stays helper-only; desktop users must not create or write uinput.
 KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="limina-helper", MODE="0660", TAG-="uaccess"

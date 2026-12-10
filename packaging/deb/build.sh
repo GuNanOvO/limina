@@ -57,6 +57,7 @@ install -m755 packaging/limina-setup.sh "$STAGE/usr/bin/limina-setup"
 ln -s ../../bin/limina-setup "$STAGE/usr/local/bin/limina-setup"
 ln -s ../../bin/limina-setup "$STAGE/usr/local/sbin/limina-setup"
 install -m644 packaging/systemd/limina-helper.service "$STAGE/etc/systemd/system/limina-helper.service"
+install -m644 packaging/systemd/limina-helper.socket "$STAGE/etc/systemd/system/limina-helper.socket"
 install -m644 packaging/systemd/limina-system.service "$STAGE/etc/systemd/system/limina-system.service"
 install -m644 packaging/systemd/limina-agent.service "$STAGE/usr/lib/systemd/user/limina-agent.service"
 install -m644 packaging/systemd/limina-bridge.service "$STAGE/usr/lib/systemd/user/limina-bridge.service"
@@ -105,13 +106,19 @@ if ! id limina >/dev/null 2>&1; then
     useradd --system --gid limina --home-dir /var/lib/limina \
         --no-create-home --shell /usr/sbin/nologin limina
 fi
+if ! id limina-helper >/dev/null 2>&1; then
+    useradd --system --gid limina-helper --home-dir /var/lib/limina-helper \
+        --no-create-home --shell /usr/sbin/nologin limina-helper
+fi
 install -d -m700 -o limina -g limina /var/lib/limina
 install -d -m755 -o limina -g limina /run/limina
-install -d -m755 /run/limina-helper /etc/limina
+install -d -m755 -o limina-helper -g limina-helper /run/limina-helper
+install -d -m755 /etc/limina
 systemd-tmpfiles --create /etc/tmpfiles.d/limina.conf || true
 systemctl daemon-reload >/dev/null 2>&1 || true
 udevadm control --reload-rules >/dev/null 2>&1 || true
 udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1 || true
+udevadm trigger --name-match=/dev/uinput --action=change >/dev/null 2>&1 || true
 
 # Capture the "was running" state before stopping anything. An install when
 # Limina is idle must remain idle; an install while it is running must replace
@@ -132,6 +139,8 @@ if [ -f /etc/limina/limina.env ]; then
 fi
 SYSTEM_WAS_ACTIVE=0
 HELPER_WAS_ACTIVE=0
+HELPER_SOCKET_WAS_ACTIVE=0
+HELPER_WAS_ENABLED=0
 AGENT_WAS_ACTIVE=0
 BRIDGE_WAS_ACTIVE=0
 if systemctl is-active --quiet limina-system.service 2>/dev/null; then
@@ -139,6 +148,14 @@ if systemctl is-active --quiet limina-system.service 2>/dev/null; then
 fi
 if systemctl is-active --quiet limina-helper.service 2>/dev/null; then
     HELPER_WAS_ACTIVE=1
+fi
+if systemctl is-active --quiet limina-helper.socket 2>/dev/null; then
+    HELPER_SOCKET_WAS_ACTIVE=1
+fi
+# The new service unit is static. A wants symlink can only come from the
+# old directly enabled helper service and must be migrated to the socket.
+if [ -L /etc/systemd/system/multi-user.target.wants/limina-helper.service ]; then
+    HELPER_WAS_ENABLED=1
 fi
 if [ -n "$TARGET_USER" ] && [ -n "$USER_ENV" ]; then
     user_systemctl() {
@@ -185,12 +202,25 @@ if [ -f /etc/limina/limina.env ]; then
         pkill -KILL -u "$TARGET_UID" -x limina-bridge >/dev/null 2>&1 || true
     fi
 fi
-# Restart only units that were active before this install. Restart, rather
+# Migrate the old directly enabled helper to socket activation. The old
+# process owns the listen path itself, so stop it before the socket unit
+# binds that path. Units are started or enabled only when they were active
+# or enabled before the upgrade; an idle install stays idle.
+if [ "$SYSTEM_WAS_ACTIVE" = 1 ] || [ "$HELPER_WAS_ENABLED" = 1 ] \
+    || [ "$HELPER_WAS_ACTIVE" = 1 ] || [ "$HELPER_SOCKET_WAS_ACTIVE" = 1 ]; then
+    systemctl disable limina-helper.service >/dev/null 2>&1 || true
+    systemctl enable limina-helper.socket >/dev/null 2>&1 || true
+fi
+if [ "$SYSTEM_WAS_ACTIVE" = 1 ] || [ "$HELPER_WAS_ACTIVE" = 1 ] \
+    || [ "$HELPER_SOCKET_WAS_ACTIVE" = 1 ]; then
+    systemctl stop limina-helper.service >/dev/null 2>&1 || true
+    systemctl stop limina-helper.socket >/dev/null 2>&1 || true
+    rm -f /run/limina-helper/helper.sock 2>/dev/null || true
+    systemctl start limina-helper.socket >/dev/null 2>&1 || true
+fi
+# Bring back only units that were active before this install. Start rather
 # than try-restart, so a unit that was stopped by the package upgrade is
 # started again with the new binary. Inactive units stay inactive.
-if [ "$HELPER_WAS_ACTIVE" = 1 ]; then
-    systemctl restart limina-helper.service >/dev/null 2>&1 || true
-fi
 if [ "$SYSTEM_WAS_ACTIVE" = 1 ]; then
     systemctl restart limina-system.service >/dev/null 2>&1 || true
 fi
@@ -262,8 +292,11 @@ cat >"$STAGE/DEBIAN/prerm" <<'PRERM'
 set -e
 case "$1" in
     remove|purge)
+        timeout 10 systemctl disable limina-helper.socket >/dev/null 2>&1 || true
+        timeout 10 systemctl disable limina-helper.service >/dev/null 2>&1 || true
         timeout 10 systemctl stop --no-block limina-system.service >/dev/null 2>&1 || true
         timeout 10 systemctl stop --no-block limina-helper.service >/dev/null 2>&1 || true
+        timeout 10 systemctl stop --no-block limina-helper.socket >/dev/null 2>&1 || true
         ;;
 esac
 PRERM

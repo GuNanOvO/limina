@@ -4,9 +4,12 @@ This tree contains the system integration for the current build.
 
 ## Trust boundary
 
-- `limina-helper` runs as root, owns `/dev/input/event*` and `/dev/uinput`, and
-  requires the client to run as the dedicated `limina` user inside
-  `/system.slice/limina-system.service`.
+- `limina-helper` runs as the unprivileged `limina-helper` system user with an
+  empty capability set. Socket activation owns the `0660` helper socket
+  (group `limina`, so only the dedicated `limina` user can connect). The
+  helper owns keyboard/mouse/touchpad `/dev/input/event*` and `/dev/uinput`
+  through the `limina-helper` group, and requires the client to run as the
+  dedicated `limina` user inside `/system.slice/limina-system.service`.
 - `limina-system.service` runs `liminad` as the dedicated `limina` system user.
   Its TLS key, pinned peers, and per-boot state live in `/var/lib/limina`
   (0700, `limina:limina`). The desktop user cannot read them.
@@ -90,9 +93,10 @@ sudo apt install ./dist/deb/limina_0.3.70_amd64.deb
 ```
 
 The package restarts only components that were running before the upgrade:
-an active daemon/helper pair, bridge, and tray are stopped, replaced, and
-started again from the new package binaries. If no Limina process was running,
-the install leaves every service stopped and does not open the GUI. Manual tray
+an active daemon and helper socket, a running helper process, bridge, and
+tray are stopped, replaced, and started again from the new package binaries.
+If no Limina process was running, the install leaves every service stopped
+and does not open the GUI. Manual tray
 or bridge processes are detected as running too. The KWin edge script is
 refreshed independently. The KWin script cache occasionally survives even
 `unloadScript`; log out and back in once if the edge behavior does not change.
@@ -117,6 +121,7 @@ enter it with the other node's address on another node.
 ## Helper verification
 
 ```bash
+systemctl status limina-helper.socket
 systemctl status limina-helper
 journalctl -u limina-helper -f
 limina status

@@ -45,7 +45,7 @@ two-host field testing remains open.
 | `limina-mesh` | Full-mesh TLS transport and deterministic session dedup |
 | `limina-pair` | SPAKE2 pairing and pinned identity proofs |
 | `limina-config` | Identity, TLS certificate, pinned peers |
-| `limina-helper` | Root-owned evdev grab / uinput injection service |
+| `limina-helper` | Socket-activated, unprivileged evdev grab / uinput injection service |
 | `limina-layout` | Validated device topology and local edge projection |
 | `limina-agent` | Tray, networks, pairing, status, and topology UI |
 | `limina-bridge` | KWin D-Bus edge bridge |

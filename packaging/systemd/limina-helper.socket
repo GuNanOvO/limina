@@ -1,0 +1,15 @@
+[Unit]
+Description=Limina privileged input helper socket
+Documentation=https://github.com/limina/limina
+
+[Socket]
+ListenStream=/run/limina-helper/helper.sock
+SocketUser=limina-helper
+SocketGroup=limina
+SocketMode=0660
+# Create /run/limina-helper before binding if tmpfiles has not yet.
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

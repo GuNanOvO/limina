@@ -1,8 +1,10 @@
 [Unit]
 Description=Limina privileged input helper
 Documentation=https://github.com/limina/limina
-After=systemd-udevd.service
 Requires=systemd-udevd.service
+Requires=limina-helper.socket
+After=systemd-udevd.service
+After=limina-helper.socket
 
 [Service]
 WatchdogSec=30s
@@ -10,13 +12,16 @@ Type=notify
 # The helper only owns device fds and uinput; let SIGTERM run the cleanup
 # path, but do not let a wedged shutdown block upgrades.
 TimeoutStopSec=3s
-ExecStart=/usr/local/libexec/limina-helper --socket /run/limina-helper/helper.sock --socket-group limina --require-user limina --require-unit /system.slice/limina-system.service
+ExecStart=/usr/local/libexec/limina-helper --socket /run/limina-helper/helper.sock --require-exe /usr/local/bin/liminad --require-user limina --require-unit /system.slice/limina-system.service
 Restart=on-failure
 RestartSec=2
+User=limina-helper
 Group=limina-helper
-SupplementaryGroups=limina-helper
 RuntimeDirectory=limina-helper
 RuntimeDirectoryMode=0755
+# The socket unit owns the listen path. Keep the runtime directory across
+# helper restarts so stopping the service never unlinks the socket file.
+RuntimeDirectoryPreserve=yes
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
@@ -29,9 +34,6 @@ RestrictAddressFamilies=AF_UNIX
 RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-CapabilityBoundingSet=CAP_CHOWN
+CapabilityBoundingSet=
 DeviceAllow=char-input rw
 DeviceAllow=/dev/uinput rw
-
-[Install]
-WantedBy=multi-user.target

@@ -27,6 +27,10 @@ if ! id limina >/dev/null 2>&1; then
     sudo useradd --system --gid limina --home-dir /var/lib/limina \
         --no-create-home --shell /usr/sbin/nologin limina
 fi
+if ! id limina-helper >/dev/null 2>&1; then
+    sudo useradd --system --gid limina-helper --home-dir /var/lib/limina-helper \
+        --no-create-home --shell /usr/sbin/nologin limina-helper
+fi
 
 sudo install -Dm755 target/release/limina-node /usr/local/bin/liminad
 sudo install -Dm755 target/release/limina /usr/local/bin/limina
@@ -39,6 +43,7 @@ sudo ln -sf ../../bin/limina-setup /usr/local/sbin/limina-setup
 
 sudo install -Dm644 packaging/udev/70-limina.rules /etc/udev/rules.d/70-limina.rules
 sudo install -Dm644 packaging/systemd/limina-helper.service /etc/systemd/system/limina-helper.service
+sudo install -Dm644 packaging/systemd/limina-helper.socket /etc/systemd/system/limina-helper.socket
 sudo install -Dm644 packaging/systemd/limina-system.service /etc/systemd/system/limina-system.service
 sudo install -Dm644 packaging/tmpfiles/limina.conf /etc/tmpfiles.d/limina.conf
 sudo install -Dm644 packaging/desktop/limina-agent.desktop /usr/share/applications/limina-agent.desktop
@@ -47,11 +52,11 @@ sudo install -Dm755 packaging/limina-askpass.sh /usr/lib/limina/limina-askpass
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/limina.conf || true
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=input --action=change
+sudo udevadm trigger --name-match=/dev/uinput --action=change || true
 
 sudo install -d -m700 -o limina -g limina /var/lib/limina
 sudo install -d -m755 -o limina -g limina /run/limina
-sudo install -d -m755 /run/limina-helper
-sudo rm -f /run/limina/helper.sock
+sudo install -d -m755 -o limina-helper -g limina-helper /run/limina-helper
 
 sudo install -d -m755 /etc/limina
 if [ ! -f /etc/limina/limina.env ]; then
@@ -139,6 +144,7 @@ Services installed but not enabled or started. Start them explicitly:
   systemctl --user daemon-reload
   systemctl --user start limina-bridge limina-agent
 
-Check the helper:
+The helper is socket-activated:
+  systemctl status limina-helper.socket
   systemctl status limina-helper
   systemctl status limina-system
