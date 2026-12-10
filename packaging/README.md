@@ -47,11 +47,31 @@ sudo apt install ./dist/deb/limina_0.3.70_amd64.deb
 sudo limina-setup
 ```
 
-No autostart entry is installed by default. The application menu gets a
+For distribution packages in all three native formats, use the nfpm pipeline
+(requires nfpm v2.49+ and a release build):
+
+```bash
+packaging/nfpm/build.sh
+ls dist/packages/
+# limina_<version>_amd64.deb
+# limina-<version>-1.x86_64.rpm
+# limina-<version>-1-x86_64.pkg.tar.zst
+# SHA256SUMS
+```
+
+The script builds `limina-bridge` in its own cargo invocation so eframe/winit
+cannot unify the system `libwayland` feature into the bridge, then fails if
+`wayland-sys` still selects the system client. The same split is used by
+`.github/workflows/release.yml`, which builds on Ubuntu 22.04 for an older
+glibc baseline and uploads the three packages plus checksums to the GitHub
+release.
+
+No autostart entry is active by default. The application menu gets a
 **Limina** entry (`limina-agent --show`), and the Settings page can create a
-per-user autostart entry. Both entries are desktop-neutral (no `OnlyShowIn`
-restriction), so they also appear and run on GNOME, wlroots, and plain X11
-sessions. `/usr/local/bin/limina-setup` is the explicit privileged setup step:
+per-user autostart entry. Packages also ship the desktop-neutral autostart
+template at `/usr/share/limina/autostart/limina.desktop` for manual opt-in.
+Both desktop entries have no `OnlyShowIn` restriction, so they also work on
+GNOME, wlroots, and plain X11 sessions. `/usr/local/bin/limina-setup` is the explicit privileged setup step:
 it writes the common node configuration, installs the KWin edge plugin for KDE
 Plasma, and starts the system daemon/helper plus the user tray/bridge. The
 session bridge selects its backend at runtime: the KWin D-Bus script on KDE

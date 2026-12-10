@@ -92,13 +92,17 @@ user and groups, installs root-owned `/etc/limina/limina.env`, the system
 daemon/helper units, the udev rules, and the per-user agent/bridge units.
 
 For Debian/Ubuntu, `packaging/deb/build.sh` builds an installable `.deb`, and
-`packaging/deb/make-repo.sh` creates a local file:// APT repository. No
-autostart entry is installed by default; the Settings page can enable a
-per-user one. The unit chowns the control socket to the desktop UID; no group
-re-login is needed. The **Limina** application-menu entry opens the tray
-window. `sudo /usr/local/bin/limina-setup` is the explicit setup step: it
-writes the common node configuration, installs the KWin edge plugin for KDE
-Plasma, and starts the services.
+`packaging/deb/make-repo.sh` creates a local file:// APT repository.
+`packaging/nfpm/build.sh` produces `.deb`, `.rpm`, and Arch `.pkg.tar.zst`
+packages from one config, with SHA256SUMS; `.github/workflows/release.yml`
+builds them on an Ubuntu 22.04 glibc baseline. No autostart entry is active
+by default; the Settings page can enable a per-user one, and packages ship
+`/usr/share/limina/autostart/limina.desktop` as an opt-in template. The unit
+chowns the control socket to the desktop UID; no group re-login is needed. The
+**Limina** application-menu entry opens the tray window.
+`sudo /usr/local/bin/limina-setup` is the explicit setup step: it writes the
+common node configuration, installs the KWin edge plugin for KDE Plasma, and
+starts the services.
 
 Set `LIMINA_TARGET_UID` to each desktop user's UID; every node uses
 `--listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382 --discovery`.
