@@ -7,6 +7,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use crate::i18n::{self, Key, t};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Status,
@@ -67,9 +69,12 @@ impl Default for Model {
 impl Model {
     pub fn mode_line(&self) -> String {
         if self.status.role.is_empty() {
-            "Waiting for daemon".to_owned()
+            t(Key::StatusWaitingForDaemon).to_owned()
         } else {
-            format!("{} · {}", self.status.role, self.status.mode)
+            i18n::format(
+                Key::StatusModeLine,
+                &[("role", &self.status.role), ("mode", &self.status.mode)],
+            )
         }
     }
 }
@@ -86,6 +91,7 @@ pub enum Action {
     AutoResume,
     Initialize,
     Initialized(Result<String, String>),
+    LanguageChanged,
     Pair,
     StartPairing,
     ShowLayout,
@@ -113,7 +119,7 @@ pub fn grouped_code(code: &str) -> String {
 pub fn bind_address(address: &str) -> String {
     for prefix in ["0.0.0.0:", "[::]:"] {
         if let Some(port) = address.strip_prefix(prefix) {
-            return format!("port {port} (enter this host's address)");
+            return i18n::format(Key::PairingWildcardBind, &[("port", port)]);
         }
     }
     address.to_owned()
@@ -132,7 +138,7 @@ pub fn peer_short(peer: Option<&str>) -> String {
     match peer {
         Some(peer) if peer.len() > 8 => format!("{}…", &peer[..8]),
         Some(peer) => peer.to_owned(),
-        None => "none".to_owned(),
+        None => t(Key::CommonNone).to_owned(),
     }
 }
 
@@ -143,29 +149,38 @@ async fn control(socket: &Path, command: &Command) -> Result<Reply, String> {
     };
     tokio::time::timeout(timeout, control_inner(socket, command))
         .await
-        .map_err(|_| "daemon control timed out".to_owned())?
+        .map_err(|_| t(Key::ErrorDaemonTimeout).to_owned())?
 }
 
 async fn control_inner(socket: &Path, command: &Command) -> Result<Reply, String> {
     let mut stream = UnixStream::connect(socket)
         .await
-        .map_err(|err| format!("daemon unavailable: {err}"))?;
+        .map_err(|err| i18n::format(Key::ErrorDaemonUnavailable, &[("error", &err.to_string())]))?;
     let mut line = serde_json::to_vec(command).map_err(|err| err.to_string())?;
     line.push(b'\n');
     stream
         .write_all(&line)
         .await
-        .map_err(|err| format!("control write failed: {err}"))?;
+        .map_err(|err| i18n::format(Key::ErrorControlWrite, &[("error", &err.to_string())]))?;
     let mut reader = BufReader::new(stream);
     let mut reply = String::new();
     reader
         .read_line(&mut reply)
         .await
-        .map_err(|err| format!("control read failed: {err}"))?;
-    serde_json::from_str(reply.trim()).map_err(|err| format!("invalid daemon reply: {err}"))
+        .map_err(|err| i18n::format(Key::ErrorControlRead, &[("error", &err.to_string())]))?;
+    serde_json::from_str(reply.trim())
+        .map_err(|err| i18n::format(Key::ErrorInvalidReply, &[("error", &err.to_string())]))
+}
+
+fn reply_error_text(reply: &Reply) -> String {
+    match reply.code {
+        Some(code) => i18n::error_text(code, &reply.params),
+        None => reply.message.clone(),
+    }
 }
 
 fn apply_reply(model: &Arc<Mutex<Model>>, reply: Reply) {
+    let error_text = (!reply.ok).then(|| reply_error_text(&reply));
     if let Ok(mut model) = model.lock() {
         if let Some(status) = reply.status {
             model.status = status;
@@ -173,9 +188,8 @@ fn apply_reply(model: &Arc<Mutex<Model>>, reply: Reply) {
         model.busy = false;
         if reply.ok {
             model.error = None;
-            model.notice = Some(reply.message);
         } else {
-            model.error = Some(reply.message);
+            model.error = error_text;
         }
     }
 }
@@ -208,7 +222,7 @@ async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                     model.pairing = None;
                 } else if let Some(result) = model.status.pairing_result.clone() {
                     if model.last_pairing_result.as_deref() != Some(result.as_str()) {
-                        model.notice = Some(result.clone());
+                        model.notice = Some(t(Key::NoticePairingCompleted).to_owned());
                         if model.view == View::Pairing {
                             model.view = View::Status;
                         }
@@ -221,7 +235,7 @@ async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                     }
                 } else {
                     if pairing.is_none() && model.pairing.is_some() {
-                        model.notice = Some("pairing ended".to_owned());
+                        model.notice = Some(t(Key::PairingEnded).to_owned());
                     }
                     model.pairing = pairing;
                 }
@@ -277,10 +291,10 @@ async fn start_pairing(socket: &Path, model: &Arc<Mutex<Model>>) {
 }
 
 async fn cancel(socket: &Path, model: &Arc<Mutex<Model>>) {
-    if let Ok(reply) = control(socket, &Command::PairCancel).await {
+    if control(socket, &Command::PairCancel).await.is_ok() {
         if let Ok(mut model) = model.lock() {
             model.pairing = None;
-            model.notice = Some(reply.message);
+            model.notice = Some(t(Key::NoticePairingCancelled).to_owned());
         }
     }
 }
@@ -305,7 +319,7 @@ async fn attempt_resume(socket: &Path, model: &Arc<Mutex<Model>>) {
                 model.error = None;
                 model.auto_resume_pending = false;
             }
-            Ok(reply) => model.error = Some(reply.message),
+            Ok(reply) => model.error = Some(reply_error_text(&reply)),
             Err(err) => model.error = Some(err),
         }
     }
@@ -349,7 +363,7 @@ pub async fn worker(
                         if let Ok(mut model) = model.lock() {
                             match result {
                                 Ok(reply) if reply.ok => model.error = None,
-                                Ok(reply) => model.error = Some(reply.message),
+                                Ok(reply) => model.error = Some(reply_error_text(&reply)),
                                 Err(err) => model.error = Some(err),
                             }
                         }
@@ -363,7 +377,7 @@ pub async fn worker(
                         if let Ok(mut model) = model.lock() {
                             match result {
                                 Ok(reply) if reply.ok => model.error = None,
-                                Ok(reply) => model.error = Some(reply.message),
+                                Ok(reply) => model.error = Some(reply_error_text(&reply)),
                                 Err(err) => model.error = Some(err),
                             }
                         }
@@ -418,11 +432,11 @@ pub async fn worker(
                                             .trim()
                                             .to_owned();
                                         tracing::warn!(%error, "sudo setup failed");
-                                        failures.push(format!("sudo: {error}"));
+                                        failures.push(i18n::format(Key::SetupSudoFailed, &[("error", &error)]));
                                     }
                                     Err(err) => {
                                         tracing::warn!(%err, "could not launch sudo askpass");
-                                        failures.push(format!("sudo: {err}"));
+                                        failures.push(i18n::format(Key::SetupSudoFailed, &[("error", &err.to_string())]));
                                     }
                                 }
                             }
@@ -446,17 +460,17 @@ pub async fn worker(
                                             .trim()
                                             .to_owned();
                                         tracing::warn!(%error, "pkexec setup failed");
-                                        failures.push(format!("pkexec: {error}"));
+                                        failures.push(i18n::format(Key::SetupPkexecFailed, &[("error", &error)]));
                                     }
                                     Err(err) => {
                                         tracing::warn!(%err, "could not launch pkexec");
-                                        failures.push(format!("pkexec: {err}"));
+                                        failures.push(i18n::format(Key::SetupPkexecFailed, &[("error", &err.to_string())]));
                                     }
                                 }
                             }
 
                             let result = if failures.is_empty() {
-                                Err("no sudo or pkexec authentication helper is available".to_owned())
+                                Err(t(Key::SetupHelperMissing).to_owned())
                             } else {
                                 Err(failures.join("\n"))
                             };
@@ -471,14 +485,14 @@ pub async fn worker(
                                 Ok(message) => {
                                     model.error = None;
                                     model.notice = Some(if message.is_empty() {
-                                        "daemon initialized".to_owned()
+                                        t(Key::SetupDaemonInitialized).to_owned()
                                     } else {
                                         message
                                     });
                                 }
                                 Err(message) => {
                                     model.error = Some(if message.is_empty() {
-                                        "administrator setup failed".to_owned()
+                                        t(Key::SetupFailed).to_owned()
                                     } else {
                                         message
                                     });
@@ -488,6 +502,11 @@ pub async fn worker(
                         refresh(&socket, &model).await;
                     }
                     Action::Pair => show_pair(&socket, &model).await,
+                    Action::LanguageChanged => {
+                        if let Some(tray) = tray.as_ref() {
+                            let _ = tray.update(|_| {}).await;
+                        }
+                    }
                     Action::StartPairing => start_pairing(&socket, &model).await,
                     Action::ShowSettings => {
                         if let Ok(mut model) = model.lock() {
@@ -511,10 +530,10 @@ pub async fn worker(
                             Ok(reply) if reply.ok => {
                                 if let Ok(mut model) = model.lock() {
                                     model.error = None;
-                                    model.notice = Some(reply.message);
+                                    model.notice = Some(t(Key::NoticeTopologyUpdated).to_owned());
                                 }
                             }
-                            Ok(reply) => set_error(&model, reply.message),
+                            Ok(reply) => set_error(&model, reply_error_text(&reply)),
                             Err(err) => set_error(&model, err),
                         }
                         refresh(&socket, &model).await;
@@ -529,54 +548,59 @@ pub async fn worker(
                             Ok(reply) if reply.ok => {
                                 if let Ok(mut model) = model.lock() {
                                     model.error = None;
-                                    model.notice = Some(reply.message);
+                                    model.notice = Some(t(Key::NoticeNetworkCreated).to_owned());
                                 }
                             }
-                            Ok(reply) => set_error(&model, reply.message),
+                            Ok(reply) => set_error(&model, reply_error_text(&reply)),
                             Err(err) => set_error(&model, err),
                         }
                         refresh(&socket, &model).await;
                     }
                     Action::NetworkActivate(id) => {
+                        let notice =
+                            i18n::format(Key::NoticeNetworkActivated, &[("network", &id)]);
                         let result = control(&socket, &Command::NetworkActivate { id }).await;
                         match result {
                             Ok(reply) if reply.ok => {
                                 if let Ok(mut model) = model.lock() {
                                     model.error = None;
-                                    model.notice = Some(reply.message);
+                                    model.notice = Some(notice);
                                 }
                             }
-                            Ok(reply) => set_error(&model, reply.message),
+                            Ok(reply) => set_error(&model, reply_error_text(&reply)),
                             Err(err) => set_error(&model, err),
                         }
                         refresh(&socket, &model).await;
                     }
                     Action::NetworkLeave(network) => {
+                        let notice = i18n::format(Key::NoticeNetworkLeft, &[("network", &network)]);
                         let result =
                             control(&socket, &Command::NetworkLeave { network }).await;
                         match result {
                             Ok(reply) if reply.ok => {
                                 if let Ok(mut model) = model.lock() {
                                     model.error = None;
-                                    model.notice = Some(reply.message);
+                                    model.notice = Some(notice);
                                 }
                             }
-                            Ok(reply) => set_error(&model, reply.message),
+                            Ok(reply) => set_error(&model, reply_error_text(&reply)),
                             Err(err) => set_error(&model, err),
                         }
                         refresh(&socket, &model).await;
                     }
                     Action::NetworkClose(network) => {
+                        let notice =
+                            i18n::format(Key::NoticeNetworkClosed, &[("network", &network)]);
                         let result =
                             control(&socket, &Command::NetworkClose { network }).await;
                         match result {
                             Ok(reply) if reply.ok => {
                                 if let Ok(mut model) = model.lock() {
                                     model.error = None;
-                                    model.notice = Some(reply.message);
+                                    model.notice = Some(notice);
                                 }
                             }
-                            Ok(reply) => set_error(&model, reply.message),
+                            Ok(reply) => set_error(&model, reply_error_text(&reply)),
                             Err(err) => set_error(&model, err),
                         }
                         refresh(&socket, &model).await;
@@ -593,7 +617,12 @@ pub async fn worker(
                                 None,
                             )
                             .await
-                            .map_err(|err| format!("discovery failed: {err}"));
+                            .map_err(|err| {
+                                i18n::format(
+                                    Key::ErrorDiscoveryFailed,
+                                    &[("error", &err.to_string())],
+                                )
+                            });
                             let _ = actions_tx.send(Action::Discovered(result));
                         });
                     }
@@ -638,6 +667,8 @@ pub async fn worker(
                                     if let Ok(mut model) = model.lock() {
                                         model.view = View::Status;
                                         model.code.clear();
+                                        model.notice =
+                                            Some(t(Key::NoticePairingJoined).to_owned());
                                     }
                                 }
                             }
@@ -695,6 +726,7 @@ pub async fn worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::{Lang, set_lang};
 
     #[test]
     fn code_is_grouped_for_display() {
@@ -704,6 +736,7 @@ mod tests {
 
     #[test]
     fn wildcard_bind_address_is_not_shown_as_connectable() {
+        set_lang(Lang::En);
         assert_eq!(
             bind_address("0.0.0.0:7382"),
             "port 7382 (enter this host's address)"
@@ -713,6 +746,7 @@ mod tests {
 
     #[test]
     fn peer_is_shortened() {
+        set_lang(Lang::En);
         assert_eq!(peer_short(Some("0123456789abcdef")), "01234567…");
         assert_eq!(peer_short(None), "none");
     }

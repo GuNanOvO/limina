@@ -3,7 +3,7 @@ use std::time::Duration;
 use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::i18n::tr;
+use crate::i18n::{self, Key, t};
 use crate::model::{Action, Model};
 
 use super::AgentApp;
@@ -59,21 +59,19 @@ impl AgentApp {
             )
             .show(ctx, |ui| {
                 ui.set_width(360.0);
-                ui.label(display(tr("Close Limina?", "关闭 Limina？"), 24.0));
+                ui.label(display(t(Key::DialogCloseTitle), 24.0));
                 ui.add_space(6.0);
-                ui.label(muted(
-                    "Quit stops the daemon and input helper. Keeping it in the tray leaves a background process.",
-                    12.0,
-                ));
+                ui.label(muted(t(Key::DialogQuitDetail), 12.0));
                 ui.add_space(16.0);
                 ui.vertical(|ui| {
-                    if AgentApp::primary_button(ui, "Quit Limina", 360.0).clicked() {
+                    if AgentApp::primary_button(ui, t(Key::DialogQuit), 360.0).clicked() {
                         choice = Some(true);
                     }
-                    if tray && Self::secondary_button(ui, "Keep in tray", 360.0).clicked() {
+                    if tray && Self::secondary_button(ui, t(Key::DialogKeepInTray), 360.0).clicked()
+                    {
                         choice = Some(false);
                     }
-                    if Self::ghost_button(ui, "Cancel").clicked() || escape {
+                    if Self::ghost_button(ui, t(Key::CommonCancel)).clicked() || escape {
                         self.close_prompt = false;
                     }
                 });
@@ -117,7 +115,7 @@ pub(crate) fn network_switcher(
         return;
     }
     ui.add_space(16.0);
-    ui.label(label("OTHER NETWORKS"));
+    ui.label(label(t(Key::NetworkOther)));
     ui.add_space(4.0);
     for network in inactive {
         egui::Frame::new()
@@ -128,16 +126,12 @@ pub(crate) fn network_switcher(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(semibold(&network.name, 12.0));
+                    let count = network.members.len().to_string();
                     ui.label(muted(
-                        format!(
-                            "{} {} · {}",
-                            network.members.len(),
-                            tr("members", "台设备"),
-                            tr("inactive", "未激活")
-                        ),
+                        i18n::format(Key::NetworkMembersInactive, &[("count", count.as_str())]),
                         10.0,
                     ));
-                    if AgentApp::secondary_button(ui, "Activate", 86.0).clicked() {
+                    if AgentApp::secondary_button(ui, t(Key::CommonActivate), 86.0).clicked() {
                         let _ = actions.send(Action::NetworkActivate(network.id.clone()));
                     }
                 });
@@ -168,24 +162,24 @@ pub(crate) fn network_confirm_dialog(
         )
         .show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.label(display(tr("Confirm network action", "确认网络操作"), 24.0));
+            ui.label(display(t(Key::DialogConfirmNetwork), 24.0));
             ui.add_space(6.0);
             ui.label(semibold(&name, 15.0));
             ui.add_space(4.0);
             ui.label(muted(
-                if is_leave {
-                    "This node leaves the active network and removes its local pairings for it. Other stored networks stay inactive."
+                t(if is_leave {
+                    Key::DialogLeaveDetail
                 } else {
-                    "This dissolves the network for every member. All members disconnect and the network id becomes a permanent tombstone."
-                },
+                    Key::DialogCloseDetail
+                }),
                 12.0,
             ));
             ui.add_space(16.0);
             ui.vertical(|ui| {
-                if AgentApp::primary_button(ui, "Confirm", 380.0).clicked() {
+                if AgentApp::primary_button(ui, t(Key::DialogConfirm), 380.0).clicked() {
                     confirmed = true;
                 }
-                if AgentApp::ghost_button(ui, "Cancel").clicked() {
+                if AgentApp::ghost_button(ui, t(Key::CommonCancel)).clicked() {
                     cancel = true;
                 }
             });

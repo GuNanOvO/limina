@@ -2,8 +2,6 @@ use std::sync::Arc;
 
 use eframe::egui;
 
-use crate::i18n::t;
-
 use super::AgentApp;
 
 pub(crate) const CANVAS: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);
@@ -23,25 +21,25 @@ pub(crate) fn display_family() -> egui::FontFamily {
 }
 
 pub(crate) fn semibold(text: impl Into<String>, size: f32) -> egui::RichText {
-    egui::RichText::new(t(text.into()))
+    egui::RichText::new(text)
         .family(semibold_family())
         .size(size)
         .color(INK)
 }
 
 pub(crate) fn display(text: impl Into<String>, size: f32) -> egui::RichText {
-    egui::RichText::new(t(text.into()))
+    egui::RichText::new(text)
         .family(display_family())
         .size(size)
         .color(INK)
 }
 
 pub(crate) fn muted(text: impl Into<String>, size: f32) -> egui::RichText {
-    egui::RichText::new(t(text.into())).size(size).color(MUTED)
+    egui::RichText::new(text).size(size).color(MUTED)
 }
 
 pub(crate) fn label(text: impl Into<String>) -> egui::RichText {
-    egui::RichText::new(t(text.into()))
+    egui::RichText::new(text)
         .family(semibold_family())
         .size(10.0)
         .color(MUTED)

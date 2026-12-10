@@ -3,7 +3,9 @@
   "KPlugin": {
     "Id": "limina-edge",
     "Name": "Limina Edge Bridge",
+    "Name[zh_CN]": "Limina 边缘桥接",
     "Description": "Reports outer screen-edge crossings to the Limina daemon",
+    "Description[zh_CN]": "向 Limina 后台服务报告屏幕外边缘穿越",
     "Version": "0.3.62",
     "License": "MIT",
     "EnabledByDefault": false

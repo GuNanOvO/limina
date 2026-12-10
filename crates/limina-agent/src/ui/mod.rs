@@ -10,6 +10,7 @@ use std::time::Duration;
 use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::i18n::{Key, t};
 use crate::model::{Action, Model, View};
 use crate::settings::Settings;
 
@@ -126,7 +127,7 @@ impl eframe::App for AgentApp {
                     ui.set_width(300.0);
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(semibold("Stopping Limina…", 15.0));
+                        ui.label(semibold(t(Key::AppStopping), 15.0));
                     });
                 });
         }

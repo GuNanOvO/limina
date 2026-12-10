@@ -1,8 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Limina
+Name[zh_CN]=Limina
 GenericName=Keyboard and mouse sharing
+GenericName[zh_CN]=键盘鼠标共享
 Comment=Configure, pair, and place machines sharing one keyboard and mouse
+Comment[zh_CN]=配置、配对并摆放共享同一套键盘和鼠标的设备
 Exec=/usr/local/bin/limina-agent --show
 TryExec=/usr/local/bin/limina-agent
 Icon=limina
@@ -10,4 +13,5 @@ Terminal=false
 StartupNotify=true
 Categories=Utility;Network;
 Keywords=KVM;keyboard;mouse;sharing;
+Keywords[zh_CN]=KVM;键盘;鼠标;共享;
 OnlyShowIn=KDE;

@@ -1,7 +1,7 @@
 use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::i18n::{t, tr};
+use crate::i18n::{self, Key, t};
 use crate::model::{Action, Model, bind_address, grouped_code};
 
 use super::super::AgentApp;
@@ -29,7 +29,7 @@ impl AgentApp {
             egui::pos2(rect.right() - 20.0 - node_w, rect.center().y - node_h / 2.0),
             egui::vec2(node_w, node_h),
         );
-        for (node, title) in [(left, "THIS  NODE"), (right, "OTHER  NODE")] {
+        for (node, title) in [(left, Key::PairingThisNode), (right, Key::PairingOtherNode)] {
             painter.rect_stroke(
                 node,
                 0.0,
@@ -68,17 +68,14 @@ impl AgentApp {
         actions: &UnboundedSender<Action>,
     ) {
         ui.horizontal(|ui| {
-            if Self::ghost_button(ui, "Back").clicked() {
+            if Self::ghost_button(ui, t(Key::CommonBack)).clicked() {
                 let _ = actions.send(Action::Show);
             }
         });
         ui.add_space(18.0);
-        ui.label(display("Pair a device", 32.0));
+        ui.label(display(t(Key::PairingTitle), 32.0));
         ui.add_space(6.0);
-        ui.label(muted(
-            "Any member of the active network can show a code; the joiner enters it and is admitted to the whole network.",
-            13.0,
-        ));
+        ui.label(muted(t(Key::PairingDescription), 13.0));
         if model.pairing.is_none() {
             ui.add_space(14.0);
             Self::pair_map(ui);
@@ -96,20 +93,20 @@ impl AgentApp {
                     ui.set_width(ui.available_width());
                     if let Some(network) = pairing.network_name.as_deref() {
                         ui.label(
-                            egui::RichText::new(format!("{}: {network}", tr("NETWORK", "网络")))
-                                .size(10.0)
-                                .color(INK),
+                            egui::RichText::new(i18n::format(
+                                Key::PairingNetworkName,
+                                &[("name", network)],
+                            ))
+                            .size(10.0)
+                            .color(INK),
                         );
                         ui.add_space(6.0);
                     }
                     ui.label(
-                        egui::RichText::new(tr(
-                            "SHOW THIS CODE ON THE OTHER NODE",
-                            "在另一台设备上输入此配对码",
-                        ))
-                        .family(semibold_family())
-                        .size(11.0)
-                        .color(INK),
+                        egui::RichText::new(t(Key::PairingShowCode))
+                            .family(semibold_family())
+                            .size(11.0)
+                            .color(INK),
                     );
                     ui.add_space(10.0);
                     ui.label(
@@ -119,11 +116,11 @@ impl AgentApp {
                             .color(INK),
                     );
                     ui.add_space(6.0);
+                    let address = bind_address(&pairing.address);
                     ui.label(
-                        egui::RichText::new(format!(
-                            "{} {}",
-                            tr("Listening on", "监听于"),
-                            bind_address(&pairing.address)
+                        egui::RichText::new(i18n::format(
+                            Key::PairingListeningOn,
+                            &[("address", address.as_str())],
                         ))
                         .size(11.0)
                         .color(INK),
@@ -133,35 +130,41 @@ impl AgentApp {
             Self::pair_map(ui);
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if Self::secondary_button(ui, "Cancel", 100.0).clicked() {
+                if Self::secondary_button(ui, t(Key::CommonCancel), 100.0).clicked() {
                     let _ = actions.send(Action::Cancel);
                 }
                 ui.spinner();
-                ui.label(muted("waiting for the other node…", 11.0));
+                ui.label(muted(t(Key::PairingWaiting), 11.0));
             });
         } else {
-            if Self::primary_button(ui, "Show a code here", 205.0).clicked() {
+            if Self::primary_button(ui, t(Key::PairingShowCodeHere), 205.0).clicked() {
                 let _ = actions.send(Action::StartPairing);
             }
             if model.busy {
                 ui.spinner();
             }
             ui.add_space(18.0);
-            ui.label(semibold("Or connect to another node", 13.0));
+            ui.label(semibold(t(Key::PairingConnectOther), 13.0));
             ui.add_space(8.0);
-            if Self::secondary_button(ui, "Scan LAN", 104.0).clicked() {
+            if Self::secondary_button(ui, t(Key::PairingScanLan), 104.0).clicked() {
                 let _ = actions.send(Action::Discover);
             }
             if model.discovery_busy {
                 ui.spinner();
-                ui.label(muted("searching…", 11.0));
+                ui.label(muted(t(Key::PairingSearching), 11.0));
             }
             for peer in &model.discovered {
                 let address = format!("{}:{}", peer.address.ip(), peer.announcement.pair_port);
                 let selected = model.address == address;
                 if AgentApp::list_button(
                     ui,
-                    format!("{}   {}", peer.announcement.name, address),
+                    i18n::format(
+                        Key::PairingDiscovered,
+                        &[
+                            ("name", peer.announcement.name.as_str()),
+                            ("address", address.as_str()),
+                        ],
+                    ),
                     selected,
                 )
                 .clicked()
@@ -170,7 +173,7 @@ impl AgentApp {
                 }
             }
             ui.add_space(18.0);
-            ui.label(label("ADDRESS"));
+            ui.label(label(t(Key::PairingAddress)));
             ui.add_space(4.0);
             egui::Frame::new()
                 .fill(CANVAS)
@@ -186,7 +189,7 @@ impl AgentApp {
                     );
                 });
             ui.add_space(12.0);
-            ui.label(label("CODE"));
+            ui.label(label(t(Key::PairingCode)));
             ui.add_space(4.0);
             egui::Frame::new()
                 .fill(CANVAS)
@@ -210,15 +213,20 @@ impl AgentApp {
             ui.add_space(14.0);
             ui.horizontal_wrapped(|ui| {
                 let ready = !model.address.trim().is_empty() && model.code.len() == 8;
-                if AgentApp::primary_button_enabled(ui, "Pair", 92.0, ready && !model.busy)
-                    .clicked()
+                if AgentApp::primary_button_enabled(
+                    ui,
+                    t(Key::PairingPair),
+                    92.0,
+                    ready && !model.busy,
+                )
+                .clicked()
                 {
                     let _ = actions.send(Action::Submit {
                         address: model.address.trim().to_owned(),
                         code: model.code.clone(),
                     });
                 }
-                if Self::ghost_button(ui, "Cancel").clicked() {
+                if Self::ghost_button(ui, t(Key::CommonCancel)).clicked() {
                     let _ = actions.send(Action::Cancel);
                 }
                 if model.busy {

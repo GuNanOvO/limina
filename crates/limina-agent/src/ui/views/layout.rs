@@ -1,7 +1,7 @@
 use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::i18n::{t, tr};
+use crate::i18n::{self, Key, t};
 use crate::model::{Action, Model, peer_short};
 
 use super::super::AgentApp;
@@ -50,26 +50,26 @@ pub(crate) fn topology_label(
     if name == "paired" || name == "node" || name.is_empty() {
         short
     } else {
-        format!("{name}  {short}")
+        i18n::format(
+            Key::LayoutNodeLabel,
+            &[("name", name), ("id", short.as_str())],
+        )
     }
 }
 
-fn side_display(side: limina_proto::Side) -> &'static str {
+fn side_display(side: limina_proto::Side) -> Key {
     match side {
-        limina_proto::Side::Left => tr("Left", "左"),
-        limina_proto::Side::Right => tr("Right", "右"),
-        limina_proto::Side::Top => tr("Top", "上"),
-        limina_proto::Side::Bottom => tr("Bottom", "下"),
+        limina_proto::Side::Left => Key::CommonSideLeft,
+        limina_proto::Side::Right => Key::CommonSideRight,
+        limina_proto::Side::Top => Key::CommonSideTop,
+        limina_proto::Side::Bottom => Key::CommonSideBottom,
     }
 }
 pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
     ui.add_space(16.0);
-    ui.label(display("Device topology", 29.0));
+    ui.label(display(t(Key::LayoutTitle), 29.0));
     ui.add_space(6.0);
-    ui.label(muted(
-        "Each machine is a device card. Its four sides show the neighbour on that edge; the list is shared by every member.",
-        13.0,
-    ));
+    ui.label(muted(t(Key::LayoutDescription), 13.0));
     ui.add_space(12.0);
     let Some(active) = model.status.active_network.clone() else {
         egui::Frame::new()
@@ -78,17 +78,14 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             .corner_radius(0)
             .inner_margin(egui::Margin::same(20))
             .show(ui, |ui| {
-                ui.label(semibold("No active network", 16.0));
+                ui.label(semibold(t(Key::LayoutNoActiveNetwork), 16.0));
                 ui.add_space(4.0);
-                ui.label(muted(
-                    "Pair a device to create a network, or activate a stored one below.",
-                    12.0,
-                ));
+                ui.label(muted(t(Key::LayoutNoActiveNetworkDetail), 12.0));
                 ui.add_space(12.0);
-                if AgentApp::primary_button(ui, "Pair a device", 170.0).clicked() {
+                if AgentApp::primary_button(ui, t(Key::CommonPairDevice), 170.0).clicked() {
                     let _ = actions.send(Action::Pair);
                 }
-                if AgentApp::secondary_button(ui, "New network", 130.0).clicked() {
+                if AgentApp::secondary_button(ui, t(Key::CommonNewNetwork), 130.0).clicked() {
                     let _ = actions.send(Action::NetworkCreate);
                 }
             });
@@ -105,42 +102,49 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
         return;
     };
     let Some(announce) = model.status.topology.clone() else {
-        ui.label(muted("Topology is not available yet.", 12.0));
+        ui.label(muted(t(Key::LayoutTopologyUnavailable), 12.0));
         return;
     };
     let topology = match limina_layout::Topology::from_announcement(announce) {
         Ok(topology) => topology,
         Err(err) => {
-            ui.label(egui::RichText::new(format!("Topology rejected: {err}")).color(ERROR));
+            ui.label(
+                egui::RichText::new(i18n::format(
+                    Key::LayoutTopologyRejected,
+                    &[("error", &err.to_string())],
+                ))
+                .color(ERROR),
+            );
             return;
         }
     };
     ui.horizontal_wrapped(|ui| {
-        ui.label(label("ACTIVE NETWORK"));
+        ui.label(label(t(Key::LayoutActiveNetwork)));
         ui.label(semibold(&network.name, 13.0));
+        let count = topology.nodes().len().to_string();
         ui.label(muted(
-            format!("{} {}", topology.nodes().len(), tr("members", "台设备")),
+            i18n::format(Key::CommonMembers, &[("count", count.as_str())]),
             11.0,
         ));
-        if AgentApp::secondary_button(ui, "Reconnect", 100.0).clicked() {
+        if AgentApp::secondary_button(ui, t(Key::CommonReconnect), 100.0).clicked() {
             let _ = actions.send(Action::Reconnect);
         }
     });
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
-        if AgentApp::secondary_button(ui, "Pair a device", 130.0).clicked() {
+        if AgentApp::secondary_button(ui, t(Key::CommonPairDevice), 130.0).clicked() {
             let _ = actions.send(Action::Pair);
         }
-        if AgentApp::secondary_button(ui, "New network", 116.0).clicked() {
+        if AgentApp::secondary_button(ui, t(Key::CommonNewNetwork), 116.0).clicked() {
             let _ = actions.send(Action::NetworkCreate);
         }
-        if AgentApp::secondary_button(ui, "Leave network", 130.0).clicked() {
+        if AgentApp::secondary_button(ui, t(Key::CommonLeaveNetwork), 130.0).clicked() {
             model.confirm = Some(crate::model::ConfirmKind::LeaveNetwork {
                 id: network.id.clone(),
                 name: network.name.clone(),
             });
         }
-        if AgentApp::secondary_button(ui, "Close network for everyone", 210.0).clicked() {
+        if AgentApp::secondary_button(ui, t(Key::CommonCloseNetworkEveryone), 210.0).clicked() {
             model.confirm = Some(crate::model::ConfirmKind::CloseNetwork {
                 id: network.id.clone(),
                 name: network.name.clone(),
@@ -148,7 +152,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
         }
     });
     ui.add_space(14.0);
-    ui.label(label("DEVICES"));
+    ui.label(label(t(Key::LayoutDevices)));
     ui.add_space(6.0);
 
     let local = parse_peer_id(&model.status.local_peer_id);
@@ -198,19 +202,19 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let name = if node.name.is_empty() {
-                        "node"
+                        t(Key::LayoutNodeFallback)
                     } else {
                         node.name.as_str()
                     };
                     ui.label(semibold(name, 15.0));
                     ui.label(muted(peer_short(Some(&peer_hex(node.peer))), 10.0));
                     if is_local {
-                        ui.label(label(tr("THIS NODE", "本机")));
+                        ui.label(label(t(Key::CommonThisNode)));
                     }
                     let status = if connected {
-                        tr("online", "在线")
+                        t(Key::CommonOnline)
                     } else {
-                        tr("offline", "离线")
+                        t(Key::CommonOffline)
                     };
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(muted(status, 10.0));
@@ -226,11 +230,11 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                             [limina_proto::Side::Top, limina_proto::Side::Bottom],
                         ] {
                             for side in pair {
-                                ui.label(label(side_display(side)));
+                                ui.label(label(t(side_display(side))));
                                 let current = topology_neighbour(&topology, node.peer, side);
                                 let current_label = current
                                     .map(|peer| topology_label(&topology, peer))
-                                    .unwrap_or_else(|| t("Unassigned"));
+                                    .unwrap_or_else(|| t(Key::CommonUnassigned).to_owned());
                                 egui::ComboBox::from_id_salt((
                                     "device-side",
                                     node.peer.0,
@@ -240,7 +244,10 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                                 .width(175.0)
                                 .show_ui(ui, |ui| {
                                     if ui
-                                        .selectable_label(current.is_none(), t("Unassigned"))
+                                        .selectable_label(
+                                            current.is_none(),
+                                            t(Key::CommonUnassigned),
+                                        )
                                         .clicked()
                                     {
                                         edit = Some((node.peer, side, None));
@@ -299,7 +306,12 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 let _ = actions.send(Action::SetTopology(announce));
             }
             Ok(None) => {}
-            Err(err) => model.error = Some(format!("topology rejected: {err}")),
+            Err(err) => {
+                model.error = Some(i18n::format(
+                    Key::ErrorTopologyRejected,
+                    &[("error", &err.to_string())],
+                ));
+            }
         }
     }
 

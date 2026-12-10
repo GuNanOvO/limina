@@ -4,7 +4,7 @@ use std::time::Duration;
 use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::i18n::tr;
+use crate::i18n::{Key, t};
 use crate::model::{Action, peer_short};
 
 use super::theme::*;
@@ -557,7 +557,7 @@ pub(crate) fn topology_canvas(
                 card.left_top() + egui::vec2(6.0, 6.0),
                 egui::Align2::LEFT_TOP,
                 if active {
-                    tr("THIS NODE", "本机").to_owned()
+                    t(Key::CommonThisNode).to_owned()
                 } else {
                     peer_short(Some(&peer_hex(node.peer)))
                 },

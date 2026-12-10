@@ -4,6 +4,7 @@ use ksni::Tray;
 use ksni::menu::{MenuItem, StandardItem};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::i18n::{self, Key, t};
 use crate::model::{Action, Model, peer_short};
 
 pub struct AgentTray {
@@ -39,7 +40,13 @@ impl Tray for AgentTray {
                     model.status.enabled,
                 )
             })
-            .unwrap_or_else(|_| ("Limina unavailable".to_owned(), "none".to_owned(), false));
+            .unwrap_or_else(|_| {
+                (
+                    t(Key::TrayUnavailable).to_owned(),
+                    t(Key::CommonNone).to_owned(),
+                    false,
+                )
+            });
         let pair = self.actions.clone();
         let capture = self.actions.clone();
         let layout = self.actions.clone();
@@ -48,24 +55,25 @@ impl Tray for AgentTray {
         let quit = self.actions.clone();
         vec![
             StandardItem {
-                label: format!("Limina · {mode}"),
+                label: i18n::format(Key::TrayMode, &[("mode", &mode)]),
                 enabled: false,
                 ..Default::default()
             }
             .into(),
             StandardItem {
-                label: format!("Peer  {peer}"),
+                label: i18n::format(Key::TrayPeer, &[("peer", &peer)]),
                 enabled: false,
                 ..Default::default()
             }
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: if capture_enabled {
-                    "Stop capture".to_owned()
+                label: t(if capture_enabled {
+                    Key::TrayStopCapture
                 } else {
-                    "Resume capture".to_owned()
-                },
+                    Key::TrayResumeCapture
+                })
+                .to_owned(),
                 icon_name: if capture_enabled {
                     "media-playback-pause".to_owned()
                 } else {
@@ -82,7 +90,7 @@ impl Tray for AgentTray {
             }
             .into(),
             StandardItem {
-                label: "Pair device…".to_owned(),
+                label: t(Key::TrayPairDevice).to_owned(),
                 icon_name: "network-connect".to_owned(),
                 activate: Box::new(move |_| {
                     let _ = pair.send(Action::Pair);
@@ -91,7 +99,7 @@ impl Tray for AgentTray {
             }
             .into(),
             StandardItem {
-                label: "Reconnect mesh".to_owned(),
+                label: t(Key::TrayReconnectMesh).to_owned(),
                 icon_name: "view-refresh".to_owned(),
                 activate: Box::new(move |_| {
                     let _ = reconnect.send(Action::Reconnect);
@@ -100,7 +108,7 @@ impl Tray for AgentTray {
             }
             .into(),
             StandardItem {
-                label: "Screen layout…".to_owned(),
+                label: t(Key::TrayScreenLayout).to_owned(),
                 icon_name: "preferences-desktop-display".to_owned(),
                 activate: Box::new(move |_| {
                     let _ = layout.send(Action::ShowLayout);
@@ -109,7 +117,7 @@ impl Tray for AgentTray {
             }
             .into(),
             StandardItem {
-                label: "Discover peers".to_owned(),
+                label: t(Key::TrayDiscoverPeers).to_owned(),
                 icon_name: "network-wired".to_owned(),
                 activate: Box::new(move |_| {
                     let _ = discover.send(Action::Discover);
@@ -119,7 +127,7 @@ impl Tray for AgentTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Quit agent".to_owned(),
+                label: t(Key::TrayQuitAgent).to_owned(),
                 icon_name: "application-exit".to_owned(),
                 activate: Box::new(move |_| {
                     let _ = quit.send(Action::Quit);

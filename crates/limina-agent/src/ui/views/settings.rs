@@ -1,7 +1,7 @@
 use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::i18n::{Lang, set_lang, t, tr};
+use crate::i18n::{self, Key, Lang, set_lang, t};
 use crate::model::{Action, Model};
 use crate::settings::Settings;
 
@@ -16,12 +16,9 @@ impl AgentApp {
         actions: &UnboundedSender<Action>,
     ) {
         ui.add_space(20.0);
-        ui.label(display("Settings", 29.0));
+        ui.label(display(t(Key::SettingsTitle), 29.0));
         ui.add_space(6.0);
-        ui.label(muted(
-            "Control how Limina starts and how it resumes capture.",
-            13.0,
-        ));
+        ui.label(muted(t(Key::SettingsDescription), 13.0));
         ui.add_space(18.0);
 
         let mut changed = false;
@@ -33,10 +30,10 @@ impl AgentApp {
             .inner_margin(egui::Margin::same(18))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(label(tr("STARTUP", "启动")));
+                ui.label(label(t(Key::SettingsStartup)));
                 ui.add_space(6.0);
                 if ui
-                    .checkbox(&mut settings.autostart, t("Start Limina at login"))
+                    .checkbox(&mut settings.autostart, t(Key::SettingsAutostart))
                     .changed()
                 {
                     if let Err(err) = settings.set_autostart(settings.autostart) {
@@ -46,13 +43,13 @@ impl AgentApp {
                 }
                 ui.add_space(8.0);
                 if ui
-                    .checkbox(&mut settings.auto_resume, t("Resume capture on launch"))
+                    .checkbox(&mut settings.auto_resume, t(Key::SettingsAutoResume))
                     .changed()
                 {
                     changed = true;
                 }
                 ui.add_space(12.0);
-                ui.label(label(tr("LANGUAGE", "语言")));
+                ui.label(label(t(Key::SettingsLanguage)));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui
@@ -61,6 +58,7 @@ impl AgentApp {
                     {
                         settings.language = "zh".to_owned();
                         set_lang(Lang::Zh);
+                        let _ = actions.send(Action::LanguageChanged);
                         changed = true;
                     }
                     if ui
@@ -69,14 +67,12 @@ impl AgentApp {
                     {
                         settings.language = "en".to_owned();
                         set_lang(Lang::En);
+                        let _ = actions.send(Action::LanguageChanged);
                         changed = true;
                     }
                 });
                 ui.add_space(12.0);
-                ui.label(muted(
-                    "Autostart launches the tray and edge bridge only. The privileged daemon/helper stay off until explicit setup or a manual start.",
-                    10.0,
-                ));
+                ui.label(muted(t(Key::SettingsAutostartNote), 10.0));
                 if let Some(error) = autostart_error.as_ref() {
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new(error).size(10.0).color(ERROR));
@@ -88,22 +84,22 @@ impl AgentApp {
         }
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            if Self::secondary_button(ui, "Status", 100.0).clicked() {
+            if Self::secondary_button(ui, t(Key::NavStatus), 100.0).clicked() {
                 let _ = actions.send(Action::Show);
             }
-            if Self::ghost_button(ui, "Close").clicked() {
+            if Self::ghost_button(ui, t(Key::CommonClose)).clicked() {
                 let _ = actions.send(Action::Suspend);
                 let _ = actions.send(Action::Hide);
             }
         });
         if !model.status.enabled {
             ui.add_space(10.0);
-            ui.label(muted(
-                "Capture is suspended. Resume from Status after closing Settings.",
-                11.0,
-            ));
+            ui.label(muted(t(Key::SettingsSuspendedNote), 11.0));
         }
         ui.add_space(10.0);
-        ui.label(muted(format!("Limina v{VERSION}"), 10.0));
+        ui.label(muted(
+            i18n::format(Key::SettingsVersion, &[("version", VERSION)]),
+            10.0,
+        ));
     }
 }

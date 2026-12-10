@@ -1,7 +1,7 @@
 use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::i18n::{t, tr};
+use crate::i18n::{self, Key, t};
 use crate::model::{Action, Model, View};
 
 use super::AgentApp;
@@ -30,9 +30,9 @@ impl AgentApp {
             INK,
         );
         let mode = if !model.status.enabled {
-            tr("capture paused", "捕获已暂停")
+            t(Key::TitleCapturePaused)
         } else {
-            tr("session active", "会话运行中")
+            t(Key::TitleSessionActive)
         };
         ui.painter().text(
             egui::pos2(rect.left() + 64.0, rect.center().y),
@@ -47,7 +47,7 @@ impl AgentApp {
         ui.painter().text(
             egui::pos2(rect.right() - 118.0, rect.center().y),
             egui::Align2::RIGHT_CENTER,
-            format!("v{VERSION}"),
+            i18n::format(Key::AppVersion, &[("version", VERSION)]),
             egui::FontId::new(9.0, semibold_family()),
             MUTED,
         );
@@ -156,7 +156,7 @@ impl AgentApp {
             ui.add_enabled(
                 enabled,
                 egui::Button::new(
-                    egui::RichText::new(t(text.into()))
+                    egui::RichText::new(text)
                         .family(semibold_family())
                         .size(14.0),
                 )
@@ -174,7 +174,7 @@ impl AgentApp {
     ) -> egui::Response {
         ui.add(
             egui::Button::new(
-                egui::RichText::new(t(text.into()))
+                egui::RichText::new(text)
                     .family(semibold_family())
                     .size(13.0),
             )
@@ -206,7 +206,7 @@ impl AgentApp {
             ui.style_mut().visuals = visuals;
             ui.add(
                 egui::Button::new(
-                    egui::RichText::new(t(text.into()))
+                    egui::RichText::new(text)
                         .family(semibold_family())
                         .size(12.0),
                 )
@@ -226,7 +226,7 @@ impl AgentApp {
             ui.style_mut().visuals = visuals;
             ui.add(
                 egui::Button::new(
-                    egui::RichText::new(t(text.into()))
+                    egui::RichText::new(text)
                         .family(semibold_family())
                         .size(13.0),
                 )
@@ -244,14 +244,14 @@ impl AgentApp {
         painter.text(
             egui::pos2(rect.left(), rect.center().y),
             egui::Align2::LEFT_CENTER,
-            t(label_text),
+            label_text,
             egui::FontId::new(10.0, semibold_family()),
             MUTED,
         );
         painter.text(
             egui::pos2(rect.right(), rect.center().y),
             egui::Align2::RIGHT_CENTER,
-            t(value),
+            value,
             egui::FontId::new(13.0, semibold_family()),
             if accent { ACCENT_DARK } else { INK },
         );
@@ -279,7 +279,7 @@ impl AgentApp {
             ui.style_mut().visuals = visuals;
             ui.add(
                 egui::Button::new(
-                    egui::RichText::new(t(text))
+                    egui::RichText::new(text)
                         .family(semibold_family())
                         .size(11.0),
                 )
@@ -299,7 +299,7 @@ impl AgentApp {
                     .color(INK),
             );
             ui.add_space(18.0);
-            let status = Self::nav_tab(ui, "Status", model.view == View::Status, 46.0);
+            let status = Self::nav_tab(ui, t(Key::NavStatus), model.view == View::Status, 46.0);
             if status.clicked() {
                 let _ = actions.send(Action::Show);
             }
@@ -313,7 +313,7 @@ impl AgentApp {
                     egui::Stroke::new(2.0_f32, ACCENT),
                 );
             }
-            let layout = Self::nav_tab(ui, "Layout", model.view == View::Layout, 52.0);
+            let layout = Self::nav_tab(ui, t(Key::NavLayout), model.view == View::Layout, 52.0);
             if layout.clicked() {
                 let _ = actions.send(Action::ShowLayout);
             }
@@ -327,7 +327,8 @@ impl AgentApp {
                     egui::Stroke::new(2.0_f32, ACCENT),
                 );
             }
-            let settings_tab = Self::nav_tab(ui, "Settings", model.view == View::Settings, 62.0);
+            let settings_tab =
+                Self::nav_tab(ui, t(Key::NavSettings), model.view == View::Settings, 62.0);
             if settings_tab.clicked() {
                 let _ = actions.send(Action::ShowSettings);
             }
@@ -345,9 +346,9 @@ impl AgentApp {
                 let ready = model.link_error.is_none() && !model.status.role.is_empty();
                 let response = ui.label(
                     egui::RichText::new(t(if ready {
-                        "daemon online"
+                        Key::NavDaemonOnline
                     } else {
-                        "daemon offline"
+                        Key::NavDaemonOffline
                     }))
                     .size(10.0)
                     .color(MUTED),
