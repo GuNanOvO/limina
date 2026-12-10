@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    
+    <path id="modern-cursor"
+          d="M 124.2,126.4
+             L 172.6,150.2
+             C 176.2,152.0 175.8,157.3 171.9,158.4
+             L 152.2,163.8
+             C 150.8,164.2 149.7,165.3 149.2,166.7
+             L 142.8,184.5
+             C 141.4,188.3 136.0,188.2 134.8,184.3
+             L 118.6,131.6
+             C 117.5,128.0 120.9,124.8 124.2,126.4 Z" />
+
+    
+    <mask id="cursor-cutout-mask">
+      <rect x="0" y="0" width="256" height="256" fill="#FFFFFF" />
+      <use href="#modern-cursor"
+           fill="#000000"
+           stroke="#000000"
+           stroke-width="22"
+           stroke-linejoin="round"
+           stroke-linecap="round" />
+    </mask>
+
+    
+    <filter id="cursor-shadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="2.5" stdDeviation="3" flood-color="#000000" flood-opacity="0.22" />
+    </filter>
+  </defs>
+
+  
+  <g mask="url(#cursor-cutout-mask)"
+     fill="none"
+     stroke="#C75A6B"
+     stroke-width="15"
+     stroke-linecap="round"
+     stroke-linejoin="round">
+
+    
+    <path d="M 157,124
+             L 157,84
+             C 157,72.5 147.2,64.8 136.2,68.2
+             L 57.5,92.4
+             C 49.4,94.9 44,102.4 44,110.8
+             L 44,162.5
+             C 44,172.4 51.5,180.6 61.4,181.6
+             L 196.2,195.8
+             C 206.8,196.9 216,188.6 216,177.9
+             L 216,112.2
+             C 216,101.6 206.2,93.8 195.9,96.6
+             L 157,107.2" />
+  </g>
+
+  
+  <use href="#modern-cursor"
+       fill="#000000"
+       stroke="#FFFFFF"
+       stroke-width="7"
+       stroke-linejoin="round"
+       stroke-linecap="round"
+       paint-order="stroke fill"
+       filter="url(#cursor-shadow)" />
+</svg>

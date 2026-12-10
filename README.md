@@ -1,5 +1,9 @@
 # Limina
 
+<p align="center">
+  <img src="assets/branding/limina-wordmark-banner.svg" alt="Limina wordmark" width="520">
+</p>
+
 **The threshold between machines.**
 
 Limina is a software KVM: one keyboard and mouse control multiple computers

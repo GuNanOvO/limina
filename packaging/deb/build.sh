@@ -39,6 +39,7 @@ mkdir -p "$STAGE/DEBIAN" \
   "$STAGE/usr/local/libexec" \
   "$STAGE/usr/local/sbin" \
   "$STAGE/usr/share/applications" \
+  "$STAGE/usr/share/icons/hicolor/scalable/apps" \
   "$STAGE/etc/systemd/system" \
   "$STAGE/usr/lib/systemd/user" \
   "$STAGE/etc/udev/rules.d" \
@@ -60,6 +61,7 @@ install -m644 packaging/systemd/limina-system.service "$STAGE/etc/systemd/system
 install -m644 packaging/systemd/limina-agent.service "$STAGE/usr/lib/systemd/user/limina-agent.service"
 install -m644 packaging/systemd/limina-bridge.service "$STAGE/usr/lib/systemd/user/limina-bridge.service"
 install -m644 packaging/desktop/limina-agent.desktop "$STAGE/usr/share/applications/limina-agent.desktop"
+install -m644 assets/branding/limina-logo.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/limina.svg"
 install -m755 packaging/limina-askpass.sh "$STAGE/usr/lib/limina/limina-askpass"
 install -m644 packaging/udev/70-limina.rules "$STAGE/etc/udev/rules.d/70-limina.rules"
 install -m644 packaging/tmpfiles/limina.conf "$STAGE/etc/tmpfiles.d/limina.conf"

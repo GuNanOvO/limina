@@ -42,6 +42,7 @@ sudo install -Dm644 packaging/systemd/limina-helper.service /etc/systemd/system/
 sudo install -Dm644 packaging/systemd/limina-system.service /etc/systemd/system/limina-system.service
 sudo install -Dm644 packaging/tmpfiles/limina.conf /etc/tmpfiles.d/limina.conf
 sudo install -Dm644 packaging/desktop/limina-agent.desktop /usr/share/applications/limina-agent.desktop
+sudo install -Dm644 assets/branding/limina-logo.svg /usr/share/icons/hicolor/scalable/apps/limina.svg
 sudo install -Dm755 packaging/limina-askpass.sh /usr/lib/limina/limina-askpass
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/limina.conf || true
 sudo udevadm control --reload-rules
