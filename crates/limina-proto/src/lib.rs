@@ -290,6 +290,144 @@ pub struct TopologyAnnounce {
     pub aligned: bool,
 }
 
+/// Clipboard payload limits. Large images/files are chunked and never use
+/// the UDP pointer fast path.
+pub const CLIPBOARD_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const CLIPBOARD_CHUNK_BYTES: usize = 24 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardKind {
+    Text,
+    Image,
+    Files,
+}
+
+/// A file entry advertised with a clipboard transfer. `name` is relative and
+/// must never contain path separators or traversal components.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardFile {
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardOffer {
+    pub transfer_id: [u8; 16],
+    pub origin: PeerId,
+    pub kind: ClipboardKind,
+    pub mime: String,
+    #[serde(default)]
+    pub mimes: Vec<String>,
+    pub total: u32,
+    pub sha256: [u8; 32],
+    #[serde(default)]
+    pub files: Vec<ClipboardFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardChunk {
+    pub transfer_id: [u8; 16],
+    pub offset: u32,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardMessage {
+    Offer(ClipboardOffer),
+    Chunk(ClipboardChunk),
+    Complete {
+        transfer_id: [u8; 16],
+    },
+    Cancel {
+        transfer_id: [u8; 16],
+        reason: String,
+    },
+}
+
+/// Hash/transfer latch shared by local and remote clipboard paths to prevent
+/// an applied remote selection from being copied back into the mesh.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClipboardDedupe {
+    last_hash: Option<[u8; 32]>,
+    last_transfer: Option<[u8; 16]>,
+}
+
+impl ClipboardDedupe {
+    /// Record an offer. Returns false for a duplicate hash or transfer id.
+    pub fn observe(&mut self, offer: &ClipboardOffer) -> bool {
+        if self.last_hash == Some(offer.sha256) || self.last_transfer == Some(offer.transfer_id) {
+            return false;
+        }
+        self.last_hash = Some(offer.sha256);
+        self.last_transfer = Some(offer.transfer_id);
+        true
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+impl ClipboardMessage {
+    pub fn transfer_id(&self) -> [u8; 16] {
+        match self {
+            Self::Offer(offer) => offer.transfer_id,
+            Self::Chunk(chunk) => chunk.transfer_id,
+            Self::Complete { transfer_id } | Self::Cancel { transfer_id, .. } => *transfer_id,
+        }
+    }
+
+    /// Reject payloads outside the clipboard safety envelope.
+    pub fn validate(&self) -> bool {
+        match self {
+            Self::Offer(offer) => {
+                offer.total as usize <= CLIPBOARD_MAX_BYTES
+                    && !offer.mime.trim().is_empty()
+                    && offer.mime.len() <= 128
+                    && offer.mimes.len() <= 64
+                    && offer.mimes.iter().all(|mime| mime.len() <= 128)
+                    && offer.files.len() <= 64
+                    && offer.files.iter().all(|file| {
+                        file.size <= CLIPBOARD_MAX_BYTES as u64
+                            && !file.name.is_empty()
+                            && file.name.len() <= 255
+                    })
+            }
+            Self::Chunk(chunk) => {
+                !chunk.data.is_empty()
+                    && chunk.data.len() <= CLIPBOARD_CHUNK_BYTES
+                    && chunk.offset as usize <= CLIPBOARD_MAX_BYTES
+                    && chunk.offset as usize + chunk.data.len() <= CLIPBOARD_MAX_BYTES
+            }
+            Self::Complete { .. } => true,
+            Self::Cancel { reason, .. } => reason.len() <= 256,
+        }
+    }
+}
+
+/// MIME names that indicate a password manager secret. Presence is enough to
+/// abandon the offer: the data must never be read into this process.
+pub fn is_sensitive_clipboard_mime(mime: &str) -> bool {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .split('=')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    base == "x-kde-passwordmanagerhint"
+        || base == "x-kde-password-manager-hint"
+        || base == "application/x-kde-passwordmanagerhint"
+}
+
+pub fn clipboard_offer_is_sensitive(mimes: &[String]) -> bool {
+    mimes.iter().any(|mime| is_sensitive_clipboard_mime(mime))
+}
+
 /// Application-level messages. Append-only; do not reorder variants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
@@ -305,6 +443,7 @@ pub enum Message {
     InputApplied(InputApplied),
     Heartbeat(Heartbeat),
     Input(InputBatch),
+    Clipboard(ClipboardMessage),
 }
 
 #[derive(Debug)]
@@ -496,6 +635,18 @@ mod tests {
                 },
             ],
         }));
+        round_trip(&Message::Clipboard(ClipboardMessage::Offer(
+            ClipboardOffer {
+                transfer_id: [3; 16],
+                origin: PeerId([4; 16]),
+                kind: ClipboardKind::Text,
+                mime: "text/plain;charset=utf-8".to_owned(),
+                mimes: vec!["text/plain".to_owned()],
+                total: 5,
+                sha256: [5; 32],
+                files: Vec::new(),
+            },
+        )));
     }
 
     fn hex(bytes: &[u8]) -> String {
@@ -761,5 +912,61 @@ mod tests {
         let (message, consumed) = decode_frame(&buf).expect("decode");
         assert_eq!(message, Message::Heartbeat(Heartbeat { epoch: 1, seq: 1 }));
         assert_eq!(consumed, encoded.len());
+    }
+
+    #[test]
+    fn clipboard_limits_and_sensitive_mime_are_enforced() {
+        assert!(is_sensitive_clipboard_mime("X-KDE-PasswordManagerHint"));
+        assert!(is_sensitive_clipboard_mime(
+            "x-kde-passwordManagerHint;charset=utf-8"
+        ));
+        assert!(clipboard_offer_is_sensitive(&[
+            "text/plain".to_owned(),
+            "x-kde-passwordManagerHint".to_owned()
+        ]));
+        assert!(!is_sensitive_clipboard_mime("text/plain"));
+        let chunk = ClipboardChunk {
+            transfer_id: [1; 16],
+            offset: 0,
+            data: vec![0; CLIPBOARD_CHUNK_BYTES + 1],
+        };
+        assert!(!ClipboardMessage::Chunk(chunk).validate());
+        let oversized = ClipboardOffer {
+            transfer_id: [1; 16],
+            origin: PeerId([2; 16]),
+            kind: ClipboardKind::Files,
+            mime: "text/uri-list".to_owned(),
+            mimes: vec!["text/uri-list".to_owned()],
+            total: (CLIPBOARD_MAX_BYTES + 1) as u32,
+            sha256: [0; 32],
+            files: Vec::new(),
+        };
+        assert!(!ClipboardMessage::Offer(oversized).validate());
+    }
+
+    #[test]
+    fn clipboard_dedupe_blocks_hash_and_transfer_loops() {
+        let mut dedupe = ClipboardDedupe::default();
+        let offer = ClipboardOffer {
+            transfer_id: [1; 16],
+            origin: PeerId([2; 16]),
+            kind: ClipboardKind::Text,
+            mime: "text/plain".to_owned(),
+            mimes: vec!["text/plain".to_owned()],
+            total: 2,
+            sha256: [3; 32],
+            files: Vec::new(),
+        };
+        assert!(dedupe.observe(&offer));
+        assert!(!dedupe.observe(&offer));
+        let mut same_hash = offer.clone();
+        same_hash.transfer_id = [9; 16];
+        assert!(!dedupe.observe(&same_hash));
+        let mut fresh = offer;
+        fresh.transfer_id = [8; 16];
+        fresh.sha256 = [7; 32];
+        assert!(dedupe.observe(&fresh));
+        dedupe.clear();
+        assert!(dedupe.observe(&fresh));
     }
 }

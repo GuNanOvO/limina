@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use limina_config::{Identity, PeerStore};
-use limina_proto::{InputBatch, InputEvent, OutputAnnounce, PeerId, TopologyAnnounce};
+use limina_proto::{
+    ClipboardMessage, InputBatch, InputEvent, OutputAnnounce, PeerId, TopologyAnnounce,
+};
 use limina_tls::{
     accept, client_config, client_peer_fingerprint, client_udp_key, connect, fingerprint,
     server_config, server_peer_fingerprint, server_udp_key,
@@ -125,6 +127,11 @@ pub enum MeshMessage {
         revision: u64,
         #[serde(default)]
         outputs: Vec<OutputAnnounce>,
+    },
+    /// Chunked clipboard data. Always uses the reliable TCP line channel;
+    /// never the UDP pointer fast path.
+    Clipboard {
+        message: ClipboardMessage,
     },
     Ping,
 }
@@ -290,7 +297,8 @@ fn reliable_message(message: &MeshMessage) -> bool {
         | MeshMessage::NetworkMemberLeft { .. }
         | MeshMessage::NetworkMemberJoined { .. }
         | MeshMessage::NetworkSnapshot { .. }
-        | MeshMessage::Topology { .. } => true,
+        | MeshMessage::Topology { .. }
+        | MeshMessage::Clipboard { .. } => true,
         _ => false,
     }
 }
@@ -312,6 +320,7 @@ struct Session {
     outgoing: bool,
     writer: mpsc::Sender<MeshMessage>,
     control: mpsc::UnboundedSender<MeshMessage>,
+    bulk: mpsc::Sender<MeshMessage>,
     udp_addr: Option<std::net::SocketAddr>,
     udp_key: Option<[u8; 32]>,
     udp_replay: udp::ReplayWindow,
@@ -348,6 +357,30 @@ fn parse_peer_id(text: &str) -> Option<PeerId> {
         *slot = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
     }
     Some(PeerId(id))
+}
+
+/// Encode the largest prefix of `batch` that fits in `limit`. Returns the
+/// bytes and the number of messages consumed; the caller must retain the tail.
+fn encode_batch(batch: &[MeshMessage], limit: usize) -> (Vec<u8>, usize) {
+    let mut bytes = Vec::new();
+    let mut consumed = 0;
+    for message in batch {
+        let Ok(mut line) = serde_json::to_vec(message) else {
+            consumed += 1;
+            continue;
+        };
+        line.push(b'\n');
+        if line.len() > limit {
+            consumed += 1;
+            continue;
+        }
+        if bytes.len() + line.len() > limit {
+            break;
+        }
+        bytes.extend_from_slice(&line);
+        consumed += 1;
+    }
+    (bytes, consumed)
 }
 
 async fn write_line<W: AsyncWriteExt + Unpin>(
@@ -391,6 +424,7 @@ async fn install_session(
     outgoing: bool,
     writer: mpsc::Sender<MeshMessage>,
     control: mpsc::UnboundedSender<MeshMessage>,
+    bulk: mpsc::Sender<MeshMessage>,
     udp_addr: Option<std::net::SocketAddr>,
     udp_key: Option<[u8; 32]>,
     stop: oneshot::Sender<()>,
@@ -416,6 +450,7 @@ async fn install_session(
                 outgoing,
                 writer,
                 control,
+                bulk,
                 udp_addr,
                 udp_key,
                 udp_replay: udp::ReplayWindow::default(),
@@ -522,6 +557,10 @@ where
     let (tx, mut rx) = mpsc::channel::<MeshMessage>(256);
     // Control messages must not sit behind a burst of pointer frames.
     let (control_tx, mut control_rx) = mpsc::unbounded_channel::<MeshMessage>();
+    // Bulk clipboard traffic must not sit in the control queue ahead of
+    // keyboard/button events. It gets its own bounded lane below realtime
+    // control and pointer frames.
+    let (bulk_tx, mut bulk_rx) = mpsc::channel::<MeshMessage>(1024);
     let (stop_tx, mut stop_rx) = oneshot::channel();
     let id = install_session(
         local,
@@ -532,6 +571,7 @@ where
         outgoing,
         tx.clone(),
         control_tx,
+        bulk_tx,
         udp_addr,
         udp_key,
         stop_tx,
@@ -550,18 +590,23 @@ where
     let write_task = tokio::spawn(async move {
         let mut heartbeat = tokio::time::interval(Duration::from_secs(2));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut backlog: VecDeque<MeshMessage> = VecDeque::new();
         'write: loop {
-            let first = tokio::select! {
-                biased;
-                message = control_rx.recv() => {
-                    let Some(message) = message else { break; };
-                    message
+            let first = if let Some(message) = backlog.pop_front() {
+                message
+            } else {
+                tokio::select! {
+                    biased;
+                    message = control_rx.recv() => {
+                        let Some(message) = message else { break; };
+                        message
+                    }
+                    message = rx.recv() => {
+                        let Some(message) = message else { break; };
+                        message
+                    }
+                    _ = heartbeat.tick() => MeshMessage::Ping,
                 }
-                message = rx.recv() => {
-                    let Some(message) = message else { break; };
-                    message
-                }
-                _ = heartbeat.tick() => MeshMessage::Ping,
             };
             let mut batch = Vec::with_capacity(16);
             batch.push(first);
@@ -570,26 +615,43 @@ where
             // pointer frame, and it keeps a slow peer from filling the session
             // queue with tiny messages.
             while batch.len() < 64 {
+                if let Some(message) = backlog.pop_front() {
+                    batch.push(message);
+                    continue;
+                }
                 if let Ok(message) = control_rx.try_recv() {
                     batch.push(message);
                     continue;
                 }
                 match rx.try_recv() {
+                    Ok(message) => {
+                        batch.push(message);
+                        continue;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => {}
+                    Err(mpsc::error::TryRecvError::Disconnected) => break 'write,
+                }
+                match bulk_rx.try_recv() {
                     Ok(message) => batch.push(message),
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(mpsc::error::TryRecvError::Disconnected) => break 'write,
                 }
             }
-            let mut bytes = Vec::new();
-            for message in &batch {
-                let Ok(mut line) = serde_json::to_vec(message) else {
-                    continue;
-                };
-                line.push(b'\n');
-                if bytes.len() + line.len() > LINE_LIMIT {
-                    break;
+            let (bytes, consumed) = encode_batch(&batch, LINE_LIMIT);
+            if consumed < batch.len() {
+                // Never drop dequeued messages: a clipboard chunk that crossed
+                // the byte budget must be written on the next iteration.
+                let tail: Vec<MeshMessage> = batch.drain(consumed..).collect();
+                for message in tail.into_iter().rev() {
+                    if backlog.len() >= 2048 {
+                        tracing::warn!(peer = %hex(&peer.0), "mesh writer backlog full; dropping message");
+                    } else {
+                        backlog.push_front(message);
+                    }
                 }
-                bytes.extend_from_slice(&line);
+            }
+            if bytes.is_empty() {
+                continue;
             }
             let result = async {
                 tokio::time::timeout(Duration::from_secs(5), writer.write_all(&bytes)).await??;
@@ -1095,9 +1157,19 @@ pub async fn start(
                         .lock()
                         .expect("mesh sessions mutex")
                         .get(&target)
-                        .map(|session| (session.writer.clone(), session.control.clone()));
-                    if let Some((writer, control)) = session {
-                        if reliable_message(&message) {
+                        .map(|session| {
+                            (
+                                session.writer.clone(),
+                                session.control.clone(),
+                                session.bulk.clone(),
+                            )
+                        });
+                    if let Some((writer, control, bulk)) = session {
+                        if matches!(message, MeshMessage::Clipboard { .. }) {
+                            if bulk.try_send(message).is_err() {
+                                tracing::debug!("mesh clipboard queue full; dropping message");
+                            }
+                        } else if reliable_message(&message) {
                             if control.send(message).is_err() {
                                 tracing::debug!("mesh control queue closed");
                             }
@@ -1111,11 +1183,22 @@ pub async fn start(
                         .lock()
                         .expect("mesh sessions mutex")
                         .values()
-                        .map(|session| (session.writer.clone(), session.control.clone()))
+                        .map(|session| {
+                            (
+                                session.writer.clone(),
+                                session.control.clone(),
+                                session.bulk.clone(),
+                            )
+                        })
                         .collect();
                     let reliable = reliable_message(&message);
-                    for (writer, control) in sessions_snapshot {
-                        if reliable {
+                    let clipboard = matches!(message, MeshMessage::Clipboard { .. });
+                    for (writer, control, bulk) in sessions_snapshot {
+                        if clipboard {
+                            if bulk.try_send(message.clone()).is_err() {
+                                tracing::debug!("mesh clipboard queue full; dropping message");
+                            }
+                        } else if reliable {
                             if control.send(message.clone()).is_err() {
                                 tracing::debug!("mesh control queue closed");
                             }
@@ -1250,9 +1333,10 @@ mod priority_tests {
 
 #[cfg(test)]
 mod wire_golden_tests {
-    use super::{MemberInfo, MeshMessage};
+    use super::{MemberInfo, MeshMessage, encode_batch};
     use limina_proto::{
-        InputEvent, OutputAnnounce, PeerId, Side, TopologyAnnounce, TopologyEdge, TopologyNode,
+        ClipboardChunk, ClipboardMessage, InputEvent, OutputAnnounce, PeerId, Side,
+        TopologyAnnounce, TopologyEdge, TopologyNode,
     };
 
     fn peer(byte: u8) -> String {
@@ -1510,5 +1594,25 @@ mod wire_golden_tests {
                 outputs: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn encode_batch_retains_messages_that_exceed_the_byte_budget() {
+        let batch: Vec<MeshMessage> = (0..5)
+            .map(|index| MeshMessage::Clipboard {
+                message: ClipboardMessage::Chunk(ClipboardChunk {
+                    transfer_id: [index; 16],
+                    offset: index as u32 * 1024,
+                    data: vec![7; 1024],
+                }),
+            })
+            .collect();
+        let (bytes, consumed) = encode_batch(&batch, 3_000);
+        assert!(consumed > 0);
+        assert!(consumed < batch.len());
+        assert!(!bytes.is_empty());
+        let (tail_bytes, tail_consumed) = encode_batch(&batch[consumed..], 3_000);
+        assert!(tail_consumed > 0);
+        assert!(!tail_bytes.is_empty());
     }
 }
