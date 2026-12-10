@@ -5,13 +5,14 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod clipboard;
 mod control;
 mod kwin;
 mod layer_shell;
 mod none;
 mod x11;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use backend::{Backend, EffectiveBackend, Resolution, RouteReason, resolve_backend};
@@ -37,6 +38,9 @@ struct Args {
     /// X11 edge repeat interval in milliseconds.
     #[arg(long, default_value_t = 40)]
     edge_repeat_ms: u64,
+    /// Bridge the Wayland clipboard through the daemon. Off by default.
+    #[arg(long)]
+    clipboard: bool,
 }
 
 /// One control-socket request is a single compact JSON line.
@@ -148,47 +152,71 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         session_type.as_deref(),
         current_desktop.as_deref(),
     );
+    let socket = args
+        .socket
+        .clone()
+        .or_else(limina_ipc::default_control_socket);
     if resolution.backend == EffectiveBackend::None {
         log_none_backend(
             resolution,
             session_type.as_deref(),
             current_desktop.as_deref(),
         );
-        none::run().await?;
+        let mut clipboard = start_clipboard(args.clipboard, socket.as_deref());
+        let result = none::run()
+            .await
+            .map_err(|err| -> Box<dyn std::error::Error> { err.into() });
+        if let Some(clipboard) = clipboard.as_mut() {
+            clipboard.stop();
+        }
+        result?;
         return Ok(());
     }
-    let socket = args
-        .socket
-        .clone()
-        .or_else(limina_ipc::default_control_socket)
-        .ok_or("no control socket configured")?;
-    match resolution.backend {
-        EffectiveBackend::Kwin => kwin::run(socket, &args.bus_name).await?,
+    let socket = socket.ok_or("no control socket configured")?;
+    let mut clipboard = args
+        .clipboard
+        .then(|| clipboard::Clipboard::spawn(socket.clone()));
+    let result: Result<(), Box<dyn std::error::Error>> = match resolution.backend {
+        EffectiveBackend::Kwin => kwin::run(socket, &args.bus_name).await,
         EffectiveBackend::X11 => {
             println!("limina-bridge: X11 polling -> {}", socket.display());
             x11::run(socket, edge_repeat_interval(args.edge_repeat_ms))
                 .await
-                .map_err(|err| -> Box<dyn std::error::Error> { err })?;
+                .map_err(|err| -> Box<dyn std::error::Error> { err })
         }
         EffectiveBackend::LayerShell => {
             println!("limina-bridge: Wayland layer-shell -> {}", socket.display());
             match layer_shell::run(socket, edge_repeat_interval(args.edge_repeat_ms)).await {
-                Ok(()) => {}
+                Ok(()) => Ok(()),
                 Err(err) => {
                     // A desktop session without layer-shell (or one where the
                     // protocol dropped) must not crash-loop the bridge. Stay
                     // headless until the next SIGINT/SIGTERM.
                     eprintln!("limina-bridge: {err}; falling back to none (headless)");
-                    none::run().await?;
+                    none::run()
+                        .await
+                        .map_err(|err| -> Box<dyn std::error::Error> { err.into() })
                 }
             }
         }
-        EffectiveBackend::None => {
-            // Handled by the early headless branch above; keep this arm
-            // non-panicking in case routing grows another case.
-        }
+        EffectiveBackend::None => Ok(()),
+    };
+    if let Some(clipboard) = clipboard.as_mut() {
+        clipboard.stop();
     }
-    Ok(())
+    result
+}
+
+/// Start the opt-in clipboard worker only when a control socket exists.
+fn start_clipboard(enabled: bool, socket: Option<&Path>) -> Option<clipboard::Clipboard> {
+    if !enabled {
+        return None;
+    }
+    let Some(socket) = socket else {
+        eprintln!("limina-bridge: clipboard requested but no control socket configured");
+        return None;
+    };
+    Some(clipboard::Clipboard::spawn(socket.to_owned()))
 }
 
 #[cfg(test)]
@@ -207,6 +235,7 @@ mod tests {
         assert_eq!(args.backend, Backend::Auto);
         assert!(!args.x11);
         assert_eq!(args.edge_repeat_ms, 40);
+        assert!(!args.clipboard);
     }
 
     #[test]
@@ -223,12 +252,14 @@ mod tests {
             "--x11",
             "--edge-repeat-ms",
             "125",
+            "--clipboard",
         ])
         .expect("explicit options parse");
         assert_eq!(args.socket.as_deref(), Some(socket.as_path()));
         assert_eq!(args.bus_name, "org.example.Bridge");
         assert!(args.x11);
         assert_eq!(args.edge_repeat_ms, 125);
+        assert!(args.clipboard);
     }
 
     #[test]
