@@ -94,10 +94,69 @@ pub(crate) fn logind_confirms_unlock(state: &LogindState, target_uid: u32) -> bo
         && state.active_uid == Some(target_uid)
 }
 
+/// A wake may restore capture only if it was enabled before sleep and the
+/// latest logind snapshot still allows input for the target user. A missing
+/// snapshot, an active lockdown, or any policy other than `Allow` keeps
+/// capture suspended.
+fn sleep_wake_restores(
+    restore_session: bool,
+    logind_lockdown: bool,
+    last_logind: Option<&LogindState>,
+    target_uid: u32,
+) -> bool {
+    restore_session
+        && !logind_lockdown
+        && last_logind.is_some_and(|state| logind_policy(state, target_uid) == LogindPolicy::Allow)
+}
+
+/// Latches a PrepareForSleep cycle so repeated `true` notifications cannot
+/// overwrite the capture state saved by the first one. A `false` without a
+/// preceding `true` is ignored.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SleepLatch {
+    sleeping: bool,
+    restore_session: bool,
+    restore_capture: bool,
+}
+
+impl SleepLatch {
+    /// Enter sleep. A duplicate `true` (for example after a lost wake
+    /// signal) still requires a release, but drops the stale restore state so
+    /// a later wake cannot re-enable capture from an earlier cycle.
+    fn enter(&mut self, session_enabled: bool, local_capture: bool) -> bool {
+        if self.sleeping {
+            self.restore_session = false;
+            self.restore_capture = false;
+            return false;
+        }
+        self.sleeping = true;
+        self.restore_session = session_enabled;
+        self.restore_capture = local_capture;
+        true
+    }
+
+    /// Clear the latch. Returns the state saved by the first `enter`.
+    fn leave(&mut self) -> Option<(bool, bool)> {
+        if !self.sleeping {
+            return None;
+        }
+        self.sleeping = false;
+        Some((self.restore_session, self.restore_capture))
+    }
+
+    /// Drop a latch that can no longer receive its wake signal. Explicit
+    /// Resume/Suspend starts a new cycle, so stale restore state must not
+    /// survive a missed PrepareForSleep(false).
+    fn forget(&mut self) {
+        *self = Self::default();
+    }
+}
+
 pub(crate) enum Event {
     EdgePrepare,
     InputDevicesUnavailable,
     LogindState(LogindState),
+    PrepareForSleep(bool),
     WarpStarted {
         generation: u32,
     },
@@ -542,6 +601,122 @@ pub(crate) async fn logind_monitor(seat: String, events: mpsc::Sender<Event>) {
     }
 }
 
+/// Watch logind's PrepareForSleep signal on its own system-bus connection.
+/// Connect, proxy, and subscription attempts are bounded; without a system bus
+/// the daemon keeps running without sleep notifications and retries with
+/// backoff instead of stalling the focus loop.
+pub(crate) async fn sleep_monitor(events: mpsc::Sender<Event>) {
+    let mut backoff = LOGIND_RETRY_MIN;
+    let mut warned = false;
+    loop {
+        match monitor_prepare_for_sleep(&events, &mut backoff, &mut warned).await {
+            Ok(()) => return,
+            Err(MonitorStop::ChannelClosed) => return,
+            Err(MonitorStop::Unavailable(reason)) => {
+                if !warned {
+                    tracing::warn!(
+                        %reason,
+                        "systemd-logind PrepareForSleep monitor unavailable; \
+                         automatic release on suspend is disabled until it reconnects"
+                    );
+                    warned = true;
+                } else {
+                    tracing::debug!(
+                        %reason,
+                        "systemd-logind PrepareForSleep monitor still unavailable"
+                    );
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(LOGIND_RETRY_MAX);
+            }
+        }
+    }
+}
+
+async fn monitor_prepare_for_sleep(
+    events: &mpsc::Sender<Event>,
+    backoff: &mut Duration,
+    warned: &mut bool,
+) -> Result<(), MonitorStop> {
+    let connection = logind_timeout("system bus", zbus::Connection::system())
+        .await
+        .map_err(MonitorStop::Unavailable)?;
+    let manager = login1_proxy(&connection, LOGIND_MANAGER_PATH, LOGIND_MANAGER_IFACE)
+        .await
+        .map_err(MonitorStop::Unavailable)?;
+    let signals = logind_timeout(
+        "PrepareForSleep stream",
+        manager.receive_signal("PrepareForSleep"),
+    )
+    .await
+    .map_err(MonitorStop::Unavailable)?;
+    // The subscription is live: a later failure is a fresh outage, not part
+    // of the startup retry loop.
+    *backoff = LOGIND_RETRY_MIN;
+    *warned = false;
+    tokio::pin!(signals);
+    loop {
+        tokio::select! {
+            signal = next_stream_item(&mut signals) => {
+                let Some(message) = signal else {
+                    return Err(MonitorStop::Unavailable(
+                        "PrepareForSleep signal stream ended".to_owned(),
+                    ));
+                };
+                let sleeping = match message.body().deserialize::<bool>() {
+                    Ok(sleeping) => sleeping,
+                    Err(err) => {
+                        tracing::warn!(%err, "logind PrepareForSleep signal malformed");
+                        continue;
+                    }
+                };
+                if events.send(Event::PrepareForSleep(sleeping)).await.is_err() {
+                    return Err(MonitorStop::ChannelClosed);
+                }
+            }
+            _ = connection.closed() => {
+                return Err(MonitorStop::Unavailable(
+                    "system bus connection closed".to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+/// Read a fresh logind snapshot for the configured seat. Used after wake so a
+/// pre-sleep Allow snapshot cannot authorise capture while the session is now
+/// locked. A timeout or D-Bus miss returns None and therefore stays fail-closed.
+async fn read_logind_snapshot(seat: &str) -> Option<LogindState> {
+    let connection = logind_timeout("system bus", zbus::Connection::system())
+        .await
+        .ok()?;
+    let manager = login1_proxy(&connection, LOGIND_MANAGER_PATH, LOGIND_MANAGER_IFACE)
+        .await
+        .ok()?;
+    let seat_path: zbus::zvariant::OwnedObjectPath =
+        logind_timeout("GetSeat", manager.call("GetSeat", &(seat,)))
+            .await
+            .ok()?;
+    let seat_proxy = login1_proxy(&connection, seat_path.as_str(), LOGIND_SEAT_IFACE)
+        .await
+        .ok()?;
+    let active_session: (String, zbus::zvariant::OwnedObjectPath) =
+        logind_timeout("ActiveSession", seat_proxy.get_property("ActiveSession"))
+            .await
+            .ok()?;
+    if active_session.1.as_str() == "/" {
+        return Some(LogindState {
+            locked: None,
+            active: Some(false),
+            active_uid: None,
+        });
+    }
+    let session = login1_proxy(&connection, active_session.1.as_str(), LOGIND_SESSION_IFACE)
+        .await
+        .ok()?;
+    Some(read_logind_state(&session).await)
+}
+
 async fn monitor_logind(
     seat: &str,
     events: &mpsc::Sender<Event>,
@@ -884,6 +1059,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         events_tx.clone(),
     ));
     tokio::spawn(logind_monitor(args.seat.clone(), events_tx.clone()));
+    tokio::spawn(sleep_monitor(events_tx.clone()));
 
     let listen: std::net::SocketAddr = args.listen.parse()?;
     if args.discovery {
@@ -1008,7 +1184,10 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         session_enabled: false,
         local_capture: false,
         target_uid: uid,
+        seat: args.seat.clone(),
         logind_lockdown: true,
+        last_logind: None,
+        sleep_latch: SleepLatch::default(),
         shutdown_requested: false,
     };
     runtime.run_loop().await
@@ -1053,7 +1232,10 @@ struct Runtime {
     session_enabled: bool,
     local_capture: bool,
     target_uid: u32,
+    seat: String,
     logind_lockdown: bool,
+    last_logind: Option<LogindState>,
+    sleep_latch: SleepLatch,
     shutdown_requested: bool,
 }
 
@@ -1134,6 +1316,7 @@ impl Runtime {
             Event::EdgePrepare => self.on_edge_prepare().await,
             Event::InputDevicesUnavailable => self.on_input_devices_unavailable(),
             Event::LogindState(state) => self.on_logind_state(state).await,
+            Event::PrepareForSleep(sleeping) => self.on_prepare_for_sleep(sleeping).await,
             Event::WarpStarted { generation } => self.on_warp_started(generation),
             Event::WarpCompleted { generation } => self.on_warp_completed(generation).await,
             Event::Edge {
@@ -1805,6 +1988,7 @@ impl Runtime {
     }
 
     async fn on_suspend(&mut self, reply: oneshot::Sender<Reply>) {
+        self.sleep_latch.forget();
         if !self.session_enabled {
             let _ = reply.send(Reply::ok("capture already suspended", None));
             return;
@@ -1831,6 +2015,7 @@ impl Runtime {
     }
 
     async fn on_logind_state(&mut self, state: LogindState) {
+        self.last_logind = Some(state);
         let label = lock_status_label(state.locked);
         if let Ok(mut status) = self.shared_status.lock() {
             if status.lock != label {
@@ -1877,19 +2062,11 @@ impl Runtime {
         }
     }
 
-    /// Lock screen, logout, or a user switch is a hard stop: drop injected
-    /// state and the local grab without waiting for a Suspend command. Focus is
-    /// deliberately left unchanged so peers are not redirected into a locked
-    /// or foreign session.
-    async fn fail_closed_for_logind(&mut self) {
-        self.session_enabled = false;
-        if let Ok(mut status) = self.shared_status.lock() {
-            status.enabled = false;
-        }
-        if self.logind_lockdown {
-            return;
-        }
-        self.logind_lockdown = true;
+    /// Lock screen, logout, a user switch, or system sleep is a hard stop:
+    /// drop injected state and the local grab without waiting for a Suspend
+    /// command. Focus is deliberately left unchanged so peers are not
+    /// redirected into a locked or foreign session.
+    async fn release_for_stop(&mut self) {
         // Release injected keys/buttons before the physical devices, matching
         // the explicit Suspend ordering so a queued Apply cannot re-press.
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
@@ -1901,8 +2078,100 @@ impl Runtime {
         self.deferred_pointer.clear();
         self.early_pointer.clear();
         self.warp_pending = false;
+    }
+
+    async fn fail_closed_for_logind(&mut self) {
+        self.session_enabled = false;
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.enabled = false;
+        }
+        if self.logind_lockdown {
+            return;
+        }
+        self.logind_lockdown = true;
+        self.release_for_stop().await;
         // Do not reclaim or broadcast focus: moving focus would make peers
         // capture and send input into this locked/foreign session.
+    }
+
+    /// systemd-logind broadcasts PrepareForSleep before suspending and after
+    /// waking. Sleep is a hard stop; a wake restores only what was explicitly
+    /// enabled before sleep, and only while the latest logind snapshot still
+    /// allows input. Repeated sleep notifications keep the first saved state.
+    async fn on_prepare_for_sleep(&mut self, sleeping: bool) {
+        if sleeping {
+            let first = self
+                .sleep_latch
+                .enter(self.session_enabled, self.local_capture);
+            if first {
+                tracing::info!(
+                    restore_session = self.sleep_latch.restore_session,
+                    restore_capture = self.sleep_latch.restore_capture,
+                    "systemd-logind is preparing for sleep; releasing capture"
+                );
+            }
+            // Even when a previous wake signal was lost, a new suspend must
+            // release the grab. The first latch keeps the pre-sleep restore
+            // state; Resume/Suspend invalidate a stale latch explicitly.
+            self.session_enabled = false;
+            if let Ok(mut status) = self.shared_status.lock() {
+                status.enabled = false;
+            }
+            self.release_for_stop().await;
+            return;
+        }
+
+        let Some((restore_session, restore_capture)) = self.sleep_latch.leave() else {
+            return;
+        };
+        // Query logind after wake instead of trusting the last snapshot: the
+        // session may have locked while suspended, and a stale pre-sleep
+        // "Allow" must never re-enable capture. If the query fails, stay
+        // fail-closed and let logind's normal monitor/Resume path recover.
+        let fresh = if restore_session {
+            read_logind_snapshot(&self.seat).await
+        } else {
+            None
+        };
+        if let Some(state) = fresh {
+            self.on_logind_state(state).await;
+        }
+        if !sleep_wake_restores(
+            restore_session,
+            self.logind_lockdown,
+            fresh.as_ref(),
+            self.target_uid,
+        ) {
+            tracing::info!(
+                restore_session,
+                logind_lockdown = self.logind_lockdown,
+                logind_state = ?self.last_logind,
+                fresh_logind = fresh.is_none(),
+                "sleep ended; capture remains suspended"
+            );
+            // A control Resume could have raced the wake notification. Enforce
+            // the fail-closed state instead of trusting the pre-sleep latch.
+            self.session_enabled = false;
+            if let Ok(mut status) = self.shared_status.lock() {
+                status.enabled = false;
+            }
+            self.release_for_stop().await;
+            return;
+        }
+        self.session_enabled = true;
+        self.focus_hotkey = FocusHotkey::default();
+        self.right_shift_escape.reset();
+        set_local_capture(
+            &self.helper,
+            &mut self.local_capture,
+            restore_capture && self.focus != self.local,
+            self.session_enabled,
+        )
+        .await;
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.enabled = true;
+        }
+        tracing::info!("sleep ended; capture restored");
     }
 
     async fn on_resume(&mut self, reply: oneshot::Sender<Reply>) {
@@ -1926,6 +2195,7 @@ impl Runtime {
             ));
             return;
         }
+        self.sleep_latch.forget();
         self.session_enabled = true;
         self.focus_hotkey = FocusHotkey::default();
         self.right_shift_escape.reset();
@@ -3266,5 +3536,73 @@ mod logind_policy_tests {
         assert_eq!(lock_status_label(Some(true)), "Locked");
         assert_eq!(lock_status_label(Some(false)), "Unlocked");
         assert_eq!(lock_status_label(None), "Unknown");
+    }
+
+    #[test]
+    fn wake_restores_only_prior_enabled_state_with_allowed_logind() {
+        let allow = state(Some(false), Some(TARGET));
+        let locked = state(Some(true), Some(TARGET));
+        let inactive = state_with_active(Some(false), Some(false), Some(TARGET));
+        let unknown = LogindState::default();
+        let mismatch = state(Some(false), Some(2000));
+        let cases = [
+            (true, Some(&allow), true),
+            (true, Some(&locked), false),
+            (true, Some(&inactive), false),
+            (true, Some(&unknown), false),
+            (true, Some(&mismatch), false),
+            (true, None, false),
+            (false, Some(&allow), false),
+            (false, Some(&locked), false),
+            (false, Some(&inactive), false),
+            (false, Some(&unknown), false),
+            (false, Some(&mismatch), false),
+            (false, None, false),
+        ];
+        for (restore_session, last_logind, expected) in cases {
+            assert_eq!(
+                super::sleep_wake_restores(restore_session, false, last_logind, TARGET),
+                expected,
+                "restore_session={restore_session} logind={last_logind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wake_never_bypasses_a_logind_lockdown() {
+        let allow = state(Some(false), Some(TARGET));
+        assert!(!super::sleep_wake_restores(
+            true,
+            true,
+            Some(&allow),
+            TARGET
+        ));
+        assert!(!super::sleep_wake_restores(
+            false,
+            true,
+            Some(&allow),
+            TARGET
+        ));
+    }
+
+    #[test]
+    fn sleep_latch_invalidates_duplicate_restore() {
+        let mut latch = super::SleepLatch::default();
+        assert!(latch.enter(true, true));
+        // A duplicate PrepareForSleep(true) is a new release cycle but must
+        // not restore the stale pre-first-sleep state.
+        assert!(!latch.enter(true, true));
+        assert_eq!(latch.leave(), Some((false, false)));
+        // A duplicate wake without a new sleep must be a no-op.
+        assert_eq!(latch.leave(), None);
+    }
+
+    #[test]
+    fn sleep_latch_handles_a_disabled_session() {
+        let mut latch = super::SleepLatch::default();
+        assert!(latch.enter(false, false));
+        assert_eq!(latch.leave(), Some((false, false)));
+        assert!(latch.enter(true, false));
+        assert_eq!(latch.leave(), Some((true, false)));
     }
 }
