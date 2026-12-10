@@ -12,3 +12,6 @@ rcgen.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
+
+[lints]
+workspace = true

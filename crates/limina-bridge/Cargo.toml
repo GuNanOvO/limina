@@ -16,3 +16,6 @@ serde_json.workspace = true
 tokio.workspace = true
 x11rb.workspace = true
 zbus.workspace = true
+
+[lints]
+workspace = true

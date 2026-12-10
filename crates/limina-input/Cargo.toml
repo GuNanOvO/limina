@@ -9,3 +9,6 @@ rust-version.workspace = true
 limina-proto = { path = "../limina-proto" }
 evdev.workspace = true
 tokio.workspace = true
+
+[lints]
+workspace = true

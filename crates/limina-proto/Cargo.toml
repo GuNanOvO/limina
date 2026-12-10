@@ -9,3 +9,6 @@ rust-version.workspace = true
 serde.workspace = true
 postcard.workspace = true
 sha2.workspace = true
+
+[lints]
+workspace = true
