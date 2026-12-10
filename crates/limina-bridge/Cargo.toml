@@ -13,7 +13,10 @@ path = "src/main.rs"
 clap.workspace = true
 limina-ipc = { path = "../limina-ipc" }
 serde_json.workspace = true
+smithay-client-toolkit.workspace = true
 tokio.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
 x11rb.workspace = true
 zbus.workspace = true
 

@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod control;
 mod kwin;
+mod layer_shell;
 mod none;
 mod x11;
 
@@ -125,16 +127,12 @@ fn log_none_backend(
     session_type: Option<&str>,
     current_desktop: Option<&str>,
 ) {
-    match resolution.reason {
-        RouteReason::LayerShellUnimplemented => {
-            eprintln!("limina-bridge: layer-shell backend is not implemented; falling back to none")
-        }
-        RouteReason::UnsupportedDesktop => eprintln!(
+    if resolution.reason == RouteReason::UnsupportedDesktop {
+        eprintln!(
             "limina-bridge: no supported desktop backend (XDG_SESSION_TYPE={}, XDG_CURRENT_DESKTOP={}); falling back to none",
             session_type.unwrap_or("unset"),
             current_desktop.unwrap_or("unset"),
-        ),
-        _ => {}
+        );
     }
     println!("limina-bridge: none backend; running headless until Ctrl-C or SIGTERM");
 }
@@ -172,7 +170,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await
                 .map_err(|err| -> Box<dyn std::error::Error> { err })?;
         }
-        EffectiveBackend::None => unreachable!(),
+        EffectiveBackend::LayerShell => {
+            println!("limina-bridge: Wayland layer-shell -> {}", socket.display());
+            match layer_shell::run(socket, edge_repeat_interval(args.edge_repeat_ms)).await {
+                Ok(()) => {}
+                Err(err) => {
+                    // A desktop session without layer-shell (or one where the
+                    // protocol dropped) must not crash-loop the bridge. Stay
+                    // headless until the next SIGINT/SIGTERM.
+                    eprintln!("limina-bridge: {err}; falling back to none (headless)");
+                    none::run().await?;
+                }
+            }
+        }
+        EffectiveBackend::None => {
+            // Handled by the early headless branch above; keep this arm
+            // non-panicking in case routing grows another case.
+        }
     }
     Ok(())
 }

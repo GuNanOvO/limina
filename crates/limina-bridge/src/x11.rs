@@ -4,27 +4,23 @@
 //! dispatcher end it on SIGTERM/Ctrl-C; an RAII guard always restores the
 //! cursor, including error paths.
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use limina_ipc::{Reply, Status};
 use serde_json::{Value, json};
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xproto::{ConnectionExt as _, Window};
 
-use crate::{STATUS_FRAME, edge_payload, encode_frame, parse_reply, screens_payload};
+use crate::control::{ControlLink, StatusConnection, read_status};
+use crate::{edge_payload, screens_payload};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
 const SCREEN_POLL: Duration = Duration::from_millis(250);
 const STATUS_POLL: Duration = Duration::from_millis(50);
-const STATUS_TIMEOUT: Duration = Duration::from_millis(100);
-const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
 const REPORT_RETRY: Duration = Duration::from_millis(1000);
 
 /// Pixels of pointer travel that still count as resting on an edge.
@@ -322,73 +318,6 @@ impl<C: Connection + ?Sized> Drop for HiddenCursor<'_, C> {
     }
 }
 
-struct ControlLink {
-    socket: PathBuf,
-    stream: Option<BufReader<UnixStream>>,
-}
-
-impl ControlLink {
-    fn new(socket: PathBuf) -> Self {
-        Self {
-            socket,
-            stream: None,
-        }
-    }
-
-    fn request(&mut self, payload: &Value) -> Option<Reply> {
-        let result = self.try_request(payload);
-        if result.is_none() {
-            self.stream = None;
-        }
-        result
-    }
-
-    fn try_request(&mut self, payload: &Value) -> Option<Reply> {
-        let line = encode_frame(payload).ok()?;
-        if self.stream.is_none() {
-            self.stream = connect(&self.socket, REQUEST_TIMEOUT);
-        }
-        let stream = self.stream.as_mut()?;
-        stream.get_mut().write_all(&line).ok()?;
-        let mut reply = String::new();
-        if stream.read_line(&mut reply).ok()? == 0 {
-            return None;
-        }
-        parse_reply(&reply)
-    }
-}
-
-fn connect(socket: &Path, timeout: Duration) -> Option<BufReader<UnixStream>> {
-    let stream = UnixStream::connect(socket).ok()?;
-    stream.set_read_timeout(Some(timeout)).ok()?;
-    stream.set_write_timeout(Some(timeout)).ok()?;
-    Some(BufReader::new(stream))
-}
-
-fn read_status(socket: &Path, connection: &mut Option<BufReader<UnixStream>>) -> Option<Status> {
-    let result = read_status_inner(socket, connection);
-    if result.is_none() {
-        *connection = None;
-    }
-    result
-}
-
-fn read_status_inner(
-    socket: &Path,
-    connection: &mut Option<BufReader<UnixStream>>,
-) -> Option<Status> {
-    if connection.is_none() {
-        *connection = connect(socket, STATUS_TIMEOUT);
-    }
-    let stream = connection.as_mut()?;
-    stream.get_mut().write_all(STATUS_FRAME).ok()?;
-    let mut line = String::new();
-    if stream.read_line(&mut line).ok()? == 0 {
-        return None;
-    }
-    parse_reply(&line)?.status
-}
-
 fn query_monitors<C: Connection>(
     connection: &C,
     root: Window,
@@ -481,7 +410,7 @@ fn run_loop(
     let mut report_error_logged = false;
     let mut monitor_error_logged = false;
     let mut edge_gate = EdgeGate::default();
-    let mut status_connection: Option<BufReader<UnixStream>> = None;
+    let mut status_connection: Option<StatusConnection> = None;
     let mut next_status = Instant::now();
     let mut next_screens = Instant::now() + SCREEN_POLL;
     let mut visibility = CursorVisibility::default();

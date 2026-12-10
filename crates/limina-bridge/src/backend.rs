@@ -7,13 +7,13 @@ use clap::ValueEnum;
 /// Backend requested on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Backend {
-    /// Detect the session, then pick X11, KWin, or none.
+    /// Detect the session, then pick X11, KWin, layer-shell, or none.
     Auto,
     /// KWin D-Bus script bridge.
     Kwin,
     /// X11 XRandR pointer bridge.
     X11,
-    /// Wayland layer-shell bridge (not implemented yet).
+    /// Wayland layer-shell edge bridge.
     LayerShell,
     /// Headless wait for SIGTERM/Ctrl-C, without D-Bus or X11.
     None,
@@ -24,6 +24,7 @@ pub enum Backend {
 pub enum EffectiveBackend {
     Kwin,
     X11,
+    LayerShell,
     None,
 }
 
@@ -34,7 +35,7 @@ pub enum RouteReason {
     X11Flag,
     X11Session,
     KdeDesktop,
-    LayerShellUnimplemented,
+    LayerShellDesktop,
     UnsupportedDesktop,
 }
 
@@ -67,15 +68,15 @@ pub fn resolve_backend(
                 Resolution::new(EffectiveBackend::X11, RouteReason::X11Session)
             } else if is_kde_desktop(current_desktop) {
                 Resolution::new(EffectiveBackend::Kwin, RouteReason::KdeDesktop)
+            } else if is_layer_shell_desktop(current_desktop) {
+                Resolution::new(EffectiveBackend::LayerShell, RouteReason::LayerShellDesktop)
             } else {
                 Resolution::new(EffectiveBackend::None, RouteReason::UnsupportedDesktop)
             }
         }
         Backend::Kwin => Resolution::new(EffectiveBackend::Kwin, RouteReason::Explicit),
         Backend::X11 => Resolution::new(EffectiveBackend::X11, RouteReason::Explicit),
-        Backend::LayerShell => {
-            Resolution::new(EffectiveBackend::None, RouteReason::LayerShellUnimplemented)
-        }
+        Backend::LayerShell => Resolution::new(EffectiveBackend::LayerShell, RouteReason::Explicit),
         Backend::None => Resolution::new(EffectiveBackend::None, RouteReason::Explicit),
     }
 }
@@ -89,6 +90,36 @@ fn is_kde_desktop(current_desktop: Option<&str>) -> bool {
         value.split(':').any(|part| {
             let part = part.trim();
             part.eq_ignore_ascii_case("kde") || part.eq_ignore_ascii_case("plasma")
+        })
+    })
+}
+
+/// Desktops whose Wayland compositor implements `zwlr_layer_shell_v1`.
+/// Layer-shell is a wlroots protocol, but several independent compositors
+/// implement it for panels and overlays. GNOME/Mutter and KWin do not, and are
+/// routed elsewhere (or to the headless backend).
+fn is_layer_shell_desktop(current_desktop: Option<&str>) -> bool {
+    current_desktop.is_some_and(|value| {
+        value.split(':').any(|part| {
+            let part = part.trim();
+            [
+                "hyprland",
+                "sway",
+                "swayfx",
+                "wayfire",
+                "river",
+                "labwc",
+                "lxqt",
+                "xfce",
+                "cosmic",
+                "niri",
+                "treeland",
+                "deepin",
+                "dde",
+                "gamescope",
+            ]
+            .iter()
+            .any(|known| part.eq_ignore_ascii_case(known))
         })
     })
 }
@@ -111,6 +142,7 @@ mod tests {
         for (requested, backend) in [
             (Backend::Kwin, EffectiveBackend::Kwin),
             (Backend::X11, EffectiveBackend::X11),
+            (Backend::LayerShell, EffectiveBackend::LayerShell),
             (Backend::None, EffectiveBackend::None),
         ] {
             let resolution = resolve(requested, false, Some("wayland"), Some("GNOME"));
@@ -120,10 +152,12 @@ mod tests {
     }
 
     #[test]
-    fn layer_shell_explicitly_falls_back_to_none() {
-        let resolution = resolve(Backend::LayerShell, false, Some("wayland"), Some("KDE"));
-        assert_eq!(resolution.backend, EffectiveBackend::None);
-        assert_eq!(resolution.reason, RouteReason::LayerShellUnimplemented);
+    fn explicit_layer_shell_is_selected_on_any_desktop() {
+        for desktop in ["GNOME", "KDE", "sway", "unknown"] {
+            let resolution = resolve(Backend::LayerShell, false, Some("wayland"), Some(desktop));
+            assert_eq!(resolution.backend, EffectiveBackend::LayerShell);
+            assert_eq!(resolution.reason, RouteReason::Explicit);
+        }
     }
 
     #[test]
@@ -156,6 +190,13 @@ mod tests {
     }
 
     #[test]
+    fn auto_prefers_x11_over_layer_shell_desktops() {
+        let resolution = resolve(Backend::Auto, false, Some("x11"), Some("sway"));
+        assert_eq!(resolution.backend, EffectiveBackend::X11);
+        assert_eq!(resolution.reason, RouteReason::X11Session);
+    }
+
+    #[test]
     fn auto_uses_kwin_on_kde_desktops() {
         for desktop in ["KDE", "KDE:Plasma", "plasma", "plasma:wayland"] {
             let resolution = resolve(Backend::Auto, false, Some("wayland"), Some(desktop));
@@ -183,14 +224,44 @@ mod tests {
     }
 
     #[test]
-    fn auto_does_not_treat_a_non_kde_wayland_desktop_as_kwin() {
-        for desktop in ["GNOME", "ubuntu:GNOME", "sway", "X-Cinnamon"] {
+    fn auto_uses_layer_shell_on_known_compatible_desktops() {
+        for desktop in [
+            "Hyprland",
+            "sway",
+            "SwayFX",
+            "Wayfire",
+            "river",
+            "labwc",
+            "LXQt",
+            "XFCE",
+            "COSMIC",
+            "niri",
+            "Treeland",
+            "Deepin",
+            "DDE",
+            "gamescope",
+            "Hyprland:wlroots",
+        ] {
+            let resolution = resolve(Backend::Auto, false, Some("wayland"), Some(desktop));
+            assert_eq!(
+                resolution.backend,
+                EffectiveBackend::LayerShell,
+                "desktop {desktop}"
+            );
+            assert_eq!(resolution.reason, RouteReason::LayerShellDesktop);
+        }
+    }
+
+    #[test]
+    fn auto_does_not_treat_a_non_kde_wayland_desktop_as_kwin_or_layer_shell() {
+        for desktop in ["GNOME", "ubuntu:GNOME", "X-Cinnamon", "MATE", "unknown"] {
             let resolution = resolve(Backend::Auto, false, Some("wayland"), Some(desktop));
             assert_eq!(
                 resolution.backend,
                 EffectiveBackend::None,
                 "desktop {desktop}"
             );
+            assert_eq!(resolution.reason, RouteReason::UnsupportedDesktop);
         }
     }
 }
