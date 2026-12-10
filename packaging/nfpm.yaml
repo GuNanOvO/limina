@@ -1,0 +1,191 @@
+# Single nfpm v2 configuration for .deb, .rpm, and Arch .pkg.tar.zst.
+#
+# nfpm v2.49+ is required for Arch optdepends. Run from the repository root after building target/release:
+#   VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1) \
+#   ARCH=amd64 nfpm package -f packaging/nfpm.yaml -p deb -t dist/packages/limina_${VERSION}_amd64.deb
+#
+# packaging/nfpm/build.sh does the split bridge build, all three package
+# formats, and SHA256SUMS. `src` paths are relative to this repository; nfpm
+# does not expand environment variables in `src`.
+name: limina
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+version_schema: semver
+release: 1
+section: net
+priority: optional
+maintainer: Limina <limina@localhost>
+vendor: Limina
+homepage: https://github.com/limina/limina
+license: MIT OR Apache-2.0
+description: |
+  Symmetric software KVM mesh for Linux desktops.
+  Limina forwards physical keyboard and pointer input between equal Linux
+  nodes over mutual TLS. Every node captures local input; one logical focus
+  determines which node injects. Pairing is explicit; roles were removed.
+  The session bridge selects its KWin D-Bus, X11 pointer-polling, or wlroots
+  layer-shell backend at runtime for the running desktop session.
+  This package requires systemd and sudo. Dialog tools and CJK fonts are
+  optional; a minimal/headless installation is supported.
+
+# Only true runtime requirements are strong dependencies. GUI helpers, fonts,
+# and polkit are recommended/suggested per packager below.
+depends:
+  - systemd
+  - sudo
+
+recommends:
+  - kdialog
+  - zenity
+
+suggests:
+  - fonts-noto-cjk
+
+contents:
+  - src: target/release/limina-node
+    dst: /usr/local/bin/liminad
+    file_info:
+      mode: 0755
+  - src: target/release/limina
+    dst: /usr/local/bin/limina
+    file_info:
+      mode: 0755
+  - src: target/release/limina-agent
+    dst: /usr/local/bin/limina-agent
+    file_info:
+      mode: 0755
+  - src: target/release/limina-bridge
+    dst: /usr/local/bin/limina-bridge
+    file_info:
+      mode: 0755
+  - src: target/release/limina-helper
+    dst: /usr/local/libexec/limina-helper
+    file_info:
+      mode: 0755
+
+  - src: packaging/limina-setup.sh
+    dst: /usr/bin/limina-setup
+    file_info:
+      mode: 0755
+  - src: /usr/bin/limina-setup
+    dst: /usr/local/bin/limina-setup
+    type: symlink
+  - src: /usr/bin/limina-setup
+    dst: /usr/local/sbin/limina-setup
+    type: symlink
+  - src: packaging/limina-askpass.sh
+    dst: /usr/lib/limina/limina-askpass
+    file_info:
+      mode: 0755
+
+  - src: packaging/systemd/limina-system.service
+    dst: /etc/systemd/system/limina-system.service
+    file_info:
+      mode: 0644
+  - src: packaging/systemd/limina-helper.service
+    dst: /etc/systemd/system/limina-helper.service
+    file_info:
+      mode: 0644
+  - src: packaging/systemd/limina-helper.socket
+    dst: /etc/systemd/system/limina-helper.socket
+    file_info:
+      mode: 0644
+  - src: packaging/systemd/limina-agent.service
+    dst: /usr/lib/systemd/user/limina-agent.service
+    file_info:
+      mode: 0644
+  - src: packaging/systemd/limina-bridge.service
+    dst: /usr/lib/systemd/user/limina-bridge.service
+    file_info:
+      mode: 0644
+
+  - src: packaging/udev/70-limina.rules
+    dst: /etc/udev/rules.d/70-limina.rules
+    file_info:
+      mode: 0644
+  - src: packaging/tmpfiles/limina.conf
+    dst: /etc/tmpfiles.d/limina.conf
+    file_info:
+      mode: 0644
+
+  - src: packaging/desktop/limina-agent.desktop
+    dst: /usr/share/applications/limina-agent.desktop
+    file_info:
+      mode: 0644
+  - src: packaging/autostart/limina.desktop
+    dst: /usr/share/limina/autostart/limina.desktop
+    file_info:
+      mode: 0644
+  - src: assets/branding/limina-logo.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/limina.svg
+    file_info:
+      mode: 0644
+  - src: README.md
+    dst: /usr/share/doc/limina/README.md
+    file_info:
+      mode: 0644
+
+  # KWin edge plugin, copied by limina-setup into the target user's KWin
+  # scripts directory. Keep the source tree layout under the package path.
+  - src: assets/kwin/limina/contents/code/main.js
+    dst: /usr/share/limina/kwin/limina-edge/contents/code/main.js
+    file_info:
+      mode: 0644
+  - src: assets/kwin/limina/metadata.json
+    dst: /usr/share/limina/kwin/limina-edge/metadata.json
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: packaging/nfpm/postinstall.sh
+  preremove: packaging/nfpm/preremove.sh
+  postremove: packaging/nfpm/postremove.sh
+
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.35)
+      - libgcc-s1
+      - systemd
+      - udev
+      - sudo
+      - passwd
+    recommends:
+      - pkexec | policykit-1
+      - kdialog | zenity
+    suggests:
+      - fonts-noto-cjk
+  rpm:
+    depends:
+      - glibc >= 2.35
+      - libgcc
+      - systemd
+      - sudo
+      - shadow-utils
+    recommends:
+      - polkit
+      - kdialog
+      - zenity
+    suggests:
+      - google-noto-sans-cjk-fonts
+  archlinux:
+    depends:
+      - glibc>=2.35
+      - gcc-libs
+      - systemd
+      - sudo
+      - shadow
+    # nfpm v2.49+ emits Arch optdepends from recommends/suggests.
+    recommends:
+      - "polkit: privilege escalation"
+      - "kdialog: KDE dialogs"
+      - "zenity: GTK dialogs"
+    suggests:
+      - "noto-fonts-cjk: CJK fonts"
+
+archlinux:
+  # Arch only runs post_install on a fresh install; upgrades need post_upgrade
+  # to refresh units/udev and preserve service state.
+  scripts:
+    postupgrade: packaging/nfpm/postinstall.sh

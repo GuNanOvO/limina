@@ -14,12 +14,10 @@ STAGE="$OUT/limina_${VERSION}_${ARCH}"
 # Keep the bridge out of the agent's cargo invocation: eframe/winit enable
 # wayland-sys' system client feature, which would make the bridge dlopen
 # libwayland instead of using its pure Rust backend.
-"$CARGO" build --release --locked \
-    --bin limina-node \
-    --bin limina \
-    --bin limina-bridge \
-    --bin limina-helper
-"$CARGO" build --release --locked --bin limina-agent
+# Explicit -p selection: a bare --bin filter still resolves features for
+# every workspace member, which would pull limina-agent's system Wayland
+# features into the bridge build.
+"$CARGO" build --release --locked -p limina-bridge
 
 # The bridge must keep the pure-Rust Wayland backend. If feature unification
 # ever pulls in wayland-sys' system client again, fail the package build
@@ -29,6 +27,8 @@ if "$CARGO" tree -p limina-bridge -e features -i wayland-sys 2>/dev/null \
     echo "error: limina-bridge selected the system libwayland backend" >&2
     exit 1
 fi
+"$CARGO" build --release --locked -p limina-node -p limina-cli -p limina-helper
+"$CARGO" build --release --locked -p limina-agent
 
 check_version() {
     binary="$1"
