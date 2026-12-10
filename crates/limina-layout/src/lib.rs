@@ -587,7 +587,7 @@ impl Layout {
         }
         let mut seen = std::collections::HashSet::new();
         for edge in &announce.edges {
-            if !ids.contains(&edge.from_output) || !ids.contains(&edge.to_output) {
+            if !ids.contains(&edge.from_output) {
                 return Err(LayoutError::UnknownOutput(edge.from_output));
             }
             if !seen.insert((edge.from_output, edge.side)) {
@@ -881,6 +881,24 @@ mod tests {
             }),
             Err(LayoutError::UnknownOutput(1))
         );
+    }
+
+    #[test]
+    fn accepts_remote_output_ids() {
+        let mut layout = Layout::new();
+        layout
+            .apply(LayoutAnnounce {
+                revision: 1,
+                outputs: vec![output(0)],
+                edges: vec![LayoutEdge {
+                    from_output: 0,
+                    side: Side::Right,
+                    to_peer: peer(2),
+                    to_output: 7,
+                }],
+            })
+            .expect("remote output ids are valid");
+        assert_eq!(layout.resolve(0, Side::Right).map(|edge| edge.1), Some(7));
     }
 }
 
