@@ -93,6 +93,13 @@ The agent UI follows the same environment configuration.
 A focus edge is only honored on the node that currently holds focus. Input from
 any other node is routed to that focus node.
 
+Clipboard sync is opt-in on both sides: start `liminad --clipboard` and
+`limina-bridge --clipboard`. Text, PNG images, and `text/uri-list` files are
+chunked over the reliable TCP mesh; the UDP pointer path is never used.
+Offers mentioning `x-kde-passwordManagerHint` are abandoned before any data is
+read, and received files are written only to a private
+`$XDG_RUNTIME_DIR/limina/clipboard/` directory after path/hash validation.
+
 ## Installation
 
 See `packaging/README.md`. The tarball installer creates the `limina` system
