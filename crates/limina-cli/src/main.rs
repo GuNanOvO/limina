@@ -1,4 +1,5 @@
 use std::io::{BufRead, BufReader, IsTerminal, Write};
+use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
@@ -92,6 +93,15 @@ enum CommandLine {
     Discover {
         #[arg(long, default_value_t = 2)]
         timeout: u64,
+        /// Include an interface pattern in addition to the defaults (repeatable).
+        #[arg(long = "interface", value_name = "PATTERN")]
+        interface: Vec<String>,
+        /// Exclude an interface pattern from discovery (repeatable).
+        #[arg(long = "exclude-interface", value_name = "PATTERN")]
+        exclude_interface: Vec<String>,
+        /// Send the query directly to IP:PORT instead of broadcasting.
+        #[arg(long, value_name = "IP:PORT")]
+        target: Option<SocketAddr>,
     },
 }
 
@@ -221,7 +231,12 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         CommandLine::Setup => run_setup(),
-        CommandLine::Discover { timeout } => match discover_peers(timeout).await {
+        CommandLine::Discover {
+            timeout,
+            interface,
+            exclude_interface,
+            target,
+        } => match discover_peers(timeout, interface, exclude_interface, target).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => fail(err),
         },
@@ -1054,10 +1069,27 @@ fn layout_command(revision: u64, raw_edges: &[String]) -> Result<Command, String
     })
 }
 
-async fn discover_peers(timeout: u64) -> Result<(), limina_discovery::DiscoveryError> {
-    let peers = limina_discovery::discover(std::time::Duration::from_secs(timeout), None)
-        .await
-        .map_err(limina_discovery::DiscoveryError::Io)?;
+async fn discover_peers(
+    timeout: u64,
+    interface: Vec<String>,
+    exclude_interface: Vec<String>,
+    target: Option<SocketAddr>,
+) -> Result<(), limina_discovery::DiscoveryError> {
+    let filter = if interface.is_empty() && exclude_interface.is_empty() {
+        limina_discovery::InterfaceFilter::from_env()
+    } else {
+        limina_discovery::InterfaceFilter {
+            include: interface,
+            exclude: exclude_interface,
+        }
+    };
+    let peers = limina_discovery::discover_with(limina_discovery::DiscoverOptions {
+        timeout: std::time::Duration::from_secs(timeout),
+        target,
+        filter,
+    })
+    .await
+    .map_err(limina_discovery::DiscoveryError::Io)?;
     if peers.is_empty() {
         println!("no Limina peers found");
         return Ok(());
@@ -1243,6 +1275,35 @@ mod tests {
         assert!(matches!(
             parse_cli(&["limina", "peers"]),
             CommandLine::Peers
+        ));
+    }
+
+    #[test]
+    fn parses_discover_interface_and_target_flags() {
+        let command = parse_cli(&[
+            "limina",
+            "discover",
+            "--timeout",
+            "3",
+            "--interface",
+            "tailscale*",
+            "--interface",
+            "eth0",
+            "--exclude-interface",
+            "eth1",
+            "--target",
+            "192.0.2.10:7384",
+        ]);
+        assert!(matches!(
+            command,
+            CommandLine::Discover {
+                timeout: 3,
+                interface,
+                exclude_interface,
+                target,
+            } if interface == vec!["tailscale*".to_owned(), "eth0".to_owned()]
+                && exclude_interface == vec!["eth1".to_owned()]
+                && target == Some(SocketAddr::from(([192, 0, 2, 10], 7384)))
         ));
     }
 
