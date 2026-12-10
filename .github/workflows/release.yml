@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  packages:
+    name: Build Linux packages
+    runs-on: ubuntu-22.04
+    container: ubuntu:22.04
+    steps:
+      # actions/checkout needs git before it can run inside a bare container.
+      - name: Bootstrap container
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends ca-certificates curl git
+
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          apt-get install --yes --no-install-recommends \
+            build-essential \
+            pkg-config \
+            xz-utils \
+            libegl1-mesa-dev \
+            libgl1-mesa-dev \
+            libudev-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxrandr-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install nfpm
+        run: |
+          NFPM_VERSION="2.49.1"
+          NFPM_TARBALL="/tmp/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          curl --fail --silent --show-error --location \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+            --output "$NFPM_TARBALL"
+          curl --fail --silent --show-error --location \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/checksums.txt" \
+            --output /tmp/nfpm-checksums.txt
+          (cd /tmp && grep ' nfpm_'"${NFPM_VERSION}"'_Linux_x86_64.tar.gz$' nfpm-checksums.txt | sha256sum --check --status -)
+          tar --extract --gzip --file "$NFPM_TARBALL" --directory /usr/local/bin nfpm
+          nfpm --version
+
+      - name: Build packages
+        env:
+          VERSION: ${{ github.ref_name }}
+          ARCH: amd64
+        run: packaging/nfpm/build.sh
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: limina-linux-packages
+          path: dist/packages/*
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/packages/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
