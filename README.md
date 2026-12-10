@@ -26,6 +26,7 @@ The focus node is the only node that injects input and owns the visible pointer.
 - physical input from any node can move the one logical pointer or type on the
   focused node;
 - session edge bridge: KWin D-Bus script on KDE Plasma, pointer polling on X11,
+  wlroots layer-shell capture bars on Sway/Hyprland/compatible compositors,
   selected at runtime;
 - privileged evdev/uinput helper that captures local devices on every node;
 - tray agent with network invitations, status, and a shared topology graph;

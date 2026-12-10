@@ -13,12 +13,25 @@ TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 TARGET_UID="$(id -u "$TARGET_USER")"
 TARGET_GID="$(id -g "$TARGET_USER")"
 
+CARGO="${CARGO:-$(command -v cargo 2>/dev/null || true)}"
+CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
+
+# Always relink the bridge alone. eframe/winit enable wayland-sys' system
+# client feature, so building it in the same cargo invocation as limina-agent
+# would make the bridge dlopen libwayland instead of using the pure Rust
+# backend. Cargo caches this when nothing changed.
+"$CARGO" build --release -p limina-bridge
+if "$CARGO" tree -p limina-bridge -e features -i wayland-sys 2>/dev/null \
+    | grep -q 'wayland-sys feature "client"'; then
+    echo "error: limina-bridge selected the system libwayland backend" >&2
+    exit 1
+fi
 if [ ! -x target/release/limina-node ] || [ ! -x target/release/limina ] \
-    || [ ! -x target/release/limina-bridge ] || [ ! -x target/release/limina-agent ] \
     || [ ! -x target/release/limina-helper ]; then
-    CARGO="${CARGO:-$(command -v cargo 2>/dev/null || true)}"
-    CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
-    "$CARGO" build --release -p limina-node -p limina-cli -p limina-bridge -p limina-agent -p limina-helper
+    "$CARGO" build --release -p limina-node -p limina-cli -p limina-helper
+fi
+if [ ! -x target/release/limina-agent ]; then
+    "$CARGO" build --release -p limina-agent
 fi
 
 sudo groupadd --system limina-helper 2>/dev/null || true

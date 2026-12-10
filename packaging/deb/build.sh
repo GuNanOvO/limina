@@ -11,12 +11,24 @@ STAGE="$OUT/limina_${VERSION}_${ARCH}"
 # Always rebuild. The previous script copied whatever happened to be in
 # target/release, which shipped a package whose binaries still reported the
 # old version and did not match the KWin script in the same package.
+# Keep the bridge out of the agent's cargo invocation: eframe/winit enable
+# wayland-sys' system client feature, which would make the bridge dlopen
+# libwayland instead of using its pure Rust backend.
 "$CARGO" build --release --locked \
     --bin limina-node \
     --bin limina \
-    --bin limina-agent \
     --bin limina-bridge \
     --bin limina-helper
+"$CARGO" build --release --locked --bin limina-agent
+
+# The bridge must keep the pure-Rust Wayland backend. If feature unification
+# ever pulls in wayland-sys' system client again, fail the package build
+# instead of silently shipping a libwayland/dlopen dependency.
+if "$CARGO" tree -p limina-bridge -e features -i wayland-sys 2>/dev/null \
+    | grep -q 'wayland-sys feature "client"'; then
+    echo "error: limina-bridge selected the system libwayland backend" >&2
+    exit 1
+fi
 
 check_version() {
     binary="$1"
@@ -83,8 +95,8 @@ Description: symmetric software KVM mesh for Linux desktops
  Limina forwards physical keyboard and pointer input between equal Linux
  nodes over mutual TLS. Every node captures local input; one logical focus
  determines which node injects. Pairing is explicit; roles were removed.
- The session bridge selects its KWin D-Bus or X11 pointer-polling backend
- at runtime for the running desktop session.
+ The session bridge selects its KWin D-Bus, X11 pointer-polling, or
+ wlroots layer-shell backend at runtime for the running desktop session.
 CONTROL
 
 cat >"$STAGE/DEBIAN/postinst" <<'POSTINST'

@@ -55,7 +55,8 @@ sessions. `/usr/local/bin/limina-setup` is the explicit privileged setup step:
 it writes the common node configuration, installs the KWin edge plugin for KDE
 Plasma, and starts the system daemon/helper plus the user tray/bridge. The
 session bridge selects its backend at runtime: the KWin D-Bus script on KDE
-Plasma and pointer polling on X11. The tray exposes symmetric pairing and
+Plasma, pointer polling on X11, and pure-Rust wlroots layer-shell bars on
+Sway/Hyprland/compatible compositors. The tray exposes symmetric pairing and
 shared network topology through **Pair** and **Layout**. No logout is required
 for the control socket.
 
@@ -105,9 +106,12 @@ refreshed independently. The KWin script cache occasionally survives even
 `unloadScript`; log out and back in once if the edge behavior does not change.
 
 X11 sessions use the same bridge binary; it switches to root-pointer polling
-automatically when `XDG_SESSION_TYPE=x11` (or with `--x11`). KDE Plasma
-sessions use the KWin D-Bus script instead; the backend is chosen at runtime,
-so the same package and autostart entry serve every supported desktop.
+automatically when `XDG_SESSION_TYPE=x11` (or with `--x11`). KDE Plasma uses
+the KWin D-Bus script. Known layer-shell compositors (Hyprland, Sway, Wayfire,
+River, Labwc, COSMIC, Niri, Treeland, and similar) select the pure-Rust
+layer-shell backend; GNOME Wayland intentionally falls back to headless until
+its extension exists. The backend is chosen at runtime, so the same package
+and autostart entry serve every supported desktop.
 
 The wizard starts the per-user pieces when it can reach the user systemd bus;
 otherwise start them after login:
