@@ -1,0 +1,868 @@
+use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use limina_helper::HelperClient;
+use limina_layout::Layout;
+use limina_proto::{InputBatch, InputEvent};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::runtime::Event;
+
+pub(crate) enum HelperCommand {
+    Apply(InputBatch),
+    ApplyNow(InputBatch),
+    ReleaseAll,
+    ReleaseLocal,
+    ReleaseLocalAck(oneshot::Sender<bool>),
+    PrepareLocal,
+    GrabLocal,
+    Shutdown,
+    Warp {
+        side: String,
+        along: u16,
+        generation: u32,
+        output: (i32, i32, u16, u16),
+        workspace: (i32, i32, u16, u16),
+        entry: Option<(i32, i32)>,
+    },
+}
+
+#[derive(Clone)]
+pub(crate) struct HelperHandle {
+    pub(crate) apply: mpsc::Sender<HelperCommand>,
+    pub(crate) critical: mpsc::UnboundedSender<HelperCommand>,
+    pub(crate) warp: mpsc::Sender<HelperCommand>,
+}
+
+pub(crate) fn helper_has_no_devices(err: &io::Error) -> bool {
+    err.to_string().contains("no keyboard or pointer found")
+}
+
+pub(crate) fn helper_is_prewarming(err: &io::Error) -> bool {
+    err.to_string().contains("capture prewarm in progress")
+}
+
+pub(crate) fn inbound_input_allowed(events: &[InputEvent]) -> bool {
+    // EV_ABS is reserved for the explicit absolute-warp command created by
+    // this node. Peer input may never address the warp device directly.
+    events.iter().all(|event| matches!(event.kind, 0..=2))
+}
+
+pub(crate) fn coalesce_pointer_events(events: Vec<InputEvent>) -> Vec<InputEvent> {
+    use std::collections::BTreeMap;
+    let mut out = Vec::with_capacity(events.len());
+    let mut relative: BTreeMap<u16, i32> = BTreeMap::new();
+    let flush = |out: &mut Vec<InputEvent>, relative: &mut BTreeMap<u16, i32>| {
+        if relative.is_empty() {
+            return;
+        }
+        for (code, value) in std::mem::take(relative) {
+            out.push(InputEvent {
+                kind: 2,
+                code,
+                value,
+            });
+        }
+        out.push(InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        });
+    };
+    for event in events {
+        match event.kind {
+            2 => *relative.entry(event.code).or_insert(0) += event.value,
+            0 if relative.is_empty() => out.push(event),
+            0 => {}
+            _ => {
+                flush(&mut out, &mut relative);
+                out.push(event);
+            }
+        }
+    }
+    flush(&mut out, &mut relative);
+    out
+}
+
+pub(crate) async fn apply_pending(
+    helper: &mut HelperClient,
+    pending: &mut Vec<InputEvent>,
+) -> bool {
+    if pending.is_empty() {
+        return true;
+    }
+    let events = coalesce_pointer_events(std::mem::take(pending));
+    helper
+        .apply_fast(&InputBatch {
+            epoch: 0,
+            seq: 0,
+            events,
+        })
+        .await
+        .is_ok()
+}
+
+pub(crate) async fn helper_loop(
+    path: PathBuf,
+    input_tx: mpsc::Sender<InputEvent>,
+    mut commands: mpsc::Receiver<HelperCommand>,
+    mut critical: mpsc::UnboundedReceiver<HelperCommand>,
+    mut warps: mpsc::Receiver<HelperCommand>,
+    node_events: mpsc::Sender<Event>,
+) {
+    let mut capture_requested = false;
+    loop {
+        let mut helper = match HelperClient::connect(&path).await {
+            Ok(helper) => helper,
+            Err(err) => {
+                tracing::warn!(%err, "helper connect failed; retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        if let Err(err) = helper.warmup().await {
+            tracing::warn!(%err, "helper warmup failed; retrying");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        // Capture is opt-in: at boot/login the daemon and helper may be
+        // running before any GUI exists. A reconnect must, however, restore a
+        // capture the user already requested.
+        let mut events: Option<mpsc::Receiver<InputEvent>> = None;
+        let mut captured = false;
+        if capture_requested {
+            match helper.grab().await {
+                Ok(()) => {
+                    captured = true;
+                    events = helper.take_events();
+                    if events.is_none() {
+                        tracing::warn!("helper reconnect did not expose an event stream");
+                        break;
+                    }
+                }
+                Err(err) if helper_has_no_devices(&err) => {
+                    tracing::info!("helper reconnect has no input devices yet");
+                }
+                Err(err) if helper_is_prewarming(&err) => {
+                    tracing::info!("helper reconnect is prewarming capture");
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "helper reconnect grab failed");
+                    break;
+                }
+            }
+        } else if let Err(err) = helper.release().await {
+            tracing::debug!(%err, "startup helper release was a no-op");
+        }
+        tracing::info!("helper connected; local capture requested={capture_requested}");
+        let mut regrab = tokio::time::interval(Duration::from_millis(250));
+        regrab.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pending_apply: Vec<InputEvent> = Vec::new();
+        loop {
+            // Warp and critical control commands outrank both the apply
+            // batch queue and local capture. The bounded apply channel only
+            // runs when no critical command is waiting, so it cannot starve
+            // release/grab during a handoff.
+            tokio::select! {
+                biased;
+                command = warps.recv(), if critical.is_empty() => {
+                    let Some(HelperCommand::Warp { side, along, generation, output, workspace, entry }) = command else {
+                        return;
+                    };
+                    if !apply_pending(&mut helper, &mut pending_apply).await {
+                        let _ = node_events
+                            .send(Event::WarpCompleted { generation })
+                            .await;
+                        break;
+                    }
+                    // Suppress the entry edge before the cursor moves: the
+                    // compositor can report the edge before this task would
+                    // otherwise finish logging the warp.
+                    let _ = node_events
+                        .send(Event::WarpStarted {
+                            generation,
+                        })
+                        .await;
+                    let warp_started = Instant::now();
+                    let warp_result = helper_warp(&mut helper, &side, along, output, workspace, entry).await;
+                    let _ = node_events
+                        .send(Event::WarpCompleted { generation })
+                        .await;
+                    if let Err(err) = warp_result {
+                        // A warp failure must not tear down a healthy helper:
+                        // keyboard/pointer input continues even if the
+                        // compositor rejected this one placement.
+                        tracing::warn!(%err, "edge warp failed");
+                    } else {
+                        tracing::info!(
+                            elapsed_us = warp_started.elapsed().as_micros() as u64,
+                            side,
+                            "edge warp completed"
+                        );
+                    }
+                }
+                command = commands.recv(), if critical.is_empty() => {
+                    match command {
+                        Some(HelperCommand::ApplyNow(batch)) => {
+                            let batch = InputBatch {
+                                events: coalesce_pointer_events(batch.events),
+                                ..batch
+                            };
+                            if helper.apply_fast(&batch).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(HelperCommand::Apply(batch)) => {
+                            pending_apply.extend(batch.events);
+                            // Drain all already-queued apply batches so a
+                            // 1000Hz source becomes one coalesced frame, not
+                            // one SYN per packet.
+                            while let Ok(next) = commands.try_recv() {
+                                match next {
+                                    HelperCommand::Apply(batch)
+                                    | HelperCommand::ApplyNow(batch) => {
+                                        pending_apply.extend(batch.events);
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if !apply_pending(&mut helper, &mut pending_apply).await {
+                                break;
+                            }
+                        }
+                        Some(command) => {
+                            if !apply_pending(&mut helper, &mut pending_apply).await {
+                                break;
+                            }
+                            match command {
+                                HelperCommand::ReleaseAll => {
+                                    if helper.release_all().await.is_err() {
+                                        break;
+                                    }
+                                }
+                                HelperCommand::PrepareLocal => {
+                                    if !captured {
+                                        if let Err(err) = helper.prepare().await {
+                                            tracing::debug!(%err, "helper prepare failed");
+                                        }
+                                    }
+                                }
+                                HelperCommand::GrabLocal => {
+                                    capture_requested = true;
+                                    match helper.grab().await {
+                                        Ok(()) => {
+                                            captured = true;
+                                            tracing::info!("local capture grabbed");
+                                            if events.is_none() {
+                                                events = helper.take_events();
+                                            }
+                                            if events.is_none() {
+                                                tracing::warn!(
+                                                    "helper grab succeeded without an event stream"
+                                                );
+                                                break;
+                                            }
+                                        }
+                                        Err(err) if helper_has_no_devices(&err) => {
+                                            captured = false;
+                                            capture_requested = false;
+                                            let _ = node_events
+                                                .send(Event::InputDevicesUnavailable)
+                                                .await;
+                                        }
+                                        Err(err) if helper_is_prewarming(&err) => {
+                                            captured = false;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                HelperCommand::ReleaseLocal => {
+                                    capture_requested = false;
+                                    captured = false;
+                                    if let Some(rx) = events.as_mut() {
+                                        while rx.try_recv().is_ok() {}
+                                    }
+                                    if helper.release().await.is_err() {
+                                        break;
+                                    }
+                                }
+                                HelperCommand::ReleaseLocalAck(ack) => {
+                                    capture_requested = false;
+                                    captured = false;
+                                    if let Some(rx) = events.as_mut() {
+                                        while rx.try_recv().is_ok() {}
+                                    }
+                                    let ok = helper.release().await.is_ok();
+                                    let _ = ack.send(ok);
+                                    if !ok {
+                                        break;
+                                    }
+                                }
+                                HelperCommand::Shutdown => {
+                                    let _ = helper.shutdown().await;
+                                    return;
+                                }
+                                HelperCommand::Warp { side, along, generation, output, workspace, entry } => {
+                                    let _ = node_events
+                                        .send(Event::WarpStarted {
+                                            generation,
+                                        })
+                                        .await;
+                                    let warp_started = Instant::now();
+                                    let warp_result = helper_warp(&mut helper, &side, along, output, workspace, entry).await;
+                                    let _ = node_events
+                                        .send(Event::WarpCompleted { generation })
+                                        .await;
+                                    if let Err(err) = warp_result {
+                                        tracing::warn!(%err, "edge warp failed");
+                                    } else {
+                                        tracing::info!(
+                                            elapsed_us = warp_started.elapsed().as_micros() as u64,
+                                            side,
+                                            "edge warp completed"
+                                        );
+                                    }
+                                }
+                                HelperCommand::Apply(_) => {}
+                                HelperCommand::ApplyNow(batch) => {
+                                    let batch = InputBatch {
+                                        events: coalesce_pointer_events(batch.events),
+                                        ..batch
+                                    };
+                                    if helper.apply_fast(&batch).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        None => return,
+                    }
+                }
+                command = critical.recv() => {
+                    let Some(command) = command else { return; };
+                    if !apply_pending(&mut helper, &mut pending_apply).await {
+                        break;
+                    }
+                    let ok = match command {
+                        HelperCommand::ReleaseAll => helper.release_all().await.is_ok(),
+                        HelperCommand::ReleaseLocal => {
+                            capture_requested = false;
+                            captured = false;
+                            if let Some(rx) = events.as_mut() {
+                                while rx.try_recv().is_ok() {}
+                            }
+                            helper.release().await.is_ok()
+                        }
+                        HelperCommand::ReleaseLocalAck(ack) => {
+                            capture_requested = false;
+                            captured = false;
+                            if let Some(rx) = events.as_mut() {
+                                while rx.try_recv().is_ok() {}
+                            }
+                            let ok = helper.release().await.is_ok();
+                            let _ = ack.send(ok);
+                            ok
+                        }
+                        HelperCommand::PrepareLocal => {
+                            if !captured {
+                                if let Err(err) = helper.prepare().await {
+                                    tracing::debug!(%err, "helper prepare failed");
+                                }
+                            }
+                            true
+                        }
+                        HelperCommand::GrabLocal => {
+                            capture_requested = true;
+                            match helper.grab().await {
+                                Ok(()) => {
+                                    captured = true;
+                                    if events.is_none() {
+                                        events = helper.take_events();
+                                    }
+                                    events.is_some()
+                                }
+                                Err(err) if helper_has_no_devices(&err) => {
+                                    captured = false;
+                                    capture_requested = false;
+                                    let _ = node_events
+                                        .send(Event::InputDevicesUnavailable)
+                                        .await;
+                                    true
+                                }
+                                Err(err) if helper_is_prewarming(&err) => {
+                                    captured = false;
+                                    true
+                                }
+                                Err(_) => false,
+                            }
+                        }
+                        HelperCommand::Shutdown => {
+                            let _ = helper.shutdown().await;
+                            false
+                        }
+                        HelperCommand::Warp { side, along, generation, output, workspace, entry } => {
+                            let _ = node_events
+                                .send(Event::WarpStarted {
+                                    generation,
+                                })
+                                .await;
+                            let warp_started = Instant::now();
+                            let ok = helper_warp(&mut helper, &side, along, output, workspace, entry).await.is_ok();
+                            let _ = node_events
+                                .send(Event::WarpCompleted { generation })
+                                .await;
+                            tracing::info!(
+                                elapsed_us = warp_started.elapsed().as_micros() as u64,
+                                side,
+                                "edge warp completed"
+                            );
+                            ok
+                        }
+                        HelperCommand::Apply(_) => true,
+                        HelperCommand::ApplyNow(batch) => {
+                            let batch = InputBatch {
+                                events: coalesce_pointer_events(batch.events),
+                                ..batch
+                            };
+                            helper.apply_fast(&batch).await.is_ok()
+                        }
+                    };
+                    if !ok {
+                        break;
+                    }
+                }
+                event = async {
+                    match events.as_mut() {
+                        Some(events) => events.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match event {
+                        Some(event) => {
+                            // Local capture must never block the control
+                            // path. If the node is temporarily behind, drop a
+                            // pointer frame rather than delaying release/warp.
+                            if input_tx.try_send(event).is_err() {
+                                tracing::debug!("local input queue full; dropping frame");
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                _ = regrab.tick(), if capture_requested && !captured => {
+                    match helper.grab().await {
+                        Ok(()) => {
+                            captured = true;
+                            if events.is_none() {
+                                events = helper.take_events();
+                            }
+                            if events.is_some() {
+                                tracing::info!("local input devices appeared; grabbing");
+                            } else {
+                                break;
+                            }
+                        }
+                        Err(err) if helper_has_no_devices(&err) => {
+                            capture_requested = false;
+                            let _ = node_events.send(Event::InputDevicesUnavailable).await;
+                        }
+                        Err(err) => tracing::warn!(%err, "helper re-grab failed"),
+                    }
+                }
+            }
+        }
+        tracing::warn!("helper connection lost; reconnecting");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+pub(crate) fn workspace_geometry(layout: &Arc<Mutex<Layout>>) -> (i32, i32, u16, u16) {
+    let graph = layout.lock().expect("layout mutex");
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for output in graph.outputs() {
+        min_x = min_x.min(output.x);
+        min_y = min_y.min(output.y);
+        max_x = max_x.max(output.x + i32::from(output.width));
+        max_y = max_y.max(output.y + i32::from(output.height));
+    }
+    if max_x <= min_x || max_y <= min_y {
+        return (0, 0, 1920, 1080);
+    }
+    (
+        min_x,
+        min_y,
+        (max_x - min_x).clamp(1, i32::from(u16::MAX)) as u16,
+        (max_y - min_y).clamp(1, i32::from(u16::MAX)) as u16,
+    )
+}
+
+pub(crate) fn output_rect(
+    layout: &Arc<Mutex<Layout>>,
+    output: u16,
+) -> Option<(i32, i32, u16, u16)> {
+    layout
+        .lock()
+        .expect("layout mutex")
+        .outputs()
+        .iter()
+        .find(|candidate| candidate.id == output)
+        .map(|output| (output.x, output.y, output.width, output.height))
+}
+
+pub(crate) fn warp_entry_position(
+    side: &str,
+    along: u16,
+    width: u16,
+    height: u16,
+) -> Option<(i32, i32)> {
+    const INSET: i32 = 8;
+    let w = i32::from(width.max(2 * INSET as u16 + 1));
+    let h = i32::from(height.max(2 * INSET as u16 + 1));
+    let along = i32::from(along.min(1000));
+    let position = |extent: i32| (along * extent / 1000).clamp(INSET, extent - INSET - 1);
+    // Eight logical pixels stay clear of KWin's 1px edge trigger zone after
+    // the 0..32767 rounding, and leave room at corners.
+    Some(match side {
+        "right" => (INSET, position(h)),
+        "left" => (w - INSET - 1, position(h)),
+        "top" => (position(w), h - INSET - 1),
+        "bottom" => (position(w), INSET),
+        _ => return None,
+    })
+}
+
+pub(crate) fn absolute_warp_position(
+    side: &str,
+    along: u16,
+    output: (i32, i32, u16, u16),
+    workspace: (i32, i32, u16, u16),
+    entry: Option<(i32, i32)>,
+) -> Option<(i32, i32)> {
+    const MAX: i32 = 32_767;
+    let (output_x, output_y, output_width, output_height) = output;
+    let (workspace_x, workspace_y, workspace_width, workspace_height) = workspace;
+    let (x, y) = match entry {
+        Some(entry) => (
+            entry.0.clamp(0, i32::from(output_width.max(1)) - 1),
+            entry.1.clamp(0, i32::from(output_height.max(1)) - 1),
+        ),
+        None => warp_entry_position(side, along, output_width, output_height)?,
+    };
+    let global_x = output_x + x - workspace_x;
+    let global_y = output_y + y - workspace_y;
+    let w = i32::from(workspace_width.max(17) - 1);
+    let h = i32::from(workspace_height.max(17) - 1);
+    Some((
+        (global_x * MAX / w).clamp(0, MAX),
+        (global_y * MAX / h).clamp(0, MAX),
+    ))
+}
+
+pub(crate) fn relative_warp_slam(side: &str) -> Option<(i32, i32)> {
+    Some(match side {
+        "right" => (-32_767, 0),
+        "left" => (32_767, 0),
+        "top" => (0, 32_767),
+        "bottom" => (0, -32_767),
+        _ => return None,
+    })
+}
+
+pub(crate) async fn helper_warp(
+    helper: &mut HelperClient,
+    side: &str,
+    along: u16,
+    output: (i32, i32, u16, u16),
+    workspace: (i32, i32, u16, u16),
+    entry: Option<(i32, i32)>,
+) -> std::io::Result<()> {
+    let Some((abs_x, abs_y)) = absolute_warp_position(side, along, output, workspace, entry) else {
+        return Ok(());
+    };
+    let result = helper
+        .apply(&InputBatch {
+            epoch: 0,
+            seq: 0,
+            events: vec![
+                InputEvent {
+                    kind: 3,
+                    code: 0,
+                    value: abs_x,
+                },
+                InputEvent {
+                    kind: 3,
+                    code: 1,
+                    value: abs_y,
+                },
+                InputEvent {
+                    kind: 0,
+                    code: 0,
+                    value: 0,
+                },
+            ],
+        })
+        .await;
+    if result.is_err() {
+        // Last-resort fallback: the relative pointer is always available, so
+        // slam it into the requested target edge. This loses the along-edge
+        // position but keeps the handoff usable without an ABS device.
+        let Some((dx, dy)) = relative_warp_slam(side) else {
+            return Ok(());
+        };
+        helper
+            .apply(&InputBatch {
+                epoch: 0,
+                seq: 0,
+                events: vec![
+                    InputEvent {
+                        kind: 2,
+                        code: 0,
+                        value: dx,
+                    },
+                    InputEvent {
+                        kind: 2,
+                        code: 1,
+                        value: dy,
+                    },
+                    InputEvent {
+                        kind: 0,
+                        code: 0,
+                        value: 0,
+                    },
+                ],
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn send_helper(helper: &Option<HelperHandle>, command: HelperCommand) -> bool {
+    let Some(helper) = helper else {
+        return false;
+    };
+    // The main loop must never block on a full helper queue: a helper
+    // restart or a burst of input would otherwise stall focus handling.
+    // Focus/edge commands use an unbounded critical queue; input batches
+    // are droppable and must never delay those commands.
+    match command {
+        HelperCommand::Apply(batch) => {
+            let has_key = batch.events.iter().any(|event| event.kind == 1);
+            if helper.apply.try_send(HelperCommand::Apply(batch)).is_err() {
+                if has_key {
+                    // A dropped key event can leave a key/button down.
+                    let _ = helper.critical.send(HelperCommand::ReleaseAll);
+                } else {
+                    // Pure pointer motion is safely droppable; releasing
+                    // keys on every overloaded mouse frame caused visible
+                    // stutter in normal use.
+                    tracing::debug!("input queue full; dropping pointer batch");
+                }
+                false
+            } else {
+                true
+            }
+        }
+        // Warp is the handoff critical path. Keep it out of the FIFO so
+        // queued approach/prepare work cannot delay it by a second. The
+        // queue is bounded: a peer alternating sides must not grow it
+        // without limit.
+        warp @ HelperCommand::Warp { .. } => {
+            if helper.warp.try_send(warp).is_err() {
+                tracing::warn!("warp queue full; dropping warp");
+                false
+            } else {
+                true
+            }
+        }
+        command => helper.critical.send(command).is_ok(),
+    }
+}
+
+pub(crate) async fn set_local_capture(
+    helper: &Option<HelperHandle>,
+    capture: &mut bool,
+    desired: bool,
+    enabled: bool,
+) {
+    let desired = desired && enabled;
+    if desired && !*capture {
+        send_helper(helper, HelperCommand::GrabLocal).await;
+        *capture = true;
+    } else if !desired && *capture {
+        send_helper(helper, HelperCommand::ReleaseAll).await;
+        send_helper(helper, HelperCommand::ReleaseLocal).await;
+        *capture = false;
+    }
+}
+
+#[cfg(test)]
+mod pointer_coalesce_tests {
+    use super::coalesce_pointer_events;
+    use limina_proto::InputEvent;
+
+    fn rel(code: u16, value: i32) -> InputEvent {
+        InputEvent {
+            kind: 2,
+            code,
+            value,
+        }
+    }
+    fn sync() -> InputEvent {
+        InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        }
+    }
+    fn key(value: i32) -> InputEvent {
+        InputEvent {
+            kind: 1,
+            code: 30,
+            value,
+        }
+    }
+
+    #[test]
+    fn relative_frames_merge_but_keys_keep_boundaries() {
+        let out = coalesce_pointer_events(vec![
+            rel(0, 2),
+            rel(1, 3),
+            sync(),
+            rel(0, 4),
+            sync(),
+            key(1),
+            sync(),
+            rel(1, -1),
+            sync(),
+        ]);
+        assert_eq!(
+            out,
+            vec![
+                rel(0, 6),
+                rel(1, 3),
+                sync(),
+                key(1),
+                sync(),
+                rel(1, -1),
+                sync()
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod warp_tests {
+    use super::{absolute_warp_position, relative_warp_slam, warp_entry_position};
+
+    fn warp(side: &str, along: u16, width: u16, height: u16) -> Option<(i32, i32)> {
+        absolute_warp_position(
+            side,
+            along,
+            (0, 0, width, height),
+            (0, 0, width, height),
+            None,
+        )
+    }
+
+    #[test]
+    fn entry_edge_stays_clear_of_trigger_zone() {
+        assert_eq!(warp("right", 0, 1920, 1080), Some((136, 242)));
+        assert_eq!(warp("left", 500, 1920, 1080), Some((32_630, 16_398)));
+        assert_eq!(warp("top", 0, 1920, 1080), Some((136, 32_524)));
+        assert_eq!(warp("bottom", 1000, 1920, 1080), Some((32_630, 242)));
+        assert_eq!(warp("sideways", 0, 1920, 1080), None);
+    }
+
+    #[test]
+    fn target_output_origin_is_applied_before_workspace_mapping() {
+        assert_eq!(
+            absolute_warp_position(
+                "right",
+                500,
+                (1920, 0, 1920, 1080),
+                (0, 0, 3840, 1080),
+                None
+            ),
+            Some((16_456, 16_398))
+        );
+    }
+
+    #[test]
+    fn aligned_entry_overrides_proportional_position() {
+        assert_eq!(warp("right", 500, 1920, 1080,).map(|_| ()), Some(()));
+        assert_eq!(
+            super::absolute_warp_position(
+                "right",
+                500,
+                (0, 0, 1920, 1080),
+                (0, 0, 1920, 1080),
+                Some((100, 200)),
+            ),
+            Some((1_707, 6_073))
+        );
+    }
+
+    #[test]
+    fn proportional_mapping_matches_center_on_landscape_and_portrait() {
+        assert_eq!(
+            warp_entry_position("right", 500, 1920, 1080).unwrap().1,
+            540
+        );
+        assert_eq!(
+            warp_entry_position("right", 500, 1080, 1920).unwrap().1,
+            960
+        );
+        assert_eq!(
+            warp_entry_position("bottom", 500, 1920, 1080).unwrap().0,
+            960
+        );
+    }
+
+    #[test]
+    fn relative_fallback_moves_toward_opposite_edge() {
+        assert_eq!(relative_warp_slam("right"), Some((-32_767, 0)));
+        assert_eq!(relative_warp_slam("left"), Some((32_767, 0)));
+        assert_eq!(relative_warp_slam("top"), Some((0, 32_767)));
+        assert_eq!(relative_warp_slam("bottom"), Some((0, -32_767)));
+    }
+
+    #[test]
+    fn degenerate_extents_do_not_panic() {
+        assert!(warp("right", 0, 1, 1).is_some());
+        assert!(warp("top", 1000, 4, 4).is_some());
+    }
+
+    #[test]
+    fn along_stays_inside_selected_edge() {
+        let (_, y) = warp("right", 5000, 1920, 1080).unwrap();
+        assert!(y > 32_000);
+        let (x, _) = warp("bottom", 5000, 1920, 1080).unwrap();
+        assert!(x > 32_000);
+    }
+}
+
+#[cfg(test)]
+mod inbound_input_tests {
+    use super::inbound_input_allowed;
+    use limina_proto::InputEvent;
+
+    fn event(kind: u16) -> InputEvent {
+        InputEvent {
+            kind,
+            code: 0,
+            value: 0,
+        }
+    }
+
+    #[test]
+    fn peer_events_cannot_address_the_warp_device() {
+        assert!(inbound_input_allowed(&[event(0), event(1), event(2)]));
+        assert!(!inbound_input_allowed(&[event(3)]));
+        assert!(!inbound_input_allowed(&[event(1), event(3)]));
+    }
+}
