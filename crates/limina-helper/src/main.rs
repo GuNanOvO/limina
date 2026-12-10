@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod auth;
+
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -11,10 +13,12 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use limina_helper::{Request, WireMessage};
 use limina_input::{Capture, Injector, LocalMonitor, PreparedCapture, discover};
-use limina_proto::InputEvent;
+use limina_proto::{InputBatch, InputEvent};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
+
+use crate::auth::accept_client;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -92,103 +96,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-async fn accept_client(listener: &UnixListener, args: &Args) -> io::Result<()> {
-    let (stream, _) = listener.accept().await?;
-    if let Ok(cred) = stream.peer_cred() {
-        if let Some(user) = args.require_user.as_deref() {
-            let expected = uid_for_name(user);
-            if expected != Some(cred.uid()) {
-                tracing::warn!(uid = cred.uid(), user, "helper client uid rejected");
-                return Ok(());
-            }
-        }
-        if let Some(expected) = args.require_exe.as_deref() {
-            let Some(pid) = cred.pid() else {
-                tracing::warn!("helper client has no pid");
-                return Ok(());
-            };
-            if !executable_allowed(expected, pid as u32) {
-                tracing::warn!(uid = cred.uid(), pid, "helper client executable rejected");
-                return Ok(());
-            }
-        }
-        if let Some(unit) = args.require_unit.as_deref() {
-            let Some(pid) = cred.pid() else {
-                tracing::warn!("helper client has no pid");
-                return Ok(());
-            };
-            if !cgroup_allowed(unit, pid as u32) {
-                tracing::warn!(uid = cred.uid(), pid, unit, "helper client cgroup rejected");
-                return Ok(());
-            }
-        }
-        tracing::info!(uid = cred.uid(), "helper client connected");
-    } else if args.require_exe.is_some() || args.require_unit.is_some() {
-        tracing::warn!("helper client credentials unavailable");
-        return Ok(());
-    }
-    tokio::spawn(async move {
-        if let Err(err) = handle_client(stream).await {
-            tracing::warn!(%err, "helper client failed");
-        }
-    });
-    Ok(())
-}
-
-fn executable_allowed(expected: &std::path::Path, pid: u32) -> bool {
-    let proc_path = std::path::PathBuf::from(format!("/proc/{pid}/exe"));
-    let actual = match fs::canonicalize(&proc_path) {
-        Ok(path) => path,
-        Err(err) => match fs::read_link(&proc_path) {
-            Ok(path) => {
-                tracing::debug!(path = %path.display(), "helper client exe resolved by readlink");
-                path
-            }
-            Err(_) => {
-                tracing::warn!(path = %proc_path.display(), %err, "helper client exe unavailable");
-                return false;
-            }
-        },
-    };
-    let Ok(expected) = fs::canonicalize(expected) else {
-        tracing::warn!(expected = %expected.display(), "helper expected exe unavailable");
-        return false;
-    };
-    if actual != expected {
-        tracing::warn!(actual = %actual.display(), expected = %expected.display(), "helper client exe mismatch");
-        return false;
-    }
-    true
-}
-
-fn cgroup_allowed(unit: &str, pid: u32) -> bool {
-    let Ok(cgroup) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
-        return false;
-    };
-    cgroup.lines().any(|line| {
-        let path = line.split_once("::").map(|(_, path)| path).unwrap_or(line);
-        if unit.starts_with('/') {
-            path == unit
-        } else {
-            path.rsplit('/')
-                .next()
-                .map(|name| name == unit || name.starts_with(&format!("{unit}/")))
-                .unwrap_or(false)
-        }
-    })
-}
-
-fn uid_for_name(name: &str) -> Option<u32> {
-    let passwd = fs::read_to_string("/etc/passwd").ok()?;
-    passwd.lines().find_map(|line| {
-        let mut fields = line.split(':');
-        let entry = fields.next()?;
-        fields.next()?;
-        let uid = fields.next()?.parse().ok()?;
-        (entry == name).then_some(uid)
-    })
-}
-
 fn gid_for_name(name: &str) -> Option<u32> {
     let groups = fs::read_to_string("/etc/group").ok()?;
     groups.lines().find_map(|line| {
@@ -210,6 +117,469 @@ fn start_prewarm(tx: &mpsc::Sender<(Option<PreparedCapture>, bool)>) {
         };
         let _ = tx.blocking_send(result);
     });
+}
+
+struct ClientState {
+    injector: Option<Injector>,
+    prepared: Option<PreparedCapture>,
+    capture: Option<Capture>,
+    no_input_until: Option<Instant>,
+    prewarm_tx: mpsc::Sender<(Option<PreparedCapture>, bool)>,
+    prewarm_pending: bool,
+    pending_grab: Option<mpsc::Sender<WireMessage>>,
+    capture_events: Option<mpsc::Receiver<InputEvent>>,
+    monitor: Option<LocalMonitor>,
+    local_activity: Option<mpsc::Receiver<()>>,
+    monitor_requested: bool,
+}
+
+async fn handle_ping(out: &mpsc::Sender<WireMessage>) {
+    reply(out, true, "limina-helper").await;
+}
+
+async fn handle_warmup(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) {
+    if state.injector.is_none() {
+        match Injector::new() {
+            Ok(new_injector) => state.injector = Some(new_injector),
+            Err(err) => {
+                reply(out, false, format!("uinput failed: {err}")).await;
+                return;
+            }
+        }
+    }
+    if state.prepared.is_none() {
+        if let Ok(devices) = discover() {
+            if devices.is_empty() {
+                state.no_input_until = Some(Instant::now() + Duration::from_secs(5));
+            } else {
+                state.no_input_until = None;
+                state.prepared = Capture::prepare(&devices).ok();
+            }
+        }
+    }
+    reply(out, true, "warm").await;
+}
+
+async fn handle_prepare(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) {
+    if let Some(capture) = state.capture.as_ref() {
+        reply(
+            out,
+            true,
+            if capture.is_paused() {
+                "already prepared"
+            } else {
+                "already grabbing"
+            },
+        )
+        .await;
+        return;
+    }
+    if state.prepared.is_some() {
+        reply(out, true, "already prepared").await;
+        return;
+    }
+    if state.prewarm_pending {
+        reply(out, false, "capture prewarm in progress").await;
+        return;
+    }
+    if state
+        .no_input_until
+        .is_some_and(|until| Instant::now() < until)
+    {
+        reply(out, false, "no keyboard or pointer found").await;
+        return;
+    }
+    state.prewarm_pending = true;
+    start_prewarm(&state.prewarm_tx);
+    reply(out, true, "capture prewarm started").await;
+}
+
+async fn handle_grab(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) {
+    if let Some(capture) = state.capture.as_mut() {
+        if capture.is_paused() {
+            match capture.resume().await {
+                Ok(()) => {
+                    // The event receiver was taken when this
+                    // capture was first created; resume
+                    // keeps using the same channel.
+                    reply(out, true, "grabbed").await;
+                }
+                Err(err) => {
+                    reply(out, false, format!("grab failed: {err}")).await;
+                }
+            }
+        } else {
+            reply(out, true, "already grabbing").await;
+        }
+        return;
+    }
+    if state.capture.is_none() && state.prepared.is_none() {
+        if state.pending_grab.is_some() {
+            reply(out, false, "grab already pending").await;
+            return;
+        }
+        if state.prewarm_pending {
+            state.pending_grab = Some(out.clone());
+            return;
+        }
+        if state
+            .no_input_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            reply(out, false, "no keyboard or pointer found").await;
+            return;
+        }
+        // Keep this request's reply channel open. The
+        // prewarm completion below starts the grab and
+        // replies immediately instead of making liminad
+        // poll every 250ms.
+        state.prewarm_pending = true;
+        state.pending_grab = Some(out.clone());
+        start_prewarm(&state.prewarm_tx);
+        return;
+    }
+    let prepared_capture = state.prepared.take();
+    let result = if let Some(prepared_capture) = prepared_capture {
+        match Capture::start_prepared(prepared_capture).await {
+            Ok(capture) => Ok(capture),
+            Err(err) => {
+                tracing::warn!(%err, "prepared capture failed; re-discovering");
+                match discover() {
+                    Ok(devices) if devices.is_empty() => {
+                        state.no_input_until = Some(Instant::now() + Duration::from_secs(5));
+                        reply(out, false, "no keyboard or pointer found").await;
+                        return;
+                    }
+                    Ok(devices) => Capture::start(&devices).await,
+                    Err(err) => {
+                        reply(out, false, format!("discover failed: {err}")).await;
+                        return;
+                    }
+                }
+            }
+        }
+    } else {
+        match discover() {
+            Ok(devices) if devices.is_empty() => {
+                state.no_input_until = Some(Instant::now() + Duration::from_secs(5));
+                reply(out, false, "no keyboard or pointer found").await;
+                return;
+            }
+            Ok(devices) => Capture::start(&devices).await,
+            Err(err) => {
+                reply(out, false, format!("discover failed: {err}")).await;
+                return;
+            }
+        }
+    };
+    match result {
+        Ok(mut new_capture) => {
+            state.no_input_until = None;
+            state.capture_events = new_capture.take_events();
+            state.capture = Some(new_capture);
+            reply(out, true, "grabbed").await;
+        }
+        Err(err) => {
+            reply(out, false, format!("grab failed: {err}")).await;
+        }
+    }
+}
+
+async fn handle_release(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) {
+    if let Some(capture) = state.capture.as_mut() {
+        let _ = capture.pause().await;
+    }
+    if let Some(events) = state.capture_events.as_mut() {
+        while events.try_recv().is_ok() {}
+    }
+    reply(out, true, "released").await;
+    if state.capture.is_none()
+        && !state.prewarm_pending
+        && state.prepared.is_none()
+        && !state
+            .no_input_until
+            .is_some_and(|until| Instant::now() < until)
+    {
+        state.prewarm_pending = true;
+        start_prewarm(&state.prewarm_tx);
+    }
+}
+
+async fn handle_monitor_local(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) {
+    if let Some(mut old) = state.monitor.take() {
+        old.stop();
+    }
+    state.local_activity = None;
+    state.monitor_requested = true;
+    match discover() {
+        Ok(devices) if devices.is_empty() => {
+            reply(out, false, "no local devices").await;
+        }
+        Ok(devices) => match LocalMonitor::start(&devices).await {
+            Ok(mut new_monitor) => {
+                state.local_activity = new_monitor.take_activity();
+                state.monitor = Some(new_monitor);
+                reply(out, true, "monitoring local input").await;
+            }
+            Err(err) => {
+                reply(out, false, format!("monitor failed: {err}")).await;
+            }
+        },
+        Err(err) => {
+            reply(out, false, format!("discover failed: {err}")).await;
+        }
+    }
+}
+
+async fn handle_monitor_stop(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) {
+    state.monitor_requested = false;
+    if let Some(mut old) = state.monitor.take() {
+        old.stop();
+    }
+    state.local_activity = None;
+    reply(out, true, "monitor stopped").await;
+}
+
+async fn handle_apply(
+    state: &mut ClientState,
+    out: &mpsc::Sender<WireMessage>,
+    batch: &InputBatch,
+) {
+    let has_absolute = batch.events.iter().any(|event| event.kind == 3);
+    if state.injector.is_none() {
+        match Injector::new() {
+            Ok(new_injector) => state.injector = Some(new_injector),
+            Err(err) => {
+                if !has_absolute {
+                    reply(out, false, format!("uinput failed: {err}")).await;
+                    return;
+                }
+            }
+        }
+    }
+    let result = state
+        .injector
+        .as_mut()
+        .map(|injector| injector.apply(&batch.events));
+    match result {
+        Some(Ok(())) => {
+            if has_absolute {
+                // The compositor may accept the ABS
+                // device but ignore its events. Try the
+                // X11 warp as well; on Wayland it is a
+                // no-op, on X11 it is the fallback.
+                if let Err(err) = x11_warp_absolute(&batch.events) {
+                    tracing::debug!(%err, "X11 absolute warp fallback was a no-op");
+                }
+            }
+            reply(out, true, "applied").await
+        }
+        _ if has_absolute => match x11_warp_absolute(&batch.events) {
+            Ok(()) => reply(out, true, "applied via X11").await,
+            Err(err) => reply(out, false, format!("absolute warp failed: {err}")).await,
+        },
+        Some(Err(err)) => reply(out, false, format!("apply failed: {err}")).await,
+        None => reply(out, false, "uinput unavailable").await,
+    }
+}
+
+async fn handle_apply_fast(state: &mut ClientState, batch: &InputBatch) {
+    if state.injector.is_none() {
+        match Injector::new() {
+            Ok(new_injector) => state.injector = Some(new_injector),
+            Err(err) => {
+                tracing::warn!(%err, "uinput initialization failed");
+                return;
+            }
+        }
+    }
+    if let Err(err) = state
+        .injector
+        .as_mut()
+        .expect("injector initialized")
+        .apply(&batch.events)
+    {
+        tracing::warn!(%err, "fast input apply failed");
+    }
+}
+
+async fn handle_shutdown(out: &mpsc::Sender<WireMessage>) {
+    reply(out, true, "shutting down").await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    std::process::exit(0);
+}
+
+async fn handle_release_all(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) {
+    let result = match state.injector.as_mut() {
+        Some(injector) => injector.release_all(),
+        None => Ok(()),
+    };
+    match result {
+        Ok(()) => reply(out, true, "released all").await,
+        Err(err) => {
+            reply(out, false, format!("release failed: {err}")).await;
+        }
+    }
+}
+
+async fn handle_prewarm_complete(
+    state: &mut ClientState,
+    prepared_new: Option<(Option<PreparedCapture>, bool)>,
+) {
+    state.prewarm_pending = false;
+    let Some((candidate, empty)) = prepared_new else {
+        return;
+    };
+    if empty {
+        state.no_input_until = Some(Instant::now() + Duration::from_secs(5));
+        if let Some(tx) = state.pending_grab.take() {
+            reply(&tx, false, "no keyboard or pointer found").await;
+        }
+    } else if let Some(candidate) = candidate {
+        state.no_input_until = None;
+        if let Some(tx) = state.pending_grab.take() {
+            if state.capture.is_none() {
+                match Capture::start_prepared(candidate).await {
+                    Ok(mut new_capture) => {
+                        state.capture_events = new_capture.take_events();
+                        state.capture = Some(new_capture);
+                        reply(&tx, true, "grabbed").await;
+                    }
+                    Err(err) => {
+                        reply(&tx, false, format!("grab failed: {err}")).await;
+                    }
+                }
+            } else {
+                reply(&tx, false, "already capturing").await;
+            }
+        } else if state.prepared.is_none() && state.capture.is_none() {
+            state.prepared = Some(candidate);
+        }
+    } else if let Some(tx) = state.pending_grab.take() {
+        reply(&tx, false, "capture prewarm failed").await;
+    }
+}
+
+async fn handle_capture_event(
+    state: &mut ClientState,
+    out: &mpsc::Sender<WireMessage>,
+    event: Option<InputEvent>,
+) -> bool {
+    match event {
+        Some(event) => {
+            let mut events = Vec::with_capacity(32);
+            events.push(event);
+            while events.len() < 64 {
+                match state
+                    .capture_events
+                    .as_mut()
+                    .and_then(|rx| rx.try_recv().ok())
+                {
+                    Some(event) => events.push(event),
+                    None => break,
+                }
+            }
+            if tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                out.send(WireMessage::Events { events }),
+            )
+            .await
+            .is_err()
+            {
+                return false;
+            }
+        }
+        None => {
+            tracing::warn!("capture ended; closing helper client");
+            return false;
+        }
+    }
+    true
+}
+
+async fn handle_monitor_tick(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) -> bool {
+    let devices = match discover() {
+        Ok(devices) => devices,
+        Err(err) => {
+            tracing::warn!(%err, "local monitor rediscovery failed");
+            Vec::new()
+        }
+    };
+    if devices.is_empty() {
+        if state.monitor.is_some()
+            && tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                out.send(WireMessage::MonitorLost),
+            )
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        if let Some(mut old) = state.monitor.take() {
+            old.stop();
+        }
+        state.local_activity = None;
+    } else {
+        match LocalMonitor::start(&devices).await {
+            Ok(mut new_monitor) => {
+                if let Some(mut old) = state.monitor.take() {
+                    old.stop();
+                }
+                state.local_activity = new_monitor.take_activity();
+                state.monitor = Some(new_monitor);
+            }
+            Err(err) => {
+                tracing::warn!(%err, "local monitor refresh failed");
+                if state.monitor.is_none()
+                    && tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        out.send(WireMessage::MonitorLost),
+                    )
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+async fn handle_local_activity(
+    state: &mut ClientState,
+    out: &mpsc::Sender<WireMessage>,
+    activity: Option<()>,
+) -> bool {
+    match activity {
+        Some(()) => {
+            if tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                out.send(WireMessage::LocalActivity),
+            )
+            .await
+            .is_err()
+            {
+                return false;
+            }
+        }
+        None => {
+            state.local_activity = None;
+            state.monitor = None;
+            if state.monitor_requested
+                && tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    out.send(WireMessage::MonitorLost),
+                )
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 async fn handle_client(stream: UnixStream) -> io::Result<()> {
@@ -258,19 +628,22 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
         }
     });
 
-    let mut injector: Option<Injector> = None;
-    let mut prepared: Option<PreparedCapture> = None;
-    let mut capture: Option<Capture> = None;
-    // Input-less targets would otherwise rescan every /dev/input/event* on
-    // every Approach (up to 10 Hz), blocking injection and warp.
-    let mut no_input_until: Option<Instant> = None;
     let (prewarm_tx, mut prewarm_rx) = mpsc::channel::<(Option<PreparedCapture>, bool)>(1);
-    let mut prewarm_pending = false;
-    let mut pending_grab: Option<mpsc::Sender<WireMessage>> = None;
-    let mut capture_events: Option<mpsc::Receiver<InputEvent>> = None;
-    let mut monitor: Option<LocalMonitor> = None;
-    let mut local_activity: Option<mpsc::Receiver<()>> = None;
-    let mut monitor_requested = false;
+    let mut state = ClientState {
+        injector: None,
+        prepared: None,
+        capture: None,
+        // Input-less targets would otherwise rescan every /dev/input/event*
+        // on every Approach (up to 10 Hz), blocking injection and warp.
+        no_input_until: None,
+        prewarm_tx,
+        prewarm_pending: false,
+        pending_grab: None,
+        capture_events: None,
+        monitor: None,
+        local_activity: None,
+        monitor_requested: false,
+    };
     let mut monitor_tick = tokio::time::interval(std::time::Duration::from_secs(5));
     monitor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut watchdog_tick = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -282,449 +655,60 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
             request = requests.recv() => {
                 let Some(request) = request else { break; };
                 match request {
-                    Request::Ping => {
-                        reply(&out_tx, true, "limina-helper").await;
-                    }
-                    Request::Warmup => {
-                        if injector.is_none() {
-                            match Injector::new() {
-                                Ok(new_injector) => injector = Some(new_injector),
-                                Err(err) => {
-                                    reply(&out_tx, false, format!("uinput failed: {err}")).await;
-                                    continue;
-                                }
-                            }
-                        }
-                        if prepared.is_none() {
-                            if let Ok(devices) = discover() {
-                                if devices.is_empty() {
-                                    no_input_until =
-                                        Some(Instant::now() + Duration::from_secs(5));
-                                } else {
-                                    no_input_until = None;
-                                    prepared = Capture::prepare(&devices).ok();
-                                }
-                            }
-                        }
-                        reply(&out_tx, true, "warm").await;
-                    }
-                    Request::Prepare => {
-                        if let Some(capture) = capture.as_ref() {
-                            reply(
-                                &out_tx,
-                                true,
-                                if capture.is_paused() {
-                                    "already prepared"
-                                } else {
-                                    "already grabbing"
-                                },
-                            )
-                            .await;
-                            continue;
-                        }
-                        if prepared.is_some() {
-                            reply(&out_tx, true, "already prepared").await;
-                            continue;
-                        }
-                        if prewarm_pending {
-                            reply(&out_tx, false, "capture prewarm in progress").await;
-                            continue;
-                        }
-                        if no_input_until.is_some_and(|until| Instant::now() < until) {
-                            reply(&out_tx, false, "no keyboard or pointer found").await;
-                            continue;
-                        }
-                        prewarm_pending = true;
-                        start_prewarm(&prewarm_tx);
-                        reply(&out_tx, true, "capture prewarm started").await;
-                    }
-                    Request::Grab => {
-                        if let Some(capture) = capture.as_mut() {
-                            if capture.is_paused() {
-                                match capture.resume().await {
-                                    Ok(()) => {
-                                        // The event receiver was taken when this
-                                        // capture was first created; resume
-                                        // keeps using the same channel.
-                                        reply(&out_tx, true, "grabbed").await;
-                                    }
-                                    Err(err) => {
-                                        reply(&out_tx, false, format!("grab failed: {err}"))
-                                            .await;
-                                    }
-                                }
-                            } else {
-                                reply(&out_tx, true, "already grabbing").await;
-                            }
-                            continue;
-                        }
-                        if capture.is_none() && prepared.is_none() {
-                            if pending_grab.is_some() {
-                                reply(&out_tx, false, "grab already pending").await;
-                                continue;
-                            }
-                            if prewarm_pending {
-                                pending_grab = Some(out_tx.clone());
-                                continue;
-                            }
-                            if no_input_until.is_some_and(|until| Instant::now() < until) {
-                                reply(&out_tx, false, "no keyboard or pointer found").await;
-                                continue;
-                            }
-                            // Keep this request's reply channel open. The
-                            // prewarm completion below starts the grab and
-                            // replies immediately instead of making liminad
-                            // poll every 250ms.
-                            prewarm_pending = true;
-                            pending_grab = Some(out_tx.clone());
-                            start_prewarm(&prewarm_tx);
-                            continue;
-                        }
-                        let prepared_capture = prepared.take();
-                        let result = if let Some(prepared_capture) = prepared_capture {
-                            match Capture::start_prepared(prepared_capture).await {
-                                Ok(capture) => Ok(capture),
-                                Err(err) => {
-                                    tracing::warn!(%err, "prepared capture failed; re-discovering");
-                                    match discover() {
-                                        Ok(devices) if devices.is_empty() => {
-                                            no_input_until =
-                                                Some(Instant::now() + Duration::from_secs(5));
-                                            reply(&out_tx, false, "no keyboard or pointer found")
-                                                .await;
-                                            continue;
-                                        }
-                                        Ok(devices) => Capture::start(&devices).await,
-                                        Err(err) => {
-                                            reply(
-                                                &out_tx,
-                                                false,
-                                                format!("discover failed: {err}"),
-                                            )
-                                            .await;
-                                            continue;
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            match discover() {
-                                Ok(devices) if devices.is_empty() => {
-                                    no_input_until =
-                                        Some(Instant::now() + Duration::from_secs(5));
-                                    reply(&out_tx, false, "no keyboard or pointer found").await;
-                                    continue;
-                                }
-                                Ok(devices) => Capture::start(&devices).await,
-                                Err(err) => {
-                                    reply(&out_tx, false, format!("discover failed: {err}")).await;
-                                    continue;
-                                }
-                            }
-                        };
-                        match result {
-                            Ok(mut new_capture) => {
-                                no_input_until = None;
-                                capture_events = new_capture.take_events();
-                                capture = Some(new_capture);
-                                reply(&out_tx, true, "grabbed").await;
-                            }
-                            Err(err) => {
-                                reply(&out_tx, false, format!("grab failed: {err}")).await;
-                            }
-                        }
-                    }
-                    Request::Release => {
-                        if let Some(capture) = capture.as_mut() {
-                            let _ = capture.pause().await;
-                        }
-                        if let Some(events) = capture_events.as_mut() {
-                            while events.try_recv().is_ok() {}
-                        }
-                        reply(&out_tx, true, "released").await;
-                        if capture.is_none()
-                            && !prewarm_pending
-                            && prepared.is_none()
-                            && !no_input_until.is_some_and(|until| Instant::now() < until)
-                        {
-                            prewarm_pending = true;
-                            start_prewarm(&prewarm_tx);
-                        }
-                    }
-                    Request::MonitorLocal => {
-                        if let Some(mut old) = monitor.take() {
-                            old.stop();
-                        }
-                        local_activity = None;
-                        monitor_requested = true;
-                        match discover() {
-                            Ok(devices) if devices.is_empty() => {
-                                reply(&out_tx, false, "no local devices").await;
-                            }
-                            Ok(devices) => match LocalMonitor::start(&devices).await {
-                                Ok(mut new_monitor) => {
-                                    local_activity = new_monitor.take_activity();
-                                    monitor = Some(new_monitor);
-                                    reply(&out_tx, true, "monitoring local input").await;
-                                }
-                                Err(err) => {
-                                    reply(&out_tx, false, format!("monitor failed: {err}")).await;
-                                }
-                            },
-                            Err(err) => {
-                                reply(&out_tx, false, format!("discover failed: {err}")).await;
-                            }
-                        }
-                    }
-                    Request::MonitorStop => {
-                        monitor_requested = false;
-                        if let Some(mut old) = monitor.take() {
-                            old.stop();
-                        }
-                        local_activity = None;
-                        reply(&out_tx, true, "monitor stopped").await;
-                    }
-                    Request::Apply { batch } => {
-                        let has_absolute = batch.events.iter().any(|event| event.kind == 3);
-                        if injector.is_none() {
-                            match Injector::new() {
-                                Ok(new_injector) => injector = Some(new_injector),
-                                Err(err) => {
-                                    if !has_absolute {
-                                        reply(&out_tx, false, format!("uinput failed: {err}"))
-                                            .await;
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                        let result = injector
-                            .as_mut()
-                            .map(|injector| injector.apply(&batch.events));
-                        match result {
-                            Some(Ok(())) => {
-                                if has_absolute {
-                                    // The compositor may accept the ABS
-                                    // device but ignore its events. Try the
-                                    // X11 warp as well; on Wayland it is a
-                                    // no-op, on X11 it is the fallback.
-                                    if let Err(err) = x11_warp_absolute(&batch.events) {
-                                        tracing::debug!(%err, "X11 absolute warp fallback was a no-op");
-                                    }
-                                }
-                                reply(&out_tx, true, "applied").await
-                            }
-                            _ if has_absolute => match x11_warp_absolute(&batch.events) {
-                                Ok(()) => reply(&out_tx, true, "applied via X11").await,
-                                Err(err) => {
-                                    reply(&out_tx, false, format!("absolute warp failed: {err}"))
-                                        .await
-                                }
-                            },
-                            Some(Err(err)) => {
-                                reply(&out_tx, false, format!("apply failed: {err}")).await
-                            }
-                            None => reply(&out_tx, false, "uinput unavailable").await,
-                        }
-                    }
-                    Request::ApplyFast { batch } => {
-                        if injector.is_none() {
-                            match Injector::new() {
-                                Ok(new_injector) => injector = Some(new_injector),
-                                Err(err) => {
-                                    tracing::warn!(%err, "uinput initialization failed");
-                                    continue;
-                                }
-                            }
-                        }
-                        if let Err(err) = injector
-                            .as_mut()
-                            .expect("injector initialized")
-                            .apply(&batch.events)
-                        {
-                            tracing::warn!(%err, "fast input apply failed");
-                        }
-                    }
-                    Request::Shutdown => {
-                        reply(&out_tx, true, "shutting down").await;
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                        std::process::exit(0);
-                    }
-                    Request::ReleaseAll => {
-                        let result = match injector.as_mut() {
-                            Some(injector) => injector.release_all(),
-                            None => Ok(()),
-                        };
-                        match result {
-                            Ok(()) => reply(&out_tx, true, "released all").await,
-                            Err(err) => {
-                                reply(&out_tx, false, format!("release failed: {err}")).await;
-                            }
-                        }
-                    }
+                    Request::Ping => handle_ping(&out_tx).await,
+                    Request::Warmup => handle_warmup(&mut state, &out_tx).await,
+                    Request::Prepare => handle_prepare(&mut state, &out_tx).await,
+                    Request::Grab => handle_grab(&mut state, &out_tx).await,
+                    Request::Release => handle_release(&mut state, &out_tx).await,
+                    Request::MonitorLocal => handle_monitor_local(&mut state, &out_tx).await,
+                    Request::MonitorStop => handle_monitor_stop(&mut state, &out_tx).await,
+                    Request::Apply { batch } => handle_apply(&mut state, &out_tx, &batch).await,
+                    Request::ApplyFast { batch } => handle_apply_fast(&mut state, &batch).await,
+                    Request::Shutdown => handle_shutdown(&out_tx).await,
+                    Request::ReleaseAll => handle_release_all(&mut state, &out_tx).await,
                 }
             }
             prepared_new = prewarm_rx.recv() => {
-                prewarm_pending = false;
-                if let Some((candidate, empty)) = prepared_new {
-                    if empty {
-                        no_input_until =
-                            Some(Instant::now() + Duration::from_secs(5));
-                        if let Some(tx) = pending_grab.take() {
-                            reply(&tx, false, "no keyboard or pointer found").await;
-                        }
-                    } else if let Some(candidate) = candidate {
-                        no_input_until = None;
-                        if let Some(tx) = pending_grab.take() {
-                            if capture.is_none() {
-                                match Capture::start_prepared(candidate).await {
-                                    Ok(mut new_capture) => {
-                                        capture_events = new_capture.take_events();
-                                        capture = Some(new_capture);
-                                        reply(&tx, true, "grabbed").await;
-                                    }
-                                    Err(err) => {
-                                        reply(&tx, false, format!("grab failed: {err}")).await;
-                                    }
-                                }
-                            } else {
-                                reply(&tx, false, "already capturing").await;
-                            }
-                        } else if prepared.is_none() && capture.is_none() {
-                            prepared = Some(candidate);
-                        }
-                    } else if let Some(tx) = pending_grab.take() {
-                        reply(&tx, false, "capture prewarm failed").await;
-                    }
-                }
+                handle_prewarm_complete(&mut state, prepared_new).await;
             }
             event = async {
-                match capture_events.as_mut() {
+                match state.capture_events.as_mut() {
                     Some(events) => events.recv().await,
                     None => std::future::pending::<Option<InputEvent>>().await,
                 }
             } => {
-                match event {
-                    Some(event) => {
-                        let mut events = Vec::with_capacity(32);
-                        events.push(event);
-                        while events.len() < 64 {
-                            match capture_events.as_mut().and_then(|rx| rx.try_recv().ok()) {
-                                Some(event) => events.push(event),
-                                None => break,
-                            }
-                        }
-                        if tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
-                            out_tx.send(WireMessage::Events { events }),
-                        )
-                        .await
-                        .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    None => {
-                        tracing::warn!("capture ended; closing helper client");
-                        break;
-                    }
+                if !handle_capture_event(&mut state, &out_tx, event).await {
+                    break;
                 }
             }
             _ = watchdog_tick.tick() => {
                 let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
             }
-            _ = monitor_tick.tick(), if monitor_requested => {
-                let devices = match discover() {
-                    Ok(devices) => devices,
-                    Err(err) => {
-                        tracing::warn!(%err, "local monitor rediscovery failed");
-                        Vec::new()
-                    }
-                };
-                if devices.is_empty() {
-                    if monitor.is_some()
-                        && tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
-                            out_tx.send(WireMessage::MonitorLost),
-                        )
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    if let Some(mut old) = monitor.take() {
-                        old.stop();
-                    }
-                    local_activity = None;
-                } else {
-                    match LocalMonitor::start(&devices).await {
-                        Ok(mut new_monitor) => {
-                            if let Some(mut old) = monitor.take() {
-                                old.stop();
-                            }
-                            local_activity = new_monitor.take_activity();
-                            monitor = Some(new_monitor);
-                        }
-                        Err(err) => {
-                            tracing::warn!(%err, "local monitor refresh failed");
-                            if monitor.is_none()
-                                && tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
-                            out_tx.send(WireMessage::MonitorLost),
-                        )
-                        .await
-                        .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
+            _ = monitor_tick.tick(), if state.monitor_requested => {
+                if !handle_monitor_tick(&mut state, &out_tx).await {
+                    break;
                 }
             }
             activity = async {
-                match local_activity.as_mut() {
+                match state.local_activity.as_mut() {
                     Some(activity) => activity.recv().await,
                     None => std::future::pending::<Option<()>>().await,
                 }
             } => {
-                match activity {
-                    Some(()) => {
-                        if tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
-                            out_tx.send(WireMessage::LocalActivity),
-                        )
-                        .await
-                        .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    None => {
-                        local_activity = None;
-                        monitor = None;
-                        if monitor_requested
-                            && tokio::time::timeout(
-                            std::time::Duration::from_secs(2),
-                            out_tx.send(WireMessage::MonitorLost),
-                        )
-                        .await
-                        .is_err()
-                        {
-                            break;
-                        }
-                    }
+                if !handle_local_activity(&mut state, &out_tx, activity).await {
+                    break;
                 }
             }
         }
     }
 
-    if let Some(mut capture) = capture {
+    if let Some(mut capture) = state.capture.take() {
         capture.stop_and_drain().await;
     }
-    if let Some(mut monitor) = monitor {
+    if let Some(mut monitor) = state.monitor.take() {
         monitor.stop();
     }
-    if let Some(injector) = injector.as_mut() {
+    if let Some(injector) = state.injector.as_mut() {
         if let Err(err) = injector.release_all() {
             tracing::warn!(%err, "helper cleanup could not release keys");
         }
