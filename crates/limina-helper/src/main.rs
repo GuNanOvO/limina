@@ -1,13 +1,17 @@
 //! Privileged input helper: the only process with evdev/uinput access.
+//! `unsafe` is denied except for the single raw-descriptor adoption required
+//! by systemd socket activation.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod auth;
 
 use std::fs;
 use std::io;
+use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -18,7 +22,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
-use crate::auth::accept_client;
+use crate::auth::{ClientSlot, accept_client};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -45,22 +49,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_max_level(tracing::Level::INFO)
         .init();
     let args = Args::parse();
-    if let Some(parent) = args.socket.parent() {
-        fs::create_dir_all(parent)?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o755))?;
-    }
-    let _ = fs::remove_file(&args.socket);
-    let listener = UnixListener::bind(&args.socket)?;
-    fs::set_permissions(&args.socket, fs::Permissions::from_mode(0o660))?;
-    if let Some(group) = args.socket_group.as_deref() {
-        match gid_for_name(group) {
-            Some(gid) => {
-                std::os::unix::fs::chown(&args.socket, None, Some(gid))?;
+    let listener = match activated_listener_fd() {
+        Some(fd) => {
+            if args.socket_group.is_some() {
+                tracing::warn!("--socket-group is ignored for a socket-activated listener");
             }
-            None => tracing::warn!(group, "socket group not found"),
+            let listener = inherited_unix_listener(fd)?;
+            tracing::info!(fd, "limina-helper listening on socket-activated fd");
+            listener
         }
-    }
-    tracing::info!(socket = %args.socket.display(), "limina-helper listening");
+        None => {
+            let listener = bind_manual_socket(&args)?;
+            tracing::info!(socket = %args.socket.display(), "limina-helper listening");
+            listener
+        }
+    };
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
     #[cfg(unix)]
     tokio::spawn(async {
@@ -80,6 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(0);
     });
 
+    let client_slot = Arc::new(ClientSlot::new());
     let mut watchdog_tick = tokio::time::interval(std::time::Duration::from_secs(5));
     watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -87,13 +91,84 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = watchdog_tick.tick() => {
                 let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
             }
-            accepted = accept_client(&listener, &args) => {
+            accepted = accept_client(&listener, &args, &client_slot) => {
                 if let Err(err) = accepted {
                     tracing::warn!(%err, "helper accept failed");
                 }
             }
         }
     }
+}
+
+const SD_LISTEN_FDS_START: RawFd = 3;
+
+fn socket_activation_fd(
+    listen_pid: Option<&str>,
+    listen_fds: Option<&str>,
+    self_pid: u32,
+) -> Option<RawFd> {
+    let pid = listen_pid?.trim().parse::<u32>().ok()?;
+    if pid != self_pid {
+        return None;
+    }
+    let fds = listen_fds?.trim().parse::<u32>().ok()?;
+    (fds >= 1).then_some(SD_LISTEN_FDS_START)
+}
+
+fn activated_listener_fd() -> Option<RawFd> {
+    let listen_pid = std::env::var("LISTEN_PID").ok();
+    let listen_fds = std::env::var("LISTEN_FDS").ok();
+    socket_activation_fd(
+        listen_pid.as_deref(),
+        listen_fds.as_deref(),
+        std::process::id(),
+    )
+}
+
+#[allow(unsafe_code)]
+fn inherited_unix_listener(fd: RawFd) -> io::Result<UnixListener> {
+    let metadata = fs::metadata(format!("/proc/self/fd/{fd}"))?;
+    if !std::os::unix::fs::FileTypeExt::is_socket(&metadata.file_type()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("inherited fd {fd} is not a socket"),
+        ));
+    }
+    // SAFETY: socket activation guarantees fd is an open Unix socket passed to
+    // this process at exec time; the /proc check above confirms the descriptor
+    // is open and refers to a socket. No other owner exists, the process never
+    // touches the raw descriptor again, and `from_raw_fd` is called exactly
+    // once, after which the `UnixListener` owns and closes it.
+    let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) };
+    listener.set_nonblocking(true)?;
+    UnixListener::from_std(listener)
+}
+
+fn bind_manual_socket(args: &Args) -> io::Result<UnixListener> {
+    if let Some(parent) = args.socket.parent() {
+        fs::create_dir_all(parent)?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755))?;
+    }
+    match fs::remove_file(&args.socket) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let listener = UnixListener::bind(&args.socket)?;
+    fs::set_permissions(&args.socket, fs::Permissions::from_mode(0o660))?;
+    if let Some(group) = args.socket_group.as_deref() {
+        match gid_for_name(group) {
+            Some(gid) => {
+                // Best-effort: an unprivileged helper keeps the process group
+                // instead of failing when it may not chown to `group`.
+                if let Err(err) = std::os::unix::fs::chown(&args.socket, None, Some(gid)) {
+                    tracing::warn!(group, %err, "socket group chown failed; keeping process group");
+                }
+            }
+            None => tracing::warn!(group, "socket group not found"),
+        }
+    }
+    Ok(listener)
 }
 
 fn gid_for_name(name: &str) -> Option<u32> {
@@ -766,4 +841,43 @@ async fn reply(out: &mpsc::Sender<WireMessage>, ok: bool, message: impl Into<Str
         message: message.into(),
     };
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), out.send(message)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_activation_accepts_matching_pid() {
+        assert_eq!(
+            socket_activation_fd(Some("4242"), Some("1"), 4242),
+            Some(SD_LISTEN_FDS_START)
+        );
+        assert_eq!(
+            socket_activation_fd(Some("4242"), Some("3"), 4242),
+            Some(SD_LISTEN_FDS_START)
+        );
+    }
+
+    #[test]
+    fn socket_activation_rejects_pid_mismatch() {
+        assert_eq!(socket_activation_fd(Some("4241"), Some("1"), 4242), None);
+    }
+
+    #[test]
+    fn socket_activation_rejects_zero_or_malformed_fds() {
+        assert_eq!(socket_activation_fd(Some("4242"), Some("0"), 4242), None);
+        assert_eq!(socket_activation_fd(Some("4242"), Some("-1"), 4242), None);
+        assert_eq!(socket_activation_fd(Some("4242"), Some("many"), 4242), None);
+    }
+
+    #[test]
+    fn socket_activation_rejects_missing_environment() {
+        assert_eq!(socket_activation_fd(None, Some("1"), 4242), None);
+        assert_eq!(socket_activation_fd(Some("4242"), None, 4242), None);
+        assert_eq!(
+            socket_activation_fd(Some("not-a-pid"), Some("1"), 4242),
+            None
+        );
+    }
 }
