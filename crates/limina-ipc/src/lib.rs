@@ -339,6 +339,56 @@ pub struct PairingInfo {
 mod tests {
     use super::*;
 
+    fn sample_layout() -> LayoutAnnounce {
+        LayoutAnnounce {
+            revision: 1,
+            outputs: vec![OutputAnnounce {
+                id: 0,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+                seat: "seat0".to_owned(),
+            }],
+            edges: vec![limina_proto::LayoutEdge {
+                from_output: 0,
+                side: Side::Right,
+                to_peer: limina_proto::PeerId([9; 16]),
+                to_output: 0,
+            }],
+        }
+    }
+
+    fn sample_topology() -> TopologyAnnounce {
+        TopologyAnnounce {
+            revision: 1,
+            author: limina_proto::PeerId([1; 16]),
+            nodes: vec![limina_proto::TopologyNode {
+                peer: limina_proto::PeerId([1; 16]),
+                name: "desk".to_owned(),
+                x: 0,
+                y: 0,
+            }],
+            edges: vec![limina_proto::TopologyEdge {
+                from: limina_proto::PeerId([1; 16]),
+                side: Side::Right,
+                to: limina_proto::PeerId([2; 16]),
+            }],
+            aligned: false,
+        }
+    }
+
+    fn round_trip_json<T>(value: &T, golden: &str)
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let encoded = serde_json::to_string(value).expect("encode");
+        assert_eq!(encoded, golden, "serialized JSON drifted");
+        let decoded: T = serde_json::from_str(golden).expect("decode golden JSON");
+        assert_eq!(&decoded, value, "golden JSON decoded to another value");
+    }
+
     #[test]
     fn edge_command_round_trips_and_normalizes() {
         let command = Command::Edge {
@@ -499,5 +549,248 @@ mod tests {
         let json = serde_json::to_string(&reply).expect("encode");
         let decoded: Reply = serde_json::from_str(&json).expect("decode");
         assert_eq!(decoded, reply);
+    }
+
+    #[test]
+    fn layout_announce_json_matches_golden() {
+        round_trip_json(
+            &sample_layout(),
+            concat!(
+                r#"{"revision":1,"outputs":[{"id":0,"x":0,"y":0,"width":1920,"height":1080,"#,
+                r#""scale_milli":1000,"seat":"seat0"}],"edges":[{"from_output":0,"side":"Right","#,
+                r#""to_peer":[9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9],"to_output":0}]}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn topology_announce_json_matches_golden() {
+        round_trip_json(
+            &sample_topology(),
+            concat!(
+                r#"{"revision":1,"author":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"#,
+                r#""nodes":[{"peer":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"name":"desk","x":0,"y":0}],"#,
+                r#""edges":[{"from":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"side":"Right","#,
+                r#""to":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2]}],"aligned":false}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn command_json_matches_golden() {
+        let cases = [
+            (Command::Status, r#"{"cmd":"status"}"#),
+            (
+                Command::Edge {
+                    output: 1,
+                    side: "right".to_owned(),
+                    x: 1920,
+                    y: 540,
+                    width: 1920,
+                    height: 1080,
+                },
+                concat!(
+                    r#"{"cmd":"edge","output":1,"side":"right","x":1920,"y":540,"#,
+                    r#""width":1920,"height":1080}"#,
+                ),
+            ),
+            (
+                Command::PairStart { listen: None },
+                r#"{"cmd":"pair_start"}"#,
+            ),
+            (
+                Command::PairConnect {
+                    connect: "peer.example:7382".to_owned(),
+                    code: "12345678".to_owned(),
+                    name: None,
+                },
+                r#"{"cmd":"pair_connect","connect":"peer.example:7382","code":"12345678"}"#,
+            ),
+            (
+                Command::NetworkCreate { name: None },
+                r#"{"cmd":"network_create","name":null}"#,
+            ),
+            (
+                Command::Layout {
+                    announce: sample_layout(),
+                },
+                concat!(
+                    r#"{"cmd":"layout","announce":{"revision":1,"outputs":[{"id":0,"x":0,"y":0,"#,
+                    r#""width":1920,"height":1080,"scale_milli":1000,"seat":"seat0"}],"#,
+                    r#""edges":[{"from_output":0,"side":"Right","#,
+                    r#""to_peer":[9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9],"to_output":0}]}}"#,
+                ),
+            ),
+            (
+                Command::SetTopology {
+                    topology: sample_topology(),
+                },
+                concat!(
+                    r#"{"cmd":"set_topology","topology":{"revision":1,"#,
+                    r#""author":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"#,
+                    r#""nodes":[{"peer":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"name":"desk","x":0,"y":0}],"#,
+                    r#""edges":[{"from":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"side":"Right","#,
+                    r#""to":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2]}],"aligned":false}}"#,
+                ),
+            ),
+        ];
+        for (command, golden) in cases {
+            round_trip_json(&command, golden);
+        }
+    }
+
+    #[test]
+    fn reply_json_matches_golden() {
+        round_trip_json(&Reply::ok("done", None), r#"{"ok":true,"message":"done"}"#);
+        round_trip_json(
+            &Reply::coded(ReplyCode::NoActiveNetwork, "no active network")
+                .with_param("network", "home"),
+            concat!(
+                r#"{"ok":false,"message":"no active network","code":"no_active_network","#,
+                r#""params":{"network":"home"}}"#,
+            ),
+        );
+
+        let status = Status {
+            role: "node".to_owned(),
+            mode: "Focus: self".to_owned(),
+            lock: "Unlocked".to_owned(),
+            epoch: 3,
+            enabled: true,
+            connected: true,
+            ..Status::default()
+        };
+        round_trip_json(
+            &Reply::ok("running", Some(status)),
+            concat!(
+                r#"{"ok":true,"message":"running","status":{"role":"node","local_peer_id":"","#,
+                r#""mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"#,
+                r#""armed":false,"arm_required":false,"auto_enable":false,"remote_unlock":false,"#,
+                r#""require_arm":false,"seat":"","peers":[],"networks":[],"peer_outputs":[],"#,
+                r#""pairing_active":false}}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn legacy_edge_command_defaults_output_channel() {
+        let command: Command = serde_json::from_str(
+            r#"{"cmd":"edge","side":"left","x":0,"y":25,"width":100,"height":100}"#,
+        )
+        .expect("legacy edge decode");
+        assert_eq!(
+            command,
+            Command::Edge {
+                output: 0,
+                side: "left".to_owned(),
+                x: 0,
+                y: 25,
+                width: 100,
+                height: 100,
+            }
+        );
+        assert_eq!(command.along(), Some(250));
+    }
+
+    #[test]
+    fn legacy_pair_commands_default_optional_fields() {
+        let start: Command =
+            serde_json::from_str(r#"{"cmd":"pair_start"}"#).expect("legacy pair_start decode");
+        assert_eq!(start, Command::PairStart { listen: None });
+
+        let connect: Command = serde_json::from_str(
+            r#"{"cmd":"pair_connect","connect":"peer.example:7382","code":"12345678"}"#,
+        )
+        .expect("legacy pair_connect decode");
+        assert_eq!(
+            connect,
+            Command::PairConnect {
+                connect: "peer.example:7382".to_owned(),
+                code: "12345678".to_owned(),
+                name: None,
+            }
+        );
+
+        let create: Command = serde_json::from_str(r#"{"cmd":"network_create"}"#)
+            .expect("legacy network_create decode");
+        assert_eq!(create, Command::NetworkCreate { name: None });
+    }
+
+    #[test]
+    fn legacy_reply_payload_defaults_code_params_and_status() {
+        let reply: Reply =
+            serde_json::from_str(r#"{"ok":true,"message":"done"}"#).expect("legacy reply decode");
+        assert_eq!(reply, Reply::ok("done", None));
+        assert_eq!(reply.code, None);
+        assert!(reply.params.is_empty());
+        assert_eq!(reply.status, None);
+    }
+
+    #[test]
+    fn legacy_status_payload_defaults_newer_fields() {
+        let reply: Reply = serde_json::from_str(
+            r#"{"ok":true,"message":"running","status":{"role":"node","mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true}}"#,
+        )
+        .expect("legacy status decode");
+        let status = reply.status.expect("status present");
+        assert_eq!(status.role, "node");
+        assert_eq!(status.local_peer_id, "");
+        assert_eq!(status.mode, "Focus: self");
+        assert_eq!(status.lock, "Unlocked");
+        assert_eq!(status.peer, None);
+        assert_eq!(status.epoch, 3);
+        assert!(status.enabled);
+        assert!(status.connected);
+        assert!(!status.armed);
+        assert!(!status.arm_required);
+        assert_eq!(status.layout_revision, None);
+        assert_eq!(status.session_target, None);
+        assert!(!status.auto_enable);
+        assert!(!status.remote_unlock);
+        assert!(!status.require_arm);
+        assert_eq!(status.seat, "");
+        assert!(status.peers.is_empty());
+        assert_eq!(status.layout, None);
+        assert_eq!(status.active_network, None);
+        assert!(status.networks.is_empty());
+        assert_eq!(status.topology, None);
+        assert!(status.peer_outputs.is_empty());
+        assert!(!status.pairing_active);
+        assert_eq!(status.pairing, None);
+        assert_eq!(status.pairing_error, None);
+        assert_eq!(status.pairing_result, None);
+    }
+
+    #[test]
+    fn legacy_peer_outputs_and_pairing_default_optional_fields() {
+        let outputs: PeerOutputs =
+            serde_json::from_str(r#"{"peer_id":"01010101010101010101010101010101"}"#)
+                .expect("legacy peer outputs decode");
+        assert_eq!(outputs.revision, 0);
+        assert!(outputs.outputs.is_empty());
+
+        let pairing: PairingInfo =
+            serde_json::from_str(r#"{"code":"12345678","address":"127.0.0.1:7382"}"#)
+                .expect("legacy pairing decode");
+        assert_eq!(pairing.network_id, None);
+        assert_eq!(pairing.network_name, None);
+    }
+
+    #[test]
+    fn legacy_layout_and_topology_payloads_default_optional_fields() {
+        let layout: LayoutAnnounce = serde_json::from_str(
+            r#"{"revision":2,"outputs":[{"id":1,"width":1920,"height":1080,"scale_milli":1000,"seat":"seat0"}],"edges":[]}"#,
+        )
+        .expect("legacy layout decode");
+        assert_eq!(layout.outputs[0].x, 0);
+        assert_eq!(layout.outputs[0].y, 0);
+
+        let topology: TopologyAnnounce = serde_json::from_str(
+            r#"{"revision":1,"author":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"nodes":[{"peer":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"name":"desk"}],"edges":[]}"#,
+        )
+        .expect("legacy topology decode");
+        assert_eq!(topology.nodes[0].x, 0);
+        assert_eq!(topology.nodes[0].y, 0);
+        assert!(!topology.aligned);
     }
 }

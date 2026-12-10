@@ -498,6 +498,168 @@ mod tests {
         }));
     }
 
+    fn hex(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    fn unhex(text: &str) -> Vec<u8> {
+        assert!(text.len() % 2 == 0, "odd-length hex fixture");
+        (0..text.len())
+            .step_by(2)
+            .map(|index| {
+                u8::from_str_radix(&text[index..index + 2], 16)
+                    .unwrap_or_else(|err| panic!("bad hex fixture: {err}"))
+            })
+            .collect()
+    }
+
+    // Full-frame golden bytes: 8-byte header plus the postcard body. These
+    // pin the binary wire for the handshake, focus handoff, layout, and input
+    // paths; any field, variant-order, or framing change must fail here.
+    const HELLO_FRAME_GOLDEN: &str = concat!(
+        "4c4d00010000002d",
+        "000100",
+        "0707070707070707",
+        "0707070707070707",
+        "0303030303030303",
+        "0303030303030303",
+        "0000d410d41a",
+        "dc0b",
+        "01",
+        "01",
+    );
+
+    const TAKE_FOCUS_FRAME_GOLDEN: &str = concat!(
+        "4c4d000100000016",
+        "04",
+        "01010101010101010101010101010101",
+        "01",
+        "fa01",
+        "02",
+        "04",
+    );
+
+    const FOCUS_GRANTED_FRAME_GOLDEN: &str = concat!(
+        "4c4d000100000013",
+        "05",
+        "01010101010101010101010101010101",
+        "02",
+        "04",
+    );
+
+    const LAYOUT_FRAME_GOLDEN: &str = concat!(
+        "4c4d000100000026",
+        "010101",
+        "000000",
+        "800f",
+        "b808",
+        "e807",
+        "05",
+        "7365617430",
+        "01",
+        "00",
+        "01",
+        "09090909090909090909090909090909",
+        "00",
+    );
+
+    const INPUT_FRAME_GOLDEN: &str = "4c4d00010000000a0b020b02011e02000000";
+
+    fn assert_frame_golden(message: Message, golden: &str) {
+        let encoded = encode_frame(&message).expect("encode");
+        assert_eq!(hex(&encoded), golden, "encoded frame drifted");
+
+        let bytes = unhex(golden);
+        let (decoded, consumed) = decode_frame(&bytes).expect("decode golden frame");
+        assert_eq!(decoded, message, "golden frame decoded to another message");
+        assert_eq!(
+            consumed,
+            bytes.len(),
+            "golden frame consumed length drifted"
+        );
+    }
+
+    #[test]
+    fn hello_frame_matches_golden_bytes() {
+        assert_frame_golden(Message::Hello(hello()), HELLO_FRAME_GOLDEN);
+    }
+
+    #[test]
+    fn focus_frames_match_golden_bytes() {
+        let peer = PeerId([1; 16]);
+        assert_frame_golden(
+            Message::TakeFocus(TakeFocus {
+                peer,
+                side: Side::Right,
+                along: 250,
+                epoch: 2,
+                seq: 4,
+            }),
+            TAKE_FOCUS_FRAME_GOLDEN,
+        );
+        assert_frame_golden(
+            Message::FocusGranted(FocusGranted {
+                peer,
+                epoch: 2,
+                applied_seq: 4,
+            }),
+            FOCUS_GRANTED_FRAME_GOLDEN,
+        );
+    }
+
+    #[test]
+    fn layout_frame_matches_golden_bytes() {
+        assert_frame_golden(
+            Message::Layout(LayoutAnnounce {
+                revision: 1,
+                outputs: vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_milli: 1000,
+                    seat: "seat0".to_owned(),
+                }],
+                edges: vec![LayoutEdge {
+                    from_output: 0,
+                    side: Side::Right,
+                    to_peer: PeerId([9; 16]),
+                    to_output: 0,
+                }],
+            }),
+            LAYOUT_FRAME_GOLDEN,
+        );
+    }
+
+    #[test]
+    fn input_frame_matches_golden_bytes() {
+        assert_frame_golden(
+            Message::Input(InputBatch {
+                epoch: 2,
+                seq: 11,
+                events: vec![
+                    InputEvent {
+                        kind: 1,
+                        code: 30,
+                        value: 1,
+                    },
+                    InputEvent {
+                        kind: 0,
+                        code: 0,
+                        value: 0,
+                    },
+                ],
+            }),
+            INPUT_FRAME_GOLDEN,
+        );
+    }
+
     #[test]
     fn truncated_header_is_rejected() {
         let encoded = encode_frame(&Message::Hello(hello())).expect("encode");
