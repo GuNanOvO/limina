@@ -6,11 +6,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use limina_ipc::{Command, Reply, ReplyCode, Status};
+use limina_ipc::{ClipboardEvent, Command, Reply, ReplyCode, Status};
 use limina_layout::Layout;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::pairing::PairingService;
 use crate::runtime::{Event, gid_for_name, persist_layout, remap_output_edges};
@@ -145,6 +145,7 @@ pub(crate) async fn serve_control(
     layout_path: PathBuf,
     pairing: Arc<PairingService>,
     events: mpsc::Sender<Event>,
+    clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
 ) {
     if let Some(parent) = socket.parent() {
         let _ = fs::create_dir_all(parent);
@@ -198,9 +199,18 @@ pub(crate) async fn serve_control(
         let layout_path = layout_path.clone();
         let pairing = pairing.clone();
         let events = events.clone();
+        let clipboard_tx = clipboard_tx.clone();
         tokio::spawn(async move {
-            if let Err(err) =
-                handle_control(stream, status, layout, layout_path, pairing, events).await
+            if let Err(err) = handle_control(
+                stream,
+                status,
+                layout,
+                layout_path,
+                pairing,
+                events,
+                clipboard_tx,
+            )
+            .await
             {
                 tracing::debug!(%err, "control connection failed");
             }
@@ -215,6 +225,7 @@ pub(crate) async fn handle_control(
     layout_path: PathBuf,
     pairing: Arc<PairingService>,
     events: mpsc::Sender<Event>,
+    clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
 ) -> io::Result<()> {
     // Keep the control connection alive. The desktop bridge deliberately uses
     // one long-lived socket for Approach/Edge; closing after one request made
@@ -226,7 +237,10 @@ pub(crate) async fn handle_control(
         if reader.read_line(&mut line).await? == 0 {
             return Ok(());
         }
-        if line.len() > 64 * 1024 {
+        // Clipboard chunks are JSON byte arrays; 24 KiB of payload is
+        // several times that on the wire. Keep this bounded but large enough
+        // for a single chunk and its metadata.
+        if line.len() > 512 * 1024 {
             write_reply(
                 &mut write,
                 &Reply::coded(ReplyCode::CommandTooLarge, "command too large"),
@@ -431,6 +445,50 @@ pub(crate) async fn handle_control(
                     rx.await.unwrap_or_else(|_| {
                         Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
                     })
+                }
+            }
+            Command::ClipboardSubscribe => {
+                write_reply(&mut write, &Reply::ok("clipboard subscribed", None)).await?;
+                let mut rx = clipboard_tx.subscribe();
+                let mut discard = String::new();
+                loop {
+                    tokio::select! {
+                        event = rx.recv() => {
+                            match event {
+                                Ok(message) => {
+                                    let line = serde_json::to_vec(&ClipboardEvent { message })
+                                        .map_err(io::Error::other)?;
+                                    write.write_all(&line).await?;
+                                    write.write_all(b"\n").await?;
+                                    write.flush().await?;
+                                }
+                                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                    tracing::warn!(skipped, "clipboard subscriber lagged");
+                                }
+                                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                            }
+                        }
+                        line = reader.read_line(&mut discard) => {
+                            // Subscription connections are push-only after the
+                            // ack; drain/ignore any stale command and exit on EOF.
+                            if line? == 0 {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            Command::ClipboardLocal { message } => {
+                if !message.validate() {
+                    Reply::coded(ReplyCode::InvalidCommand, "invalid clipboard payload")
+                } else if events
+                    .send(Event::ClipboardLocal { message })
+                    .await
+                    .is_err()
+                {
+                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                } else {
+                    Reply::ok("clipboard queued", None)
                 }
             }
             Command::EdgePrepare => {

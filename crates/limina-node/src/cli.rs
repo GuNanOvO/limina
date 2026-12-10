@@ -42,6 +42,9 @@ pub(crate) struct Args {
     /// Answer UDP discovery queries on port 7384.
     #[arg(long)]
     pub(crate) discovery: bool,
+    /// Enable clipboard sharing with paired peers. Off by default.
+    #[arg(long)]
+    pub(crate) clipboard: bool,
 }
 
 /// Local escape hatch for a single-keyboard setup: this chord is consumed by

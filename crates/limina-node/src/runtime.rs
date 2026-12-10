@@ -19,10 +19,10 @@ use limina_node::hex;
 use limina_node::network::NetworkState;
 use limina_proto::Role;
 use limina_proto::{
-    InputBatch, InputEvent, LayoutAnnounce, LayoutEdge, OutputAnnounce, PeerId, Side,
-    TopologyAnnounce,
+    ClipboardDedupe, ClipboardMessage, InputBatch, InputEvent, LayoutAnnounce, LayoutEdge,
+    OutputAnnounce, PeerId, Side, TopologyAnnounce, clipboard_offer_is_sensitive,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::cli::{Args, FocusHotkey};
 use crate::control::serve_control;
@@ -157,6 +157,9 @@ pub(crate) enum Event {
     InputDevicesUnavailable,
     LogindState(LogindState),
     PrepareForSleep(bool),
+    ClipboardLocal {
+        message: ClipboardMessage,
+    },
     WarpStarted {
         generation: u32,
     },
@@ -1019,6 +1022,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         pairing_result: None,
     }));
     let (events_tx, events_rx) = mpsc::channel::<Event>(CONTROL_CHANNEL);
+    let (clipboard_tx, _) = broadcast::channel::<ClipboardMessage>(1024);
     let mut peer_outputs: HashMap<PeerId, (u64, Vec<OutputAnnounce>)> = HashMap::new();
     {
         let (revision, outputs) = local_outputs(&layout);
@@ -1057,6 +1061,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         layout_path.clone(),
         pairing.clone(),
         events_tx.clone(),
+        clipboard_tx.clone(),
     ));
     tokio::spawn(logind_monitor(args.seat.clone(), events_tx.clone()));
     tokio::spawn(sleep_monitor(events_tx.clone()));
@@ -1188,6 +1193,10 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         logind_lockdown: true,
         last_logind: None,
         sleep_latch: SleepLatch::default(),
+        clipboard_enabled: args.clipboard,
+        clipboard_tx,
+        clipboard_dedupe: ClipboardDedupe::default(),
+        clipboard_active: HashMap::new(),
         shutdown_requested: false,
     };
     runtime.run_loop().await
@@ -1236,6 +1245,10 @@ struct Runtime {
     logind_lockdown: bool,
     last_logind: Option<LogindState>,
     sleep_latch: SleepLatch,
+    clipboard_enabled: bool,
+    clipboard_tx: broadcast::Sender<ClipboardMessage>,
+    clipboard_dedupe: ClipboardDedupe,
+    clipboard_active: HashMap<[u8; 16], PeerId>,
     shutdown_requested: bool,
 }
 
@@ -1317,6 +1330,7 @@ impl Runtime {
             Event::InputDevicesUnavailable => self.on_input_devices_unavailable(),
             Event::LogindState(state) => self.on_logind_state(state).await,
             Event::PrepareForSleep(sleeping) => self.on_prepare_for_sleep(sleeping).await,
+            Event::ClipboardLocal { message } => self.on_clipboard_local(message).await,
             Event::WarpStarted { generation } => self.on_warp_started(generation),
             Event::WarpCompleted { generation } => self.on_warp_completed(generation).await,
             Event::Edge {
@@ -2612,8 +2626,97 @@ impl Runtime {
             MeshMessage::Topology { network, topology } => {
                 self.on_topology_message(peer, network, topology).await
             }
+            MeshMessage::Clipboard { message } => self.on_remote_clipboard(peer, message).await,
             MeshMessage::Ping | MeshMessage::Hello { .. } => {}
         }
+    }
+
+    async fn on_clipboard_local(&mut self, mut message: ClipboardMessage) {
+        if !self.clipboard_enabled {
+            return;
+        }
+        if !message.validate() {
+            tracing::warn!("rejecting invalid local clipboard payload");
+            return;
+        }
+        match &mut message {
+            ClipboardMessage::Offer(offer) => {
+                if clipboard_offer_is_sensitive(&offer.mimes)
+                    || limina_proto::is_sensitive_clipboard_mime(&offer.mime)
+                {
+                    tracing::warn!("dropping local clipboard offer with password-manager MIME");
+                    return;
+                }
+                // The local bridge is not authoritative for its own peer id.
+                offer.origin = self.local;
+                if !self.clipboard_dedupe.observe(offer) {
+                    return;
+                }
+                if self.clipboard_active.len() >= 64 {
+                    if let Some(oldest) = self.clipboard_active.keys().next().copied() {
+                        self.clipboard_active.remove(&oldest);
+                    }
+                }
+                self.clipboard_active.insert(offer.transfer_id, self.local);
+            }
+            ClipboardMessage::Chunk(chunk)
+                if self.clipboard_active.get(&chunk.transfer_id) != Some(&self.local) =>
+            {
+                return;
+            }
+            ClipboardMessage::Complete { transfer_id }
+            | ClipboardMessage::Cancel { transfer_id, .. }
+                if self.clipboard_active.get(transfer_id) == Some(&self.local) =>
+            {
+                self.clipboard_active.remove(transfer_id);
+            }
+            ClipboardMessage::Complete { .. } | ClipboardMessage::Cancel { .. } => return,
+            ClipboardMessage::Chunk(_) => {}
+        }
+        self.mesh
+            .broadcast(MeshMessage::Clipboard { message })
+            .await;
+    }
+
+    async fn on_remote_clipboard(&mut self, peer: PeerId, message: ClipboardMessage) {
+        if !self.clipboard_enabled || !message.validate() {
+            return;
+        }
+        match &message {
+            ClipboardMessage::Offer(offer) => {
+                if offer.origin != peer
+                    || clipboard_offer_is_sensitive(&offer.mimes)
+                    || limina_proto::is_sensitive_clipboard_mime(&offer.mime)
+                {
+                    tracing::warn!(peer = %hex(&peer.0), "dropping invalid clipboard offer");
+                    self.clipboard_active.remove(&offer.transfer_id);
+                    return;
+                }
+                if !self.clipboard_dedupe.observe(offer) {
+                    return;
+                }
+                if self.clipboard_active.len() >= 64 {
+                    self.clipboard_active.clear();
+                }
+                self.clipboard_active.insert(offer.transfer_id, self.local);
+            }
+            ClipboardMessage::Chunk(chunk)
+                if self.clipboard_active.get(&chunk.transfer_id) != Some(&self.local) =>
+            {
+                return;
+            }
+            ClipboardMessage::Complete { transfer_id }
+            | ClipboardMessage::Cancel { transfer_id, .. }
+                if self.clipboard_active.get(transfer_id) == Some(&self.local) =>
+            {
+                self.clipboard_active.remove(transfer_id);
+            }
+            ClipboardMessage::Complete { .. } | ClipboardMessage::Cancel { .. } => return,
+            ClipboardMessage::Chunk(_) => {}
+        }
+        // Do not relay a remote clipboard back into the mesh: the bridge only
+        // applies it locally, and the hash latch prevents a copy loop.
+        let _ = self.clipboard_tx.send(message);
     }
 
     async fn on_input_message(

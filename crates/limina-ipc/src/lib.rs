@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use limina_proto::{LayoutAnnounce, OutputAnnounce, Side, TopologyAnnounce};
+use limina_proto::{ClipboardMessage, LayoutAnnounce, OutputAnnounce, Side, TopologyAnnounce};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,12 @@ pub fn default_control_socket() -> Option<PathBuf> {
     }
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(|runtime| PathBuf::from(runtime).join("limina/control.sock"))
+}
+
+/// A clipboard event streamed to a subscribed bridge connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardEvent {
+    pub message: ClipboardMessage,
 }
 
 /// Commands accepted on the daemon's Unix control socket.
@@ -99,6 +105,13 @@ pub enum Command {
     Resume,
     /// Stop helper capture and exit the daemon and helper cleanly.
     Shutdown,
+    /// Stream remote clipboard offers/chunks to the bridge. The connection
+    /// becomes a subscription after the acknowledgement.
+    ClipboardSubscribe,
+    /// Send a locally captured clipboard offer/chunk to the daemon.
+    ClipboardLocal {
+        message: ClipboardMessage,
+    },
 }
 
 impl Command {
