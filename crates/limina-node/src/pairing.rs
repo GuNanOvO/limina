@@ -6,15 +6,15 @@ use std::time::Duration;
 use limina_config::{Identity, PeerRecord, PeerStore};
 use limina_ipc::{PairingInfo, Reply, ReplyCode, Status};
 use limina_layout::Layout;
+use limina_node::hex;
+use limina_node::network::NetworkState;
 use limina_pair::{PairingCode, pair_controlled_with_network, pair_controller_with_port_network};
 use limina_proto::{LayoutEdge, OutputAnnounce, PeerId, Side};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
-use crate::network::NetworkState;
 use crate::runtime::{
-    Event, SESSION_PORT, hex, persist_layout, refresh_network_status, refresh_peer_views,
-    short_network,
+    Event, SESSION_PORT, persist_layout, refresh_network_status, refresh_peer_views, short_network,
 };
 
 pub(crate) struct PairingService {

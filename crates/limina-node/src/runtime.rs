@@ -10,6 +10,12 @@ use limina_config::{Identity, NetworkStore, Paths, PeerRecord, PeerStore};
 use limina_ipc::{NetworkView, PeerOutputs, PeerView, Reply, ReplyCode, Status};
 use limina_layout::Layout;
 use limina_mesh::{MemberInfo, MeshEvent, MeshHandle, MeshMessage, start as start_mesh};
+use limina_node::focus::{
+    FocusState, IncomingFocus, adopt_focus_claim, focus_claim, focus_message, focus_message_with,
+    next_generation, set_focus, takeover_generation,
+};
+use limina_node::hex;
+use limina_node::network::NetworkState;
 use limina_proto::Role;
 use limina_proto::{
     InputBatch, InputEvent, LayoutAnnounce, LayoutEdge, OutputAnnounce, PeerId, Side,
@@ -19,15 +25,10 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::cli::{Args, FocusHotkey};
 use crate::control::serve_control;
-use crate::focus::{
-    FocusClaim, adopt_focus_claim, focus_message, focus_message_with, next_generation, set_focus,
-    takeover_generation,
-};
 use crate::helper_bridge::{
     HelperCommand, HelperHandle, helper_loop, inbound_input_allowed, output_rect, send_helper,
     set_local_capture, workspace_geometry,
 };
-use crate::network::NetworkState;
 use crate::pairing::PairingService;
 
 pub(crate) const CONTROL_CHANNEL: usize = 64;
@@ -156,15 +157,6 @@ pub(crate) enum Event {
     Shutdown {
         reply: oneshot::Sender<Reply>,
     },
-}
-
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 pub(crate) fn peer_views(store: &PeerStore, connected: &HashSet<PeerId>) -> Vec<PeerView> {
@@ -2425,47 +2417,21 @@ impl Runtime {
         let guarded = self
             .focus_guard_until
             .is_some_and(|until| Instant::now() < until);
-        // The focus owner is the only node whose edge
-        // script may originate a handoff. A non-owner
-        // can keep reporting a stale edge for a few
-        // frames after losing focus; accepting those
-        // claims causes a ping-pong loop.
-        // A target may still believe it owns a
-        // remote focus when the return edge arrives.
-        // An edge claim that names this node as the
-        // new owner is authoritative regardless of the
-        // old local focus bit; otherwise the return
-        // crossing is rejected and the two nodes
-        // disagree about ownership.
-        let direct_edge_claim = owner == self.local
-            && side.is_some()
-            && (self.focus == self.local || peer == self.focus);
-        // A newer remote claim must be able to break a
-        // split where both nodes believe they hold
-        // focus; only an older/equal claim is stale.
-        let stale_owner_claim = self.focus == self.local
-            && owner != self.local
-            && !takeover
-            && incoming < self.generation;
-        // A handoff from the peer that currently owns
-        // focus is authoritative even when clock skew
-        // makes its generation look older. Without
-        // this, source and target can both believe they
-        // are the owner and inputs stop crossing.
-        // An explicit takeover bypasses both the
-        // stale-owner and guard checks; it is how the
-        // operator recovers when both sides disagree.
-        let from_current_owner = peer == self.focus && side.is_some();
-        let adopt = adopt_focus_claim(FocusClaim {
-            takeover,
-            guarded,
-            direct_edge: direct_edge_claim,
-            stale_owner_claim,
-            from_current_owner,
-            incoming,
-            generation: self.generation,
-            owner_before_focus: owner != self.focus && owner.0 < self.focus.0,
-        });
+        let adopt = adopt_focus_claim(focus_claim(
+            FocusState {
+                local: self.local,
+                focus: self.focus,
+                generation: self.generation,
+                guarded,
+            },
+            IncomingFocus {
+                peer,
+                owner,
+                incoming,
+                has_side: side.is_some(),
+                takeover,
+            },
+        ));
         if adopt {
             // For an edge handoff or a claim from the
             // current owner, the peer's generation is

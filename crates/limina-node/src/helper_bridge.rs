@@ -689,15 +689,28 @@ pub(crate) async fn set_local_capture(
     desired: bool,
     enabled: bool,
 ) {
-    let desired = desired && enabled;
-    if desired && !*capture {
-        send_helper(helper, HelperCommand::GrabLocal).await;
-        *capture = true;
-    } else if !desired && *capture {
-        send_helper(helper, HelperCommand::ReleaseAll).await;
-        send_helper(helper, HelperCommand::ReleaseLocal).await;
-        *capture = false;
+    struct CriticalCapture<'a> {
+        helper: &'a Option<HelperHandle>,
     }
+
+    impl limina_node::release::CaptureSink for CriticalCapture<'_> {
+        fn send(&mut self, command: limina_node::release::CaptureCommand) {
+            use limina_node::release::CaptureCommand;
+            let Some(helper) = self.helper else {
+                return;
+            };
+            // Critical commands are unbounded, so queueing cannot block the
+            // focus path and the release order is preserved exactly.
+            let command = match command {
+                CaptureCommand::GrabLocal => HelperCommand::GrabLocal,
+                CaptureCommand::ReleaseAll => HelperCommand::ReleaseAll,
+                CaptureCommand::ReleaseLocal => HelperCommand::ReleaseLocal,
+            };
+            let _ = helper.critical.send(command);
+        }
+    }
+
+    limina_node::release::apply_capture(&mut CriticalCapture { helper }, capture, desired, enabled);
 }
 
 #[cfg(test)]
@@ -864,5 +877,56 @@ mod inbound_input_tests {
         assert!(inbound_input_allowed(&[event(0), event(1), event(2)]));
         assert!(!inbound_input_allowed(&[event(3)]));
         assert!(!inbound_input_allowed(&[event(1), event(3)]));
+    }
+}
+
+#[cfg(test)]
+mod capture_release_tests {
+    use super::{HelperCommand, HelperHandle, set_local_capture};
+    use tokio::sync::mpsc;
+
+    fn fake_helper() -> (Option<HelperHandle>, mpsc::UnboundedReceiver<HelperCommand>) {
+        let (apply, _apply_rx) = mpsc::channel(8);
+        let (critical, critical_rx) = mpsc::unbounded_channel();
+        let (warp, _warp_rx) = mpsc::channel(8);
+        (
+            Some(HelperHandle {
+                apply,
+                critical,
+                warp,
+            }),
+            critical_rx,
+        )
+    }
+
+    #[tokio::test]
+    async fn release_all_precedes_release_local_on_the_critical_queue() {
+        let (helper, mut critical) = fake_helper();
+        let mut capture = false;
+        set_local_capture(&helper, &mut capture, true, true).await;
+        assert!(capture);
+        assert!(matches!(critical.try_recv(), Ok(HelperCommand::GrabLocal)));
+
+        set_local_capture(&helper, &mut capture, false, true).await;
+        assert!(!capture);
+        assert!(matches!(critical.try_recv(), Ok(HelperCommand::ReleaseAll)));
+        assert!(matches!(
+            critical.try_recv(),
+            Ok(HelperCommand::ReleaseLocal)
+        ));
+        assert!(critical.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_restarting_helper_cannot_leave_capture_true() {
+        let (helper, critical) = fake_helper();
+        // The helper process disappears while a grab is held.
+        drop(critical);
+        let mut capture = true;
+        set_local_capture(&helper, &mut capture, false, true).await;
+        assert!(!capture);
+        // Releasing again is a no-op and still cannot resurrect capture.
+        set_local_capture(&helper, &mut capture, true, false).await;
+        assert!(!capture);
     }
 }

@@ -6,9 +6,9 @@ use limina_ipc::Status;
 use limina_mesh::MeshMessage;
 use limina_proto::{PeerId, Side};
 
-use crate::runtime::hex;
+use crate::hex;
 
-pub(crate) fn set_focus(
+pub fn set_focus(
     status: &Arc<Mutex<Status>>,
     focus: PeerId,
     generation: u64,
@@ -49,13 +49,13 @@ fn persist_focus(path: PathBuf, generation: u64) {
 /// A fresh claim must outrun a peer whose wall clock is ahead. The generation
 /// is only a logical ordering token; the margin is deliberately large enough
 /// for normal NTP skew.
-const FOCUS_TAKEOVER_MARGIN_MS: u64 = 600_000;
+pub const FOCUS_TAKEOVER_MARGIN_MS: u64 = 600_000;
 
-pub(crate) fn takeover_generation(current: u64) -> u64 {
+pub fn takeover_generation(current: u64) -> u64 {
     next_generation(current.saturating_add(FOCUS_TAKEOVER_MARGIN_MS))
 }
 
-pub(crate) fn focus_message(
+pub fn focus_message(
     focus: PeerId,
     generation: u64,
     side: Option<Side>,
@@ -68,7 +68,7 @@ pub(crate) fn focus_message(
 }
 
 #[allow(clippy::too_many_arguments)] // One privacy-preserving constructor for every Focus variant.
-pub(crate) fn focus_message_with(
+pub fn focus_message_with(
     focus: PeerId,
     generation: u64,
     side: Option<Side>,
@@ -97,19 +97,76 @@ pub(crate) fn focus_message_with(
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct FocusClaim {
-    pub(crate) takeover: bool,
-    pub(crate) guarded: bool,
-    pub(crate) direct_edge: bool,
-    pub(crate) stale_owner_claim: bool,
-    pub(crate) from_current_owner: bool,
-    pub(crate) incoming: u64,
-    pub(crate) generation: u64,
-    pub(crate) owner_before_focus: bool,
+/// Local focus state at the moment a claim arrives.
+#[derive(Debug, Clone, Copy)]
+pub struct FocusState {
+    pub local: PeerId,
+    pub focus: PeerId,
+    pub generation: u64,
+    pub guarded: bool,
 }
 
-pub(crate) fn adopt_focus_claim(claim: FocusClaim) -> bool {
+/// A claim parsed from an incoming `MeshMessage::Focus`.
+#[derive(Debug, Clone, Copy)]
+pub struct IncomingFocus {
+    pub peer: PeerId,
+    pub owner: PeerId,
+    pub incoming: u64,
+    pub has_side: bool,
+    pub takeover: bool,
+}
+
+/// Classify an incoming focus claim against the local state.
+/// This is the entire adoption policy; the caller supplies the guard window
+/// and edge side so the decision stays free of clocks and I/O.
+pub fn focus_claim(state: FocusState, incoming: IncomingFocus) -> FocusClaim {
+    // The focus owner is the only node whose edge script may originate a
+    // handoff. A non-owner can keep reporting a stale edge for a few frames
+    // after losing focus; accepting those claims causes a ping-pong loop.
+    // A target may still believe it owns a remote focus when the return edge
+    // arrives. An edge claim that names this node as the new owner is
+    // authoritative regardless of the old local focus bit; otherwise the
+    // return crossing is rejected and the two nodes disagree about ownership.
+    let direct_edge_claim = incoming.owner == state.local
+        && incoming.has_side
+        && (state.focus == state.local || incoming.peer == state.focus);
+    // A newer remote claim must be able to break a split where both nodes
+    // believe they hold focus; only an older claim is stale.
+    let stale_owner_claim = state.focus == state.local
+        && incoming.owner != state.local
+        && !incoming.takeover
+        && incoming.incoming < state.generation;
+    // A handoff from the peer that currently owns focus is authoritative even
+    // when clock skew makes its generation look older. Without this, source
+    // and target can both believe they are the owner and inputs stop
+    // crossing. An explicit takeover bypasses both the stale-owner and guard
+    // checks; it is how the operator recovers when both sides disagree.
+    let from_current_owner = incoming.peer == state.focus && incoming.has_side;
+    FocusClaim {
+        takeover: incoming.takeover,
+        guarded: state.guarded,
+        direct_edge: direct_edge_claim,
+        stale_owner_claim,
+        from_current_owner,
+        incoming: incoming.incoming,
+        generation: state.generation,
+        owner_before_focus: incoming.owner != state.focus && incoming.owner.0 < state.focus.0,
+    }
+}
+
+#[derive(Debug)]
+pub struct FocusClaim {
+    pub takeover: bool,
+    pub guarded: bool,
+    pub direct_edge: bool,
+    pub stale_owner_claim: bool,
+    pub from_current_owner: bool,
+    pub incoming: u64,
+    pub generation: u64,
+    pub owner_before_focus: bool,
+}
+
+pub fn adopt_focus_claim(claim: FocusClaim) -> bool {
     (claim.takeover || !claim.guarded || claim.direct_edge)
         && !claim.stale_owner_claim
         && (claim.takeover
@@ -119,7 +176,7 @@ pub(crate) fn adopt_focus_claim(claim: FocusClaim) -> bool {
             || (claim.incoming == claim.generation && claim.owner_before_focus))
 }
 
-pub(crate) fn next_generation(current: u64) -> u64 {
+pub fn next_generation(current: u64) -> u64 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)

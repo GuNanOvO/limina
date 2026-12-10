@@ -8,9 +8,7 @@
 
 mod cli;
 mod control;
-mod focus;
 mod helper_bridge;
-mod network;
 mod pairing;
 mod runtime;
 
