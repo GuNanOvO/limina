@@ -33,9 +33,69 @@ use crate::pairing::PairingService;
 pub(crate) const CONTROL_CHANNEL: usize = 64;
 pub(crate) const SESSION_PORT: u16 = 7381;
 
+/// Lock/session state resolved from systemd-logind. `None` means the value
+/// could not be determined; unknown state is fail-closed until a confirmed
+/// unlocked target-user session is observed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LogindState {
+    pub(crate) locked: Option<bool>,
+    pub(crate) active: Option<bool>,
+    pub(crate) active_uid: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LogindPolicy {
+    Allow,
+    Locked,
+    Inactive,
+    Unknown,
+    UserMismatch { uid: u32 },
+}
+
+/// A locked session or a different active user must stop capture immediately.
+/// An unknown state preserves the existing capture behavior.
+pub(crate) fn logind_policy(state: &LogindState, target_uid: u32) -> LogindPolicy {
+    if state.locked == Some(true) {
+        return LogindPolicy::Locked;
+    }
+    if state.active == Some(false) {
+        return LogindPolicy::Inactive;
+    }
+    if let Some(uid) = state.active_uid {
+        if uid != target_uid {
+            return LogindPolicy::UserMismatch { uid };
+        }
+    }
+    if state.locked.is_none() || state.active.is_none() || state.active_uid.is_none() {
+        return LogindPolicy::Unknown;
+    }
+    LogindPolicy::Allow
+}
+
+fn inbound_session_allows_input(session_enabled: bool, logind_lockdown: bool) -> bool {
+    session_enabled && !logind_lockdown
+}
+
+pub(crate) fn lock_status_label(locked: Option<bool>) -> &'static str {
+    match locked {
+        Some(true) => "Locked",
+        Some(false) => "Unlocked",
+        None => "Unknown",
+    }
+}
+
+/// Only a confirmed unlocked session for the target user clears a lockdown.
+/// An unknown state must not silently re-enable Resume after a lock.
+pub(crate) fn logind_confirms_unlock(state: &LogindState, target_uid: u32) -> bool {
+    state.locked == Some(false)
+        && state.active == Some(true)
+        && state.active_uid == Some(target_uid)
+}
+
 pub(crate) enum Event {
     EdgePrepare,
     InputDevicesUnavailable,
+    LogindState(LogindState),
     WarpStarted {
         generation: u32,
     },
@@ -446,6 +506,279 @@ pub(crate) fn libc_getuid() -> u32 {
     uid.unwrap_or(0)
 }
 
+const LOGIND_BUS: &str = "org.freedesktop.login1";
+const LOGIND_MANAGER_PATH: &str = "/org/freedesktop/login1";
+const LOGIND_MANAGER_IFACE: &str = "org.freedesktop.login1.Manager";
+const LOGIND_SEAT_IFACE: &str = "org.freedesktop.login1.Seat";
+const LOGIND_SESSION_IFACE: &str = "org.freedesktop.login1.Session";
+const LOGIND_TIMEOUT: Duration = Duration::from_secs(2);
+const LOGIND_REFRESH: Duration = Duration::from_secs(15);
+const LOGIND_RETRY_MIN: Duration = Duration::from_secs(1);
+const LOGIND_RETRY_MAX: Duration = Duration::from_secs(30);
+
+enum MonitorStop {
+    ChannelClosed,
+    Unavailable(String),
+}
+
+/// Watch systemd-logind in a dedicated task so D-Bus latency never stalls the
+/// focus/input loop. The task owns its connection and emits coarse snapshots;
+/// the runtime decides whether a snapshot means fail closed.
+pub(crate) async fn logind_monitor(seat: String, events: mpsc::Sender<Event>) {
+    let mut last = None;
+    let mut backoff = LOGIND_RETRY_MIN;
+    loop {
+        let started = Instant::now();
+        match monitor_logind(&seat, &events, &mut last).await {
+            Ok(()) => {
+                backoff = LOGIND_RETRY_MIN;
+            }
+            Err(MonitorStop::ChannelClosed) => return,
+            Err(MonitorStop::Unavailable(reason)) => {
+                tracing::warn!(seat = %seat, %reason, "systemd-logind monitor unavailable; retrying");
+                if !emit_logind(&events, &mut last, LogindState::default()).await {
+                    return;
+                }
+                if started.elapsed() >= LOGIND_REFRESH {
+                    backoff = LOGIND_RETRY_MIN;
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(LOGIND_RETRY_MAX);
+            }
+        }
+    }
+}
+
+async fn monitor_logind(
+    seat: &str,
+    events: &mpsc::Sender<Event>,
+    last: &mut Option<LogindState>,
+) -> Result<(), MonitorStop> {
+    let connection = logind_timeout("system bus", zbus::Connection::system())
+        .await
+        .map_err(MonitorStop::Unavailable)?;
+    let manager = login1_proxy(&connection, LOGIND_MANAGER_PATH, LOGIND_MANAGER_IFACE)
+        .await
+        .map_err(MonitorStop::Unavailable)?;
+    let seat_path: zbus::zvariant::OwnedObjectPath =
+        logind_timeout("GetSeat", manager.call("GetSeat", &(seat,)))
+            .await
+            .map_err(MonitorStop::Unavailable)?;
+    let seat_proxy = login1_proxy(&connection, seat_path.as_str(), LOGIND_SEAT_IFACE)
+        .await
+        .map_err(MonitorStop::Unavailable)?;
+    let seat_properties = zbus::fdo::PropertiesProxy::builder(&connection)
+        .destination(LOGIND_BUS)
+        .map_err(|err| MonitorStop::Unavailable(format!("seat properties destination: {err}")))?
+        .path(seat_path.clone())
+        .map_err(|err| MonitorStop::Unavailable(format!("seat properties path: {err}")))?
+        .build()
+        .await
+        .map_err(|err| MonitorStop::Unavailable(format!("seat properties proxy: {err}")))?;
+    let seat_changes = logind_timeout(
+        "seat properties stream",
+        seat_properties.receive_properties_changed(),
+    )
+    .await
+    .map_err(MonitorStop::Unavailable)?;
+    tokio::pin!(seat_changes);
+    let mut refresh = tokio::time::interval(LOGIND_REFRESH);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    refresh.tick().await;
+
+    loop {
+        let active_session: (String, zbus::zvariant::OwnedObjectPath) =
+            logind_timeout("ActiveSession", seat_proxy.get_property("ActiveSession"))
+                .await
+                .map_err(MonitorStop::Unavailable)?;
+        if active_session.1.as_str() == "/" {
+            let inactive = LogindState {
+                locked: None,
+                active: Some(false),
+                active_uid: None,
+            };
+            if !emit_logind(events, last, inactive).await {
+                return Err(MonitorStop::ChannelClosed);
+            }
+            tokio::select! {
+                changed = next_stream_item(&mut seat_changes) => {
+                    if changed.is_none() {
+                        return Err(MonitorStop::Unavailable(
+                            "seat PropertiesChanged stream ended".to_owned(),
+                        ));
+                    }
+                }
+                _ = refresh.tick() => {}
+            }
+            continue;
+        }
+
+        let session_path = active_session.1.as_str().to_owned();
+        let session = login1_proxy(&connection, &session_path, LOGIND_SESSION_IFACE)
+            .await
+            .map_err(MonitorStop::Unavailable)?;
+        let session_properties = zbus::fdo::PropertiesProxy::builder(&connection)
+            .destination(LOGIND_BUS)
+            .map_err(|err| {
+                MonitorStop::Unavailable(format!("session properties destination: {err}"))
+            })?
+            .path(active_session.1)
+            .map_err(|err| MonitorStop::Unavailable(format!("session properties path: {err}")))?
+            .build()
+            .await
+            .map_err(|err| MonitorStop::Unavailable(format!("session properties proxy: {err}")))?;
+        let session_changes = logind_timeout(
+            "session properties stream",
+            session_properties.receive_properties_changed(),
+        )
+        .await
+        .map_err(MonitorStop::Unavailable)?;
+        tokio::pin!(session_changes);
+        if !emit_logind(events, last, read_logind_state(&session).await).await {
+            return Err(MonitorStop::ChannelClosed);
+        }
+
+        loop {
+            tokio::select! {
+                changed = next_stream_item(&mut session_changes) => {
+                    if changed.is_none() {
+                        return Err(MonitorStop::Unavailable(
+                            "session PropertiesChanged stream ended".to_owned(),
+                        ));
+                    }
+                    if !emit_logind(events, last, read_logind_state(&session).await).await {
+                        return Err(MonitorStop::ChannelClosed);
+                    }
+                }
+                changed = next_stream_item(&mut seat_changes) => {
+                    if changed.is_none() {
+                        return Err(MonitorStop::Unavailable(
+                            "seat PropertiesChanged stream ended".to_owned(),
+                        ));
+                    }
+                    // Seat properties include ActiveSession; rebuild the
+                    // session proxy rather than trusting a stale path.
+                    break;
+                }
+                _ = refresh.tick() => {
+                    let current: (String, zbus::zvariant::OwnedObjectPath) = match logind_timeout(
+                        "ActiveSession",
+                        seat_proxy.get_property("ActiveSession"),
+                    )
+                    .await
+                    {
+                        Ok(current) => current,
+                        Err(err) => return Err(MonitorStop::Unavailable(err)),
+                    };
+                    if current.1.as_str() != session_path {
+                        break;
+                    }
+                    // Re-read even without a signal so a missed property
+                    // notification cannot pin a stale lock state.
+                    if !emit_logind(events, last, read_logind_state(&session).await).await {
+                        return Err(MonitorStop::ChannelClosed);
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn login1_proxy<'a>(
+    connection: &'a zbus::Connection,
+    path: &str,
+    interface: &str,
+) -> Result<zbus::Proxy<'a>, String> {
+    // Read properties with an explicit Get every time instead of the proxy
+    // cache: a lock transition must not wait for a background cache task to
+    // process the same PropertiesChanged signal.
+    zbus::proxy::Builder::<zbus::Proxy<'a>>::new(connection)
+        .destination(LOGIND_BUS.to_owned())
+        .map_err(|err| format!("{interface} destination: {err}"))?
+        .path(path.to_owned())
+        .map_err(|err| format!("{interface} path {path}: {err}"))?
+        .interface(interface.to_owned())
+        .map_err(|err| format!("{interface} interface: {err}"))?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+        .map_err(|err| format!("{interface} proxy at {path}: {err}"))
+}
+
+async fn logind_timeout<T>(
+    what: &str,
+    future: impl Future<Output = zbus::Result<T>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(LOGIND_TIMEOUT, future).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(format!("{what}: {err}")),
+        Err(_) => Err(format!("{what}: timed out")),
+    }
+}
+
+async fn read_logind_state(session: &zbus::Proxy<'_>) -> LogindState {
+    let locked =
+        match logind_timeout("LockedHint", session.get_property::<bool>("LockedHint")).await {
+            Ok(locked) => Some(locked),
+            Err(err) => {
+                tracing::debug!(%err, "logind LockedHint unavailable");
+                None
+            }
+        };
+    let active = match logind_timeout("Active", session.get_property::<bool>("Active")).await {
+        Ok(active) => Some(active),
+        Err(err) => {
+            tracing::debug!(%err, "logind Active unavailable");
+            None
+        }
+    };
+    let active_uid = match logind_timeout(
+        "User",
+        session.get_property::<(u32, zbus::zvariant::OwnedObjectPath)>("User"),
+    )
+    .await
+    {
+        Ok((uid, _)) => Some(uid),
+        Err(err) => {
+            tracing::debug!(%err, "logind User unavailable");
+            None
+        }
+    };
+    tracing::debug!(
+        locked = ?locked,
+        active = ?active,
+        active_uid = ?active_uid,
+        "logind session state"
+    );
+    LogindState {
+        locked,
+        active,
+        active_uid,
+    }
+}
+
+async fn emit_logind(
+    events: &mpsc::Sender<Event>,
+    last: &mut Option<LogindState>,
+    state: LogindState,
+) -> bool {
+    if *last == Some(state) {
+        return true;
+    }
+    if events.send(Event::LogindState(state)).await.is_err() {
+        return false;
+    }
+    *last = Some(state);
+    true
+}
+
+async fn next_stream_item<S>(stream: &mut std::pin::Pin<&mut S>) -> Option<S::Item>
+where
+    S: zbus::export::futures_core::Stream,
+{
+    std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
+}
+
 pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let paths = match (&args.config_dir, &args.runtime_dir) {
         (Some(config), Some(runtime)) => Paths::from_dirs(config, runtime),
@@ -505,7 +838,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         auto_enable: true,
         remote_unlock: false,
         require_arm: false,
-        seat: "seat0".to_owned(),
+        seat: args.seat.clone(),
         peers: initial_peers,
         layout: Some(initial_layout),
         active_network: initial_active,
@@ -557,6 +890,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         pairing.clone(),
         events_tx.clone(),
     ));
+    tokio::spawn(logind_monitor(args.seat.clone(), events_tx.clone()));
 
     let listen: std::net::SocketAddr = args.listen.parse()?;
     if args.discovery {
@@ -679,6 +1013,8 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         // daemon from stealing input before the GUI exists.
         session_enabled: false,
         local_capture: false,
+        target_uid: uid,
+        logind_lockdown: true,
         shutdown_requested: false,
     };
     runtime.run_loop().await
@@ -721,6 +1057,8 @@ struct Runtime {
     focus_hotkey: FocusHotkey,
     session_enabled: bool,
     local_capture: bool,
+    target_uid: u32,
+    logind_lockdown: bool,
     shutdown_requested: bool,
 }
 
@@ -788,6 +1126,7 @@ impl Runtime {
         match event {
             Event::EdgePrepare => self.on_edge_prepare().await,
             Event::InputDevicesUnavailable => self.on_input_devices_unavailable(),
+            Event::LogindState(state) => self.on_logind_state(state).await,
             Event::WarpStarted { generation } => self.on_warp_started(generation),
             Event::WarpCompleted { generation } => self.on_warp_completed(generation).await,
             Event::Edge {
@@ -1483,6 +1822,80 @@ impl Runtime {
         let _ = reply.send(Reply::ok("capture suspended", None));
     }
 
+    async fn on_logind_state(&mut self, state: LogindState) {
+        let label = lock_status_label(state.locked);
+        if let Ok(mut status) = self.shared_status.lock() {
+            if status.lock != label {
+                status.lock = label.to_owned();
+            }
+        }
+        match logind_policy(&state, self.target_uid) {
+            LogindPolicy::Allow => {
+                if self.logind_lockdown && logind_confirms_unlock(&state, self.target_uid) {
+                    tracing::info!(
+                        "logind session is available again; capture remains suspended until resumed"
+                    );
+                    self.logind_lockdown = false;
+                }
+            }
+            LogindPolicy::Locked => {
+                if !self.logind_lockdown {
+                    tracing::info!("logind session locked; releasing capture");
+                }
+                self.fail_closed_for_logind().await;
+            }
+            LogindPolicy::Inactive => {
+                if !self.logind_lockdown {
+                    tracing::info!("logind session inactive; releasing capture");
+                }
+                self.fail_closed_for_logind().await;
+            }
+            LogindPolicy::Unknown => {
+                if !self.logind_lockdown {
+                    tracing::warn!("logind session state unknown; releasing capture");
+                }
+                self.fail_closed_for_logind().await;
+            }
+            LogindPolicy::UserMismatch { uid } => {
+                if !self.logind_lockdown {
+                    tracing::info!(
+                        active_uid = uid,
+                        target_uid = self.target_uid,
+                        "logind active user differs from the target user; releasing capture"
+                    );
+                }
+                self.fail_closed_for_logind().await;
+            }
+        }
+    }
+
+    /// Lock screen, logout, or a user switch is a hard stop: drop injected
+    /// state and the local grab without waiting for a Suspend command. Focus is
+    /// deliberately left unchanged so peers are not redirected into a locked
+    /// or foreign session.
+    async fn fail_closed_for_logind(&mut self) {
+        self.session_enabled = false;
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.enabled = false;
+        }
+        if self.logind_lockdown {
+            return;
+        }
+        self.logind_lockdown = true;
+        // Release injected keys/buttons before the physical devices, matching
+        // the explicit Suspend ordering so a queued Apply cannot re-press.
+        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+        send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
+        self.local_capture = false;
+        self.focus_hotkey = FocusHotkey::default();
+        self.pending.clear();
+        self.deferred_pointer.clear();
+        self.early_pointer.clear();
+        self.warp_pending = false;
+        // Do not reclaim or broadcast focus: moving focus would make peers
+        // capture and send input into this locked/foreign session.
+    }
+
     async fn on_resume(&mut self, reply: oneshot::Sender<Reply>) {
         if self
             .network_state
@@ -1494,6 +1907,13 @@ impl Runtime {
             let _ = reply.send(Reply::coded(
                 ReplyCode::NoActiveNetwork,
                 "no active network",
+            ));
+            return;
+        }
+        if self.logind_lockdown {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::CaptureSuspended,
+                "capture blocked: the session is locked or another user is active",
             ));
             return;
         }
@@ -1524,6 +1944,13 @@ impl Runtime {
     }
 
     async fn on_take_focus(&mut self, reply: oneshot::Sender<Reply>) {
+        if self.logind_lockdown {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::CaptureSuspended,
+                "capture blocked: the session is locked, inactive, or another user is active",
+            ));
+            return;
+        }
         if self
             .network_state
             .lock()
@@ -1782,6 +2209,7 @@ impl Runtime {
         if active.as_deref() != Some(network.as_str())
             || !self.connected.contains(&peer)
             || self.focus != self.local
+            || !inbound_session_allows_input(self.session_enabled, self.logind_lockdown)
             || events.len() > 64
             || events
                 .iter()
@@ -1921,6 +2349,7 @@ impl Runtime {
         };
         if source != peer
             || self.focus != self.local
+            || !inbound_session_allows_input(self.session_enabled, self.logind_lockdown)
             || epoch != self.generation as u32
             || events.len() > 512
             || !inbound_input_allowed(&events)
@@ -2096,7 +2525,10 @@ impl Runtime {
                 // first crossing after a manual takeover).
                 // Warp on every edge-side handoff, not only
                 // when the local focus bit changed.
-                if let Some(side) = side.as_deref() {
+                if let Some(side) = side
+                    .as_deref()
+                    .filter(|_| self.session_enabled && !self.logind_lockdown)
+                {
                     // A warp leaves the target cursor
                     // on the outer pixel. KWin can
                     // emit one delayed entry edge after
@@ -2178,7 +2610,7 @@ impl Runtime {
             // Replay pointer packets that arrived
             // before the TCP Focus message established
             // this epoch.
-            if self.focus == self.local {
+            if self.focus == self.local && self.session_enabled && !self.logind_lockdown {
                 let expected = self.generation as u32;
                 let mut early = Vec::new();
                 let mut remaining = Vec::new();
@@ -2716,5 +3148,122 @@ mod output_remap_tests {
         let outputs = [output(1)];
         let edges = remap_output_edges(&outputs, &[edge(1)]);
         assert_eq!(edges, vec![edge(1)]);
+    }
+}
+
+#[cfg(test)]
+mod logind_policy_tests {
+    use super::{
+        LogindPolicy, LogindState, lock_status_label, logind_confirms_unlock, logind_policy,
+    };
+
+    const TARGET: u32 = 1000;
+
+    fn state(locked: Option<bool>, active_uid: Option<u32>) -> LogindState {
+        LogindState {
+            locked,
+            active: Some(true),
+            active_uid,
+        }
+    }
+
+    fn state_with_active(
+        active: Option<bool>,
+        locked: Option<bool>,
+        active_uid: Option<u32>,
+    ) -> LogindState {
+        LogindState {
+            locked,
+            active,
+            active_uid,
+        }
+    }
+
+    #[test]
+    fn locked_session_fails_closed() {
+        assert_eq!(
+            logind_policy(&state(Some(true), Some(TARGET)), TARGET),
+            LogindPolicy::Locked
+        );
+    }
+
+    #[test]
+    fn unlocked_target_user_allows_capture() {
+        assert_eq!(
+            logind_policy(&state(Some(false), Some(TARGET)), TARGET),
+            LogindPolicy::Allow
+        );
+    }
+
+    #[test]
+    fn unlocked_other_user_fails_closed() {
+        assert_eq!(
+            logind_policy(&state(Some(false), Some(2000)), TARGET),
+            LogindPolicy::UserMismatch { uid: 2000 }
+        );
+    }
+
+    #[test]
+    fn unknown_state_fails_closed() {
+        assert_eq!(
+            logind_policy(&state(None, None), TARGET),
+            LogindPolicy::Unknown
+        );
+        assert_eq!(
+            logind_policy(&state(None, Some(TARGET)), TARGET),
+            LogindPolicy::Unknown
+        );
+        assert_eq!(
+            logind_policy(&state(Some(false), None), TARGET),
+            LogindPolicy::Unknown
+        );
+    }
+
+    #[test]
+    fn inbound_input_requires_an_enabled_unlocked_session() {
+        assert!(super::inbound_session_allows_input(true, false));
+        assert!(!super::inbound_session_allows_input(false, false));
+        assert!(!super::inbound_session_allows_input(true, true));
+        assert!(!super::inbound_session_allows_input(false, true));
+    }
+
+    #[test]
+    fn inactive_session_fails_closed() {
+        assert_eq!(
+            logind_policy(
+                &state_with_active(Some(false), Some(false), Some(TARGET)),
+                TARGET
+            ),
+            LogindPolicy::Inactive
+        );
+    }
+
+    #[test]
+    fn other_user_fails_closed_even_when_lock_is_unknown() {
+        assert_eq!(
+            logind_policy(&state(None, Some(2000)), TARGET),
+            LogindPolicy::UserMismatch { uid: 2000 }
+        );
+    }
+
+    #[test]
+    fn only_a_confirmed_unlock_clears_a_lockdown() {
+        assert!(logind_confirms_unlock(
+            &state(Some(false), Some(TARGET)),
+            TARGET
+        ));
+        assert!(!logind_confirms_unlock(&state(None, Some(TARGET)), TARGET));
+        assert!(!logind_confirms_unlock(&state(Some(false), None), TARGET));
+        assert!(!logind_confirms_unlock(
+            &state(Some(false), Some(2000)),
+            TARGET
+        ));
+    }
+
+    #[test]
+    fn status_lock_labels_match_the_cli_contract() {
+        assert_eq!(lock_status_label(Some(true)), "Locked");
+        assert_eq!(lock_status_label(Some(false)), "Unlocked");
+        assert_eq!(lock_status_label(None), "Unknown");
     }
 }

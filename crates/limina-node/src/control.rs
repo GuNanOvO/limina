@@ -1,7 +1,9 @@
+use std::ffi::OsStr;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use limina_ipc::{Command, Reply, ReplyCode, Status};
@@ -12,6 +14,126 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::pairing::PairingService;
 use crate::runtime::{Event, gid_for_name, persist_layout, remap_output_edges};
+
+/// Overrides the executable allowlist for development and integration tests.
+/// Absolute paths are merged into the built-in list; relative entries are
+/// ignored so the working directory can never widen the policy.
+const CONTROL_ALLOW_EXE_ENV: &str = "LIMINA_CONTROL_ALLOW_EXE";
+
+/// Executables that may talk to the control socket. Root and the target user
+/// are still checked first; this list prevents another binary run by an
+/// otherwise acceptable uid from issuing privileged daemon commands.
+const DEFAULT_CONTROL_EXES: [&str; 6] = [
+    "/usr/local/bin/limina",
+    "/usr/local/bin/limina-agent",
+    "/usr/local/bin/limina-bridge",
+    "/usr/bin/limina",
+    "/usr/bin/limina-agent",
+    "/usr/bin/limina-bridge",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ControlReject {
+    Uid { uid: u32 },
+    PidUnavailable { uid: u32 },
+    ExeUnavailable { uid: u32, pid: u32 },
+    ExeNotAllowed { uid: u32, pid: u32, exe: PathBuf },
+}
+
+impl fmt::Display for ControlReject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Uid { uid } => write!(f, "uid {uid} is neither root nor the target user"),
+            Self::PidUnavailable { uid } => write!(f, "peer pid unavailable for uid {uid}"),
+            Self::ExeUnavailable { uid, pid } => {
+                write!(f, "cannot resolve /proc/{pid}/exe for uid {uid}")
+            }
+            Self::ExeNotAllowed { uid, pid, exe } => write!(
+                f,
+                "{} for uid {uid} pid {pid} is not allowlisted",
+                exe.display()
+            ),
+        }
+    }
+}
+
+/// Built-in allowlist plus `LIMINA_CONTROL_ALLOW_EXE`, with every entry
+/// canonicalized. Entries that cannot be resolved now are dropped: a path
+/// that does not exist cannot be the executable of a live process, and
+/// keeping it would only invite symlink races.
+pub(crate) fn control_exe_allowlist() -> Vec<PathBuf> {
+    control_exe_allowlist_with(std::env::var_os(CONTROL_ALLOW_EXE_ENV).as_deref())
+}
+
+fn control_exe_allowlist_with(extra: Option<&OsStr>) -> Vec<PathBuf> {
+    canonical_allowlist(control_exe_entries(extra))
+}
+
+fn control_exe_entries(extra: Option<&OsStr>) -> Vec<PathBuf> {
+    let mut entries: Vec<PathBuf> = DEFAULT_CONTROL_EXES.iter().map(PathBuf::from).collect();
+    let Some(extra) = extra else {
+        return entries;
+    };
+    for entry in extra.to_string_lossy().split(':') {
+        if entry.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(entry);
+        if path.is_absolute() {
+            entries.push(path);
+        } else {
+            tracing::warn!(%entry, "ignoring relative LIMINA_CONTROL_ALLOW_EXE entry");
+        }
+    }
+    entries
+}
+
+fn canonical_allowlist(entries: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut allowed = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match fs::canonicalize(&entry) {
+            Ok(path) => {
+                if !allowed.contains(&path) {
+                    allowed.push(path);
+                }
+            }
+            Err(err) => {
+                tracing::debug!(path = %entry.display(), %err, "control allowlist entry unavailable");
+            }
+        }
+    }
+    allowed
+}
+
+fn canonical_proc_exe(pid: u32) -> Option<PathBuf> {
+    fs::canonicalize(Path::new("/proc").join(pid.to_string()).join("exe")).ok()
+}
+
+/// Fail closed unless the uid is root/target and the peer executable resolves
+/// to an allowlisted canonical path. `pid`/`exe` are `None` when the kernel or
+/// procfs could not provide them.
+fn authorize_peer(
+    uid: u32,
+    pid: Option<u32>,
+    exe: Option<&Path>,
+    allowed_uid: u32,
+    allowlist: &[PathBuf],
+) -> Result<(), ControlReject> {
+    if uid != 0 && uid != allowed_uid {
+        return Err(ControlReject::Uid { uid });
+    }
+    let pid = pid.ok_or(ControlReject::PidUnavailable { uid })?;
+    let exe = exe.ok_or(ControlReject::ExeUnavailable { uid, pid })?;
+    if allowlist.iter().any(|allowed| allowed == exe) {
+        Ok(())
+    } else {
+        Err(ControlReject::ExeNotAllowed {
+            uid,
+            pid,
+            exe: exe.to_path_buf(),
+        })
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_control(
@@ -48,6 +170,7 @@ pub(crate) async fn serve_control(
         }
     }
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
+    let allowlist = control_exe_allowlist();
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(value) => value,
@@ -56,11 +179,18 @@ pub(crate) async fn serve_control(
                 continue;
             }
         };
-        let Ok(cred) = stream.peer_cred() else {
-            continue;
+        let cred = match stream.peer_cred() {
+            Ok(cred) => cred,
+            Err(err) => {
+                tracing::warn!(%err, "control peer rejected: credentials unavailable");
+                continue;
+            }
         };
-        if cred.uid() != 0 && cred.uid() != allowed_uid {
-            tracing::warn!(uid = cred.uid(), "control uid rejected");
+        let uid = cred.uid();
+        let pid = cred.pid().and_then(|pid| u32::try_from(pid).ok());
+        let exe = pid.and_then(canonical_proc_exe);
+        if let Err(reject) = authorize_peer(uid, pid, exe.as_deref(), allowed_uid, &allowlist) {
+            tracing::warn!(uid, pid = ?pid, reason = %reject, "control peer rejected");
             continue;
         }
         let status = status.clone();
@@ -350,4 +480,109 @@ pub(crate) async fn write_reply<W: tokio::io::AsyncWrite + Unpin>(
     line.push(b'\n');
     stream.write_all(&line).await?;
     stream.flush().await
+}
+
+#[cfg(test)]
+mod control_access_tests {
+    use super::{ControlReject, authorize_peer, canonical_allowlist, control_exe_allowlist_with};
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn temp_binary(dir: &tempfile::TempDir, name: &str) -> PathBuf {
+        let path = dir.path().join(name);
+        fs::write(&path, b"#!/bin/sh\nexit 0\n").expect("write test executable");
+        fs::canonicalize(path).expect("canonicalize test executable")
+    }
+
+    #[test]
+    fn uid_gate_allows_root_and_target_user_only() {
+        assert_eq!(
+            authorize_peer(0, None, None, 1000, &[]),
+            Err(ControlReject::PidUnavailable { uid: 0 })
+        );
+        assert_eq!(
+            authorize_peer(1001, Some(7), None, 1000, &[]),
+            Err(ControlReject::Uid { uid: 1001 })
+        );
+        assert_eq!(
+            authorize_peer(1000, Some(7), None, 1000, &[]),
+            Err(ControlReject::ExeUnavailable { uid: 1000, pid: 7 })
+        );
+    }
+
+    #[test]
+    fn allowlisted_executable_is_accepted_for_root_and_target_user() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let binary = temp_binary(&dir, "limina");
+        let allowlist = canonical_allowlist(vec![binary.clone()]);
+        assert!(authorize_peer(1000, Some(42), Some(&binary), 1000, &allowlist).is_ok());
+        assert!(authorize_peer(0, Some(42), Some(&binary), 1000, &allowlist).is_ok());
+    }
+
+    #[test]
+    fn uid_is_checked_before_the_executable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let binary = temp_binary(&dir, "limina");
+        let allowlist = canonical_allowlist(vec![binary.clone()]);
+        assert_eq!(
+            authorize_peer(1001, Some(42), Some(&binary), 1000, &allowlist),
+            Err(ControlReject::Uid { uid: 1001 })
+        );
+    }
+
+    #[test]
+    fn other_executable_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let allowed = temp_binary(&dir, "limina");
+        let other = temp_binary(&dir, "untrusted");
+        let allowlist = canonical_allowlist(vec![allowed]);
+        assert_eq!(
+            authorize_peer(1000, Some(42), Some(&other), 1000, &allowlist),
+            Err(ControlReject::ExeNotAllowed {
+                uid: 1000,
+                pid: 42,
+                exe: other,
+            })
+        );
+    }
+
+    #[test]
+    fn missing_pid_or_exe_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let binary = temp_binary(&dir, "limina");
+        let allowlist = canonical_allowlist(vec![binary.clone()]);
+        assert_eq!(
+            authorize_peer(1000, None, Some(&binary), 1000, &allowlist),
+            Err(ControlReject::PidUnavailable { uid: 1000 })
+        );
+        assert_eq!(
+            authorize_peer(1000, Some(42), None, 1000, &allowlist),
+            Err(ControlReject::ExeUnavailable { uid: 1000, pid: 42 })
+        );
+    }
+
+    #[test]
+    fn override_merges_absolute_paths_and_ignores_relative_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let binary = temp_binary(&dir, "limina-dev");
+        let spec = format!(
+            "/nonexistent/limina-override:{}:relative/limina",
+            binary.display()
+        );
+        let allowlist = control_exe_allowlist_with(Some(OsStr::new(&spec)));
+        assert!(allowlist.contains(&binary));
+        assert!(
+            !allowlist
+                .iter()
+                .any(|path| path.ends_with("relative/limina"))
+        );
+    }
+
+    #[test]
+    fn missing_override_paths_are_dropped() {
+        let missing = "/nonexistent/limina-override";
+        let allowlist = control_exe_allowlist_with(Some(OsStr::new(missing)));
+        assert!(!allowlist.iter().any(|path| path == &PathBuf::from(missing)));
+    }
 }

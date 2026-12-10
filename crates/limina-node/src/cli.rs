@@ -29,8 +29,7 @@ pub(crate) struct Args {
     pub(crate) helper_socket: Option<PathBuf>,
     #[arg(long)]
     pub(crate) target_uid: Option<u32>,
-    /// Accepted for systemd unit compatibility; the symmetric node has no
-    /// per-seat role yet.
+    /// logind seat whose active session and lock state gate input capture.
     #[arg(long, default_value = "seat0")]
     pub(crate) seat: String,
     #[arg(long)]
