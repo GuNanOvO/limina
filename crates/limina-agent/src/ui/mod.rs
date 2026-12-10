@@ -1,0 +1,147 @@
+mod canvas;
+mod modals;
+mod theme;
+pub(crate) mod views;
+mod widgets;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use eframe::egui;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::model::{Action, Model, View};
+use crate::settings::Settings;
+
+use theme::{CANVAS, INK, semibold};
+
+pub struct AgentApp {
+    model: Arc<Mutex<Model>>,
+    actions: UnboundedSender<Action>,
+    repaint: Arc<Mutex<Option<egui::Context>>>,
+    socket: std::path::PathBuf,
+    settings: Settings,
+    close_prompt: bool,
+    quitting: bool,
+    was_visible: bool,
+    native_wayland: bool,
+}
+
+impl AgentApp {
+    pub fn new(
+        model: Arc<Mutex<Model>>,
+        actions: UnboundedSender<Action>,
+        repaint: Arc<Mutex<Option<egui::Context>>>,
+        socket: std::path::PathBuf,
+        settings: Settings,
+        initially_visible: bool,
+        native_wayland: bool,
+    ) -> Self {
+        Self {
+            model,
+            actions,
+            repaint,
+            socket,
+            settings,
+            close_prompt: false,
+            quitting: false,
+            was_visible: initially_visible,
+            native_wayland,
+        }
+    }
+}
+
+impl eframe::App for AgentApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Ok(mut slot) = self.repaint.lock() {
+            *slot = Some(ctx.clone());
+        }
+        let Ok(mut model) = self.model.lock() else {
+            return;
+        };
+        if ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_prompt = true;
+        }
+        if model.visible != self.was_visible {
+            if model.visible {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                if !self.native_wayland {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            } else if !self.native_wayland {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            self.was_visible = model.visible;
+        }
+        if !model.visible && self.native_wayland {
+            // winit cannot hide/unminimize a native Wayland toplevel. Treat a
+            // Hide request as the close prompt instead of freezing this frame.
+            model.visible = true;
+            self.was_visible = true;
+            self.close_prompt = true;
+        }
+        if !model.visible {
+            return;
+        }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(CANVAS)
+                    .inner_margin(egui::Margin::same(28)),
+            )
+            .show(ctx, |ui| {
+                Self::title_bar(ui, ctx, &model, &self.actions, self.native_wayland);
+                if matches!(model.view, View::Status | View::Layout | View::Settings) {
+                    Self::nav_bar(ui, &model, &self.actions);
+                }
+                egui::ScrollArea::vertical()
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        match model.view {
+                            View::Pairing => Self::pairing_view(ui, &mut model, &self.actions),
+                            View::Layout => {
+                                views::layout::layout_view(ui, &mut model, &self.actions)
+                            }
+                            View::Settings => {
+                                Self::settings_view(ui, &model, &mut self.settings, &self.actions)
+                            }
+                            View::Status => Self::status_view(ui, &mut model, &self.actions),
+                        }
+                    });
+            });
+        modals::network_confirm_dialog(ctx, &mut model, &self.actions);
+        if self.quitting {
+            egui::Modal::new(egui::Id::new("quitting-modal"))
+                .frame(
+                    egui::Frame::new()
+                        .fill(CANVAS)
+                        .stroke(egui::Stroke::new(1.5_f32, INK))
+                        .inner_margin(egui::Margin::same(20)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(300.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(semibold("Stopping Limina…", 15.0));
+                    });
+                });
+        }
+        let busy = model.busy;
+        drop(model);
+        if self.close_prompt {
+            self.close_dialog(ctx);
+        }
+        if self.quitting || busy {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else {
+            // The focus map is informational, not worth a continuous
+            // software-GL repaint. It updates with the 900ms status poll and
+            // with real input events.
+            ctx.request_repaint_after(Duration::from_millis(900));
+        }
+    }
+}

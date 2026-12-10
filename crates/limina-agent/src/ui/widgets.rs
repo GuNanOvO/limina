@@ -1,0 +1,385 @@
+use eframe::egui;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::i18n::{t, tr};
+use crate::model::{Action, Model, View};
+
+use super::AgentApp;
+use super::theme::{
+    ACCENT, ACCENT_DARK, CANVAS, INK, MUTED, VERSION, display_family, semibold_family,
+};
+
+impl AgentApp {
+    pub(crate) fn title_bar(
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        model: &Model,
+        actions: &UnboundedSender<Action>,
+        native_wayland: bool,
+    ) {
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 36.0),
+            egui::Sense::click_and_drag(),
+        );
+        ui.painter().rect_filled(rect, 0.0, CANVAS);
+        ui.painter().text(
+            egui::pos2(rect.left() + 2.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "LIMINA",
+            egui::FontId::new(12.0, display_family()),
+            INK,
+        );
+        let mode = if !model.status.enabled {
+            tr("capture paused", "捕获已暂停")
+        } else {
+            tr("session active", "会话运行中")
+        };
+        ui.painter().text(
+            egui::pos2(rect.left() + 64.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            mode,
+            egui::FontId::new(10.0, semibold_family()),
+            MUTED,
+        );
+        if response.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        ui.painter().text(
+            egui::pos2(rect.right() - 118.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            format!("v{VERSION}"),
+            egui::FontId::new(9.0, semibold_family()),
+            MUTED,
+        );
+        let button = 32.0;
+        let close_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - button, rect.top() + 2.0),
+            egui::vec2(button, button),
+        );
+        let min_rect = close_rect.translate(egui::vec2(-button, 0.0));
+        let close = ui.interact(
+            close_rect,
+            egui::Id::new("window-close"),
+            egui::Sense::click(),
+        );
+        let minimize = (!native_wayland && model.tray_available).then(|| {
+            ui.interact(
+                min_rect,
+                egui::Id::new("window-minimize"),
+                egui::Sense::click(),
+            )
+        });
+        if close.hovered() {
+            ui.painter().rect_filled(close_rect, 0.0, ACCENT);
+        }
+        if minimize.as_ref().is_some_and(|response| response.hovered()) {
+            ui.painter().rect_filled(min_rect, 0.0, INK);
+        }
+        let stroke = if close.hovered() {
+            egui::Stroke::new(1.5_f32, CANVAS)
+        } else {
+            egui::Stroke::new(1.5_f32, INK)
+        };
+        let c = close_rect.center();
+        ui.painter().line_segment(
+            [
+                egui::pos2(c.x - 5.0, c.y - 5.0),
+                egui::pos2(c.x + 5.0, c.y + 5.0),
+            ],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [
+                egui::pos2(c.x + 5.0, c.y - 5.0),
+                egui::pos2(c.x - 5.0, c.y + 5.0),
+            ],
+            stroke,
+        );
+        if let Some(minimize) = minimize.as_ref() {
+            let m = min_rect.center();
+            ui.painter().line_segment(
+                [egui::pos2(m.x - 5.0, m.y), egui::pos2(m.x + 5.0, m.y)],
+                egui::Stroke::new(1.5_f32, if minimize.hovered() { CANVAS } else { INK }),
+            );
+        }
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left(), rect.bottom()),
+                egui::pos2(rect.right(), rect.bottom()),
+            ],
+            egui::Stroke::new(1.0_f32, INK),
+        );
+        if close.clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if minimize.as_ref().is_some_and(|response| response.clicked()) {
+            let _ = actions.send(Action::Minimize);
+        }
+    }
+    pub(crate) fn card() -> egui::Frame {
+        egui::Frame::new()
+            .fill(CANVAS)
+            .stroke(egui::Stroke::new(1.5_f32, INK))
+            .corner_radius(0)
+            .inner_margin(egui::Margin::symmetric(18, 16))
+    }
+
+    pub(crate) fn primary_button(
+        ui: &mut egui::Ui,
+        text: impl Into<String>,
+        min_width: f32,
+    ) -> egui::Response {
+        Self::primary_button_enabled(ui, text, min_width, true)
+    }
+
+    pub(crate) fn primary_button_enabled(
+        ui: &mut egui::Ui,
+        text: impl Into<String>,
+        min_width: f32,
+        enabled: bool,
+    ) -> egui::Response {
+        ui.scope(|ui| {
+            let mut visuals = ui.visuals().clone();
+            visuals.widgets.inactive.bg_fill = ACCENT;
+            visuals.widgets.inactive.weak_bg_fill = ACCENT;
+            visuals.widgets.inactive.bg_stroke = egui::Stroke::new(2.0_f32, ACCENT);
+            visuals.widgets.inactive.fg_stroke = egui::Stroke::new(2.0_f32, INK);
+            visuals.widgets.hovered.bg_fill = INK;
+            visuals.widgets.hovered.weak_bg_fill = INK;
+            visuals.widgets.hovered.bg_stroke = egui::Stroke::new(2.0_f32, INK);
+            visuals.widgets.hovered.fg_stroke = egui::Stroke::new(2.0_f32, CANVAS);
+            visuals.widgets.active.bg_fill = ACCENT_DARK;
+            visuals.widgets.active.weak_bg_fill = ACCENT_DARK;
+            visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, ACCENT_DARK);
+            visuals.widgets.active.fg_stroke = egui::Stroke::new(2.0_f32, CANVAS);
+            ui.style_mut().visuals = visuals;
+            ui.add_enabled(
+                enabled,
+                egui::Button::new(
+                    egui::RichText::new(t(text.into()))
+                        .family(semibold_family())
+                        .size(14.0),
+                )
+                .corner_radius(0)
+                .min_size(egui::vec2(min_width, 40.0)),
+            )
+        })
+        .inner
+    }
+
+    pub(crate) fn secondary_button(
+        ui: &mut egui::Ui,
+        text: impl Into<String>,
+        min_width: f32,
+    ) -> egui::Response {
+        ui.add(
+            egui::Button::new(
+                egui::RichText::new(t(text.into()))
+                    .family(semibold_family())
+                    .size(13.0),
+            )
+            .corner_radius(0)
+            .min_size(egui::vec2(min_width, 40.0)),
+        )
+    }
+
+    pub(crate) fn list_button(
+        ui: &mut egui::Ui,
+        text: impl Into<String>,
+        selected: bool,
+    ) -> egui::Response {
+        ui.scope(|ui| {
+            let mut visuals = ui.visuals().clone();
+            visuals.widgets.inactive.bg_fill = if selected { ACCENT } else { CANVAS };
+            visuals.widgets.inactive.weak_bg_fill = if selected { ACCENT } else { CANVAS };
+            visuals.widgets.inactive.bg_stroke =
+                egui::Stroke::new(1.5_f32, if selected { ACCENT } else { INK });
+            visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.5_f32, INK);
+            visuals.widgets.hovered.bg_fill = INK;
+            visuals.widgets.hovered.weak_bg_fill = INK;
+            visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, INK);
+            visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.5_f32, CANVAS);
+            visuals.widgets.active.bg_fill = ACCENT_DARK;
+            visuals.widgets.active.weak_bg_fill = ACCENT_DARK;
+            visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, ACCENT_DARK);
+            visuals.widgets.active.fg_stroke = egui::Stroke::new(2.0_f32, CANVAS);
+            ui.style_mut().visuals = visuals;
+            ui.add(
+                egui::Button::new(
+                    egui::RichText::new(t(text.into()))
+                        .family(semibold_family())
+                        .size(12.0),
+                )
+                .corner_radius(0)
+                .min_size(egui::vec2(ui.available_width(), 40.0)),
+            )
+        })
+        .inner
+    }
+
+    pub(crate) fn ghost_button(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+        ui.scope(|ui| {
+            let mut visuals = ui.visuals().clone();
+            visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, MUTED);
+            visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, INK);
+            visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, ACCENT_DARK);
+            ui.style_mut().visuals = visuals;
+            ui.add(
+                egui::Button::new(
+                    egui::RichText::new(t(text.into()))
+                        .family(semibold_family())
+                        .size(13.0),
+                )
+                .frame(false)
+                .min_size(egui::vec2(0.0, 40.0)),
+            )
+        })
+        .inner
+    }
+
+    pub(crate) fn status_row(ui: &mut egui::Ui, label_text: &str, value: &str, accent: bool) {
+        let width = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.text(
+            egui::pos2(rect.left(), rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            t(label_text),
+            egui::FontId::new(10.0, semibold_family()),
+            MUTED,
+        );
+        painter.text(
+            egui::pos2(rect.right(), rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            t(value),
+            egui::FontId::new(13.0, semibold_family()),
+            if accent { ACCENT_DARK } else { INK },
+        );
+        painter.line_segment(
+            [
+                egui::pos2(rect.left(), rect.bottom()),
+                egui::pos2(rect.right(), rect.bottom()),
+            ],
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(232, 227, 227)),
+        );
+    }
+
+    pub(crate) fn nav_tab(
+        ui: &mut egui::Ui,
+        text: &str,
+        active: bool,
+        width: f32,
+    ) -> egui::Response {
+        ui.scope(|ui| {
+            let mut visuals = ui.visuals().clone();
+            visuals.widgets.inactive.fg_stroke =
+                egui::Stroke::new(1.0_f32, if active { INK } else { MUTED });
+            visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, ACCENT_DARK);
+            visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, ACCENT_DARK);
+            ui.style_mut().visuals = visuals;
+            ui.add(
+                egui::Button::new(
+                    egui::RichText::new(t(text))
+                        .family(semibold_family())
+                        .size(11.0),
+                )
+                .frame(false)
+                .min_size(egui::vec2(width, 32.0)),
+            )
+        })
+        .inner
+    }
+
+    pub(crate) fn nav_bar(ui: &mut egui::Ui, model: &Model, actions: &UnboundedSender<Action>) {
+        let nav = ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("LIMINA")
+                    .family(display_family())
+                    .size(12.0)
+                    .color(INK),
+            );
+            ui.add_space(18.0);
+            let status = Self::nav_tab(ui, "Status", model.view == View::Status, 46.0);
+            if status.clicked() {
+                let _ = actions.send(Action::Show);
+            }
+            if model.view == View::Status {
+                let rect = status.rect;
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left(), rect.bottom() - 1.0),
+                        egui::pos2(rect.right(), rect.bottom() - 1.0),
+                    ],
+                    egui::Stroke::new(2.0_f32, ACCENT),
+                );
+            }
+            let layout = Self::nav_tab(ui, "Layout", model.view == View::Layout, 52.0);
+            if layout.clicked() {
+                let _ = actions.send(Action::ShowLayout);
+            }
+            if model.view == View::Layout {
+                let rect = layout.rect;
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left(), rect.bottom() - 1.0),
+                        egui::pos2(rect.right(), rect.bottom() - 1.0),
+                    ],
+                    egui::Stroke::new(2.0_f32, ACCENT),
+                );
+            }
+            let settings_tab = Self::nav_tab(ui, "Settings", model.view == View::Settings, 62.0);
+            if settings_tab.clicked() {
+                let _ = actions.send(Action::ShowSettings);
+            }
+            if model.view == View::Settings {
+                let rect = settings_tab.rect;
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left(), rect.bottom() - 1.0),
+                        egui::pos2(rect.right(), rect.bottom() - 1.0),
+                    ],
+                    egui::Stroke::new(2.0_f32, ACCENT),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let ready = model.link_error.is_none() && !model.status.role.is_empty();
+                let response = ui.label(
+                    egui::RichText::new(t(if ready {
+                        "daemon online"
+                    } else {
+                        "daemon offline"
+                    }))
+                    .size(10.0)
+                    .color(MUTED),
+                );
+                let dot = egui::pos2(response.rect.left() - 8.0, response.rect.center().y);
+                let pulse = if ready {
+                    0.6 + 0.4 * (ui.ctx().input(|i| i.time) as f32 * 2.0).sin().abs()
+                } else {
+                    1.0
+                };
+                if ready {
+                    ui.painter()
+                        .circle_filled(dot, 3.0, ACCENT.gamma_multiply(pulse));
+                } else {
+                    ui.painter().rect_stroke(
+                        egui::Rect::from_center_size(dot, egui::vec2(6.0, 6.0)),
+                        0.0,
+                        egui::Stroke::new(1.0_f32, MUTED),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            });
+        });
+        ui.add_space(6.0);
+        let rect = nav.response.rect;
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left(), rect.bottom() + 6.0),
+                egui::pos2(rect.right(), rect.bottom() + 6.0),
+            ],
+            egui::Stroke::new(1.0_f32, INK),
+        );
+        ui.add_space(10.0);
+    }
+}
