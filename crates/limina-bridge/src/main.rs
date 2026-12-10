@@ -33,6 +33,73 @@ struct Args {
     edge_repeat_ms: u64,
 }
 
+/// One control-socket request is a single compact JSON line.
+fn encode_frame(payload: &serde_json::Value) -> Result<Vec<u8>, serde_json::Error> {
+    let mut line = serde_json::to_vec(payload)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+const STATUS_FRAME: &[u8] = b"{\"cmd\":\"status\"}\n";
+
+/// A hint is tried once, then retried once on a fresh connection.
+const FORWARD_ATTEMPTS: usize = 2;
+
+fn final_forward_attempt(attempt: usize) -> bool {
+    attempt + 1 >= FORWARD_ATTEMPTS
+}
+
+fn parse_reply(line: &str) -> Option<Reply> {
+    serde_json::from_str(line.trim()).ok()
+}
+
+fn parse_edge_side(side: &str) -> Result<&str, String> {
+    match side {
+        "left" | "right" | "top" | "bottom" => Ok(side),
+        _ => Err(format!("invalid edge side: {side}")),
+    }
+}
+
+fn parse_output_id(output: i32) -> Result<u16, String> {
+    u16::try_from(output).map_err(|_| format!("invalid output id: {output}"))
+}
+
+fn parse_screens_json(json: &str) -> Result<serde_json::Value, String> {
+    let outputs: serde_json::Value =
+        serde_json::from_str(json).map_err(|err| format!("invalid screens JSON: {err}"))?;
+    if !outputs.is_array() {
+        return Err("screens payload must be an array".to_owned());
+    }
+    Ok(outputs)
+}
+
+fn edge_payload(
+    output: u16,
+    side: &str,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> serde_json::Value {
+    json!({
+        "cmd": "edge",
+        "output": output,
+        "side": side,
+        "x": x,
+        "y": y,
+        "width": width,
+        "height": height,
+    })
+}
+
+fn screens_payload(outputs: serde_json::Value) -> serde_json::Value {
+    json!({ "cmd": "report_outputs", "outputs": outputs })
+}
+
+fn edge_repeat_interval(millis: u64) -> Duration {
+    Duration::from_millis(millis.max(10))
+}
+
 #[derive(Clone)]
 struct Bridge {
     socket: Arc<PathBuf>,
@@ -59,46 +126,21 @@ impl Bridge {
         width: i32,
         height: i32,
     ) -> zbus::fdo::Result<bool> {
-        let side = match side.as_str() {
-            "left" | "right" | "top" | "bottom" => side,
-            _ => {
-                return Err(zbus::fdo::Error::InvalidArgs(format!(
-                    "invalid edge side: {side}"
-                )));
-            }
-        };
-        let output = u16::try_from(output)
-            .map_err(|_| zbus::fdo::Error::InvalidArgs(format!("invalid output id: {output}")))?;
+        let side = parse_edge_side(&side).map_err(zbus::fdo::Error::InvalidArgs)?;
+        let output = parse_output_id(output).map_err(zbus::fdo::Error::InvalidArgs)?;
         let reply = self
             .forward_on(
                 &self.control,
-                json!({
-                    "cmd": "edge",
-                    "output": output,
-                    "side": side,
-                    "x": x,
-                    "y": y,
-                    "width": width,
-                    "height": height,
-                }),
+                edge_payload(output, side, x, y, width, height),
             )
             .await;
         Ok(reply.is_some_and(|reply| reply.ok))
     }
 
     async fn screens(&self, json: String) -> zbus::fdo::Result<bool> {
-        let outputs: serde_json::Value = serde_json::from_str(&json)
-            .map_err(|err| zbus::fdo::Error::InvalidArgs(format!("invalid screens JSON: {err}")))?;
-        if !outputs.is_array() {
-            return Err(zbus::fdo::Error::InvalidArgs(
-                "screens payload must be an array".to_owned(),
-            ));
-        }
+        let outputs = parse_screens_json(&json).map_err(zbus::fdo::Error::InvalidArgs)?;
         let reply = self
-            .forward_on(
-                &self.screens_control,
-                json!({ "cmd": "report_outputs", "outputs": outputs }),
-            )
+            .forward_on(&self.screens_control, screens_payload(outputs))
             .await;
         Ok(reply.is_some_and(|reply| reply.ok))
     }
@@ -122,24 +164,24 @@ impl Bridge {
         control: &Arc<Mutex<Option<BufReader<UnixStream>>>>,
         payload: serde_json::Value,
     ) -> Option<Reply> {
-        let mut line = match serde_json::to_vec(&payload) {
+        let line = match encode_frame(&payload) {
             Ok(line) => line,
             Err(err) => {
                 eprintln!("limina-bridge: encode failed: {err}");
                 return None;
             }
         };
-        line.push(b'\n');
         // Keep one long-lived control connection. Opening a fresh Unix socket
         // for every edge hint adds a connect/accept round trip directly to the
         // handoff latency.
         let mut control = control.lock().await;
-        for attempt in 0..2 {
+        for attempt in 0..FORWARD_ATTEMPTS {
+            let final_attempt = final_forward_attempt(attempt);
             if control.is_none() {
                 match UnixStream::connect(self.socket.as_path()).await {
                     Ok(stream) => *control = Some(BufReader::new(stream)),
                     Err(err) => {
-                        if attempt == 1 {
+                        if final_attempt {
                             eprintln!("limina-bridge: control socket unavailable: {err}");
                         }
                         continue;
@@ -163,15 +205,15 @@ impl Bridge {
             })
             .await;
             match result {
-                Ok(Ok(reply)) => return serde_json::from_str::<Reply>(reply.trim()).ok(),
+                Ok(Ok(reply)) => return parse_reply(&reply),
                 Ok(Err(err)) => {
-                    if attempt == 1 {
+                    if final_attempt {
                         eprintln!("limina-bridge: forward failed: {err}");
                     }
                     *control = None;
                 }
                 Err(_) => {
-                    if attempt == 1 {
+                    if final_attempt {
                         eprintln!("limina-bridge: forward timed out");
                     }
                     *control = None;
@@ -196,7 +238,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if x11 {
         println!("limina-bridge: X11 polling -> {}", socket.display());
         match tokio::task::spawn_blocking(move || {
-            run_x11(socket, Duration::from_millis(args.edge_repeat_ms.max(10)))
+            run_x11(socket, edge_repeat_interval(args.edge_repeat_ms))
         })
         .await
         {
@@ -299,16 +341,12 @@ async fn read_status(
             *connection = Some(BufReader::new(UnixStream::connect(socket).await.ok()?));
         }
         let stream = connection.as_mut()?;
-        stream
-            .get_mut()
-            .write_all(b"{\"cmd\":\"status\"}\n")
-            .await
-            .ok()?;
+        stream.get_mut().write_all(STATUS_FRAME).await.ok()?;
         let mut line = String::new();
         if stream.read_line(&mut line).await.ok()? == 0 {
             return None;
         }
-        serde_json::from_str::<Reply>(line.trim()).ok()?.status
+        parse_reply(&line)?.status
     })
     .await;
     match result {
@@ -528,5 +566,216 @@ fn run_x11(
             }
         }
         std::thread::sleep(Duration::from_millis(16));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_args(args: &[&str]) -> Result<Args, clap::Error> {
+        Args::try_parse_from(args)
+    }
+
+    #[test]
+    fn args_defaults_match_documented_values() {
+        let args = parse_args(&["limina-bridge"]).expect("defaults parse");
+        assert!(args.socket.is_none());
+        assert_eq!(args.bus_name, "org.limina.Bridge");
+        assert!(!args.x11);
+        assert_eq!(args.edge_repeat_ms, 40);
+    }
+
+    #[test]
+    fn args_parse_socket_bus_name_x11_and_repeat() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("control.sock");
+        let socket_arg = socket.to_str().expect("utf-8 temp path");
+        let args = parse_args(&[
+            "limina-bridge",
+            "--socket",
+            socket_arg,
+            "--bus-name",
+            "org.example.Bridge",
+            "--x11",
+            "--edge-repeat-ms",
+            "125",
+        ])
+        .expect("explicit options parse");
+        assert_eq!(args.socket.as_deref(), Some(socket.as_path()));
+        assert_eq!(args.bus_name, "org.example.Bridge");
+        assert!(args.x11);
+        assert_eq!(args.edge_repeat_ms, 125);
+    }
+
+    #[test]
+    fn args_reject_invalid_edge_repeat() {
+        let err = parse_args(&["limina-bridge", "--edge-repeat-ms", "soon"])
+            .expect_err("non-numeric repeat interval is rejected");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn args_reject_missing_socket_value() {
+        assert!(parse_args(&["limina-bridge", "--socket"]).is_err());
+    }
+
+    #[test]
+    fn args_reject_unknown_flag() {
+        assert!(parse_args(&["limina-bridge", "--no-such-flag"]).is_err());
+    }
+
+    #[test]
+    fn frame_ends_with_exactly_one_newline() {
+        let frame = encode_frame(&json!({ "cmd": "status" })).expect("frame encodes");
+        assert_eq!(frame, b"{\"cmd\":\"status\"}\n");
+        assert_eq!(frame.iter().filter(|byte| **byte == b'\n').count(), 1);
+        let value: serde_json::Value =
+            serde_json::from_slice(&frame[..frame.len() - 1]).expect("frame body is JSON");
+        assert_eq!(value, json!({ "cmd": "status" }));
+    }
+
+    #[test]
+    fn status_frame_is_a_single_json_line() {
+        assert_eq!(STATUS_FRAME.last(), Some(&b'\n'));
+        let body = &STATUS_FRAME[..STATUS_FRAME.len() - 1];
+        assert!(!body.contains(&b'\n'));
+        let value: serde_json::Value = serde_json::from_slice(body).expect("status frame is JSON");
+        assert_eq!(value, json!({ "cmd": "status" }));
+    }
+
+    #[test]
+    fn edge_payload_serializes_synthetic_arguments() {
+        let payload = edge_payload(65535, "bottom", -1, 1079, 1920, 1080);
+        assert_eq!(
+            payload,
+            json!({
+                "cmd": "edge",
+                "output": 65535,
+                "side": "bottom",
+                "x": -1,
+                "y": 1079,
+                "width": 1920,
+                "height": 1080,
+            })
+        );
+    }
+
+    #[test]
+    fn screens_payload_wraps_output_array() {
+        let outputs = parse_screens_json(r#"[{"id":3,"width":1920}]"#).expect("outputs parse");
+        assert_eq!(
+            screens_payload(outputs),
+            json!({
+                "cmd": "report_outputs",
+                "outputs": [{ "id": 3, "width": 1920 }],
+            })
+        );
+    }
+
+    #[test]
+    fn edge_side_accepts_each_outer_side() {
+        for side in ["left", "right", "top", "bottom"] {
+            assert_eq!(parse_edge_side(side), Ok(side));
+        }
+    }
+
+    #[test]
+    fn edge_side_rejects_unknown_values() {
+        assert_eq!(
+            parse_edge_side("centre").unwrap_err(),
+            "invalid edge side: centre"
+        );
+        assert_eq!(
+            parse_edge_side("Left").unwrap_err(),
+            "invalid edge side: Left"
+        );
+        assert!(parse_edge_side("").is_err());
+    }
+
+    #[test]
+    fn output_id_accepts_the_full_u16_range() {
+        assert_eq!(parse_output_id(0), Ok(0));
+        assert_eq!(parse_output_id(1), Ok(1));
+        assert_eq!(parse_output_id(65535), Ok(65535));
+    }
+
+    #[test]
+    fn output_id_rejects_negative_and_overflowing_ids() {
+        assert_eq!(parse_output_id(-1).unwrap_err(), "invalid output id: -1");
+        assert_eq!(
+            parse_output_id(65536).unwrap_err(),
+            "invalid output id: 65536"
+        );
+        assert_eq!(
+            parse_output_id(i32::MAX).unwrap_err(),
+            format!("invalid output id: {}", i32::MAX)
+        );
+    }
+
+    #[test]
+    fn screens_json_accepts_output_arrays() {
+        let outputs = parse_screens_json(r#"[{"id":0,"width":1920},{"id":7,"height":1080}]"#)
+            .expect("output array parses");
+        assert_eq!(outputs.as_array().map(Vec::len), Some(2));
+        assert!(
+            parse_screens_json("[]")
+                .expect("empty array parses")
+                .as_array()
+                .expect("array")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn screens_json_rejects_malformed_json() {
+        let err = parse_screens_json("[{").unwrap_err();
+        assert!(
+            err.starts_with("invalid screens JSON: "),
+            "unexpected error: {err}"
+        );
+        assert!(parse_screens_json("").is_err());
+    }
+
+    #[test]
+    fn screens_json_rejects_non_array_payloads() {
+        for payload in ["{}", "null", "3", "\"outputs\"", "true"] {
+            assert_eq!(
+                parse_screens_json(payload).unwrap_err(),
+                "screens payload must be an array"
+            );
+        }
+    }
+
+    #[test]
+    fn reply_parses_a_trimmed_valid_frame() {
+        let reply =
+            parse_reply(" {\"ok\":true,\"message\":\"edge accepted\"}\n").expect("reply parses");
+        assert!(reply.ok);
+        assert_eq!(reply.message, "edge accepted");
+        assert!(reply.status.is_none());
+    }
+
+    #[test]
+    fn reply_rejects_malformed_json() {
+        for line in ["{not json", "", "null", "{\"ok\":true}"] {
+            assert!(parse_reply(line).is_none(), "accepted: {line}");
+        }
+    }
+
+    #[test]
+    fn edge_repeat_interval_clamps_to_ten_milliseconds() {
+        assert_eq!(edge_repeat_interval(0), Duration::from_millis(10));
+        assert_eq!(edge_repeat_interval(9), Duration::from_millis(10));
+        assert_eq!(edge_repeat_interval(10), Duration::from_millis(10));
+        assert_eq!(edge_repeat_interval(40), Duration::from_millis(40));
+        assert_eq!(edge_repeat_interval(200), Duration::from_millis(200));
+    }
+
+    #[test]
+    fn forwarding_retries_once_before_reporting_failure() {
+        assert!(!final_forward_attempt(0));
+        assert!(final_forward_attempt(1));
+        assert!(final_forward_attempt(FORWARD_ATTEMPTS));
     }
 }

@@ -1735,6 +1735,7 @@ dependencies = [
  "clap",
  "limina-ipc",
  "serde_json",
+ "tempfile",
  "tokio",
  "x11rb",
  "zbus",
