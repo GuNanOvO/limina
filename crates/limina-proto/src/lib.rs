@@ -661,6 +661,38 @@ mod tests {
     }
 
     #[test]
+    fn high_resolution_wheel_events_round_trip_with_full_precision() {
+        // REL_WHEEL_HI_RES / REL_HWHEEL_HI_RES: fractional wheel deltas must
+        // survive framing exactly, including negative and sub-notch values.
+        round_trip(&Message::Input(InputBatch {
+            epoch: 2,
+            seq: 12,
+            events: vec![
+                InputEvent {
+                    kind: 2,
+                    code: 11,
+                    value: 120,
+                },
+                InputEvent {
+                    kind: 2,
+                    code: 11,
+                    value: -7,
+                },
+                InputEvent {
+                    kind: 2,
+                    code: 12,
+                    value: -120,
+                },
+                InputEvent {
+                    kind: 0,
+                    code: 0,
+                    value: 0,
+                },
+            ],
+        }));
+    }
+
+    #[test]
     fn truncated_header_is_rejected() {
         let encoded = encode_frame(&Message::Hello(hello())).expect("encode");
         assert!(matches!(

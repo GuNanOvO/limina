@@ -22,6 +22,10 @@ pub const EV_KEY: u16 = 1;
 pub const EV_REL: u16 = 2;
 pub const EV_ABS: u16 = 3;
 pub const SYN_REPORT: u16 = 0;
+/// High-resolution vertical wheel delta (120 units per notch in evdev).
+pub const REL_WHEEL_HI_RES: u16 = 11;
+/// High-resolution horizontal wheel delta.
+pub const REL_HWHEEL_HI_RES: u16 = 12;
 
 const BTN_FIRST: u16 = 0x100;
 const BTN_LAST: u16 = 0x11f;
@@ -834,13 +838,19 @@ fn build_warp_pointer() -> io::Result<VirtualDevice> {
         .build()
 }
 
+/// Relative axes advertised by the virtual pointer. The range covers
+/// REL_X/Y, both wheel axes, and the high-resolution wheel deltas so a
+/// high-resolution mouse keeps its full precision through injection.
+fn pointer_relative_axes() -> AttributeSet<RelativeAxisCode> {
+    (0..=0x0f).map(RelativeAxisCode).collect()
+}
+
 fn build_pointer() -> io::Result<VirtualDevice> {
     let keys: AttributeSet<KeyCode> = (0x110..=0x112).map(KeyCode::new).collect();
-    let axes: AttributeSet<RelativeAxisCode> = (0..=0x0f).map(RelativeAxisCode).collect();
     VirtualDevice::builder()?
         .name("Limina virtual pointer")
         .with_keys(&keys)?
-        .with_relative_axes(&axes)?
+        .with_relative_axes(&pointer_relative_axes())?
         .build()
 }
 
@@ -880,6 +890,19 @@ mod tests {
         assert!(is_forwardable(&event(EV_REL, RelativeAxisCode::REL_X.0, 5)));
         assert!(!is_forwardable(&event(3, 0, 0)));
         assert!(!is_forwardable(&event(4, 4, 0)));
+    }
+
+    #[test]
+    fn high_resolution_wheel_events_are_forwardable() {
+        assert!(is_forwardable(&event(EV_REL, REL_WHEEL_HI_RES, 120)));
+        assert!(is_forwardable(&event(EV_REL, REL_HWHEEL_HI_RES, -120)));
+    }
+
+    #[test]
+    fn pointer_advertises_high_resolution_wheel_axes() {
+        let axes = pointer_relative_axes();
+        assert!(axes.contains(RelativeAxisCode(REL_WHEEL_HI_RES)));
+        assert!(axes.contains(RelativeAxisCode(REL_HWHEEL_HI_RES)));
     }
 
     #[test]

@@ -10,6 +10,7 @@ use limina_config::{Identity, NetworkStore, Paths, PeerRecord, PeerStore};
 use limina_ipc::{NetworkView, PeerOutputs, PeerView, Reply, ReplyCode, Status};
 use limina_layout::Layout;
 use limina_mesh::{MemberInfo, MeshEvent, MeshHandle, MeshMessage, start as start_mesh};
+use limina_node::escape::RightShiftEscape;
 use limina_node::focus::{
     FocusState, IncomingFocus, adopt_focus_claim, focus_claim, focus_message, focus_message_with,
     next_generation, set_focus, takeover_generation,
@@ -1000,6 +1001,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         early_pointer: Vec::new(),
         focus_guard_until: None,
         focus_hotkey: FocusHotkey::default(),
+        right_shift_escape: RightShiftEscape::default(),
         // Safe boot state: no capture and no forwarding until the user
         // explicitly presses Resume. This prevents a headless/background
         // daemon from stealing input before the GUI exists.
@@ -1047,6 +1049,7 @@ struct Runtime {
     early_pointer: Vec<(u32, Instant, Vec<InputEvent>)>,
     focus_guard_until: Option<Instant>,
     focus_hotkey: FocusHotkey,
+    right_shift_escape: RightShiftEscape,
     session_enabled: bool,
     local_capture: bool,
     target_uid: u32,
@@ -1098,6 +1101,18 @@ impl Runtime {
     async fn on_focus_tick(&mut self) {
         self.early_pointer
             .retain(|(_, at, _)| at.elapsed() < Duration::from_millis(100));
+        // A silent Right Shift hold produces no further input frames, so the
+        // 3 s emergency deadline must also be polled here. Only a captured
+        // local device stream can prove the key is still held: if capture was
+        // released or focus moved away, drop the stale hold instead of
+        // stealing focus back minutes later.
+        if self.session_enabled && self.local_capture {
+            if self.right_shift_escape.check(Instant::now()) {
+                self.reclaim_local_focus().await;
+            }
+        } else {
+            self.right_shift_escape.reset();
+        }
         self.mesh
             .broadcast(focus_message(self.focus, self.generation, None, 0, 0))
             .await;
@@ -1811,6 +1826,7 @@ impl Runtime {
         }
         self.local_capture = false;
         self.focus_hotkey = FocusHotkey::default();
+        self.right_shift_escape.reset();
         let _ = reply.send(Reply::ok("capture suspended", None));
     }
 
@@ -1880,6 +1896,7 @@ impl Runtime {
         send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
         self.local_capture = false;
         self.focus_hotkey = FocusHotkey::default();
+        self.right_shift_escape.reset();
         self.pending.clear();
         self.deferred_pointer.clear();
         self.early_pointer.clear();
@@ -1911,6 +1928,7 @@ impl Runtime {
         }
         self.session_enabled = true;
         self.focus_hotkey = FocusHotkey::default();
+        self.right_shift_escape.reset();
         set_local_capture(
             &self.helper,
             &mut self.local_capture,
@@ -2976,6 +2994,48 @@ impl Runtime {
         }
     }
 
+    /// Emergency escape: reclaim local focus with a fresh generation, drop
+    /// injected keys and the physical grab, and tell the mesh this was an
+    /// explicit takeover. Used by both the Ctrl+Alt+Shift+F12 chord and the
+    /// layout-independent Right Shift hold.
+    async fn reclaim_local_focus(&mut self) {
+        self.focus = self.local;
+        self.generation = takeover_generation(self.generation);
+        self.focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
+        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+        set_local_capture(
+            &self.helper,
+            &mut self.local_capture,
+            false,
+            self.session_enabled,
+        )
+        .await;
+        self.mesh
+            .broadcast(focus_message_with(
+                self.local,
+                self.generation,
+                None,
+                0,
+                0,
+                0,
+                0,
+                false,
+                true,
+            ))
+            .await;
+        set_focus(
+            &self.shared_status,
+            self.local,
+            self.generation,
+            self.local,
+            &self.focus_generation_path,
+        );
+        // Capture has been dropped, so the eventual Right Shift release will
+        // never reach observe(). Clear the latch now: the next captured press
+        // must be able to start a fresh hold.
+        self.right_shift_escape.reset();
+    }
+
     async fn on_input_event(&mut self, event: InputEvent) {
         self.pending.push(event);
         // EV_SYN(0)/SYN_REPORT(0) ends an input frame.
@@ -2988,48 +3048,23 @@ impl Runtime {
         }
         let events = std::mem::take(&mut self.pending);
         self.seq = self.seq.wrapping_add(1);
-        // Track the chord in both focus states; otherwise key releases
-        // while local leave stale modifiers and a later bare F12 seizes
+        // Track both escapes in every focus state; otherwise key releases
+        // while local leave stale state and a later hold or chord seizes
         // focus.
+        let now = Instant::now();
+        let right_shift_escape = self.right_shift_escape.observe(&events, now);
         let emergency = self.focus_hotkey.feed(&events);
         if !self.session_enabled {
+            self.right_shift_escape.reset();
             return;
         }
-        if self.focus != self.local && emergency {
+        // Right Shift works regardless of the keyboard layout and of the
+        // current focus; the F12 chord stays limited to a non-focus source.
+        if right_shift_escape || (self.focus != self.local && emergency) {
             // The source is non-focus, so its helper is already
-            // forwarding this frame. Consume the chord locally and
+            // forwarding this frame. Consume the key locally and
             // take focus back with an explicit takeover.
-            self.focus = self.local;
-            self.generation = takeover_generation(self.generation);
-            self.focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
-            send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-            set_local_capture(
-                &self.helper,
-                &mut self.local_capture,
-                false,
-                self.session_enabled,
-            )
-            .await;
-            self.mesh
-                .broadcast(focus_message_with(
-                    self.local,
-                    self.generation,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    false,
-                    true,
-                ))
-                .await;
-            set_focus(
-                &self.shared_status,
-                self.local,
-                self.generation,
-                self.local,
-                &self.focus_generation_path,
-            );
+            self.reclaim_local_focus().await;
             return;
         }
         if self.focus == self.local {

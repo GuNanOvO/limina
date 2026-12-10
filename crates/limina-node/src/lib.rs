@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod escape;
 pub mod focus;
 pub mod network;
 pub mod release;

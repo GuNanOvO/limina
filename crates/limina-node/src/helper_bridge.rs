@@ -741,6 +741,30 @@ mod pointer_coalesce_tests {
     }
 
     #[test]
+    fn high_resolution_wheel_deltas_accumulate_per_code() {
+        // REL_WHEEL_HI_RES / REL_HWHEEL_HI_RES: 120 units per wheel notch.
+        const REL_WHEEL_HI_RES: u16 = 11;
+        const REL_HWHEEL_HI_RES: u16 = 12;
+        let out = coalesce_pointer_events(vec![
+            rel(REL_WHEEL_HI_RES, 120),
+            rel(REL_HWHEEL_HI_RES, -40),
+            sync(),
+            rel(REL_WHEEL_HI_RES, -30),
+            rel(REL_HWHEEL_HI_RES, 15),
+            sync(),
+        ]);
+        // Values are summed per axis, not truncated to whole notches.
+        assert_eq!(
+            out,
+            vec![
+                rel(REL_WHEEL_HI_RES, 90),
+                rel(REL_HWHEEL_HI_RES, -25),
+                sync()
+            ]
+        );
+    }
+
+    #[test]
     fn relative_frames_merge_but_keys_keep_boundaries() {
         let out = coalesce_pointer_events(vec![
             rel(0, 2),
