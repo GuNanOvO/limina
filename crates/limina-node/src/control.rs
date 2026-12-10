@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use limina_ipc::{Command, Reply, Status};
+use limina_ipc::{Command, Reply, ReplyCode, Status};
 use limina_layout::Layout;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -97,13 +97,21 @@ pub(crate) async fn handle_control(
             return Ok(());
         }
         if line.len() > 64 * 1024 {
-            write_reply(&mut write, &Reply::error("command too large")).await?;
+            write_reply(
+                &mut write,
+                &Reply::coded(ReplyCode::CommandTooLarge, "command too large"),
+            )
+            .await?;
             return Ok(());
         }
         let command: Command = match serde_json::from_str(line.trim()) {
             Ok(command) => command,
             Err(err) => {
-                write_reply(&mut write, &Reply::error(format!("invalid command: {err}"))).await?;
+                write_reply(
+                    &mut write,
+                    &Reply::coded(ReplyCode::InvalidCommand, format!("invalid command: {err}")),
+                )
+                .await?;
                 return Ok(());
             }
         };
@@ -141,7 +149,10 @@ pub(crate) async fn handle_control(
                             });
                             Reply::ok("outputs updated", None)
                         }
-                        Err(err) => Reply::error(format!("outputs rejected: {err:?}")),
+                        Err(err) => Reply::coded(
+                            ReplyCode::OutputsRejected,
+                            format!("outputs rejected: {err:?}"),
+                        ),
                     }
                 }
             }
@@ -151,7 +162,10 @@ pub(crate) async fn handle_control(
                     Ok(()) => {
                         let announcement = graph.announcement();
                         if let Err(err) = persist_layout(&layout_path, &announcement) {
-                            Reply::error(format!("layout not persisted: {err}"))
+                            Reply::coded(
+                                ReplyCode::LayoutNotPersisted,
+                                format!("layout not persisted: {err}"),
+                            )
                         } else {
                             if let Ok(mut status) = status.lock() {
                                 status.layout_revision = Some(announcement.revision);
@@ -160,7 +174,10 @@ pub(crate) async fn handle_control(
                             Reply::ok(format!("layout revision {}", graph.revision()), None)
                         }
                     }
-                    Err(err) => Reply::error(format!("layout rejected: {err:?}")),
+                    Err(err) => Reply::coded(
+                        ReplyCode::LayoutRejected,
+                        format!("layout rejected: {err:?}"),
+                    ),
                 }
             }
             Command::NetworkCreate { name } => {
@@ -170,9 +187,11 @@ pub(crate) async fn handle_control(
                     .await
                     .is_err()
                 {
-                    Reply::error("daemon stopped")
+                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
                 } else {
-                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                    rx.await.unwrap_or_else(|_| {
+                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                    })
                 }
             }
             Command::NetworkActivate { id } => {
@@ -182,9 +201,11 @@ pub(crate) async fn handle_control(
                     .await
                     .is_err()
                 {
-                    Reply::error("daemon stopped")
+                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
                 } else {
-                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                    rx.await.unwrap_or_else(|_| {
+                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                    })
                 }
             }
             Command::NetworkLeave { network } => {
@@ -194,9 +215,11 @@ pub(crate) async fn handle_control(
                     .await
                     .is_err()
                 {
-                    Reply::error("daemon stopped")
+                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
                 } else {
-                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                    rx.await.unwrap_or_else(|_| {
+                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                    })
                 }
             }
             Command::NetworkClose { network } => {
@@ -206,9 +229,11 @@ pub(crate) async fn handle_control(
                     .await
                     .is_err()
                 {
-                    Reply::error("daemon stopped")
+                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
                 } else {
-                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                    rx.await.unwrap_or_else(|_| {
+                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                    })
                 }
             }
             Command::SetTopology { topology } => {
@@ -221,49 +246,61 @@ pub(crate) async fn handle_control(
                     .await
                     .is_err()
                 {
-                    Reply::error("daemon stopped")
+                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
                 } else {
-                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                    rx.await.unwrap_or_else(|_| {
+                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                    })
                 }
             }
             Command::TakeFocus => {
                 let (tx, rx) = oneshot::channel();
                 if events.send(Event::TakeFocus { reply: tx }).await.is_err() {
-                    Reply::error("daemon stopped")
+                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
                 } else {
-                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                    rx.await.unwrap_or_else(|_| {
+                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                    })
                 }
             }
             Command::Reconnect => {
                 let (tx, rx) = oneshot::channel();
                 if events.send(Event::Reconnect { reply: tx }).await.is_err() {
-                    Reply::error("daemon stopped")
+                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
                 } else {
-                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                    rx.await.unwrap_or_else(|_| {
+                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                    })
                 }
             }
             Command::Suspend => {
                 let (tx, rx) = oneshot::channel();
                 if events.send(Event::Suspend { reply: tx }).await.is_err() {
-                    Reply::error("daemon stopped")
+                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
                 } else {
-                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                    rx.await.unwrap_or_else(|_| {
+                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                    })
                 }
             }
             Command::Resume => {
                 let (tx, rx) = oneshot::channel();
                 if events.send(Event::Resume { reply: tx }).await.is_err() {
-                    Reply::error("daemon stopped")
+                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
                 } else {
-                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                    rx.await.unwrap_or_else(|_| {
+                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                    })
                 }
             }
             Command::Shutdown => {
                 let (tx, rx) = oneshot::channel();
                 if events.send(Event::Shutdown { reply: tx }).await.is_err() {
-                    Reply::error("daemon stopped")
+                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
                 } else {
-                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                    rx.await.unwrap_or_else(|_| {
+                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                    })
                 }
             }
             Command::EdgePrepare => {
@@ -274,7 +311,11 @@ pub(crate) async fn handle_control(
                 let (side, along) = match (command.side(), command.along()) {
                     (Some(side), Some(along)) => (side, along),
                     _ => {
-                        write_reply(&mut write, &Reply::error("invalid edge hint")).await?;
+                        write_reply(
+                            &mut write,
+                            &Reply::coded(ReplyCode::InvalidEdgeHint, "invalid edge hint"),
+                        )
+                        .await?;
                         return Ok(());
                     }
                 };
@@ -289,9 +330,11 @@ pub(crate) async fn handle_control(
                     .await
                     .is_err()
                 {
-                    Reply::error("daemon stopped")
+                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
                 } else {
-                    rx.await.unwrap_or_else(|_| Reply::error("daemon stopped"))
+                    rx.await.unwrap_or_else(|_| {
+                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                    })
                 }
             }
         };

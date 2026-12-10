@@ -4,6 +4,7 @@
 
 use limina_proto::{LayoutAnnounce, OutputAnnounce, Side, TopologyAnnounce};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Resolve the daemon control socket. A root-owned system daemon uses
@@ -148,10 +149,48 @@ impl Command {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyCode {
+    CommandTooLarge,
+    InvalidCommand,
+    OutputsRejected,
+    LayoutNotPersisted,
+    LayoutRejected,
+    DaemonStopped,
+    InvalidEdgeHint,
+    PairingInvalidAddress,
+    PairingListenFailed,
+    PairingAddressFailed,
+    NetworkSetupFailed,
+    PairingCodeFailed,
+    PairingCodeInvalid,
+    PairingConnectFailed,
+    PairingConnectTimeout,
+    PairingReservedNetwork,
+    PeerStoreFailed,
+    NetworkJoinFailed,
+    PairingFailed,
+    PairingHandshakeTimeout,
+    CaptureSuspended,
+    EntryEdgeSuppressed,
+    FocusNotLocal,
+    NoPeerOnEdge,
+    EdgePeerDisconnected,
+    NetworkNotActive,
+    NoActiveNetwork,
+    TopologyMembersMismatch,
+    TopologyRejected,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reply {
     pub ok: bool,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<ReplyCode>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
 }
@@ -161,6 +200,8 @@ impl Reply {
         Self {
             ok: true,
             message: message.into(),
+            code: None,
+            params: BTreeMap::new(),
             status,
         }
     }
@@ -169,8 +210,25 @@ impl Reply {
         Self {
             ok: false,
             message: message.into(),
+            code: None,
+            params: BTreeMap::new(),
             status: None,
         }
+    }
+
+    pub fn coded(code: ReplyCode, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            message: message.into(),
+            code: Some(code),
+            params: BTreeMap::new(),
+            status: None,
+        }
+    }
+
+    pub fn with_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.params.insert(key.into(), value.into());
+        self
     }
 }
 
@@ -310,6 +368,27 @@ mod tests {
         };
         assert_eq!(command.side(), None);
         assert_eq!(command.along(), None);
+    }
+
+    #[test]
+    fn reply_codes_round_trip_without_breaking_legacy_payloads() {
+        let reply = Reply::coded(ReplyCode::NoActiveNetwork, "no active network")
+            .with_param("network", "home");
+        let json = serde_json::to_string(&reply).expect("encode");
+        let decoded: Reply = serde_json::from_str(&json).expect("decode");
+        assert_eq!(decoded, reply);
+        assert_eq!(decoded.code, Some(ReplyCode::NoActiveNetwork));
+        assert_eq!(
+            decoded.params.get("network").map(String::as_str),
+            Some("home")
+        );
+
+        let legacy: Reply =
+            serde_json::from_str(r#"{"ok":false,"message":"legacy","status":null}"#)
+                .expect("legacy decode");
+        assert_eq!(legacy.code, None);
+        assert!(legacy.params.is_empty());
+        assert_eq!(legacy.message, "legacy");
     }
 
     #[test]

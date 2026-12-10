@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use limina_config::{Identity, PeerRecord, PeerStore};
-use limina_ipc::{PairingInfo, Reply, Status};
+use limina_ipc::{PairingInfo, Reply, ReplyCode, Status};
 use limina_layout::Layout;
 use limina_pair::{PairingCode, pair_controlled_with_network, pair_controller_with_port_network};
 use limina_proto::{LayoutEdge, OutputAnnounce, PeerId, Side};
@@ -103,21 +103,45 @@ impl PairingService {
         self.abort().await;
         let address: std::net::SocketAddr = match (listen.unwrap_or(&self.default_listen)).parse() {
             Ok(address) => address,
-            Err(err) => return Reply::error(format!("invalid pairing address: {err}")),
+            Err(err) => {
+                return Reply::coded(
+                    ReplyCode::PairingInvalidAddress,
+                    format!("invalid pairing address: {err}"),
+                )
+                .with_param("address", listen.unwrap_or(self.default_listen.as_str()));
+            }
         };
         let listener = match TcpListener::bind(address).await {
             Ok(listener) => listener,
-            Err(err) => return Reply::error(format!("pairing listen failed: {err}")),
+            Err(err) => {
+                return Reply::coded(
+                    ReplyCode::PairingListenFailed,
+                    format!("pairing listen failed: {err}"),
+                )
+                .with_param("address", address.to_string());
+            }
         };
         let actual = match listener.local_addr() {
             Ok(actual) => actual,
-            Err(err) => return Reply::error(format!("pairing address failed: {err}")),
+            Err(err) => {
+                return Reply::coded(
+                    ReplyCode::PairingAddressFailed,
+                    format!("pairing address failed: {err}"),
+                )
+                .with_param("address", address.to_string());
+            }
         };
         let (network_id, network_name) = {
             let mut networks = self.networks.lock().expect("network state mutex");
             let id = match networks.ensure_active(&self.local_name) {
                 Ok(id) => id,
-                Err(err) => return Reply::error(format!("network setup failed: {err}")),
+                Err(err) => {
+                    return Reply::coded(
+                        ReplyCode::NetworkSetupFailed,
+                        format!("network setup failed: {err}"),
+                    )
+                    .with_param("network", self.local_name.as_str());
+                }
             };
             let name = networks
                 .store()
@@ -128,7 +152,12 @@ impl PairingService {
         };
         let code = match PairingCode::generate() {
             Ok(code) => code,
-            Err(err) => return Reply::error(format!("pairing code failed: {err}")),
+            Err(err) => {
+                return Reply::coded(
+                    ReplyCode::PairingCodeFailed,
+                    format!("pairing code failed: {err}"),
+                );
+            }
         };
         let info = PairingInfo {
             code: code.to_string(),
@@ -275,7 +304,7 @@ impl PairingService {
     pub(crate) async fn connect(&self, address: &str, code: &str, name: Option<&str>) -> Reply {
         let code = match PairingCode::new(code) {
             Ok(code) => code,
-            Err(err) => return Reply::error(err.to_string()),
+            Err(err) => return Reply::coded(ReplyCode::PairingCodeInvalid, err.to_string()),
         };
         let mut stream = match tokio::time::timeout(
             Duration::from_secs(15),
@@ -284,8 +313,20 @@ impl PairingService {
         .await
         {
             Ok(Ok(stream)) => stream,
-            Ok(Err(err)) => return Reply::error(format!("connect failed: {err}")),
-            Err(_) => return Reply::error("pairing connection timed out"),
+            Ok(Err(err)) => {
+                return Reply::coded(
+                    ReplyCode::PairingConnectFailed,
+                    format!("connect failed: {err}"),
+                )
+                .with_param("address", address);
+            }
+            Err(_) => {
+                return Reply::coded(
+                    ReplyCode::PairingConnectTimeout,
+                    "pairing connection timed out",
+                )
+                .with_param("address", address);
+            }
         };
         let cert = self.identity.tls().cert_der().to_vec();
         let handshake = tokio::time::timeout(
@@ -308,7 +349,11 @@ impl PairingService {
                     .map(|(host, _)| host)
                     .unwrap_or(address);
                 if paired.network_id == limina_config::INACTIVE_NETWORK {
-                    return Reply::error("inviter supplied the reserved inactive network id");
+                    return Reply::coded(
+                        ReplyCode::PairingReservedNetwork,
+                        "inviter supplied the reserved inactive network id",
+                    )
+                    .with_param("network", paired.network_id.as_str());
                 }
                 let network_id = if paired.network_id.is_empty() {
                     limina_config::LEGACY_NETWORK.to_owned()
@@ -343,7 +388,11 @@ impl PairingService {
                         {
                             let mut store = self.store.lock().expect("peer store mutex");
                             if let Err(err) = store.upsert_reloading(record) {
-                                return Reply::error(format!("pin failed: {err}"));
+                                return Reply::coded(
+                                    ReplyCode::PeerStoreFailed,
+                                    format!("peer record failed: {err}"),
+                                )
+                                .with_param("peer", hex(&paired.peer_id.0));
                             }
                         }
                         let joined_active = {
@@ -355,7 +404,11 @@ impl PairingService {
                             match state.join(&network_id, &network_name, topology.announcement()) {
                                 Ok(active) => active,
                                 Err(err) => {
-                                    return Reply::error(format!("network join failed: {err}"));
+                                    return Reply::coded(
+                                        ReplyCode::NetworkJoinFailed,
+                                        format!("network join failed: {err}"),
+                                    )
+                                    .with_param("network", network_id.as_str());
                                 }
                             }
                         };
@@ -395,11 +448,19 @@ impl PairingService {
                             self.snapshot(),
                         )
                     }
-                    Err(err) => Reply::error(err.to_string()),
+                    Err(err) => Reply::coded(ReplyCode::PeerStoreFailed, err.to_string())
+                        .with_param("peer", hex(&paired.peer_id.0)),
                 }
             }
-            Ok(Err(err)) => Reply::error(format!("pairing failed: {err}")),
-            Err(_) => Reply::error("pairing handshake timed out"),
+            Ok(Err(err)) => {
+                Reply::coded(ReplyCode::PairingFailed, format!("pairing failed: {err}"))
+                    .with_param("address", address)
+            }
+            Err(_) => Reply::coded(
+                ReplyCode::PairingHandshakeTimeout,
+                "pairing handshake timed out",
+            )
+            .with_param("address", address),
         }
     }
 

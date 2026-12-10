@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use limina_config::{Identity, NetworkStore, Paths, PeerRecord, PeerStore};
-use limina_ipc::{NetworkView, PeerOutputs, PeerView, Reply, Status};
+use limina_ipc::{NetworkView, PeerOutputs, PeerView, Reply, ReplyCode, Status};
 use limina_layout::Layout;
 use limina_mesh::{MemberInfo, MeshEvent, MeshHandle, MeshMessage, start as start_mesh};
 use limina_proto::Role;
@@ -925,18 +925,27 @@ impl Runtime {
     ) {
         let edge_started = Instant::now();
         if !self.session_enabled {
-            let _ = reply.send(Reply::error("capture is suspended"));
+            let _ = reply.send(Reply::coded(
+                ReplyCode::CaptureSuspended,
+                "capture is suspended",
+            ));
             return;
         }
         if self
             .edge_suppressed_until
             .is_some_and(|until| Instant::now() < until)
         {
-            let _ = reply.send(Reply::error("entry edge suppressed"));
+            let _ = reply.send(Reply::coded(
+                ReplyCode::EntryEdgeSuppressed,
+                "entry edge suppressed",
+            ));
             return;
         }
         if self.focus != self.local {
-            let _ = reply.send(Reply::error("this node does not hold focus"));
+            let _ = reply.send(
+                Reply::coded(ReplyCode::FocusNotLocal, "this node does not hold focus")
+                    .with_param("peer", hex(&self.focus.0)),
+            );
             return;
         }
         let target = self
@@ -945,11 +954,21 @@ impl Runtime {
             .expect("layout mutex")
             .resolve(output, side);
         let Some((target, target_output)) = target else {
-            let _ = reply.send(Reply::error("no peer on that edge"));
+            let _ = reply.send(
+                Reply::coded(ReplyCode::NoPeerOnEdge, "no peer on that edge")
+                    .with_param("output", output.to_string())
+                    .with_param("side", side.as_str()),
+            );
             return;
         };
         if target == self.local || !self.connected.contains(&target) {
-            let _ = reply.send(Reply::error("edge peer is not connected"));
+            let _ = reply.send(
+                Reply::coded(
+                    ReplyCode::EdgePeerDisconnected,
+                    "edge peer is not connected",
+                )
+                .with_param("peer", hex(&target.0)),
+            );
             return;
         }
         // A new outgoing edge invalidates any warp still in
@@ -1124,7 +1143,10 @@ impl Runtime {
                 ));
             }
             Err(err) => {
-                let _ = reply.send(Reply::error(err.to_string()));
+                let _ = reply.send(
+                    Reply::coded(ReplyCode::NetworkSetupFailed, err.to_string())
+                        .with_param("network", requested_name),
+                );
             }
         }
     }
@@ -1184,7 +1206,10 @@ impl Runtime {
                 let _ = reply.send(Reply::ok(format!("network {id} activated"), None));
             }
             Err(err) => {
-                let _ = reply.send(Reply::error(err.to_string()));
+                let _ = reply.send(
+                    Reply::coded(ReplyCode::NetworkSetupFailed, err.to_string())
+                        .with_param("network", id),
+                );
             }
         }
     }
@@ -1197,7 +1222,13 @@ impl Runtime {
             .active()
             .map(ToOwned::to_owned);
         if active.as_deref() != Some(network.as_str()) {
-            let _ = reply.send(Reply::error("requested network is no longer active"));
+            let _ = reply.send(
+                Reply::coded(
+                    ReplyCode::NetworkNotActive,
+                    "requested network is no longer active",
+                )
+                .with_param("network", network),
+            );
             return;
         }
         let epoch = self
@@ -1262,7 +1293,13 @@ impl Runtime {
             .active()
             .map(ToOwned::to_owned);
         if active.as_deref() != Some(network.as_str()) {
-            let _ = reply.send(Reply::error("requested network is no longer active"));
+            let _ = reply.send(
+                Reply::coded(
+                    ReplyCode::NetworkNotActive,
+                    "requested network is no longer active",
+                )
+                .with_param("network", network),
+            );
             return;
         }
         let epoch = self
@@ -1327,7 +1364,10 @@ impl Runtime {
             .active()
             .map(ToOwned::to_owned);
         let Some(network) = active else {
-            let _ = reply.send(Reply::error("no active network"));
+            let _ = reply.send(Reply::coded(
+                ReplyCode::NoActiveNetwork,
+                "no active network",
+            ));
             return;
         };
         let allowed: std::collections::HashSet<PeerId> = {
@@ -1339,7 +1379,8 @@ impl Runtime {
         let nodes: std::collections::HashSet<PeerId> =
             topology.nodes.iter().map(|node| node.peer).collect();
         if nodes != allowed {
-            let _ = reply.send(Reply::error(
+            let _ = reply.send(Reply::coded(
+                ReplyCode::TopologyMembersMismatch,
                 "topology must include exactly the active network members",
             ));
             return;
@@ -1384,7 +1425,10 @@ impl Runtime {
                 let _ = reply.send(Reply::ok("topology updated", None));
             }
             Err(err) => {
-                let _ = reply.send(Reply::error(err.to_string()));
+                let _ = reply.send(
+                    Reply::coded(ReplyCode::TopologyRejected, err.to_string())
+                        .with_param("network", network),
+                );
             }
         }
     }
@@ -1447,7 +1491,10 @@ impl Runtime {
             .active()
             .is_none()
         {
-            let _ = reply.send(Reply::error("no active network"));
+            let _ = reply.send(Reply::coded(
+                ReplyCode::NoActiveNetwork,
+                "no active network",
+            ));
             return;
         }
         self.session_enabled = true;
@@ -1484,7 +1531,10 @@ impl Runtime {
             .active()
             .is_none()
         {
-            let _ = reply.send(Reply::error("no active network"));
+            let _ = reply.send(Reply::coded(
+                ReplyCode::NoActiveNetwork,
+                "no active network",
+            ));
             return;
         }
         self.focus = self.local;
