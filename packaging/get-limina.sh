@@ -65,7 +65,7 @@ case "$VERSION" in
 esac
 REPO_BASE=${REPO_BASE%/}
 if [ -z "$REPO_BASE" ]; then
-    REPO_BASE="https://github.com/limina/limina/releases/download/v${VERSION}"
+    REPO_BASE="https://github.com/GuNanOvO/limina/releases/download/v${VERSION}"
 fi
 
 ASSET=
@@ -85,7 +85,7 @@ if [ "$family" = "immutable" ]; then
 This system uses an immutable or read-only /usr layout (ostree/NixOS/SteamOS).
 Do not force-install packages into /usr. Use your platform's supported layering
 or container path, or install Limina on a mutable Linux host. See:
-  https://github.com/limina/limina/blob/main/packaging/README.md
+  https://github.com/GuNanOvO/limina/blob/main/packaging/README.md
 IMMUTABLE
     exit 0
 fi

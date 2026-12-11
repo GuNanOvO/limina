@@ -64,7 +64,7 @@ One-line install from a published GitHub release (POSIX `sh`, works over SSH
 without a GUI):
 
 ```sh
-curl -fsSL https://github.com/limina/limina/releases/latest/download/get-limina.sh \
+curl -fsSL https://github.com/GuNanOvO/limina/releases/latest/download/get-limina.sh \
   | LIMINA_VERSION=0.3.70 sh
 ```
 

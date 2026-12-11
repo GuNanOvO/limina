@@ -16,7 +16,7 @@ Installers:
         PortableCommandAlias: limina-agent
       - RelativeFilePath: limina-bridge.exe
         PortableCommandAlias: limina-bridge
-    InstallerUrl: https://example.com/limina/releases/download/v__VERSION__/limina-__VERSION__-windows-x86_64.zip
+    InstallerUrl: https://github.com/GuNanOvO/limina/releases/download/v__VERSION__/limina-__VERSION__-windows-x86_64.zip
     InstallerSha256: __SHA256__
 ManifestType: singleton
 ManifestVersion: 1.6.0

@@ -1,6 +1,6 @@
 [Unit]
 Description=Limina session daemon (system, dedicated user)
-Documentation=https://github.com/limina/limina
+Documentation=https://github.com/GuNanOvO/limina
 After=network.target
 
 [Service]

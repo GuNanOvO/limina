@@ -1,6 +1,6 @@
 [Unit]
 Description=Limina privileged input helper
-Documentation=https://github.com/limina/limina
+Documentation=https://github.com/GuNanOvO/limina
 Requires=systemd-udevd.service
 Requires=limina-helper.socket
 After=systemd-udevd.service

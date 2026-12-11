@@ -14,4 +14,4 @@ binary hashes, and download URLs in the release pipeline.
   and is intentionally explicit about the binary path.
 
 No template contains a workstation path, username, private key, or real pairing
-code. Replace `example.com` and `__VERSION__` in CI.
+code. Replace `__VERSION__` and hashes in CI; repository URLs point at GuNanOvO/limina.

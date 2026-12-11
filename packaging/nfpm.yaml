@@ -17,7 +17,7 @@ section: net
 priority: optional
 maintainer: Limina <limina@localhost>
 vendor: Limina
-homepage: https://github.com/limina/limina
+homepage: https://github.com/GuNanOvO/limina
 license: MIT OR Apache-2.0
 description: |
   Symmetric software KVM mesh for Linux desktops.

@@ -33,7 +33,7 @@ pointer datagrams to the forwarded port.
 ## One-line install
 
 ```sh
-curl -fsSL https://github.com/limina/limina/releases/latest/download/get-limina.sh \
+curl -fsSL https://github.com/GuNanOvO/limina/releases/latest/download/get-limina.sh \
   | LIMINA_VERSION=0.3.70 sh
 ```
 
@@ -239,8 +239,9 @@ test is physical hardware.
 ## Windows
 
 `packaging/windows/` contains WiX, Scoop, winget, ZIP staging, and
-service-registration templates. They use `example.com` and `__VERSION__`
-placeholders; fill them in the release pipeline. Scoop installs per-user and
+service-registration templates. They use `__VERSION__` and hash placeholders;
+repository URLs point at `GuNanOvO/limina` and are replaced only by the release
+pipeline where needed. Scoop installs per-user and
 does not register a service. The MSI template installs `limina-node` as the
 `LiminaNode` service; UAC/UIPI behavior still depends on the signed binary and
 service account policy. No kernel filter or virtual HID driver is shipped.

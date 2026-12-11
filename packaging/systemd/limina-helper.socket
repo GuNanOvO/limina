@@ -1,6 +1,6 @@
 [Unit]
 Description=Limina privileged input helper socket
-Documentation=https://github.com/limina/limina
+Documentation=https://github.com/GuNanOvO/limina
 
 [Socket]
 ListenStream=/run/limina-helper/helper.sock

@@ -1,6 +1,6 @@
 [Unit]
 Description=Limina tray and pairing UI
-Documentation=https://github.com/limina/limina
+Documentation=https://github.com/GuNanOvO/limina
 PartOf=graphical-session.target
 After=graphical-session.target
 
