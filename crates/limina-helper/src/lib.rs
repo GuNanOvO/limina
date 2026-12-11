@@ -31,11 +31,31 @@ pub enum Request {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WireMessage {
-    Reply { ok: bool, message: String },
-    Event { event: InputEvent },
-    Events { events: Vec<InputEvent> },
+    Reply {
+        ok: bool,
+        message: String,
+    },
+    Event {
+        event: InputEvent,
+    },
+    Events {
+        events: Vec<InputEvent>,
+    },
     LocalActivity,
     MonitorLost,
+    /// A deferred grab finished. Sent without a request so a slow capture
+    /// prewarm can never hold up release or warp commands.
+    Captured {
+        ok: bool,
+        message: String,
+    },
+}
+
+/// Result of a grab that the helper completed after acknowledging it.
+#[derive(Debug, Clone)]
+pub struct CaptureUpdate {
+    pub ok: bool,
+    pub message: String,
 }
 
 #[derive(Debug)]
@@ -45,6 +65,7 @@ pub struct HelperClient {
     events: Option<mpsc::Receiver<InputEvent>>,
     activity: Option<mpsc::Receiver<()>>,
     lost: Option<mpsc::Receiver<()>>,
+    captures: Option<mpsc::Receiver<CaptureUpdate>>,
     reader: JoinHandle<()>,
 }
 
@@ -56,6 +77,7 @@ impl HelperClient {
         let (event_tx, events) = mpsc::channel(1024);
         let (activity_tx, activity) = mpsc::channel(16);
         let (lost_tx, lost) = mpsc::channel(4);
+        let (capture_tx, captures) = mpsc::channel(4);
         let reader = tokio::spawn(async move {
             let mut lines = BufReader::new(read).lines();
             loop {
@@ -86,6 +108,9 @@ impl HelperClient {
                         Ok(WireMessage::MonitorLost) => {
                             let _ = lost_tx.try_send(());
                         }
+                        Ok(WireMessage::Captured { ok, message }) => {
+                            let _ = capture_tx.try_send(CaptureUpdate { ok, message });
+                        }
                         Err(err) => {
                             eprintln!("limina-helper-client: bad line: {err}");
                             break;
@@ -105,12 +130,17 @@ impl HelperClient {
             events: Some(events),
             activity: Some(activity),
             lost: Some(lost),
+            captures: Some(captures),
             reader,
         })
     }
 
     pub fn take_events(&mut self) -> Option<mpsc::Receiver<InputEvent>> {
         self.events.take()
+    }
+
+    pub fn take_capture_updates(&mut self) -> Option<mpsc::Receiver<CaptureUpdate>> {
+        self.captures.take()
     }
 
     /// True once the reader has seen EOF or a protocol/read error. The daemon
@@ -198,7 +228,8 @@ impl HelperClient {
                 Ok(Some(WireMessage::Event { .. }))
                 | Ok(Some(WireMessage::Events { .. }))
                 | Ok(Some(WireMessage::LocalActivity))
-                | Ok(Some(WireMessage::MonitorLost)) => continue,
+                | Ok(Some(WireMessage::MonitorLost))
+                | Ok(Some(WireMessage::Captured { .. })) => continue,
                 Ok(None) => return Err(io::Error::other("helper closed the connection")),
                 Err(_) => {
                     return Err(io::Error::new(
@@ -221,6 +252,50 @@ impl Drop for HelperClient {
 mod client_lifecycle_tests {
     use super::HelperClient;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn capture_updates_are_routed_without_being_taken_as_replies() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let path = std::env::temp_dir().join(format!(
+            "limina-helper-capture-update-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind test socket");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept test client");
+            let mut request = String::new();
+            {
+                let mut reader = tokio::io::BufReader::new(&mut stream);
+                reader.read_line(&mut request).await.expect("read request");
+            }
+            assert!(request.contains("\"cmd\":\"ping\""), "{request}");
+            stream
+                .write_all(
+                    b"{\"type\":\"captured\",\"ok\":true,\"message\":\"grabbed\"}\n\
+                      {\"type\":\"reply\",\"ok\":true,\"message\":\"pong\"}\n",
+                )
+                .await
+                .expect("write replies");
+            stream.flush().await.expect("flush replies");
+        });
+        let mut client = HelperClient::connect(&path)
+            .await
+            .expect("connect test client");
+        let mut updates = client
+            .take_capture_updates()
+            .expect("capture update channel");
+        client.ping().await.expect("ping");
+        let update = tokio::time::timeout(Duration::from_secs(1), updates.recv())
+            .await
+            .expect("capture update timeout")
+            .expect("capture update");
+        assert!(update.ok);
+        assert_eq!(update.message, "grabbed");
+        server.await.expect("server task");
+        let _ = std::fs::remove_file(path);
+    }
 
     #[tokio::test]
     async fn reader_closure_is_visible_while_the_client_is_idle() {

@@ -201,7 +201,7 @@ struct ClientState {
     no_input_until: Option<Instant>,
     prewarm_tx: mpsc::Sender<(Option<PreparedCapture>, bool)>,
     prewarm_pending: bool,
-    pending_grab: Option<mpsc::Sender<WireMessage>>,
+    grab_requested: bool,
     capture_events: Option<mpsc::Receiver<InputEvent>>,
     monitor: Option<LocalMonitor>,
     local_activity: Option<mpsc::Receiver<()>>,
@@ -289,30 +289,28 @@ async fn handle_grab(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) {
         return;
     }
     if state.capture.is_none() && state.prepared.is_none() {
-        if state.pending_grab.is_some() {
-            reply(out, false, "grab already pending").await;
-            return;
-        }
+        state.grab_requested = true;
         if state.prewarm_pending {
-            state.pending_grab = Some(out.clone());
+            reply(out, false, "capture prewarm in progress").await;
             return;
         }
         if state
             .no_input_until
             .is_some_and(|until| Instant::now() < until)
         {
+            state.grab_requested = false;
             reply(out, false, "no keyboard or pointer found").await;
             return;
         }
-        // Keep this request's reply channel open. The
-        // prewarm completion below starts the grab and
-        // replies immediately instead of making liminad
-        // poll every 250ms.
+        // A prewarm can take hundreds of milliseconds on a slow device scan.
+        // Acknowledge now and report the result with WireMessage::Captured;
+        // blocking this connection would also block release and warp.
         state.prewarm_pending = true;
-        state.pending_grab = Some(out.clone());
         start_prewarm(&state.prewarm_tx);
+        reply(out, false, "capture prewarm in progress").await;
         return;
     }
+    state.grab_requested = false;
     let prepared_capture = state.prepared.take();
     let result = if let Some(prepared_capture) = prepared_capture {
         match Capture::start_prepared(prepared_capture).await {
@@ -361,6 +359,9 @@ async fn handle_grab(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) {
 }
 
 async fn handle_release(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) {
+    // Focus moved away while a prewarm was in flight. Do not create a capture
+    // behind the caller's back; the completion will only prepare devices.
+    state.grab_requested = false;
     if let Some(capture) = state.capture.as_mut() {
         let _ = capture.pause().await;
     }
@@ -499,40 +500,55 @@ async fn handle_release_all(state: &mut ClientState, out: &mpsc::Sender<WireMess
 
 async fn handle_prewarm_complete(
     state: &mut ClientState,
+    out: &mpsc::Sender<WireMessage>,
     prepared_new: Option<(Option<PreparedCapture>, bool)>,
 ) {
     state.prewarm_pending = false;
+    // Consume the intent once: a release that arrived while prewarming has
+    // already cleared it, and must not be overridden by this completion.
+    let requested = std::mem::take(&mut state.grab_requested);
     let Some((candidate, empty)) = prepared_new else {
+        if requested {
+            captured(out, false, "capture prewarm failed").await;
+        }
         return;
     };
     if empty {
         state.no_input_until = Some(Instant::now() + Duration::from_secs(5));
-        if let Some(tx) = state.pending_grab.take() {
-            reply(&tx, false, "no keyboard or pointer found").await;
+        if requested {
+            captured(out, false, "no keyboard or pointer found").await;
         }
     } else if let Some(candidate) = candidate {
         state.no_input_until = None;
-        if let Some(tx) = state.pending_grab.take() {
+        if requested {
             if state.capture.is_none() {
                 match Capture::start_prepared(candidate).await {
                     Ok(mut new_capture) => {
                         state.capture_events = new_capture.take_events();
                         state.capture = Some(new_capture);
-                        reply(&tx, true, "grabbed").await;
+                        captured(out, true, "grabbed").await;
                     }
                     Err(err) => {
-                        reply(&tx, false, format!("grab failed: {err}")).await;
+                        captured(out, false, format!("grab failed: {err}")).await;
                     }
                 }
             } else {
-                reply(&tx, false, "already capturing").await;
+                captured(out, false, "already capturing").await;
             }
         } else if state.prepared.is_none() && state.capture.is_none() {
             state.prepared = Some(candidate);
         }
-    } else if let Some(tx) = state.pending_grab.take() {
-        reply(&tx, false, "capture prewarm failed").await;
+    } else if requested {
+        captured(out, false, "capture prewarm failed").await;
     }
+}
+
+async fn captured(out: &mpsc::Sender<WireMessage>, ok: bool, message: impl Into<String>) {
+    let message = WireMessage::Captured {
+        ok,
+        message: message.into(),
+    };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), out.send(message)).await;
 }
 
 async fn handle_capture_event(
@@ -713,7 +729,7 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
         no_input_until: None,
         prewarm_tx,
         prewarm_pending: false,
-        pending_grab: None,
+        grab_requested: false,
         capture_events: None,
         monitor: None,
         local_activity: None,
@@ -744,7 +760,7 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
                 }
             }
             prepared_new = prewarm_rx.recv() => {
-                handle_prewarm_complete(&mut state, prepared_new).await;
+                handle_prewarm_complete(&mut state, &out_tx, prepared_new).await;
             }
             event = async {
                 match state.capture_events.as_mut() {
@@ -846,6 +862,61 @@ async fn reply(out: &mpsc::Sender<WireMessage>, ok: bool, message: impl Into<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::mpsc;
+
+    fn test_state(
+        prewarm_pending: bool,
+        grab_requested: bool,
+    ) -> (ClientState, mpsc::Receiver<(Option<PreparedCapture>, bool)>) {
+        let (prewarm_tx, prewarm_rx) = mpsc::channel(1);
+        (
+            ClientState {
+                injector: None,
+                prepared: None,
+                capture: None,
+                no_input_until: None,
+                prewarm_tx,
+                prewarm_pending,
+                grab_requested,
+                capture_events: None,
+                monitor: None,
+                local_activity: None,
+                monitor_requested: false,
+            },
+            prewarm_rx,
+        )
+    }
+
+    #[tokio::test]
+    async fn grab_acknowledges_a_pending_prewarm_immediately() {
+        let (mut state, _prewarm_rx) = test_state(true, false);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        handle_grab(&mut state, &out_tx).await;
+        assert!(state.grab_requested);
+        match out_rx.try_recv().expect("grab reply") {
+            WireMessage::Reply { ok, message } => {
+                assert!(!ok);
+                assert!(message.contains("prewarm"), "{message}");
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_deferred_grab_reports_a_capture_update() {
+        let (mut state, _prewarm_rx) = test_state(true, true);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+        handle_prewarm_complete(&mut state, &out_tx, Some((None, true))).await;
+        assert!(!state.grab_requested);
+        assert!(state.no_input_until.is_some());
+        match out_rx.try_recv().expect("capture update") {
+            WireMessage::Captured { ok, message } => {
+                assert!(!ok);
+                assert!(message.contains("no keyboard"), "{message}");
+            }
+            other => panic!("unexpected update: {other:?}"),
+        }
+    }
 
     #[test]
     fn socket_activation_accepts_matching_pid() {

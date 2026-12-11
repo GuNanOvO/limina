@@ -50,6 +50,10 @@ pub(crate) fn helper_is_prewarming(err: &io::Error) -> bool {
     err.to_string().contains("capture prewarm in progress")
 }
 
+fn capture_update_applies(capture_requested: bool, update_ok: bool) -> bool {
+    capture_requested && update_ok
+}
+
 pub(crate) fn inbound_input_allowed(events: &[InputEvent]) -> bool {
     // EV_ABS is reserved for the explicit absolute-warp command created by
     // this node. Peer input may never address the warp device directly.
@@ -128,6 +132,7 @@ pub(crate) async fn helper_loop(
                 continue;
             }
         };
+        let mut capture_updates = helper.take_capture_updates();
         if let Err(err) = helper.warmup().await {
             tracing::warn!(%err, "helper warmup failed; retrying");
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -487,6 +492,40 @@ pub(crate) async fn helper_loop(
                         None => break,
                     }
                 }
+                update = async {
+                    match capture_updates.as_mut() {
+                        Some(updates) => updates.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(update) = update else { break; };
+                    if update.ok {
+                        if !capture_update_applies(capture_requested, update.ok) {
+                            // A release raced the deferred grab. Undo the
+                            // helper side instead of marking a released
+                            // capture as live.
+                            let _ = helper.release().await;
+                            continue;
+                        }
+                        captured = true;
+                        if events.is_none() {
+                            events = helper.take_events();
+                        }
+                        if events.is_some() {
+                            tracing::info!("local capture grabbed");
+                        } else {
+                            tracing::warn!("helper grab succeeded without an event stream");
+                            break;
+                        }
+                    } else {
+                        captured = false;
+                        if update.message.contains("no keyboard or pointer found") {
+                            let _ = node_events.send(Event::InputDevicesUnavailable).await;
+                        } else {
+                            tracing::debug!(message = %update.message, "deferred capture failed");
+                        }
+                    }
+                }
                 _ = async {
                     match release_deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -523,6 +562,12 @@ pub(crate) async fn helper_loop(
                         }
                         Err(err) if helper_has_no_devices(&err) => {
                             let _ = node_events.send(Event::InputDevicesUnavailable).await;
+                        }
+                        Err(err) if helper_is_prewarming(&err) => {
+                            // The helper will send CaptureUpdate::ok when the
+                            // deferred grab completes; never wait for a device
+                            // scan on the command path.
+                            captured = false;
                         }
                         Err(err) => tracing::warn!(%err, "helper re-grab failed"),
                     }
@@ -962,7 +1007,7 @@ mod inbound_input_tests {
 
 #[cfg(test)]
 mod capture_release_tests {
-    use super::{HelperCommand, HelperHandle, set_local_capture};
+    use super::{HelperCommand, HelperHandle, capture_update_applies, set_local_capture};
     use tokio::sync::mpsc;
 
     fn fake_helper() -> (Option<HelperHandle>, mpsc::UnboundedReceiver<HelperCommand>) {
@@ -1008,5 +1053,12 @@ mod capture_release_tests {
         // Releasing again is a no-op and still cannot resurrect capture.
         set_local_capture(&helper, &mut capture, true, false).await;
         assert!(!capture);
+    }
+
+    #[test]
+    fn stale_capture_update_after_release_does_not_mark_capture_live() {
+        assert!(!capture_update_applies(false, true));
+        assert!(capture_update_applies(true, true));
+        assert!(!capture_update_applies(true, false));
     }
 }
