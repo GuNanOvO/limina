@@ -71,6 +71,11 @@ enum CommandLine {
     Suspend,
     /// Re-enable local capture and forwarding.
     Resume,
+    /// Allow the current focus owner to inject input while this machine is locked.
+    RemoteUnlock {
+        #[arg(value_enum)]
+        action: ToggleAction,
+    },
     /// Manage receiver-local blocked shortcuts.
     Block {
         #[command(subcommand)]
@@ -118,6 +123,12 @@ enum CommandLine {
         #[arg(long, value_name = "IP:PORT")]
         target: Option<SocketAddr>,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ToggleAction {
+    On,
+    Off,
 }
 
 #[derive(Debug, Subcommand)]
@@ -302,6 +313,9 @@ fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCod
         CommandLine::Reconnect => send_and_print(&socket, &Command::Reconnect),
         CommandLine::Suspend => send_and_print(&socket, &Command::Suspend),
         CommandLine::Resume => send_and_print(&socket, &Command::Resume),
+        CommandLine::RemoteUnlock { action } => {
+            update_remote_unlock(&socket, matches!(action, ToggleAction::On))
+        }
         CommandLine::Block { action } => block_command(&socket, action),
         CommandLine::Lock => update_focus_lock(&socket, true),
         CommandLine::Unlock => update_focus_lock(&socket, false),
@@ -437,6 +451,18 @@ fn update_focus_lock(socket: &Path, locked: bool) -> ExitCode {
         &Command::UpdateSettings {
             patch: SettingsPatch {
                 focus_lock: Some(locked),
+                ..SettingsPatch::default()
+            },
+        },
+    )
+}
+
+fn update_remote_unlock(socket: &Path, enabled: bool) -> ExitCode {
+    send_and_print(
+        socket,
+        &Command::UpdateSettings {
+            patch: SettingsPatch {
+                remote_unlock: Some(enabled),
                 ..SettingsPatch::default()
             },
         },
@@ -1705,6 +1731,18 @@ mod tests {
         assert!(matches!(
             parse_cli(&["limina", "resume"]),
             CommandLine::Resume
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "remote-unlock", "on"]),
+            CommandLine::RemoteUnlock {
+                action: ToggleAction::On
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "remote-unlock", "off"]),
+            CommandLine::RemoteUnlock {
+                action: ToggleAction::Off
+            }
         ));
         assert!(matches!(
             parse_cli(&["limina", "shutdown"]),
