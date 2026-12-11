@@ -1,11 +1,9 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use limina_config::{Identity, NEW_NETWORK_NAME, PeerRecord, PeerStore};
 use limina_ipc::{PairingInfo, Reply, ReplyCode, Status};
-use limina_layout::Layout;
 use limina_node::hex;
 use limina_node::naming::{network_display_name, peer_display_name};
 use limina_node::network::NetworkState;
@@ -13,14 +11,12 @@ use limina_pair::{
     PairingCode, pair_controlled_with_network_device_name,
     pair_controller_with_port_network_device_name,
 };
-use limina_proto::{LayoutEdge, OutputAnnounce, PeerId, Side};
+use limina_proto::PeerId;
 use limina_tls::fingerprint;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::runtime::{
-    Event, SESSION_PORT, persist_layout, refresh_network_status, refresh_peer_views,
-};
+use crate::runtime::{Event, SESSION_PORT, refresh_network_status, refresh_peer_views};
 
 const PAIRING_COOLDOWN: Duration = Duration::from_secs(10);
 pub(crate) const PAIRING_CODE_TTL: Duration = Duration::from_secs(120);
@@ -49,8 +45,6 @@ pub(crate) struct PairingService {
     pub(crate) identity: Arc<Identity>,
     pub(crate) store: Arc<Mutex<PeerStore>>,
     pub(crate) status: Arc<Mutex<Status>>,
-    pub(crate) layout: Arc<Mutex<Layout>>,
-    pub(crate) layout_path: PathBuf,
     pub(crate) local: PeerId,
     pub(crate) default_listen: String,
     pub(crate) session_port: u16,
@@ -62,58 +56,6 @@ pub(crate) struct PairingService {
     pub(crate) connect_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     pub(crate) cooldown_until: Arc<Mutex<Option<Instant>>>,
     pub(crate) code_ttl: Duration,
-}
-
-fn apply_default_layout(
-    layout: &Arc<Mutex<Layout>>,
-    layout_path: &std::path::Path,
-    status: &Arc<Mutex<Status>>,
-    local: PeerId,
-    peer: PeerId,
-) {
-    let mut graph = layout.lock().expect("layout mutex");
-    if !graph.edges().is_empty() {
-        return;
-    }
-    let side = if local.0 < peer.0 {
-        Side::Right
-    } else {
-        Side::Left
-    };
-    let outputs = if graph.outputs().is_empty() {
-        vec![OutputAnnounce {
-            id: 0,
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-            scale_milli: 1000,
-            seat: "seat0".to_owned(),
-        }]
-    } else {
-        graph.outputs().to_vec()
-    };
-    let edges = outputs
-        .iter()
-        .map(|output| LayoutEdge {
-            from_output: output.id,
-            side,
-            to_peer: peer,
-            to_output: 0,
-        })
-        .collect();
-    if let Err(err) = graph.set(outputs, edges) {
-        tracing::warn!(?err, "default layout rejected");
-        return;
-    }
-    let announcement = graph.announcement();
-    if let Err(err) = persist_layout(layout_path, &announcement) {
-        tracing::warn!(%err, "default layout not persisted");
-    }
-    if let Ok(mut status) = status.lock() {
-        status.layout_revision = Some(announcement.revision);
-        status.layout = Some(announcement);
-    }
 }
 
 fn unix_ms_now() -> u64 {
@@ -298,9 +240,6 @@ impl PairingService {
         let identity = self.identity.clone();
         let store = self.store.clone();
         let status = self.status.clone();
-        let layout = self.layout.clone();
-        let layout_path = self.layout_path.clone();
-        let local = self.local;
         let events = self.events.clone();
         let session_port = self.session_port;
         let networks = self.networks.clone();
@@ -381,13 +320,6 @@ impl PairingService {
                                                     let _ = state.place_new_member(paired.peer_id);
                                                 }
                                             }
-                                            apply_default_layout(
-                                                &layout,
-                                                &layout_path,
-                                                &status,
-                                                local,
-                                                paired.peer_id,
-                                            );
                                             let _ = events
                                                 .send(Event::PeerPaired {
                                                     peer: paired.peer_id,
@@ -580,22 +512,21 @@ impl PairingService {
                                 .with_param("peer", hex(&paired.peer_id.0));
                             }
                         }
-                        let joined_active = {
+                        {
                             let mut state = self.networks.lock().expect("network state mutex");
                             let mut topology =
                                 limina_layout::Topology::empty(self.local, &local_name);
                             let _ = topology.upsert_node(paired.peer_id, &peer_name);
-                            match state.join(&network_id, &network_name, topology.announcement()) {
-                                Ok(active) => active,
-                                Err(err) => {
-                                    return Reply::coded(
-                                        ReplyCode::NetworkJoinFailed,
-                                        format!("network join failed: {err}"),
-                                    )
-                                    .with_param("network", network_id.as_str());
-                                }
+                            if let Err(err) =
+                                state.join(&network_id, &network_name, topology.announcement())
+                            {
+                                return Reply::coded(
+                                    ReplyCode::NetworkJoinFailed,
+                                    format!("network join failed: {err}"),
+                                )
+                                .with_param("network", network_id.as_str());
                             }
-                        };
+                        }
                         refresh_network_status(
                             &self.status,
                             &self.networks,
@@ -609,15 +540,6 @@ impl PairingService {
                                 Some(limina_node::hex(&fingerprint(&paired.cert)));
                             status.pairing_result =
                                 Some(pairing_success_text(&local_name, &peer_name, &paired.cert));
-                        }
-                        if joined_active {
-                            apply_default_layout(
-                                &self.layout,
-                                &self.layout_path,
-                                &self.status,
-                                self.local,
-                                paired.peer_id,
-                            );
                         }
                         let _ = self
                             .events
@@ -691,7 +613,6 @@ mod tests {
 mod lifecycle_tests {
     use super::*;
     use limina_config::{Identity, NetworkStore, PeerStore};
-    use limina_layout::Layout;
     use std::path::Path;
     use tokio::io::AsyncReadExt;
 
@@ -713,8 +634,6 @@ mod lifecycle_tests {
             identity,
             store,
             status: Arc::new(Mutex::new(Status::default())),
-            layout: Arc::new(Mutex::new(Layout::new())),
-            layout_path: dir.join("layout.toml"),
             local,
             default_listen: "127.0.0.1:0".to_owned(),
             session_port: 0,

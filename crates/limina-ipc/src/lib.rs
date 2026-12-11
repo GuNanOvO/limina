@@ -586,11 +586,16 @@ mod tests {
                 name: "desk".to_owned(),
                 x: 0,
                 y: 0,
+
+                presence: Default::default(),
             }],
             edges: vec![limina_proto::TopologyEdge {
                 from: limina_proto::PeerId([1; 16]),
                 side: Side::Right,
                 to: limina_proto::PeerId([2; 16]),
+
+                from_output: 0,
+                to_output: 0,
             }],
             aligned: false,
         }

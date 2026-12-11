@@ -30,7 +30,7 @@ mod udp;
 
 pub const MESH_PORT: u16 = 7381;
 pub const POINTER_UDP_PORT: u16 = udp::UDP_PORT;
-pub const MESH_VERSION: u16 = 5;
+pub const MESH_VERSION: u16 = 6;
 const LINE_LIMIT: usize = 512 * 1024;
 const MAX_NETWORK_MEMBERS: usize = 64;
 
@@ -1426,11 +1426,16 @@ mod wire_golden_tests {
                 name: "desk".to_owned(),
                 x: 0,
                 y: 0,
+
+                presence: Default::default(),
             }],
             edges: vec![TopologyEdge {
                 from: PeerId([4; 16]),
                 side: Side::Right,
                 to: PeerId([5; 16]),
+
+                from_output: 0,
+                to_output: 0,
             }],
             aligned: true,
         }
@@ -1450,14 +1455,14 @@ mod wire_golden_tests {
     fn hello_json_matches_golden() {
         round_trip_json(
             &MeshMessage::Hello {
-                version: 5,
+                version: 6,
                 peer_id: peer(1),
                 name: "desk".to_owned(),
                 network_id: "home".to_owned(),
                 udp_port: 7381,
             },
             concat!(
-                r#"{"cmd":"hello","version":5,"peer_id":"01010101010101010101010101010101","#,
+                r#"{"cmd":"hello","version":6,"peer_id":"01010101010101010101010101010101","#,
                 r#""name":"desk","network_id":"home","udp_port":7381}"#,
             ),
         );
@@ -1742,5 +1747,22 @@ mod wire_golden_tests {
         let (tail_bytes, tail_consumed) = encode_batch(&batch[consumed..], 3_000);
         assert!(tail_consumed > 0);
         assert!(!tail_bytes.is_empty());
+    }
+    #[test]
+    fn topology_presence_and_outputs_round_trip() {
+        let mut announce = topology();
+        announce.nodes[0].presence = limina_proto::NodePresence::Away;
+        announce.edges[0].from_output = 2;
+        announce.edges[0].to_output = 7;
+        let message = MeshMessage::Topology {
+            network: "home".to_owned(),
+            topology: announce,
+        };
+        let encoded = serde_json::to_string(&message).expect("encode");
+        assert!(encoded.contains(r#""presence":"away""#));
+        assert!(encoded.contains(r#""from_output":2"#));
+        assert!(encoded.contains(r#""to_output":7"#));
+        let decoded: MeshMessage = serde_json::from_str(&encoded).expect("decode");
+        assert_eq!(decoded, message);
     }
 }

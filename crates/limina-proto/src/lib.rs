@@ -248,6 +248,25 @@ pub struct LayoutAnnounce {
     pub edges: Vec<LayoutEdge>,
 }
 
+/// Presence of a topology member. Away retains its home slot; Unreachable is
+/// a non-graceful transport loss and must not be treated as a leave.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodePresence {
+    #[default]
+    Active,
+    Away,
+    Unreachable,
+}
+
+fn presence_is_active(presence: &NodePresence) -> bool {
+    *presence == NodePresence::Active
+}
+
+fn u16_is_zero(value: &u16) -> bool {
+    *value == 0
+}
+
 /// One machine in the network-wide physical arrangement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopologyNode {
@@ -258,6 +277,8 @@ pub struct TopologyNode {
     pub x: i32,
     #[serde(default)]
     pub y: i32,
+    #[serde(default, skip_serializing_if = "presence_is_active")]
+    pub presence: NodePresence,
 }
 
 /// A directed side assignment. A valid graph always carries the reciprocal
@@ -267,6 +288,10 @@ pub struct TopologyEdge {
     pub from: PeerId,
     pub side: Side,
     pub to: PeerId,
+    #[serde(default, skip_serializing_if = "u16_is_zero")]
+    pub from_output: u16,
+    #[serde(default, skip_serializing_if = "u16_is_zero")]
+    pub to_output: u16,
 }
 
 /// Full authoritative topology. Revisions are Lamport counters; ties are

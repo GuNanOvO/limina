@@ -13,7 +13,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::pairing::PairingService;
-use crate::runtime::{Event, gid_for_name, persist_layout, remap_output_edges};
+use crate::runtime::{Event, gid_for_name, persist_layout};
 
 /// Overrides the executable allowlist for development and integration tests.
 /// Absolute paths are merged into the built-in list; relative entries are
@@ -356,7 +356,14 @@ pub(crate) async fn handle_control(
                     // Do not bump the revision or synchronously rewrite disk.
                     Reply::ok("outputs unchanged", None)
                 } else {
-                    let edges = remap_output_edges(&outputs, graph.edges());
+                    let output_ids: std::collections::HashSet<u16> =
+                        outputs.iter().map(|output| output.id).collect();
+                    let edges = graph
+                        .edges()
+                        .iter()
+                        .filter(|edge| output_ids.contains(&edge.from_output))
+                        .cloned()
+                        .collect();
                     match graph.set(outputs, edges) {
                         Ok(()) => {
                             let announcement = graph.announcement();

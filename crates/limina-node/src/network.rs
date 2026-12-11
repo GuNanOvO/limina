@@ -8,7 +8,7 @@ use limina_config::{
     is_legacy_placeholder_name,
 };
 use limina_layout::Topology;
-use limina_proto::{PeerId, Side, TopologyAnnounce};
+use limina_proto::{NodePresence, PeerId, Side, TopologyAnnounce};
 
 pub struct NetworkState {
     store: NetworkStore,
@@ -166,6 +166,88 @@ impl NetworkState {
         Ok(())
     }
 
+    pub fn membership_epoch(&self) -> u64 {
+        self.store
+            .active()
+            .and_then(|id| self.store.get(id))
+            .map(|record| record.membership_epoch)
+            .unwrap_or(1)
+    }
+
+    pub fn raise_membership_epoch(&mut self, epoch: u64) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(id) = self.store.active().map(ToOwned::to_owned) else {
+            return Ok(());
+        };
+        if let Some(mut record) = self.store.get(&id).cloned() {
+            if record.membership_epoch < epoch {
+                record.membership_epoch = epoch;
+                self.store.upsert(record)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_presence(
+        &mut self,
+        peer: PeerId,
+        presence: NodePresence,
+    ) -> Result<Option<TopologyAnnounce>, Box<dyn std::error::Error>> {
+        let Some(topology) = self.topology.as_mut() else {
+            return Ok(None);
+        };
+        let changed = topology.set_presence(peer, presence)?;
+        if changed.is_some() {
+            topology.set_author(self.local);
+            let announcement = topology.announcement();
+            self.persist_topology()?;
+            return Ok(Some(announcement));
+        }
+        Ok(None)
+    }
+
+    pub fn set_local_presence(
+        &mut self,
+        presence: NodePresence,
+    ) -> Result<Option<TopologyAnnounce>, Box<dyn std::error::Error>> {
+        let local = self.local;
+        self.set_presence(local, presence)
+    }
+
+    /// Apply a remote snapshot topology only when it belongs to the current
+    /// membership epoch or a newer one. A higher epoch may shrink membership.
+    pub fn apply_remote_topology(
+        &mut self,
+        announce: TopologyAnnounce,
+        epoch: u64,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let current = self.membership_epoch();
+        if epoch < current {
+            return Ok(false);
+        }
+        if epoch == current {
+            let current_nodes: std::collections::HashSet<PeerId> = self
+                .topology
+                .as_ref()
+                .map(|topology| topology.nodes().iter().map(|node| node.peer).collect())
+                .unwrap_or_default();
+            let incoming_nodes: std::collections::HashSet<PeerId> =
+                announce.nodes.iter().map(|node| node.peer).collect();
+            if current_nodes != incoming_nodes {
+                return Ok(false);
+            }
+            return self.apply_topology(announce);
+        }
+        if epoch > current {
+            // A newer membership epoch supersedes the local LWW revision:
+            // leave/quit must be able to shrink an established graph even
+            // when the surviving snapshot carries a lower topology revision.
+            self.replace_topology(announce)?;
+            self.raise_membership_epoch(epoch)?;
+            return Ok(true);
+        }
+        self.apply_topology(announce)
+    }
+
     pub fn apply_topology(
         &mut self,
         announce: TopologyAnnounce,
@@ -208,13 +290,16 @@ impl NetworkState {
         Ok(Some(announce))
     }
 
-    /// Attach a newly admitted node to a free side so the default graph stays
-    /// connected. The operator can move it later; extra nodes stay unplaced.
+    /// Attach a newly admitted node from geometry alone. It is placed flush
+    /// with a free side of an existing node and only edges that overlap are
+    /// committed. Existing manual edges are preserved; if no free
+    /// non-overlapping slot exists, the member stays a visible hole.
     pub fn place_new_member(
         &mut self,
         peer: PeerId,
     ) -> Result<Option<TopologyAnnounce>, Box<dyn std::error::Error>> {
-        let Some(topology) = self.topology.as_mut() else {
+        let local = self.local;
+        let Some(mut topology) = self.topology.clone() else {
             return Ok(None);
         };
         if topology
@@ -224,17 +309,82 @@ impl NetworkState {
         {
             return Ok(None);
         }
-        let nodes: Vec<PeerId> = topology.nodes().iter().map(|node| node.peer).collect();
-        for from in
-            std::iter::once(self.local).chain(nodes.into_iter().filter(|id| *id != self.local))
-        {
+        let nodes = topology.nodes().to_vec();
+        let sizes: Vec<(PeerId, i32, i32)> = nodes
+            .iter()
+            .map(|node| (node.peer, 1920, 1080))
+            .chain(std::iter::once((peer, 1920, 1080)))
+            .collect();
+        let anchors: Vec<PeerId> = std::iter::once(local)
+            .chain(nodes.iter().map(|node| node.peer).filter(|id| *id != local))
+            .collect();
+        for anchor in anchors {
+            let Some(node) = nodes.iter().find(|node| node.peer == anchor).cloned() else {
+                continue;
+            };
             for side in [Side::Right, Side::Left, Side::Bottom, Side::Top] {
-                let occupied = topology
+                if topology
                     .edges()
                     .iter()
-                    .any(|edge| edge.from == from && edge.side == side);
-                if !occupied {
-                    let announce = topology.set_edge(self.local, from, side, peer)?;
+                    .any(|edge| edge.from == anchor && edge.from_output == 0 && edge.side == side)
+                {
+                    continue;
+                }
+                let (x, y) = side_aligned_position((node.x, node.y), side);
+                let overlaps = nodes.iter().any(|other| {
+                    other.peer != peer
+                        && rectangles_overlap((x, y, 1920, 1080), (other.x, other.y, 1920, 1080))
+                });
+                if overlaps {
+                    continue;
+                }
+                let mut geometry = topology.clone();
+                geometry.set_position(local, peer, x, y)?;
+                let suggested: Vec<limina_proto::TopologyEdge> = geometry
+                    .sync_edges_from_positions(local, &sizes)?
+                    .map(|announce| {
+                        announce
+                            .edges
+                            .into_iter()
+                            .filter(|edge| edge.from == peer)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if suggested.is_empty() {
+                    continue;
+                }
+                let mut candidate = topology.clone();
+                candidate.set_position(local, peer, x, y)?;
+                let mut added = 0;
+                for edge in suggested {
+                    let other = edge.to;
+                    if edge.from != peer
+                        || candidate.edges().iter().any(|existing| {
+                            existing.from == other
+                                && existing.from_output == edge.to_output
+                                && existing.side == edge.side.opposite()
+                        })
+                    {
+                        continue;
+                    }
+                    if candidate
+                        .set_edge_outputs(
+                            local,
+                            peer,
+                            edge.from_output,
+                            edge.side,
+                            other,
+                            edge.to_output,
+                        )
+                        .is_ok()
+                    {
+                        added += 1;
+                    }
+                }
+                if added > 0 {
+                    topology = candidate;
+                    let announce = topology.announcement();
+                    self.topology = Some(topology);
                     self.persist_topology()?;
                     return Ok(Some(announce));
                 }
@@ -406,6 +556,21 @@ impl NetworkState {
     }
 }
 
+fn side_aligned_position(from: (i32, i32), side: Side) -> (i32, i32) {
+    const WIDTH: i32 = 1920;
+    const HEIGHT: i32 = 1080;
+    match side {
+        Side::Right => (from.0 + WIDTH, from.1),
+        Side::Left => (from.0 - WIDTH, from.1),
+        Side::Bottom => (from.0, from.1 + HEIGHT),
+        Side::Top => (from.0, from.1 - HEIGHT),
+    }
+}
+
+fn rectangles_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+}
+
 fn create_legacy_id() -> String {
     limina_config::LEGACY_NETWORK.to_owned()
 }
@@ -496,5 +661,78 @@ mod tests {
         let state = NetworkState::load(store, local).expect("state");
         assert_eq!(state.active(), Some(id.as_str()));
         assert_eq!(state.topology().expect("topology").edges().len(), 2);
+    }
+    #[test]
+    fn presence_retains_home_and_newer_epoch_can_shrink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = PeerId([1; 16]);
+        let other = PeerId([2; 16]);
+        let store = NetworkStore::load(dir.path().join("networks.toml")).expect("load");
+        let mut state = NetworkState::load(store, local).expect("state");
+        state.create_active("home").expect("network");
+        state.add_member(other, "other").expect("member");
+        let presence_announce = state
+            .set_presence(other, NodePresence::Away)
+            .expect("presence")
+            .expect("changed");
+        assert_eq!(
+            presence_announce.author, local,
+            "presence topology must be authored by the sender"
+        );
+        assert_eq!(
+            state.topology().expect("topology").presence(other),
+            Some(NodePresence::Away)
+        );
+        let established = state.topology().expect("topology").announcement();
+        let epoch = state.membership_epoch();
+        let shrunk = limina_layout::Topology::empty(local, "local").announcement();
+        assert!(
+            !state
+                .apply_remote_topology(shrunk.clone(), epoch)
+                .expect("same epoch shrink rejected")
+        );
+        assert_eq!(state.topology().expect("topology").nodes().len(), 2);
+        assert!(
+            state
+                .apply_remote_topology(shrunk, epoch + 1)
+                .expect("newer epoch")
+        );
+        assert_eq!(state.topology().expect("topology").nodes().len(), 1);
+        assert!(
+            !state
+                .apply_remote_topology(established, epoch)
+                .expect("stale epoch")
+        );
+        assert_eq!(state.topology().expect("topology").nodes().len(), 1);
+    }
+
+    #[test]
+    fn placement_connects_only_a_free_geometric_slot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = PeerId([1; 16]);
+        let other = PeerId([2; 16]);
+        let third = PeerId([3; 16]);
+        let store = NetworkStore::load(dir.path().join("networks.toml")).expect("load");
+        let mut state = NetworkState::load(store, local).expect("state");
+        state.create_active("home").expect("network");
+        state.add_member(other, "other").expect("member");
+        let placed = state
+            .place_new_member(other)
+            .expect("place")
+            .expect("edges");
+        assert!(
+            placed
+                .edges
+                .iter()
+                .any(|edge| edge.from == local && edge.to == other)
+        );
+        let before = state.topology().expect("topology").edges().to_vec();
+        state.add_member(third, "third").expect("member");
+        let _ = state.place_new_member(third).expect("place third");
+        let after = state.topology().expect("topology").edges();
+        assert!(
+            before.iter().all(|edge| after.contains(edge)),
+            "placing a new member must not rewrite existing edges"
+        );
     }
 }

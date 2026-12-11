@@ -1619,7 +1619,12 @@ fn edit_topology(
         None => None,
     };
     let updated = match edit {
-        TopologyEdit::Link => link_topology(topology, local, target, side),
+        TopologyEdit::Link => {
+            let (from_output, to_output) = hint
+                .map(|hint| (hint.from_output, hint.to_output))
+                .unwrap_or((0, 0));
+            link_topology_outputs(topology, local, target, side, from_output, to_output)
+        }
         TopologyEdit::Unlink => unlink_topology(topology, local, target, side),
     };
     let topology = match updated {
@@ -1795,11 +1800,44 @@ fn candidate_list<'a>(nodes: impl IntoIterator<Item = &'a TopologyNode>) -> Stri
     }
 }
 
+fn remove_edge_slot_output(
+    edges: &mut Vec<TopologyEdge>,
+    from: PeerId,
+    from_output: u16,
+    side: Side,
+) {
+    let Some(index) = edges
+        .iter()
+        .position(|edge| edge.from == from && edge.from_output == from_output && edge.side == side)
+    else {
+        return;
+    };
+    let removed = edges.remove(index);
+    edges.retain(|candidate| {
+        !(candidate.from == removed.to
+            && candidate.from_output == removed.to_output
+            && candidate.side == side.opposite()
+            && candidate.to == from)
+    });
+}
+
+#[cfg(test)]
 fn link_topology(
     topology: &TopologyAnnounce,
     local: PeerId,
     target: PeerId,
     side: Side,
+) -> Result<TopologyAnnounce, String> {
+    link_topology_outputs(topology, local, target, side, 0, 0)
+}
+
+fn link_topology_outputs(
+    topology: &TopologyAnnounce,
+    local: PeerId,
+    target: PeerId,
+    side: Side,
+    from_output: u16,
+    to_output: u16,
 ) -> Result<TopologyAnnounce, String> {
     if local == target {
         return Err("cannot link a node to itself".to_owned());
@@ -1817,8 +1855,8 @@ fn link_topology(
         ));
     }
     let mut edges = topology.edges.clone();
-    remove_edge_slot(&mut edges, local, side);
-    remove_edge_slot(&mut edges, target, side.opposite());
+    remove_edge_slot_output(&mut edges, local, from_output, side);
+    remove_edge_slot_output(&mut edges, target, to_output, side.opposite());
     edges.retain(|edge| {
         !((edge.from == local && edge.to == target) || (edge.from == target && edge.to == local))
     });
@@ -1826,13 +1864,17 @@ fn link_topology(
         from: local,
         side,
         to: target,
+        from_output,
+        to_output,
     });
     edges.push(TopologyEdge {
         from: target,
         side: side.opposite(),
         to: local,
+        from_output: to_output,
+        to_output: from_output,
     });
-    edges.sort_by_key(|edge| (edge.from.0, edge.side as u8));
+    edges.sort_by_key(|edge| (edge.from.0, edge.from_output, edge.side as u8));
     let mut updated = topology.clone();
     updated.edges = edges;
     updated.author = local;
@@ -1857,7 +1899,13 @@ fn unlink_topology(
     let Some(existing) = topology
         .edges
         .iter()
-        .find(|edge| edge.from == local && edge.side == side)
+        .find(|edge| edge.from == local && edge.side == side && edge.to == target)
+        .or_else(|| {
+            topology
+                .edges
+                .iter()
+                .find(|edge| edge.from == local && edge.side == side)
+        })
     else {
         return Err(format!(
             "no link configured on the {} side for {}",
@@ -1874,29 +1922,14 @@ fn unlink_topology(
         ));
     }
     let mut edges = topology.edges.clone();
-    remove_edge_slot(&mut edges, local, side);
-    remove_edge_slot(&mut edges, target, side.opposite());
     edges.retain(|edge| {
         !((edge.from == local && edge.to == target) || (edge.from == target && edge.to == local))
     });
-    edges.sort_by_key(|edge| (edge.from.0, edge.side as u8));
+    edges.sort_by_key(|edge| (edge.from.0, edge.from_output, edge.side as u8));
     let mut updated = topology.clone();
     updated.edges = edges;
     updated.author = local;
     Ok(updated)
-}
-
-fn remove_edge_slot(edges: &mut Vec<TopologyEdge>, from: PeerId, side: Side) {
-    let Some(index) = edges
-        .iter()
-        .position(|edge| edge.from == from && edge.side == side)
-    else {
-        return;
-    };
-    let removed = edges.remove(index);
-    edges.retain(|candidate| {
-        !(candidate.from == removed.to && candidate.side == side.opposite() && candidate.to == from)
-    });
 }
 
 fn node_label(topology: &TopologyAnnounce, peer: PeerId) -> String {
@@ -2206,24 +2239,32 @@ mod tests {
                     name: "local".to_owned(),
                     x: 0,
                     y: 0,
+
+                    presence: Default::default(),
                 },
                 TopologyNode {
                     peer: peer(2),
                     name: "desk".to_owned(),
                     x: 1920,
                     y: 0,
+
+                    presence: Default::default(),
                 },
                 TopologyNode {
                     peer: peer(0xab),
                     name: "tablet".to_owned(),
                     x: 0,
                     y: 1080,
+
+                    presence: Default::default(),
                 },
                 TopologyNode {
                     peer: peer(0xac),
                     name: "watch".to_owned(),
                     x: 0,
                     y: 2160,
+
+                    presence: Default::default(),
                 },
             ],
             edges: Vec::new(),
@@ -2797,31 +2838,49 @@ mod tests {
                 from: local,
                 side: Side::Left,
                 to: other,
+
+                from_output: 0,
+                to_output: 0,
             },
             TopologyEdge {
                 from: other,
                 side: Side::Right,
                 to: local,
+
+                from_output: 0,
+                to_output: 0,
             },
             TopologyEdge {
                 from: target,
                 side: Side::Right,
                 to: other2,
+
+                from_output: 0,
+                to_output: 0,
             },
             TopologyEdge {
                 from: other2,
                 side: Side::Left,
                 to: target,
+
+                from_output: 0,
+                to_output: 0,
             },
             TopologyEdge {
                 from: local,
                 side: Side::Bottom,
                 to: target,
+
+                from_output: 0,
+                to_output: 0,
             },
             TopologyEdge {
                 from: target,
                 side: Side::Top,
                 to: local,
+
+                from_output: 0,
+                to_output: 0,
             },
         ];
         let updated = link_topology(&graph, local, target, Side::Left).expect("link");
@@ -2832,11 +2891,17 @@ mod tests {
                     from: local,
                     side: Side::Left,
                     to: target,
+
+                    from_output: 0,
+                    to_output: 0,
                 },
                 TopologyEdge {
                     from: target,
                     side: Side::Right,
                     to: local,
+
+                    from_output: 0,
+                    to_output: 0,
                 },
             ]
         );
@@ -2857,11 +2922,17 @@ mod tests {
                 from: local,
                 side: Side::Top,
                 to: other,
+
+                from_output: 0,
+                to_output: 0,
             },
             TopologyEdge {
                 from: other,
                 side: Side::Bottom,
                 to: local,
+
+                from_output: 0,
+                to_output: 0,
             },
         ];
         let updated = link_topology(&graph, local, target, Side::Right).expect("link");
@@ -2871,21 +2942,33 @@ mod tests {
                 from: local,
                 side: Side::Top,
                 to: other,
+
+                from_output: 0,
+                to_output: 0,
             },
             TopologyEdge {
                 from: other,
                 side: Side::Bottom,
                 to: local,
+
+                from_output: 0,
+                to_output: 0,
             },
             TopologyEdge {
                 from: local,
                 side: Side::Right,
                 to: target,
+
+                from_output: 0,
+                to_output: 0,
             },
             TopologyEdge {
                 from: target,
                 side: Side::Left,
                 to: local,
+
+                from_output: 0,
+                to_output: 0,
             },
         ] {
             assert!(updated.edges.contains(&edge));
@@ -2911,21 +2994,33 @@ mod tests {
                 from: local,
                 side: Side::Right,
                 to: target,
+
+                from_output: 0,
+                to_output: 0,
             },
             TopologyEdge {
                 from: target,
                 side: Side::Left,
                 to: local,
+
+                from_output: 0,
+                to_output: 0,
             },
             TopologyEdge {
                 from: local,
                 side: Side::Top,
                 to: other,
+
+                from_output: 0,
+                to_output: 0,
             },
             TopologyEdge {
                 from: other,
                 side: Side::Bottom,
                 to: local,
+
+                from_output: 0,
+                to_output: 0,
             },
         ];
         let updated = unlink_topology(&graph, local, target, Side::Right).expect("unlink");
@@ -2936,11 +3031,17 @@ mod tests {
                     from: local,
                     side: Side::Top,
                     to: other,
+
+                    from_output: 0,
+                    to_output: 0,
                 },
                 TopologyEdge {
                     from: other,
                     side: Side::Bottom,
                     to: local,
+
+                    from_output: 0,
+                    to_output: 0,
                 },
             ]
         );
@@ -2962,11 +3063,17 @@ mod tests {
                 from: local,
                 side: Side::Left,
                 to: other,
+
+                from_output: 0,
+                to_output: 0,
             },
             TopologyEdge {
                 from: other,
                 side: Side::Right,
                 to: local,
+
+                from_output: 0,
+                to_output: 0,
             },
         ];
         let err = unlink_topology(&graph, local, target, Side::Left).expect_err("other link");
@@ -3430,6 +3537,8 @@ mod tests {
                 name: "secret-laptop".to_owned(),
                 x: 0,
                 y: 0,
+
+                presence: Default::default(),
             }],
             edges: Vec::new(),
             aligned: false,
@@ -3460,5 +3569,27 @@ mod tests {
         assert_eq!(bridge_backend_label("Hyprland", "wayland"), "layer-shell");
         assert_eq!(bridge_backend_label("GNOME", "x11"), "x11");
         assert_eq!(bridge_backend_label("MATE", "wayland"), "none");
+    }
+    #[test]
+    fn link_uses_requested_outputs_on_both_reciprocal_edges() {
+        let graph = topology_graph();
+        let local = peer(1);
+        let target = peer(2);
+        let updated =
+            link_topology_outputs(&graph, local, target, Side::Right, 3, 7).expect("link");
+        let forward = updated
+            .edges
+            .iter()
+            .find(|edge| edge.from == local && edge.to == target)
+            .expect("forward");
+        assert_eq!(forward.from_output, 3);
+        assert_eq!(forward.to_output, 7);
+        let back = updated
+            .edges
+            .iter()
+            .find(|edge| edge.from == target && edge.to == local)
+            .expect("back");
+        assert_eq!(back.from_output, 7);
+        assert_eq!(back.to_output, 3);
     }
 }

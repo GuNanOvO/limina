@@ -28,7 +28,7 @@ use limina_node::input_state::{
 use limina_node::network::NetworkState;
 use limina_proto::Role;
 use limina_proto::{
-    ClipboardDedupe, ClipboardMessage, InputBatch, InputEvent, LayoutAnnounce, LayoutEdge,
+    ClipboardDedupe, ClipboardMessage, InputBatch, InputEvent, LayoutAnnounce, NodePresence,
     OutputAnnounce, PeerId, Side, TopologyAnnounce, clipboard_offer_is_sensitive,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -475,37 +475,6 @@ pub(crate) fn local_outputs(layout: &Arc<Mutex<Layout>>) -> (u64, Vec<OutputAnno
     (graph.revision(), graph.outputs().to_vec())
 }
 
-pub(crate) fn remap_output_edges(
-    outputs: &[OutputAnnounce],
-    edges: &[LayoutEdge],
-) -> Vec<LayoutEdge> {
-    let mut remapped = Vec::new();
-    for output in outputs {
-        let own: Vec<LayoutEdge> = edges
-            .iter()
-            .filter(|edge| edge.from_output == output.id)
-            .cloned()
-            .collect();
-        if !own.is_empty() {
-            remapped.extend(own);
-        } else if output.id != 0 {
-            // A topology names one edge per side for the primary output.
-            // Every additional monitor inherits that side mapping until it
-            // gets its own.
-            remapped.extend(
-                edges
-                    .iter()
-                    .filter(|edge| edge.from_output == 0)
-                    .map(|edge| LayoutEdge {
-                        from_output: output.id,
-                        ..edge.clone()
-                    }),
-            );
-        }
-    }
-    remapped
-}
-
 pub(crate) fn sync_layout_from_topology(
     networks: &Arc<Mutex<NetworkState>>,
     layout: &Arc<Mutex<Layout>>,
@@ -513,23 +482,30 @@ pub(crate) fn sync_layout_from_topology(
     status: &Arc<Mutex<Status>>,
     local: PeerId,
 ) {
+    let mut graph = layout.lock().expect("layout mutex");
+    let outputs = if graph.outputs().is_empty() {
+        vec![OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        }]
+    } else {
+        graph.outputs().to_vec()
+    };
     let announcement = {
         let state = networks.lock().expect("network state mutex");
         state
             .topology()
-            .map(|topology| topology.local_layout(local))
+            .map(|topology| topology.local_layout_with_outputs(local, &outputs))
     };
     let Some(announcement) = announcement else {
         return;
     };
-    let mut graph = layout.lock().expect("layout mutex");
-    let outputs = if graph.outputs().is_empty() {
-        announcement.outputs
-    } else {
-        graph.outputs().to_vec()
-    };
-    let edges = remap_output_edges(&outputs, &announcement.edges);
-    if graph.set(outputs, edges).is_ok() {
+    if graph.set(outputs, announcement.edges).is_ok() {
         let announcement = graph.announcement();
         if let Err(err) = persist_layout(layout_path, &announcement) {
             tracing::warn!(%err, "layout projection not persisted");
@@ -1142,8 +1118,6 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         identity: identity.clone(),
         store: store.clone(),
         status: status.clone(),
-        layout: layout.clone(),
-        layout_path: layout_path.clone(),
         local,
         default_listen: args.pair_listen.clone(),
         session_port: args
@@ -2210,6 +2184,16 @@ impl Runtime {
                         outputs,
                     })
                     .await;
+                // Topology edges are keyed by real output ids. A newly
+                // reported id must be projected without waiting for another
+                // topology edit, or a 2x2 setup silently loses its edge.
+                sync_layout_from_topology(
+                    &self.network_state,
+                    &self.layout,
+                    &self.layout_path,
+                    &self.shared_status,
+                    self.local,
+                );
             }
             Event::PairDone => self.mesh.reload(),
             Event::PeerPaired {
@@ -3083,6 +3067,17 @@ impl Runtime {
         }
         let mut topology = topology;
         topology.author = self.local;
+        if let Some(node) = topology
+            .nodes
+            .iter_mut()
+            .find(|node| node.peer == self.local)
+        {
+            node.presence = if self.network_presence == NetworkPresence::Away {
+                NodePresence::Away
+            } else {
+                NodePresence::Active
+            };
+        }
         let current_revision = self
             .network_state
             .lock()
@@ -3224,12 +3219,35 @@ impl Runtime {
             .unwrap_or(1);
         self.mesh
             .broadcast(MeshMessage::NetworkMemberPresence {
-                network,
+                network: network.clone(),
                 epoch,
                 peer: hex(&self.local.0),
                 away: true,
             })
             .await;
+        let topology = self
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .set_local_presence(NodePresence::Away);
+        if let Ok(Some(topology)) = topology {
+            self.mesh
+                .broadcast(MeshMessage::Topology { network, topology })
+                .await;
+        }
+        sync_layout_from_topology(
+            &self.network_state,
+            &self.layout,
+            &self.layout_path,
+            &self.shared_status,
+            self.local,
+        );
+        refresh_network_status(
+            &self.shared_status,
+            &self.network_state,
+            &self.peer_store,
+            &self.connected,
+        );
         let _ = reply.send(Reply::ok("network away", None));
     }
 
@@ -3267,12 +3285,29 @@ impl Runtime {
         self.mesh.reconnect();
         self.mesh
             .broadcast(MeshMessage::NetworkMemberPresence {
-                network,
+                network: network.clone(),
                 epoch,
                 peer: hex(&self.local.0),
                 away: false,
             })
             .await;
+        let topology = self
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .set_local_presence(NodePresence::Active);
+        if let Ok(Some(topology)) = topology {
+            self.mesh
+                .broadcast(MeshMessage::Topology { network, topology })
+                .await;
+        }
+        sync_layout_from_topology(
+            &self.network_state,
+            &self.layout,
+            &self.layout_path,
+            &self.shared_status,
+            self.local,
+        );
         refresh_network_status(
             &self.shared_status,
             &self.network_state,
@@ -3694,7 +3729,14 @@ impl Runtime {
         }
         let named = {
             let mut state = self.network_state.lock().expect("network state mutex");
-            state.add_member(peer, &peer_name)
+            let added = state.add_member(peer, &peer_name);
+            let active = state.set_presence(peer, NodePresence::Active);
+            let placed = state.place_new_member(peer);
+            placed
+                .ok()
+                .flatten()
+                .or(active.ok().flatten())
+                .or(added.ok().flatten())
         };
         let active_network = self
             .network_state
@@ -3702,11 +3744,18 @@ impl Runtime {
             .expect("network state mutex")
             .active()
             .map(ToOwned::to_owned);
-        if let (Ok(Some(topology)), Some(network)) = (named, active_network) {
+        if let (Some(topology), Some(network)) = (named, active_network) {
             self.mesh
                 .broadcast(MeshMessage::Topology { network, topology })
                 .await;
         }
+        sync_layout_from_topology(
+            &self.network_state,
+            &self.layout,
+            &self.layout_path,
+            &self.shared_status,
+            self.local,
+        );
         refresh_network_status(
             &self.shared_status,
             &self.network_state,
@@ -3767,6 +3816,25 @@ impl Runtime {
         tracing::info!(peer=%hex(&peer.0), "mesh disconnected");
         self.cancel_pending_lease("target disconnected").await;
         self.connected.remove(&peer);
+        let unreachable = {
+            let mut state = self.network_state.lock().expect("network state mutex");
+            state.set_presence(peer, NodePresence::Unreachable)
+        };
+        if let Ok(Some(topology)) = unreachable {
+            self.mesh
+                .broadcast(MeshMessage::Topology {
+                    network: network.clone(),
+                    topology,
+                })
+                .await;
+            sync_layout_from_topology(
+                &self.network_state,
+                &self.layout,
+                &self.layout_path,
+                &self.shared_status,
+                self.local,
+            );
+        }
         self.input_lease.clear();
         self.last_input_reject = None;
         self.last_input.remove(&peer);
@@ -4009,32 +4077,36 @@ impl Runtime {
             }
             MeshMessage::NetworkSnapshot {
                 network,
+                epoch,
                 members,
                 topology,
-                ..
             } => {
-                self.on_network_snapshot(peer, network, members, topology)
+                self.on_network_snapshot(peer, network, epoch, members, topology)
                     .await
             }
             MeshMessage::NetworkMemberJoined {
                 network,
+                epoch,
                 inviter,
                 member,
-                ..
-            } => self.on_member_joined(peer, network, inviter, member).await,
+            } => {
+                self.on_member_joined(peer, network, epoch, inviter, member)
+                    .await
+            }
             MeshMessage::NetworkMemberPresence {
                 network,
-                peer,
+                epoch,
+                peer: member,
                 away,
-                ..
             } => {
-                tracing::info!(%network, peer, away, "network member presence changed");
+                self.on_member_presence(peer, network, epoch, member, away)
+                    .await
             }
             MeshMessage::NetworkMemberLeft {
                 network,
+                epoch,
                 peer: left,
-                ..
-            } => self.on_member_left(peer, network, left).await,
+            } => self.on_member_left(peer, network, epoch, left).await,
             MeshMessage::NetworkClosed { network, epoch, by } => {
                 self.on_remote_network_closed(peer, network, epoch, by)
                     .await
@@ -4487,6 +4559,7 @@ impl Runtime {
         &mut self,
         peer: PeerId,
         network: String,
+        epoch: u64,
         members: Vec<MemberInfo>,
         topology: Option<TopologyAnnounce>,
     ) {
@@ -4511,8 +4584,46 @@ impl Runtime {
             tracing::warn!(peer=%hex(&peer.0), %network, "snapshot sender not a member");
             return;
         }
+        {
+            let state = self.network_state.lock().expect("network state mutex");
+            let current_epoch = state.membership_epoch();
+            if epoch < current_epoch {
+                tracing::debug!(peer=%hex(&peer.0), epoch, current_epoch, "stale network snapshot rejected");
+                return;
+            }
+            if epoch == current_epoch
+                && let Some(topology) = topology.as_ref()
+            {
+                let current: std::collections::HashSet<PeerId> = state
+                    .topology()
+                    .map(|graph| graph.nodes().iter().map(|node| node.peer).collect())
+                    .unwrap_or_default();
+                let incoming: std::collections::HashSet<PeerId> =
+                    topology.nodes.iter().map(|node| node.peer).collect();
+                if current != incoming {
+                    tracing::debug!(peer=%hex(&peer.0), epoch, "same-epoch membership change rejected");
+                    return;
+                }
+            }
+        }
+        let topology_nodes = topology.as_ref().map(|topology| {
+            topology
+                .nodes
+                .iter()
+                .map(|node| node.peer)
+                .collect::<std::collections::HashSet<_>>()
+        });
         for info in &members {
             if info.peer_id == hex(&self.local.0) {
+                continue;
+            }
+            let Some(peer_id) = parse_peer(&info.peer_id) else {
+                continue;
+            };
+            if topology_nodes
+                .as_ref()
+                .is_some_and(|nodes| !nodes.contains(&peer_id))
+            {
                 continue;
             }
             let Some(record) = member_record(info, &network) else {
@@ -4537,17 +4648,63 @@ impl Runtime {
             // smaller snapshot overwrite an established
             // network merely because its author id wins
             // the revision tie.
-            let state = self.network_state.lock().expect("network state mutex");
-            let current_nodes: std::collections::HashSet<PeerId> = state
-                .topology()
-                .map(|graph| graph.nodes().iter().map(|node| node.peer).collect())
-                .unwrap_or_default();
-            let grow_only = current_nodes.iter().all(|node| nodes.contains(node));
-            drop(state);
-            if nodes.is_subset(&allowed) && grow_only {
+            let (current_epoch, current_nodes): (u64, std::collections::HashSet<PeerId>) = {
+                let state = self.network_state.lock().expect("network state mutex");
+                (
+                    state.membership_epoch(),
+                    state
+                        .topology()
+                        .map(|graph| {
+                            graph
+                                .nodes()
+                                .iter()
+                                .map(|node| node.peer)
+                                .collect::<std::collections::HashSet<_>>()
+                        })
+                        .unwrap_or_default(),
+                )
+            };
+            // A snapshot from the same or an older membership epoch may add
+            // members but must not erase a node this daemon already removed.
+            // A genuinely newer epoch may shrink membership, which is how a
+            // quit/leave converges without waiting for a local timeout.
+            let membership_changed = current_nodes != nodes;
+            // Same-epoch snapshots may refresh presence, positions, or edges
+            // only when they describe exactly the same member set. Any add or
+            // remove needs a newer epoch, otherwise a peer that missed a leave
+            // can silently resurrect the departed node.
+            let applied = if nodes.is_subset(&allowed)
+                && (epoch > current_epoch || (epoch == current_epoch && !membership_changed))
+            {
                 let mut state = self.network_state.lock().expect("network state mutex");
-                let _ = state.apply_topology(topology);
+                let applied = state
+                    .apply_remote_topology(topology, epoch)
+                    .unwrap_or(false);
                 let _ = state.add_member(self.local, &self.name);
+                let local_presence = if self.network_presence == NetworkPresence::Away {
+                    NodePresence::Away
+                } else {
+                    NodePresence::Active
+                };
+                let _ = state.set_local_presence(local_presence);
+                applied
+            } else {
+                false
+            };
+            if applied && epoch > current_epoch {
+                let mut store = self.peer_store.lock().expect("peer store mutex");
+                for record in store
+                    .iter_network(&network)
+                    .map(|record| record.peer_id)
+                    .collect::<Vec<_>>()
+                {
+                    if !nodes.contains(&record) && record != self.local {
+                        let _ = store.remove_in(&network, record);
+                    }
+                }
+            }
+            if !applied && epoch < current_epoch {
+                tracing::debug!(peer=%hex(&peer.0), epoch, current_epoch, "stale snapshot topology rejected");
             }
         }
         refresh_network_status(
@@ -4570,6 +4727,7 @@ impl Runtime {
         &mut self,
         peer: PeerId,
         network: String,
+        epoch: u64,
         inviter: String,
         member: MemberInfo,
     ) {
@@ -4585,6 +4743,12 @@ impl Runtime {
         let sender = parse_peer(&inviter);
         if sender != Some(peer) {
             return;
+        }
+        {
+            let state = self.network_state.lock().expect("network state mutex");
+            if epoch < state.membership_epoch() {
+                return;
+            }
         }
         let inviter_is_member = self
             .peer_store
@@ -4627,7 +4791,59 @@ impl Runtime {
         self.mesh.reload();
     }
 
-    async fn on_member_left(&mut self, peer: PeerId, network: String, left: String) {
+    async fn on_member_presence(
+        &mut self,
+        sender: PeerId,
+        network: String,
+        _epoch: u64,
+        target: String,
+        away: bool,
+    ) {
+        let Some(target) = parse_peer(&target) else {
+            return;
+        };
+        if target != sender || target == self.local {
+            return;
+        }
+        let active = self
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .active()
+            .map(ToOwned::to_owned);
+        if active.as_deref() != Some(network.as_str()) {
+            return;
+        }
+        let changed = {
+            let mut state = self.network_state.lock().expect("network state mutex");
+            let presence = if away {
+                NodePresence::Away
+            } else {
+                NodePresence::Active
+            };
+            state.set_presence(target, presence)
+        };
+        if let Ok(Some(topology)) = changed {
+            self.mesh
+                .broadcast(MeshMessage::Topology { network, topology })
+                .await;
+            sync_layout_from_topology(
+                &self.network_state,
+                &self.layout,
+                &self.layout_path,
+                &self.shared_status,
+                self.local,
+            );
+            refresh_network_status(
+                &self.shared_status,
+                &self.network_state,
+                &self.peer_store,
+                &self.connected,
+            );
+        }
+    }
+
+    async fn on_member_left(&mut self, peer: PeerId, network: String, epoch: u64, left: String) {
         let Some(left) = parse_peer(&left) else {
             return;
         };
@@ -4643,13 +4859,27 @@ impl Runtime {
         if active.as_deref() != Some(network.as_str()) {
             return;
         }
+        // A graceful leave is authoritative for the sender even when this
+        // node has since advanced its own membership epoch (for example by
+        // admitting another member). Requiring a globally comparable epoch
+        // would leave the departed node in the graph forever. The leave is
+        // accepted only when the authenticated sender is the departed peer.
+        let removed = {
+            let mut state = self.network_state.lock().expect("network state mutex");
+            let _ = state.raise_membership_epoch(epoch);
+            state.remove_member(left)
+        };
         {
             let mut store = self.peer_store.lock().expect("peer store mutex");
             let _ = store.remove_in(&network, left);
         }
-        {
-            let mut state = self.network_state.lock().expect("network state mutex");
-            let _ = state.remove_member(left);
+        if let Ok(Some(topology)) = removed {
+            self.mesh
+                .broadcast(MeshMessage::Topology {
+                    network: network.clone(),
+                    topology,
+                })
+                .await;
         }
         self.connected.remove(&left);
         self.last_input.remove(&left);
@@ -4836,7 +5066,16 @@ impl Runtime {
         }
         let applied = {
             let mut state = self.network_state.lock().expect("network state mutex");
-            state.apply_topology(topology).is_ok()
+            let applied = state.apply_topology(topology).is_ok();
+            if applied {
+                let local_presence = if self.network_presence == NetworkPresence::Away {
+                    NodePresence::Away
+                } else {
+                    NodePresence::Active
+                };
+                let _ = state.set_local_presence(local_presence);
+            }
+            applied
         };
         if applied {
             refresh_network_status(
@@ -4979,50 +5218,6 @@ impl Runtime {
                 )
                 .await;
         }
-    }
-}
-
-#[cfg(test)]
-mod output_remap_tests {
-    use super::remap_output_edges;
-    use limina_proto::{LayoutEdge, OutputAnnounce, PeerId, Side};
-
-    fn output(id: u16) -> OutputAnnounce {
-        OutputAnnounce {
-            id,
-            x: i32::from(id) * 1920,
-            y: 0,
-            width: 1920,
-            height: 1080,
-            scale_milli: 1000,
-            seat: "seat0".to_owned(),
-        }
-    }
-
-    fn edge(from: u16) -> LayoutEdge {
-        LayoutEdge {
-            from_output: from,
-            side: Side::Right,
-            to_peer: PeerId([7; 16]),
-            to_output: 0,
-        }
-    }
-
-    #[test]
-    fn new_outputs_inherit_edges_from_output_zero() {
-        let outputs = [output(0), output(1)];
-        let edges = remap_output_edges(&outputs, &[edge(0), edge(2)]);
-        assert_eq!(edges.len(), 2);
-        assert_eq!(edges[0].from_output, 0);
-        assert_eq!(edges[1].from_output, 1);
-        assert!(edges.iter().all(|edge| edge.from_output != 2));
-    }
-
-    #[test]
-    fn output_specific_edges_are_preserved() {
-        let outputs = [output(1)];
-        let edges = remap_output_edges(&outputs, &[edge(1)]);
-        assert_eq!(edges, vec![edge(1)]);
     }
 }
 
