@@ -1244,10 +1244,15 @@ async fn run_inner(
         .control_socket
         .clone()
         .unwrap_or_else(|| PathBuf::from(limina_ipc::WINDOWS_PIPE_PATH));
+    #[cfg(windows)]
+    let require_signature = args.require_signature;
+    #[cfg(not(windows))]
+    let require_signature = false;
     tokio::spawn(serve_control(
         socket,
         args.control_group.clone(),
         uid,
+        require_signature,
         status.clone(),
         layout.clone(),
         layout_path.clone(),
@@ -1319,9 +1324,14 @@ async fn run_inner(
         let helper_exe = args.helper_exe.clone();
         #[cfg(not(windows))]
         let helper_exe = None;
+        #[cfg(windows)]
+        let helper_pipe_prefix = args.helper_pipe_prefix.clone();
+        #[cfg(not(windows))]
+        let helper_pipe_prefix = None;
         tokio::spawn(helper_loop(
             path,
             helper_exe,
+            helper_pipe_prefix,
             input_tx,
             helper_rx,
             helper_critical_rx,

@@ -71,8 +71,15 @@ const SYN_REPORT_EVENT: WireEvent = WireEvent {
 /// acquire load; the queue drainer and the hook thread share the `Arc`.
 static SHARED: AtomicPtr<Shared> = AtomicPtr::new(null_mut());
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsMonitorEvent {
+    Key(WireEvent),
+    Pointer,
+}
+
 struct Shared {
     queue: ArrayQueue<WireEvent>,
+    local: ArrayQueue<WindowsMonitorEvent>,
     paused: AtomicBool,
     stop: AtomicBool,
     thread_id: AtomicU32,
@@ -83,6 +90,7 @@ impl Shared {
     fn new() -> Self {
         Self {
             queue: ArrayQueue::new(EVENT_QUEUE_CAPACITY),
+            local: ArrayQueue::new(EVENT_QUEUE_CAPACITY),
             paused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             thread_id: AtomicU32::new(0),
@@ -112,29 +120,34 @@ fn finish_frame(shared: &Shared) {
     let _ = shared.queue.push(SYN_REPORT_EVENT);
 }
 
+fn enqueue_local(shared: &Shared, event: WindowsMonitorEvent) {
+    let _ = shared.local.push(event);
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         if let Some(shared) = hook_shared() {
-            if !shared.paused.load(Ordering::Relaxed) {
-                // SAFETY: for nCode >= 0 Windows passes a valid KBDLLHOOKSTRUCT.
-                let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-                let injected = info.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0;
-                if !injected {
-                    let message = wparam as u32;
-                    let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
-                    let up = matches!(message, WM_KEYUP | WM_SYSKEYUP);
-                    if down || up {
-                        let extended = info.flags & LLKHF_EXTENDED != 0;
-                        if let Some(event) =
-                            key_event(info.scanCode as u8, extended, info.vkCode as u16, down)
-                        {
+            // SAFETY: for nCode >= 0 Windows passes a valid KBDLLHOOKSTRUCT.
+            let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+            let injected = info.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0;
+            if !injected {
+                let message = wparam as u32;
+                let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let up = matches!(message, WM_KEYUP | WM_SYSKEYUP);
+                if down || up {
+                    let extended = info.flags & LLKHF_EXTENDED != 0;
+                    if let Some(event) =
+                        key_event(info.scanCode as u8, extended, info.vkCode as u16, down)
+                    {
+                        enqueue_local(shared, WindowsMonitorEvent::Key(event));
+                        if !shared.paused.load(Ordering::Relaxed) {
                             enqueue(shared, event);
                             finish_frame(shared);
+                            // Capturing consumes the local key. Returning
+                            // non-zero is the entire hot-path decision.
+                            return 1;
                         }
                     }
-                    // Capturing consumes the local key. Returning non-zero is
-                    // the entire hot-path decision; no fallible work follows.
-                    return 1;
                 }
             }
         }
@@ -146,11 +159,12 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         if let Some(shared) = hook_shared() {
-            if !shared.paused.load(Ordering::Relaxed) {
-                // SAFETY: for nCode >= 0 Windows passes a valid MSLLHOOKSTRUCT.
-                let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-                let injected = info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0;
-                if !injected {
+            // SAFETY: for nCode >= 0 Windows passes a valid MSLLHOOKSTRUCT.
+            let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+            let injected = info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0;
+            if !injected {
+                enqueue_local(shared, WindowsMonitorEvent::Pointer);
+                if !shared.paused.load(Ordering::Relaxed) {
                     let message = wparam as u32;
                     if message != WM_MOUSEMOVE {
                         if matches!(message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
@@ -204,6 +218,7 @@ fn handle_raw_input(lparam: LPARAM) {
     let Some(shared) = hook_shared() else {
         return;
     };
+    enqueue_local(shared, WindowsMonitorEvent::Pointer);
     if shared.paused.load(Ordering::Relaxed) {
         return;
     }
@@ -420,6 +435,16 @@ unsafe fn release(setup: &HookSetup) {
     }
 }
 
+fn drain_local(shared: &Shared, sender: &tokio::sync::mpsc::Sender<WindowsMonitorEvent>) {
+    while let Some(event) = shared.local.pop() {
+        match sender.try_send(event) {
+            Ok(())
+            | Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+            | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+        }
+    }
+}
+
 fn drain_queue(shared: &Shared, sender: &tokio::sync::mpsc::Sender<WireEvent>) {
     while let Some(event) = shared.queue.pop() {
         if shared.paused.load(Ordering::Relaxed) {
@@ -435,6 +460,7 @@ fn drain_queue(shared: &Shared, sender: &tokio::sync::mpsc::Sender<WireEvent>) {
 fn run_hook_thread(
     shared: Arc<Shared>,
     sender: tokio::sync::mpsc::Sender<WireEvent>,
+    local_sender: tokio::sync::mpsc::Sender<WindowsMonitorEvent>,
     ready: std::sync::mpsc::SyncSender<io::Result<()>>,
 ) {
     // SAFETY: installation and release both run on this thread and keep the
@@ -462,11 +488,13 @@ fn run_hook_thread(
             DispatchMessageW(&message);
         }
         drain_queue(&shared, &sender);
+        drain_local(&shared, &local_sender);
         if shared.stop.load(Ordering::Acquire) {
             break;
         }
     }
     drain_queue(&shared, &sender);
+    drain_local(&shared, &local_sender);
     // SAFETY: the hooks, window, and class were created by this thread.
     unsafe { release(&setup) };
 }
@@ -474,6 +502,7 @@ fn run_hook_thread(
 /// Event capture from the process-wide low-level hooks and Raw Input.
 pub struct Capture {
     events: Option<tokio::sync::mpsc::Receiver<WireEvent>>,
+    local_events: Option<tokio::sync::mpsc::Receiver<WindowsMonitorEvent>>,
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
     paused: bool,
@@ -482,15 +511,17 @@ pub struct Capture {
 impl Capture {
     pub fn start() -> io::Result<Self> {
         let (sender, events) = tokio::sync::mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let (local_sender, local_events) = tokio::sync::mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let shared = Arc::new(Shared::new());
         let (ready_sender, ready) = std::sync::mpsc::sync_channel(1);
         let thread_shared = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("limina-win-input".to_owned())
-            .spawn(move || run_hook_thread(thread_shared, sender, ready_sender))?;
+            .spawn(move || run_hook_thread(thread_shared, sender, local_sender, ready_sender))?;
         match ready.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => Ok(Self {
                 events: Some(events),
+                local_events: Some(local_events),
                 shared,
                 thread: Some(thread),
                 paused: false,
@@ -525,6 +556,12 @@ impl Capture {
 
     pub fn take_events(&mut self) -> Option<tokio::sync::mpsc::Receiver<WireEvent>> {
         self.events.take()
+    }
+
+    pub fn take_local_activity(
+        &mut self,
+    ) -> Option<tokio::sync::mpsc::Receiver<WindowsMonitorEvent>> {
+        self.local_events.take()
     }
 
     pub fn is_paused(&self) -> bool {

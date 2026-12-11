@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$Binary,
     [string]$ServiceName = "LiminaNode",
-    [string]$Helper = ""
+    [string]$Helper = "",
+    [bool]$RequireSignature = $true
 )
 
 $ErrorActionPreference = "Stop"
@@ -22,6 +23,14 @@ $resolvedHelper = (Resolve-Path $Helper).Path
 if (-not (Test-Path $resolvedHelper -PathType Leaf)) {
     throw "helper binary not found: $Helper"
 }
+if ($RequireSignature) {
+    foreach ($candidate in @($resolved, $resolvedHelper)) {
+        $signature = Get-AuthenticodeSignature -FilePath $candidate
+        if ($signature.Status -ne "Valid") {
+            throw "Authenticode signature is not valid for $candidate ($($signature.Status)); use -RequireSignature:`$false only for local development"
+        }
+    }
+}
 if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
     throw "service already exists: $ServiceName"
 }
@@ -29,6 +38,9 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
 $binPath = "`"$resolved`" --service"
 if ($resolvedHelper -ne (Join-Path (Split-Path $resolved) "limina-helper.exe")) {
     $binPath += " --helper-exe `"$resolvedHelper`""
+}
+if ($RequireSignature) {
+    $binPath += " --require-signature"
 }
 & sc.exe create $ServiceName binPath= $binPath start= auto obj= LocalSystem
 if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed" }

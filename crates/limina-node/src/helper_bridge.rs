@@ -96,10 +96,18 @@ pub(crate) fn coalesce_pointer_events(events: Vec<InputEvent>) -> Vec<InputEvent
     out
 }
 
-pub(crate) async fn apply_pending(
-    helper: &mut HelperClient,
-    pending: &mut Vec<InputEvent>,
-) -> bool {
+pub(crate) fn helper_path(base: &std::path::Path, prefix: Option<&str>) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(prefix) = prefix {
+        if let Some(session) = limina_ipc::active_session_id() {
+            return PathBuf::from(format!("{prefix}{session}"));
+        }
+    }
+    let _ = prefix;
+    base.to_path_buf()
+}
+
+async fn apply_pending(helper: &mut HelperClient, pending: &mut Vec<InputEvent>) -> bool {
     if pending.is_empty() {
         return true;
     }
@@ -114,9 +122,11 @@ pub(crate) async fn apply_pending(
         .is_ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn helper_loop(
     path: PathBuf,
     expected_exe: Option<PathBuf>,
+    pipe_prefix: Option<String>,
     input_tx: mpsc::Sender<InputEvent>,
     mut commands: mpsc::Receiver<HelperCommand>,
     mut critical: mpsc::UnboundedReceiver<HelperCommand>,
@@ -125,15 +135,20 @@ pub(crate) async fn helper_loop(
 ) {
     let mut capture_requested = false;
     loop {
-        let mut helper =
-            match HelperClient::connect_with_expected(&path, expected_exe.as_deref()).await {
-                Ok(helper) => helper,
-                Err(err) => {
-                    tracing::warn!(%err, "helper connect failed; retrying");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
-            };
+        let active_path = helper_path(&path, pipe_prefix.as_deref());
+        let mut helper = match HelperClient::connect_with_expected(
+            &active_path,
+            expected_exe.as_deref(),
+        )
+        .await
+        {
+            Ok(helper) => helper,
+            Err(err) => {
+                tracing::warn!(%err, "helper connect failed; retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
         match helper.version().await {
             Ok(version) if version == limina_helper::PROTOCOL_VERSION => {}
             Ok(version) => {
@@ -201,6 +216,8 @@ pub(crate) async fn helper_loop(
         // Do not hammer discover() on a machine with no keyboard/pointer.
         // Keep the requested capture intent, though: a later hotplug or
         // helper restart must restore the grab without another focus change.
+        let mut session_tick = tokio::time::interval(Duration::from_millis(500));
+        session_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut regrab = tokio::time::interval(Duration::from_secs(5));
         regrab.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pending_apply: Vec<InputEvent> = Vec::new();
@@ -592,6 +609,12 @@ pub(crate) async fn helper_loop(
                 _ = health.tick() => {
                     if helper.is_closed() {
                         tracing::warn!("helper connection closed; reconnecting");
+                        break;
+                    }
+                }
+                _ = session_tick.tick(), if cfg!(windows) => {
+                    if helper_path(&path, pipe_prefix.as_deref()) != active_path {
+                        tracing::info!("active Windows session changed; reconnecting helper");
                         break;
                     }
                 }

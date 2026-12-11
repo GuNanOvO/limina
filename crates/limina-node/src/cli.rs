@@ -32,6 +32,14 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) helper_exe: Option<PathBuf>,
 
+    #[cfg(target_os = "windows")]
+    #[arg(long)]
+    pub(crate) helper_pipe_prefix: Option<String>,
+
+    #[cfg(target_os = "windows")]
+    #[arg(long)]
+    pub(crate) require_signature: bool,
+
     /// logind seat whose active session and lock state gate input capture.
     #[arg(long, default_value = "seat0")]
     pub(crate) seat: String,

@@ -203,7 +203,11 @@ fn authorize_peer(
 }
 
 #[cfg(windows)]
-fn authorize_windows_peer(peer: &PeerIdentity, allowlist: &[PathBuf]) -> Result<(), ControlReject> {
+fn authorize_windows_peer(
+    peer: &PeerIdentity,
+    allowlist: &[PathBuf],
+    require_signature: bool,
+) -> Result<(), ControlReject> {
     let pid = peer.pid.ok_or(ControlReject::PidUnavailable { uid: 0 })?;
     let exe = peer
         .exe
@@ -216,21 +220,28 @@ fn authorize_windows_peer(peer: &PeerIdentity, allowlist: &[PathBuf]) -> Result<
             exe: exe.to_path_buf(),
         });
     }
-    if allowlist.iter().any(|allowed| allowed == exe) {
-        Ok(())
-    } else {
-        Err(ControlReject::ExeNotAllowed {
+    if !allowlist.iter().any(|allowed| allowed == exe) {
+        return Err(ControlReject::ExeNotAllowed {
             uid: 0,
             pid,
             exe: exe.to_path_buf(),
-        })
+        });
     }
+    if require_signature {
+        limina_ipc::verify_authenticode(exe).map_err(|_| ControlReject::ExeNotAllowed {
+            uid: 0,
+            pid,
+            exe: exe.to_path_buf(),
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
 fn authorize_connection(
     peer: &PeerIdentity,
     allowed_uid: u32,
+    _require_signature: bool,
     allowlist: &[PathBuf],
 ) -> Result<bool, ControlReject> {
     let uid = peer.uid.ok_or(ControlReject::Uid { uid: u32::MAX })?;
@@ -254,9 +265,10 @@ fn authorize_connection(
 fn authorize_connection(
     peer: &PeerIdentity,
     _allowed_uid: u32,
+    require_signature: bool,
     allowlist: &[PathBuf],
 ) -> Result<bool, ControlReject> {
-    authorize_windows_peer(peer, allowlist).map(|()| false)
+    authorize_windows_peer(peer, allowlist, require_signature).map(|()| false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -264,6 +276,7 @@ pub(crate) async fn serve_control(
     socket: PathBuf,
     control_group: Option<String>,
     allowed_uid: u32,
+    require_signature: bool,
     status: Arc<Mutex<Status>>,
     layout: Arc<Mutex<Layout>>,
     layout_path: PathBuf,
@@ -315,7 +328,7 @@ pub(crate) async fn serve_control(
             }
         };
         let peer = connection.peer_identity().clone();
-        match authorize_connection(&peer, allowed_uid, &allowlist) {
+        match authorize_connection(&peer, allowed_uid, require_signature, &allowlist) {
             Ok(fallback) => {
                 if fallback {
                     tracing::debug!(

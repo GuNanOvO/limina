@@ -30,6 +30,11 @@ use windows_sys::Win32::Security::Authorization::{
     EXPLICIT_ACCESS_W, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SE_KERNEL_OBJECT, SET_ACCESS,
     SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
 };
+use windows_sys::Win32::Security::WinTrust::{
+    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
+    WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    WinVerifyTrust,
+};
 use windows_sys::Win32::Security::{
     ACL, CreateWellKnownSid, EqualSid, GetTokenInformation, InitializeSecurityDescriptor,
     OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
@@ -49,8 +54,8 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTS_SESSION_INFOW, WTS_SESSIONSTATE_LOCK, WTSActive,
-    WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW,
-    WTSQuerySessionInformationW, WTSQueryUserToken, WTSSessionInfoEx,
+    WTSEnumerateSessionsW, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
+    WTSQueryUserToken, WTSSessionInfoEx,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateProcessAsUserW, GetCurrentProcess, OpenProcess, OpenProcessToken,
@@ -169,6 +174,63 @@ pub(super) async fn connect_stream(path: &Path) -> io::Result<BoxStream> {
             return Err(err);
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Verify that `path` has a valid Authenticode signature. This is an
+/// allowlist-independent check for the release service/helper/CLI binaries.
+pub fn verify_authenticode(path: &Path) -> io::Result<()> {
+    let path_wide = wide(path.as_os_str());
+    let mut file = WINTRUST_FILE_INFO {
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: path_wide.as_ptr(),
+        hFile: null_mut(),
+        pgKnownSubject: null_mut(),
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: size_of::<WINTRUST_DATA>() as u32,
+        pPolicyCallbackData: null_mut(),
+        pSIPClientData: null_mut(),
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 { pFile: &mut file },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        hWVTStateData: null_mut(),
+        pwszURLReference: null_mut(),
+        dwProvFlags: 0,
+        dwUIContext: 0,
+        pSignatureSettings: null_mut(),
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // SAFETY: all structures point at live, correctly sized values for the
+    // duration of the call.
+    let status = unsafe {
+        WinVerifyTrust(
+            null_mut(),
+            &mut action,
+            (&mut data as *mut WINTRUST_DATA).cast(),
+        )
+    };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    // SAFETY: closing the verification state uses the same live structure.
+    let _ = unsafe {
+        WinVerifyTrust(
+            null_mut(),
+            &mut action,
+            (&mut data as *mut WINTRUST_DATA).cast(),
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "executable is not Authenticode-signed or the signature is invalid: {} ({status:#x})",
+                path.display()
+            ),
+        ))
     }
 }
 
@@ -599,38 +661,33 @@ fn client_identity(server: &NamedPipeServer) -> PeerIdentity {
     }
 }
 
-/// Active interactive session, preferring the console and falling back to
-/// an active RDP session.
-pub fn active_session_id() -> Option<u32> {
-    // Prefer an actually active session. The console session id can still be
-    // reported while that session is disconnected (for example an RDP login),
-    // so enumerate before falling back.
-    // SAFETY: WTSGetActiveConsoleSessionId has no preconditions.
-    let console = unsafe { WTSGetActiveConsoleSessionId() };
+pub fn active_sessions() -> Vec<u32> {
     let mut sessions: *mut WTS_SESSION_INFOW = null_mut();
     let mut count = 0u32;
     // SAFETY: the out parameters are valid; WTS owns the returned array.
     let ok = unsafe { WTSEnumerateSessionsW(null_mut(), 0, 1, &mut sessions, &mut count) };
-    if ok == 0 || sessions.is_null() {
-        return (console != u32::MAX && console != 0).then_some(console);
-    }
-    let mut console_active = None;
-    let mut any_active = None;
-    // SAFETY: WTS returned `count` initialized entries.
-    for index in 0..count as usize {
-        // SAFETY: WTS allocated `count` initialized entries.
-        let session = unsafe { &*sessions.add(index) };
-        if session.State == WTSActive && session.SessionId != 0 {
-            any_active.get_or_insert(session.SessionId);
-            if session.SessionId == console {
-                console_active = Some(session.SessionId);
+    let mut active = Vec::new();
+    if ok != 0 && !sessions.is_null() {
+        // SAFETY: WTS returned `count` initialized entries.
+        for index in 0..count as usize {
+            // SAFETY: WTS allocated `count` initialized entries.
+            let session = unsafe { &*sessions.add(index) };
+            if session.State == WTSActive && session.SessionId != 0 {
+                active.push(session.SessionId);
             }
         }
+        // SAFETY: WTSEnumerateSessionsW allocated this array.
+        unsafe { WTSFreeMemory(sessions.cast()) };
     }
-    // SAFETY: WTSEnumerateSessionsW allocated this array.
-    unsafe { WTSFreeMemory(sessions.cast()) };
-    console_active.or(any_active)
+    active.sort_unstable();
+    active.dedup();
+    active
 }
+
+pub fn active_session_id() -> Option<u32> {
+    active_sessions().into_iter().next()
+}
+
 /// Whether the session's input desktop is locked. `None` means the query is
 /// unavailable and callers must fail closed.
 pub fn session_locked(session: u32) -> Option<bool> {
@@ -675,6 +732,7 @@ pub fn spawn_session_helper(
     pipe: &Path,
     session: u32,
     require_exe: Option<&Path>,
+    require_signature: bool,
 ) -> io::Result<u32> {
     let mut token = null_mut();
     // SAFETY: WTSQueryUserToken returns a new primary token for the session.
@@ -689,6 +747,9 @@ pub fn spawn_session_helper(
     );
     if let Some(exe) = require_exe {
         command.push_str(&format!(" --require-exe \"{}\"", exe.display()));
+    }
+    if require_signature {
+        command.push_str(" --require-signature");
     }
     let application = wide(helper.as_os_str());
     let mut command: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();

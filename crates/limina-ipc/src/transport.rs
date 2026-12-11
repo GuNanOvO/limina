@@ -34,8 +34,8 @@ mod windows;
 use windows::{BlockingStream, connect_stream, connect_user_stream};
 #[cfg(windows)]
 pub use windows::{
-    ControlListener, active_session_id, bind_current_user, current_session_id, process_alive,
-    session_locked, spawn_session_helper, terminate_process,
+    ControlListener, active_session_id, active_sessions, bind_current_user, current_session_id,
+    process_alive, session_locked, spawn_session_helper, terminate_process, verify_authenticode,
 };
 
 #[cfg(not(any(unix, windows)))]

@@ -10,16 +10,33 @@ use limina_ipc::PeerIdentity;
 /// Accept a LocalSystem service client only when its process identity and
 /// executable match the install. Session 0 is valid for the service itself;
 /// the helper must run in a non-zero interactive session.
-pub fn authorized_client(peer: &PeerIdentity, required_exe: Option<&Path>) -> bool {
+pub fn authorized_client(
+    peer: &PeerIdentity,
+    required_exe: Option<&Path>,
+    require_signature: bool,
+) -> bool {
     let Some(required) = required_exe else {
         return true;
     };
     if peer.session_id != Some(0) {
         return false;
     }
-    peer.exe
-        .as_deref()
-        .is_some_and(|exe| same_executable(exe, required))
+    let Some(exe) = peer.exe.as_deref() else {
+        return false;
+    };
+    if !same_executable(exe, required) {
+        return false;
+    }
+    if !require_signature {
+        return true;
+    }
+    #[cfg(windows)]
+    return limina_ipc::verify_authenticode(exe).is_ok();
+    #[cfg(not(windows))]
+    {
+        let _ = exe;
+        false
+    }
 }
 
 fn same_executable(actual: &Path, required: &Path) -> bool {
@@ -50,21 +67,28 @@ mod tests {
         let required = PathBuf::from(r"C:\Program Files\Limina\limina-node.exe");
         assert!(authorized_client(
             &peer(Some(r"C:\Program Files\Limina\limina-node.exe"), Some(0)),
-            Some(&required)
+            Some(&required),
+            false,
         ));
         assert!(!authorized_client(
             &peer(Some(r"C:\Temp\fake.exe"), Some(0)),
-            Some(&required)
+            Some(&required),
+            false,
         ));
-        assert!(!authorized_client(&peer(None, Some(0)), Some(&required)));
+        assert!(!authorized_client(
+            &peer(None, Some(0)),
+            Some(&required),
+            false
+        ));
         assert!(!authorized_client(
             &peer(Some(r"C:\Program Files\Limina\limina-node.exe"), Some(2)),
-            Some(&required)
+            Some(&required),
+            false,
         ));
     }
 
     #[test]
     fn development_helper_accepts_the_same_user_dacl() {
-        assert!(authorized_client(&peer(None, Some(0)), None));
+        assert!(authorized_client(&peer(None, Some(0)), None, false));
     }
 }

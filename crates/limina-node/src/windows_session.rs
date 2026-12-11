@@ -1,52 +1,86 @@
+//! The service keeps one helper per active interactive WTS session, each on
+//! its own named pipe. Keeping this decision pure makes console+RDP
+//! concurrency, crash/restart, and session switch behavior testable without
+//! Windows.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HelperAction {
-    Keep,
+pub enum SessionAction {
     Start(u32),
     Restart(u32),
-    Stop,
+    Stop(u32),
 }
 
-pub fn reconcile(
-    current: Option<u32>,
-    alive: bool,
-    active: Option<u32>,
+pub fn reconcile_sessions(
+    current: &BTreeMap<u32, u32>,
+    active: &[u32],
     force: bool,
-) -> HelperAction {
-    match (current, active) {
-        (None, None) => HelperAction::Stop,
-        (None, Some(session)) => HelperAction::Start(session),
-        (Some(_), None) => HelperAction::Stop,
-        (Some(current), Some(session)) if !alive || current != session || force => {
-            HelperAction::Restart(session)
+) -> Vec<SessionAction> {
+    let active_set: BTreeSet<u32> = active.iter().copied().collect();
+    let mut actions = Vec::new();
+    for session in current.keys() {
+        if !active_set.contains(session) {
+            actions.push(SessionAction::Stop(*session));
         }
-        (Some(_), Some(_)) => HelperAction::Keep,
     }
+    for session in active_set {
+        if current.contains_key(&session) {
+            if force {
+                actions.push(SessionAction::Restart(session));
+            }
+        } else {
+            actions.push(SessionAction::Start(session));
+        }
+    }
+    actions
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{HelperAction, reconcile};
+    use super::{SessionAction, reconcile_sessions};
+    use std::collections::BTreeMap;
 
     #[test]
-    fn helper_crash_and_session_switch_restart_or_stop() {
+    fn console_and_rdp_each_get_an_independent_helper() {
+        let mut current = BTreeMap::new();
+        let first = reconcile_sessions(&current, &[1, 2], false);
         assert_eq!(
-            reconcile(None, false, Some(2), false),
-            HelperAction::Start(2)
+            first,
+            vec![SessionAction::Start(1), SessionAction::Start(2)]
         );
-        assert_eq!(reconcile(Some(2), true, Some(2), false), HelperAction::Keep);
+        current.insert(1, 100);
+        current.insert(2, 200);
+        assert!(reconcile_sessions(&current, &[1, 2], false).is_empty());
+        current.remove(&2);
         assert_eq!(
-            reconcile(Some(2), false, Some(2), false),
-            HelperAction::Restart(2)
+            reconcile_sessions(&current, &[1, 2], false),
+            vec![SessionAction::Start(2)]
+        );
+    }
+
+    #[test]
+    fn session_change_restarts_and_logout_stops() {
+        let mut current = BTreeMap::new();
+        current.insert(1, 100);
+        current.insert(2, 200);
+        assert_eq!(
+            reconcile_sessions(&current, &[1, 2], true),
+            vec![SessionAction::Restart(1), SessionAction::Restart(2),]
         );
         assert_eq!(
-            reconcile(Some(2), true, Some(3), false),
-            HelperAction::Restart(3)
+            reconcile_sessions(&current, &[2], false),
+            vec![SessionAction::Stop(1)]
         );
+    }
+
+    #[test]
+    fn removed_session_without_remaining_active_sessions_stops_all() {
+        let mut current = BTreeMap::new();
+        current.insert(1, 100);
         assert_eq!(
-            reconcile(Some(2), true, Some(2), true),
-            HelperAction::Restart(2)
+            reconcile_sessions(&current, &[], false),
+            vec![SessionAction::Stop(1)]
         );
-        assert_eq!(reconcile(Some(2), true, None, false), HelperAction::Stop);
     }
 }

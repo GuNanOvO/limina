@@ -5,6 +5,7 @@
 //! also guarded by a periodic session scan so a missed notification cannot
 //! leave a helper attached to the wrong desktop.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use windows_service::{define_windows_service, service_dispatcher};
 use crate::cli::Args;
 
 const SERVICE_NAME: &str = "LiminaNode";
-const HELPER_PIPE: &str = r"\\.\pipe\limina-helper";
+const HELPER_PIPE_PREFIX: &str = r"\\.\pipe\limina-helper-";
 const HELPER_EXE: &str = "limina-helper.exe";
 
 pub(crate) fn run(_args: Args) -> windows_service::Result<()> {
@@ -77,15 +78,21 @@ fn run_service(arguments: Vec<OsString>) -> windows_service::Result<()> {
         }
     };
     if args.helper_socket.is_none() {
-        args.helper_socket = Some(PathBuf::from(HELPER_PIPE));
+        args.helper_socket = Some(PathBuf::from(HELPER_PIPE_PREFIX));
+    }
+    if args.helper_pipe_prefix.is_none() {
+        args.helper_pipe_prefix = Some(HELPER_PIPE_PREFIX.to_owned());
     }
 
     let helper_stop = Arc::clone(&stop);
     let helper_reconcile = Arc::clone(&reconcile);
     let helper_exe = args.helper_exe.clone();
+    let require_signature = args.require_signature;
     let supervisor = std::thread::Builder::new()
         .name("limina-session-helpers".to_owned())
-        .spawn(move || supervise_helpers(helper_stop, helper_reconcile, helper_exe))
+        .spawn(move || {
+            supervise_helpers(helper_stop, helper_reconcile, helper_exe, require_signature)
+        })
         .map_err(windows_service::Error::Winapi)?;
 
     status_handle.set_service_status(ServiceStatus {
@@ -141,6 +148,7 @@ fn supervise_helpers(
     stop: Arc<AtomicBool>,
     reconcile: Arc<AtomicBool>,
     helper_exe: Option<PathBuf>,
+    require_signature: bool,
 ) {
     let node_exe = std::env::current_exe().ok();
     let Some(node_exe) = node_exe else {
@@ -153,62 +161,84 @@ fn supervise_helpers(
             .unwrap_or_else(|| Path::new("."))
             .join(HELPER_EXE)
     });
-    let pipe = PathBuf::from(HELPER_PIPE);
-    let mut child: Option<u32> = None;
-    let mut session = None;
+    let pipe_prefix = HELPER_PIPE_PREFIX;
+    let mut helpers: BTreeMap<u32, u32> = BTreeMap::new();
     loop {
         if stop.load(Ordering::Acquire) {
             break;
         }
         let requested = reconcile.swap(false, Ordering::AcqRel);
-        if child.is_some_and(|pid| !limina_ipc::process_alive(pid)) {
-            child = None;
-            session = None;
-        }
-        let active = limina_ipc::active_session_id();
-        let action = limina_node::windows_session::reconcile(
-            session,
-            child.is_some_and(limina_ipc::process_alive),
-            active,
-            requested,
-        );
-        match action {
-            limina_node::windows_session::HelperAction::Keep => {}
-            limina_node::windows_session::HelperAction::Stop => {
-                if let Some(pid) = child.take() {
-                    limina_ipc::terminate_process(pid);
-                }
-                session = None;
-            }
-            limina_node::windows_session::HelperAction::Start(session_id)
-            | limina_node::windows_session::HelperAction::Restart(session_id) => {
-                if let Some(pid) = child.take() {
-                    limina_ipc::terminate_process(pid);
-                }
-                session = Some(session_id);
-                match limina_ipc::spawn_session_helper(
-                    &helper_exe,
-                    &pipe,
-                    session_id,
-                    Some(&node_exe),
-                ) {
-                    Ok(pid) => {
-                        child = Some(pid);
-                        tracing::info!(
-                            session = session_id,
-                            pid,
-                            "started per-session Windows helper"
-                        );
+        helpers.retain(|_, pid| limina_ipc::process_alive(*pid));
+        let active = limina_ipc::active_sessions();
+        let actions =
+            limina_node::windows_session::reconcile_sessions(&helpers, &active, requested);
+        for action in actions {
+            match action {
+                limina_node::windows_session::SessionAction::Stop(session) => {
+                    if let Some(pid) = helpers.remove(&session) {
+                        limina_ipc::terminate_process(pid);
+                        tracing::info!(session, pid, "stopped per-session Windows helper");
                     }
-                    Err(err) => {
-                        tracing::warn!(%err, session = session_id, "could not start Windows helper");
+                }
+                limina_node::windows_session::SessionAction::Restart(session) => {
+                    if let Some(pid) = helpers.remove(&session) {
+                        limina_ipc::terminate_process(pid);
                     }
+                    start_helper(
+                        &helper_exe,
+                        pipe_prefix,
+                        session,
+                        &node_exe,
+                        require_signature,
+                        &mut helpers,
+                    );
+                }
+                limina_node::windows_session::SessionAction::Start(session) => {
+                    start_helper(
+                        &helper_exe,
+                        pipe_prefix,
+                        session,
+                        &node_exe,
+                        require_signature,
+                        &mut helpers,
+                    );
                 }
             }
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    if let Some(pid) = child.take() {
+    for (session, pid) in helpers {
         limina_ipc::terminate_process(pid);
+        tracing::info!(
+            session,
+            pid,
+            "stopped per-session Windows helper on service stop"
+        );
+    }
+}
+
+fn start_helper(
+    helper_exe: &Path,
+    pipe_prefix: &str,
+    session: u32,
+    node_exe: &Path,
+    require_signature: bool,
+    helpers: &mut BTreeMap<u32, u32>,
+) {
+    let pipe = PathBuf::from(format!("{pipe_prefix}{session}"));
+    match limina_ipc::spawn_session_helper(
+        helper_exe,
+        &pipe,
+        session,
+        Some(node_exe),
+        require_signature,
+    ) {
+        Ok(pid) => {
+            helpers.insert(session, pid);
+            tracing::info!(session, pid, "started per-session Windows helper");
+        }
+        Err(err) => {
+            tracing::warn!(%err, session, "could not start Windows helper");
+        }
     }
 }
