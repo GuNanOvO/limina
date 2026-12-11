@@ -105,8 +105,71 @@ fn canonical_allowlist(entries: Vec<PathBuf>) -> Vec<PathBuf> {
     allowed
 }
 
-fn canonical_proc_exe(pid: u32) -> Option<PathBuf> {
-    fs::canonicalize(Path::new("/proc").join(pid.to_string()).join("exe")).ok()
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProcExe {
+    Resolved(PathBuf),
+    Unreadable,
+    Unavailable,
+}
+
+fn proc_exe(pid: u32) -> ProcExe {
+    let path = Path::new("/proc").join(pid.to_string()).join("exe");
+    match fs::canonicalize(&path) {
+        Ok(path) => ProcExe::Resolved(path),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => ProcExe::Unreadable,
+        Err(_) => ProcExe::Unavailable,
+    }
+}
+
+/// Fallback identity check for the cross-UID case. The daemon runs as the
+/// dedicated `limina` user and cannot read `/proc/<pid>/exe` for the desktop
+/// user (ptrace_may_access). `argv[0]` is client-controlled, so this is only
+/// used after the uid gate and only against the canonical allowlist; the
+/// socket is already owned by the same uid.
+fn cmdline_matches_allowlist(pid: u32, allowlist: &[PathBuf]) -> bool {
+    let path = Path::new("/proc").join(pid.to_string()).join("cmdline");
+    cmdline_matches_allowlist_at(&path, allowlist)
+}
+
+fn cmdline_matches_allowlist_at(path: &Path, allowlist: &[PathBuf]) -> bool {
+    cmdline_matches_allowlist_in(
+        path,
+        allowlist,
+        &[PathBuf::from("/usr/local/bin"), PathBuf::from("/usr/bin")],
+    )
+}
+
+fn cmdline_matches_allowlist_in(
+    path: &Path,
+    allowlist: &[PathBuf],
+    search_dirs: &[PathBuf],
+) -> bool {
+    let Ok(cmdline) = fs::read(path) else {
+        tracing::warn!(path = %path.display(), "control peer cmdline unavailable");
+        return false;
+    };
+    let arg0 = cmdline.split(|byte| *byte == 0).next().unwrap_or_default();
+    let Ok(arg0) = std::str::from_utf8(arg0) else {
+        tracing::warn!("control peer cmdline is not UTF-8");
+        return false;
+    };
+    let arg0 = Path::new(arg0);
+    let resolved = if arg0.is_absolute() {
+        fs::canonicalize(arg0).ok()
+    } else if arg0.components().count() == 1 {
+        // A bare command name has no trustworthy cwd/PATH information in the
+        // daemon. Only resolve it in the fixed installation directories.
+        search_dirs
+            .iter()
+            .find_map(|dir| fs::canonicalize(dir.join(arg0)).ok())
+    } else {
+        None
+    };
+    let Some(actual) = resolved else {
+        tracing::warn!(cmdline = %arg0.display(), "control peer cmdline path unavailable");
+        return false;
+    };
+    allowlist.iter().any(|allowed| allowed == &actual)
 }
 
 /// Fail closed unless the uid is root/target and the peer executable resolves
@@ -189,10 +252,25 @@ pub(crate) async fn serve_control(
         };
         let uid = cred.uid();
         let pid = cred.pid().and_then(|pid| u32::try_from(pid).ok());
-        let exe = pid.and_then(canonical_proc_exe);
-        if let Err(reject) = authorize_peer(uid, pid, exe.as_deref(), allowed_uid, &allowlist) {
-            tracing::warn!(uid, pid = ?pid, reason = %reject, "control peer rejected");
-            continue;
+        let peer_exe = pid.map(proc_exe);
+        let exe = match &peer_exe {
+            Some(ProcExe::Resolved(path)) => Some(path.as_path()),
+            _ => None,
+        };
+        if let Err(reject) = authorize_peer(uid, pid, exe, allowed_uid, &allowlist) {
+            let cross_uid_fallback = uid == allowed_uid
+                && matches!(peer_exe, Some(ProcExe::Unreadable))
+                && pid.is_some_and(|pid| cmdline_matches_allowlist(pid, &allowlist));
+            if cross_uid_fallback {
+                tracing::warn!(
+                    uid,
+                    pid = ?pid,
+                    "control peer exe is unreadable cross-uid; accepted via cmdline allowlist"
+                );
+            } else {
+                tracing::warn!(uid, pid = ?pid, reason = %reject, "control peer rejected");
+                continue;
+            }
         }
         let status = status.clone();
         let layout = layout.clone();
@@ -660,5 +738,45 @@ mod control_access_tests {
         let missing = "/nonexistent/limina-override";
         let allowlist = control_exe_allowlist_with(Some(OsStr::new(missing)));
         assert!(!allowlist.iter().any(|path| path == &PathBuf::from(missing)));
+    }
+
+    #[test]
+    fn cmdline_fallback_accepts_only_canonical_allowlisted_argv0() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let binary = temp_binary(&dir, "limina");
+        let allowlist = canonical_allowlist(vec![binary.clone()]);
+        let cmdline = dir.path().join("cmdline");
+        fs::write(&cmdline, format!("{}\0status\0", binary.display())).expect("write cmdline");
+        assert!(super::cmdline_matches_allowlist_at(&cmdline, &allowlist));
+        fs::write(&cmdline, "relative/limina\0").expect("write relative cmdline");
+        assert!(!super::cmdline_matches_allowlist_at(&cmdline, &allowlist));
+        fs::write(&cmdline, "/bin/sh\0").expect("write other cmdline");
+        assert!(!super::cmdline_matches_allowlist_at(&cmdline, &allowlist));
+    }
+
+    #[test]
+    fn cmdline_fallback_resolves_bare_names_only_in_fixed_dirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let binary = temp_binary(&dir, "limina");
+        let allowlist = canonical_allowlist(vec![binary]);
+        let cmdline = dir.path().join("cmdline");
+        fs::write(&cmdline, "limina\0status\0").expect("write relative cmdline");
+        assert!(super::cmdline_matches_allowlist_in(
+            &cmdline,
+            &allowlist,
+            &[dir.path().to_path_buf()]
+        ));
+        fs::write(&cmdline, "./limina\0status\0").expect("write dot-relative cmdline");
+        assert!(!super::cmdline_matches_allowlist_in(
+            &cmdline,
+            &allowlist,
+            &[dir.path().to_path_buf()]
+        ));
+        fs::write(&cmdline, "../limina\0status\0").expect("write parent-relative cmdline");
+        assert!(!super::cmdline_matches_allowlist_in(
+            &cmdline,
+            &allowlist,
+            &[dir.path().to_path_buf()]
+        ));
     }
 }
