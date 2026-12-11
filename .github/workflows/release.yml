@@ -77,6 +77,93 @@ jobs:
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/packages/*
+          files: |
+            dist/packages/*
+            packaging/get-limina.sh
           fail_on_unmatched_files: true
           generate_release_notes: true
+
+  publish-repo:
+    name: Publish static APT/RPM repositories
+    needs: packages
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          name: limina-linux-packages
+          path: packages
+
+      - name: Install repository tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends             apt-utils dpkg-dev createrepo-c gnupg
+
+      - name: Build APT and RPM repositories
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.LIMINA_GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.LIMINA_GPG_PASSPHRASE }}
+        run: |
+          set -eu
+          repo="$GITHUB_WORKSPACE/pages"
+          mkdir -p "$repo/packages" "$repo/apt/pool/main/l/limina"             "$repo/apt/dists/limina/main/binary-amd64" "$repo/rpm/x86_64"
+          cp packages/* "$repo/packages/"
+          cp packages/*.deb packages/*.rpm packages/*.pkg.tar.zst "$repo/"
+          cp packages/*.deb "$repo/apt/pool/main/l/limina/"
+          cp packages/*.rpm "$repo/rpm/x86_64/"
+
+          (
+            cd "$repo/apt"
+            dpkg-scanpackages --multiversion pool /dev/null               > dists/limina/main/binary-amd64/Packages
+            gzip -9 -c dists/limina/main/binary-amd64/Packages               > dists/limina/main/binary-amd64/Packages.gz
+            (
+              cd dists/limina
+              cat > Release <<'APT_RELEASE'
+          Origin: Limina
+          Label: Limina
+          Suite: stable
+          Codename: limina
+          Architectures: amd64
+          Components: main
+          Description: Limina static APT repository
+          APT_RELEASE
+              apt-ftparchive release . >> Release
+            )
+          )
+
+          createrepo_c --database "$repo/rpm/x86_64"
+          cp packages/SHA256SUMS "$repo/SHA256SUMS"
+          touch "$repo/.nojekyll"
+
+          if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
+            printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+            keyid=$(gpg --batch --list-secret-keys --with-colons | awk -F: '/^sec:/{print $5; exit}')
+            if [ -z "$keyid" ]; then
+              echo "GPG key configured but no secret key was imported; aborting." >&2
+              exit 1
+            fi
+            gpg --batch --yes --armor --export "$keyid" > "$repo/limina.gpg"
+            gpg --batch --yes --pinentry-mode loopback --passphrase "${GPG_PASSPHRASE:-}"               --detach-sign --armor -o "$repo/apt/dists/limina/Release.gpg"               "$repo/apt/dists/limina/Release"
+            gpg --batch --yes --pinentry-mode loopback --passphrase "${GPG_PASSPHRASE:-}"               --clearsign -o "$repo/apt/dists/limina/InRelease"               "$repo/apt/dists/limina/Release"
+          else
+            echo "LIMINA_GPG_PRIVATE_KEY is not configured; APT metadata is unsigned."
+          fi
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: pages
+
+      - name: Deploy Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

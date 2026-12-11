@@ -34,5 +34,7 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Installer checks
+        run: sh packaging/test-get-limina.sh
       - name: Test
         run: cargo test --workspace --all-targets

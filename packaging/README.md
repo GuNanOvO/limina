@@ -30,6 +30,47 @@ UDP 7383 on the local firewall for the fast path. When a node is behind
 port forwarding, pass `--udp-advertise-port <public-port>` so peers send
 pointer datagrams to the forwarded port.
 
+## One-line install
+
+```sh
+curl -fsSL https://github.com/limina/limina/releases/latest/download/get-limina.sh \
+  | LIMINA_VERSION=0.3.70 sh
+```
+
+`get-limina.sh` is POSIX `sh`, checks `SHA256SUMS`, supports APT/DNF/pacman,
+detects immutable ostree/NixOS/SteamOS layouts, and only reads prompts from
+`/dev/tty` so `curl | sh` cannot consume the script body. Set
+`LIMINA_REPO_BASE` to a mirror or static repository root. Run
+`packaging/test-get-limina.sh` for syntax, bashism, hardcoding, and dry-run
+checks.
+
+The release workflow builds static repositories after the package artifact:
+
+- APT: `apt/dists/limina/main/binary-amd64/Packages.gz`, `Release`, and
+  `InRelease`/`Release.gpg` when `LIMINA_GPG_PRIVATE_KEY` is configured.
+- RPM: `rpm/x86_64/repodata/` via `createrepo_c`.
+- Raw packages and `SHA256SUMS`: `packages/`.
+
+The Pages URL is repository-specific and therefore never committed. Enable
+GitHub Pages in the repository settings for the `publish-repo` job to deploy.
+Without `LIMINA_GPG_PRIVATE_KEY`, APT metadata is published unsigned and must
+be marked `[trusted=yes]`; with the secret configured, use the exported
+`limina.gpg` key.
+
+For a signed Pages deployment (replace `<pages-base>` with your deployment URL):
+
+```bash
+sudo curl -fsSL https://<pages-base>/limina.gpg -o /usr/share/keyrings/limina.gpg
+echo "deb [signed-by=/usr/share/keyrings/limina.gpg] https://<pages-base>/apt limina main" \
+  | sudo tee /etc/apt/sources.list.d/limina.list
+sudo apt-get update
+sudo apt-get install limina
+```
+
+For unsigned Pages metadata, use `[trusted=yes]` and understand the trust
+tradeoff. RPM clients use `baseurl=https://<pages-base>/rpm/x86_64` with
+`gpgcheck=1` and `gpgkey=https://<pages-base>/limina.gpg` when signed.
+
 ## Install
 
 From a tarball/source tree:

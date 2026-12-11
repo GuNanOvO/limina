@@ -58,6 +58,36 @@ Flow: every node's helper grabs local input → `limina-node` routes events to t
 focus node → focus node injects through uinput → edge event from the session
 bridge → focus message to the peer on that edge.
 
+## Install
+
+One-line install from a published GitHub release (POSIX `sh`, works over SSH
+without a GUI):
+
+```sh
+curl -fsSL https://github.com/limina/limina/releases/latest/download/get-limina.sh \
+  | LIMINA_VERSION=0.3.70 sh
+```
+
+Or use a local checkout:
+
+```sh
+LIMINA_VERSION=0.3.70 ./packaging/get-limina.sh
+```
+
+The installer detects APT/DNF/pacman distributions, downloads the matching
+package plus `SHA256SUMS`, verifies the checksum, installs it, and offers
+`limina setup` only when a controlling terminal is available. Immutable
+ostree/NixOS/SteamOS systems are detected and receive layering instructions
+instead of a forced `/usr` write. `LIMINA_REPO_BASE` can point at a mirror or
+the static repository described in `packaging/README.md`.
+
+### Static APT/RPM repository
+
+The release workflow publishes signed-or-clearly-unsigned APT metadata under
+`apt/` and RPM `repodata` under `rpm/` on GitHub Pages when Pages deployment is
+enabled. Configure your client with the URL printed by your fork's Pages
+deployment; the repository never hardcodes an owner or domain.
+
 ## Pair and run
 
 All machines use the same configuration. Install, run `sudo limina-setup` once,
