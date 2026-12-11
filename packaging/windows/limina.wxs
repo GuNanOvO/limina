@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="Limina" Manufacturer="Limina" Version="__VERSION__" UpgradeCode="__UPGRADE_CODE__">
+  <Package Name="Limina" Manufacturer="Limina" Version="$(var.Version)" UpgradeCode="$(var.UpgradeCode)">
     <MajorUpgrade DowngradeErrorMessage="A newer version of Limina is already installed." />
     <Feature Id="Main" Title="Limina" Level="1">
       <ComponentGroupRef Id="Binaries" />
@@ -16,13 +16,13 @@
         <Exclude Files="$(var.StageDir)\limina-node.exe" />
       </Files>
     </ComponentGroup>
-    <Component Id="NodeService" Directory="INSTALLFOLDER" Guid="__SERVICE_COMPONENT_GUID__">
+    <Component Id="NodeService" Directory="INSTALLFOLDER" Guid="$(var.ServiceComponentGuid)">
       <File Id="NodeExe" Source="$(var.StageDir)\limina-node.exe" KeyPath="yes" />
       <ServiceInstall Id="LiminaNodeService"
                       Name="LiminaNode"
                       DisplayName="Limina Node"
                       Description="Limina privileged input service"
-                      Arguments="--service"
+                      Arguments="--service --require-signature"
                       Start="auto"
                       Type="ownProcess"
                       ErrorControl="normal" />

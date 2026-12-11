@@ -768,7 +768,7 @@ mod unix {
                     match request {
                         Request::Ping => handle_ping(&out_tx).await,
                     Request::Version => {
-                        reply(&out_tx, true, limina_helper::PROTOCOL_VERSION).await
+                        reply(&out_tx, true, &limina_helper::wire_version()).await
                     }
                         Request::Warmup => handle_warmup(&mut state, &out_tx).await,
                         Request::Prepare => handle_prepare(&mut state, &out_tx).await,

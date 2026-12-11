@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+mod capabilities;
 mod transport;
 
+pub use capabilities::{CAPABILITY_MATRIX, CapabilityRow, Platform, Support, capability_matrix};
 pub use transport::{
     BlockingControlClient, ControlClient, ControlConnection, ControlListener, ControlReadHalf,
     ControlWriteHalf, DEFAULT_BLOCKING_TIMEOUT, PeerIdentity, WINDOWS_PIPE_PATH, bind, connect,

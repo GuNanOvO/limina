@@ -9,8 +9,7 @@
       "hash": "__SHA256__"
     }
   },
-  "bin": ["limina.exe", "limina-agent.exe", "limina-bridge.exe"],
-  "shortcuts": [["limina-agent.exe", "Limina"]],
+  "bin": ["limina.exe"],
   "checkver": {
     "url": "https://github.com/GuNanOvO/limina/releases/latest",
     "regex": "v([\\d.]+)"

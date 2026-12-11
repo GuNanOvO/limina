@@ -5,7 +5,10 @@ use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use limina_ipc::{BlockingControlClient, Command, PeerOutputs, Reply, SettingsPatch, Status};
+use limina_ipc::{
+    BlockingControlClient, Command, PeerOutputs, Reply, SettingsPatch, Status, Support,
+    capability_matrix,
+};
 use limina_proto::{
     LayoutAnnounce, LayoutEdge, OutputAnnounce, PeerId, Side, TopologyAnnounce, TopologyEdge,
     TopologyNode,
@@ -1010,6 +1013,7 @@ fn diag_command(socket: Option<&Path>, json: bool) -> ExitCode {
         println!("limina-agent.service: {agent_state}");
         println!("limina-bridge.service: {bridge_state}");
         println!("limina-system.service: {node_state}");
+        print_capabilities();
         if let Some(status) = status.as_ref() {
             println!("role:               {}", status.role);
             println!("mode:               {}", diag_mode(status));
@@ -1066,6 +1070,57 @@ fn diag_mode(status: &Status) -> &str {
     }
 }
 
+fn capability_value(value: Support) -> &'static str {
+    match value {
+        Support::Available => "available",
+        Support::Limited => "limited",
+        Support::Unsupported => "unsupported",
+        Support::Unverified => "unverified",
+    }
+}
+
+fn capability_json() -> serde_json::Value {
+    serde_json::Value::Array(
+        capability_matrix()
+            .iter()
+            .map(|row| {
+                serde_json::json!({
+                    "platform": match row.platform {
+                        limina_ipc::Platform::Linux => "linux",
+                        limina_ipc::Platform::Windows => "windows",
+                        limina_ipc::Platform::MacOs => "macos",
+                    },
+                    "ordinary_desktop": capability_value(row.ordinary_desktop),
+                    "lock_screen": capability_value(row.lock_screen),
+                    "uac_secure_desktop": capability_value(row.uac_secure_desktop),
+                    "hardware_verified": row.hardware_verified,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn print_capabilities() {
+    println!("capabilities:");
+    for row in capability_matrix() {
+        let platform = match row.platform {
+            limina_ipc::Platform::Linux => "Linux",
+            limina_ipc::Platform::Windows => "Windows",
+            limina_ipc::Platform::MacOs => "macOS",
+        };
+        println!(
+            "  {platform:<8} desktop={} lock-screen={} uac/secure-desktop={} hardware-verified={}",
+            capability_value(row.ordinary_desktop),
+            capability_value(row.lock_screen),
+            capability_value(row.uac_secure_desktop),
+            row.hardware_verified
+        );
+    }
+    println!(
+        "  Windows normal desktop only; UAC, secure desktop, lock-screen input, and same-user isolation are unsupported."
+    );
+}
+
 fn diag_report(
     desktop: &str,
     session: &str,
@@ -1103,6 +1158,7 @@ fn diag_report(
             "limina-system": node_state,
         },
         "daemon": daemon,
+        "capabilities": capability_json(),
         "redaction": "addresses, peer ids, names, pairing codes, keys, and paths are omitted",
     })
 }
@@ -1197,7 +1253,11 @@ fn status_command(socket: &Path, json: bool) -> ExitCode {
 }
 
 fn status_json(status: &Status) -> Result<String, serde_json::Error> {
-    serde_json::to_string_pretty(status)
+    let mut value = serde_json::to_value(status)?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert("capabilities".to_owned(), capability_json());
+    }
+    serde_json::to_string_pretty(&value)
 }
 
 fn peers_command(socket: &Path) -> ExitCode {
@@ -2191,6 +2251,7 @@ fn print_status(status: &Status) {
     if status.arm_required {
         println!("armed:       {}", status.armed);
     }
+    print_capabilities();
 }
 
 #[cfg(test)]

@@ -1,0 +1,41 @@
+name: Windows
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-build:
+    name: Windows build, test, and unsigned package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy Windows-capable crates
+        run: >
+          cargo clippy --locked -p limina-node -p limina-helper -p limina-cli
+          -p limina-ipc -p limina-input --all-targets -- -D warnings
+      - name: Build Windows binaries
+        run: cargo build --locked -p limina-node -p limina-helper -p limina-cli
+      - name: Test Windows-capable crates
+        run: cargo test --locked -p limina-node -p limina-helper -p limina-ipc -p limina-input
+      - name: Build unsigned development package
+        shell: pwsh
+        run: ./packaging/windows/build.ps1 -Version "0.0.0-ci" -Configuration debug -Output "dist/windows-ci"
+      - name: Upload unsigned package and binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: limina-windows-unsigned
+          path: |
+            dist/windows-ci/*.zip
+            dist/windows-ci/*.exe
+          if-no-files-found: error

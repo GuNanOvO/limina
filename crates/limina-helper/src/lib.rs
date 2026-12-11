@@ -18,6 +18,11 @@ use tokio::task::JoinHandle;
 /// Helper wire-protocol version. A daemon refuses a helper with a different
 /// value rather than interpreting an incompatible request stream.
 pub const PROTOCOL_VERSION: &str = "1";
+pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn wire_version() -> String {
+    format!("protocol={PROTOCOL_VERSION};package={PACKAGE_VERSION}")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -291,6 +296,18 @@ impl HelperClient {
 impl Drop for HelperClient {
     fn drop(&mut self) {
         self.reader.abort();
+    }
+}
+
+#[cfg(test)]
+mod protocol_version_tests {
+    use super::{PACKAGE_VERSION, PROTOCOL_VERSION, wire_version};
+
+    #[test]
+    fn wire_version_carries_protocol_and_package_versions() {
+        let version = wire_version();
+        assert!(version.contains(&format!("protocol={PROTOCOL_VERSION}")));
+        assert!(version.contains(&format!("package={PACKAGE_VERSION}")));
     }
 }
 

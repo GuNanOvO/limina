@@ -113,7 +113,7 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
                 line.clear();
                 let (ok, message) = match request {
                     Request::Ping => (true, "pong".to_owned()),
-                    Request::Version => (true, limina_helper::PROTOCOL_VERSION.to_owned()),
+                    Request::Version => (true, limina_helper::wire_version()),
                     Request::Warmup | Request::Prepare | Request::MonitorStop => (true, "ok".to_owned()),
                     Request::MonitorLocal => (true, "monitoring local input".to_owned()),
                     Request::Grab => match capture.resume().await {

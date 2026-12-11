@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Binary,
     [string]$ServiceName = "LiminaNode",
     [string]$Helper = "",
-    [bool]$RequireSignature = $true
+    [bool]$RequireSignature = $true,
+    [switch]$Upgrade
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,6 +24,11 @@ $resolvedHelper = (Resolve-Path $Helper).Path
 if (-not (Test-Path $resolvedHelper -PathType Leaf)) {
     throw "helper binary not found: $Helper"
 }
+$nodeVersion = (Get-Item $resolved).VersionInfo.FileVersion
+$helperVersion = (Get-Item $resolvedHelper).VersionInfo.FileVersion
+if ($nodeVersion -and $helperVersion -and ($nodeVersion -ne $helperVersion)) {
+    throw "node/helper version mismatch: node=$nodeVersion helper=$helperVersion"
+}
 if ($RequireSignature) {
     foreach ($candidate in @($resolved, $resolvedHelper)) {
         $signature = Get-AuthenticodeSignature -FilePath $candidate
@@ -32,7 +38,12 @@ if ($RequireSignature) {
     }
 }
 if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
-    throw "service already exists: $ServiceName"
+    if (-not $Upgrade) {
+        throw "service already exists: $ServiceName; use -Upgrade for a controlled reinstall"
+    }
+    & sc.exe stop $ServiceName
+    & sc.exe delete $ServiceName
+    if ($LASTEXITCODE -ne 0) { throw "could not remove the existing service for upgrade" }
 }
 
 $binPath = "`"$resolved`" --service"

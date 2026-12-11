@@ -149,13 +149,14 @@ pub(crate) async fn helper_loop(
                 continue;
             }
         };
+        let expected_version = limina_helper::wire_version();
         match helper.version().await {
-            Ok(version) if version == limina_helper::PROTOCOL_VERSION => {}
+            Ok(version) if version == expected_version => {}
             Ok(version) => {
                 tracing::warn!(
                     version,
-                    expected = limina_helper::PROTOCOL_VERSION,
-                    "helper protocol mismatch; refusing this helper"
+                    expected = %expected_version,
+                    "helper protocol/package version mismatch; refusing this helper"
                 );
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
