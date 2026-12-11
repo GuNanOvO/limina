@@ -76,8 +76,29 @@ pub(crate) fn logind_policy(state: &LogindState, target_uid: u32) -> LogindPolic
     LogindPolicy::Allow
 }
 
-fn inbound_session_allows_input(session_enabled: bool, logind_lockdown: bool) -> bool {
-    session_enabled && !logind_lockdown
+/// Remote input is allowed while the target user's session is locked only
+/// when the local setting is enabled and logind confirms that exact state.
+pub(crate) fn remote_lock_input_allowed(
+    state: &LogindState,
+    target_uid: u32,
+    remote_unlock: bool,
+) -> bool {
+    remote_unlock
+        && state.locked == Some(true)
+        && state.active == Some(true)
+        && state.active_uid == Some(target_uid)
+}
+
+fn inbound_session_allows_input(
+    session_enabled: bool,
+    logind_lockdown: bool,
+    remote_lock_allowed: bool,
+) -> bool {
+    (session_enabled && !logind_lockdown) || remote_lock_allowed
+}
+
+fn remote_unlock_gate_closed(previous: bool, next: bool) -> bool {
+    previous && !next
 }
 
 pub(crate) fn lock_status_label(locked: Option<bool>) -> &'static str {
@@ -1041,7 +1062,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         layout_revision: Some(initial_layout.revision),
         session_target: None,
         auto_enable: true,
-        remote_unlock: false,
+        remote_unlock: settings.remote_unlock,
         require_arm: false,
         seat: args.seat.clone(),
         peers: initial_peers,
@@ -1231,6 +1252,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         target_uid: uid,
         seat: args.seat.clone(),
         logind_lockdown: true,
+        remote_lock_allowed: false,
         last_logind: None,
         sleep_latch: SleepLatch::default(),
         clipboard_enabled: args.clipboard,
@@ -1289,6 +1311,9 @@ fn apply_settings_patch(
     if let Some(lock) = patch.focus_lock {
         settings.focus_lock = lock;
     }
+    if let Some(remote_unlock) = patch.remote_unlock {
+        settings.remote_unlock = remote_unlock;
+    }
     settings.validate().map_err(|err| err.to_string())?;
     let mut rules = Vec::with_capacity(settings.blocked_shortcuts.len());
     for shortcut in &settings.blocked_shortcuts {
@@ -1339,6 +1364,9 @@ struct Runtime {
     target_uid: u32,
     seat: String,
     logind_lockdown: bool,
+    /// True only for a confirmed locked target-user session with the local
+    /// remote-unlock setting enabled. Local capture stays released.
+    remote_lock_allowed: bool,
     last_logind: Option<LogindState>,
     sleep_latch: SleepLatch,
     clipboard_enabled: bool,
@@ -1610,6 +1638,20 @@ impl Runtime {
             status.edge_dwell_ms = settings.edge_dwell_ms;
             status.pointer_scale_milli = (settings.pointer_scale * 1000.0).round() as u16;
             status.focus_lock = settings.focus_lock;
+        }
+        self.remote_lock_allowed = self.last_logind.is_some_and(|state| {
+            remote_lock_input_allowed(&state, self.target_uid, settings.remote_unlock)
+        });
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.remote_unlock = settings.remote_unlock;
+        }
+        if !self.remote_lock_allowed && self.logind_lockdown {
+            // Turning the opt-in off while locked must not leave synthetic
+            // keys held on the lock screen.
+            self.shortcut_filter.reset();
+            send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+            self.deferred_pointer.clear();
+            self.warp_pending = false;
         }
         let _ = reply.send(Reply::ok("settings updated", None));
     }
@@ -2306,6 +2348,15 @@ impl Runtime {
                 status.lock = label.to_owned();
             }
         }
+        let previous_remote_lock_allowed = self.remote_lock_allowed;
+        self.remote_lock_allowed =
+            remote_lock_input_allowed(&state, self.target_uid, self.settings.remote_unlock);
+        if remote_unlock_gate_closed(previous_remote_lock_allowed, self.remote_lock_allowed) {
+            self.shortcut_filter.reset();
+            send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+            self.deferred_pointer.clear();
+            self.warp_pending = false;
+        }
         match logind_policy(&state, self.target_uid) {
             LogindPolicy::Allow => {
                 if self.logind_lockdown && logind_confirms_unlock(&state, self.target_uid) {
@@ -2779,7 +2830,11 @@ impl Runtime {
         if active.as_deref() != Some(network.as_str())
             || !self.connected.contains(&peer)
             || self.focus != self.local
-            || !inbound_session_allows_input(self.session_enabled, self.logind_lockdown)
+            || !inbound_session_allows_input(
+                self.session_enabled,
+                self.logind_lockdown,
+                self.remote_lock_allowed,
+            )
             || events.len() > 64
             || events
                 .iter()
@@ -3010,7 +3065,11 @@ impl Runtime {
         };
         if source != peer
             || self.focus != self.local
-            || !inbound_session_allows_input(self.session_enabled, self.logind_lockdown)
+            || !inbound_session_allows_input(
+                self.session_enabled,
+                self.logind_lockdown,
+                self.remote_lock_allowed,
+            )
             || epoch != self.generation as u32
             || events.len() > 512
             || !inbound_input_allowed(&events)
@@ -3175,10 +3234,9 @@ impl Runtime {
                 // first crossing after a manual takeover).
                 // Warp on every edge-side handoff, not only
                 // when the local focus bit changed.
-                if let Some(side) = side
-                    .as_deref()
-                    .filter(|_| self.session_enabled && !self.logind_lockdown)
-                {
+                if let Some(side) = side.as_deref().filter(|_| {
+                    (self.session_enabled && !self.logind_lockdown) || self.remote_lock_allowed
+                }) {
                     // A warp leaves the target cursor
                     // on the outer pixel. KWin can
                     // emit one delayed entry edge after
@@ -3260,7 +3318,9 @@ impl Runtime {
             // Replay pointer packets that arrived
             // before the TCP Focus message established
             // this epoch.
-            if self.focus == self.local && self.session_enabled && !self.logind_lockdown {
+            if self.focus == self.local
+                && ((self.session_enabled && !self.logind_lockdown) || self.remote_lock_allowed)
+            {
                 let expected = self.generation as u32;
                 let mut early = Vec::new();
                 let mut remaining = Vec::new();
@@ -3831,6 +3891,7 @@ mod output_remap_tests {
 mod logind_policy_tests {
     use super::{
         LogindPolicy, LogindState, lock_status_label, logind_confirms_unlock, logind_policy,
+        remote_lock_input_allowed, remote_unlock_gate_closed,
     };
 
     const TARGET: u32 = 1000;
@@ -3896,11 +3957,55 @@ mod logind_policy_tests {
     }
 
     #[test]
-    fn inbound_input_requires_an_enabled_unlocked_session() {
-        assert!(super::inbound_session_allows_input(true, false));
-        assert!(!super::inbound_session_allows_input(false, false));
-        assert!(!super::inbound_session_allows_input(true, true));
-        assert!(!super::inbound_session_allows_input(false, true));
+    fn inbound_input_requires_an_enabled_unlocked_session_or_locked_remote_opt_in() {
+        assert!(super::inbound_session_allows_input(true, false, false));
+        assert!(!super::inbound_session_allows_input(false, false, false));
+        assert!(!super::inbound_session_allows_input(true, true, false));
+        assert!(!super::inbound_session_allows_input(false, true, false));
+        assert!(super::inbound_session_allows_input(false, true, true));
+        assert!(super::inbound_session_allows_input(true, true, true));
+    }
+
+    #[test]
+    fn closing_remote_unlock_gate_only_releases_on_true_to_false() {
+        assert!(remote_unlock_gate_closed(true, false));
+        assert!(!remote_unlock_gate_closed(false, true));
+        assert!(!remote_unlock_gate_closed(true, true));
+        assert!(!remote_unlock_gate_closed(false, false));
+    }
+
+    #[test]
+    fn remote_lock_input_requires_locked_active_target_user_and_opt_in() {
+        assert!(remote_lock_input_allowed(
+            &state(Some(true), Some(TARGET)),
+            TARGET,
+            true
+        ));
+        assert!(!remote_lock_input_allowed(
+            &state(Some(true), Some(TARGET)),
+            TARGET,
+            false
+        ));
+        assert!(!remote_lock_input_allowed(
+            &state(Some(false), Some(TARGET)),
+            TARGET,
+            true
+        ));
+        assert!(!remote_lock_input_allowed(
+            &state(Some(true), Some(2000)),
+            TARGET,
+            true
+        ));
+        assert!(!remote_lock_input_allowed(
+            &state_with_active(Some(false), Some(true), Some(TARGET)),
+            TARGET,
+            true
+        ));
+        assert!(!remote_lock_input_allowed(
+            &LogindState::default(),
+            TARGET,
+            true
+        ));
     }
 
     #[test]
@@ -4038,6 +4143,7 @@ mod local_settings_tests {
             edge_dwell_ms: Some(250),
             pointer_scale_milli: Some(1500),
             focus_lock: Some(true),
+            remote_unlock: Some(true),
         };
         let (settings, rules) =
             apply_settings_patch(LocalSettings::default(), &patch).expect("valid settings patch");
@@ -4046,6 +4152,7 @@ mod local_settings_tests {
         assert_eq!(settings.edge_dwell_ms, 250);
         assert_eq!(settings.pointer_scale, 1.5);
         assert!(settings.focus_lock);
+        assert!(settings.remote_unlock);
         assert_eq!(rules.len(), 2);
 
         let invalid = SettingsPatch {

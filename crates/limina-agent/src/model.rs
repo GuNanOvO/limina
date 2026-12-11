@@ -49,6 +49,7 @@ pub struct ReceiverSettings {
     pub edge_dwell_ms: u64,
     pub pointer_scale_milli: u16,
     pub focus_lock: bool,
+    pub remote_unlock: bool,
 }
 
 impl Default for ReceiverSettings {
@@ -59,6 +60,7 @@ impl Default for ReceiverSettings {
             edge_dwell_ms: 0,
             pointer_scale_milli: 1000,
             focus_lock: false,
+            remote_unlock: false,
         }
     }
 }
@@ -71,6 +73,7 @@ impl ReceiverSettings {
             edge_dwell_ms: status.edge_dwell_ms,
             pointer_scale_milli: status.pointer_scale_milli,
             focus_lock: status.focus_lock,
+            remote_unlock: status.remote_unlock,
         }
     }
 }

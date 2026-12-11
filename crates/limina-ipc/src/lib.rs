@@ -144,6 +144,10 @@ pub struct SettingsPatch {
     pub pointer_scale_milli: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_lock: Option<bool>,
+    /// Allow the current focus owner to inject input into this target user's
+    /// locked session. Local-only and off by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_unlock: Option<bool>,
 }
 
 impl Command {
@@ -753,11 +757,12 @@ mod tests {
                 edge_dwell_ms: Some(250),
                 pointer_scale_milli: Some(1250),
                 focus_lock: Some(true),
+                remote_unlock: Some(true),
             },
         };
         round_trip_json(
             &command,
-            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"pointer_scale_milli":1250,"focus_lock":true}}"#,
+            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"pointer_scale_milli":1250,"focus_lock":true,"remote_unlock":true}}"#,
         );
         let minimal: Command = serde_json::from_str(r#"{"cmd":"update_settings","patch":{}}"#)
             .expect("empty settings patch");

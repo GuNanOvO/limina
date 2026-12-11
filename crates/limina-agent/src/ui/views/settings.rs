@@ -107,6 +107,19 @@ impl AgentApp {
                         }));
                     }
                     ui.add_space(10.0);
+                    let mut remote_unlock = model.receiver.remote_unlock;
+                    if ui
+                        .checkbox(&mut remote_unlock, t(Key::SettingsRemoteUnlock))
+                        .changed()
+                    {
+                        model.receiver.remote_unlock = remote_unlock;
+                        let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                            remote_unlock: Some(remote_unlock),
+                            ..Default::default()
+                        }));
+                    }
+                    ui.label(muted(t(Key::SettingsRemoteUnlockHint), 10.0));
+                    ui.add_space(10.0);
                     ui.label(label(t(Key::SettingsBlockedShortcuts)));
                     ui.add_space(4.0);
                     egui::Frame::new()

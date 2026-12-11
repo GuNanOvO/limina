@@ -196,6 +196,9 @@ pub struct LocalSettings {
     pub edge_dwell_ms: u64,
     pub pointer_scale: f64,
     pub focus_lock: bool,
+    /// Allow the current focus owner to inject input while this target user's
+    /// session is locked. Local-only and off by default.
+    pub remote_unlock: bool,
 }
 
 const SETTINGS_FILE: &str = "settings.toml";
@@ -214,6 +217,7 @@ impl Default for LocalSettings {
             edge_dwell_ms: 0,
             pointer_scale: default_pointer_scale(),
             focus_lock: false,
+            remote_unlock: false,
         }
     }
 }
@@ -1242,6 +1246,11 @@ mod tests {
     }
 
     #[test]
+    fn local_settings_remote_unlock_defaults_off() {
+        assert!(!LocalSettings::default().remote_unlock);
+    }
+
+    #[test]
     fn local_settings_round_trip_and_validate() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.toml");
@@ -1251,6 +1260,7 @@ mod tests {
             edge_dwell_ms: 250,
             pointer_scale: 1.5,
             focus_lock: true,
+            remote_unlock: true,
         };
         settings.save(&path).expect("save settings");
         assert_eq!(LocalSettings::load(&path).expect("load settings"), settings);
