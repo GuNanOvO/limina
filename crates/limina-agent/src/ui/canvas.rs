@@ -49,11 +49,19 @@ pub(crate) struct CanvasDrag {
     viewport: CanvasViewport,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct CanvasUndo {
+    topology: limina_proto::TopologyAnnounce,
+    revision: u64,
+    nodes: Vec<[u8; 16]>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CanvasState {
     positions: BTreeMap<[u8; 16], egui::Pos2>,
     drag: Option<CanvasDrag>,
     pending: Option<CanvasPending>,
+    undo: Option<CanvasUndo>,
 }
 
 #[derive(Clone, Debug)]
@@ -211,6 +219,23 @@ pub(crate) fn resolve_canvas_overlaps(
     }
 }
 
+fn dashed_rect(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let points = [
+        (rect.left_top(), rect.right_top()),
+        (rect.right_top(), rect.right_bottom()),
+        (rect.right_bottom(), rect.left_bottom()),
+        (rect.left_bottom(), rect.left_top()),
+    ];
+    for (start, end) in points {
+        painter.add(egui::Shape::dashed_line(
+            &[start, end],
+            egui::Stroke::new(1.0_f32, color),
+            5.0,
+            4.0,
+        ));
+    }
+}
+
 pub(crate) fn topology_canvas(
     ui: &mut egui::Ui,
     topology: &limina_layout::Topology,
@@ -238,6 +263,11 @@ pub(crate) fn topology_canvas(
     let mut positions = std::mem::take(&mut state.positions);
     let mut drag = state.drag.take();
     let mut pending = state.pending.take();
+    let current_nodes: Vec<[u8; 16]> = nodes.iter().map(|node| node.peer.0).collect();
+    let mut undo_after = state
+        .undo
+        .clone()
+        .filter(|undo| undo.revision == topology.revision() && undo.nodes == current_nodes);
 
     if let Some(commit) = pending.as_ref() {
         if topology.revision() >= commit.revision || commit.since.elapsed() > Duration::from_secs(3)
@@ -455,6 +485,11 @@ pub(crate) fn topology_canvas(
                 edited.announcement()
             }
         };
+        undo_after = Some(CanvasUndo {
+            topology: topology.announcement(),
+            revision: synced.revision,
+            nodes: current_nodes.clone(),
+        });
         let pending_edges = synced
             .edges
             .iter()
@@ -502,8 +537,23 @@ pub(crate) fn topology_canvas(
             ),
         );
         let active = local == Some(node.peer);
-        let bezel = egui::Color32::from_rgb(42, 41, 45);
+        let dimmed = matches!(
+            node.presence,
+            limina_proto::NodePresence::Away | limina_proto::NodePresence::Unreachable
+        );
+        let bezel = if dimmed {
+            egui::Color32::from_rgb(118, 116, 120)
+        } else {
+            egui::Color32::from_rgb(42, 41, 45)
+        };
         painter.rect_filled(card, 2.0, bezel);
+        let placed = topology
+            .edges()
+            .iter()
+            .any(|edge| edge.from == node.peer || edge.to == node.peer);
+        if !placed {
+            dashed_rect(&painter, card.shrink(3.0), MUTED);
+        }
         for (ox, oy, ow, oh) in &shape.outputs {
             let output_rect = egui::Rect::from_min_size(
                 card.min + egui::vec2(*ox as f32 * viewport.scale, *oy as f32 * viewport.scale),
@@ -516,7 +566,9 @@ pub(crate) fn topology_canvas(
             painter.rect_filled(
                 output_rect,
                 1.0,
-                if active {
+                if dimmed {
+                    egui::Color32::from_rgb(222, 220, 222)
+                } else if active {
                     egui::Color32::from_rgb(255, 247, 249)
                 } else {
                     egui::Color32::from_rgb(250, 249, 249)
@@ -525,7 +577,7 @@ pub(crate) fn topology_canvas(
             painter.rect_stroke(
                 output_rect,
                 1.0,
-                egui::Stroke::new(1.0_f32, if active { ACCENT } else { MUTED }),
+                egui::Stroke::new(1.0_f32, if active && !dimmed { ACCENT } else { MUTED }),
                 egui::StrokeKind::Inside,
             );
         }
@@ -534,7 +586,13 @@ pub(crate) fn topology_canvas(
             2.0,
             egui::Stroke::new(
                 if active { 2.0_f32 } else { 1.2_f32 },
-                if active { ACCENT } else { INK },
+                if active && !dimmed {
+                    ACCENT
+                } else if dimmed {
+                    MUTED
+                } else {
+                    INK
+                },
             ),
             egui::StrokeKind::Inside,
         );
@@ -543,7 +601,7 @@ pub(crate) fn topology_canvas(
             egui::Align2::LEFT_TOP,
             topology_label(topology, node.peer),
             egui::FontId::new(11.0, semibold_family()),
-            INK,
+            if dimmed { MUTED } else { INK },
         );
         painter.text(
             card.left_bottom() + egui::vec2(5.0, -13.0),
@@ -571,16 +629,43 @@ pub(crate) fn topology_canvas(
         limina_proto::PeerId,
         limina_proto::Side,
         limina_proto::PeerId,
-    )> = pending
-        .as_ref()
-        .map(|pending| pending.edges.clone())
-        .unwrap_or_else(|| {
-            topology
+    )> = if let Some(drag) = drag.as_ref() {
+        let mut preview = topology.clone();
+        for node in &nodes {
+            if let Some(position) = positions.get(&node.peer.0) {
+                let _ = preview.set_position(
+                    limina_proto::PeerId(drag.peer),
+                    node.peer,
+                    position.x.round() as i32,
+                    position.y.round() as i32,
+                );
+            }
+        }
+        match preview.sync_edges_from_positions(limina_proto::PeerId(drag.peer), &sizes) {
+            Ok(Some(announce)) => announce
+                .edges
+                .iter()
+                .map(|edge| (edge.from, edge.side, edge.to))
+                .collect(),
+            Ok(None) => preview
                 .edges()
                 .iter()
                 .map(|edge| (edge.from, edge.side, edge.to))
-                .collect()
-        });
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        pending
+            .as_ref()
+            .map(|pending| pending.edges.clone())
+            .unwrap_or_else(|| {
+                topology
+                    .edges()
+                    .iter()
+                    .map(|edge| (edge.from, edge.side, edge.to))
+                    .collect()
+            })
+    };
     for (from, side, to) in seams {
         let (Some(from_pos), Some(from_shape), Some(to_pos), Some(to_shape)) = (
             positions.get(&from.0),
@@ -651,6 +736,22 @@ pub(crate) fn topology_canvas(
         );
     }
 
+    if drag.is_none() && undo_after.is_some() {
+        let button_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - 92.0, rect.top() + 8.0),
+            egui::vec2(84.0, 24.0),
+        );
+        if ui
+            .put(button_rect, egui::Button::new(t(Key::CommonUndo)))
+            .clicked()
+        {
+            if let Some(previous) = undo_after.take() {
+                let _ = actions.send(Action::SetTopology(previous.topology));
+            }
+            pending = None;
+        }
+    }
+
     ui.data_mut(|data| {
         data.insert_temp(
             state_id,
@@ -658,6 +759,7 @@ pub(crate) fn topology_canvas(
                 positions,
                 drag,
                 pending,
+                undo: undo_after,
             },
         );
     });

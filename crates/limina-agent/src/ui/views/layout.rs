@@ -45,16 +45,17 @@ pub(crate) fn topology_label(
     topology: &limina_layout::Topology,
     peer: limina_proto::PeerId,
 ) -> String {
-    let name = topology.node_name(peer).unwrap_or("node");
-    let short = peer_short(Some(&peer_hex(peer)));
-    if name == "paired" || name == "node" || name.is_empty() {
-        short
+    let raw = topology.node_name(peer).unwrap_or("node");
+    let name = if raw == "paired" || raw == "node" || raw.is_empty() {
+        t(Key::CommonUnnamedDevice)
     } else {
-        i18n::format(
-            Key::LayoutNodeLabel,
-            &[("name", name), ("id", short.as_str())],
-        )
-    }
+        i18n::display_device_name(raw)
+    };
+    let short = peer_short(Some(&peer_hex(peer)));
+    i18n::format(
+        Key::LayoutNodeLabel,
+        &[("name", name), ("id", short.as_str())],
+    )
 }
 
 fn side_display(side: limina_proto::Side) -> Key {
@@ -180,14 +181,18 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     )> = None;
     for node in &nodes {
         let is_local = local == Some(node.peer);
-        let connected = is_local
+        let connected = (is_local
             || model
                 .status
                 .peers
                 .iter()
-                .any(|peer| peer.peer_id == peer_hex(node.peer) && peer.connected);
+                .any(|peer| peer.peer_id == peer_hex(node.peer) && peer.connected))
+            && node.presence == limina_proto::NodePresence::Active;
+        let available = node.presence == limina_proto::NodePresence::Active;
         egui::Frame::new()
-            .fill(if is_local {
+            .fill(if !available {
+                egui::Color32::from_rgb(238, 236, 237)
+            } else if is_local {
                 egui::Color32::from_rgb(251, 244, 245)
             } else {
                 CANVAS
