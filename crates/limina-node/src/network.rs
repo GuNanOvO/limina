@@ -441,6 +441,22 @@ mod tests {
     }
 
     #[test]
+    fn topology_uses_signed_pairing_name_over_unsigned_hello() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = PeerId([1; 16]);
+        let other = PeerId([2; 16]);
+        let store = NetworkStore::load(dir.path().join("networks.toml")).expect("load");
+        let mut state = NetworkState::load(store, local).expect("state");
+        state.create_active("home").expect("network");
+        let name = crate::naming::trusted_peer_name(Some("Studio"), Some("Other"));
+        state.add_member(other, &name).expect("member");
+        assert_eq!(
+            state.topology().expect("topology").node_name(other),
+            Some("Studio")
+        );
+    }
+
+    #[test]
     fn old_network_and_member_names_are_not_device_names() {
         let dir = tempfile::tempdir().expect("tempdir");
         let local = PeerId([1; 16]);

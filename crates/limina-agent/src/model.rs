@@ -279,7 +279,23 @@ async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                     model.pairing = None;
                 } else if let Some(result) = model.status.pairing_result.clone() {
                     if model.last_pairing_result.as_deref() != Some(result.as_str()) {
-                        model.notice = Some(result.clone());
+                        model.notice = Some(
+                            match (
+                                model.status.pairing_peer_name.as_deref(),
+                                model.status.pairing_peer_fingerprint.as_deref(),
+                                model.status.local_name.as_deref(),
+                            ) {
+                                (Some(peer), Some(fingerprint), Some(local)) => i18n::format(
+                                    Key::NoticePairingCompletedDetail,
+                                    &[
+                                        ("peer", i18n::display_device_name(peer)),
+                                        ("fingerprint", fingerprint),
+                                        ("local", i18n::display_device_name(local)),
+                                    ],
+                                ),
+                                _ => result.clone(),
+                            },
+                        );
                         if model.view == View::Pairing {
                             model.view = View::Status;
                         }

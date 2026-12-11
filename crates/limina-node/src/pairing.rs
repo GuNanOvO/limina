@@ -286,6 +286,8 @@ impl PairingService {
             status.pairing_active = true;
             status.pairing_error = None;
             status.pairing_result = None;
+            status.pairing_peer_name = None;
+            status.pairing_peer_fingerprint = None;
         }
         let identity = self.identity.clone();
         let store = self.store.clone();
@@ -387,11 +389,17 @@ impl PairingService {
                                                     inviter: true,
                                                 })
                                                 .await;
+                                            let fingerprint =
+                                                limina_node::hex(&fingerprint(&paired.cert));
                                             let text = pairing_success_text(
                                                 &local_name_for_task,
                                                 &peer_name,
                                                 &paired.cert,
                                             );
+                                            if let Ok(mut status) = status.lock() {
+                                                status.pairing_peer_name = Some(peer_name.clone());
+                                                status.pairing_peer_fingerprint = Some(fingerprint);
+                                            }
                                             Ok((paired.peer_id, text))
                                         }
                                         Err(err) => Err(err.to_string()),
@@ -589,6 +597,9 @@ impl PairingService {
                         );
                         if let Ok(mut status) = self.status.lock() {
                             status.pairing_error = None;
+                            status.pairing_peer_name = Some(peer_name.clone());
+                            status.pairing_peer_fingerprint =
+                                Some(limina_node::hex(&fingerprint(&paired.cert)));
                             status.pairing_result = Some(pairing_success_text(
                                 &self.local_name,
                                 &peer_name,

@@ -214,11 +214,7 @@ const SETTINGS_FILE: &str = "settings.toml";
 const MAX_BLOCKED_SHORTCUTS: usize = 64;
 const MAX_SHORTCUT_LEN: usize = 64;
 
-/// Display name used when a device name cannot be recovered or is an old
-/// placeholder. It is deliberately not a peer id or hostname.
-pub const UNNAMED_DEVICE_NAME: &str = "Unnamed device";
-/// Explicit local bubble name for a network created by a first pairing.
-pub const NEW_NETWORK_NAME: &str = "New network";
+pub use limina_proto::{NEW_NETWORK_NAME, UNNAMED_DEVICE_NAME};
 
 /// Names written by older pairing code. They are migration markers, not
 /// meaningful device names.

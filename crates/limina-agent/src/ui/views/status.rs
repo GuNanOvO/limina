@@ -248,7 +248,7 @@ impl AgentApp {
                         .iter()
                         .find(|network| network.id == id)
                 })
-                .map(|network| network.name.clone())
+                .map(|network| i18n::display_network_name(&network.name).to_owned())
                 .unwrap_or_else(|| t(Key::CommonNone).to_owned());
             Self::status_row(ui, t(Key::StatusNetwork), &network_name, false);
             let peer = model
@@ -290,7 +290,12 @@ impl AgentApp {
                     .iter()
                     .find(|network| network.id == id)
             })
-            .map(|network| (network.id.clone(), network.name.clone()));
+            .map(|network| {
+                (
+                    network.id.clone(),
+                    i18n::display_network_name(&network.name).to_owned(),
+                )
+            });
         ui.horizontal_wrapped(|ui| {
             if model.status.enabled {
                 if Self::secondary_button(ui, t(Key::StatusPause), 92.0).clicked() {
@@ -339,7 +344,7 @@ impl AgentApp {
             ui.add_space(4.0);
             for network in inactive {
                 ui.horizontal(|ui| {
-                    ui.label(semibold(&network.name, 12.0));
+                    ui.label(semibold(i18n::display_network_name(&network.name), 12.0));
                     if Self::secondary_button(ui, t(Key::CommonActivate), 86.0).clicked() {
                         let _ = actions.send(Action::NetworkActivate(network.id.clone()));
                     }

@@ -408,6 +408,15 @@ pub struct Status {
     pub pointer_scale_milli: u16,
     #[serde(default)]
     pub focus_lock: bool,
+    /// User-visible local device name, when resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_name: Option<String>,
+    /// Peer display name confirmed by the signed pairing transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_peer_name: Option<String>,
+    /// Peer TLS certificate fingerprint confirmed by pairing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_peer_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -682,6 +691,9 @@ mod tests {
                 edge_dwell_ms: 250,
                 pointer_scale_milli: 1500,
                 focus_lock: true,
+                local_name: None,
+                pairing_peer_name: None,
+                pairing_peer_fingerprint: None,
             }),
         );
         let json = serde_json::to_string(&reply).expect("encode");

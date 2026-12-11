@@ -95,7 +95,7 @@ impl AgentApp {
                         ui.label(
                             egui::RichText::new(i18n::format(
                                 Key::PairingNetworkName,
-                                &[("name", network)],
+                                &[("name", i18n::display_network_name(network))],
                             ))
                             .size(10.0)
                             .color(INK),
@@ -193,7 +193,7 @@ impl AgentApp {
                     i18n::format(
                         Key::PairingDiscovered,
                         &[
-                            ("name", peer.announcement.name.as_str()),
+                            ("name", i18n::display_device_name(&peer.announcement.name)),
                             ("address", address.as_str()),
                         ],
                     ),

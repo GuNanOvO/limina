@@ -125,7 +125,7 @@ pub(crate) fn network_switcher(
             .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(semibold(&network.name, 12.0));
+                    ui.label(semibold(i18n::display_network_name(&network.name), 12.0));
                     let count = network.members.len().to_string();
                     ui.label(muted(
                         i18n::format(Key::NetworkMembersInactive, &[("count", count.as_str())]),

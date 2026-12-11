@@ -18,6 +18,11 @@ pub const HEADER_LEN: usize = 8;
 /// Hard limit for a single frame body.
 pub const MAX_FRAME: usize = 60 * 1024;
 
+/// Stable storage sentinel for a device whose user-visible name is unknown.
+pub const UNNAMED_DEVICE_NAME: &str = "Unnamed device";
+/// Stable storage sentinel for a first-pairing network bubble.
+pub const NEW_NETWORK_NAME: &str = "New network";
+
 /// Stable identity of a peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PeerId(pub [u8; 16]);

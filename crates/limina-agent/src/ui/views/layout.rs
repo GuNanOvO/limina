@@ -120,7 +120,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     };
     ui.horizontal_wrapped(|ui| {
         ui.label(label(t(Key::LayoutActiveNetwork)));
-        ui.label(semibold(&network.name, 13.0));
+        ui.label(semibold(i18n::display_network_name(&network.name), 13.0));
         let count = topology.nodes().len().to_string();
         ui.label(muted(
             i18n::format(Key::CommonMembers, &[("count", count.as_str())]),
@@ -141,13 +141,13 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
         if AgentApp::secondary_button(ui, t(Key::CommonLeaveNetwork), 130.0).clicked() {
             model.confirm = Some(crate::model::ConfirmKind::LeaveNetwork {
                 id: network.id.clone(),
-                name: network.name.clone(),
+                name: i18n::display_network_name(&network.name).to_owned(),
             });
         }
         if AgentApp::secondary_button(ui, t(Key::CommonCloseNetworkEveryone), 210.0).clicked() {
             model.confirm = Some(crate::model::ConfirmKind::CloseNetwork {
                 id: network.id.clone(),
-                name: network.name.clone(),
+                name: i18n::display_network_name(&network.name).to_owned(),
             });
         }
     });
@@ -169,7 +169,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     nodes.sort_by_key(|node| {
         (
             local != Some(node.peer),
-            node.name.to_ascii_lowercase(),
+            i18n::display_device_name(&node.name).to_ascii_lowercase(),
             peer_hex(node.peer),
         )
     });
@@ -204,7 +204,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                     let name = if node.name.is_empty() {
                         t(Key::LayoutNodeFallback)
                     } else {
-                        node.name.as_str()
+                        i18n::display_device_name(&node.name)
                     };
                     ui.label(semibold(name, 15.0));
                     ui.label(muted(peer_short(Some(&peer_hex(node.peer))), 10.0));

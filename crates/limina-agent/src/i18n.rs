@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use limina_ipc::ReplyCode;
+use limina_proto::{NEW_NETWORK_NAME, UNNAMED_DEVICE_NAME};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
@@ -48,6 +49,24 @@ pub use generated::{Key, text};
 /// Look up a fixed interface string in the active language without allocating.
 pub fn t(key: Key) -> &'static str {
     text(lang(), key)
+}
+
+/// Storage sentinels stay stable for migration; the display layer localizes
+/// them so a Chinese UI never leaks the English storage string.
+pub fn display_device_name(name: &str) -> &str {
+    if name == UNNAMED_DEVICE_NAME {
+        t(Key::CommonUnnamedDevice)
+    } else {
+        name
+    }
+}
+
+pub fn display_network_name(name: &str) -> &str {
+    if name == NEW_NETWORK_NAME {
+        t(Key::CommonNewNetwork)
+    } else {
+        name
+    }
 }
 
 /// Render a template in the active language, replacing named placeholders.
@@ -253,6 +272,16 @@ mod tests {
                 .iter()
                 .any(|error| error.contains("placeholder mismatch for greeting.hello"))
         );
+    }
+
+    #[test]
+    fn storage_sentinels_are_localized_for_display() {
+        set_lang(Lang::Zh);
+        assert_eq!(display_device_name("Unnamed device"), "未命名设备");
+        assert_eq!(display_network_name("New network"), "新建网络");
+        set_lang(Lang::En);
+        assert_eq!(display_device_name("Studio"), "Studio");
+        assert_eq!(display_network_name("Home"), "Home");
     }
 
     #[test]

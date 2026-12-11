@@ -1094,6 +1094,9 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         edge_dwell_ms: settings.edge_dwell_ms,
         pointer_scale_milli: (settings.pointer_scale * 1000.0).round() as u16,
         focus_lock: settings.focus_lock,
+        local_name: Some(name.clone()),
+        pairing_peer_name: None,
+        pairing_peer_fingerprint: None,
     }));
     let (events_tx, events_rx) = mpsc::channel::<Event>(CONTROL_CHANNEL);
     let (clipboard_tx, _) = broadcast::channel::<ClipboardMessage>(1024);
@@ -3487,15 +3490,22 @@ impl Runtime {
             .expect("network state mutex")
             .active()
             .map(ToOwned::to_owned);
-        let member = self
+        let stored_name = self
             .peer_store
             .lock()
             .expect("peer store mutex")
-            .contains_in(&network, peer);
-        if active.as_deref() != Some(network.as_str()) || !member {
+            .get_in(&network, peer)
+            .map(|record| record.name.clone());
+        let Some(stored_name) = stored_name else {
+            tracing::warn!(peer=%hex(&peer.0), %network, "ignoring stale connected event");
+            return;
+        };
+        if active.as_deref() != Some(network.as_str()) {
             tracing::warn!(peer=%hex(&peer.0), %network, "ignoring stale connected event");
             return;
         }
+        let peer_name =
+            limina_node::naming::trusted_peer_name(Some(&stored_name), Some(&peer_name));
         tracing::info!(peer=%hex(&peer.0), "mesh connected");
         self.connected.insert(peer);
         self.last_input.remove(&peer);
