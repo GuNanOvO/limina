@@ -52,8 +52,17 @@ pub(crate) struct CanvasDrag {
 #[derive(Clone, Debug)]
 pub(crate) struct CanvasUndo {
     topology: limina_proto::TopologyAnnounce,
+    network: String,
     revision: u64,
     nodes: Vec<[u8; 16]>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CanvasSeen {
+    network: String,
+    revision: u64,
+    nodes: Vec<[u8; 16]>,
+    topology: limina_proto::TopologyAnnounce,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -62,6 +71,7 @@ pub(crate) struct CanvasState {
     drag: Option<CanvasDrag>,
     pending: Option<CanvasPending>,
     undo: Option<CanvasUndo>,
+    seen: Option<CanvasSeen>,
 }
 
 #[derive(Clone, Debug)]
@@ -236,9 +246,76 @@ fn dashed_rect(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) 
     }
 }
 
+fn merge_undo_topology(
+    current: &limina_proto::TopologyAnnounce,
+    previous: &limina_proto::TopologyAnnounce,
+) -> limina_proto::TopologyAnnounce {
+    let current_peers: std::collections::HashSet<limina_proto::PeerId> =
+        current.nodes.iter().map(|node| node.peer).collect();
+    let previous_positions: std::collections::HashMap<limina_proto::PeerId, (i32, i32)> = previous
+        .nodes
+        .iter()
+        .map(|node| (node.peer, (node.x, node.y)))
+        .collect();
+    let mut nodes = current.nodes.clone();
+    for node in &mut nodes {
+        let (x, y) = previous_positions
+            .get(&node.peer)
+            .copied()
+            .unwrap_or((0, 0));
+        node.x = x;
+        node.y = y;
+    }
+    let edges = previous
+        .edges
+        .iter()
+        .filter(|edge| current_peers.contains(&edge.from) && current_peers.contains(&edge.to))
+        .cloned()
+        .collect();
+    limina_proto::TopologyAnnounce {
+        revision: current.revision.saturating_add(1),
+        author: current.author,
+        nodes,
+        edges,
+        aligned: previous.aligned,
+    }
+}
+
+fn observe_topology(
+    seen: &mut Option<CanvasSeen>,
+    undo: Option<CanvasUndo>,
+    network: &str,
+    topology: &limina_layout::Topology,
+) -> Option<CanvasUndo> {
+    let nodes: Vec<[u8; 16]> = topology.nodes().iter().map(|node| node.peer.0).collect();
+    let mut undo = undo.filter(|undo| {
+        undo.network == network && undo.revision == topology.revision() && undo.nodes == nodes
+    });
+    if let Some(previous) = seen.as_ref().filter(|seen| seen.network == network) {
+        if previous.revision != topology.revision() || previous.nodes != nodes {
+            undo = Some(CanvasUndo {
+                topology: merge_undo_topology(&topology.announcement(), &previous.topology),
+                network: network.to_owned(),
+                revision: topology.revision(),
+                nodes: nodes.clone(),
+            });
+        }
+    } else {
+        undo = None;
+    }
+    *seen = Some(CanvasSeen {
+        network: network.to_owned(),
+        revision: topology.revision(),
+        nodes,
+        topology: topology.announcement(),
+    });
+    undo
+}
+
 pub(crate) fn topology_canvas(
     ui: &mut egui::Ui,
     topology: &limina_layout::Topology,
+    network: &str,
     peer_outputs: &[limina_ipc::PeerOutputs],
     local: Option<limina_proto::PeerId>,
     actions: &UnboundedSender<Action>,
@@ -264,10 +341,8 @@ pub(crate) fn topology_canvas(
     let mut drag = state.drag.take();
     let mut pending = state.pending.take();
     let current_nodes: Vec<[u8; 16]> = nodes.iter().map(|node| node.peer.0).collect();
-    let mut undo_after = state
-        .undo
-        .clone()
-        .filter(|undo| undo.revision == topology.revision() && undo.nodes == current_nodes);
+    let mut seen = state.seen.take();
+    let mut undo_after = observe_topology(&mut seen, state.undo.take(), network, topology);
 
     if let Some(commit) = pending.as_ref() {
         if topology.revision() >= commit.revision || commit.since.elapsed() > Duration::from_secs(3)
@@ -486,7 +561,8 @@ pub(crate) fn topology_canvas(
             }
         };
         undo_after = Some(CanvasUndo {
-            topology: topology.announcement(),
+            topology: merge_undo_topology(&synced, &topology.announcement()),
+            network: network.to_owned(),
             revision: synced.revision,
             nodes: current_nodes.clone(),
         });
@@ -495,6 +571,12 @@ pub(crate) fn topology_canvas(
             .iter()
             .map(|edge| (edge.from, edge.side, edge.to))
             .collect();
+        seen = Some(CanvasSeen {
+            network: network.to_owned(),
+            revision: synced.revision,
+            nodes: current_nodes.clone(),
+            topology: synced.clone(),
+        });
         pending = Some(CanvasPending {
             revision: synced.revision,
             positions: positions.clone(),
@@ -760,6 +842,7 @@ pub(crate) fn topology_canvas(
                 drag,
                 pending,
                 undo: undo_after,
+                seen,
             },
         );
     });
@@ -873,6 +956,7 @@ mod canvas_drag_tests {
                         topology_canvas(
                             ui,
                             &topology,
+                            "test",
                             &peer_outputs,
                             Some(local),
                             &actions,
@@ -912,5 +996,36 @@ mod canvas_drag_tests {
             "rearranged cards did not derive an edge: {:?}",
             announce.edges
         );
+    }
+    #[test]
+    fn daemon_topology_changes_become_undoable() {
+        let local = limina_proto::PeerId([1; 16]);
+        let other = limina_proto::PeerId([2; 16]);
+        let third = limina_proto::PeerId([3; 16]);
+        let mut first = limina_layout::Topology::empty(local, "local");
+        first.upsert_node(other, "other").expect("other");
+        let mut seen = None;
+        assert!(observe_topology(&mut seen, None, "home", &first).is_none());
+
+        let before = first.announcement();
+        let mut placed = first.clone();
+        placed.upsert_node(third, "third").expect("third");
+        placed
+            .set_edge(local, local, limina_proto::Side::Right, third)
+            .expect("placement edge");
+        let undo = observe_topology(&mut seen, None, "home", &placed).expect("undo");
+        assert_eq!(undo.network, "home");
+        assert_eq!(undo.revision, placed.revision());
+        assert_eq!(undo.topology.nodes.len(), placed.nodes().len());
+        assert!(
+            undo.topology
+                .nodes
+                .iter()
+                .any(|node| node.peer == third && node.x == 0 && node.y == 0)
+        );
+        assert!(undo.topology.edges.is_empty());
+        assert_eq!(before.nodes.len(), 2);
+        assert_eq!(placed.edges().len(), 2);
+        assert!(observe_topology(&mut seen, Some(undo), "office", &placed).is_none());
     }
 }

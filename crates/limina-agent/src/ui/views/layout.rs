@@ -160,6 +160,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     topology_canvas(
         ui,
         &topology,
+        &network.id,
         &model.status.peer_outputs,
         local,
         actions,
