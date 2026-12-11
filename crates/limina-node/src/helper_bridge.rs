@@ -10,6 +10,12 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::runtime::Event;
 
+/// Keep the physical grab briefly after focus returns locally. Rapid
+/// back-and-forth crossings otherwise pay a pause/resume handshake (and may
+/// drain a long queued evdev backlog) before the next handoff can forward
+/// input, which appears as a delayed cursor jump on the target.
+const CAPTURE_RELEASE_GRACE: Duration = Duration::from_millis(500);
+
 pub(crate) enum HelperCommand {
     Apply(InputBatch),
     ApplyNow(InputBatch),
@@ -169,6 +175,7 @@ pub(crate) async fn helper_loop(
         let mut regrab = tokio::time::interval(Duration::from_secs(5));
         regrab.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pending_apply: Vec<InputEvent> = Vec::new();
+        let mut release_deadline: Option<tokio::time::Instant> = None;
         loop {
             // Warp and critical control commands outrank both the apply
             // batch queue and local capture. The bounded apply channel only
@@ -260,6 +267,13 @@ pub(crate) async fn helper_loop(
                                 }
                                 HelperCommand::GrabLocal => {
                                     capture_requested = true;
+                                    release_deadline = None;
+                                    if captured {
+                                        // A quick return crossing landed in the
+                                        // release grace period; the device grab
+                                        // is still live.
+                                        continue;
+                                    }
                                     match helper.grab().await {
                                         Ok(()) => {
                                             captured = true;
@@ -288,12 +302,15 @@ pub(crate) async fn helper_loop(
                                 }
                                 HelperCommand::ReleaseLocal => {
                                     capture_requested = false;
-                                    captured = false;
-                                    if let Some(rx) = events.as_mut() {
-                                        while rx.try_recv().is_ok() {}
-                                    }
-                                    if helper.release().await.is_err() {
-                                        break;
+                                    if captured {
+                                        release_deadline = Some(
+                                            tokio::time::Instant::now() + CAPTURE_RELEASE_GRACE,
+                                        );
+                                    } else {
+                                        release_deadline = None;
+                                        if let Some(rx) = events.as_mut() {
+                                            while rx.try_recv().is_ok() {}
+                                        }
                                     }
                                 }
                                 HelperCommand::ReleaseLocalAck(ack) => {
@@ -357,11 +374,18 @@ pub(crate) async fn helper_loop(
                         HelperCommand::ReleaseAll => helper.release_all().await.is_ok(),
                         HelperCommand::ReleaseLocal => {
                             capture_requested = false;
-                            captured = false;
-                            if let Some(rx) = events.as_mut() {
-                                while rx.try_recv().is_ok() {}
+                            if captured {
+                                release_deadline = Some(
+                                    tokio::time::Instant::now() + CAPTURE_RELEASE_GRACE,
+                                );
+                                true
+                            } else {
+                                release_deadline = None;
+                                if let Some(rx) = events.as_mut() {
+                                    while rx.try_recv().is_ok() {}
+                                }
+                                helper.release().await.is_ok()
                             }
-                            helper.release().await.is_ok()
                         }
                         HelperCommand::ReleaseLocalAck(ack) => {
                             capture_requested = false;
@@ -383,6 +407,10 @@ pub(crate) async fn helper_loop(
                         }
                         HelperCommand::GrabLocal => {
                             capture_requested = true;
+                            release_deadline = None;
+                            if captured {
+                                true
+                            } else {
                             match helper.grab().await {
                                 Ok(()) => {
                                     captured = true;
@@ -403,6 +431,7 @@ pub(crate) async fn helper_loop(
                                     true
                                 }
                                 Err(_) => false,
+                            }
                             }
                         }
                         HelperCommand::Shutdown => {
@@ -456,6 +485,21 @@ pub(crate) async fn helper_loop(
                             }
                         }
                         None => break,
+                    }
+                }
+                _ = async {
+                    match release_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                }, if release_deadline.is_some() => {
+                    release_deadline = None;
+                    captured = false;
+                    if let Some(rx) = events.as_mut() {
+                        while rx.try_recv().is_ok() {}
+                    }
+                    if helper.release().await.is_err() {
+                        break;
                     }
                 }
                 _ = health.tick() => {
