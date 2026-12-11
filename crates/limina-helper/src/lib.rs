@@ -41,7 +41,9 @@ pub enum WireMessage {
     Events {
         events: Vec<InputEvent>,
     },
-    LocalActivity,
+    LocalActivity {
+        key: bool,
+    },
     MonitorLost,
     /// A deferred grab finished. Sent without a request so a slow capture
     /// prewarm can never hold up release or warp commands.
@@ -63,7 +65,7 @@ pub struct HelperClient {
     writer: tokio::net::unix::OwnedWriteHalf,
     replies: mpsc::Receiver<WireMessage>,
     events: Option<mpsc::Receiver<InputEvent>>,
-    activity: Option<mpsc::Receiver<()>>,
+    activity: Option<mpsc::Receiver<bool>>,
     lost: Option<mpsc::Receiver<()>>,
     captures: Option<mpsc::Receiver<CaptureUpdate>>,
     reader: JoinHandle<()>,
@@ -75,7 +77,7 @@ impl HelperClient {
         let (read, write) = stream.into_split();
         let (reply_tx, replies) = mpsc::channel(64);
         let (event_tx, events) = mpsc::channel(1024);
-        let (activity_tx, activity) = mpsc::channel(16);
+        let (activity_tx, activity) = mpsc::channel::<bool>(16);
         let (lost_tx, lost) = mpsc::channel(4);
         let (capture_tx, captures) = mpsc::channel(4);
         let reader = tokio::spawn(async move {
@@ -102,8 +104,8 @@ impl HelperClient {
                                 let _ = event_tx.try_send(event);
                             }
                         }
-                        Ok(WireMessage::LocalActivity) => {
-                            let _ = activity_tx.try_send(());
+                        Ok(WireMessage::LocalActivity { key }) => {
+                            let _ = activity_tx.try_send(key);
                         }
                         Ok(WireMessage::MonitorLost) => {
                             let _ = lost_tx.try_send(());
@@ -161,7 +163,7 @@ impl HelperClient {
         self.request(Request::MonitorStop).await.map(|_| ())
     }
 
-    pub fn take_local_activity(&mut self) -> Option<mpsc::Receiver<()>> {
+    pub fn take_local_activity(&mut self) -> Option<mpsc::Receiver<bool>> {
         self.activity.take()
     }
 
@@ -227,7 +229,7 @@ impl HelperClient {
                 }
                 Ok(Some(WireMessage::Event { .. }))
                 | Ok(Some(WireMessage::Events { .. }))
-                | Ok(Some(WireMessage::LocalActivity))
+                | Ok(Some(WireMessage::LocalActivity { .. }))
                 | Ok(Some(WireMessage::MonitorLost))
                 | Ok(Some(WireMessage::Captured { .. })) => continue,
                 Ok(None) => return Err(io::Error::other("helper closed the connection")),

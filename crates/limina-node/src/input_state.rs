@@ -65,6 +65,7 @@ pub enum RejectReason {
     NotTarget,
     SessionUnavailable,
     InvalidInput,
+    LocalInput,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -697,6 +698,7 @@ mod tests {
             RejectReason::NotTarget,
             RejectReason::SessionUnavailable,
             RejectReason::InvalidInput,
+            RejectReason::LocalInput,
         ];
         for (index, reason) in reasons.iter().enumerate() {
             assert!(!reasons[..index].contains(reason));

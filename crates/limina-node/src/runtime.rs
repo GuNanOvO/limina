@@ -175,6 +175,9 @@ impl SleepLatch {
 
 pub(crate) enum Event {
     EdgePrepare,
+    LocalActivity {
+        key: bool,
+    },
     InputDevicesUnavailable,
     LogindState(LogindState),
     PrepareForSleep(bool),
@@ -1260,6 +1263,8 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         seat: args.seat.clone(),
         logind_lockdown: true,
         remote_lock_allowed: false,
+        conflict_cooldown_ms: settings.conflict_cooldown_ms,
+        conflict_pointer_preempts: settings.conflict_pointer_preempts,
         last_logind: None,
         sleep_latch: SleepLatch::default(),
         clipboard_enabled: args.clipboard,
@@ -1323,6 +1328,12 @@ fn apply_settings_patch(
     if let Some(remote_unlock) = patch.remote_unlock {
         settings.remote_unlock = remote_unlock;
     }
+    if let Some(cooldown) = patch.conflict_cooldown_ms {
+        settings.conflict_cooldown_ms = cooldown;
+    }
+    if let Some(pointer) = patch.conflict_pointer_preempts {
+        settings.conflict_pointer_preempts = pointer;
+    }
     settings.validate().map_err(|err| err.to_string())?;
     let mut rules = Vec::with_capacity(settings.blocked_shortcuts.len());
     for shortcut in &settings.blocked_shortcuts {
@@ -1380,6 +1391,8 @@ struct Runtime {
     /// True only for a confirmed locked target-user session with the local
     /// remote-unlock setting enabled. Local capture stays released.
     remote_lock_allowed: bool,
+    conflict_cooldown_ms: u64,
+    conflict_pointer_preempts: bool,
     last_logind: Option<LogindState>,
     sleep_latch: SleepLatch,
     clipboard_enabled: bool,
@@ -1959,6 +1972,7 @@ impl Runtime {
     async fn on_control_event(&mut self, event: Event) {
         match event {
             Event::EdgePrepare => self.on_edge_prepare().await,
+            Event::LocalActivity { key } => self.on_local_activity(key).await,
             Event::InputDevicesUnavailable => self.on_input_devices_unavailable(),
             Event::LogindState(state) => self.on_logind_state(state).await,
             Event::PrepareForSleep(sleeping) => self.on_prepare_for_sleep(sleeping).await,
@@ -2035,6 +2049,37 @@ impl Runtime {
             Event::Shutdown { reply } => self.on_shutdown(reply).await,
             Event::TakeFocus { reply } => self.on_take_focus(reply).await,
         }
+    }
+
+    async fn on_local_activity(&mut self, key: bool) {
+        if !key && !self.conflict_pointer_preempts {
+            return;
+        }
+        if self.input_lease.lease().is_none() {
+            return;
+        }
+        let Some(lease) = self
+            .input_lease
+            .revoke_for_local_input(Self::now_ms(), self.conflict_cooldown_ms)
+        else {
+            return;
+        };
+        self.shortcut_filter.reset();
+        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+        self.last_input_reject = None;
+        self.reject_input(
+            lease.source,
+            lease.epoch as u32,
+            0,
+            RejectReason::LocalInput,
+        )
+        .await;
+        tracing::info!(
+            source = %hex(&lease.source.0),
+            cooldown_ms = self.conflict_cooldown_ms,
+            pointer = !key,
+            "local input preempted the remote lease"
+        );
     }
 
     async fn on_edge_prepare(&mut self) {
@@ -2135,6 +2180,8 @@ impl Runtime {
             status.pointer_scale_milli = (settings.pointer_scale * 1000.0).round() as u16;
             status.focus_lock = settings.focus_lock;
         }
+        self.conflict_cooldown_ms = settings.conflict_cooldown_ms;
+        self.conflict_pointer_preempts = settings.conflict_pointer_preempts;
         self.remote_lock_allowed = self.last_logind.is_some_and(|state| {
             remote_lock_input_allowed(&state, self.target_uid, settings.remote_unlock)
         });
@@ -4769,6 +4816,8 @@ mod local_settings_tests {
             pointer_scale_milli: Some(1500),
             focus_lock: Some(true),
             remote_unlock: Some(true),
+            conflict_cooldown_ms: Some(2200),
+            conflict_pointer_preempts: Some(true),
         };
         let (settings, rules) =
             apply_settings_patch(LocalSettings::default(), &patch).expect("valid settings patch");
@@ -4776,6 +4825,8 @@ mod local_settings_tests {
         assert_eq!(settings.corner_deadzone_px, 24);
         assert_eq!(settings.edge_dwell_ms, 250);
         assert_eq!(settings.pointer_scale, 1.5);
+        assert_eq!(settings.conflict_cooldown_ms, 2200);
+        assert!(settings.conflict_pointer_preempts);
         assert!(settings.focus_lock);
         assert!(settings.remote_unlock);
         assert_eq!(rules.len(), 2);

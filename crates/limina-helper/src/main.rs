@@ -204,7 +204,7 @@ struct ClientState {
     grab_requested: bool,
     capture_events: Option<mpsc::Receiver<InputEvent>>,
     monitor: Option<LocalMonitor>,
-    local_activity: Option<mpsc::Receiver<()>>,
+    local_activity: Option<mpsc::Receiver<bool>>,
     monitor_requested: bool,
 }
 
@@ -641,13 +641,13 @@ async fn handle_monitor_tick(state: &mut ClientState, out: &mpsc::Sender<WireMes
 async fn handle_local_activity(
     state: &mut ClientState,
     out: &mpsc::Sender<WireMessage>,
-    activity: Option<()>,
+    activity: Option<bool>,
 ) -> bool {
     match activity {
-        Some(()) => {
+        Some(key) => {
             if tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                out.send(WireMessage::LocalActivity),
+                out.send(WireMessage::LocalActivity { key }),
             )
             .await
             .is_err()
@@ -783,7 +783,7 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
             activity = async {
                 match state.local_activity.as_mut() {
                     Some(activity) => activity.recv().await,
-                    None => std::future::pending::<Option<()>>().await,
+                    None => std::future::pending::<Option<bool>>().await,
                 }
             } => {
                 if !handle_local_activity(&mut state, &out_tx, activity).await {

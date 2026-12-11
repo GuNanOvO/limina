@@ -133,10 +133,14 @@ pub(crate) async fn helper_loop(
             }
         };
         let mut capture_updates = helper.take_capture_updates();
+        let mut local_activity = helper.take_local_activity();
         if let Err(err) = helper.warmup().await {
             tracing::warn!(%err, "helper warmup failed; retrying");
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
+        }
+        if let Err(err) = helper.monitor_local().await {
+            tracing::warn!(%err, "local activity monitor failed; continuing without preemption");
         }
         // Capture is opt-in: at boot/login the daemon and helper may be
         // running before any GUI exists. A reconnect must, however, restore a
@@ -491,6 +495,18 @@ pub(crate) async fn helper_loop(
                         }
                         None => break,
                     }
+                }
+                activity = async {
+                    match local_activity.as_mut() {
+                        Some(activity) => activity.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(key) = activity else {
+                        local_activity = None;
+                        continue;
+                    };
+                    let _ = node_events.send(Event::LocalActivity { key }).await;
                 }
                 update = async {
                     match capture_updates.as_mut() {

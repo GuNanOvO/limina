@@ -199,6 +199,8 @@ pub struct LocalSettings {
     /// Allow the current focus owner to inject input while this target user's
     /// session is locked. Local-only and off by default.
     pub remote_unlock: bool,
+    pub conflict_cooldown_ms: u64,
+    pub conflict_pointer_preempts: bool,
 }
 
 const SETTINGS_FILE: &str = "settings.toml";
@@ -218,6 +220,8 @@ impl Default for LocalSettings {
             pointer_scale: default_pointer_scale(),
             focus_lock: false,
             remote_unlock: false,
+            conflict_cooldown_ms: 1500,
+            conflict_pointer_preempts: false,
         }
     }
 }
@@ -256,6 +260,11 @@ impl LocalSettings {
         if self.edge_dwell_ms > 5000 {
             return Err(ConfigError::InvalidSettings(
                 "edge_dwell_ms must be <= 5000".to_owned(),
+            ));
+        }
+        if self.conflict_cooldown_ms > 10_000 {
+            return Err(ConfigError::InvalidSettings(
+                "conflict_cooldown_ms must be <= 10000".to_owned(),
             ));
         }
         if self.blocked_shortcuts.len() > MAX_BLOCKED_SHORTCUTS {
@@ -1247,7 +1256,10 @@ mod tests {
 
     #[test]
     fn local_settings_remote_unlock_defaults_off() {
-        assert!(!LocalSettings::default().remote_unlock);
+        let defaults = LocalSettings::default();
+        assert!(!defaults.remote_unlock);
+        assert_eq!(defaults.conflict_cooldown_ms, 1500);
+        assert!(!defaults.conflict_pointer_preempts);
     }
 
     #[test]
@@ -1261,6 +1273,8 @@ mod tests {
             pointer_scale: 1.5,
             focus_lock: true,
             remote_unlock: true,
+            conflict_cooldown_ms: 1500,
+            conflict_pointer_preempts: false,
         };
         settings.save(&path).expect("save settings");
         assert_eq!(LocalSettings::load(&path).expect("load settings"), settings);

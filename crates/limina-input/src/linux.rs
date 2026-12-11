@@ -131,12 +131,12 @@ impl Drop for GrabbedDevice {
 /// compositor keeps receiving local input.
 pub struct LocalMonitor {
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    activity: Option<tokio::sync::mpsc::Receiver<()>>,
+    activity: Option<tokio::sync::mpsc::Receiver<bool>>,
 }
 
 impl LocalMonitor {
     pub async fn start(infos: &[DeviceInfo]) -> io::Result<Self> {
-        let (activity, receiver) = tokio::sync::mpsc::channel(8);
+        let (activity, receiver) = tokio::sync::mpsc::channel::<bool>(8);
         let mut streams = Vec::with_capacity(infos.len());
         for info in infos {
             let device = Device::open(&info.path)?;
@@ -152,12 +152,14 @@ impl LocalMonitor {
                 let mut stream = stream;
                 while let Ok(event) = stream.next_event().await {
                     let wire = to_wire(&event);
-                    if !matches!(wire.kind, EV_KEY | EV_REL) {
-                        continue;
-                    }
+                    let key = match wire.kind {
+                        EV_KEY => true,
+                        EV_REL => false,
+                        _ => continue,
+                    };
                     let tx = sender.lock().await.clone();
                     let Some(tx) = tx else { break };
-                    if tx.send(()).await.is_err() {
+                    if tx.send(key).await.is_err() {
                         break;
                     }
                 }
@@ -175,7 +177,7 @@ impl LocalMonitor {
         })
     }
 
-    pub fn take_activity(&mut self) -> Option<tokio::sync::mpsc::Receiver<()>> {
+    pub fn take_activity(&mut self) -> Option<tokio::sync::mpsc::Receiver<bool>> {
         self.activity.take()
     }
 

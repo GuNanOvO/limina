@@ -80,6 +80,22 @@ impl RuntimeNode {
         true
     }
 
+    fn preempt_local(
+        &mut self,
+        key: bool,
+        pointer_preempts: bool,
+        now: u64,
+        cooldown_ms: u64,
+    ) -> Option<PeerId> {
+        if !key && !pointer_preempts {
+            return None;
+        }
+        let lease = self.lease.lease()?;
+        self.lease.revoke_for_local_input(now, cooldown_ms)?;
+        self.captured = false;
+        Some(lease.source)
+    }
+
     fn suspend(&mut self) -> bool {
         if self.capture == CaptureIntent::Off && !self.captured {
             return false;
@@ -163,4 +179,33 @@ fn suspended_target_keeps_lease_return() {
     assert!(target.suspend());
     assert!(target.accept_input(A, 101, false));
     assert_eq!(target.edge(101), Ok(()));
+}
+
+#[test]
+fn local_key_preempts_with_capture_off_and_on() {
+    for capture in [CaptureIntent::Off, CaptureIntent::On] {
+        let mut target = RuntimeNode::new(B);
+        target.capture = capture;
+        target.receive_focus(A, 5, 100);
+        assert_eq!(target.preempt_local(true, false, 101, 50), Some(A));
+        assert!(!target.accept_input(A, 101, false));
+        assert_eq!(target.preempt_local(true, false, 101, 50), None);
+    }
+}
+
+#[test]
+fn pointer_activity_does_not_preempt_by_default() {
+    let mut target = RuntimeNode::new(B);
+    target.receive_focus(A, 6, 100);
+    assert_eq!(target.preempt_local(false, false, 101, 50), None);
+    assert!(target.accept_input(A, 101, false));
+}
+
+#[test]
+fn cooldown_blocks_then_allows_a_new_lease() {
+    let mut target = RuntimeNode::new(B);
+    target.receive_focus(A, 7, 100);
+    assert_eq!(target.preempt_local(true, false, 101, 50), Some(A));
+    assert!(target.lease.try_acquire(B, A, 8, 120, TTL_MS).is_err());
+    assert!(target.lease.try_acquire(B, A, 8, 151, TTL_MS).is_ok());
 }
