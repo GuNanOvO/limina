@@ -178,6 +178,9 @@ function onCursorChanged() {
         // Re-arm only after the pointer has left the edge zone. Without this,
         // a target pinned at the outer pixel emits Edge on every tiny cursor
         // update and the two nodes can ping-pong forever.
+        if (!edgeArmed || edgePending) {
+            callDBus(SERVICE, PATH, INTERFACE, "Leave");
+        }
         edgeArmed = true;
         lastEdgeSide = "";
         return;

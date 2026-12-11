@@ -407,6 +407,20 @@ pub(crate) async fn handle_control(
                     })
                 }
             }
+            Command::UpdateSettings { patch } => {
+                let (tx, rx) = oneshot::channel();
+                if events
+                    .send(Event::UpdateSettings { patch, reply: tx })
+                    .await
+                    .is_err()
+                {
+                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                } else {
+                    rx.await.unwrap_or_else(|_| {
+                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                    })
+                }
+            }
             Command::Reconnect => {
                 let (tx, rx) = oneshot::channel();
                 if events.send(Event::Reconnect { reply: tx }).await.is_err() {
@@ -494,6 +508,10 @@ pub(crate) async fn handle_control(
             Command::EdgePrepare => {
                 let _ = events.send(Event::EdgePrepare).await;
                 Reply::ok("edge approach acknowledged", None)
+            }
+            Command::EdgeCancel => {
+                let _ = events.send(Event::EdgeCancel).await;
+                Reply::ok("edge cancel acknowledged", None)
             }
             command @ Command::Edge { .. } => {
                 let (side, along) = match (command.side(), command.along()) {

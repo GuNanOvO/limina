@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use limina_ipc::{Command, PairingInfo, Reply, Status};
+use limina_ipc::{Command, PairingInfo, Reply, SettingsPatch, Status};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -35,6 +35,53 @@ pub struct Model {
     pub link_error: Option<String>,
     pub confirm: Option<ConfirmKind>,
     pub auto_resume_pending: bool,
+    pub receiver: ReceiverSettings,
+}
+
+/// Editable copy of the receiver-local preferences shown in Settings.
+/// The daemon's status is authoritative, but the periodic refresh must not
+/// overwrite a value while it is being edited, so the view works on this
+/// buffer and the worker re-syncs it after updates settle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiverSettings {
+    pub blocked_shortcuts: String,
+    pub corner_deadzone_px: u16,
+    pub edge_dwell_ms: u64,
+    pub pointer_scale_milli: u16,
+    pub focus_lock: bool,
+}
+
+impl Default for ReceiverSettings {
+    fn default() -> Self {
+        Self {
+            blocked_shortcuts: String::new(),
+            corner_deadzone_px: 0,
+            edge_dwell_ms: 0,
+            pointer_scale_milli: 1000,
+            focus_lock: false,
+        }
+    }
+}
+
+impl ReceiverSettings {
+    fn from_status(status: &Status) -> Self {
+        Self {
+            blocked_shortcuts: status.blocked_shortcuts.join(", "),
+            corner_deadzone_px: status.corner_deadzone_px,
+            edge_dwell_ms: status.edge_dwell_ms,
+            pointer_scale_milli: status.pointer_scale_milli,
+            focus_lock: status.focus_lock,
+        }
+    }
+}
+
+/// Split the comma-separated shortcuts field into the names the daemon expects.
+pub fn parse_shortcuts(text: &str) -> Vec<String> {
+    text.split(&[',', ';', '，', '、'][..])
+        .map(str::trim)
+        .filter(|shortcut| !shortcut.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +109,7 @@ impl Default for Model {
             link_error: None,
             confirm: None,
             auto_resume_pending: false,
+            receiver: ReceiverSettings::default(),
         }
     }
 }
@@ -96,6 +144,8 @@ pub enum Action {
     StartPairing,
     ShowLayout,
     ShowSettings,
+    SetFocusLock(bool),
+    UpdateSettings(SettingsPatch),
     SetTopology(limina_proto::TopologyAnnounce),
     NetworkCreate,
     NetworkActivate(String),
@@ -212,6 +262,10 @@ async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
         Ok(reply) => {
             if let Ok(mut model) = model.lock() {
                 if let Some(status) = reply.status {
+                    let was_offline = model.status.role.is_empty();
+                    if model.view != View::Settings || was_offline {
+                        model.receiver = ReceiverSettings::from_status(&status);
+                    }
                     model.status = status;
                 }
                 model.link_error = None;
@@ -295,6 +349,22 @@ async fn cancel(socket: &Path, model: &Arc<Mutex<Model>>) {
         if let Ok(mut model) = model.lock() {
             model.pairing = None;
             model.notice = Some(t(Key::NoticePairingCancelled).to_owned());
+        }
+    }
+}
+
+async fn update_settings(socket: &Path, model: &Arc<Mutex<Model>>, patch: SettingsPatch) {
+    let result = control(socket, &Command::UpdateSettings { patch }).await;
+    let ok = matches!(&result, Ok(reply) if reply.ok);
+    match result {
+        Ok(reply) if reply.ok => apply_reply(model, reply),
+        Ok(reply) => set_error(model, reply_error_text(&reply)),
+        Err(err) => set_error(model, err),
+    }
+    refresh(socket, model).await;
+    if ok {
+        if let Ok(mut model) = model.lock() {
+            model.receiver = ReceiverSettings::from_status(&model.status);
         }
     }
 }
@@ -509,12 +579,29 @@ pub async fn worker(
                     }
                     Action::StartPairing => start_pairing(&socket, &model).await,
                     Action::ShowSettings => {
+                        refresh(&socket, &model).await;
                         if let Ok(mut model) = model.lock() {
                             model.visible = true;
                             model.view = View::Settings;
                             model.error = None;
+                            if !model.status.role.is_empty() {
+                                model.receiver = ReceiverSettings::from_status(&model.status);
+                            }
                         }
-                        refresh(&socket, &model).await;
+                    }
+                    Action::SetFocusLock(enabled) => {
+                        update_settings(
+                            &socket,
+                            &model,
+                            SettingsPatch {
+                                focus_lock: Some(enabled),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                    }
+                    Action::UpdateSettings(patch) => {
+                        update_settings(&socket, &model, patch).await;
                     }
                     Action::ShowLayout => {
                         refresh(&socket, &model).await;

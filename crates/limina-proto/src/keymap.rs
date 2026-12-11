@@ -949,6 +949,142 @@ pub fn modifier_name(code: u16, convention: ModifierConvention) -> Option<&'stat
     })
 }
 
+/// Resolve a human-readable key name to an `evdev` key code.
+/// This is intentionally a small configuration vocabulary, not a layout
+/// engine: names are US-keyboard physical keys and common media/power keys.
+pub fn evdev_from_name(name: &str) -> Option<u16> {
+    let name = name.trim().to_ascii_lowercase();
+    let code = match name.as_str() {
+        "esc" | "escape" => 1,
+        "1" => 2,
+        "2" => 3,
+        "3" => 4,
+        "4" => 5,
+        "5" => 6,
+        "6" => 7,
+        "7" => 8,
+        "8" => 9,
+        "9" => 10,
+        "0" => 11,
+        "minus" => 12,
+        "equal" => 13,
+        "backspace" => 14,
+        "tab" => 15,
+        "q" => 16,
+        "w" => 17,
+        "e" => 18,
+        "r" => 19,
+        "t" => 20,
+        "y" => 21,
+        "u" => 22,
+        "i" => 23,
+        "o" => 24,
+        "p" => 25,
+        "leftbrace" | "[" => 26,
+        "rightbrace" | "]" => 27,
+        "enter" | "return" => 28,
+        "leftctrl" | "leftcontrol" => 29,
+        "a" => 30,
+        "s" => 31,
+        "d" => 32,
+        "f" => 33,
+        "g" => 34,
+        "h" => 35,
+        "j" => 36,
+        "k" => 37,
+        "l" => 38,
+        "semicolon" | ";" => 39,
+        "apostrophe" | "\'" => 40,
+        "grave" | "`" => 41,
+        "leftshift" => 42,
+        "backslash" | "\\" => 43,
+        "z" => 44,
+        "x" => 45,
+        "c" => 46,
+        "v" => 47,
+        "b" => 48,
+        "n" => 49,
+        "m" => 50,
+        "comma" | "," => 51,
+        "period" | "dot" | "." => 52,
+        "slash" | "/" => 53,
+        "rightshift" => 54,
+        "kpasterisk" => 55,
+        "leftalt" => 56,
+        "space" => 57,
+        "capslock" => 58,
+        "f1" => 59,
+        "f2" => 60,
+        "f3" => 61,
+        "f4" => 62,
+        "f5" => 63,
+        "f6" => 64,
+        "f7" => 65,
+        "f8" => 66,
+        "f9" => 67,
+        "f10" => 68,
+        "numlock" => 69,
+        "scrolllock" => 70,
+        "kp7" => 71,
+        "kp8" => 72,
+        "kp9" => 73,
+        "kpminus" => 74,
+        "kp4" => 75,
+        "kp5" => 76,
+        "kp6" => 77,
+        "kpplus" => 78,
+        "kp1" => 79,
+        "kp2" => 80,
+        "kp3" => 81,
+        "kp0" => 82,
+        "kpdot" => 83,
+        "f11" => 87,
+        "f12" => 88,
+        "kpenter" => 96,
+        "rightctrl" | "rightcontrol" => 97,
+        "kpslash" => 98,
+        "printscreen" | "print" | "sysrq" => 99,
+        "rightalt" => 100,
+        "home" => 102,
+        "up" => 103,
+        "pageup" | "pgup" => 104,
+        "left" => 105,
+        "right" => 106,
+        "end" => 107,
+        "down" => 108,
+        "pagedown" | "pgdn" => 109,
+        "insert" | "ins" => 110,
+        "delete" | "del" => 111,
+        "mute" => 113,
+        "volumedown" => 114,
+        "volumeup" => 115,
+        "power" => 116,
+        "kpequal" => 117,
+        "pause" => 119,
+        "leftmeta" | "leftsuper" | "super" | "win" | "command" => 125,
+        "rightmeta" | "rightsuper" => 126,
+        "menu" => 139,
+        "nextsong" | "nexttrack" => 163,
+        "playpause" => 164,
+        "prevsong" | "previoustrack" => 165,
+        "stopcd" => 166,
+        "f13" => 183,
+        "f14" => 184,
+        "f15" => 185,
+        "f16" => 186,
+        "f17" => 187,
+        "f18" => 188,
+        "f19" => 189,
+        "f20" => 190,
+        "f21" => 191,
+        "f22" => 192,
+        "f23" => 193,
+        "f24" => 194,
+        _ => return None,
+    };
+    Some(code)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1221,6 +1357,17 @@ mod tests {
             Some("Super")
         );
         assert_eq!(modifier_name(KEY_A, ModifierConvention::Pc), None);
+    }
+
+    #[test]
+    fn configuration_names_resolve_common_keys_and_aliases() {
+        assert_eq!(evdev_from_name("Power"), Some(116));
+        assert_eq!(evdev_from_name("printscreen"), Some(99));
+        assert_eq!(evdev_from_name("DEL"), Some(111));
+        assert_eq!(evdev_from_name("PageUp"), Some(104));
+        assert_eq!(evdev_from_name("super"), Some(125));
+        assert_eq!(evdev_from_name("F24"), Some(194));
+        assert_eq!(evdev_from_name("not-a-key"), None);
     }
 
     #[test]

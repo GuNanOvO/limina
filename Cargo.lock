@@ -1852,6 +1852,7 @@ dependencies = [
  "limina-config",
  "limina-discovery",
  "limina-helper",
+ "limina-input",
  "limina-ipc",
  "limina-layout",
  "limina-mesh",

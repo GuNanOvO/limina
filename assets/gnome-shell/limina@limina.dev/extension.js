@@ -36,6 +36,7 @@ const INTERFACE_XML = `
       <arg name="width" type="i"/>
       <arg name="height" type="i"/>
     </signal>
+    <signal name="EdgeLeave"/>
     <method name="SetCursorHidden">
       <arg name="hidden" type="b" direction="in"/>
     </method>
@@ -162,7 +163,12 @@ export default class LiminaEdgeBridgeExtension extends Extension {
         const hitId = barrier.connect(
             'hit', () => this._onBarrierHit(segment, barrier));
         const leftId = barrier.connect(
-            'left', () => this._clearLatch(barrier));
+            'left', () => {
+                const wasLatched = this._latched.has(barrier);
+                this._clearLatch(barrier);
+                if (wasLatched)
+                    this._emitEdgeLeave();
+            });
         this._barrierSignals.push(
             {object: barrier, id: hitId},
             {object: barrier, id: leftId});
@@ -259,6 +265,8 @@ export default class LiminaEdgeBridgeExtension extends Extension {
             }
         }
         this._latchTimeouts.clear();
+        if (this._latched.size > 0)
+            this._emitEdgeLeave();
         this._latched.clear();
 
         for (const barrier of this._barriers) {
@@ -326,6 +334,16 @@ export default class LiminaEdgeBridgeExtension extends Extension {
                 'Outputs', new GLib.Variant('(s)', [json]));
         } catch (error) {
             logError(error, 'Limina: cannot emit Outputs');
+        }
+    }
+
+    _emitEdgeLeave() {
+        if (!this._dbus)
+            return;
+        try {
+            this._dbus.emit_signal('EdgeLeave', new GLib.Variant('()', []));
+        } catch (error) {
+            logError(error, 'Limina: cannot emit EdgeLeave');
         }
     }
 

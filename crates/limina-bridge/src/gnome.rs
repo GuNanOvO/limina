@@ -56,6 +56,9 @@ trait GnomeShellBridge {
         width: i32,
         height: i32,
     ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn edge_leave(&self) -> zbus::Result<()>;
 }
 
 /// One output rectangle as reported by the extension.
@@ -575,6 +578,17 @@ async fn connect_and_serve(socket: &Path, shutdown: &mut Shutdown) -> SessionEnd
         Ok(stream) => stream,
         Err(end) => return end,
     };
+    let mut edge_leaves = match connect_step(
+        shutdown,
+        SIGNAL_TIMEOUT,
+        "EdgeLeave subscription",
+        proxy.receive_edge_leave(),
+    )
+    .await
+    {
+        Ok(stream) => stream,
+        Err(end) => return end,
+    };
     let mut forwarding = Forwarding::new(socket);
     if let Err(end) =
         wait_for_service(&mut forwarding, &proxy, &mut outputs, &mut edges, shutdown).await
@@ -590,23 +604,26 @@ async fn connect_and_serve(socket: &Path, shutdown: &mut Shutdown) -> SessionEnd
         &proxy,
         &mut outputs,
         &mut edges,
+        &mut edge_leaves,
         shutdown,
         &mut forwarding,
     )
     .await
 }
 
-async fn serve<O, E>(
+async fn serve<O, E, L>(
     socket: &Path,
     proxy: &GnomeShellBridgeProxy<'_>,
     outputs: &mut O,
     edges: &mut E,
+    edge_leaves: &mut L,
     shutdown: &mut Shutdown,
     forwarding: &mut Forwarding,
 ) -> SessionEnd
 where
     O: Stream<Item = Outputs> + Unpin,
     E: Stream<Item = Edge> + Unpin,
+    L: Stream<Item = EdgeLeave> + Unpin,
 {
     let mut status = StatusPoller::new(socket);
     let mut ticker = tokio::time::interval(STATUS_POLL);
@@ -646,6 +663,15 @@ where
                     None => {
                         restore_cursor(proxy, &mut cursor, &mut cursor_log).await;
                         return SessionEnd::unavailable(true, "Edge signal stream ended");
+                    }
+                }
+            }
+            signal = edge_leaves.next() => {
+                match signal {
+                    Some(_) => forwarding.cancel().await,
+                    None => {
+                        restore_cursor(proxy, &mut cursor, &mut cursor_log).await;
+                        return SessionEnd::unavailable(true, "EdgeLeave signal stream ended");
                     }
                 }
             }
@@ -705,6 +731,15 @@ impl Forwarding {
                     format_args!("ignoring invalid GNOME Outputs signal: {err}"),
                 );
             }
+        }
+    }
+
+    async fn cancel(&mut self) {
+        if !self.forwarder.send(json!({ "cmd": "edge_cancel" })).await {
+            log_rate_limited(
+                &mut self.forward_log,
+                format_args!("could not cancel GNOME edge dwell"),
+            );
         }
     }
 

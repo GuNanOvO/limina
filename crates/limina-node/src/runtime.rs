@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use limina_config::{Identity, NetworkStore, Paths, PeerRecord, PeerStore};
-use limina_ipc::{NetworkView, PeerOutputs, PeerView, Reply, ReplyCode, Status};
+use limina_config::{Identity, LocalSettings, NetworkStore, Paths, PeerRecord, PeerStore};
+use limina_input::pointer::PointerScaler;
+use limina_input::shortcuts::{Shortcut, ShortcutFilter, parse_shortcut};
+use limina_ipc::{NetworkView, PeerOutputs, PeerView, Reply, ReplyCode, SettingsPatch, Status};
 use limina_layout::Layout;
 use limina_mesh::{MemberInfo, MeshEvent, MeshHandle, MeshMessage, start as start_mesh};
 use limina_node::escape::RightShiftEscape;
@@ -220,6 +222,14 @@ pub(crate) enum Event {
     Shutdown {
         reply: oneshot::Sender<Reply>,
     },
+    UpdateSettings {
+        patch: SettingsPatch,
+        reply: oneshot::Sender<Reply>,
+    },
+    EdgeDwell {
+        token: u64,
+    },
+    EdgeCancel,
 }
 
 pub(crate) fn peer_views(store: &PeerStore, connected: &HashSet<PeerId>) -> Vec<PeerView> {
@@ -959,6 +969,30 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&paths.config_dir)?;
     let _ = fs::set_permissions(&paths.config_dir, fs::Permissions::from_mode(0o700));
     fs::create_dir_all(&paths.runtime_dir)?;
+    let settings_path = paths.settings_path();
+    let mut settings = match LocalSettings::load(&settings_path) {
+        Ok(settings) => settings,
+        Err(err) => {
+            tracing::warn!(%err, "local settings invalid; using defaults");
+            LocalSettings::default()
+        }
+    };
+    let mut shortcut_rules = Vec::with_capacity(settings.blocked_shortcuts.len());
+    let mut effective_shortcuts = Vec::with_capacity(settings.blocked_shortcuts.len());
+    for shortcut in &settings.blocked_shortcuts {
+        match parse_shortcut(shortcut) {
+            Ok(rule) => {
+                shortcut_rules.push(rule);
+                effective_shortcuts.push(shortcut.clone());
+            }
+            Err(err) => tracing::warn!(%err, "ignoring invalid blocked shortcut"),
+        }
+    }
+    settings.blocked_shortcuts = effective_shortcuts;
+    let mut pointer_scaler = PointerScaler::default();
+    if !pointer_scaler.set_scale(settings.pointer_scale) {
+        tracing::warn!("invalid pointer_scale in local settings; using 1.0");
+    }
     let identity = Arc::new(Identity::load_or_create(&paths.config_dir)?);
     let store = Arc::new(Mutex::new(PeerStore::load(paths.peers_path())?));
     let layout_path = paths.layout_path();
@@ -1020,6 +1054,11 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         pairing: None,
         pairing_error: None,
         pairing_result: None,
+        blocked_shortcuts: settings.blocked_shortcuts.clone(),
+        corner_deadzone_px: settings.corner_deadzone_px,
+        edge_dwell_ms: settings.edge_dwell_ms,
+        pointer_scale_milli: (settings.pointer_scale * 1000.0).round() as u16,
+        focus_lock: settings.focus_lock,
     }));
     let (events_tx, events_rx) = mpsc::channel::<Event>(CONTROL_CHANNEL);
     let (clipboard_tx, _) = broadcast::channel::<ClipboardMessage>(1024);
@@ -1198,8 +1237,63 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         clipboard_dedupe: ClipboardDedupe::default(),
         clipboard_active: HashMap::new(),
         shutdown_requested: false,
+        settings_path,
+        settings,
+        shortcut_filter: ShortcutFilter::new(shortcut_rules),
+        pointer_scaler,
+        events_tx: events_tx.clone(),
+        pending_edge: None,
+        edge_token: 0,
     };
     runtime.run_loop().await
+}
+
+fn in_corner_deadzone(along: u16, extent: i32, deadzone_px: u16) -> bool {
+    if deadzone_px == 0 || extent <= 0 {
+        return false;
+    }
+    let threshold = ((u32::from(deadzone_px) * 1000).div_ceil(extent as u32)).min(500) as u16;
+    along < threshold || along > 1000u16.saturating_sub(threshold)
+}
+
+fn apply_settings_patch(
+    mut settings: LocalSettings,
+    patch: &SettingsPatch,
+) -> Result<(LocalSettings, Vec<Shortcut>), String> {
+    if let Some(shortcuts) = &patch.blocked_shortcuts {
+        let mut normalized = Vec::with_capacity(shortcuts.len());
+        for shortcut in shortcuts {
+            let shortcut = shortcut.trim();
+            if shortcut.is_empty() {
+                return Err("blocked shortcut must not be empty".to_owned());
+            }
+            if !normalized.iter().any(|existing| existing == shortcut) {
+                normalized.push(shortcut.to_owned());
+            }
+        }
+        settings.blocked_shortcuts = normalized;
+    }
+    if let Some(deadzone) = patch.corner_deadzone_px {
+        settings.corner_deadzone_px = deadzone;
+    }
+    if let Some(dwell) = patch.edge_dwell_ms {
+        settings.edge_dwell_ms = dwell;
+    }
+    if let Some(milli) = patch.pointer_scale_milli {
+        if milli == 0 {
+            return Err("pointer scale must be positive".to_owned());
+        }
+        settings.pointer_scale = f64::from(milli) / 1000.0;
+    }
+    if let Some(lock) = patch.focus_lock {
+        settings.focus_lock = lock;
+    }
+    settings.validate().map_err(|err| err.to_string())?;
+    let mut rules = Vec::with_capacity(settings.blocked_shortcuts.len());
+    for shortcut in &settings.blocked_shortcuts {
+        rules.push(parse_shortcut(shortcut).map_err(|err| err.to_string())?);
+    }
+    Ok((settings, rules))
 }
 
 struct Runtime {
@@ -1250,6 +1344,21 @@ struct Runtime {
     clipboard_dedupe: ClipboardDedupe,
     clipboard_active: HashMap<[u8; 16], PeerId>,
     shutdown_requested: bool,
+    settings_path: PathBuf,
+    settings: LocalSettings,
+    shortcut_filter: ShortcutFilter,
+    pointer_scaler: PointerScaler,
+    events_tx: mpsc::Sender<Event>,
+    pending_edge: Option<PendingEdge>,
+    edge_token: u64,
+}
+
+struct PendingEdge {
+    token: u64,
+    output: u16,
+    side: Side,
+    along: u16,
+    reply: oneshot::Sender<Reply>,
 }
 
 enum Wake {
@@ -1339,6 +1448,9 @@ impl Runtime {
                 along,
                 reply,
             } => self.on_edge_command(output, side, along, reply).await,
+            Event::UpdateSettings { patch, reply } => self.on_update_settings(patch, reply).await,
+            Event::EdgeDwell { token } => self.on_edge_dwell(token).await,
+            Event::EdgeCancel => self.cancel_pending_edge(),
             Event::OutputsReported { revision, outputs } => {
                 self.peer_outputs
                     .insert(self.local, (revision, outputs.clone()));
@@ -1400,7 +1512,8 @@ impl Runtime {
     }
 
     async fn on_edge_prepare(&mut self) {
-        if self.warp_pending
+        if self.settings.focus_lock
+            || self.warp_pending
             || self
                 .edge_suppressed_until
                 .is_some_and(|until| Instant::now() < until)
@@ -1459,6 +1572,85 @@ impl Runtime {
         }
     }
 
+    async fn on_update_settings(&mut self, patch: SettingsPatch, reply: oneshot::Sender<Reply>) {
+        let (settings, rules) = match apply_settings_patch(self.settings.clone(), &patch) {
+            Ok(value) => value,
+            Err(err) => {
+                let _ = reply.send(Reply::coded(
+                    ReplyCode::InvalidSettings,
+                    format!("settings rejected: {err}"),
+                ));
+                return;
+            }
+        };
+        if let Err(err) = settings.save(&self.settings_path) {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::SettingsRejected,
+                format!("settings not persisted: {err}"),
+            ));
+            return;
+        }
+        self.settings = settings.clone();
+        self.shortcut_filter.set_rules(rules);
+        if let Some(milli) = patch.pointer_scale_milli {
+            if !self.pointer_scaler.set_scale(f64::from(milli) / 1000.0) {
+                let _ = reply.send(Reply::coded(
+                    ReplyCode::InvalidSettings,
+                    "pointer_scale_milli is out of range",
+                ));
+                return;
+            }
+        }
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.blocked_shortcuts = settings.blocked_shortcuts.clone();
+            status.corner_deadzone_px = settings.corner_deadzone_px;
+            status.edge_dwell_ms = settings.edge_dwell_ms;
+            status.pointer_scale_milli = (settings.pointer_scale * 1000.0).round() as u16;
+            status.focus_lock = settings.focus_lock;
+        }
+        let _ = reply.send(Reply::ok("settings updated", None));
+    }
+
+    async fn on_edge_dwell(&mut self, token: u64) {
+        let Some(pending) = self.pending_edge.as_ref() else {
+            return;
+        };
+        if pending.token != token {
+            return;
+        }
+        let Some(pending) = self.pending_edge.take() else {
+            return;
+        };
+        self.on_edge_command_inner(
+            pending.output,
+            pending.side,
+            pending.along,
+            pending.reply,
+            false,
+        )
+        .await;
+    }
+
+    fn cancel_pending_edge(&mut self) {
+        if let Some(pending) = self.pending_edge.take() {
+            let _ = pending.reply.send(Reply::coded(
+                ReplyCode::EdgeDwellCancelled,
+                "edge dwell cancelled",
+            ));
+        }
+    }
+
+    fn corner_deadzone_hit(&self, output: u16, side: Side, along: u16) -> bool {
+        let Some((_, _, width, height)) = output_rect(&self.layout, output) else {
+            return false;
+        };
+        let extent = i32::from(match side {
+            Side::Left | Side::Right => height,
+            Side::Top | Side::Bottom => width,
+        });
+        in_corner_deadzone(along, extent, self.settings.corner_deadzone_px)
+    }
+
     async fn on_edge_command(
         &mut self,
         output: u16,
@@ -1466,11 +1658,30 @@ impl Runtime {
         along: u16,
         reply: oneshot::Sender<Reply>,
     ) {
+        self.on_edge_command_inner(output, side, along, reply, true)
+            .await;
+    }
+
+    async fn on_edge_command_inner(
+        &mut self,
+        output: u16,
+        side: Side,
+        along: u16,
+        reply: oneshot::Sender<Reply>,
+        allow_dwell: bool,
+    ) {
         let edge_started = Instant::now();
         if !self.session_enabled {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,
                 "capture is suspended",
+            ));
+            return;
+        }
+        if self.settings.focus_lock {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::FocusLocked,
+                "focus lock is enabled",
             ));
             return;
         }
@@ -1489,6 +1700,13 @@ impl Runtime {
                 Reply::coded(ReplyCode::FocusNotLocal, "this node does not hold focus")
                     .with_param("peer", hex(&self.focus.0)),
             );
+            return;
+        }
+        if self.corner_deadzone_hit(output, side, along) {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::EdgeDeadzone,
+                "edge crossing is inside a corner deadzone",
+            ));
             return;
         }
         let target = self
@@ -1514,8 +1732,37 @@ impl Runtime {
             );
             return;
         }
+        if allow_dwell && self.settings.edge_dwell_ms > 0 {
+            self.edge_token = self.edge_token.wrapping_add(1);
+            let token = self.edge_token;
+            // The desktop bridge uses a 500ms request timeout. A dwell must
+            // not hold that connection open, so acknowledge now and keep the
+            // actual switch on a receiver-less reply channel.
+            let _ = reply.send(Reply::ok("edge dwell pending", None));
+            let (dummy_reply, _) = oneshot::channel();
+            if let Some(previous) = self.pending_edge.replace(PendingEdge {
+                token,
+                output,
+                side,
+                along,
+                reply: dummy_reply,
+            }) {
+                let _ = previous.reply.send(Reply::coded(
+                    ReplyCode::EdgeDwellCancelled,
+                    "edge dwell superseded",
+                ));
+            }
+            let tx = self.events_tx.clone();
+            let delay = Duration::from_millis(self.settings.edge_dwell_ms);
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let _ = tx.send(Event::EdgeDwell { token }).await;
+            });
+            return;
+        }
         // A new outgoing edge invalidates any warp still in
         // flight for the old direction.
+        self.pending_edge = None;
         self.warp_pending = false;
         self.deferred_pointer.clear();
         // Input already queued before the handoff belongs to
@@ -1543,6 +1790,7 @@ impl Runtime {
         let local_y = i32::from(along.min(1000)) * i32::from(source_output.3) / 1000;
         let global_x = source_x + source_output.0 + local_x;
         let global_y = source_y + source_output.1 + local_y;
+        self.shortcut_filter.reset();
         self.focus = target;
         self.generation = next_generation(self.generation);
         self.focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
@@ -1558,6 +1806,7 @@ impl Runtime {
             false,
         );
         self.mesh.broadcast(message).await;
+        self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         set_local_capture(
             &self.helper,
@@ -1710,6 +1959,7 @@ impl Runtime {
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
         }
+        self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
         self.local_capture = false;
@@ -1793,6 +2043,7 @@ impl Runtime {
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
         }
+        self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
         self.local_capture = false;
@@ -1864,6 +2115,7 @@ impl Runtime {
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
         }
+        self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
         self.local_capture = false;
@@ -1989,6 +2241,7 @@ impl Runtime {
             self.local,
             &self.focus_generation_path,
         );
+        self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         self.local_capture = false;
         self.mesh.reconnect();
@@ -2014,6 +2267,7 @@ impl Runtime {
         // Release injected keys/buttons before dropping the
         // grab, then release the physical devices. Both use the
         // critical FIFO so a queued Apply cannot re-press a key.
+        self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         if self.helper.is_some() {
             let (ack_tx, ack_rx) = oneshot::channel();
@@ -2083,6 +2337,7 @@ impl Runtime {
     async fn release_for_stop(&mut self) {
         // Release injected keys/buttons before the physical devices, matching
         // the explicit Suspend ordering so a queued Apply cannot re-press.
+        self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
         self.local_capture = false;
@@ -2261,6 +2516,7 @@ impl Runtime {
         self.focus = self.local;
         self.generation = takeover_generation(self.generation);
         self.focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
+        self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         set_local_capture(
             &self.helper,
@@ -2380,6 +2636,7 @@ impl Runtime {
             self.generation = takeover_generation(self.generation);
             self.focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
             if owner_changed {
+                self.shortcut_filter.reset();
                 send_helper(&self.helper, HelperCommand::ReleaseAll).await;
             }
             let message = focus_message(self.focus, self.generation, None, 0, 0);
@@ -2454,6 +2711,7 @@ impl Runtime {
         );
         // A source that disappears can leave a held key or
         // button in the local injector; always release them.
+        self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         if self.focus == peer {
             let mut lowest = self.local;
@@ -2468,6 +2726,7 @@ impl Runtime {
             self.mesh
                 .broadcast(focus_message(self.focus, self.generation, None, 0, 0))
                 .await;
+            self.shortcut_filter.reset();
             send_helper(&self.helper, HelperCommand::ReleaseAll).await;
             set_focus(
                 &self.shared_status,
@@ -2511,6 +2770,8 @@ impl Runtime {
         {
             return;
         }
+        let mut events = events;
+        self.pointer_scaler.apply(&mut events);
         if epoch != self.generation as u32 {
             // UDP can arrive before the reliable TCP Focus
             // message that establishes the new epoch. Hold it
@@ -2739,6 +3000,8 @@ impl Runtime {
         {
             return;
         }
+        let mut events = self.shortcut_filter.filter(&events);
+        self.pointer_scaler.apply(&mut events);
         if self.warp_pending
             && events
                 .iter()
@@ -2837,6 +3100,9 @@ impl Runtime {
             self.generation = incoming;
             let owner_changed = self.focus != owner;
             self.focus = owner;
+            if self.focus != self.local {
+                self.shortcut_filter.reset();
+            }
             if self.focus != self.local || side.is_none() {
                 self.warp_pending = false;
                 self.deferred_pointer.clear();
@@ -2852,6 +3118,7 @@ impl Runtime {
                 let will_release =
                     self.local_capture && (self.focus == self.local || !self.session_enabled);
                 if !will_release {
+                    self.shortcut_filter.reset();
                     send_helper(&self.helper, HelperCommand::ReleaseAll).await;
                 }
                 self.focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
@@ -3171,6 +3438,7 @@ impl Runtime {
         self.last_input.remove(&left);
         self.peer_outputs.remove(&left);
         publish_peer_outputs(&self.shared_status, &self.peer_outputs);
+        self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         if self.focus == left {
             self.focus = self.local;
@@ -3245,6 +3513,7 @@ impl Runtime {
             status.enabled = false;
             status.pairing_error = Some(format!("network closed by {}", hex(&sender.0)));
         }
+        self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
         self.local_capture = false;
@@ -3375,6 +3644,7 @@ impl Runtime {
         self.focus = self.local;
         self.generation = takeover_generation(self.generation);
         self.focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
+        self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         set_local_capture(
             &self.helper,
@@ -3410,6 +3680,9 @@ impl Runtime {
     }
 
     async fn on_input_event(&mut self, event: InputEvent) {
+        if event.kind == 2 {
+            self.cancel_pending_edge();
+        }
         self.pending.push(event);
         // EV_SYN(0)/SYN_REPORT(0) ends an input frame.
         let frame_end = self
@@ -3707,5 +3980,54 @@ mod logind_policy_tests {
         assert_eq!(latch.leave(), Some((false, false)));
         assert!(latch.enter(true, false));
         assert_eq!(latch.leave(), Some((true, false)));
+    }
+}
+
+#[cfg(test)]
+mod local_settings_tests {
+    use super::{apply_settings_patch, in_corner_deadzone};
+    use limina_config::LocalSettings;
+    use limina_ipc::SettingsPatch;
+
+    #[test]
+    fn corner_deadzone_scales_with_edge_extent() {
+        assert!(!in_corner_deadzone(500, 1080, 0));
+        assert!(in_corner_deadzone(0, 1080, 32));
+        assert!(in_corner_deadzone(29, 1080, 32));
+        assert!(!in_corner_deadzone(30, 1080, 32));
+        assert!(in_corner_deadzone(971, 1080, 32));
+        assert!(!in_corner_deadzone(500, 1080, 32));
+        assert!(in_corner_deadzone(0, 100, 512), "deadzone clamps at half");
+        assert!(!in_corner_deadzone(500, 100, 512));
+    }
+
+    #[test]
+    fn settings_patch_validates_and_builds_shortcut_rules() {
+        let patch = SettingsPatch {
+            blocked_shortcuts: Some(vec!["Super+L".to_owned(), "Power".to_owned()]),
+            corner_deadzone_px: Some(24),
+            edge_dwell_ms: Some(250),
+            pointer_scale_milli: Some(1500),
+            focus_lock: Some(true),
+        };
+        let (settings, rules) =
+            apply_settings_patch(LocalSettings::default(), &patch).expect("valid settings patch");
+        assert_eq!(settings.blocked_shortcuts.len(), 2);
+        assert_eq!(settings.corner_deadzone_px, 24);
+        assert_eq!(settings.edge_dwell_ms, 250);
+        assert_eq!(settings.pointer_scale, 1.5);
+        assert!(settings.focus_lock);
+        assert_eq!(rules.len(), 2);
+
+        let invalid = SettingsPatch {
+            blocked_shortcuts: Some(vec!["Ctrl+Nope".to_owned()]),
+            ..SettingsPatch::default()
+        };
+        assert!(apply_settings_patch(LocalSettings::default(), &invalid).is_err());
+        let invalid_scale = SettingsPatch {
+            pointer_scale_milli: Some(0),
+            ..SettingsPatch::default()
+        };
+        assert!(apply_settings_patch(LocalSettings::default(), &invalid_scale).is_err());
     }
 }

@@ -14,8 +14,9 @@ use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
 use crate::{
-    FORWARD_ATTEMPTS, STATUS_FRAME, edge_payload, encode_frame, final_forward_attempt,
-    parse_edge_side, parse_output_id, parse_reply, parse_screens_json, screens_payload,
+    FORWARD_ATTEMPTS, STATUS_FRAME, edge_cancel_payload, edge_payload, encode_frame,
+    final_forward_attempt, parse_edge_side, parse_output_id, parse_reply, parse_screens_json,
+    screens_payload,
 };
 
 #[derive(Clone)]
@@ -67,6 +68,11 @@ impl Bridge {
         let _ = self
             .forward_on(&self.approach_control, json!({ "cmd": "edge_prepare" }))
             .await;
+        Ok(())
+    }
+
+    async fn leave(&self) -> zbus::fdo::Result<()> {
+        let _ = self.forward_on(&self.control, edge_cancel_payload()).await;
         Ok(())
     }
 

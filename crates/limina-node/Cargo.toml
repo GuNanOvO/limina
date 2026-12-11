@@ -15,6 +15,7 @@ getrandom.workspace = true
 limina-config = { path = "../limina-config" }
 limina-discovery = { path = "../limina-discovery" }
 limina-helper = { path = "../limina-helper" }
+limina-input = { path = "../limina-input" }
 limina-ipc = { path = "../limina-ipc" }
 limina-layout = { path = "../limina-layout" }
 limina-mesh = { path = "../limina-mesh" }

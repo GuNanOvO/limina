@@ -16,7 +16,7 @@ use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xproto::{ConnectionExt as _, Window};
 
 use crate::control::{ControlLink, StatusConnection, read_status};
-use crate::{edge_payload, screens_payload};
+use crate::{edge_cancel_payload, edge_payload, screens_payload};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
 const SCREEN_POLL: Duration = Duration::from_millis(250);
@@ -410,6 +410,7 @@ fn run_loop(
     let mut report_error_logged = false;
     let mut monitor_error_logged = false;
     let mut edge_gate = EdgeGate::default();
+    let mut edge_active = false;
     let mut status_connection: Option<StatusConnection> = None;
     let mut next_status = Instant::now();
     let mut next_screens = Instant::now() + SCREEN_POLL;
@@ -467,6 +468,12 @@ fn run_loop(
         } else {
             None
         };
+        if hit.is_some() {
+            edge_active = true;
+        } else if edge_active {
+            edge_active = false;
+            let _ = link.request(&edge_cancel_payload());
+        }
         if let Some(hit) = edge_gate.update(hit, Instant::now()) {
             let accepted = link
                 .request(&edge_payload(

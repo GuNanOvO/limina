@@ -107,6 +107,10 @@ fn screens_payload(outputs: serde_json::Value) -> serde_json::Value {
     json!({ "cmd": "report_outputs", "outputs": outputs })
 }
 
+fn edge_cancel_payload() -> serde_json::Value {
+    json!({ "cmd": "edge_cancel" })
+}
+
 fn edge_repeat_interval(millis: u64) -> Duration {
     Duration::from_millis(millis.max(10))
 }

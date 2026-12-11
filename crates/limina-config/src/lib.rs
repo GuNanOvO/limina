@@ -46,6 +46,7 @@ pub enum ConfigError {
     UnknownNetwork,
     NetworkClosed,
     Tls(limina_tls::TlsError),
+    InvalidSettings(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -70,6 +71,7 @@ impl fmt::Display for ConfigError {
             Self::UnknownNetwork => f.write_str("unknown network"),
             Self::NetworkClosed => f.write_str("network is closed"),
             Self::Tls(err) => write!(f, "TLS setup error: {err}"),
+            Self::InvalidSettings(reason) => write!(f, "invalid local settings: {reason}"),
         }
     }
 }
@@ -178,6 +180,93 @@ impl Paths {
 
     pub fn networks_path(&self) -> PathBuf {
         self.config_dir.join(NETWORKS_FILE)
+    }
+
+    pub fn settings_path(&self) -> PathBuf {
+        self.config_dir.join(SETTINGS_FILE)
+    }
+}
+
+/// Receiver-local preferences. This file is never synchronized to peers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalSettings {
+    pub blocked_shortcuts: Vec<String>,
+    pub corner_deadzone_px: u16,
+    pub edge_dwell_ms: u64,
+    pub pointer_scale: f64,
+    pub focus_lock: bool,
+}
+
+const SETTINGS_FILE: &str = "settings.toml";
+const MAX_BLOCKED_SHORTCUTS: usize = 64;
+const MAX_SHORTCUT_LEN: usize = 64;
+
+fn default_pointer_scale() -> f64 {
+    1.0
+}
+
+impl Default for LocalSettings {
+    fn default() -> Self {
+        Self {
+            blocked_shortcuts: Vec::new(),
+            corner_deadzone_px: 0,
+            edge_dwell_ms: 0,
+            pointer_scale: default_pointer_scale(),
+            focus_lock: false,
+        }
+    }
+}
+
+impl LocalSettings {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(ConfigError::Io(err)),
+        };
+        let settings: Self = toml::from_str(&text)?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
+        self.validate()?;
+        let text = toml::to_string_pretty(self)?;
+        write_private(path.as_ref(), text.as_bytes())?;
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !self.pointer_scale.is_finite() || self.pointer_scale < 0.1 || self.pointer_scale > 4.0 {
+            return Err(ConfigError::InvalidSettings(
+                "pointer_scale must be between 0.1 and 4.0".to_owned(),
+            ));
+        }
+        if self.corner_deadzone_px > 512 {
+            return Err(ConfigError::InvalidSettings(
+                "corner_deadzone_px must be <= 512".to_owned(),
+            ));
+        }
+        if self.edge_dwell_ms > 5000 {
+            return Err(ConfigError::InvalidSettings(
+                "edge_dwell_ms must be <= 5000".to_owned(),
+            ));
+        }
+        if self.blocked_shortcuts.len() > MAX_BLOCKED_SHORTCUTS {
+            return Err(ConfigError::InvalidSettings(format!(
+                "at most {MAX_BLOCKED_SHORTCUTS} blocked shortcuts are allowed"
+            )));
+        }
+        for shortcut in &self.blocked_shortcuts {
+            if shortcut.is_empty() || shortcut.len() > MAX_SHORTCUT_LEN {
+                return Err(ConfigError::InvalidSettings(
+                    "blocked shortcut must be 1..=64 bytes".to_owned(),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1153,6 +1242,38 @@ mod tests {
     }
 
     #[test]
+    fn local_settings_round_trip_and_validate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        let settings = LocalSettings {
+            blocked_shortcuts: vec!["Super+L".to_owned(), "Power".to_owned()],
+            corner_deadzone_px: 32,
+            edge_dwell_ms: 250,
+            pointer_scale: 1.5,
+            focus_lock: true,
+        };
+        settings.save(&path).expect("save settings");
+        assert_eq!(LocalSettings::load(&path).expect("load settings"), settings);
+
+        let invalid = LocalSettings {
+            pointer_scale: 0.0,
+            ..LocalSettings::default()
+        };
+        assert!(matches!(
+            invalid.validate(),
+            Err(ConfigError::InvalidSettings(_))
+        ));
+        let invalid = LocalSettings {
+            corner_deadzone_px: 513,
+            ..LocalSettings::default()
+        };
+        assert!(matches!(
+            invalid.validate(),
+            Err(ConfigError::InvalidSettings(_))
+        ));
+    }
+
+    #[test]
     fn paths_point_at_expected_files() {
         let paths = Paths::from_dirs("/config/limina", "/runtime/limina");
         assert_eq!(
@@ -1161,6 +1282,10 @@ mod tests {
         );
         assert_eq!(paths.peers_path(), Path::new("/config/limina/peers.toml"));
         assert_eq!(paths.permit_path(), Path::new("/runtime/limina/enabled"));
+        assert_eq!(
+            paths.settings_path(),
+            Path::new("/config/limina/settings.toml")
+        );
     }
 
     #[cfg(target_os = "linux")]

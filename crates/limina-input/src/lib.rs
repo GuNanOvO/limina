@@ -12,6 +12,9 @@ use std::path::PathBuf;
 
 use limina_proto::InputEvent as WireEvent;
 
+pub mod pointer;
+pub mod shortcuts;
+
 pub const EV_SYN: u16 = 0;
 pub const EV_KEY: u16 = 1;
 pub const EV_REL: u16 = 2;

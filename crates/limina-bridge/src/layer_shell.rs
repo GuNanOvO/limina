@@ -48,7 +48,7 @@ use wayland_client::{
 
 use crate::control::{ControlLink, StatusConnection, read_status};
 use crate::x11::{EdgeGate, EdgeHit};
-use crate::{edge_payload, screens_payload};
+use crate::{edge_cancel_payload, edge_payload, screens_payload};
 
 /// The event loop wakes at least this often to service status polls, edge
 /// repeats, and the shutdown flag.
@@ -472,6 +472,7 @@ struct LayerShellState {
     seat_pointer: Option<ThemedPointer>,
     pointer_bar: Option<PointerState>,
     edge_gate: EdgeGate,
+    edge_active: bool,
     edge_repeat: Duration,
     cursor_hidden: bool,
     cursor_restorable: bool,
@@ -797,6 +798,13 @@ impl LayerShellState {
     fn leave_bar(&mut self) {
         self.pointer_bar = None;
         let _ = self.edge_gate.update(None, Instant::now());
+        // A pending daemon-side dwell must be cancelled when the pointer
+        // leaves the bar; the daemon has no local input stream while it owns
+        // focus.
+        if self.edge_active {
+            self.edge_active = false;
+            let _ = self.control.request(&edge_cancel_payload());
+        }
     }
 
     fn attempt_edge(&mut self, now: Instant, prepare: bool) {
@@ -819,8 +827,10 @@ impl LayerShellState {
         let now = Instant::now();
         if accepted {
             self.edge_gate.accept(hit);
+            self.edge_active = true;
         } else {
             self.edge_gate.reject(hit, now, self.edge_repeat);
+            self.edge_active = false;
         }
     }
 
@@ -985,6 +995,7 @@ fn run_loop(
         seat_pointer: None,
         pointer_bar: None,
         edge_gate: EdgeGate::default(),
+        edge_active: false,
         edge_repeat: repeat,
         cursor_hidden: false,
         cursor_restorable: false,

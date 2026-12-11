@@ -74,6 +74,8 @@ pub enum Command {
     /// Cursor is within the approach zone of an outer edge. The daemon may
     /// open local device handles, but must not grab or forward input yet.
     EdgePrepare,
+    /// Cursor left the outer-edge zone before an edge dwell elapsed.
+    EdgeCancel,
     /// Cursor hint from the KWin bridge. Coordinates are relative to the
     /// active output.
     Edge {
@@ -120,6 +122,28 @@ pub enum Command {
     ClipboardLocal {
         message: ClipboardMessage,
     },
+    /// Replace receiver-local preferences atomically. Missing fields are
+    /// preserved, so CLI and GUI edits cannot clobber each other.
+    UpdateSettings {
+        patch: SettingsPatch,
+    },
+}
+
+/// Receiver-local preference changes. This is deliberately separate from
+/// the network-wide topology and is never broadcast to peers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_shortcuts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_deadzone_px: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_dwell_ms: Option<u64>,
+    /// Pointer sensitivity in thousandths (1000 = 1.0x).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_scale_milli: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_lock: Option<bool>,
 }
 
 impl Command {
@@ -202,6 +226,11 @@ pub enum ReplyCode {
     NoActiveNetwork,
     TopologyMembersMismatch,
     TopologyRejected,
+    InvalidSettings,
+    SettingsRejected,
+    FocusLocked,
+    EdgeDeadzone,
+    EdgeDwellCancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,6 +283,10 @@ impl Reply {
 }
 
 /// Snapshot exposed by `limina status`.
+fn default_pointer_scale_milli() -> u16 {
+    1000
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub role: String,
@@ -312,6 +345,17 @@ pub struct Status {
     pub pairing_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_result: Option<String>,
+    #[serde(default)]
+    pub blocked_shortcuts: Vec<String>,
+    #[serde(default)]
+    pub corner_deadzone_px: u16,
+    #[serde(default)]
+    pub edge_dwell_ms: u64,
+    /// Pointer sensitivity in thousandths (1000 = 1.0x).
+    #[serde(default = "default_pointer_scale_milli")]
+    pub pointer_scale_milli: u16,
+    #[serde(default)]
+    pub focus_lock: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -565,6 +609,11 @@ mod tests {
                 }),
                 pairing_error: None,
                 pairing_result: None,
+                blocked_shortcuts: vec!["Power".to_owned()],
+                corner_deadzone_px: 24,
+                edge_dwell_ms: 250,
+                pointer_scale_milli: 1500,
+                focus_lock: true,
             }),
         );
         let json = serde_json::to_string(&reply).expect("encode");
@@ -679,6 +728,7 @@ mod tests {
             epoch: 3,
             enabled: true,
             connected: true,
+            pointer_scale_milli: 1000,
             ..Status::default()
         };
         round_trip_json(
@@ -688,9 +738,40 @@ mod tests {
                 r#""mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"#,
                 r#""armed":false,"arm_required":false,"auto_enable":false,"remote_unlock":false,"#,
                 r#""require_arm":false,"seat":"","peers":[],"networks":[],"peer_outputs":[],"#,
-                r#""pairing_active":false}}"#,
+                r#""pairing_active":false,"blocked_shortcuts":[],"corner_deadzone_px":0,"#,
+                r#""edge_dwell_ms":0,"pointer_scale_milli":1000,"focus_lock":false}}"#,
             ),
         );
+    }
+
+    #[test]
+    fn settings_update_round_trips_with_partial_fields() {
+        let command = Command::UpdateSettings {
+            patch: SettingsPatch {
+                blocked_shortcuts: Some(vec!["Super+L".to_owned()]),
+                corner_deadzone_px: Some(24),
+                edge_dwell_ms: Some(250),
+                pointer_scale_milli: Some(1250),
+                focus_lock: Some(true),
+            },
+        };
+        round_trip_json(
+            &command,
+            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"pointer_scale_milli":1250,"focus_lock":true}}"#,
+        );
+        let minimal: Command = serde_json::from_str(r#"{"cmd":"update_settings","patch":{}}"#)
+            .expect("empty settings patch");
+        assert_eq!(
+            minimal,
+            Command::UpdateSettings {
+                patch: SettingsPatch::default()
+            }
+        );
+    }
+
+    #[test]
+    fn edge_cancel_round_trips() {
+        round_trip_json(&Command::EdgeCancel, r#"{"cmd":"edge_cancel"}"#);
     }
 
     #[test]

@@ -107,9 +107,12 @@ impl eframe::App for AgentApp {
                             View::Layout => {
                                 views::layout::layout_view(ui, &mut model, &self.actions)
                             }
-                            View::Settings => {
-                                Self::settings_view(ui, &model, &mut self.settings, &self.actions)
-                            }
+                            View::Settings => Self::settings_view(
+                                ui,
+                                &mut model,
+                                &mut self.settings,
+                                &self.actions,
+                            ),
                             View::Status => Self::status_view(ui, &mut model, &self.actions),
                         }
                     });

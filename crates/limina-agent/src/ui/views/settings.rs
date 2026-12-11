@@ -1,8 +1,9 @@
 use eframe::egui;
+use limina_ipc::SettingsPatch;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, Lang, set_lang, t};
-use crate::model::{Action, Model};
+use crate::model::{Action, Model, parse_shortcuts};
 use crate::settings::Settings;
 
 use super::super::AgentApp;
@@ -11,7 +12,7 @@ use super::super::theme::*;
 impl AgentApp {
     pub(crate) fn settings_view(
         ui: &mut egui::Ui,
-        model: &Model,
+        model: &mut Model,
         settings: &mut Settings,
         actions: &UnboundedSender<Action>,
     ) {
@@ -82,6 +83,132 @@ impl AgentApp {
             settings.apply_language();
             let _ = settings.save();
         }
+        ui.add_space(14.0);
+        let online = model.link_error.is_none() && !model.status.role.is_empty();
+        egui::Frame::new()
+            .fill(CANVAS)
+            .stroke(egui::Stroke::new(1.5_f32, INK))
+            .corner_radius(0)
+            .inner_margin(egui::Margin::same(18))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(label(t(Key::SettingsReceiver)));
+                ui.add_space(6.0);
+                ui.add_enabled_ui(online, |ui| {
+                    let mut focus_lock = model.receiver.focus_lock;
+                    if ui
+                        .checkbox(&mut focus_lock, t(Key::SettingsFocusLock))
+                        .changed()
+                    {
+                        model.receiver.focus_lock = focus_lock;
+                        let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                            focus_lock: Some(focus_lock),
+                            ..Default::default()
+                        }));
+                    }
+                    ui.add_space(10.0);
+                    ui.label(label(t(Key::SettingsBlockedShortcuts)));
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(CANVAS)
+                        .stroke(egui::Stroke::new(1.5_f32, INK))
+                        .corner_radius(0)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            let response = ui.add(
+                                egui::TextEdit::singleline(&mut model.receiver.blocked_shortcuts)
+                                    .hint_text(
+                                        egui::RichText::new(t(
+                                            Key::SettingsBlockedShortcutsExample,
+                                        ))
+                                        .color(MUTED),
+                                    )
+                                    .frame(false)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if response.lost_focus() {
+                                let shortcuts = parse_shortcuts(&model.receiver.blocked_shortcuts);
+                                let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                                    blocked_shortcuts: Some(shortcuts),
+                                    ..Default::default()
+                                }));
+                            }
+                        });
+                    ui.add_space(4.0);
+                    ui.label(muted(t(Key::SettingsBlockedShortcutsHint), 10.0));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(muted(t(Key::SettingsCornerDeadzone), 11.0));
+                        let mut deadzone = model.receiver.corner_deadzone_px;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut deadzone)
+                                    .range(0..=512)
+                                    .suffix(" px"),
+                            )
+                            .changed()
+                        {
+                            model.receiver.corner_deadzone_px = deadzone;
+                            let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                                corner_deadzone_px: Some(deadzone),
+                                ..Default::default()
+                            }));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(muted(t(Key::SettingsEdgeDwell), 11.0));
+                        let mut dwell = model.receiver.edge_dwell_ms;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut dwell)
+                                    .range(0..=5000)
+                                    .suffix(" ms"),
+                            )
+                            .changed()
+                        {
+                            model.receiver.edge_dwell_ms = dwell;
+                            let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                                edge_dwell_ms: Some(dwell),
+                                ..Default::default()
+                            }));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(muted(t(Key::SettingsPointerScale), 11.0));
+                        let mut milli = model.receiver.pointer_scale_milli;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut milli)
+                                    .range(100..=4000)
+                                    .speed(10.0)
+                                    .custom_formatter(|value, _| format!("{:.2}×", value / 1000.0))
+                                    .custom_parser(|text| {
+                                        text.trim_end_matches('×')
+                                            .trim()
+                                            .parse::<f64>()
+                                            .ok()
+                                            .map(|value| value * 1000.0)
+                                    }),
+                            )
+                            .changed()
+                        {
+                            model.receiver.pointer_scale_milli = milli;
+                            let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                                pointer_scale_milli: Some(milli),
+                                ..Default::default()
+                            }));
+                        }
+                    });
+                });
+                if !online {
+                    ui.add_space(6.0);
+                    ui.label(muted(t(Key::SettingsReceiverOffline), 10.0));
+                }
+                if let Some(error) = model.error.as_ref() {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(error).size(10.0).color(ERROR));
+                }
+            });
         ui.add_space(14.0);
         ui.horizontal(|ui| {
             if Self::secondary_button(ui, t(Key::NavStatus), 100.0).clicked() {

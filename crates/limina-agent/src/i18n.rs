@@ -88,6 +88,11 @@ pub fn error_text(code: ReplyCode, params: &BTreeMap<String, String>) -> String 
         ReplyCode::NoActiveNetwork => Key::ErrorCodeNoActiveNetwork,
         ReplyCode::TopologyMembersMismatch => Key::ErrorCodeTopologyMembersMismatch,
         ReplyCode::TopologyRejected => Key::ErrorCodeTopologyRejected,
+        ReplyCode::InvalidSettings => Key::ErrorCodeInvalidSettings,
+        ReplyCode::SettingsRejected => Key::ErrorCodeSettingsRejected,
+        ReplyCode::FocusLocked => Key::ErrorCodeFocusLocked,
+        ReplyCode::EdgeDeadzone => Key::ErrorCodeEdgeDeadzone,
+        ReplyCode::EdgeDwellCancelled => Key::ErrorCodeEdgeDwellCancelled,
     };
     let args: Vec<(&str, &str)> = params
         .iter()
