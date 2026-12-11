@@ -19,6 +19,8 @@ struct RuntimeNode {
     focus: Option<PeerId>,
     lease: TargetLeaseState,
     captured: bool,
+    generation: u64,
+    held: Vec<u16>,
 }
 
 impl RuntimeNode {
@@ -32,6 +34,8 @@ impl RuntimeNode {
             focus: None,
             lease: TargetLeaseState::new(LeasePolicy::LocalPriority),
             captured: false,
+            generation: 1,
+            held: Vec::new(),
         }
     }
 
@@ -70,12 +74,16 @@ impl RuntimeNode {
         let MeshMessage::InputRejected { source, epoch, .. } = message else {
             return false;
         };
-        if !rejection_targets_local(&source, self.local) || self.focus != Some(peer) || epoch != 1 {
+        if !rejection_targets_local(&source, self.local)
+            || self.focus != Some(peer)
+            || epoch != self.generation as u32
+        {
             return false;
         }
         self.focus = None;
         self.focus_local = true;
         self.captured = false;
+        self.held.clear();
         self.lease.clear();
         true
     }
@@ -93,6 +101,7 @@ impl RuntimeNode {
         let lease = self.lease.lease()?;
         self.lease.revoke_for_local_input(now, cooldown_ms)?;
         self.captured = false;
+        self.held.clear();
         Some(lease.source)
     }
 
@@ -208,4 +217,62 @@ fn cooldown_blocks_then_allows_a_new_lease() {
     assert_eq!(target.preempt_local(true, false, 101, 50), Some(A));
     assert!(target.lease.try_acquire(B, A, 8, 120, TTL_MS).is_err());
     assert!(target.lease.try_acquire(B, A, 8, 151, TTL_MS).is_ok());
+}
+
+#[test]
+fn local_preemption_clears_held_keys_and_buttons() {
+    let mut target = RuntimeNode::new(B);
+    target.receive_focus(A, 10, 100);
+    target.held = vec![30, 272];
+    assert_eq!(target.preempt_local(true, false, 101, 50), Some(A));
+    assert!(target.held.is_empty());
+    assert!(!target.captured);
+}
+
+#[test]
+fn second_keyboard_input_is_safe_after_first_preemption() {
+    let mut target = RuntimeNode::new(B);
+    target.receive_focus(A, 11, 100);
+    target.held = vec![30];
+    assert_eq!(target.preempt_local(true, false, 101, 50), Some(A));
+    assert!(target.held.is_empty());
+    assert_eq!(target.preempt_local(true, false, 102, 50), None);
+    assert!(target.held.is_empty());
+    assert!(!target.accept_input(A, 102, false));
+}
+
+#[test]
+fn pointer_preemption_is_opt_in() {
+    let mut target = RuntimeNode::new(B);
+    target.receive_focus(A, 12, 100);
+    assert_eq!(target.preempt_local(false, true, 101, 50), Some(A));
+    assert!(!target.accept_input(A, 101, false));
+}
+
+#[test]
+fn local_input_rejection_reaches_source_with_reason() {
+    let mut target = RuntimeNode::new(B);
+    target.receive_focus(A, 13, 100);
+    let source_id = target.preempt_local(true, false, 101, 50).expect("preempt");
+    let rejection = MeshMessage::InputRejected {
+        source: hex(&source_id.0),
+        epoch: 13,
+        seq: 0,
+        reason: "LocalInput".to_owned(),
+    };
+    assert!(matches!(
+        &rejection,
+        MeshMessage::InputRejected { reason, .. } if reason == "LocalInput"
+    ));
+
+    let mut source = RuntimeNode::new(source_id);
+    source.focus = Some(B);
+    source.captured = true;
+    source.generation = 13;
+    source.held = vec![30];
+    assert!(source.receive_rejection(B, rejection));
+    assert_eq!(source.focus, None);
+    assert!(!source.captured);
+    assert!(source.held.is_empty());
+    assert!(!target.accept_input(source_id, 101, false));
 }
