@@ -35,6 +35,7 @@ pub enum PairingError {
     ConfirmMismatch,
     InvalidCertificate,
     InvalidNetwork,
+    InvalidDeviceName,
     PeerProof,
 }
 
@@ -50,6 +51,7 @@ impl fmt::Display for PairingError {
             Self::ConfirmMismatch => "pairing confirmation failed",
             Self::InvalidCertificate => "pairing certificate is empty or too large",
             Self::InvalidNetwork => "pairing network id is invalid",
+            Self::InvalidDeviceName => "pairing device name is invalid",
             Self::PeerProof => "peer identity proof is invalid",
         };
         f.write_str(message)
@@ -121,6 +123,9 @@ pub struct PairingHello {
     pub network_id: String,
     #[serde(default)]
     pub network_name: String,
+    /// Signed display name of the device that owns this hello.
+    #[serde(default)]
+    pub device_name: String,
     /// Signature over the certificate and PAKE transcript fields.
     pub proof: Vec<u8>,
 }
@@ -138,6 +143,7 @@ pub struct PairedPeer {
     pub session_port: u16,
     pub network_id: String,
     pub network_name: String,
+    pub device_name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,11 +247,44 @@ impl PairingSession {
     where
         F: FnOnce(&[u8]) -> [u8; 64],
     {
+        Self::start_with_session_port_network_device_name(
+            code,
+            local_peer,
+            cert,
+            role,
+            public_key,
+            session_port,
+            network_id,
+            network_name,
+            String::new(),
+            sign,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_session_port_network_device_name<F>(
+        code: &PairingCode,
+        local_peer: PeerId,
+        cert: Vec<u8>,
+        role: PairingRole,
+        public_key: [u8; 32],
+        session_port: u16,
+        network_id: String,
+        network_name: String,
+        device_name: String,
+        sign: F,
+    ) -> Result<(Self, PairingHello), PairingError>
+    where
+        F: FnOnce(&[u8]) -> [u8; 64],
+    {
         if network_id.len() > 64 || network_id.chars().any(|ch| ch.is_whitespace()) {
             return Err(PairingError::InvalidNetwork);
         }
         if network_name.len() > 128 {
             return Err(PairingError::InvalidNetwork);
+        }
+        if device_name.len() > 128 || device_name.chars().any(char::is_control) {
+            return Err(PairingError::InvalidDeviceName);
         }
         if cert.is_empty() || cert.len() > 2048 {
             return Err(PairingError::InvalidCertificate);
@@ -268,6 +307,7 @@ impl PairingSession {
             session_port,
             &network_id,
             &network_name,
+            &device_name,
         ));
         let local = PairingHello {
             peer_id: local_peer,
@@ -279,6 +319,7 @@ impl PairingSession {
             proof: proof.to_vec(),
             network_id,
             network_name,
+            device_name,
         };
         Ok((
             Self {
@@ -319,6 +360,7 @@ impl PairingSession {
                     remote.session_port,
                     &remote.network_id,
                     &remote.network_name,
+                    &remote.device_name,
                 ),
                 &signature,
             )
@@ -392,6 +434,7 @@ fn proof_message(
     session_port: u16,
     network_id: &str,
     network_name: &str,
+    device_name: &str,
 ) -> Vec<u8> {
     let mut message = Vec::with_capacity(
         1 + 1
@@ -404,7 +447,9 @@ fn proof_message(
             + 4
             + network_id.len()
             + 4
-            + network_name.len(),
+            + network_name.len()
+            + 4
+            + device_name.len(),
     );
     message.extend_from_slice(PROOF_DOMAIN);
     message.push(role.tag_byte());
@@ -419,6 +464,8 @@ fn proof_message(
     message.extend_from_slice(network_id.as_bytes());
     message.extend_from_slice(&(network_name.len() as u32).to_be_bytes());
     message.extend_from_slice(network_name.as_bytes());
+    message.extend_from_slice(&(device_name.len() as u32).to_be_bytes());
+    message.extend_from_slice(device_name.as_bytes());
     message
 }
 
@@ -441,6 +488,8 @@ fn transcript(a: &PairingHello, b: &PairingHello) -> [u8; 32] {
     hasher.update(first.network_id.as_bytes());
     hasher.update((first.network_name.len() as u32).to_be_bytes());
     hasher.update(first.network_name.as_bytes());
+    hasher.update((first.device_name.len() as u32).to_be_bytes());
+    hasher.update(first.device_name.as_bytes());
     hasher.update(first.public_key);
     hasher.update(&first.proof);
     hasher.update(second.peer_id.0);
@@ -454,6 +503,8 @@ fn transcript(a: &PairingHello, b: &PairingHello) -> [u8; 32] {
     hasher.update(second.network_id.as_bytes());
     hasher.update((second.network_name.len() as u32).to_be_bytes());
     hasher.update(second.network_name.as_bytes());
+    hasher.update((second.device_name.len() as u32).to_be_bytes());
+    hasher.update(second.device_name.as_bytes());
     hasher.update(second.public_key);
     hasher.update(&second.proof);
     let digest = hasher.finalize();
@@ -619,6 +670,7 @@ where
         session_port: remote.session_port,
         network_id: remote.network_id.clone(),
         network_name: remote.network_name.clone(),
+        device_name: remote.device_name.clone(),
     };
     let confirm = session.finish(remote)?;
     write_pairing(stream, &confirm).await?;
@@ -642,6 +694,34 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(&[u8]) -> [u8; 64],
 {
+    pair_controller_with_port_network_device_name(
+        stream,
+        code,
+        local,
+        cert,
+        public_key,
+        session_port,
+        String::new(),
+        sign,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn pair_controller_with_port_network_device_name<S, F>(
+    stream: &mut S,
+    code: &PairingCode,
+    local: PeerId,
+    cert: Vec<u8>,
+    public_key: [u8; 32],
+    session_port: u16,
+    device_name: String,
+    sign: F,
+) -> Result<PairedPeer, PairTransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&[u8]) -> [u8; 64],
+{
     pair_controller_inner(
         stream,
         code,
@@ -651,6 +731,7 @@ where
         session_port,
         String::new(),
         String::new(),
+        device_name,
         sign,
     )
     .await
@@ -674,6 +755,38 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(&[u8]) -> [u8; 64],
 {
+    pair_controlled_with_network_device_name(
+        stream,
+        code,
+        local,
+        cert,
+        public_key,
+        session_port,
+        network_id,
+        network_name,
+        String::new(),
+        sign,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn pair_controlled_with_network_device_name<S, F>(
+    stream: &mut S,
+    code: &PairingCode,
+    local: PeerId,
+    cert: Vec<u8>,
+    public_key: [u8; 32],
+    session_port: u16,
+    network_id: String,
+    network_name: String,
+    device_name: String,
+    sign: F,
+) -> Result<PairedPeer, PairTransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&[u8]) -> [u8; 64],
+{
     let remote: PairingHello = read_pairing(stream).await?;
     let paired = PairedPeer {
         peer_id: remote.peer_id,
@@ -681,8 +794,9 @@ where
         session_port: remote.session_port,
         network_id: remote.network_id.clone(),
         network_name: remote.network_name.clone(),
+        device_name: remote.device_name.clone(),
     };
-    let (mut session, hello) = PairingSession::start_with_session_port_network(
+    let (mut session, hello) = PairingSession::start_with_session_port_network_device_name(
         code,
         local,
         cert,
@@ -691,6 +805,7 @@ where
         session_port,
         network_id,
         network_name,
+        device_name,
         sign,
     )?;
     write_pairing(stream, &hello).await?;
@@ -711,13 +826,14 @@ async fn pair_controller_inner<S, F>(
     session_port: u16,
     network_id: String,
     network_name: String,
+    device_name: String,
     sign: F,
 ) -> Result<PairedPeer, PairTransportError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(&[u8]) -> [u8; 64],
 {
-    let (mut session, hello) = PairingSession::start_with_session_port_network(
+    let (mut session, hello) = PairingSession::start_with_session_port_network_device_name(
         code,
         local,
         cert,
@@ -726,6 +842,7 @@ where
         session_port,
         network_id,
         network_name,
+        device_name,
         sign,
     )?;
     write_pairing(stream, &hello).await?;
@@ -736,6 +853,7 @@ where
         session_port: remote.session_port,
         network_id: remote.network_id.clone(),
         network_name: remote.network_name.clone(),
+        device_name: remote.device_name.clone(),
     };
     let confirm = session.finish(remote)?;
     write_pairing(stream, &confirm).await?;
@@ -765,6 +883,7 @@ where
         session_port: remote.session_port,
         network_id: remote.network_id.clone(),
         network_name: remote.network_name.clone(),
+        device_name: remote.device_name.clone(),
     };
     let (mut session, hello) = PairingSession::start_with_session_port(
         code,
@@ -855,6 +974,62 @@ mod tests {
             .expect("controlled pairing");
         assert_eq!(remote.peer_id, id(1));
         assert_eq!(remote.cert, cert());
+    }
+
+    #[tokio::test]
+    async fn pairing_propagates_signed_device_names() {
+        let (mut controller, mut controlled) = tokio::io::duplex(4096);
+        let controller_code = code("12345678");
+        let controlled_code = code("12345678");
+        let controlled_signing = key(2);
+        let controlled_public = controlled_signing.verifying_key().to_bytes();
+        let controlled_task = tokio::spawn(async move {
+            pair_controlled_with_network_device_name(
+                &mut controlled,
+                &controlled_code,
+                id(2),
+                cert(),
+                controlled_public,
+                0,
+                "network-1".to_owned(),
+                "Home".to_owned(),
+                "Controlled desk".to_owned(),
+                move |message| controlled_signing.sign(message).to_bytes(),
+            )
+            .await
+        });
+        let controller_signing = key(1);
+        let remote = pair_controller_with_port_network_device_name(
+            &mut controller,
+            &controller_code,
+            id(1),
+            cert(),
+            controller_signing.verifying_key().to_bytes(),
+            0,
+            "Controller laptop".to_owned(),
+            |message| controller_signing.sign(message).to_bytes(),
+        )
+        .await
+        .expect("controller pairing");
+        assert_eq!(remote.device_name, "Controlled desk");
+        assert_eq!(remote.network_name, "Home");
+        let remote = controlled_task
+            .await
+            .expect("join")
+            .expect("controlled pairing");
+        assert_eq!(remote.device_name, "Controller laptop");
+        assert_eq!(remote.network_name, "");
+    }
+
+    #[test]
+    fn tampered_device_name_breaks_the_signed_proof() {
+        let (mut alice, _) = start_test(1, &code("12345678"), PairingRole::Controller);
+        let (_, mut hello_b) = start_test(2, &code("12345678"), PairingRole::Controlled);
+        hello_b.device_name = "Mallory".to_owned();
+        assert!(matches!(
+            alice.finish(hello_b),
+            Err(PairingError::PeerProof)
+        ));
     }
 
     #[tokio::test]

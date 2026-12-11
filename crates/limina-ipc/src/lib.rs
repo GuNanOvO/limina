@@ -266,6 +266,9 @@ pub enum ReplyCode {
     NetworkJoinFailed,
     PairingFailed,
     PairingHandshakeTimeout,
+    PairingCooldown,
+    PairingExpired,
+    PairingCancelled,
     CaptureSuspended,
     EntryEdgeSuppressed,
     FocusNotLocal,
@@ -447,6 +450,19 @@ pub struct PairingInfo {
     pub network_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_name: Option<String>,
+    /// Unix epoch milliseconds when this one-time code expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+    /// Remote IP that connected to the listener, once accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The code is consumed by the first connection attempt.
+    #[serde(default = "default_single_use")]
+    pub single_use: bool,
+}
+
+fn default_single_use() -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -655,6 +671,9 @@ mod tests {
                     address: "127.0.0.1:7382".to_owned(),
                     network_id: None,
                     network_name: None,
+                    expires_at_unix_ms: None,
+                    source: None,
+                    single_use: true,
                 }),
                 pairing_error: None,
                 pairing_result: None,

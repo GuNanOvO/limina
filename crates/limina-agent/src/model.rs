@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use limina_ipc::{Command, PairingInfo, Reply, SettingsPatch, Status};
+use limina_ipc::{Command, PairingInfo, Reply, ReplyCode, SettingsPatch, Status};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -279,7 +279,7 @@ async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                     model.pairing = None;
                 } else if let Some(result) = model.status.pairing_result.clone() {
                     if model.last_pairing_result.as_deref() != Some(result.as_str()) {
-                        model.notice = Some(t(Key::NoticePairingCompleted).to_owned());
+                        model.notice = Some(result.clone());
                         if model.view == View::Pairing {
                             model.view = View::Status;
                         }
@@ -752,6 +752,14 @@ pub async fn worker(
                         .await;
                         match reply {
                             Ok(reply) => {
+                                if reply.code == Some(ReplyCode::PairingCancelled) {
+                                    if let Ok(mut model) = model.lock() {
+                                        model.busy = false;
+                                        model.notice =
+                                            Some(t(Key::NoticePairingCancelled).to_owned());
+                                    }
+                                    return;
+                                }
                                 let ok = reply.ok;
                                 apply_reply(&model, reply);
                                 if ok {

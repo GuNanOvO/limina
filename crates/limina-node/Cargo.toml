@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 getrandom.workspace = true
+gethostname.workspace = true
 limina-config = { path = "../limina-config" }
 limina-discovery = { path = "../limina-discovery" }
 limina-helper = { path = "../limina-helper" }

@@ -351,10 +351,6 @@ pub(crate) fn refresh_peer_views(status: &Arc<Mutex<Status>>, store: &PeerStore)
     }
 }
 
-pub(crate) fn short_network(id: &str) -> String {
-    id.chars().take(8).collect()
-}
-
 pub(crate) fn hex_decode(text: &str) -> Option<Vec<u8>> {
     if text.len() % 2 != 0 {
         return None;
@@ -1026,10 +1022,15 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let local = identity.peer_id();
     let daemon_uid = libc_getuid();
     let uid = args.target_uid.unwrap_or(daemon_uid);
-    let name = args
-        .name
-        .clone()
-        .unwrap_or_else(|| std::env::var("HOSTNAME").unwrap_or_else(|_| "limina".to_owned()));
+    let hostname = gethostname::gethostname()
+        .into_string()
+        .ok()
+        .and_then(|name| (!name.trim().is_empty()).then_some(name));
+    let name = limina_node::naming::resolve_device_name(
+        args.name.as_deref(),
+        settings.device_name.as_deref(),
+        hostname.as_deref(),
+    );
     let mut network_state = NetworkState::load(NetworkStore::load(paths.networks_path())?, local)?;
     {
         let peers = store.lock().expect("peer store mutex");
@@ -1041,6 +1042,9 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(topology) = network_state.topology() {
         let announcement = topology.local_layout(local);
         let _ = layout.lock().expect("layout mutex").apply(announcement);
+    }
+    if let Err(err) = network_state.migrate_names(&name) {
+        tracing::warn!(%err, "legacy network/member names not migrated");
     }
     network_state.set_local_name(&name);
     let network_state = Arc::new(Mutex::new(network_state));
@@ -1117,6 +1121,9 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         operation: Arc::new(tokio::sync::Mutex::new(())),
         networks: network_state.clone(),
         local_name: name.clone(),
+        connect_cancel: Arc::new(Mutex::new(None)),
+        cooldown_until: Arc::new(Mutex::new(None)),
+        code_ttl: crate::pairing::PAIRING_CODE_TTL,
     });
     let socket = args
         .control_socket

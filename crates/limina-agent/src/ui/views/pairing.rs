@@ -125,6 +125,38 @@ impl AgentApp {
                         .size(11.0)
                         .color(INK),
                     );
+                    if let Some(source) = pairing.source.as_deref() {
+                        ui.label(
+                            egui::RichText::new(i18n::format(
+                                Key::PairingSource,
+                                &[("source", source)],
+                            ))
+                            .size(10.0)
+                            .color(INK),
+                        );
+                    }
+                    if let Some(expires_at) = pairing.expires_at_unix_ms {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|duration| duration.as_millis() as u64)
+                            .unwrap_or(0);
+                        let seconds = expires_at.saturating_sub(now) / 1000;
+                        ui.label(
+                            egui::RichText::new(i18n::format(
+                                Key::PairingCountdown,
+                                &[("seconds", &seconds.to_string())],
+                            ))
+                            .size(10.0)
+                            .color(INK),
+                        );
+                    }
+                    if pairing.single_use {
+                        ui.label(
+                            egui::RichText::new(t(Key::PairingSingleUse))
+                                .size(10.0)
+                                .color(INK),
+                        );
+                    }
                 });
             ui.add_space(14.0);
             Self::pair_map(ui);

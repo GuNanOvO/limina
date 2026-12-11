@@ -1,21 +1,49 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use limina_config::{Identity, PeerRecord, PeerStore};
+use limina_config::{Identity, NEW_NETWORK_NAME, PeerRecord, PeerStore};
 use limina_ipc::{PairingInfo, Reply, ReplyCode, Status};
 use limina_layout::Layout;
 use limina_node::hex;
+use limina_node::naming::{network_display_name, peer_display_name};
 use limina_node::network::NetworkState;
-use limina_pair::{PairingCode, pair_controlled_with_network, pair_controller_with_port_network};
+use limina_pair::{
+    PairingCode, pair_controlled_with_network_device_name,
+    pair_controller_with_port_network_device_name,
+};
 use limina_proto::{LayoutEdge, OutputAnnounce, PeerId, Side};
+use limina_tls::fingerprint;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::runtime::{
-    Event, SESSION_PORT, persist_layout, refresh_network_status, refresh_peer_views, short_network,
+    Event, SESSION_PORT, persist_layout, refresh_network_status, refresh_peer_views,
 };
+
+const PAIRING_COOLDOWN: Duration = Duration::from_secs(10);
+pub(crate) const PAIRING_CODE_TTL: Duration = Duration::from_secs(120);
+
+fn cooldown_remaining_at(until: Option<Instant>, now: Instant) -> Option<u64> {
+    let deadline = until?;
+    if now >= deadline {
+        return None;
+    }
+    Some((deadline - now).as_secs().max(1))
+}
+
+fn begin_cooldown(until: &Arc<Mutex<Option<Instant>>>) {
+    if let Ok(mut until) = until.lock() {
+        *until = Some(Instant::now() + PAIRING_COOLDOWN);
+    }
+}
+
+fn clear_cooldown(until: &Arc<Mutex<Option<Instant>>>) {
+    if let Ok(mut until) = until.lock() {
+        *until = None;
+    }
+}
 
 pub(crate) struct PairingService {
     pub(crate) identity: Arc<Identity>,
@@ -31,6 +59,9 @@ pub(crate) struct PairingService {
     pub(crate) operation: Arc<tokio::sync::Mutex<()>>,
     pub(crate) networks: Arc<Mutex<NetworkState>>,
     pub(crate) local_name: String,
+    pub(crate) connect_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    pub(crate) cooldown_until: Arc<Mutex<Option<Instant>>>,
+    pub(crate) code_ttl: Duration,
 }
 
 fn apply_default_layout(
@@ -85,7 +116,65 @@ fn apply_default_layout(
     }
 }
 
+fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+fn pairing_success_text(local_name: &str, peer_name: &str, cert: &[u8]) -> String {
+    format!(
+        "paired with {} ({}) as {}",
+        peer_display_name(Some(peer_name)),
+        limina_node::hex(&fingerprint(cert)),
+        local_name
+    )
+}
+
 impl PairingService {
+    fn cooldown_remaining(&self) -> Option<u64> {
+        let mut until = self.cooldown_until.lock().ok()?;
+        let deadline = (*until)?;
+        let now = Instant::now();
+        let remaining = cooldown_remaining_at(Some(deadline), now);
+        if remaining.is_none() {
+            *until = None;
+        }
+        remaining
+    }
+
+    fn listener_active(&self) -> bool {
+        let Ok(mut slot) = self.task.lock() else {
+            return true;
+        };
+        if slot.as_ref().is_some_and(|task| task.is_finished()) {
+            *slot = None;
+        }
+        slot.is_some()
+    }
+
+    async fn cancel_connect(&self) {
+        let sender = self
+            .connect_cancel
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(sender) = sender {
+            let _ = sender.send(());
+        }
+    }
+
+    fn cooldown_reply(&self) -> Option<Reply> {
+        self.cooldown_remaining().map(|seconds| {
+            Reply::coded(
+                ReplyCode::PairingCooldown,
+                format!("pairing cooldown active for {seconds}s"),
+            )
+            .with_param("seconds", seconds.to_string())
+        })
+    }
+
     pub(crate) fn snapshot(&self) -> Option<Status> {
         self.status.lock().ok().map(|status| status.clone())
     }
@@ -101,6 +190,20 @@ impl PairingService {
     pub(crate) async fn start(&self, listen: Option<&str>) -> Reply {
         let _operation = self.operation.lock().await;
         self.abort().await;
+        if self
+            .connect_cancel
+            .lock()
+            .map(|slot| slot.is_some())
+            .unwrap_or(false)
+        {
+            return Reply::coded(
+                ReplyCode::PairingFailed,
+                "another pairing operation is active",
+            );
+        }
+        if let Some(reply) = self.cooldown_reply() {
+            return reply;
+        }
         let address: std::net::SocketAddr = match (listen.unwrap_or(&self.default_listen)).parse() {
             Ok(address) => address,
             Err(err) => {
@@ -133,21 +236,21 @@ impl PairingService {
         };
         let (network_id, network_name) = {
             let mut networks = self.networks.lock().expect("network state mutex");
-            let id = match networks.ensure_active(&self.local_name) {
+            let id = match networks.ensure_active(NEW_NETWORK_NAME) {
                 Ok(id) => id,
                 Err(err) => {
                     return Reply::coded(
                         ReplyCode::NetworkSetupFailed,
                         format!("network setup failed: {err}"),
                     )
-                    .with_param("network", self.local_name.as_str());
+                    .with_param("network", NEW_NETWORK_NAME);
                 }
             };
             let name = networks
                 .store()
                 .get(&id)
-                .map(|network| network.name.clone())
-                .unwrap_or_else(|| "Network".to_owned());
+                .map(|network| network_display_name(Some(&network.name)))
+                .unwrap_or_else(|| NEW_NETWORK_NAME.to_owned());
             (id, name)
         };
         let code = match PairingCode::generate() {
@@ -164,6 +267,12 @@ impl PairingService {
             address: actual.to_string(),
             network_id: Some(network_id.clone()),
             network_name: Some(network_name.clone()),
+            expires_at_unix_ms: Some(
+                unix_ms_now()
+                    .saturating_add(self.code_ttl.as_millis().min(u128::from(u64::MAX)) as u64),
+            ),
+            source: None,
+            single_use: true,
         };
         let _ = self
             .events
@@ -189,15 +298,24 @@ impl PairingService {
         let networks = self.networks.clone();
         let network_id_for_task = network_id.clone();
         let network_name_for_task = network_name.clone();
+        let local_name_for_task = self.local_name.clone();
+        let cooldown_until = self.cooldown_until.clone();
+        let task_slot = self.task.clone();
         let code_display = code.to_string();
+        let code_ttl = self.code_ttl;
         let task = tokio::spawn(async move {
-            let accepted = tokio::time::timeout(Duration::from_secs(120), listener.accept()).await;
-            let result = match accepted {
+            let accepted = tokio::time::timeout(code_ttl, listener.accept()).await;
+            let result: Result<(PeerId, String), String> = match accepted {
                 Ok(Ok((mut stream, peer))) => {
+                    if let Ok(mut status) = status.lock() {
+                        if let Some(info) = status.pairing.as_mut() {
+                            info.source = Some(peer.ip().to_string());
+                        }
+                    }
                     let cert = identity.tls().cert_der().to_vec();
                     let handshake = tokio::time::timeout(
                         Duration::from_secs(15),
-                        pair_controlled_with_network(
+                        pair_controlled_with_network_device_name(
                             &mut stream,
                             &code,
                             identity.peer_id(),
@@ -206,17 +324,19 @@ impl PairingService {
                             session_port,
                             network_id_for_task.clone(),
                             network_name_for_task.clone(),
+                            local_name_for_task.clone(),
                             |message| identity.sign(message),
                         ),
                     )
                     .await;
                     match handshake {
                         Ok(Ok(paired)) => {
+                            let peer_name = peer_display_name(Some(&paired.device_name));
                             let record = PeerRecord::new_with_cert(
                                 paired.peer_id,
-                                "paired",
+                                peer_name.clone(),
                                 None,
-                                Some(paired.cert),
+                                Some(paired.cert.clone()),
                             )
                             .and_then(|record| {
                                 let port = if paired.session_port == 0 {
@@ -248,8 +368,8 @@ impl PairingService {
                                                 if state.active()
                                                     == Some(network_id_for_task.as_str())
                                                 {
-                                                    let _ =
-                                                        state.add_member(paired.peer_id, "paired");
+                                                    let _ = state
+                                                        .add_member(paired.peer_id, &peer_name);
                                                     let _ = state.place_new_member(paired.peer_id);
                                                 }
                                             }
@@ -267,7 +387,12 @@ impl PairingService {
                                                     inviter: true,
                                                 })
                                                 .await;
-                                            Ok(paired.peer_id)
+                                            let text = pairing_success_text(
+                                                &local_name_for_task,
+                                                &peer_name,
+                                                &paired.cert,
+                                            );
+                                            Ok((paired.peer_id, text))
                                         }
                                         Err(err) => Err(err.to_string()),
                                     }
@@ -286,12 +411,19 @@ impl PairingService {
                 status.pairing = None;
                 status.pairing_active = false;
                 match &result {
-                    Ok(peer) => {
-                        status.pairing_result = Some(format!("paired peer {}", hex(&peer.0)));
+                    Ok((_, text)) => {
+                        status.pairing_result = Some(text.clone());
                         status.pairing_error = None;
                     }
                     Err(err) => status.pairing_error = Some(err.clone()),
                 }
+            }
+            match result {
+                Ok(_) => clear_cooldown(&cooldown_until),
+                Err(_) => begin_cooldown(&cooldown_until),
+            }
+            if let Ok(mut slot) = task_slot.lock() {
+                *slot = None;
             }
             let _ = events.send(Event::PairDone).await;
         });
@@ -302,6 +434,44 @@ impl PairingService {
     }
 
     pub(crate) async fn connect(&self, address: &str, code: &str, name: Option<&str>) -> Reply {
+        if let Some(reply) = self.cooldown_reply() {
+            return reply;
+        }
+        if self.listener_active() {
+            return Reply::coded(
+                ReplyCode::PairingFailed,
+                "another pairing operation is active",
+            );
+        }
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        {
+            let Ok(mut slot) = self.connect_cancel.lock() else {
+                return Reply::coded(ReplyCode::PairingFailed, "pairing state unavailable");
+            };
+            if slot.is_some() {
+                return Reply::coded(
+                    ReplyCode::PairingFailed,
+                    "another pairing operation is active",
+                );
+            }
+            *slot = Some(cancel_tx);
+        }
+        let result = tokio::select! {
+            reply = self.connect_inner(address, code, name) => reply,
+            _ = &mut cancel_rx => Reply::coded(ReplyCode::PairingCancelled, "pairing cancelled"),
+        };
+        if let Ok(mut slot) = self.connect_cancel.lock() {
+            *slot = None;
+        }
+        if result.ok || result.code == Some(ReplyCode::PairingCancelled) {
+            clear_cooldown(&self.cooldown_until);
+        } else {
+            begin_cooldown(&self.cooldown_until);
+        }
+        result
+    }
+
+    async fn connect_inner(&self, address: &str, code: &str, name: Option<&str>) -> Reply {
         let code = match PairingCode::new(code) {
             Ok(code) => code,
             Err(err) => return Reply::coded(ReplyCode::PairingCodeInvalid, err.to_string()),
@@ -331,13 +501,14 @@ impl PairingService {
         let cert = self.identity.tls().cert_der().to_vec();
         let handshake = tokio::time::timeout(
             Duration::from_secs(15),
-            pair_controller_with_port_network(
+            pair_controller_with_port_network_device_name(
                 &mut stream,
                 &code,
                 self.identity.peer_id(),
                 cert,
                 self.identity.public_key(),
                 self.session_port,
+                self.local_name.clone(),
                 |message| self.identity.sign(message),
             ),
         )
@@ -360,16 +531,15 @@ impl PairingService {
                 } else {
                     paired.network_id.clone()
                 };
-                let network_name = if paired.network_name.is_empty() {
-                    format!("Network {}", short_network(&network_id))
-                } else {
-                    paired.network_name.clone()
-                };
+                let network_name = network_display_name(Some(&paired.network_name));
+                let peer_name = name
+                    .and_then(limina_node::naming::normalize_name)
+                    .unwrap_or_else(|| peer_display_name(Some(&paired.device_name)));
                 let record = PeerRecord::new_with_cert(
                     paired.peer_id,
-                    name.unwrap_or("paired"),
+                    peer_name.clone(),
                     None,
-                    Some(paired.cert),
+                    Some(paired.cert.clone()),
                 )
                 .and_then(|record| {
                     record
@@ -399,8 +569,7 @@ impl PairingService {
                             let mut state = self.networks.lock().expect("network state mutex");
                             let mut topology =
                                 limina_layout::Topology::empty(self.local, &self.local_name);
-                            let joined_name = name.unwrap_or("paired");
-                            let _ = topology.upsert_node(paired.peer_id, joined_name);
+                            let _ = topology.upsert_node(paired.peer_id, &peer_name);
                             match state.join(&network_id, &network_name, topology.announcement()) {
                                 Ok(active) => active,
                                 Err(err) => {
@@ -420,10 +589,10 @@ impl PairingService {
                         );
                         if let Ok(mut status) = self.status.lock() {
                             status.pairing_error = None;
-                            status.pairing_result = Some(format!(
-                                "joined network {} with peer {}",
-                                short_network(&network_id),
-                                hex(&paired.peer_id.0)
+                            status.pairing_result = Some(pairing_success_text(
+                                &self.local_name,
+                                &peer_name,
+                                &paired.cert,
                             ));
                         }
                         if joined_active {
@@ -467,11 +636,147 @@ impl PairingService {
     pub(crate) async fn cancel(&self) {
         let _operation = self.operation.lock().await;
         self.abort().await;
+        self.cancel_connect().await;
         if let Ok(mut status) = self.status.lock() {
             status.pairing = None;
             status.pairing_active = false;
             status.pairing_error = None;
             status.pairing_result = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cooldown_is_bounded_and_recoverable() {
+        let now = Instant::now();
+        let until = now + PAIRING_COOLDOWN;
+        assert_eq!(cooldown_remaining_at(Some(until), now), Some(10));
+        assert_eq!(
+            cooldown_remaining_at(Some(until), until + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(cooldown_remaining_at(None, now), None);
+    }
+
+    #[test]
+    fn success_text_contains_both_names_and_fingerprint() {
+        let text = pairing_success_text("Desk", "Laptop", &[7; 32]);
+        assert!(text.contains("Laptop"));
+        assert!(text.contains("Desk"));
+        let fingerprint = limina_node::hex(&fingerprint(&[7; 32]));
+        assert!(text.contains(&fingerprint));
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use limina_config::{Identity, NetworkStore, PeerStore};
+    use limina_layout::Layout;
+    use std::path::Path;
+    use tokio::io::AsyncReadExt;
+
+    async fn service(dir: &Path) -> PairingService {
+        let identity = Arc::new(Identity::load_or_create(dir).expect("identity"));
+        let local = identity.peer_id();
+        let store = Arc::new(Mutex::new(
+            PeerStore::load(dir.join("peers.toml")).expect("peers"),
+        ));
+        let networks = Arc::new(Mutex::new(
+            NetworkState::load(
+                NetworkStore::load(dir.join("networks.toml")).expect("networks"),
+                local,
+            )
+            .expect("network state"),
+        ));
+        let (events, _rx) = mpsc::channel(16);
+        PairingService {
+            identity,
+            store,
+            status: Arc::new(Mutex::new(Status::default())),
+            layout: Arc::new(Mutex::new(Layout::new())),
+            layout_path: dir.join("layout.toml"),
+            local,
+            default_listen: "127.0.0.1:0".to_owned(),
+            session_port: 0,
+            task: Arc::new(Mutex::new(None)),
+            events,
+            operation: Arc::new(tokio::sync::Mutex::new(())),
+            networks,
+            local_name: "Desk".to_owned(),
+            connect_cancel: Arc::new(Mutex::new(None)),
+            cooldown_until: Arc::new(Mutex::new(None)),
+            code_ttl: PAIRING_CODE_TTL,
+        }
+    }
+
+    #[tokio::test]
+    async fn code_expiry_clears_pairing_and_starts_cooldown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut service = service(dir.path()).await;
+        service.code_ttl = Duration::from_millis(20);
+        let reply = service.start(Some("127.0.0.1:0")).await;
+        assert!(reply.ok);
+        let info = reply
+            .status
+            .as_ref()
+            .and_then(|status| status.pairing.as_ref())
+            .expect("pairing info");
+        assert_eq!(info.network_name.as_deref(), Some(NEW_NETWORK_NAME));
+        assert!(info.expires_at_unix_ms.is_some());
+        assert!(info.single_use);
+        assert!(info.source.is_none());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let status = service.snapshot().expect("status");
+        assert!(!status.pairing_active);
+        assert!(
+            status
+                .pairing_error
+                .as_deref()
+                .is_some_and(|error| error.contains("expired"))
+        );
+
+        let second = service.start(Some("127.0.0.1:0")).await;
+        assert_eq!(second.code, Some(ReplyCode::PairingCooldown));
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_a_connecting_controller_without_success() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = service(dir.path()).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("local addr");
+        let held = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0u8; 4];
+            let _ = stream.read_exact(&mut buffer).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+
+        let address = address.to_string();
+        let (reply, _) = tokio::join!(service.connect(&address, "12345678", None), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            service.cancel().await;
+        });
+        held.abort();
+        assert_eq!(reply.code, Some(ReplyCode::PairingCancelled));
+        assert!(reply.message.contains("cancelled"));
+        assert!(!service.snapshot().expect("status").pairing_active);
+    }
+
+    #[tokio::test]
+    async fn a_failed_connect_starts_a_recoverable_cooldown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = service(dir.path()).await;
+        let first = service.connect("127.0.0.1:7382", "bad-code", None).await;
+        assert_eq!(first.code, Some(ReplyCode::PairingCodeInvalid));
+        let second = service.connect("127.0.0.1:7382", "12345678", None).await;
+        assert_eq!(second.code, Some(ReplyCode::PairingCooldown));
     }
 }

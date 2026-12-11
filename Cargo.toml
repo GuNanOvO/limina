@@ -50,6 +50,7 @@ ed25519-dalek = { version = "2", features = ["zeroize"] }
 toml = "0.8"
 tempfile = "3"
 fs2 = "0.4"
+gethostname = "1.1"
 evdev = { version = "0.13", features = ["tokio"] }
 crossbeam-queue = "0.3"
 windows-sys = { version = "0.61", features = [

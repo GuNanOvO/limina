@@ -57,9 +57,9 @@ enum CommandLine {
         /// Legacy 8-digit code shown by the other node.
         #[arg(long)]
         code: Option<String>,
-        /// Legacy name to store for this peer.
-        #[arg(long, default_value = "paired")]
-        name: String,
+        /// Optional local alias; the signed remote device name is used otherwise.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// Run the one-time system setup script.
     Setup,
@@ -811,7 +811,7 @@ fn pair_command(
     action: Option<PairCommand>,
     connect: String,
     code: Option<String>,
-    name: String,
+    name: Option<String>,
 ) -> ExitCode {
     let command = match pair_request(action, connect, code, name) {
         Ok(command) => command,
@@ -828,7 +828,7 @@ fn pair_request(
     action: Option<PairCommand>,
     connect: String,
     code: Option<String>,
-    name: String,
+    name: Option<String>,
 ) -> Result<Command, String> {
     match action {
         Some(PairCommand::Start { listen }) => Ok(Command::PairStart { listen }),
@@ -849,7 +849,7 @@ fn pair_request(
             Ok(Command::PairConnect {
                 connect,
                 code,
-                name: Some(name),
+                name,
             })
         }
     }
@@ -882,14 +882,36 @@ fn pair_start_lines(reply: &Reply) -> Result<Vec<String>, String> {
         .ok_or_else(|| "daemon returned no pairing details".to_owned())?;
     let mut lines = vec![
         format!("code:    {}", info.code),
-        format!("address: {}", info.address),
+        format!("address: {}", pairing_address(&info.address)),
+        "single use: yes".to_owned(),
     ];
     if let Some(network) = info.network_name.as_deref() {
         lines.push(format!("network: {network}"));
     } else if let Some(network) = info.network_id.as_deref() {
         lines.push(format!("network: {network}"));
     }
+    if let Some(seconds) = info.expires_at_unix_ms.map(|expires| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        expires.saturating_sub(now) / 1000
+    }) {
+        lines.push(format!("expires: {seconds}s"));
+    }
+    if let Some(source) = info.source.as_deref() {
+        lines.push(format!("source:  {source}"));
+    }
     Ok(lines)
+}
+
+fn pairing_address(address: &str) -> String {
+    for prefix in ["0.0.0.0:", "[::]:"] {
+        if let Some(port) = address.strip_prefix(prefix) {
+            return format!("port {port} (enter this host's address)");
+        }
+    }
+    address.to_owned()
 }
 
 fn topology_command(socket: &Path, action: TopologyCommand) -> ExitCode {
@@ -1999,14 +2021,14 @@ mod tests {
         assert!(action.is_none());
         assert_eq!(connect, "192.0.2.20:7382");
         assert_eq!(code.as_deref(), Some("12345678"));
-        assert_eq!(name, "paired");
+        assert_eq!(name, None);
         let request = pair_request(action, connect, code, name).expect("pair request");
         assert_eq!(
             request,
             Command::PairConnect {
                 connect: "192.0.2.20:7382".to_owned(),
                 code: "12345678".to_owned(),
-                name: Some("paired".to_owned()),
+                name: None,
             }
         );
 
@@ -2033,7 +2055,7 @@ mod tests {
 
     #[test]
     fn legacy_pair_requires_a_code() {
-        let request = pair_request(None, "127.0.0.1:7382".to_owned(), None, "paired".to_owned());
+        let request = pair_request(None, "127.0.0.1:7382".to_owned(), None, None);
         assert!(request.is_err());
     }
 
@@ -2396,6 +2418,9 @@ mod tests {
                     address: "127.0.0.1:7382".to_owned(),
                     network_id: Some("0123456789abcdef0123456789abcdef".to_owned()),
                     network_name: Some("home".to_owned()),
+                    expires_at_unix_ms: None,
+                    source: None,
+                    single_use: true,
                 }),
                 ..Status::default()
             }),
@@ -2404,8 +2429,32 @@ mod tests {
         assert!(lines.iter().any(|line| line.contains("12345678")));
         assert!(lines.iter().any(|line| line.contains("127.0.0.1:7382")));
         assert!(lines.iter().any(|line| line.contains("home")));
+        assert!(lines.iter().any(|line| line.contains("single use")));
         let reply = Reply::ok("pairing", Some(Status::default()));
         assert!(pair_start_lines(&reply).is_err());
+
+        let wildcard = Reply::ok(
+            "pairing",
+            Some(Status {
+                pairing: Some(PairingInfo {
+                    code: "12345678".to_owned(),
+                    address: "0.0.0.0:7382".to_owned(),
+                    network_id: None,
+                    network_name: Some("New network".to_owned()),
+                    expires_at_unix_ms: None,
+                    source: None,
+                    single_use: true,
+                }),
+                ..Status::default()
+            }),
+        );
+        let lines = pair_start_lines(&wildcard).expect("wildcard lines");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("enter this host's address"))
+        );
+        assert!(!lines.iter().any(|line| line.contains("0.0.0.0")));
     }
 
     #[test]
@@ -2485,6 +2534,9 @@ mod tests {
                 address: "192.0.2.44:7382".to_owned(),
                 network_id: Some("secret-network".to_owned()),
                 network_name: Some("Home".to_owned()),
+                expires_at_unix_ms: None,
+                source: None,
+                single_use: true,
             }),
             peers: vec![limina_ipc::PeerView {
                 peer_id: "0123456789abcdef0123456789abcdef".to_owned(),
