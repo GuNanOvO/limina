@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -177,6 +179,7 @@ impl SleepLatch {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) enum Event {
     EdgePrepare,
     LocalActivity {
@@ -544,6 +547,7 @@ pub(crate) fn persist_layout(path: &std::path::Path, announce: &LayoutAnnounce) 
     fs::rename(temporary, path)
 }
 
+#[cfg(unix)]
 pub(crate) fn gid_for_name(name: &str) -> Option<u32> {
     let groups = fs::read_to_string("/etc/group").ok()?;
     groups.lines().find_map(|line| {
@@ -568,6 +572,7 @@ pub(crate) fn parse_peer(text: &str) -> Option<PeerId> {
 
 // `#![forbid(unsafe_code)]` is deliberate for the daemon; fetch the uid through
 // a safe helper instead of introducing raw libc calls.
+#[cfg(unix)]
 pub(crate) fn libc_getuid() -> u32 {
     let uid = std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -580,16 +585,31 @@ pub(crate) fn libc_getuid() -> u32 {
     uid.unwrap_or(0)
 }
 
+#[cfg(windows)]
+pub(crate) fn libc_getuid() -> u32 {
+    0
+}
+
+#[cfg(unix)]
 const LOGIND_BUS: &str = "org.freedesktop.login1";
+#[cfg(unix)]
 const LOGIND_MANAGER_PATH: &str = "/org/freedesktop/login1";
+#[cfg(unix)]
 const LOGIND_MANAGER_IFACE: &str = "org.freedesktop.login1.Manager";
+#[cfg(unix)]
 const LOGIND_SEAT_IFACE: &str = "org.freedesktop.login1.Seat";
+#[cfg(unix)]
 const LOGIND_SESSION_IFACE: &str = "org.freedesktop.login1.Session";
+#[cfg(unix)]
 const LOGIND_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
 const LOGIND_REFRESH: Duration = Duration::from_secs(15);
+#[cfg(unix)]
 const LOGIND_RETRY_MIN: Duration = Duration::from_secs(1);
+#[cfg(unix)]
 const LOGIND_RETRY_MAX: Duration = Duration::from_secs(30);
 
+#[cfg(unix)]
 enum MonitorStop {
     ChannelClosed,
     Unavailable(String),
@@ -598,6 +618,7 @@ enum MonitorStop {
 /// Watch systemd-logind in a dedicated task so D-Bus latency never stalls the
 /// focus/input loop. The task owns its connection and emits coarse snapshots;
 /// the runtime decides whether a snapshot means fail closed.
+#[cfg(unix)]
 pub(crate) async fn logind_monitor(seat: String, events: mpsc::Sender<Event>) {
     let mut last = None;
     let mut backoff = LOGIND_RETRY_MIN;
@@ -627,6 +648,7 @@ pub(crate) async fn logind_monitor(seat: String, events: mpsc::Sender<Event>) {
 /// Connect, proxy, and subscription attempts are bounded; without a system bus
 /// the daemon keeps running without sleep notifications and retries with
 /// backoff instead of stalling the focus loop.
+#[cfg(unix)]
 pub(crate) async fn sleep_monitor(events: mpsc::Sender<Event>) {
     let mut backoff = LOGIND_RETRY_MIN;
     let mut warned = false;
@@ -655,6 +677,7 @@ pub(crate) async fn sleep_monitor(events: mpsc::Sender<Event>) {
     }
 }
 
+#[cfg(unix)]
 async fn monitor_prepare_for_sleep(
     events: &mpsc::Sender<Event>,
     backoff: &mut Duration,
@@ -708,6 +731,7 @@ async fn monitor_prepare_for_sleep(
 /// Read a fresh logind snapshot for the configured seat. Used after wake so a
 /// pre-sleep Allow snapshot cannot authorise capture while the session is now
 /// locked. A timeout or D-Bus miss returns None and therefore stays fail-closed.
+#[cfg(unix)]
 async fn read_logind_snapshot(seat: &str) -> Option<LogindState> {
     let connection = logind_timeout("system bus", zbus::Connection::system())
         .await
@@ -739,6 +763,7 @@ async fn read_logind_snapshot(seat: &str) -> Option<LogindState> {
     Some(read_logind_state(&session).await)
 }
 
+#[cfg(unix)]
 async fn monitor_logind(
     seat: &str,
     events: &mpsc::Sender<Event>,
@@ -874,6 +899,7 @@ async fn monitor_logind(
     }
 }
 
+#[cfg(unix)]
 async fn login1_proxy<'a>(
     connection: &'a zbus::Connection,
     path: &str,
@@ -895,6 +921,7 @@ async fn login1_proxy<'a>(
         .map_err(|err| format!("{interface} proxy at {path}: {err}"))
 }
 
+#[cfg(unix)]
 async fn logind_timeout<T>(
     what: &str,
     future: impl Future<Output = zbus::Result<T>>,
@@ -906,6 +933,7 @@ async fn logind_timeout<T>(
     }
 }
 
+#[cfg(unix)]
 async fn read_logind_state(session: &zbus::Proxy<'_>) -> LogindState {
     let locked =
         match logind_timeout("LockedHint", session.get_property::<bool>("LockedHint")).await {
@@ -947,6 +975,7 @@ async fn read_logind_state(session: &zbus::Proxy<'_>) -> LogindState {
     }
 }
 
+#[cfg(unix)]
 async fn emit_logind(
     events: &mpsc::Sender<Event>,
     last: &mut Option<LogindState>,
@@ -962,6 +991,7 @@ async fn emit_logind(
     true
 }
 
+#[cfg(unix)]
 async fn next_stream_item<S>(stream: &mut std::pin::Pin<&mut S>) -> Option<S::Item>
 where
     S: zbus::export::futures_core::Stream,
@@ -969,13 +999,69 @@ where
     std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
 }
 
+#[cfg(any(windows, test))]
+fn session_logind_state(
+    session: Option<u32>,
+    locked: Option<bool>,
+    target_uid: u32,
+) -> LogindState {
+    match session {
+        Some(_) => LogindState {
+            locked,
+            active: Some(locked.is_some()),
+            active_uid: Some(target_uid),
+        },
+        None => LogindState {
+            locked: None,
+            active: Some(false),
+            active_uid: None,
+        },
+    }
+}
+
+#[cfg(windows)]
+async fn windows_session_monitor(events: mpsc::Sender<Event>, target_uid: u32) {
+    let mut last = None;
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let session = limina_ipc::active_session_id();
+        let locked = session.and_then(limina_ipc::session_locked);
+        let state = session_logind_state(session, locked, target_uid);
+        if last == Some(state) {
+            continue;
+        }
+        if events.send(Event::LogindState(state)).await.is_err() {
+            return;
+        }
+        last = Some(state);
+    }
+}
+
 pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    run_inner(args, None).await
+}
+
+#[cfg(windows)]
+pub(crate) async fn run_with_shutdown(
+    args: Args,
+    shutdown: Arc<AtomicBool>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_inner(args, Some(shutdown)).await
+}
+
+async fn run_inner(
+    args: Args,
+    shutdown: Option<Arc<AtomicBool>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let paths = match (&args.config_dir, &args.runtime_dir) {
         (Some(config), Some(runtime)) => Paths::from_dirs(config, runtime),
         (None, None) => Paths::from_env()?,
         _ => return Err("--config-dir and --runtime-dir must be used together".into()),
     };
     fs::create_dir_all(&paths.config_dir)?;
+    #[cfg(unix)]
     let _ = fs::set_permissions(&paths.config_dir, fs::Permissions::from_mode(0o700));
     fs::create_dir_all(&paths.runtime_dir)?;
     let settings_path = paths.settings_path();
@@ -1148,10 +1234,16 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         cooldown_until: Arc::new(Mutex::new(None)),
         code_ttl: crate::pairing::PAIRING_CODE_TTL,
     });
+    #[cfg(unix)]
     let socket = args
         .control_socket
         .clone()
         .unwrap_or_else(|| paths.runtime_dir.join("control.sock"));
+    #[cfg(windows)]
+    let socket = args
+        .control_socket
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(limina_ipc::WINDOWS_PIPE_PATH));
     tokio::spawn(serve_control(
         socket,
         args.control_group.clone(),
@@ -1163,8 +1255,13 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         events_tx.clone(),
         clipboard_tx.clone(),
     ));
-    tokio::spawn(logind_monitor(args.seat.clone(), events_tx.clone()));
-    tokio::spawn(sleep_monitor(events_tx.clone()));
+    #[cfg(unix)]
+    {
+        tokio::spawn(logind_monitor(args.seat.clone(), events_tx.clone()));
+        tokio::spawn(sleep_monitor(events_tx.clone()));
+    }
+    #[cfg(windows)]
+    tokio::spawn(windows_session_monitor(events_tx.clone(), uid));
 
     let listen: std::net::SocketAddr = args.listen.parse()?;
     if args.discovery {
@@ -1218,8 +1315,13 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         None
     } else if let Some(path) = args.helper_socket.clone() {
         let input_tx = input_tx.clone();
+        #[cfg(windows)]
+        let helper_exe = args.helper_exe.clone();
+        #[cfg(not(windows))]
+        let helper_exe = None;
         tokio::spawn(helper_loop(
             path,
+            helper_exe,
             input_tx,
             helper_rx,
             helper_critical_rx,
@@ -1322,6 +1424,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         clipboard_dedupe: ClipboardDedupe::default(),
         clipboard_active: HashMap::new(),
         shutdown_requested: false,
+        shutdown,
         settings_path,
         settings,
         shortcut_filter: ShortcutFilter::new(shortcut_rules),
@@ -1498,6 +1601,7 @@ struct Runtime {
     last_input_reject: Option<(PeerId, u32, String)>,
     local_capture: bool,
     target_uid: u32,
+    #[cfg_attr(windows, allow(dead_code))]
     seat: String,
     logind_lockdown: bool,
     /// True only for a confirmed locked target-user session with the local
@@ -1512,6 +1616,7 @@ struct Runtime {
     clipboard_dedupe: ClipboardDedupe,
     clipboard_active: HashMap<[u8; 16], PeerId>,
     shutdown_requested: bool,
+    shutdown: Option<Arc<AtomicBool>>,
     settings_path: PathBuf,
     settings: LocalSettings,
     shortcut_filter: ShortcutFilter,
@@ -2111,6 +2216,13 @@ impl Runtime {
 
     async fn run_loop(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         loop {
+            if self
+                .shutdown
+                .as_ref()
+                .is_some_and(|shutdown| shutdown.load(Ordering::Acquire))
+            {
+                return Ok(());
+            }
             let wake = tokio::select! {
                 _ = self.watchdog.tick() => Wake::Watchdog,
                 _ = self.focus_announce.tick() => Wake::FocusTick,
@@ -2121,6 +2233,7 @@ impl Runtime {
             };
             match wake {
                 Wake::Watchdog => {
+                    #[cfg(unix)]
                     let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
                 }
                 Wake::FocusTick => self.on_focus_tick().await,
@@ -3739,11 +3852,14 @@ impl Runtime {
         // session may have locked while suspended, and a stale pre-sleep
         // "Allow" must never re-enable capture. If the query fails, stay
         // fail-closed and let logind's normal monitor/Resume path recover.
+        #[cfg(unix)]
         let fresh = if restore_session {
             read_logind_snapshot(&self.seat).await
         } else {
             None
         };
+        #[cfg(windows)]
+        let fresh = None;
         if let Some(state) = fresh {
             self.on_logind_state(state).await;
         }
@@ -5637,6 +5753,29 @@ mod logind_policy_tests {
         assert_eq!(latch.leave(), Some((false, false)));
         assert!(latch.enter(true, false));
         assert_eq!(latch.leave(), Some((true, false)));
+    }
+}
+
+#[cfg(test)]
+mod windows_session_policy_tests {
+    use super::session_logind_state;
+
+    #[test]
+    fn unlocked_session_allows_and_locked_or_missing_session_fails_closed() {
+        let unlocked = session_logind_state(Some(2), Some(false), 0);
+        assert_eq!(unlocked.locked, Some(false));
+        assert_eq!(unlocked.active, Some(true));
+        assert_eq!(unlocked.active_uid, Some(0));
+
+        let locked = session_logind_state(Some(2), Some(true), 0);
+        assert_eq!(locked.locked, Some(true));
+
+        let unavailable = session_logind_state(Some(2), None, 0);
+        assert_eq!(unavailable.active, Some(false));
+
+        let disconnected = session_logind_state(None, None, 0);
+        assert_eq!(disconnected.active, Some(false));
+        assert_eq!(disconnected.locked, None);
     }
 }
 

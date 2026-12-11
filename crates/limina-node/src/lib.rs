@@ -13,6 +13,7 @@ pub mod naming;
 pub mod network;
 pub mod release;
 pub mod watchdog;
+pub mod windows_session;
 
 use std::fmt::Write as _;
 

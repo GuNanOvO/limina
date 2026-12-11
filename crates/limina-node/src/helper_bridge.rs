@@ -116,6 +116,7 @@ pub(crate) async fn apply_pending(
 
 pub(crate) async fn helper_loop(
     path: PathBuf,
+    expected_exe: Option<PathBuf>,
     input_tx: mpsc::Sender<InputEvent>,
     mut commands: mpsc::Receiver<HelperCommand>,
     mut critical: mpsc::UnboundedReceiver<HelperCommand>,
@@ -124,14 +125,32 @@ pub(crate) async fn helper_loop(
 ) {
     let mut capture_requested = false;
     loop {
-        let mut helper = match HelperClient::connect(&path).await {
-            Ok(helper) => helper,
-            Err(err) => {
-                tracing::warn!(%err, "helper connect failed; retrying");
+        let mut helper =
+            match HelperClient::connect_with_expected(&path, expected_exe.as_deref()).await {
+                Ok(helper) => helper,
+                Err(err) => {
+                    tracing::warn!(%err, "helper connect failed; retrying");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
+        match helper.version().await {
+            Ok(version) if version == limina_helper::PROTOCOL_VERSION => {}
+            Ok(version) => {
+                tracing::warn!(
+                    version,
+                    expected = limina_helper::PROTOCOL_VERSION,
+                    "helper protocol mismatch; refusing this helper"
+                );
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
-        };
+            Err(err) => {
+                tracing::warn!(%err, "helper version request failed; retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        }
         let mut capture_updates = helper.take_capture_updates();
         let mut local_activity = helper.take_local_activity();
         let mut local_keys = helper.take_local_keys();

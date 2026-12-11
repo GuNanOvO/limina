@@ -2,18 +2,19 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use limina_ipc::{ClipboardEvent, Command, Reply, ReplyCode, Status};
+use limina_ipc::{
+    ClipboardEvent, Command, ControlConnection, PeerIdentity, Reply, ReplyCode, Status, bind,
+};
 use limina_layout::Layout;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::pairing::PairingService;
-use crate::runtime::{Event, gid_for_name, persist_layout};
+#[cfg(unix)]
+use crate::runtime::gid_for_name;
+use crate::runtime::{Event, persist_layout};
 
 /// Overrides the executable allowlist for development and integration tests.
 /// Absolute paths are merged into the built-in list; relative entries are
@@ -23,6 +24,7 @@ const CONTROL_ALLOW_EXE_ENV: &str = "LIMINA_CONTROL_ALLOW_EXE";
 /// Executables that may talk to the control socket. Root and the target user
 /// are still checked first; this list prevents another binary run by an
 /// otherwise acceptable uid from issuing privileged daemon commands.
+#[cfg(unix)]
 const DEFAULT_CONTROL_EXES: [&str; 6] = [
     "/usr/local/bin/limina",
     "/usr/local/bin/limina-agent",
@@ -32,7 +34,11 @@ const DEFAULT_CONTROL_EXES: [&str; 6] = [
     "/usr/bin/limina-bridge",
 ];
 
+#[cfg(windows)]
+const WINDOWS_CONTROL_EXES: [&str; 3] = ["limina.exe", "limina-agent.exe", "limina-bridge.exe"];
+
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) enum ControlReject {
     Uid { uid: u32 },
     PidUnavailable { uid: u32 },
@@ -70,11 +76,26 @@ fn control_exe_allowlist_with(extra: Option<&OsStr>) -> Vec<PathBuf> {
 }
 
 fn control_exe_entries(extra: Option<&OsStr>) -> Vec<PathBuf> {
+    #[cfg(unix)]
     let mut entries: Vec<PathBuf> = DEFAULT_CONTROL_EXES.iter().map(PathBuf::from).collect();
+    #[cfg(windows)]
+    let mut entries: Vec<PathBuf> = {
+        let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        else {
+            return Vec::new();
+        };
+        WINDOWS_CONTROL_EXES
+            .iter()
+            .map(|name| dir.join(name))
+            .collect()
+    };
     let Some(extra) = extra else {
         return entries;
     };
-    for entry in extra.to_string_lossy().split(':') {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    for entry in extra.to_string_lossy().split(separator) {
         if entry.is_empty() {
             continue;
         }
@@ -105,32 +126,13 @@ fn canonical_allowlist(entries: Vec<PathBuf>) -> Vec<PathBuf> {
     allowed
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ProcExe {
-    Resolved(PathBuf),
-    Unreadable,
-    Unavailable,
-}
-
-fn proc_exe(pid: u32) -> ProcExe {
-    let path = Path::new("/proc").join(pid.to_string()).join("exe");
-    match fs::canonicalize(&path) {
-        Ok(path) => ProcExe::Resolved(path),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => ProcExe::Unreadable,
-        Err(_) => ProcExe::Unavailable,
-    }
-}
-
-/// Fallback identity check for the cross-UID case. The daemon runs as the
-/// dedicated `limina` user and cannot read `/proc/<pid>/exe` for the desktop
-/// user (ptrace_may_access). `argv[0]` is client-controlled, so this is only
-/// used after the uid gate and only against the canonical allowlist; the
-/// socket is already owned by the same uid.
+#[cfg(unix)]
 fn cmdline_matches_allowlist(pid: u32, allowlist: &[PathBuf]) -> bool {
     let path = Path::new("/proc").join(pid.to_string()).join("cmdline");
     cmdline_matches_allowlist_at(&path, allowlist)
 }
 
+#[cfg(unix)]
 fn cmdline_matches_allowlist_at(path: &Path, allowlist: &[PathBuf]) -> bool {
     cmdline_matches_allowlist_in(
         path,
@@ -139,6 +141,7 @@ fn cmdline_matches_allowlist_at(path: &Path, allowlist: &[PathBuf]) -> bool {
     )
 }
 
+#[cfg(unix)]
 fn cmdline_matches_allowlist_in(
     path: &Path,
     allowlist: &[PathBuf],
@@ -175,6 +178,7 @@ fn cmdline_matches_allowlist_in(
 /// Fail closed unless the uid is root/target and the peer executable resolves
 /// to an allowlisted canonical path. `pid`/`exe` are `None` when the kernel or
 /// procfs could not provide them.
+#[cfg(unix)]
 fn authorize_peer(
     uid: u32,
     pid: Option<u32>,
@@ -198,6 +202,63 @@ fn authorize_peer(
     }
 }
 
+#[cfg(windows)]
+fn authorize_windows_peer(peer: &PeerIdentity, allowlist: &[PathBuf]) -> Result<(), ControlReject> {
+    let pid = peer.pid.ok_or(ControlReject::PidUnavailable { uid: 0 })?;
+    let exe = peer
+        .exe
+        .as_deref()
+        .ok_or(ControlReject::ExeUnavailable { uid: 0, pid })?;
+    if peer.session_id == Some(0) || peer.session_id != limina_ipc::active_session_id() {
+        return Err(ControlReject::ExeNotAllowed {
+            uid: 0,
+            pid,
+            exe: exe.to_path_buf(),
+        });
+    }
+    if allowlist.iter().any(|allowed| allowed == exe) {
+        Ok(())
+    } else {
+        Err(ControlReject::ExeNotAllowed {
+            uid: 0,
+            pid,
+            exe: exe.to_path_buf(),
+        })
+    }
+}
+
+#[cfg(unix)]
+fn authorize_connection(
+    peer: &PeerIdentity,
+    allowed_uid: u32,
+    allowlist: &[PathBuf],
+) -> Result<bool, ControlReject> {
+    let uid = peer.uid.ok_or(ControlReject::Uid { uid: u32::MAX })?;
+    let pid = peer.pid;
+    let exe = peer.exe.as_deref();
+    match authorize_peer(uid, pid, exe, allowed_uid, allowlist) {
+        Ok(()) => Ok(false),
+        Err(reject)
+            if uid == allowed_uid
+                && peer.exe.is_none()
+                && pid.is_some_and(|pid| cmdline_matches_allowlist(pid, allowlist)) =>
+        {
+            let _ = reject;
+            Ok(true)
+        }
+        Err(reject) => Err(reject),
+    }
+}
+
+#[cfg(windows)]
+fn authorize_connection(
+    peer: &PeerIdentity,
+    _allowed_uid: u32,
+    allowlist: &[PathBuf],
+) -> Result<bool, ControlReject> {
+    authorize_windows_peer(peer, allowlist).map(|()| false)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_control(
     socket: PathBuf,
@@ -210,65 +271,61 @@ pub(crate) async fn serve_control(
     events: mpsc::Sender<Event>,
     clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
 ) {
-    if let Some(parent) = socket.parent() {
-        let _ = fs::create_dir_all(parent);
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o755));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = socket.parent() {
+            let _ = fs::create_dir_all(parent);
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o755));
+        }
+        let _ = fs::remove_file(&socket);
     }
-    let _ = fs::remove_file(&socket);
-    let listener = match UnixListener::bind(&socket) {
+    let mut listener = match bind(&socket).await {
         Ok(listener) => listener,
         Err(err) => {
-            tracing::error!(%err, "control socket bind failed");
+            tracing::error!(%err, "control endpoint bind failed");
             return;
         }
     };
-    let mode = if control_group.is_some() {
-        0o660
-    } else {
-        0o600
-    };
-    let _ = fs::set_permissions(&socket, fs::Permissions::from_mode(mode));
-    if let Some(group) = control_group.as_deref() {
-        if let Some(gid) = gid_for_name(group) {
-            let _ = std::os::unix::fs::chown(&socket, None, Some(gid));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if control_group.is_some() {
+            0o660
+        } else {
+            0o600
+        };
+        let _ = fs::set_permissions(&socket, fs::Permissions::from_mode(mode));
+        if let Some(group) = control_group.as_deref() {
+            if let Some(gid) = gid_for_name(group) {
+                let _ = std::os::unix::fs::chown(&socket, None, Some(gid));
+            }
         }
+        let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
     }
-    let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
+    #[cfg(windows)]
+    let _ = (&control_group, allowed_uid);
     let allowlist = control_exe_allowlist();
     loop {
-        let (stream, _) = match listener.accept().await {
+        let connection = match listener.accept().await {
             Ok(value) => value,
             Err(err) => {
                 tracing::warn!(%err, "control accept failed");
                 continue;
             }
         };
-        let cred = match stream.peer_cred() {
-            Ok(cred) => cred,
-            Err(err) => {
-                tracing::warn!(%err, "control peer rejected: credentials unavailable");
-                continue;
+        let peer = connection.peer_identity().clone();
+        match authorize_connection(&peer, allowed_uid, &allowlist) {
+            Ok(fallback) => {
+                if fallback {
+                    tracing::debug!(
+                        pid = ?peer.pid,
+                        "control peer exe is unreadable cross-uid; accepted via cmdline allowlist"
+                    );
+                }
             }
-        };
-        let uid = cred.uid();
-        let pid = cred.pid().and_then(|pid| u32::try_from(pid).ok());
-        let peer_exe = pid.map(proc_exe);
-        let exe = match &peer_exe {
-            Some(ProcExe::Resolved(path)) => Some(path.as_path()),
-            _ => None,
-        };
-        if let Err(reject) = authorize_peer(uid, pid, exe, allowed_uid, &allowlist) {
-            let cross_uid_fallback = uid == allowed_uid
-                && matches!(peer_exe, Some(ProcExe::Unreadable))
-                && pid.is_some_and(|pid| cmdline_matches_allowlist(pid, &allowlist));
-            if cross_uid_fallback {
-                tracing::debug!(
-                    uid,
-                    pid = ?pid,
-                    "control peer exe is unreadable cross-uid; accepted via cmdline allowlist"
-                );
-            } else {
-                tracing::warn!(uid, pid = ?pid, reason = %reject, "control peer rejected");
+            Err(reject) => {
+                tracing::warn!(pid = ?peer.pid, reason = %reject, "control peer rejected");
                 continue;
             }
         }
@@ -280,7 +337,7 @@ pub(crate) async fn serve_control(
         let clipboard_tx = clipboard_tx.clone();
         tokio::spawn(async move {
             if let Err(err) = handle_control(
-                stream,
+                connection,
                 status,
                 layout,
                 layout_path,
@@ -297,7 +354,7 @@ pub(crate) async fn serve_control(
 }
 
 pub(crate) async fn handle_control(
-    stream: UnixStream,
+    mut connection: ControlConnection,
     status: Arc<Mutex<Status>>,
     layout: Arc<Mutex<Layout>>,
     layout_path: PathBuf,
@@ -308,32 +365,32 @@ pub(crate) async fn handle_control(
     // Keep the control connection alive. The desktop bridge deliberately uses
     // one long-lived socket for Approach/Edge; closing after one request made
     // every edge hint pay a reconnect.
-    let (read, mut write) = stream.into_split();
-    let mut reader = BufReader::new(read);
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).await? == 0 {
+        if connection.read_line(&mut line).await? == 0 {
             return Ok(());
         }
         // Clipboard chunks are JSON byte arrays; 24 KiB of payload is
         // several times that on the wire. Keep this bounded but large enough
         // for a single chunk and its metadata.
         if line.len() > 512 * 1024 {
-            write_reply(
-                &mut write,
-                &Reply::coded(ReplyCode::CommandTooLarge, "command too large"),
-            )
-            .await?;
+            connection
+                .write_json_line(&Reply::coded(
+                    ReplyCode::CommandTooLarge,
+                    "command too large",
+                ))
+                .await?;
             return Ok(());
         }
         let command: Command = match serde_json::from_str(line.trim()) {
             Ok(command) => command,
             Err(err) => {
-                write_reply(
-                    &mut write,
-                    &Reply::coded(ReplyCode::InvalidCommand, format!("invalid command: {err}")),
-                )
-                .await?;
+                connection
+                    .write_json_line(&Reply::coded(
+                        ReplyCode::InvalidCommand,
+                        format!("invalid command: {err}"),
+                    ))
+                    .await?;
                 return Ok(());
             }
         };
@@ -584,35 +641,7 @@ pub(crate) async fn handle_control(
                 }
             }
             Command::ClipboardSubscribe => {
-                write_reply(&mut write, &Reply::ok("clipboard subscribed", None)).await?;
-                let mut rx = clipboard_tx.subscribe();
-                let mut discard = String::new();
-                loop {
-                    tokio::select! {
-                        event = rx.recv() => {
-                            match event {
-                                Ok(message) => {
-                                    let line = serde_json::to_vec(&ClipboardEvent { message })
-                                        .map_err(io::Error::other)?;
-                                    write.write_all(&line).await?;
-                                    write.write_all(b"\n").await?;
-                                    write.flush().await?;
-                                }
-                                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                    tracing::warn!(skipped, "clipboard subscriber lagged");
-                                }
-                                Err(broadcast::error::RecvError::Closed) => return Ok(()),
-                            }
-                        }
-                        line = reader.read_line(&mut discard) => {
-                            // Subscription connections are push-only after the
-                            // ack; drain/ignore any stale command and exit on EOF.
-                            if line? == 0 {
-                                return Ok(());
-                            }
-                        }
-                    }
-                }
+                return clipboard_subscription(connection, clipboard_tx).await;
             }
             Command::ClipboardLocal { message } => {
                 if !message.validate() {
@@ -639,11 +668,12 @@ pub(crate) async fn handle_control(
                 let (side, along) = match (command.side(), command.along()) {
                     (Some(side), Some(along)) => (side, along),
                     _ => {
-                        write_reply(
-                            &mut write,
-                            &Reply::coded(ReplyCode::InvalidEdgeHint, "invalid edge hint"),
-                        )
-                        .await?;
+                        connection
+                            .write_json_line(&Reply::coded(
+                                ReplyCode::InvalidEdgeHint,
+                                "invalid edge hint",
+                            ))
+                            .await?;
                         return Ok(());
                     }
                 };
@@ -666,21 +696,47 @@ pub(crate) async fn handle_control(
                 }
             }
         };
-        write_reply(&mut write, &reply).await?;
+        connection.write_json_line(&reply).await?;
     }
 }
 
-pub(crate) async fn write_reply<W: tokio::io::AsyncWrite + Unpin>(
-    stream: &mut W,
-    reply: &Reply,
+async fn clipboard_subscription(
+    mut connection: ControlConnection,
+    clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
 ) -> io::Result<()> {
-    let mut line = serde_json::to_vec(reply).map_err(io::Error::other)?;
-    line.push(b'\n');
-    stream.write_all(&line).await?;
-    stream.flush().await
+    connection
+        .write_json_line(&Reply::ok("clipboard subscribed", None))
+        .await?;
+    let (mut reader, mut write) = connection.into_split();
+    let mut rx = clipboard_tx.subscribe();
+    let mut discard = String::new();
+    loop {
+        tokio::select! {
+            event = rx.recv() => {
+                match event {
+                    Ok(message) => {
+                        write
+                            .write_json_line(&ClipboardEvent { message })
+                            .await?;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "clipboard subscriber lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                }
+            }
+            line = reader.read_line(&mut discard) => {
+                // Subscription connections are push-only after the ack; drain
+                // any stale command and exit on EOF.
+                if line? == 0 {
+                    return Ok(());
+                }
+            }
+        }
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod control_access_tests {
     use super::{ControlReject, authorize_peer, canonical_allowlist, control_exe_allowlist_with};
     use std::ffi::OsStr;

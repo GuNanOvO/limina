@@ -28,6 +28,10 @@ pub(crate) struct Args {
     pub(crate) helper_socket: Option<PathBuf>,
     #[arg(long)]
     pub(crate) target_uid: Option<u32>,
+    #[cfg(target_os = "windows")]
+    #[arg(long)]
+    pub(crate) helper_exe: Option<PathBuf>,
+
     /// logind seat whose active session and lock state gate input capture.
     #[arg(long, default_value = "seat0")]
     pub(crate) seat: String,
