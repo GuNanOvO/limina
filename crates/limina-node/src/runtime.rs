@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 use limina_config::{Identity, LocalSettings, NetworkStore, Paths, PeerRecord, PeerStore};
 use limina_input::pointer::PointerScaler;
 use limina_input::shortcuts::{Shortcut, ShortcutFilter, parse_shortcut};
-use limina_ipc::{NetworkView, PeerOutputs, PeerView, Reply, ReplyCode, SettingsPatch, Status};
+use limina_ipc::{
+    LeaseView, NetworkView, PeerOutputs, PeerView, RejectView, Reply, ReplyCode, SettingsPatch,
+    Status,
+};
 use limina_layout::Layout;
 use limina_mesh::{MemberInfo, MeshEvent, MeshHandle, MeshMessage, start as start_mesh};
 use limina_node::escape::RightShiftEscape;
@@ -223,6 +226,10 @@ pub(crate) enum Event {
     },
     NetworkClose {
         network: String,
+        reply: oneshot::Sender<Reply>,
+    },
+    SetDeviceName {
+        name: String,
         reply: oneshot::Sender<Reply>,
     },
     Away {
@@ -1094,6 +1101,31 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         edge_dwell_ms: settings.edge_dwell_ms,
         pointer_scale_milli: (settings.pointer_scale * 1000.0).round() as u16,
         focus_lock: settings.focus_lock,
+        presence: match initial_presence {
+            NetworkPresence::Active => "active",
+            NetworkPresence::Away => "away",
+            NetworkPresence::Left => "left",
+            NetworkPresence::Closed => "closed",
+        }
+        .to_owned(),
+        capture: "off".to_owned(),
+        capture_effective: false,
+        session: "unknown".to_owned(),
+        lease: None,
+        reject: None,
+        remote_lock_allowed: false,
+        lock_grant: false,
+        unlock_grace: "none".to_owned(),
+        unlock_grace_expires_in_ms: None,
+        conflict_cooldown_ms: settings.conflict_cooldown_ms,
+        conflict_pointer_preempts: settings.conflict_pointer_preempts,
+        emergency_shortcut: settings.emergency_shortcut.clone(),
+        emergency_single_key: settings.emergency_single_key,
+        emergency_hold_ms: settings.emergency_hold_ms,
+        emergency_double_tap_ms: settings.emergency_double_tap_ms,
+        watchdog_enabled: settings.watchdog_enabled,
+        watchdog_timeout_ms: settings.watchdog_timeout_ms,
+        watchdog_threshold: settings.watchdog_threshold,
         local_name: Some(name.clone()),
         pairing_peer_name: None,
         pairing_peer_fingerprint: None,
@@ -1123,7 +1155,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         events: events_tx.clone(),
         operation: Arc::new(tokio::sync::Mutex::new(())),
         networks: network_state.clone(),
-        local_name: name.clone(),
+        local_name: Arc::new(Mutex::new(name.clone())),
         connect_cancel: Arc::new(Mutex::new(None)),
         cooldown_until: Arc::new(Mutex::new(None)),
         code_ttl: crate::pairing::PAIRING_CODE_TTL,
@@ -1233,6 +1265,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         network_state,
         shared_status: status,
         identity,
+        pairing: pairing.clone(),
         peer_outputs,
         mesh,
         helper,
@@ -1348,6 +1381,27 @@ fn apply_settings_patch(
     if let Some(grace_ms) = patch.remote_unlock_grace_ms {
         settings.remote_unlock_grace_ms = grace_ms;
     }
+    if let Some(shortcut) = patch.emergency_shortcut.clone() {
+        settings.emergency_shortcut = shortcut;
+    }
+    if let Some(single_key) = patch.emergency_single_key {
+        settings.emergency_single_key = single_key;
+    }
+    if let Some(hold_ms) = patch.emergency_hold_ms {
+        settings.emergency_hold_ms = hold_ms;
+    }
+    if let Some(double_tap_ms) = patch.emergency_double_tap_ms {
+        settings.emergency_double_tap_ms = double_tap_ms;
+    }
+    if let Some(enabled) = patch.watchdog_enabled {
+        settings.watchdog_enabled = enabled;
+    }
+    if let Some(timeout_ms) = patch.watchdog_timeout_ms {
+        settings.watchdog_timeout_ms = timeout_ms;
+    }
+    if let Some(threshold) = patch.watchdog_threshold {
+        settings.watchdog_threshold = threshold;
+    }
     if let Some(cooldown) = patch.conflict_cooldown_ms {
         settings.conflict_cooldown_ms = cooldown;
     }
@@ -1371,6 +1425,7 @@ struct Runtime {
     network_state: Arc<Mutex<NetworkState>>,
     shared_status: Arc<Mutex<Status>>,
     identity: Arc<Identity>,
+    pairing: Arc<PairingService>,
     peer_outputs: HashMap<PeerId, (u64, Vec<OutputAnnounce>)>,
     mesh: MeshHandle,
     helper: Option<HelperHandle>,
@@ -1513,6 +1568,75 @@ impl Runtime {
 
     fn capture_desired(&self) -> bool {
         limina_node::input_state::capture_desired(self.capture_intent, self.focus, self.local)
+    }
+
+    fn refresh_runtime_status(&self) {
+        let presence = match self.network_presence {
+            NetworkPresence::Active => "active",
+            NetworkPresence::Away => "away",
+            NetworkPresence::Left => "left",
+            NetworkPresence::Closed => "closed",
+        };
+        let session = match self.platform_session {
+            PlatformSession::Allowed => "allowed",
+            PlatformSession::Locked => "locked",
+            PlatformSession::Inactive => "inactive",
+            PlatformSession::Unknown => "unknown",
+        };
+        let now = Self::now_ms();
+        let lease = self.input_lease.lease().map(|lease| LeaseView {
+            target: hex(&lease.target.0),
+            source: hex(&lease.source.0),
+            epoch: lease.epoch,
+            remaining_ms: lease.expires_at_ms.saturating_sub(now),
+            policy: match lease.policy {
+                LeasePolicy::LocalPriority => "local_priority",
+                LeasePolicy::Shared => "shared",
+            }
+            .to_owned(),
+        });
+        let reject = self
+            .last_input_reject
+            .as_ref()
+            .map(|(peer, epoch, reason)| RejectView {
+                peer: hex(&peer.0),
+                epoch: *epoch,
+                reason: reason.clone(),
+            });
+        let (unlock_grace, unlock_grace_expires_in_ms) = match self.unlock_continuity {
+            UnlockContinuity::Normal => ("none", None),
+            UnlockContinuity::Grace { expires_at_ms, .. } => {
+                ("grace", Some(expires_at_ms.saturating_sub(now)))
+            }
+            UnlockContinuity::Expired => ("expired", None),
+        };
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.presence = presence.to_owned();
+            status.capture = if self.capture_intent == CaptureIntent::On {
+                "on"
+            } else {
+                "off"
+            }
+            .to_owned();
+            status.capture_effective = self.local_capture;
+            status.session = session.to_owned();
+            status.lease = lease;
+            status.reject = reject;
+            status.remote_lock_allowed = self.remote_lock_allowed;
+            status.lock_grant = self.remote_lock_allowed;
+            status.unlock_grace = unlock_grace.to_owned();
+            status.unlock_grace_expires_in_ms = unlock_grace_expires_in_ms;
+            status.conflict_cooldown_ms = self.conflict_cooldown_ms;
+            status.conflict_pointer_preempts = self.conflict_pointer_preempts;
+            status.emergency_shortcut = self.settings.emergency_shortcut.clone();
+            status.emergency_single_key = self.settings.emergency_single_key;
+            status.emergency_hold_ms = self.settings.emergency_hold_ms;
+            status.emergency_double_tap_ms = self.settings.emergency_double_tap_ms;
+            status.watchdog_enabled = self.settings.watchdog_enabled;
+            status.watchdog_timeout_ms = self.settings.watchdog_timeout_ms;
+            status.watchdog_threshold = self.settings.watchdog_threshold;
+            status.local_name = Some(self.name.clone());
+        }
     }
 
     fn now_ms() -> u64 {
@@ -1946,13 +2070,20 @@ impl Runtime {
                 Wake::Control(None) | Wake::Mesh(None) => break,
                 Wake::Control(Some(event)) => {
                     self.on_control_event(event).await;
+                    self.refresh_runtime_status();
                     if self.shutdown_requested {
                         return Ok(());
                     }
                 }
-                Wake::Mesh(Some(event)) => self.on_mesh_event(event).await,
+                Wake::Mesh(Some(event)) => {
+                    self.on_mesh_event(event).await;
+                    self.refresh_runtime_status();
+                }
                 Wake::Input(None) => continue,
-                Wake::Input(Some(event)) => self.on_input_event(event).await,
+                Wake::Input(Some(event)) => {
+                    self.on_input_event(event).await;
+                    self.refresh_runtime_status();
+                }
             }
         }
         Ok(())
@@ -1995,6 +2126,7 @@ impl Runtime {
 
     async fn on_focus_tick(&mut self) {
         self.expire_unlock_grace().await;
+        self.refresh_runtime_status();
         self.early_pointer
             .retain(|(_, at, _)| at.elapsed() < Duration::from_millis(100));
         // A silent Right Shift hold produces no further input frames, so the
@@ -2118,6 +2250,7 @@ impl Runtime {
             Event::NetworkActivate { id, reply } => self.on_network_activate(id, reply).await,
             Event::NetworkLeave { network, reply } => self.on_network_leave(network, reply).await,
             Event::NetworkClose { network, reply } => self.on_network_close(network, reply).await,
+            Event::SetDeviceName { name, reply } => self.on_set_device_name(name, reply).await,
             Event::Away { reply } => self.on_away(reply).await,
             Event::ResumeNetwork { reply } => self.on_resume_network(reply).await,
             Event::SetTopology { topology, reply } => self.on_set_topology(topology, reply).await,
@@ -2264,6 +2397,13 @@ impl Runtime {
             status.edge_dwell_ms = settings.edge_dwell_ms;
             status.pointer_scale_milli = (settings.pointer_scale * 1000.0).round() as u16;
             status.focus_lock = settings.focus_lock;
+            status.emergency_shortcut = settings.emergency_shortcut.clone();
+            status.emergency_single_key = settings.emergency_single_key;
+            status.emergency_hold_ms = settings.emergency_hold_ms;
+            status.emergency_double_tap_ms = settings.emergency_double_tap_ms;
+            status.watchdog_enabled = settings.watchdog_enabled;
+            status.watchdog_timeout_ms = settings.watchdog_timeout_ms;
+            status.watchdog_threshold = settings.watchdog_threshold;
         }
         self.conflict_cooldown_ms = settings.conflict_cooldown_ms;
         self.conflict_pointer_preempts = settings.conflict_pointer_preempts;
@@ -2987,6 +3127,39 @@ impl Runtime {
                 );
             }
         }
+    }
+
+    async fn on_set_device_name(&mut self, requested: String, reply: oneshot::Sender<Reply>) {
+        let Some(name) = limina_node::naming::normalize_name(&requested) else {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::InvalidSettings,
+                "device name must be 1..=128 visible characters and not a legacy placeholder",
+            ));
+            return;
+        };
+        let mut settings = self.settings.clone();
+        settings.device_name = Some(name.clone());
+        if let Err(err) = settings.save(&self.settings_path) {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::SettingsRejected,
+                format!("device name not persisted: {err}"),
+            ));
+            return;
+        }
+        self.settings = settings;
+        self.name = name.clone();
+        {
+            let mut state = self.network_state.lock().expect("network state mutex");
+            state.set_local_name(&name);
+        }
+        self.pairing.set_local_name(&name);
+        self.mesh.set_name(&name);
+        self.mesh.reconnect();
+        self.refresh_runtime_status();
+        let _ = reply.send(Reply::ok(
+            limina_node::naming::device_name_update_message(&name),
+            self.shared_status.lock().ok().map(|status| status.clone()),
+        ));
     }
 
     async fn on_away(&mut self, reply: oneshot::Sender<Reply>) {
@@ -5101,6 +5274,13 @@ mod local_settings_tests {
             focus_lock: Some(true),
             remote_unlock: Some(true),
             remote_unlock_grace_ms: Some(60_000),
+            emergency_shortcut: Some("Ctrl+Alt+Shift+F12".to_owned()),
+            emergency_single_key: Some(true),
+            emergency_hold_ms: Some(1200),
+            emergency_double_tap_ms: Some(350),
+            watchdog_enabled: Some(true),
+            watchdog_timeout_ms: Some(3000),
+            watchdog_threshold: Some(3),
             conflict_cooldown_ms: Some(2200),
             conflict_pointer_preempts: Some(true),
         };
@@ -5115,6 +5295,10 @@ mod local_settings_tests {
         assert!(settings.focus_lock);
         assert!(settings.remote_unlock);
         assert_eq!(settings.remote_unlock_grace_ms, 60_000);
+        assert_eq!(settings.emergency_shortcut, "Ctrl+Alt+Shift+F12");
+        assert!(settings.emergency_single_key);
+        assert!(settings.watchdog_enabled);
+        assert_eq!(settings.watchdog_timeout_ms, 3000);
         assert_eq!(rules.len(), 2);
 
         let invalid = SettingsPatch {

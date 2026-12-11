@@ -268,6 +268,7 @@ enum Command {
 #[derive(Clone)]
 pub struct MeshHandle {
     local: PeerId,
+    name: Arc<Mutex<String>>,
     network: Arc<Mutex<String>>,
     commands: mpsc::UnboundedSender<Command>,
     pointer: mpsc::Sender<(PeerId, InputBatch)>,
@@ -310,6 +311,12 @@ impl MeshHandle {
 
     pub fn network(&self) -> String {
         self.network.lock().expect("mesh network mutex").clone()
+    }
+
+    /// Update the name advertised by future handshakes. Call reconnect for
+    /// existing sessions; this is a display name, never an authentication fact.
+    pub fn set_name(&self, name: &str) {
+        *self.name.lock().expect("mesh name mutex") = name.to_owned();
     }
 }
 
@@ -556,7 +563,7 @@ async fn install_session(
 async fn handle_stream<S>(
     stream: S,
     local: PeerId,
-    local_name: &str,
+    local_name: &Arc<Mutex<String>>,
     network: &str,
     live_network: &Arc<Mutex<String>>,
     expected: Option<PeerId>,
@@ -575,9 +582,10 @@ where
     let (read, write) = tokio::io::split(stream);
     let mut reader = BufReader::new(read);
     let mut writer = write;
+    let local_name = local_name.lock().expect("mesh name mutex").clone();
     write_line(
         &mut writer,
-        &hello(local, local_name, network, local_udp_port),
+        &hello(local, &local_name, network, local_udp_port),
     )
     .await
     .map_err(MeshError::Io)?;
@@ -810,7 +818,7 @@ async fn dial_peer(
     sessions: Sessions,
     events: mpsc::Sender<MeshEvent>,
     next_id: Arc<AtomicU64>,
-    local_name: String,
+    local_name: Arc<Mutex<String>>,
     local: PeerId,
     local_udp_port: u16,
 ) {
@@ -1038,8 +1046,10 @@ pub async fn start(
         });
     }
 
+    let local_name = Arc::new(Mutex::new(name.clone()));
     let handle = MeshHandle {
         local,
+        name: local_name.clone(),
         network: network.clone(),
         commands: commands.clone(),
         pointer: pointer_tx,
@@ -1050,7 +1060,7 @@ pub async fn start(
         let events = events.clone();
         let identity = identity.clone();
         let next_id = next_id.clone();
-        let local_name = name.clone();
+        let local_name = local_name.clone();
         let store = store.clone();
         let network = network.clone();
         tokio::spawn(async move {
@@ -1144,7 +1154,7 @@ pub async fn start(
         let next_id = next_id.clone();
         let store = store.clone();
         let in_flight = in_flight.clone();
-        let local_name = name.clone();
+        let local_name = local_name.clone();
         let network = network.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));

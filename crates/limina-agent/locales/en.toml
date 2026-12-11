@@ -212,6 +212,7 @@ code_pairing_handshake_timeout = "The pairing handshake with {address} timed out
 code_pairing_cooldown = "Pairing is cooling down for {seconds}s."
 code_pairing_expired = "The pairing code expired."
 code_pairing_cancelled = "Pairing was cancelled."
+code_not_implemented = "This feature is not implemented yet."
 code_capture_suspended = "Input capture is suspended."
 code_entry_edge_suppressed = "The edge crossing was suppressed."
 code_focus_not_local = "This node does not hold focus."

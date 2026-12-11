@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use limina_ipc::{Command, PeerOutputs, Reply, SettingsPatch, Status};
@@ -63,14 +64,44 @@ enum CommandLine {
     },
     /// Run the one-time system setup script.
     Setup,
-    /// Claim focus on this node and broadcast the new generation.
-    Focus,
+    /// Show focus state, or claim focus with no subcommand.
+    Focus {
+        #[command(subcommand)]
+        action: Option<FocusCommand>,
+    },
+    /// Show the target input lease.
+    Lease {
+        #[command(subcommand)]
+        action: LeaseCommand,
+    },
+    /// Show or set the local device name.
+    Name {
+        #[command(subcommand)]
+        action: NameCommand,
+    },
+    /// Show or set multi-keyboard conflict policy.
+    Conflict {
+        #[command(subcommand)]
+        action: ConflictCommand,
+    },
+    /// Emergency-focus configuration (runtime behavior is implemented separately).
+    Emergency {
+        #[command(subcommand)]
+        action: EmergencyCommand,
+    },
+    /// Watchdog configuration (runtime behavior is implemented separately).
+    Watchdog {
+        #[command(subcommand)]
+        action: WatchdogCommand,
+    },
     /// Drop all mesh sessions and let the reconnect loop dial again.
     Reconnect,
     /// Turn local capture and forwarding on or off.
     Capture {
         #[arg(value_enum)]
         action: ToggleAction,
+        #[arg(long)]
+        json: bool,
     },
     /// Deprecated alias for `capture off`.
     #[command(hide = true)]
@@ -79,13 +110,21 @@ enum CommandLine {
     #[command(hide = true)]
     Resume,
     /// Temporarily leave the active network without dropping membership.
-    Away,
+    Away {
+        #[arg(long)]
+        json: bool,
+    },
     /// Return from Away to the active network.
-    ResumeNetwork,
+    ResumeNetwork {
+        #[arg(long)]
+        json: bool,
+    },
     /// Allow the current focus owner to inject input while this machine is locked.
     RemoteUnlock {
         #[arg(value_enum)]
         action: ToggleAction,
+        #[arg(long)]
+        json: bool,
     },
     /// Manage receiver-local blocked shortcuts.
     Block {
@@ -143,6 +182,116 @@ enum ToggleAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum FocusCommand {
+    /// Claim focus locally.
+    Claim,
+    /// Print focus/generation state.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LeaseCommand {
+    /// Print the target input lease.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum NameCommand {
+    /// Print the local device name.
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set and persist the local device name.
+    Set {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConflictCommand {
+    /// Print conflict policy.
+    Get {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update conflict policy; omitted fields are unchanged.
+    Set {
+        #[arg(long)]
+        cooldown_ms: Option<u64>,
+        #[arg(
+            long,
+            value_name = "BOOL",
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        pointer_preempts: Option<bool>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum EmergencyCommand {
+    /// Print emergency-focus configuration.
+    Get {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update emergency-focus configuration; runtime behavior is implemented separately.
+    Set {
+        #[arg(long)]
+        shortcut: Option<String>,
+        #[arg(
+            long,
+            value_name = "BOOL",
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        single_key: Option<bool>,
+        #[arg(long)]
+        hold_ms: Option<u64>,
+        #[arg(long)]
+        double_tap_ms: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WatchdogCommand {
+    /// Print watchdog configuration.
+    Get {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update watchdog configuration; runtime behavior is implemented separately.
+    Set {
+        #[arg(
+            long,
+            value_name = "BOOL",
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        enabled: Option<bool>,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        #[arg(long)]
+        threshold: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum NetworkCommand {
     /// List stored networks, including closed tombstones.
     List,
@@ -158,6 +307,16 @@ enum NetworkCommand {
     Leave { id: String },
     /// Dissolve a network for every member.
     Close { id: String },
+    /// Temporarily leave the active network (same semantics as `away`).
+    Pause {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Return from network pause (same semantics as `resume-network`).
+    Resume {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -167,6 +326,11 @@ enum PairCommand {
         /// Pairing listener address. Defaults to the daemon's configured listener.
         #[arg(long)]
         listen: Option<String>,
+        /// Wait for pairing success, failure, or timeout.
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Connect to a peer's pairing listener.
     Connect {
@@ -174,14 +338,40 @@ enum PairCommand {
         #[arg(long)]
         connect: String,
         /// The 8-digit code shown by the other node.
+        #[arg(long, conflicts_with = "code_stdin")]
+        code: Option<String>,
+        /// Read the pairing code from stdin without echoing it.
         #[arg(long)]
-        code: String,
+        code_stdin: bool,
         /// Name to store for this peer.
         #[arg(long)]
         name: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
-    /// Cancel a pending pairing listener.
-    Cancel,
+    /// Alias for connect.
+    Join {
+        #[arg(long)]
+        connect: String,
+        #[arg(long, conflicts_with = "code_stdin")]
+        code: Option<String>,
+        #[arg(long)]
+        code_stdin: bool,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel a pending pairing or connecting operation.
+    Cancel {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print current pairing state.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -320,13 +510,24 @@ fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCod
             code,
             name,
         } => pair_command(&socket, action, connect, code, name),
-        CommandLine::Focus => send_and_print(&socket, &Command::TakeFocus),
+        CommandLine::Focus { action } => match action {
+            Some(FocusCommand::Status { json }) => focus_status(&socket, json),
+            Some(FocusCommand::Claim) | None => send_and_print(&socket, &Command::TakeFocus),
+        },
+        CommandLine::Lease {
+            action: LeaseCommand::Status { json },
+        } => lease_status(&socket, json),
+        CommandLine::Name { action } => name_command(&socket, action),
+        CommandLine::Conflict { action } => conflict_command(&socket, action),
+        CommandLine::Emergency { action } => emergency_command(&socket, action),
+        CommandLine::Watchdog { action } => watchdog_command(&socket, action),
         CommandLine::Reconnect => send_and_print(&socket, &Command::Reconnect),
-        CommandLine::Capture { action } => send_and_print(
+        CommandLine::Capture { action, json } => send_reply(
             &socket,
             &Command::Capture {
                 enabled: matches!(action, ToggleAction::On),
             },
+            json,
         ),
         CommandLine::Suspend => {
             eprintln!("warning: `suspend` is deprecated; use `capture off`");
@@ -336,10 +537,10 @@ fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCod
             eprintln!("warning: `resume` is deprecated; use `capture on`");
             send_and_print(&socket, &Command::Capture { enabled: true })
         }
-        CommandLine::Away => send_and_print(&socket, &Command::Away),
-        CommandLine::ResumeNetwork => send_and_print(&socket, &Command::ResumeNetwork),
-        CommandLine::RemoteUnlock { action } => {
-            update_remote_unlock(&socket, matches!(action, ToggleAction::On))
+        CommandLine::Away { json } => send_reply(&socket, &Command::Away, json),
+        CommandLine::ResumeNetwork { json } => send_reply(&socket, &Command::ResumeNetwork, json),
+        CommandLine::RemoteUnlock { action, json } => {
+            update_remote_unlock(&socket, matches!(action, ToggleAction::On), json)
         }
         CommandLine::Block { action } => block_command(&socket, action),
         CommandLine::Lock => update_focus_lock(&socket, true),
@@ -482,8 +683,8 @@ fn update_focus_lock(socket: &Path, locked: bool) -> ExitCode {
     )
 }
 
-fn update_remote_unlock(socket: &Path, enabled: bool) -> ExitCode {
-    send_and_print(
+fn update_remote_unlock(socket: &Path, enabled: bool, json: bool) -> ExitCode {
+    send_reply(
         socket,
         &Command::UpdateSettings {
             patch: SettingsPatch {
@@ -491,7 +692,262 @@ fn update_remote_unlock(socket: &Path, enabled: bool) -> ExitCode {
                 ..SettingsPatch::default()
             },
         },
+        json,
     )
+}
+
+fn json_or_fail(value: &serde_json::Value) -> ExitCode {
+    match serde_json::to_string_pretty(value) {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => fail(format!("json output: {err}")),
+    }
+}
+
+fn focus_status(socket: &Path, json: bool) -> ExitCode {
+    let status = match fetch_status(socket) {
+        Ok(status) => status,
+        Err(err) => return fail(err),
+    };
+    let focus = status.peer.as_deref().map_or("self", |_| "remote");
+    if json {
+        return json_or_fail(&serde_json::json!({
+            "focus": focus,
+            "peer": status.peer,
+            "mode": status.mode,
+            "epoch": status.epoch,
+            "presence": status.presence,
+            "session": status.session,
+        }));
+    }
+    println!("focus:   {focus}");
+    println!("peer:    {}", status.peer.as_deref().unwrap_or("none"));
+    println!("mode:    {}", status.mode);
+    println!("epoch:   {}", status.epoch);
+    println!("presence:{}", status.presence);
+    println!("session: {}", status.session);
+    ExitCode::SUCCESS
+}
+
+fn lease_status(socket: &Path, json: bool) -> ExitCode {
+    let status = match fetch_status(socket) {
+        Ok(status) => status,
+        Err(err) => return fail(err),
+    };
+    if json {
+        return json_or_fail(&serde_json::json!({
+            "lease": status.lease,
+            "reject": status.reject,
+            "presence": status.presence,
+            "capture": status.capture,
+        }));
+    }
+    match status.lease.as_ref() {
+        Some(lease) => {
+            println!("target:   {}", lease.target);
+            println!("source:   {}", lease.source);
+            println!("epoch:    {}", lease.epoch);
+            println!("remaining:{} ms", lease.remaining_ms);
+            println!("policy:   {}", lease.policy);
+        }
+        None => println!("lease: none"),
+    }
+    match status.reject.as_ref() {
+        Some(reject) => println!(
+            "last reject: {} epoch {} ({})",
+            reject.peer, reject.epoch, reject.reason
+        ),
+        None => println!("last reject: none"),
+    }
+    println!("presence: {}", status.presence);
+    println!("capture:  {}", status.capture);
+    ExitCode::SUCCESS
+}
+
+fn name_command(socket: &Path, action: NameCommand) -> ExitCode {
+    match action {
+        NameCommand::Show { json } => match fetch_status(socket) {
+            Ok(status) => {
+                let name = status
+                    .local_name
+                    .unwrap_or_else(|| "Unnamed device".to_owned());
+                if json {
+                    json_or_fail(&serde_json::json!({ "name": name }))
+                } else {
+                    println!("{name}");
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(err) => fail(err),
+        },
+        NameCommand::Set { name, json } => {
+            let command = Command::SetDeviceName { name };
+            send_reply(socket, &command, json)
+        }
+    }
+}
+
+fn conflict_command(socket: &Path, action: ConflictCommand) -> ExitCode {
+    match action {
+        ConflictCommand::Get { json } => match fetch_status(socket) {
+            Ok(status) => {
+                let value = serde_json::json!({
+                    "cooldown_ms": status.conflict_cooldown_ms,
+                    "pointer_preempts": status.conflict_pointer_preempts,
+                });
+                if json {
+                    json_or_fail(&value)
+                } else {
+                    println!("cooldown_ms:       {}", status.conflict_cooldown_ms);
+                    println!("pointer_preempts:  {}", status.conflict_pointer_preempts);
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(err) => fail(err),
+        },
+        ConflictCommand::Set {
+            cooldown_ms,
+            pointer_preempts,
+            json,
+        } => {
+            if cooldown_ms.is_none() && pointer_preempts.is_none() {
+                return fail("conflict set requires --cooldown-ms or --pointer-preempts");
+            }
+            let command = Command::UpdateSettings {
+                patch: SettingsPatch {
+                    conflict_cooldown_ms: cooldown_ms,
+                    conflict_pointer_preempts: pointer_preempts,
+                    ..SettingsPatch::default()
+                },
+            };
+            send_reply(socket, &command, json)
+        }
+    }
+}
+
+fn emergency_command(socket: &Path, action: EmergencyCommand) -> ExitCode {
+    match action {
+        EmergencyCommand::Get { json } => match fetch_status(socket) {
+            Ok(status) => {
+                let value = serde_json::json!({
+                    "shortcut": status.emergency_shortcut,
+                    "single_key": status.emergency_single_key,
+                    "hold_ms": status.emergency_hold_ms,
+                    "double_tap_ms": status.emergency_double_tap_ms,
+                    "behavior": "s12",
+                });
+                if json {
+                    json_or_fail(&value)
+                } else {
+                    println!("shortcut:      {}", status.emergency_shortcut);
+                    println!("single_key:    {}", status.emergency_single_key);
+                    println!("hold_ms:       {}", status.emergency_hold_ms);
+                    println!("double_tap_ms: {}", status.emergency_double_tap_ms);
+                    println!("behavior:      configuration only");
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(err) => fail(err),
+        },
+        EmergencyCommand::Set {
+            shortcut,
+            single_key,
+            hold_ms,
+            double_tap_ms,
+            json,
+        } => {
+            if shortcut.is_none()
+                && single_key.is_none()
+                && hold_ms.is_none()
+                && double_tap_ms.is_none()
+            {
+                return fail("emergency set requires at least one field");
+            }
+            send_reply(
+                socket,
+                &Command::UpdateSettings {
+                    patch: SettingsPatch {
+                        emergency_shortcut: shortcut,
+                        emergency_single_key: single_key,
+                        emergency_hold_ms: hold_ms,
+                        emergency_double_tap_ms: double_tap_ms,
+                        ..SettingsPatch::default()
+                    },
+                },
+                json,
+            )
+        }
+    }
+}
+
+fn watchdog_command(socket: &Path, action: WatchdogCommand) -> ExitCode {
+    match action {
+        WatchdogCommand::Get { json } => match fetch_status(socket) {
+            Ok(status) => {
+                let value = serde_json::json!({
+                    "enabled": status.watchdog_enabled,
+                    "timeout_ms": status.watchdog_timeout_ms,
+                    "threshold": status.watchdog_threshold,
+                    "behavior": "s12",
+                });
+                if json {
+                    json_or_fail(&value)
+                } else {
+                    println!("enabled:    {}", status.watchdog_enabled);
+                    println!("timeout_ms: {}", status.watchdog_timeout_ms);
+                    println!("threshold:  {}", status.watchdog_threshold);
+                    println!("behavior:   configuration only");
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(err) => fail(err),
+        },
+        WatchdogCommand::Set {
+            enabled,
+            timeout_ms,
+            threshold,
+            json,
+        } => {
+            if enabled.is_none() && timeout_ms.is_none() && threshold.is_none() {
+                return fail("watchdog set requires at least one field");
+            }
+            send_reply(
+                socket,
+                &Command::UpdateSettings {
+                    patch: SettingsPatch {
+                        watchdog_enabled: enabled,
+                        watchdog_timeout_ms: timeout_ms,
+                        watchdog_threshold: threshold,
+                        ..SettingsPatch::default()
+                    },
+                },
+                json,
+            )
+        }
+    }
+}
+
+fn send_reply(socket: &Path, command: &Command, json: bool) -> ExitCode {
+    match send(socket, command) {
+        Ok(reply) => {
+            if json {
+                match serde_json::to_string_pretty(&reply) {
+                    Ok(text) => println!("{text}"),
+                    Err(err) => return fail(format!("json reply: {err}")),
+                }
+            } else {
+                print_reply(&reply);
+            }
+            if reply.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => fail(err),
+    }
 }
 
 fn diag_command(socket: Option<&Path>, json: bool) -> ExitCode {
@@ -780,6 +1236,12 @@ fn network_command(socket: &Path, action: NetworkCommand) -> ExitCode {
         NetworkCommand::Activate { id } => Command::NetworkActivate { id },
         NetworkCommand::Leave { id } => Command::NetworkLeave { network: id },
         NetworkCommand::Close { id } => Command::NetworkClose { network: id },
+        NetworkCommand::Pause { json } => {
+            return send_reply(socket, &Command::Away, json);
+        }
+        NetworkCommand::Resume { json } => {
+            return send_reply(socket, &Command::ResumeNetwork, json);
+        }
     };
     send_and_print(socket, &command)
 }
@@ -806,6 +1268,21 @@ fn network_lines(status: &Status) -> Vec<String> {
     lines
 }
 
+fn legacy_pair_command(
+    connect: String,
+    code: Option<String>,
+    name: Option<String>,
+) -> Result<Command, String> {
+    let Some(code) = code else {
+        return Err("pair requires --code or --code-stdin (or use `limina pair join`)".to_owned());
+    };
+    Ok(Command::PairConnect {
+        connect,
+        code,
+        name,
+    })
+}
+
 fn pair_command(
     socket: &Path,
     action: Option<PairCommand>,
@@ -813,64 +1290,164 @@ fn pair_command(
     code: Option<String>,
     name: Option<String>,
 ) -> ExitCode {
-    let command = match pair_request(action, connect, code, name) {
-        Ok(command) => command,
-        Err(err) => return fail(err),
-    };
-    if matches!(command, Command::PairStart { .. }) {
-        send_pair_start(socket, &command)
-    } else {
-        send_and_print(socket, &command)
-    }
-}
-
-fn pair_request(
-    action: Option<PairCommand>,
-    connect: String,
-    code: Option<String>,
-    name: Option<String>,
-) -> Result<Command, String> {
     match action {
-        Some(PairCommand::Start { listen }) => Ok(Command::PairStart { listen }),
+        Some(PairCommand::Status { json }) => pair_status(socket, json),
+        Some(PairCommand::Start { listen, wait, json }) => {
+            send_pair_start(socket, &Command::PairStart { listen }, wait, json)
+        }
         Some(PairCommand::Connect {
             connect,
             code,
+            code_stdin,
             name,
-        }) => Ok(Command::PairConnect {
+            json,
+        })
+        | Some(PairCommand::Join {
             connect,
             code,
+            code_stdin,
             name,
-        }),
-        Some(PairCommand::Cancel) => Ok(Command::PairCancel),
-        None => {
-            let code = code.ok_or_else(|| {
-                "pair requires --code (or use `limina pair start|connect|cancel`)".to_owned()
-            })?;
-            Ok(Command::PairConnect {
-                connect,
-                code,
-                name,
-            })
-        }
+            json,
+        }) => match resolve_pair_code(code, code_stdin) {
+            Ok(code) => send_reply(
+                socket,
+                &Command::PairConnect {
+                    connect,
+                    code,
+                    name,
+                },
+                json,
+            ),
+            Err(err) => fail(err),
+        },
+        Some(PairCommand::Cancel { json }) => send_reply(socket, &Command::PairCancel, json),
+        None => match legacy_pair_command(connect, code, name) {
+            Ok(command) => send_and_print(socket, &command),
+            Err(err) => fail(err),
+        },
     }
 }
 
-fn send_pair_start(socket: &Path, command: &Command) -> ExitCode {
+fn resolve_pair_code(code: Option<String>, code_stdin: bool) -> Result<String, String> {
+    match (code, code_stdin) {
+        (Some(code), false) => Ok(code),
+        (None, true) => {
+            let mut line = String::new();
+            std::io::stdin()
+                .read_line(&mut line)
+                .map_err(|err| format!("cannot read pairing code from stdin: {err}"))?;
+            let code = line.trim();
+            if code.is_empty() {
+                return Err("stdin contained no pairing code".to_owned());
+            }
+            Ok(code.to_owned())
+        }
+        _ => Err("provide exactly one of --code or --code-stdin".to_owned()),
+    }
+}
+
+fn pair_status(socket: &Path, json: bool) -> ExitCode {
+    let status = match fetch_status(socket) {
+        Ok(status) => status,
+        Err(err) => return fail(err),
+    };
+    if json {
+        return json_or_fail(&serde_json::json!({
+            "active": status.pairing_active,
+            "pairing": status.pairing,
+            "result": status.pairing_result,
+            "error": status.pairing_error,
+        }));
+    }
+    println!(
+        "pairing: {}",
+        if status.pairing_active {
+            "active"
+        } else {
+            "idle"
+        }
+    );
+    if let Some(pairing) = status.pairing.as_ref() {
+        println!("code:    {}", pairing.code);
+        println!("address: {}", pairing_address(&pairing.address));
+        println!("single use: yes");
+    }
+    if let Some(result) = status.pairing_result.as_deref() {
+        println!("result:  {result}");
+    }
+    if let Some(error) = status.pairing_error.as_deref() {
+        println!("error:   {error}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn send_pair_start(socket: &Path, command: &Command, wait: bool, json: bool) -> ExitCode {
     match send(socket, command) {
-        Ok(reply) if reply.ok => match pair_start_lines(&reply) {
-            Ok(lines) => {
-                for line in lines {
-                    println!("{line}");
+        Ok(reply) if reply.ok => {
+            if json {
+                match serde_json::to_string_pretty(&reply) {
+                    Ok(text) => println!("{text}"),
+                    Err(err) => return fail(format!("json reply: {err}")),
                 }
+            } else {
+                match pair_start_lines(&reply) {
+                    Ok(lines) => {
+                        for line in lines {
+                            println!("{line}");
+                        }
+                    }
+                    Err(err) => return fail(err),
+                }
+            }
+            if wait {
+                wait_for_pairing(socket, json)
+            } else {
                 ExitCode::SUCCESS
             }
-            Err(err) => fail(err),
-        },
+        }
         Ok(reply) => {
-            print_reply(&reply);
+            if json {
+                let _ = serde_json::to_string_pretty(&reply).map(|text| println!("{text}"));
+            } else {
+                print_reply(&reply);
+            }
             ExitCode::FAILURE
         }
         Err(err) => fail(err),
+    }
+}
+
+fn wait_for_pairing(socket: &Path, json: bool) -> ExitCode {
+    let deadline = Instant::now() + Duration::from_secs(150);
+    loop {
+        match fetch_status(socket) {
+            Ok(status) if !status.pairing_active => {
+                let result = status.pairing_result.clone();
+                let error = status.pairing_error.clone();
+                if let Some(result) = result.as_deref() {
+                    if json {
+                        let _ = serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "result": result,
+                        }))
+                        .map(|text| println!("{text}"));
+                    } else {
+                        println!("result: {result}");
+                    }
+                    return ExitCode::SUCCESS;
+                }
+                if let Some(error) = error.as_deref() {
+                    return fail(error);
+                }
+                return fail("pairing ended without a result");
+            }
+            Ok(_) => {}
+            Err(err) => return fail(err),
+        }
+        if Instant::now() >= deadline {
+            return fail("timed out waiting for pairing result");
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -1512,15 +2089,58 @@ fn print_reply(reply: &Reply) {
 }
 
 fn print_status(status: &Status) {
-    println!("role:      {}", status.role);
-    println!("mode:      {}", status.mode);
-    println!("lock:      {}", status.lock);
-    println!("peer:      {}", status.peer.as_deref().unwrap_or("none"));
-    println!("epoch:     {}", status.epoch);
-    println!("enabled:   {}", status.enabled);
-    println!("connected: {}", status.connected);
+    println!("role:        {}", status.role);
+    println!(
+        "device:      {}",
+        status.local_name.as_deref().unwrap_or("Unnamed device")
+    );
+    println!("mode:        {}", status.mode);
+    println!("presence:    {}", status.presence);
+    println!(
+        "capture:     {} (effective {})",
+        status.capture, status.capture_effective
+    );
+    println!("session:     {}", status.session);
+    println!("lock:        {}", status.lock);
+    println!("peer:        {}", status.peer.as_deref().unwrap_or("none"));
+    println!("epoch:       {}", status.epoch);
+    println!("enabled:     {}", status.enabled);
+    println!("connected:   {}", status.connected);
+    println!(
+        "remote unlock: {} (grant: {})",
+        status.remote_unlock, status.remote_lock_allowed
+    );
+    if let Some(lease) = status.lease.as_ref() {
+        println!(
+            "lease:       {} -> {} epoch {} ({} ms, {})",
+            lease.source, lease.target, lease.epoch, lease.remaining_ms, lease.policy
+        );
+    } else {
+        println!("lease:       none");
+    }
+    if let Some(reject) = status.reject.as_ref() {
+        println!(
+            "last reject: {} epoch {} ({})",
+            reject.peer, reject.epoch, reject.reason
+        );
+    }
+    println!(
+        "conflict:    cooldown {} ms, pointer preempts {}",
+        status.conflict_cooldown_ms, status.conflict_pointer_preempts
+    );
+    println!(
+        "emergency:   {} (single key {}, hold {} ms, double tap {} ms; behavior runtime)",
+        status.emergency_shortcut,
+        status.emergency_single_key,
+        status.emergency_hold_ms,
+        status.emergency_double_tap_ms
+    );
+    println!(
+        "watchdog:    enabled {}, timeout {} ms, threshold {} (behavior runtime)",
+        status.watchdog_enabled, status.watchdog_timeout_ms, status.watchdog_threshold
+    );
     if status.arm_required {
-        println!("armed:     {}", status.armed);
+        println!("armed:       {}", status.armed);
     }
 }
 
@@ -1694,6 +2314,18 @@ mod tests {
                 action: NetworkCommand::Close { id }
             } if id == "gamma"
         ));
+        assert!(matches!(
+            parse_cli(&["limina", "network", "pause", "--json"]),
+            CommandLine::Network {
+                action: NetworkCommand::Pause { json: true }
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "network", "resume"]),
+            CommandLine::Network {
+                action: NetworkCommand::Resume { json: false }
+            }
+        ));
     }
 
     #[test]
@@ -1701,14 +2333,22 @@ mod tests {
         assert!(matches!(
             parse_cli(&["limina", "pair", "start"]),
             CommandLine::Pair {
-                action: Some(PairCommand::Start { listen: None }),
+                action: Some(PairCommand::Start {
+                    listen: None,
+                    wait: false,
+                    json: false
+                }),
                 ..
             }
         ));
         assert!(matches!(
             parse_cli(&["limina", "pair", "start", "--listen", "127.0.0.1:0"]),
             CommandLine::Pair {
-                action: Some(PairCommand::Start { listen: Some(listen) }),
+                action: Some(PairCommand::Start {
+                    listen: Some(listen),
+                    wait: false,
+                    json: false
+                }),
                 ..
             } if listen == "127.0.0.1:0"
         ));
@@ -1717,7 +2357,9 @@ mod tests {
                 Some(PairCommand::Connect {
                     connect,
                     code,
+                    code_stdin,
                     name,
+                    json: false,
                 }),
             ..
         } = parse_cli(&[
@@ -1735,7 +2377,8 @@ mod tests {
             panic!("pair connect");
         };
         assert_eq!(connect, "192.0.2.20:7382");
-        assert_eq!(code, "12345678");
+        assert_eq!(code.as_deref(), Some("12345678"));
+        assert!(!code_stdin);
         assert_eq!(name.as_deref(), Some("laptop"));
         assert!(matches!(
             parse_cli(&[
@@ -1755,7 +2398,7 @@ mod tests {
         assert!(matches!(
             parse_cli(&["limina", "pair", "cancel"]),
             CommandLine::Pair {
-                action: Some(PairCommand::Cancel),
+                action: Some(PairCommand::Cancel { json: false }),
                 ..
             }
         ));
@@ -1765,7 +2408,7 @@ mod tests {
     fn parses_simple_control_commands() {
         assert!(matches!(
             parse_cli(&["limina", "focus"]),
-            CommandLine::Focus
+            CommandLine::Focus { action: None }
         ));
         assert!(matches!(
             parse_cli(&["limina", "reconnect"]),
@@ -1782,13 +2425,15 @@ mod tests {
         assert!(matches!(
             parse_cli(&["limina", "remote-unlock", "on"]),
             CommandLine::RemoteUnlock {
-                action: ToggleAction::On
+                action: ToggleAction::On,
+                json: false
             }
         ));
         assert!(matches!(
             parse_cli(&["limina", "remote-unlock", "off"]),
             CommandLine::RemoteUnlock {
-                action: ToggleAction::Off
+                action: ToggleAction::Off,
+                json: false
             }
         ));
         assert!(matches!(
@@ -2022,7 +2667,7 @@ mod tests {
         assert_eq!(connect, "192.0.2.20:7382");
         assert_eq!(code.as_deref(), Some("12345678"));
         assert_eq!(name, None);
-        let request = pair_request(action, connect, code, name).expect("pair request");
+        let request = legacy_pair_command(connect, code, name).expect("pair request");
         assert_eq!(
             request,
             Command::PairConnect {
@@ -2034,7 +2679,7 @@ mod tests {
 
         let command = parse_cli(&["limina", "pair", "--code", "87654321", "--name", "desk"]);
         let CommandLine::Pair {
-            action,
+            action: _,
             connect,
             code,
             name,
@@ -2042,7 +2687,7 @@ mod tests {
         else {
             panic!("legacy pair defaults");
         };
-        let request = pair_request(action, connect, code, name).expect("pair request");
+        let request = legacy_pair_command(connect, code, name).expect("pair request");
         assert_eq!(
             request,
             Command::PairConnect {
@@ -2055,7 +2700,7 @@ mod tests {
 
     #[test]
     fn legacy_pair_requires_a_code() {
-        let request = pair_request(None, "127.0.0.1:7382".to_owned(), None, None);
+        let request = legacy_pair_command("127.0.0.1:7382".to_owned(), None, None);
         assert!(request.is_err());
     }
 
@@ -2331,6 +2976,208 @@ mod tests {
     }
 
     #[test]
+    fn parses_s08_headless_commands() {
+        assert!(matches!(
+            parse_cli(&["limina", "focus", "status", "--json"]),
+            CommandLine::Focus {
+                action: Some(FocusCommand::Status { json: true })
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "focus", "claim"]),
+            CommandLine::Focus {
+                action: Some(FocusCommand::Claim)
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "lease", "status"]),
+            CommandLine::Lease {
+                action: LeaseCommand::Status { json: false }
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "name", "show", "--json"]),
+            CommandLine::Name {
+                action: NameCommand::Show { json: true }
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "name", "set", "Studio", "--json"]),
+            CommandLine::Name {
+                action: NameCommand::Set { name, json: true }
+            } if name == "Studio"
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "conflict", "set", "--cooldown-ms", "2500"]),
+            CommandLine::Conflict {
+                action: ConflictCommand::Set {
+                    cooldown_ms: Some(2500),
+                    pointer_preempts: None,
+                    json: false
+                }
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "conflict", "set", "--pointer-preempts", "false"]),
+            CommandLine::Conflict {
+                action: ConflictCommand::Set {
+                    pointer_preempts: Some(false),
+                    ..
+                }
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "emergency", "get", "--json"]),
+            CommandLine::Emergency {
+                action: EmergencyCommand::Get { json: true }
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&[
+                "limina",
+                "emergency",
+                "set",
+                "--shortcut",
+                "Ctrl+Alt+Shift+F12",
+                "--hold-ms",
+                "900",
+                "--double-tap-ms",
+                "300"
+            ]),
+            CommandLine::Emergency {
+                action: EmergencyCommand::Set {
+                    shortcut: Some(shortcut),
+                    hold_ms: Some(900),
+                    double_tap_ms: Some(300),
+                    ..
+                }
+            } if shortcut == "Ctrl+Alt+Shift+F12"
+        ));
+        assert!(matches!(
+            parse_cli(&[
+                "limina",
+                "watchdog",
+                "set",
+                "--enabled",
+                "true",
+                "--timeout-ms",
+                "2500",
+                "--threshold",
+                "4"
+            ]),
+            CommandLine::Watchdog {
+                action: WatchdogCommand::Set {
+                    enabled: Some(true),
+                    timeout_ms: Some(2500),
+                    threshold: Some(4),
+                    json: false
+                }
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "watchdog", "set"]),
+            CommandLine::Watchdog {
+                action: WatchdogCommand::Set {
+                    enabled: None,
+                    timeout_ms: None,
+                    threshold: None,
+                    json: false
+                }
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "network", "pause", "--json"]),
+            CommandLine::Network {
+                action: NetworkCommand::Pause { json: true }
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "pair", "start", "--wait"]),
+            CommandLine::Pair {
+                action: Some(PairCommand::Start {
+                    listen: None,
+                    wait: true,
+                    json: false
+                }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&[
+                "limina",
+                "pair",
+                "join",
+                "--code-stdin",
+                "--connect",
+                "peer:7382"
+            ]),
+            CommandLine::Pair {
+                action: Some(PairCommand::Join {
+                    code_stdin: true,
+                    ..
+                }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "pair", "status", "--json"]),
+            CommandLine::Pair {
+                action: Some(PairCommand::Status { json: true }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "pair", "start", "--wait", "--json"]),
+            CommandLine::Pair {
+                action: Some(PairCommand::Start {
+                    wait: true,
+                    json: true,
+                    ..
+                }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&[
+                "limina",
+                "pair",
+                "connect",
+                "--connect",
+                "peer:7382",
+                "--json"
+            ]),
+            CommandLine::Pair {
+                action: Some(PairCommand::Connect { json: true, .. }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "pair", "cancel", "--json"]),
+            CommandLine::Pair {
+                action: Some(PairCommand::Cancel { json: true }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "capture", "on", "--json"]),
+            CommandLine::Capture {
+                action: ToggleAction::On,
+                json: true
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "away", "--json"]),
+            CommandLine::Away { json: true }
+        ));
+        assert!(resolve_pair_code(None, false).is_err());
+        assert!(resolve_pair_code(Some("12345678".to_owned()), true).is_err());
+        assert_eq!(
+            resolve_pair_code(Some("12345678".to_owned()), false).expect("code"),
+            "12345678"
+        );
+    }
+
+    #[test]
     fn status_json_is_the_status_object() {
         let local_id = hex(&peer(1).0);
         let status = Status {
@@ -2352,6 +3199,30 @@ mod tests {
         assert!(value.get("ok").is_none());
         assert!(value.get("message").is_none());
         assert!(value.get("status").is_none());
+        for field in [
+            "presence",
+            "capture",
+            "capture_effective",
+            "session",
+            "lease",
+            "reject",
+            "remote_lock_allowed",
+            "lock_grant",
+            "unlock_grace",
+            "unlock_grace_expires_in_ms",
+            "conflict_cooldown_ms",
+            "conflict_pointer_preempts",
+            "emergency_shortcut",
+            "emergency_single_key",
+            "emergency_hold_ms",
+            "emergency_double_tap_ms",
+            "watchdog_enabled",
+            "watchdog_timeout_ms",
+            "watchdog_threshold",
+            "local_name",
+        ] {
+            assert!(value.get(field).is_some(), "missing {field}");
+        }
         let decoded: Status = serde_json::from_value(value).expect("status decode");
         assert_eq!(decoded, status);
     }
@@ -2460,9 +3331,12 @@ mod tests {
     #[test]
     fn away_and_resume_network_parse() {
         let away = Cli::try_parse_from(["limina", "away"]).expect("away");
-        assert!(matches!(away.command, CommandLine::Away));
+        assert!(matches!(away.command, CommandLine::Away { json: false }));
         let resume = Cli::try_parse_from(["limina", "resume-network"]).expect("resume-network");
-        assert!(matches!(resume.command, CommandLine::ResumeNetwork));
+        assert!(matches!(
+            resume.command,
+            CommandLine::ResumeNetwork { json: false }
+        ));
     }
 
     #[test]
@@ -2481,14 +3355,16 @@ mod tests {
         assert!(matches!(
             on.command,
             CommandLine::Capture {
-                action: ToggleAction::On
+                action: ToggleAction::On,
+                json: false
             }
         ));
         let off = Cli::try_parse_from(["limina", "capture", "off"]).expect("capture off");
         assert!(matches!(
             off.command,
             CommandLine::Capture {
-                action: ToggleAction::Off
+                action: ToggleAction::Off,
+                json: false
             }
         ));
         assert!(matches!(

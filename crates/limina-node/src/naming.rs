@@ -41,6 +41,12 @@ pub fn peer_display_name(raw: Option<&str>) -> String {
         .unwrap_or_else(|| UNNAMED_DEVICE_NAME.to_owned())
 }
 
+/// User-facing confirmation for a live rename. Mesh sessions are reconnected,
+/// so no daemon restart is required.
+pub fn device_name_update_message(name: &str) -> String {
+    format!("device name set to {name}; mesh sessions will reconnect with the new name")
+}
+
 /// Prefer the name established by the signed pairing record. A mesh hello name
 /// is only a fallback for records that predate signed device names.
 pub fn trusted_peer_name(stored: Option<&str>, announced: Option<&str>) -> String {
@@ -102,6 +108,13 @@ mod tests {
     fn duplicate_display_names_do_not_change_identity_policy() {
         assert_eq!(resolve_device_name(None, None, Some("studio")), "studio");
         assert_eq!(resolve_device_name(None, None, Some("studio")), "studio");
+    }
+
+    #[test]
+    fn device_name_update_does_not_claim_restart_is_required() {
+        let message = device_name_update_message("Studio");
+        assert!(message.contains("Studio"));
+        assert!(!message.contains("restart"));
     }
 
     #[test]

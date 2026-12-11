@@ -97,10 +97,18 @@ pub enum Command {
     NetworkClose {
         network: String,
     },
+    /// Set the local device display name. Persisted locally.
+    SetDeviceName {
+        name: String,
+    },
     /// Temporarily leave the active network without dropping membership.
     Away,
     /// Return from Away to the active network.
     ResumeNetwork,
+    /// Probe a feature whose runtime behavior is not implemented yet.
+    FeatureUnavailable {
+        feature: String,
+    },
     /// Replace the active network's topology. The daemon stamps the author.
     SetTopology {
         topology: TopologyAnnounce,
@@ -190,6 +198,20 @@ pub struct SettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_unlock_grace_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emergency_shortcut: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emergency_single_key: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emergency_hold_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emergency_double_tap_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchdog_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchdog_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchdog_threshold: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict_cooldown_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict_pointer_preempts: Option<bool>,
@@ -269,6 +291,7 @@ pub enum ReplyCode {
     PairingCooldown,
     PairingExpired,
     PairingCancelled,
+    NotImplemented,
     CaptureSuspended,
     EntryEdgeSuppressed,
     FocusNotLocal,
@@ -337,6 +360,22 @@ impl Reply {
 /// Snapshot exposed by `limina status`.
 fn default_pointer_scale_milli() -> u16 {
     1000
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseView {
+    pub target: String,
+    pub source: String,
+    pub epoch: u64,
+    pub remaining_ms: u64,
+    pub policy: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectView {
+    pub peer: String,
+    pub epoch: u32,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,8 +447,47 @@ pub struct Status {
     pub pointer_scale_milli: u16,
     #[serde(default)]
     pub focus_lock: bool,
+    #[serde(default)]
+    pub presence: String,
+    #[serde(default)]
+    pub capture: String,
+    #[serde(default)]
+    pub capture_effective: bool,
+    #[serde(default)]
+    pub session: String,
+    #[serde(default)]
+    pub lease: Option<LeaseView>,
+    #[serde(default)]
+    pub reject: Option<RejectView>,
+    #[serde(default)]
+    pub remote_lock_allowed: bool,
+    /// Compatibility view of the active lock-screen input grant.
+    #[serde(default)]
+    pub lock_grant: bool,
+    #[serde(default)]
+    pub unlock_grace: String,
+    #[serde(default)]
+    pub unlock_grace_expires_in_ms: Option<u64>,
+    #[serde(default)]
+    pub conflict_cooldown_ms: u64,
+    #[serde(default)]
+    pub conflict_pointer_preempts: bool,
+    #[serde(default)]
+    pub emergency_shortcut: String,
+    #[serde(default)]
+    pub emergency_single_key: bool,
+    #[serde(default)]
+    pub emergency_hold_ms: u64,
+    #[serde(default)]
+    pub emergency_double_tap_ms: u64,
+    #[serde(default)]
+    pub watchdog_enabled: bool,
+    #[serde(default)]
+    pub watchdog_timeout_ms: u64,
+    #[serde(default)]
+    pub watchdog_threshold: u32,
     /// User-visible local device name, when resolved.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub local_name: Option<String>,
     /// Peer display name confirmed by the signed pairing transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -593,6 +671,12 @@ mod tests {
                 name: Some("laptop".to_owned()),
             },
             Command::PairCancel,
+            Command::SetDeviceName {
+                name: "Studio".to_owned(),
+            },
+            Command::FeatureUnavailable {
+                feature: "watchdog".to_owned(),
+            },
             Command::ReportOutputs {
                 outputs: vec![limina_proto::OutputAnnounce {
                     id: 0,
@@ -694,6 +778,25 @@ mod tests {
                 local_name: None,
                 pairing_peer_name: None,
                 pairing_peer_fingerprint: None,
+                presence: "left".to_owned(),
+                capture: "off".to_owned(),
+                capture_effective: false,
+                session: "unknown".to_owned(),
+                lease: None,
+                reject: None,
+                remote_lock_allowed: false,
+                lock_grant: false,
+                unlock_grace: "none".to_owned(),
+                unlock_grace_expires_in_ms: None,
+                conflict_cooldown_ms: 0,
+                conflict_pointer_preempts: false,
+                emergency_shortcut: String::new(),
+                emergency_single_key: false,
+                emergency_hold_ms: 0,
+                emergency_double_tap_ms: 0,
+                watchdog_enabled: false,
+                watchdog_timeout_ms: 0,
+                watchdog_threshold: 0,
             }),
         );
         let json = serde_json::to_string(&reply).expect("encode");
@@ -819,7 +922,14 @@ mod tests {
                 r#""armed":false,"arm_required":false,"auto_enable":false,"remote_unlock":false,"#,
                 r#""require_arm":false,"seat":"","peers":[],"networks":[],"peer_outputs":[],"#,
                 r#""pairing_active":false,"blocked_shortcuts":[],"corner_deadzone_px":0,"#,
-                r#""edge_dwell_ms":0,"pointer_scale_milli":1000,"focus_lock":false}}"#,
+                r#""edge_dwell_ms":0,"pointer_scale_milli":1000,"focus_lock":false,"#,
+                r#""presence":"","capture":"","capture_effective":false,"session":"","lease":null,"reject":null,"#,
+                r#""remote_lock_allowed":false,"lock_grant":false,"unlock_grace":"","#,
+                r#""unlock_grace_expires_in_ms":null,"#,
+                r#""conflict_cooldown_ms":0,"conflict_pointer_preempts":false,"#,
+                r#""emergency_shortcut":"","emergency_single_key":false,"emergency_hold_ms":0,"#,
+                r#""emergency_double_tap_ms":0,"watchdog_enabled":false,"#,
+                r#""watchdog_timeout_ms":0,"watchdog_threshold":0,"local_name":null}}"#,
             ),
         );
     }
@@ -835,13 +945,20 @@ mod tests {
                 focus_lock: Some(true),
                 remote_unlock: Some(true),
                 remote_unlock_grace_ms: Some(60_000),
+                emergency_shortcut: Some("Ctrl+Alt+Shift+F12".to_owned()),
+                emergency_single_key: Some(false),
+                emergency_hold_ms: Some(1200),
+                emergency_double_tap_ms: Some(350),
+                watchdog_enabled: Some(true),
+                watchdog_timeout_ms: Some(3000),
+                watchdog_threshold: Some(3),
                 conflict_cooldown_ms: Some(1500),
                 conflict_pointer_preempts: Some(false),
             },
         };
         round_trip_json(
             &command,
-            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"pointer_scale_milli":1250,"focus_lock":true,"remote_unlock":true,"remote_unlock_grace_ms":60000,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false}}"#,
+            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"pointer_scale_milli":1250,"focus_lock":true,"remote_unlock":true,"remote_unlock_grace_ms":60000,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false}}"#,
         );
         let minimal: Command = serde_json::from_str(r#"{"cmd":"update_settings","patch":{}}"#)
             .expect("empty settings patch");

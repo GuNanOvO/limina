@@ -475,6 +475,25 @@ pub(crate) async fn handle_control(
                     })
                 }
             }
+            Command::SetDeviceName { name } => {
+                let (tx, rx) = oneshot::channel();
+                if events
+                    .send(Event::SetDeviceName { name, reply: tx })
+                    .await
+                    .is_err()
+                {
+                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                } else {
+                    rx.await.unwrap_or_else(|_| {
+                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                    })
+                }
+            }
+            Command::FeatureUnavailable { feature } => Reply::coded(
+                ReplyCode::NotImplemented,
+                format!("{feature} is not implemented yet"),
+            )
+            .with_param("feature", feature),
             Command::Away => {
                 let (tx, rx) = oneshot::channel();
                 if events.send(Event::Away { reply: tx }).await.is_err() {

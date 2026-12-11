@@ -206,6 +206,21 @@ pub struct LocalSettings {
     /// session becomes unlocked. Zero requires local recovery immediately.
     #[serde(default = "default_remote_unlock_grace_ms")]
     pub remote_unlock_grace_ms: u64,
+    #[serde(default)]
+    pub emergency_shortcut: String,
+    #[serde(default)]
+    pub emergency_single_key: bool,
+    #[serde(default = "default_emergency_hold_ms")]
+    pub emergency_hold_ms: u64,
+    #[serde(default = "default_emergency_double_tap_ms")]
+    pub emergency_double_tap_ms: u64,
+    /// Watchdog configuration.
+    #[serde(default)]
+    pub watchdog_enabled: bool,
+    #[serde(default = "default_watchdog_timeout_ms")]
+    pub watchdog_timeout_ms: u64,
+    #[serde(default = "default_watchdog_threshold")]
+    pub watchdog_threshold: u32,
     pub conflict_cooldown_ms: u64,
     pub conflict_pointer_preempts: bool,
 }
@@ -232,6 +247,22 @@ fn default_remote_unlock_grace_ms() -> u64 {
     60_000
 }
 
+fn default_emergency_hold_ms() -> u64 {
+    1200
+}
+
+fn default_emergency_double_tap_ms() -> u64 {
+    350
+}
+
+fn default_watchdog_timeout_ms() -> u64 {
+    3000
+}
+
+fn default_watchdog_threshold() -> u32 {
+    3
+}
+
 impl Default for LocalSettings {
     fn default() -> Self {
         Self {
@@ -243,6 +274,13 @@ impl Default for LocalSettings {
             device_name: None,
             remote_unlock: false,
             remote_unlock_grace_ms: default_remote_unlock_grace_ms(),
+            emergency_shortcut: String::new(),
+            emergency_single_key: false,
+            emergency_hold_ms: default_emergency_hold_ms(),
+            emergency_double_tap_ms: default_emergency_double_tap_ms(),
+            watchdog_enabled: false,
+            watchdog_timeout_ms: default_watchdog_timeout_ms(),
+            watchdog_threshold: default_watchdog_threshold(),
             conflict_cooldown_ms: 1500,
             conflict_pointer_preempts: false,
         }
@@ -296,6 +334,32 @@ impl LocalSettings {
         if self.remote_unlock_grace_ms > 300_000 {
             return Err(ConfigError::InvalidSettings(
                 "remote_unlock_grace_ms must be <= 300000".to_owned(),
+            ));
+        }
+        let shortcut = self.emergency_shortcut.trim();
+        if shortcut.len() > 128 || shortcut.chars().any(char::is_control) {
+            return Err(ConfigError::InvalidSettings(
+                "emergency_shortcut must be <= 128 visible characters".to_owned(),
+            ));
+        }
+        if !(250..=5000).contains(&self.emergency_hold_ms) {
+            return Err(ConfigError::InvalidSettings(
+                "emergency_hold_ms must be 250..=5000".to_owned(),
+            ));
+        }
+        if !(100..=1000).contains(&self.emergency_double_tap_ms) {
+            return Err(ConfigError::InvalidSettings(
+                "emergency_double_tap_ms must be 100..=1000".to_owned(),
+            ));
+        }
+        if !(500..=60_000).contains(&self.watchdog_timeout_ms) {
+            return Err(ConfigError::InvalidSettings(
+                "watchdog_timeout_ms must be 500..=60000".to_owned(),
+            ));
+        }
+        if !(1..=100).contains(&self.watchdog_threshold) {
+            return Err(ConfigError::InvalidSettings(
+                "watchdog_threshold must be 1..=100".to_owned(),
             ));
         }
         if self.conflict_cooldown_ms > 10_000 {
@@ -1319,6 +1383,13 @@ mod tests {
         let defaults = LocalSettings::default();
         assert!(!defaults.remote_unlock);
         assert_eq!(defaults.remote_unlock_grace_ms, 60_000);
+        assert!(defaults.emergency_shortcut.is_empty());
+        assert!(!defaults.emergency_single_key);
+        assert_eq!(defaults.emergency_hold_ms, 1200);
+        assert_eq!(defaults.emergency_double_tap_ms, 350);
+        assert!(!defaults.watchdog_enabled);
+        assert_eq!(defaults.watchdog_timeout_ms, 3000);
+        assert_eq!(defaults.watchdog_threshold, 3);
         assert_eq!(defaults.conflict_cooldown_ms, 1500);
         assert!(!defaults.conflict_pointer_preempts);
     }
@@ -1345,6 +1416,13 @@ mod tests {
             device_name: Some("Desk".to_owned()),
             remote_unlock: true,
             remote_unlock_grace_ms: 60_000,
+            emergency_shortcut: "Ctrl+Alt+Shift+F12".to_owned(),
+            emergency_single_key: false,
+            emergency_hold_ms: 1200,
+            emergency_double_tap_ms: 350,
+            watchdog_enabled: true,
+            watchdog_timeout_ms: 3000,
+            watchdog_threshold: 3,
             conflict_cooldown_ms: 1500,
             conflict_pointer_preempts: false,
         };

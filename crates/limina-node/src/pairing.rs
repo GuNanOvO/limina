@@ -58,7 +58,7 @@ pub(crate) struct PairingService {
     pub(crate) events: mpsc::Sender<Event>,
     pub(crate) operation: Arc<tokio::sync::Mutex<()>>,
     pub(crate) networks: Arc<Mutex<NetworkState>>,
-    pub(crate) local_name: String,
+    pub(crate) local_name: Arc<Mutex<String>>,
     pub(crate) connect_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     pub(crate) cooldown_until: Arc<Mutex<Option<Instant>>>,
     pub(crate) code_ttl: Duration,
@@ -173,6 +173,12 @@ impl PairingService {
             )
             .with_param("seconds", seconds.to_string())
         })
+    }
+
+    pub(crate) fn set_local_name(&self, name: &str) {
+        if let Ok(mut local_name) = self.local_name.lock() {
+            *local_name = name.to_owned();
+        }
     }
 
     pub(crate) fn snapshot(&self) -> Option<Status> {
@@ -300,7 +306,7 @@ impl PairingService {
         let networks = self.networks.clone();
         let network_id_for_task = network_id.clone();
         let network_name_for_task = network_name.clone();
-        let local_name_for_task = self.local_name.clone();
+        let local_name_for_task = self.local_name.lock().expect("local name mutex").clone();
         let cooldown_until = self.cooldown_until.clone();
         let task_slot = self.task.clone();
         let code_display = code.to_string();
@@ -480,6 +486,7 @@ impl PairingService {
     }
 
     async fn connect_inner(&self, address: &str, code: &str, name: Option<&str>) -> Reply {
+        let local_name = self.local_name.lock().expect("local name mutex").clone();
         let code = match PairingCode::new(code) {
             Ok(code) => code,
             Err(err) => return Reply::coded(ReplyCode::PairingCodeInvalid, err.to_string()),
@@ -516,7 +523,7 @@ impl PairingService {
                 cert,
                 self.identity.public_key(),
                 self.session_port,
-                self.local_name.clone(),
+                local_name.clone(),
                 |message| self.identity.sign(message),
             ),
         )
@@ -576,7 +583,7 @@ impl PairingService {
                         let joined_active = {
                             let mut state = self.networks.lock().expect("network state mutex");
                             let mut topology =
-                                limina_layout::Topology::empty(self.local, &self.local_name);
+                                limina_layout::Topology::empty(self.local, &local_name);
                             let _ = topology.upsert_node(paired.peer_id, &peer_name);
                             match state.join(&network_id, &network_name, topology.announcement()) {
                                 Ok(active) => active,
@@ -600,11 +607,8 @@ impl PairingService {
                             status.pairing_peer_name = Some(peer_name.clone());
                             status.pairing_peer_fingerprint =
                                 Some(limina_node::hex(&fingerprint(&paired.cert)));
-                            status.pairing_result = Some(pairing_success_text(
-                                &self.local_name,
-                                &peer_name,
-                                &paired.cert,
-                            ));
+                            status.pairing_result =
+                                Some(pairing_success_text(&local_name, &peer_name, &paired.cert));
                         }
                         if joined_active {
                             apply_default_layout(
@@ -718,7 +722,7 @@ mod lifecycle_tests {
             events,
             operation: Arc::new(tokio::sync::Mutex::new(())),
             networks,
-            local_name: "Desk".to_owned(),
+            local_name: Arc::new(Mutex::new("Desk".to_owned())),
             connect_cancel: Arc::new(Mutex::new(None)),
             cooldown_until: Arc::new(Mutex::new(None)),
             code_ttl: PAIRING_CODE_TTL,

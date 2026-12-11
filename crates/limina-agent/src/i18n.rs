@@ -101,6 +101,7 @@ pub fn error_text(code: ReplyCode, params: &BTreeMap<String, String>) -> String 
         ReplyCode::PairingCooldown => Key::ErrorCodePairingCooldown,
         ReplyCode::PairingExpired => Key::ErrorCodePairingExpired,
         ReplyCode::PairingCancelled => Key::ErrorCodePairingCancelled,
+        ReplyCode::NotImplemented => Key::ErrorCodeNotImplemented,
         ReplyCode::CaptureSuspended => Key::ErrorCodeCaptureSuspended,
         ReplyCode::EntryEdgeSuppressed => Key::ErrorCodeEntryEdgeSuppressed,
         ReplyCode::FocusNotLocal => Key::ErrorCodeFocusNotLocal,
