@@ -64,6 +64,7 @@ pub enum RejectReason {
     SourceMismatch,
     NotTarget,
     SessionUnavailable,
+    InvalidInput,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +92,15 @@ impl TargetLeaseState {
 
     pub fn lease(&self) -> Option<TargetLease> {
         self.lease
+    }
+
+    pub fn is_active(&self, now_ms: u64) -> bool {
+        self.lease.is_some_and(|lease| !lease.is_expired(now_ms))
+    }
+
+    pub fn clear(&mut self) {
+        self.lease = None;
+        self.cooldown_until_ms = None;
     }
 
     pub fn cooldown_until_ms(&self) -> Option<u64> {
@@ -175,7 +185,7 @@ pub fn inbound_allowed(
 pub fn edge_allowed(
     presence: NetworkPresence,
     capture: CaptureIntent,
-    remote_input_active: bool,
+    origin: InputOrigin,
 ) -> Result<(), RejectReason> {
     if presence != NetworkPresence::Active {
         return Err(match presence {
@@ -184,10 +194,11 @@ pub fn edge_allowed(
             NetworkPresence::Active => unreachable!(),
         });
     }
-    if capture == CaptureIntent::On || remote_input_active {
-        Ok(())
-    } else {
-        Err(RejectReason::CaptureOff)
+    match origin {
+        InputOrigin::LocalInjectedReturn => Ok(()),
+        InputOrigin::LocalPhysical if capture == CaptureIntent::On => Ok(()),
+        InputOrigin::LocalPhysical => Err(RejectReason::CaptureOff),
+        InputOrigin::RemoteRelay => Err(RejectReason::NotTarget),
     }
 }
 
@@ -598,27 +609,66 @@ mod tests {
     }
 
     #[test]
-    fn edge_gate_separates_origin_from_return() {
+    fn edge_gate_separates_physical_origin_from_injected_return() {
         assert_eq!(
-            edge_allowed(NetworkPresence::Active, CaptureIntent::On, false),
+            edge_allowed(
+                NetworkPresence::Active,
+                CaptureIntent::On,
+                InputOrigin::LocalPhysical
+            ),
             Ok(())
         );
         assert_eq!(
-            edge_allowed(NetworkPresence::Active, CaptureIntent::Off, false),
+            edge_allowed(
+                NetworkPresence::Active,
+                CaptureIntent::Off,
+                InputOrigin::LocalPhysical
+            ),
             Err(RejectReason::CaptureOff)
         );
         assert_eq!(
-            edge_allowed(NetworkPresence::Active, CaptureIntent::Off, true),
+            edge_allowed(
+                NetworkPresence::Active,
+                CaptureIntent::Off,
+                InputOrigin::LocalInjectedReturn
+            ),
             Ok(())
         );
         assert_eq!(
-            edge_allowed(NetworkPresence::Away, CaptureIntent::On, true),
+            edge_allowed(
+                NetworkPresence::Away,
+                CaptureIntent::On,
+                InputOrigin::LocalInjectedReturn
+            ),
             Err(RejectReason::Away)
         );
         assert_eq!(
-            edge_allowed(NetworkPresence::Left, CaptureIntent::On, true),
+            edge_allowed(
+                NetworkPresence::Left,
+                CaptureIntent::On,
+                InputOrigin::LocalInjectedReturn
+            ),
             Err(RejectReason::Unreachable)
         );
+        assert_eq!(
+            edge_allowed(
+                NetworkPresence::Active,
+                CaptureIntent::On,
+                InputOrigin::RemoteRelay
+            ),
+            Err(RejectReason::NotTarget)
+        );
+    }
+
+    #[test]
+    fn lease_active_tracks_expiry_and_clear() {
+        let mut lease = TargetLeaseState::new(LeasePolicy::LocalPriority);
+        assert!(!lease.is_active(0));
+        lease.try_acquire(B, A, 1, 10, 5).expect("lease");
+        assert!(lease.is_active(14));
+        assert!(!lease.is_active(15));
+        lease.clear();
+        assert!(lease.lease().is_none());
     }
 
     #[test]
@@ -636,6 +686,7 @@ mod tests {
             RejectReason::SourceMismatch,
             RejectReason::NotTarget,
             RejectReason::SessionUnavailable,
+            RejectReason::InvalidInput,
         ];
         for (index, reason) in reasons.iter().enumerate() {
             assert!(!reasons[..index].contains(reason));

@@ -65,6 +65,12 @@ pub enum MeshMessage {
         seq: u32,
         events: Vec<InputEvent>,
     },
+    InputRejected {
+        source: String,
+        epoch: u32,
+        seq: u32,
+        reason: String,
+    },
     Focus {
         owner: String,
         generation: u64,
@@ -291,6 +297,7 @@ fn coalesce_pointer_events(events: &[InputEvent]) -> Vec<InputEvent> {
 fn reliable_message(message: &MeshMessage) -> bool {
     match message {
         MeshMessage::Input { .. } | MeshMessage::Ping => false,
+        MeshMessage::InputRejected { .. } => true,
         MeshMessage::Focus { side: Some(_), .. }
         | MeshMessage::Focus { takeover: true, .. }
         | MeshMessage::NetworkClosed { .. }
@@ -1385,6 +1392,22 @@ mod wire_golden_tests {
             concat!(
                 r#"{"cmd":"hello","version":3,"peer_id":"01010101010101010101010101010101","#,
                 r#""name":"desk","network_id":"home","udp_port":7381}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn input_rejected_json_matches_golden() {
+        round_trip_json(
+            &MeshMessage::InputRejected {
+                source: peer(2),
+                epoch: 2,
+                seq: 7,
+                reason: "NoLease".to_owned(),
+            },
+            concat!(
+                r#"{"cmd":"input_rejected","source":"02020202020202020202020202020202","#,
+                r#""epoch":2,"seq":7,"reason":"NoLease"}"#,
             ),
         );
     }

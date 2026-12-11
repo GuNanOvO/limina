@@ -26,7 +26,11 @@ fn capture_off_target_accepts_relay_and_can_return() {
         false
     ));
     assert_eq!(
-        edge_allowed(NetworkPresence::Active, CaptureIntent::Off, true),
+        edge_allowed(
+            NetworkPresence::Active,
+            CaptureIntent::Off,
+            InputOrigin::LocalInjectedReturn
+        ),
         Ok(())
     );
     assert_eq!(
@@ -42,7 +46,11 @@ fn capture_off_target_accepts_relay_and_can_return() {
 #[test]
 fn capture_off_without_remote_input_cannot_origin_an_edge() {
     assert_eq!(
-        edge_allowed(NetworkPresence::Active, CaptureIntent::Off, false),
+        edge_allowed(
+            NetworkPresence::Active,
+            CaptureIntent::Off,
+            InputOrigin::LocalPhysical
+        ),
         Err(RejectReason::CaptureOff)
     );
 }
@@ -55,7 +63,11 @@ fn suspended_target_keeps_inbound_and_injected_return() {
         false
     ));
     assert_eq!(
-        edge_allowed(NetworkPresence::Active, CaptureIntent::Off, true),
+        edge_allowed(
+            NetworkPresence::Active,
+            CaptureIntent::Off,
+            InputOrigin::LocalInjectedReturn
+        ),
         Ok(())
     );
 }

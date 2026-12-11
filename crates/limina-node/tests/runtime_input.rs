@@ -1,0 +1,123 @@
+use limina_node::input_state::{
+    CaptureIntent, InputOrigin, LeasePolicy, NetworkPresence, PlatformSession, RejectReason,
+    TargetLeaseState, edge_allowed, inbound_allowed,
+};
+use limina_proto::PeerId;
+
+const A: PeerId = PeerId([0xaa; 16]);
+const B: PeerId = PeerId([0xbb; 16]);
+const TTL_MS: u64 = 300_000;
+
+struct RuntimeNode {
+    local: PeerId,
+    presence: NetworkPresence,
+    capture: CaptureIntent,
+    session: PlatformSession,
+    focus_local: bool,
+    lease: TargetLeaseState,
+    captured: bool,
+}
+
+impl RuntimeNode {
+    fn new(local: PeerId) -> Self {
+        Self {
+            local,
+            presence: NetworkPresence::Active,
+            capture: CaptureIntent::Off,
+            session: PlatformSession::Allowed,
+            focus_local: true,
+            lease: TargetLeaseState::new(LeasePolicy::LocalPriority),
+            captured: false,
+        }
+    }
+
+    fn receive_focus(&mut self, source: PeerId, generation: u64, now_ms: u64) {
+        self.focus_local = true;
+        let _ = self
+            .lease
+            .try_acquire(self.local, source, generation, now_ms, TTL_MS);
+    }
+
+    fn accept_input(&self, source: PeerId, now_ms: u64, remote_lock_allowed: bool) -> bool {
+        inbound_allowed(self.presence, self.session, remote_lock_allowed)
+            && self.lease.inbound(source, now_ms).is_ok()
+    }
+
+    fn edge(&self, now_ms: u64) -> Result<(), RejectReason> {
+        let origin = if self.capture == CaptureIntent::Off && self.lease.is_active(now_ms) {
+            InputOrigin::LocalInjectedReturn
+        } else {
+            InputOrigin::LocalPhysical
+        };
+        edge_allowed(self.presence, self.capture, origin)
+    }
+
+    fn suspend(&mut self) -> bool {
+        if self.capture == CaptureIntent::Off && !self.captured {
+            return false;
+        }
+        self.capture = CaptureIntent::Off;
+        self.captured = false;
+        true
+    }
+}
+
+#[test]
+fn capture_off_target_accepts_relay_and_returns() {
+    let mut target = RuntimeNode::new(B);
+    target.capture = CaptureIntent::Off;
+
+    target.receive_focus(A, 1, 100);
+    assert!(target.accept_input(A, 101, false));
+    assert_eq!(target.edge(101), Ok(()));
+}
+
+#[test]
+fn capture_off_target_without_lease_cannot_origin() {
+    let target = RuntimeNode::new(B);
+    assert_eq!(target.edge(100), Err(RejectReason::CaptureOff));
+}
+
+#[test]
+fn suspended_source_does_not_close_target_inbound() {
+    let mut source = RuntimeNode::new(A);
+    source.capture = CaptureIntent::On;
+    source.captured = true;
+    let mut target = RuntimeNode::new(B);
+    target.receive_focus(A, 2, 100);
+
+    assert!(source.suspend());
+    assert!(!source.captured);
+    assert_eq!(source.capture, CaptureIntent::Off);
+    assert!(target.accept_input(A, 101, false));
+    assert_eq!(target.edge(101), Ok(()));
+}
+
+#[test]
+fn locked_target_rejects_without_remote_lock_and_accepts_with_it() {
+    let mut target = RuntimeNode::new(B);
+    target.receive_focus(A, 3, 100);
+    target.session = PlatformSession::Locked;
+    assert!(!target.accept_input(A, 101, false));
+    assert!(target.accept_input(A, 101, true));
+}
+
+#[test]
+fn suspend_releases_a_stale_capture_even_when_intent_is_off() {
+    let mut node = RuntimeNode::new(A);
+    node.capture = CaptureIntent::Off;
+    node.captured = true;
+    assert!(node.suspend());
+    assert!(!node.captured);
+}
+
+#[test]
+fn suspended_target_keeps_lease_return() {
+    let mut target = RuntimeNode::new(B);
+    target.capture = CaptureIntent::On;
+    target.captured = true;
+    target.receive_focus(A, 4, 100);
+    assert!(target.suspend());
+    assert!(target.accept_input(A, 101, false));
+    assert_eq!(target.edge(101), Ok(()));
+}
