@@ -1,38 +1,72 @@
-//! JSON-line control protocol shared by the daemon, CLI, and bridge.
+//! JSON-line control protocol and transport shared by the daemon, CLI, and bridge.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use limina_proto::{ClipboardMessage, LayoutAnnounce, OutputAnnounce, Side, TopologyAnnounce};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-/// Resolve the daemon control socket. A root-owned system daemon uses
+mod transport;
+
+pub use transport::{
+    BlockingControlClient, ControlClient, ControlConnection, ControlListener, ControlReadHalf,
+    ControlWriteHalf, DEFAULT_BLOCKING_TIMEOUT, PeerIdentity, WINDOWS_PIPE_PATH, bind, connect,
+};
+
+/// Resolve the daemon control endpoint. `LIMINA_CONTROL_SOCKET` overrides
+/// everything. On Unix a root-owned system daemon uses
 /// `/run/limina/control.sock`; a per-user development daemon falls back to
-/// `$XDG_RUNTIME_DIR/limina/control.sock`.
+/// `$XDG_RUNTIME_DIR/limina/control.sock`. On Windows the endpoint is the
+/// `\\.\pipe\limina-control` named pipe (see [`WINDOWS_PIPE_PATH`]).
 pub fn default_control_socket() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("LIMINA_CONTROL_SOCKET") {
+    default_control_socket_with(
+        std::env::var_os("LIMINA_CONTROL_SOCKET"),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        system_control_socket_present(),
+    )
+}
+
+#[cfg(unix)]
+fn system_control_socket_present() -> bool {
+    // The packaged system unit may not have created its socket yet (for
+    // example the tray autostarts before the first-run setup). Prefer the
+    // system path whenever the packaged unit is installed, otherwise a
+    // graphical bootstrap would get stuck on the per-user development path.
+    std::path::Path::new("/run/limina/control.sock").exists()
+        || std::path::Path::new("/etc/systemd/system/limina-system.service").exists()
+}
+
+#[cfg(not(unix))]
+fn system_control_socket_present() -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn default_control_socket_with(
+    override_path: Option<std::ffi::OsString>,
+    runtime_dir: Option<std::ffi::OsString>,
+    system_available: bool,
+) -> Option<PathBuf> {
+    if let Some(path) = override_path {
         return Some(PathBuf::from(path));
     }
-    #[cfg(unix)]
-    {
-        let system = PathBuf::from("/run/limina/control.sock");
-        // The packaged system unit may not have created its socket yet (for
-        // example the tray autostarts before the first-run setup). Prefer the
-        // system path whenever the packaged unit is installed, otherwise a
-        // graphical bootstrap would get stuck on the per-user development path.
-        let system_unit = std::path::Path::new("/etc/systemd/system/limina-system.service");
-        if system.exists() || system_unit.exists() {
-            return Some(system);
-        }
+    if system_available {
+        return Some(PathBuf::from("/run/limina/control.sock"));
     }
-    #[cfg(unix)]
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR");
-    #[cfg(not(unix))]
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .or_else(|| std::env::var_os("TEMP"))
-        .or_else(|| std::env::var_os("TMP"));
-    runtime.map(|runtime| PathBuf::from(runtime).join("limina/control.sock"))
+    runtime_dir.map(|runtime| PathBuf::from(runtime).join("limina/control.sock"))
+}
+
+#[cfg(windows)]
+fn default_control_socket_with(
+    override_path: Option<std::ffi::OsString>,
+    _runtime_dir: Option<std::ffi::OsString>,
+    _system_available: bool,
+) -> Option<PathBuf> {
+    if let Some(path) = override_path {
+        return Some(PathBuf::from(path));
+    }
+    Some(PathBuf::from(WINDOWS_PIPE_PATH))
 }
 
 /// A clipboard event streamed to a subscribed bridge connection.
@@ -899,5 +933,39 @@ mod tests {
         assert_eq!(topology.nodes[0].x, 0);
         assert_eq!(topology.nodes[0].y, 0);
         assert!(!topology.aligned);
+    }
+
+    #[test]
+    fn default_control_socket_prefers_explicit_override() {
+        let override_path = std::ffi::OsString::from("/tmp/limina-control.sock");
+        let runtime = std::ffi::OsString::from("/run/user/1000");
+        assert_eq!(
+            default_control_socket_with(Some(override_path), Some(runtime), true),
+            Some(PathBuf::from("/tmp/limina-control.sock"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_control_socket_uses_system_then_runtime_dir() {
+        let runtime = std::ffi::OsString::from("/run/user/1000");
+        assert_eq!(
+            default_control_socket_with(None, Some(runtime.clone()), true),
+            Some(PathBuf::from("/run/limina/control.sock"))
+        );
+        assert_eq!(
+            default_control_socket_with(None, Some(runtime), false),
+            Some(PathBuf::from("/run/user/1000/limina/control.sock"))
+        );
+        assert_eq!(default_control_socket_with(None, None, false), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_control_socket_uses_named_pipe() {
+        assert_eq!(
+            default_control_socket_with(None, None, false),
+            Some(PathBuf::from(crate::WINDOWS_PIPE_PATH))
+        );
     }
 }

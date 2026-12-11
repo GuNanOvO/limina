@@ -1,0 +1,565 @@
+//! Cross-platform control transport.
+//! The wire format is unchanged from the original Unix-only implementation:
+//! one compact JSON object per line, terminated by `\n`. This module only
+//! moves the socket plumbing out of the daemon, CLI, bridge, and agent.
+//! On Unix the transport uses Tokio's [`UnixListener`]/[`UnixStream`]. On
+//! Windows it uses byte-mode named pipes. The Windows listener applies a DACL
+//! that grants access only to the active interactive user and to LocalSystem;
+//! if that security descriptor cannot be built, binding fails instead of
+//! falling back to an accessible default descriptor. Windows clients reject a
+//! server that cannot be identified as LocalSystem.
+//! [`UnixListener`]: tokio::net::UnixListener
+//! [`UnixStream`]: tokio::net::UnixStream
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Serialize;
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf,
+};
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::ControlListener;
+#[cfg(unix)]
+use unix::{BlockingStream, connect_stream};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::ControlListener;
+#[cfg(windows)]
+use windows::{BlockingStream, connect_stream};
+
+#[cfg(not(any(unix, windows)))]
+compile_error!("limina-ipc control transport supports only Unix and Windows");
+
+/// Default Windows named-pipe name for the daemon control endpoint.
+pub const WINDOWS_PIPE_PATH: &str = r"\\.\pipe\limina-control";
+
+/// Timeout used by [`BlockingControlClient::connect`] when the caller does
+/// not pick one. Individual reads and writes are bounded by the same value.
+pub const DEFAULT_BLOCKING_TIMEOUT: Duration = Duration::from_secs(30);
+
+trait AsyncStream: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T> AsyncStream for T where T: AsyncRead + AsyncWrite + Send + Unpin {}
+
+type BoxStream = Box<dyn AsyncStream>;
+
+/// Best-effort identity of the process on the other end of a control
+/// connection.
+/// The daemon allowlists peer executables, so consumers must fail closed when
+/// the fields they need are [`None`]. On Unix `uid`, `pid`, and (on Linux) the
+/// canonical `/proc/<pid>/exe` path are reported. On Windows `pid` comes from
+/// `GetNamedPipeClientProcessId` and `exe` from `QueryFullProcessImageNameW`,
+/// canonicalized so it compares directly with a `std::fs::canonicalize`d
+/// allowlist; Windows has no Unix uid, so `uid` is always [`None`] there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerIdentity {
+    pub pid: Option<u32>,
+    pub uid: Option<u32>,
+    pub exe: Option<PathBuf>,
+}
+
+impl PeerIdentity {
+    /// Whether the process id and executable path required by an executable
+    /// allowlist are both present.
+    pub fn has_process_identity(&self) -> bool {
+        self.pid.is_some() && self.exe.is_some()
+    }
+}
+
+/// Create a control endpoint at `path`.
+/// On Unix this binds a Unix-domain socket; callers keep their existing stale
+/// socket cleanup and permission policy. On Windows `path` must be a named
+/// pipe path such as [`WINDOWS_PIPE_PATH`].
+pub async fn bind(path: &Path) -> io::Result<ControlListener> {
+    ControlListener::bind(path).await
+}
+
+/// Connect to the control endpoint at `path`.
+pub async fn connect(path: &Path) -> io::Result<ControlClient> {
+    let stream = connect_stream(path).await?;
+    Ok(ControlClient::new(stream))
+}
+
+/// One line-oriented control connection accepted by [`ControlListener`].
+/// Reads and writes are sequential through `&mut self` (request/reply use).
+/// For simultaneous reading and writing, such as the daemon's clipboard
+/// subscription stream, call [`ControlConnection::into_split`].
+pub struct ControlConnection {
+    read: ControlReadHalf,
+    write: ControlWriteHalf,
+    peer: PeerIdentity,
+}
+
+impl ControlConnection {
+    fn new(stream: BoxStream, peer: PeerIdentity) -> Self {
+        let (read, write) = tokio::io::split(stream);
+        Self {
+            read: ControlReadHalf {
+                inner: BufReader::new(read),
+                peer: Some(peer.clone()),
+            },
+            write: ControlWriteHalf { inner: write },
+            peer,
+        }
+    }
+
+    /// Identity of the connecting process, captured when the connection was
+    /// accepted.
+    pub fn peer_identity(&self) -> &PeerIdentity {
+        &self.peer
+    }
+
+    /// Read one `\n`-terminated line into `line`, returning the number of
+    /// bytes appended. `Ok(0)` means the peer closed the connection.
+    pub async fn read_line(&mut self, line: &mut String) -> io::Result<usize> {
+        self.read.read_line(line).await
+    }
+
+    /// Write one line. A trailing `\n` is appended when `line` does not
+    /// already end with one, then the stream is flushed.
+    pub async fn write_line(&mut self, line: &str) -> io::Result<()> {
+        self.write.write_line(line).await
+    }
+
+    /// Serialize `value` as compact JSON and write it followed by `\n`.
+    pub async fn write_json_line<T>(&mut self, value: &T) -> io::Result<()>
+    where
+        T: Serialize + ?Sized,
+    {
+        self.write.write_json_line(value).await
+    }
+
+    /// Split the connection into independently driveable read and write
+    /// halves. The read half keeps the peer identity.
+    pub fn into_split(self) -> (ControlReadHalf, ControlWriteHalf) {
+        (self.read, self.write)
+    }
+}
+
+/// One line-oriented control connection opened by [`connect`].
+pub struct ControlClient {
+    read: ControlReadHalf,
+    write: ControlWriteHalf,
+}
+
+impl ControlClient {
+    fn new(stream: BoxStream) -> Self {
+        let (read, write) = tokio::io::split(stream);
+        Self {
+            read: ControlReadHalf {
+                inner: BufReader::new(read),
+                peer: None,
+            },
+            write: ControlWriteHalf { inner: write },
+        }
+    }
+
+    /// Read one `\n`-terminated line into `line`, returning the number of
+    /// bytes appended. `Ok(0)` means the daemon closed the connection.
+    pub async fn read_line(&mut self, line: &mut String) -> io::Result<usize> {
+        self.read.read_line(line).await
+    }
+
+    /// Write one line. A trailing `\n` is appended when `line` does not
+    /// already end with one, then the stream is flushed.
+    pub async fn write_line(&mut self, line: &str) -> io::Result<()> {
+        self.write.write_line(line).await
+    }
+
+    /// Serialize `value` as compact JSON and write it followed by `\n`.
+    pub async fn write_json_line<T>(&mut self, value: &T) -> io::Result<()>
+    where
+        T: Serialize + ?Sized,
+    {
+        self.write.write_json_line(value).await
+    }
+
+    /// Split the client into independently driveable read and write halves.
+    pub fn into_split(self) -> (ControlReadHalf, ControlWriteHalf) {
+        (self.read, self.write)
+    }
+}
+
+/// Read half of a control connection, optionally carrying the accepted
+/// peer's identity.
+pub struct ControlReadHalf {
+    inner: BufReader<ReadHalf<BoxStream>>,
+    peer: Option<PeerIdentity>,
+}
+
+impl ControlReadHalf {
+    /// Read one `\n`-terminated line into `line`, returning the number of
+    /// bytes appended. `Ok(0)` means the peer closed the connection.
+    pub async fn read_line(&mut self, line: &mut String) -> io::Result<usize> {
+        self.inner.read_line(line).await
+    }
+
+    /// Peer identity when this half came from [`ControlConnection`].
+    pub fn peer_identity(&self) -> Option<&PeerIdentity> {
+        self.peer.as_ref()
+    }
+}
+
+/// Write half of a control connection.
+pub struct ControlWriteHalf {
+    inner: WriteHalf<BoxStream>,
+}
+
+impl ControlWriteHalf {
+    /// Write one line. A trailing `\n` is appended when `line` does not
+    /// already end with one, then the stream is flushed.
+    pub async fn write_line(&mut self, line: &str) -> io::Result<()> {
+        self.inner.write_all(line.as_bytes()).await?;
+        if !line.ends_with('\n') {
+            self.inner.write_all(b"\n").await?;
+        }
+        self.inner.flush().await
+    }
+
+    /// Serialize `value` as compact JSON and write it followed by `\n`.
+    pub async fn write_json_line<T>(&mut self, value: &T) -> io::Result<()>
+    where
+        T: Serialize + ?Sized,
+    {
+        let mut line = serde_json::to_vec(value).map_err(io::Error::other)?;
+        line.push(b'\n');
+        self.inner.write_all(&line).await?;
+        self.inner.flush().await
+    }
+
+    /// Close the write direction.
+    pub async fn shutdown(&mut self) -> io::Result<()> {
+        self.inner.shutdown().await
+    }
+}
+
+/// Bounded, blocking client for the CLI and session bridge.
+/// Every connect, read, and write is bounded by the client timeout, so a
+/// stopped daemon can never stall the caller forever. The default timeout is
+/// [`DEFAULT_BLOCKING_TIMEOUT`].
+pub struct BlockingControlClient {
+    stream: BlockingStream,
+    buffer: Vec<u8>,
+    eof: bool,
+}
+
+impl BlockingControlClient {
+    /// Connect with [`DEFAULT_BLOCKING_TIMEOUT`].
+    pub fn connect(path: &Path) -> io::Result<Self> {
+        Self::connect_with_timeout(path, DEFAULT_BLOCKING_TIMEOUT)
+    }
+
+    /// Connect with an explicit operation timeout. A zero timeout is
+    /// rejected.
+    pub fn connect_with_timeout(path: &Path, timeout: Duration) -> io::Result<Self> {
+        validate_timeout(timeout)?;
+        Ok(Self {
+            stream: BlockingStream::connect(path, timeout)?,
+            buffer: Vec::new(),
+            eof: false,
+        })
+    }
+
+    /// Change the read/write timeout of an established connection.
+    pub fn set_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        validate_timeout(timeout)?;
+        self.stream.set_timeout(timeout)
+    }
+
+    /// Write one line, appending `\n` when absent.
+    pub fn write_line(&mut self, line: &str) -> io::Result<()> {
+        self.stream.write_all(line.as_bytes())?;
+        if !line.ends_with('\n') {
+            self.stream.write_all(b"\n")?;
+        }
+        Ok(())
+    }
+
+    /// Serialize `value` as compact JSON and write it followed by `\n`.
+    pub fn write_json_line<T>(&mut self, value: &T) -> io::Result<()>
+    where
+        T: Serialize + ?Sized,
+    {
+        let mut line = serde_json::to_vec(value).map_err(io::Error::other)?;
+        line.push(b'\n');
+        self.stream.write_all(&line)
+    }
+
+    /// Read one `\n`-terminated line into `line`, returning the number of
+    /// bytes appended. `Ok(0)` means the daemon closed the connection.
+    pub fn read_line(&mut self, line: &mut String) -> io::Result<usize> {
+        loop {
+            if let Some(index) = self.buffer.iter().position(|byte| *byte == b'\n') {
+                return self.take_line(line, index + 1);
+            }
+            if self.eof {
+                if self.buffer.is_empty() {
+                    return Ok(0);
+                }
+                let length = self.buffer.len();
+                return self.take_line(line, length);
+            }
+            let mut chunk = [0u8; 8192];
+            let read = self.stream.read(&mut chunk)?;
+            if read == 0 {
+                self.eof = true;
+            } else {
+                self.buffer.extend_from_slice(&chunk[..read]);
+            }
+        }
+    }
+
+    /// Write one request line and read one reply line.
+    pub fn request(&mut self, line: &str) -> io::Result<String> {
+        self.write_line(line)?;
+        let mut reply = String::new();
+        if self.read_line(&mut reply)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "daemon closed the control socket",
+            ));
+        }
+        Ok(reply)
+    }
+
+    fn take_line(&mut self, line: &mut String, length: usize) -> io::Result<usize> {
+        let text = std::str::from_utf8(&self.buffer[..length])
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        line.push_str(text);
+        self.buffer.drain(..length);
+        Ok(length)
+    }
+}
+
+fn validate_timeout(timeout: Duration) -> io::Result<()> {
+    if timeout.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "control timeout must be greater than zero",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn socket_path(temp: &tempfile::TempDir) -> PathBuf {
+        temp.path().join("control.sock")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn async_control_round_trips_lines_and_identity() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = socket_path(&temp);
+        let mut listener = bind(&path).await.expect("bind");
+
+        let server = tokio::spawn(async move {
+            let mut connection = listener.accept().await.expect("accept");
+            let identity = connection.peer_identity().clone();
+
+            let mut line = String::new();
+            let first = connection.read_line(&mut line).await.expect("read long");
+            assert_eq!(first, 64 * 1024 + 1);
+            assert_eq!(line.len(), 64 * 1024 + 1);
+            assert!(line.starts_with("framing"));
+            assert!(line.ends_with('\n'));
+
+            connection.write_line("hello").await.expect("write line");
+            connection
+                .write_json_line(&serde_json::json!({"ok": true, "message": "json"}))
+                .await
+                .expect("write json");
+
+            let (mut read, mut write) = connection.into_split();
+            let mut ping = String::new();
+            assert_eq!(read.read_line(&mut ping).await.expect("read ping"), 5);
+            assert_eq!(ping, "ping\n");
+            write.write_line("pong").await.expect("write pong");
+            assert!(read.peer_identity().is_some());
+            identity
+        });
+
+        let mut client = connect(&path).await.expect("connect");
+        let mut long = "framing".repeat(1024).repeat(9);
+        long.push_str(&"x".repeat(1024));
+        assert_eq!(long.len(), 64 * 1024);
+        client.write_line(&long).await.expect("write long");
+
+        let mut hello = String::new();
+        assert_eq!(client.read_line(&mut hello).await.expect("read hello"), 6);
+        assert_eq!(hello, "hello\n");
+
+        let mut json = String::new();
+        client.read_line(&mut json).await.expect("read json");
+        let value: serde_json::Value = serde_json::from_str(json.trim()).expect("parse json line");
+        assert_eq!(value["ok"], serde_json::Value::Bool(true));
+        assert_eq!(value["message"], serde_json::Value::String("json".into()));
+
+        let (mut read, mut write) = client.into_split();
+        write.write_line("ping").await.expect("write ping");
+        let mut pong = String::new();
+        assert_eq!(read.read_line(&mut pong).await.expect("read pong"), 5);
+        assert_eq!(pong, "pong\n");
+        assert!(read.peer_identity().is_none());
+
+        let identity = server.await.expect("server task");
+        assert_eq!(identity.pid, Some(std::process::id()));
+        #[cfg(target_os = "linux")]
+        {
+            let expected_uid = std::fs::metadata("/proc/self").expect("proc self").uid();
+            assert_eq!(identity.uid, Some(expected_uid));
+            let expected_exe = std::fs::canonicalize(std::env::current_exe().expect("current exe"))
+                .expect("canonical exe");
+            assert_eq!(identity.exe.as_deref(), Some(expected_exe.as_path()));
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(identity.uid.is_some());
+        assert!(identity.has_process_identity());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocking_control_client_frames_lines() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = socket_path(&temp);
+        let listener = UnixListener::bind(&path).expect("bind");
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut hello = String::new();
+            reader.read_line(&mut hello).expect("read hello");
+            assert_eq!(hello, "hello\n");
+            stream
+                .write_all(b"{\"ok\":true,\"message\":\"hi\"}\n")
+                .expect("write reply");
+            stream.flush().expect("flush");
+            let mut second = String::new();
+            reader.read_line(&mut second).expect("read second");
+            assert_eq!(second, "second\n");
+        });
+
+        let mut client =
+            BlockingControlClient::connect_with_timeout(&path, std::time::Duration::from_secs(2))
+                .expect("connect");
+        let reply = client.request("hello").expect("request");
+        assert_eq!(reply, "{\"ok\":true,\"message\":\"hi\"}\n");
+        client.write_line("second").expect("write second");
+        drop(client);
+        server.join().expect("server thread");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocking_control_client_rejects_zero_timeout() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = socket_path(&temp);
+        let result = BlockingControlClient::connect_with_timeout(&path, Duration::ZERO);
+        assert_eq!(
+            result.err().expect("zero timeout rejected").kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_reports_missing_endpoint() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = socket_path(&temp);
+        assert!(connect(&path).await.is_err());
+    }
+
+    #[cfg(windows)]
+    fn unique_pipe() -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        PathBuf::from(format!(
+            r"\\.\pipe\limina-ipc-test-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn async_named_pipe_round_trips_identity() {
+        // Clients only trust a LocalSystem server; this test process must be
+        // LocalSystem with an interactive user for the listener to bind.
+        if !super::windows::can_serve_system_pipe() {
+            return;
+        }
+        let path = unique_pipe();
+        let mut listener = bind(&path).await.expect("bind");
+
+        let server = tokio::spawn(async move {
+            let mut connection = listener.accept().await.expect("accept");
+            let identity = connection.peer_identity().clone();
+            let mut line = String::new();
+            let read = connection.read_line(&mut line).await.expect("read");
+            connection.write_line("pong").await.expect("write");
+            (identity, read, line)
+        });
+
+        let mut client = connect(&path).await.expect("connect");
+        client.write_line("ping").await.expect("write");
+        let mut reply = String::new();
+        assert_eq!(client.read_line(&mut reply).await.expect("read"), 5);
+        assert_eq!(reply, "pong\n");
+
+        let (identity, read, line) = server.await.expect("server task");
+        assert_eq!((read, line.as_str()), (5, "ping\n"));
+        assert_eq!(identity.pid, Some(std::process::id()));
+        assert!(identity.exe.is_some());
+        assert!(identity.uid.is_none());
+        assert!(identity.has_process_identity());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn blocking_named_pipe_client_round_trips() {
+        if !super::windows::can_serve_system_pipe() {
+            return;
+        }
+        let path = unique_pipe();
+        let mut listener = bind(&path).await.expect("bind");
+
+        let server = tokio::spawn(async move {
+            let mut connection = listener.accept().await.expect("accept");
+            let mut line = String::new();
+            connection.read_line(&mut line).await.expect("read");
+            connection.write_line(&line).await.expect("echo");
+        });
+
+        let client_path = path.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            let mut client = BlockingControlClient::connect_with_timeout(
+                &client_path,
+                std::time::Duration::from_secs(5),
+            )
+            .expect("connect");
+            client.request("hello").expect("request")
+        })
+        .await
+        .expect("blocking task");
+
+        assert_eq!(reply, "hello\n");
+        server.await.expect("server task");
+    }
+}

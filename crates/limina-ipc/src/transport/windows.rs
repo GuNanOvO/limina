@@ -1,0 +1,846 @@
+//! Windows named-pipe transport.
+//! Pipes are byte mode with a DACL that grants access only to the active
+//! interactive user and to LocalSystem. If the interactive user SID, the
+//! system SID, or the security descriptor cannot be obtained, binding fails
+//! closed; there is no fallback to a default (world-accessible) descriptor.
+//! The interactive user's ACE omits `FILE_CREATE_PIPE_INSTANCE`, so only the
+//! LocalSystem daemon can create additional instances. Before using a
+//! connection, clients verify that the server process token (or, when a
+//! medium-integrity client cannot query it, the pipe object's owner) is
+//! LocalSystem, so an unprivileged first-instance squatter is rejected too.
+
+#![allow(unsafe_code)]
+
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::mem::size_of;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::{AsRawHandle, RawHandle};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
+
+use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
+    ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Security::Authorization::{
+    EXPLICIT_ACCESS_W, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SE_KERNEL_OBJECT, SET_ACCESS,
+    SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+};
+use windows_sys::Win32::Security::{
+    ACL, CreateWellKnownSid, EqualSid, GetTokenInformation, InitializeSecurityDescriptor,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER,
+    TokenUser, WinLocalSystemSid,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_APPEND_DATA, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
+};
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Pipes::{
+    CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    WaitNamedPipeW,
+};
+use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, ResetEvent, WaitForSingleObject,
+};
+
+use super::{BoxStream, ControlConnection, PeerIdentity};
+
+const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
+const CONNECT_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+const CLIENT_OPEN_FLAGS: u32 =
+    FILE_FLAG_OVERLAPPED | SECURITY_IDENTIFICATION | SECURITY_SQOS_PRESENT;
+// FILE_APPEND_DATA has the same value as FILE_CREATE_PIPE_INSTANCE. Clients
+// must not receive it, or they could arm an instance of this pipe name and
+// squat the endpoint. Since the DACL omits it, clients must also request the
+// specific rights instead of GENERIC_WRITE.
+const CLIENT_ACCESS: u32 = FILE_GENERIC_READ | (FILE_GENERIC_WRITE & !FILE_APPEND_DATA);
+// The daemon creates every instance, which requires FILE_CREATE_PIPE_INSTANCE
+// (included in GENERIC_WRITE).
+const SERVER_ACCESS: u32 = GENERIC_READ | GENERIC_WRITE;
+const SECURITY_DESCRIPTOR_REVISION_1: u32 = 1;
+
+/// Listening control endpoint backed by a Windows named pipe.
+pub struct ControlListener {
+    path: PathBuf,
+    pending: Option<NamedPipeServer>,
+}
+
+impl ControlListener {
+    pub(super) async fn bind(path: &Path) -> io::Result<Self> {
+        let pending = create_pipe_instance(path, true)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            pending: Some(pending),
+        })
+    }
+
+    /// Accept a connection and capture the client process identity.
+    pub async fn accept(&mut self) -> io::Result<ControlConnection> {
+        let server = match self.pending.take() {
+            Some(server) => server,
+            None => create_pipe_instance(&self.path, false)?,
+        };
+        // Keep a listening instance available for the next client while this
+        // one connects. If instance creation fails the current accept still
+        // proceeds; the next accept retries and surfaces the error.
+        if let Ok(next) = create_pipe_instance(&self.path, false) {
+            self.pending = Some(next);
+        }
+        server.connect().await?;
+        let peer = client_identity(&server);
+        Ok(ControlConnection::new(Box::new(server), peer))
+    }
+
+    /// Endpoint path this listener was bound to.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+pub(super) async fn connect_stream(path: &Path) -> io::Result<BoxStream> {
+    let name = wide(path.as_os_str());
+    let deadline = Instant::now()
+        .checked_add(CONNECT_BUSY_TIMEOUT)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
+    loop {
+        // SAFETY: `name` is NUL-terminated; the remaining arguments open an
+        // overlapped byte-mode client without inheritance. CLIENT_ACCESS
+        // omits FILE_CREATE_PIPE_INSTANCE.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                CLIENT_ACCESS,
+                0,
+                null(),
+                OPEN_EXISTING,
+                CLIENT_OPEN_FLAGS,
+                null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            // SAFETY: CreateFileW returned a fresh overlapped pipe client
+            // handle. Tokio's from_raw_handle consumes ownership even when it
+            // reports an error, so the handle is closed exactly once.
+            let client = unsafe { NamedPipeClient::from_raw_handle(handle as RawHandle) }?;
+            // The handle refers to the server instance we opened, so the
+            // reported server PID cannot be changed by re-binding the name
+            // after the fact.
+            verify_server_is_local_system(client.as_raw_handle() as HANDLE)?;
+            return Ok(Box::new(client));
+        }
+        let err = io::Error::last_os_error();
+        let busy = err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32);
+        if !busy || Instant::now() >= deadline {
+            return Err(err);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn create_pipe_instance(path: &Path, first: bool) -> io::Result<NamedPipeServer> {
+    let name = wide(path.as_os_str());
+    let mut security = PipeSecurity::new()?;
+    let attributes = security.attributes();
+    let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    if first {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+    // SAFETY: `name` is NUL-terminated, and `attributes` points at a valid
+    // security descriptor that stays alive until CreateNamedPipeW returns.
+    let handle = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            open_mode,
+            pipe_mode,
+            PIPE_UNLIMITED_INSTANCES,
+            PIPE_BUFFER_BYTES,
+            PIPE_BUFFER_BYTES,
+            0,
+            &attributes,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateNamedPipeW returned a new overlapped byte-mode server
+    // handle; Tokio takes ownership and closes it exactly once. Tokio's
+    // from_raw_handle consumes the handle even when it reports an error.
+    unsafe { NamedPipeServer::from_raw_handle(handle as RawHandle) }
+}
+
+/// DACL and security descriptor granting the active interactive user client
+/// access and LocalSystem full pipe access.
+struct PipeSecurity {
+    descriptor: SECURITY_DESCRIPTOR,
+    // Keeps the LocalAlloc'd ACL alive until CreateNamedPipeW copies the
+    // security descriptor.
+    #[allow(dead_code)]
+    acl: LocalAcl,
+}
+
+impl PipeSecurity {
+    fn new() -> io::Result<Self> {
+        let own_token = process_token()?;
+        let own_user = TokenUserSid::from_token(own_token.raw())?;
+        let system_sid = local_system_sid()?;
+        let system_sid_ptr: PSID = system_sid.as_ptr().cast_mut().cast();
+
+        // A LocalSystem service's own token identifies only SYSTEM, which
+        // would lock out the interactive user the per-session helper runs as.
+        // Resolve the active console session's user and grant that SID. If it
+        // cannot be resolved, fail closed; never widen to a group such as
+        // Authenticated Users or Everyone.
+        // SAFETY: both SIDs are valid and alive for this call.
+        let running_as_system = unsafe { EqualSid(own_user.sid(), system_sid_ptr) } != 0;
+        let session_user;
+        let interactive_sid = if running_as_system {
+            session_user = active_console_user_sid()?;
+            session_user.sid()
+        } else {
+            // Development and non-service runs: the daemon already runs as
+            // the interactive user that needs access.
+            own_user.sid()
+        };
+
+        let mut entries = Vec::with_capacity(2);
+        if running_as_system {
+            // The service creates every pipe instance, so SYSTEM keeps the
+            // instance-creation right. The interactive user gets only
+            // CLIENT_ACCESS, which omits FILE_CREATE_PIPE_INSTANCE and thus
+            // cannot arm a squatted instance under this name.
+            entries.push(explicit_access(system_sid_ptr, SERVER_ACCESS));
+            // SAFETY: both SIDs come from successful calls above and stay
+            // alive for this call.
+            if unsafe { EqualSid(interactive_sid, system_sid_ptr) } == 0 {
+                entries.push(explicit_access(interactive_sid, CLIENT_ACCESS));
+            }
+        } else {
+            // A development daemon and its clients share this token, so there
+            // is no privilege boundary to protect; the daemon still needs the
+            // instance-creation right to keep accepting connections.
+            entries.push(explicit_access(interactive_sid, SERVER_ACCESS));
+            // SAFETY: both SIDs are valid and alive for this call.
+            if unsafe { EqualSid(interactive_sid, system_sid_ptr) } == 0 {
+                entries.push(explicit_access(system_sid_ptr, SERVER_ACCESS));
+            }
+        }
+
+        let mut acl = null_mut();
+        // SAFETY: the entries reference valid SIDs; SetEntriesInAclW
+        // allocates the returned ACL with LocalAlloc, owned by LocalAcl.
+        let result =
+            unsafe { SetEntriesInAclW(entries.len() as u32, entries.as_ptr(), null(), &mut acl) };
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(result as i32));
+        }
+        let acl = LocalAcl(acl);
+        if acl.0.is_null() {
+            return Err(io::Error::other("control pipe ACL is empty"));
+        }
+
+        let mut descriptor = SECURITY_DESCRIPTOR::default();
+        // SAFETY: the descriptor is writable stack memory.
+        if unsafe {
+            InitializeSecurityDescriptor(
+                (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast(),
+                SECURITY_DESCRIPTOR_REVISION_1,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `acl` is a valid ACL kept alive by `acl` until the pipe is
+        // created; the descriptor does not outlive it.
+        if unsafe {
+            SetSecurityDescriptorDacl(
+                (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast(),
+                1,
+                acl.0,
+                0,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        Ok(Self { descriptor, acl })
+    }
+
+    fn attributes(&mut self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: (&mut self.descriptor as *mut SECURITY_DESCRIPTOR).cast(),
+            bInheritHandle: 0,
+        }
+    }
+}
+
+/// ACL allocated by SetEntriesInAclW and freed with LocalFree.
+struct LocalAcl(*mut ACL);
+
+impl Drop for LocalAcl {
+    fn drop(&mut self) {
+        // SAFETY: SetEntriesInAclW allocated this ACL with LocalAlloc and it
+        // is freed exactly once.
+        let _ = unsafe { LocalFree(self.0.cast()) };
+    }
+}
+
+fn explicit_access(sid: PSID, access: u32) -> EXPLICIT_ACCESS_W {
+    EXPLICIT_ACCESS_W {
+        grfAccessPermissions: access,
+        grfAccessMode: SET_ACCESS,
+        grfInheritance: 0,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_USER,
+            ptstrName: sid.cast(),
+        },
+    }
+}
+
+/// Word-aligned copy of a token's `TOKEN_USER`, keeping its SID alive.
+struct TokenUserSid {
+    buffer: Vec<usize>,
+}
+
+impl TokenUserSid {
+    fn from_token(token: HANDLE) -> io::Result<Self> {
+        let mut length = 0u32;
+        // SAFETY: first call only queries the required buffer length.
+        unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut length) };
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buffer = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
+        // SAFETY: the buffer is at least `length` bytes, word aligned, and
+        // GetTokenInformation writes a TOKEN_USER into it on success.
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                length,
+                &mut length,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { buffer })
+    }
+
+    fn sid(&self) -> PSID {
+        // SAFETY: `from_token` succeeded, so the buffer starts with a
+        // TOKEN_USER written by GetTokenInformation.
+        unsafe { (*self.buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    }
+}
+
+fn process_token() -> io::Result<OwnedHandle> {
+    let mut token = null_mut();
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle, and `token`
+    // points at a writable HANDLE slot.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    OwnedHandle::new(token)
+}
+
+/// Whether this process's token user is LocalSystem.
+#[cfg(test)]
+fn process_is_local_system() -> bool {
+    let token = match process_token() {
+        Ok(token) => token,
+        Err(_) => return false,
+    };
+    let user = match TokenUserSid::from_token(token.raw()) {
+        Ok(user) => user,
+        Err(_) => return false,
+    };
+    let system = match local_system_sid() {
+        Ok(sid) => sid,
+        Err(_) => return false,
+    };
+    // SAFETY: both SIDs are valid for the duration of the call.
+    unsafe { EqualSid(user.sid(), system.as_ptr().cast_mut().cast()) != 0 }
+}
+
+/// Whether this process can act as the production pipe server: it is
+/// LocalSystem and there is an interactive console user to grant access.
+#[cfg(test)]
+pub(super) fn can_serve_system_pipe() -> bool {
+    process_is_local_system() && active_console_user_sid().is_ok()
+}
+
+/// SID of the user logged on to the active console session.
+fn active_console_user_sid() -> io::Result<TokenUserSid> {
+    // SAFETY: no arguments; returns u32::MAX when no console session is
+    // attached.
+    let session = unsafe { WTSGetActiveConsoleSessionId() };
+    // Session 0 is the non-interactive services session on supported Windows
+    // versions; a token there is not the interactive user this DACL targets.
+    if session == u32::MAX || session == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no active console user session",
+        ));
+    }
+    let mut token = null_mut();
+    // SAFETY: `token` points at a writable HANDLE slot. WTSQueryUserToken
+    // succeeds only when the caller holds SE_TCB_NAME (LocalSystem does) and
+    // a user is logged on to the session.
+    if unsafe { WTSQueryUserToken(session, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token = OwnedHandle::new(token)?;
+    TokenUserSid::from_token(token.raw())
+}
+
+const SID_WORDS: usize = SECURITY_MAX_SID_SIZE as usize / size_of::<u32>();
+
+fn local_system_sid() -> io::Result<[u32; SID_WORDS]> {
+    let mut sid = [0u32; SID_WORDS];
+    let mut length = SECURITY_MAX_SID_SIZE;
+    // SAFETY: `sid` is SECURITY_MAX_SID_SIZE bytes and `length` is its size
+    // in bytes.
+    if unsafe {
+        CreateWellKnownSid(
+            WinLocalSystemSid,
+            null_mut(),
+            sid.as_mut_ptr().cast(),
+            &mut length,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(sid)
+}
+
+/// Whether the process token for `pid` belongs to LocalSystem.
+fn server_token_is_local_system(pid: u32) -> io::Result<bool> {
+    // SAFETY: OpenProcess returns a new handle owned by `server`.
+    let server = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    let server = OwnedHandle::new(server)?;
+    let mut token = null_mut();
+    // SAFETY: `server` holds PROCESS_QUERY_LIMITED_INFORMATION, which permits
+    // opening its token for TOKEN_QUERY; `token` is a writable HANDLE slot.
+    if unsafe { OpenProcessToken(server.raw(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token = OwnedHandle::new(token)?;
+    let user = TokenUserSid::from_token(token.raw())?;
+    let system_sid = local_system_sid()?;
+    // SAFETY: both SIDs are valid for the duration of the call.
+    Ok(unsafe { EqualSid(user.sid(), system_sid.as_ptr().cast_mut().cast()) } != 0)
+}
+
+/// Whether the pipe object is owned by LocalSystem.
+fn pipe_owner_is_local_system(pipe: HANDLE) -> io::Result<bool> {
+    let system_sid = local_system_sid()?;
+    let mut owner: PSID = null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `pipe` is a connected client handle opened with READ_CONTROL
+    // (part of CLIENT_ACCESS); the output pointers are writable. On success
+    // Windows allocates `descriptor`, which is freed below.
+    let result = unsafe {
+        GetSecurityInfo(
+            pipe,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    if owner.is_null() {
+        // SAFETY: GetSecurityInfo allocated `descriptor` with LocalAlloc; it
+        // is freed exactly once here.
+        let _ = unsafe { LocalFree(descriptor) };
+        return Err(io::Error::other("control pipe has no owner"));
+    }
+    // SAFETY: `owner` points into the descriptor returned above.
+    let owned_by_system = unsafe { EqualSid(owner, system_sid.as_ptr().cast_mut().cast()) } != 0;
+    // SAFETY: GetSecurityInfo allocated `descriptor` with LocalAlloc; it is
+    // freed exactly once here.
+    let _ = unsafe { LocalFree(descriptor) };
+    Ok(owned_by_system)
+}
+
+fn server_not_local_system(server_pid: u32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("control pipe server pid {server_pid} is not LocalSystem"),
+    )
+}
+
+/// Reject a pipe server that is not the LocalSystem daemon.
+/// A local process can create another instance of the pipe name, so the DACL
+/// alone does not authenticate the server. `SECURITY_IDENTIFICATION` on the
+/// client prevents that server from impersonating this process; this check
+/// ensures it is the privileged daemon instead. Any query or identity failure
+/// is an error, never an accept.
+fn verify_server_is_local_system(pipe: HANDLE) -> io::Result<()> {
+    let mut server_pid = 0u32;
+    // SAFETY: `pipe` is a connected client handle for the instance just
+    // opened, and `server_pid` is a writable u32 slot.
+    if unsafe { GetNamedPipeServerProcessId(pipe, &mut server_pid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    match server_token_is_local_system(server_pid) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(server_not_local_system(server_pid)),
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+            // A medium-integrity client cannot open a SYSTEM service process
+            // or its token. The pipe object's owner is the creating process's
+            // token user, and only SYSTEM holds FILE_CREATE_PIPE_INSTANCE in
+            // the production DACL, so a SYSTEM owner identifies the expected
+            // server just as well.
+            if pipe_owner_is_local_system(pipe)? {
+                Ok(())
+            } else {
+                Err(server_not_local_system(server_pid))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn client_identity(server: &NamedPipeServer) -> PeerIdentity {
+    let mut pid = 0u32;
+    // SAFETY: the handle is a connected server instance for this client.
+    if unsafe { GetNamedPipeClientProcessId(server.as_raw_handle() as HANDLE, &mut pid) } == 0 {
+        return PeerIdentity::default();
+    }
+    let exe = process_image(pid);
+    PeerIdentity {
+        pid: Some(pid),
+        uid: None,
+        exe,
+    }
+}
+
+fn process_image(pid: u32) -> Option<PathBuf> {
+    // SAFETY: OpenProcess returns a new handle that OwnedHandle closes.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+    let process = OwnedHandle::new(process).ok()?;
+    let mut buffer = vec![0u16; 32_768];
+    let mut length = buffer.len() as u32;
+    // SAFETY: the buffer is valid for `length` UTF-16 code units.
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            process.raw(),
+            PROCESS_NAME_WIN32,
+            buffer.as_mut_ptr(),
+            &mut length,
+        )
+    };
+    if result == 0 || length == 0 {
+        return None;
+    }
+    let path = PathBuf::from(OsString::from_wide(&buffer[..length as usize]));
+    std::fs::canonicalize(path).ok()
+}
+
+fn wide(value: &OsStr) -> Vec<u16> {
+    value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Whether a read failed because the other end closed the pipe.
+fn is_disconnect(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(code)
+            if code == ERROR_BROKEN_PIPE as i32 || code == ERROR_PIPE_NOT_CONNECTED as i32
+    )
+}
+
+/// Kernel handle owned by a Rust value and closed exactly once.
+struct OwnedHandle(HANDLE);
+
+impl OwnedHandle {
+    fn new(handle: HANDLE) -> io::Result<Self> {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self(handle))
+        }
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: OwnedHandle owns a live kernel handle; it is closed once.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Blocking named-pipe client with bounded overlapped reads and writes.
+pub(super) struct BlockingStream {
+    pipe: OwnedHandle,
+    event: OwnedHandle,
+    timeout: Duration,
+}
+
+impl BlockingStream {
+    pub(super) fn connect(path: &Path, timeout: Duration) -> io::Result<Self> {
+        let name = wide(path.as_os_str());
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
+        let handle = loop {
+            // SAFETY: `name` is NUL-terminated and the remaining arguments
+            // request a synchronous-lifetime overlapped byte-mode client
+            // handle without inheritance.
+            let handle = unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    CLIENT_ACCESS,
+                    0,
+                    null(),
+                    OPEN_EXISTING,
+                    CLIENT_OPEN_FLAGS,
+                    null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE {
+                break handle;
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) {
+                return Err(error);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "control pipe is busy",
+                ));
+            }
+            let millis = remaining.as_millis().min(u32::MAX as u128) as u32;
+            // SAFETY: `name` is NUL-terminated; the wait is bounded.
+            if unsafe { WaitNamedPipeW(name.as_ptr(), millis.max(1)) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        };
+        let pipe = OwnedHandle::new(handle)?;
+        verify_server_is_local_system(pipe.raw())?;
+        // SAFETY: creates an unnamed manual-reset event owned by `event`.
+        let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+        let event = OwnedHandle::new(event)?;
+        Ok(Self {
+            pipe,
+            event,
+            timeout,
+        })
+    }
+
+    pub(super) fn set_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        self.timeout = timeout;
+        Ok(())
+    }
+
+    pub(super) fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.overlapped(buffer.as_mut_ptr(), buffer.len(), false)
+    }
+
+    pub(super) fn write_all(&mut self, mut buffer: &[u8]) -> io::Result<()> {
+        while !buffer.is_empty() {
+            let written = self.overlapped(buffer.as_ptr().cast_mut(), buffer.len(), true)?;
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "control pipe closed while writing",
+                ));
+            }
+            buffer = &buffer[written..];
+        }
+        Ok(())
+    }
+
+    fn overlapped(&mut self, buffer: *mut u8, length: usize, write: bool) -> io::Result<usize> {
+        let length = u32::try_from(length)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "control I/O is too large"))?;
+        let mut overlapped = OVERLAPPED {
+            hEvent: self.event.raw(),
+            ..OVERLAPPED::default()
+        };
+        // SAFETY: `event` is a valid manual-reset event owned by this stream.
+        if unsafe { ResetEvent(self.event.raw()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut transferred = 0u32;
+        // SAFETY: `buffer` is valid for `length` bytes for the duration of
+        // the operation, `overlapped` is zeroed except for the event handle,
+        // and both handles are owned by this stream.
+        let started = unsafe {
+            if write {
+                WriteFile(
+                    self.pipe.raw(),
+                    buffer,
+                    length,
+                    &mut transferred,
+                    &mut overlapped,
+                )
+            } else {
+                ReadFile(
+                    self.pipe.raw(),
+                    buffer,
+                    length,
+                    &mut transferred,
+                    &mut overlapped,
+                )
+            }
+        };
+        if started != 0 {
+            return Ok(transferred as usize);
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+            if !write && is_disconnect(&error) {
+                return Ok(0);
+            }
+            return Err(error);
+        }
+        let millis = self.timeout.as_millis().min(u32::MAX as u128) as u32;
+        // SAFETY: the event and overlapped structure describe the pending
+        // pipe operation.
+        let wait = unsafe { WaitForSingleObject(self.event.raw(), millis.max(1)) };
+        if wait != WAIT_OBJECT_0 {
+            // SAFETY: cancel the pending operation and wait for it to finish
+            // before `overlapped` is dropped.
+            unsafe { CancelIoEx(self.pipe.raw(), &overlapped) };
+            let mut ignored = 0u32;
+            // SAFETY: the overlapped operation remains valid until this
+            // blocking completion check returns.
+            unsafe {
+                GetOverlappedResult(self.pipe.raw(), &overlapped, &mut ignored, 1);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "control pipe I/O timed out",
+            ));
+        }
+        // SAFETY: the event was signaled, so the operation has completed and
+        // GetOverlappedResult fills in the transferred byte count.
+        if unsafe { GetOverlappedResult(self.pipe.raw(), &overlapped, &mut transferred, 0) } == 0 {
+            let error = io::Error::last_os_error();
+            if !write && is_disconnect(&error) {
+                return Ok(0);
+            }
+            return Err(error);
+        }
+        Ok(transferred as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_user_sid_is_readable() {
+        let token = process_token().expect("process token");
+        let user = TokenUserSid::from_token(token.raw()).expect("token user");
+        assert!(!user.sid().is_null());
+        local_system_sid().expect("LocalSystem SID");
+    }
+
+    #[test]
+    fn client_access_cannot_create_pipe_instances() {
+        assert_eq!(CLIENT_ACCESS & FILE_APPEND_DATA, 0);
+        assert_ne!(SERVER_ACCESS & FILE_APPEND_DATA, 0);
+    }
+
+    #[tokio::test]
+    async fn client_rejects_non_system_server() {
+        if process_is_local_system() {
+            // The test process is LocalSystem, so it is a legitimate server
+            // and cannot exercise the rejection path.
+            return;
+        }
+
+        let (path, server) = spawn_non_system_server().await;
+        let error = connect_stream(&path)
+            .await
+            .err()
+            .expect("non-LocalSystem server must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            error.to_string().contains("not LocalSystem"),
+            "rejection came from the server identity check, got: {error}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn blocking_client_rejects_non_system_server() {
+        if process_is_local_system() {
+            return;
+        }
+
+        let (path, server) = spawn_non_system_server().await;
+        let error = tokio::task::spawn_blocking(move || {
+            BlockingStream::connect(&path, Duration::from_secs(2))
+                .err()
+                .expect("non-LocalSystem server must be rejected")
+        })
+        .await
+        .expect("blocking task");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            error.to_string().contains("not LocalSystem"),
+            "rejection came from the server identity check, got: {error}"
+        );
+        server.abort();
+    }
+
+    async fn spawn_non_system_server() -> (PathBuf, tokio::task::JoinHandle<()>) {
+        let path = unique_pipe();
+        let mut listener = ControlListener::bind(&path).await.expect("bind");
+        let server = tokio::spawn(async move {
+            if let Ok(mut connection) = listener.accept().await {
+                let mut line = String::new();
+                let _ = connection.read_line(&mut line).await;
+            }
+        });
+        (path, server)
+    }
+
+    fn unique_pipe() -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        PathBuf::from(format!(
+            r"\\.\pipe\limina-ipc-windows-test-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+}
