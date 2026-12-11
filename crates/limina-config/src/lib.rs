@@ -22,7 +22,7 @@ pub const INACTIVE_NETWORK: &str = "__inactive__";
 const ENABLED_FILE: &str = "enabled";
 const TLS_CERT_FILE: &str = "tls.cert";
 const TLS_KEY_FILE: &str = "tls.key";
-const MAX_PEER_NAME: usize = 128;
+pub const MAX_PEER_NAME: usize = 128;
 const MAX_PEER_ADDRESS: usize = 256;
 
 #[derive(Debug)]
@@ -196,6 +196,9 @@ pub struct LocalSettings {
     pub edge_dwell_ms: u64,
     pub pointer_scale: f64,
     pub focus_lock: bool,
+    /// User-owned device display name. `None` derives from the host name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
     /// Allow the current focus owner to inject input while this target user's
     /// session is locked. Local-only and off by default.
     pub remote_unlock: bool,
@@ -210,6 +213,20 @@ pub struct LocalSettings {
 const SETTINGS_FILE: &str = "settings.toml";
 const MAX_BLOCKED_SHORTCUTS: usize = 64;
 const MAX_SHORTCUT_LEN: usize = 64;
+
+/// Display name used when a device name cannot be recovered or is an old
+/// placeholder. It is deliberately not a peer id or hostname.
+pub const UNNAMED_DEVICE_NAME: &str = "Unnamed device";
+/// Explicit local bubble name for a network created by a first pairing.
+pub const NEW_NETWORK_NAME: &str = "New network";
+
+/// Names written by older pairing code. They are migration markers, not
+/// meaningful device names.
+pub fn is_legacy_placeholder_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("paired")
+        || name.eq_ignore_ascii_case("node")
+        || name.eq_ignore_ascii_case("limina")
+}
 
 fn default_pointer_scale() -> f64 {
     1.0
@@ -227,6 +244,7 @@ impl Default for LocalSettings {
             edge_dwell_ms: 0,
             pointer_scale: default_pointer_scale(),
             focus_lock: false,
+            device_name: None,
             remote_unlock: false,
             remote_unlock_grace_ms: default_remote_unlock_grace_ms(),
             conflict_cooldown_ms: 1500,
@@ -270,6 +288,14 @@ impl LocalSettings {
             return Err(ConfigError::InvalidSettings(
                 "edge_dwell_ms must be <= 5000".to_owned(),
             ));
+        }
+        if let Some(name) = self.device_name.as_ref() {
+            let name = name.trim();
+            if name.is_empty() || name.len() > MAX_PEER_NAME || name.chars().any(char::is_control) {
+                return Err(ConfigError::InvalidSettings(
+                    "device_name must be 1..=128 visible bytes".to_owned(),
+                ));
+            }
         }
         if self.remote_unlock_grace_ms > 300_000 {
             return Err(ConfigError::InvalidSettings(
@@ -489,7 +515,12 @@ impl PeerStore {
                 Some(cert) => Some(hex_decode(&cert)?),
                 None => None,
             };
-            let record = PeerRecord::new_with_cert(PeerId(id), stored.name, stored.uid, cert)?;
+            let name = if is_legacy_placeholder_name(stored.name.trim()) {
+                UNNAMED_DEVICE_NAME.to_owned()
+            } else {
+                stored.name
+            };
+            let record = PeerRecord::new_with_cert(PeerId(id), name, stored.uid, cert)?;
             let record = match stored.address {
                 Some(address) => record.with_address(address)?,
                 None => record,
@@ -1269,6 +1300,25 @@ mod tests {
     }
 
     #[test]
+    fn legacy_placeholder_peer_names_migrate_to_unnamed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peers.toml");
+        let id = "aa".repeat(16);
+        std::fs::write(
+            &path,
+            format!(
+                "[[peers]]\npeer_id = \"{id}\"\nname = \"paired\"\nnetwork_id = \"legacy\"\n\
+                 [[peers]]\npeer_id = \"{id2}\"\nname = \"node\"\nnetwork_id = \"legacy\"\n",
+                id2 = "bb".repeat(16)
+            ),
+        )
+        .expect("write peers");
+        let store = PeerStore::load(&path).expect("load peers");
+        assert_eq!(store.iter().count(), 2);
+        assert!(store.iter().all(|peer| peer.name == UNNAMED_DEVICE_NAME));
+    }
+
+    #[test]
     fn local_settings_remote_unlock_defaults_off() {
         let defaults = LocalSettings::default();
         assert!(!defaults.remote_unlock);
@@ -1296,6 +1346,7 @@ mod tests {
             edge_dwell_ms: 250,
             pointer_scale: 1.5,
             focus_lock: true,
+            device_name: Some("Desk".to_owned()),
             remote_unlock: true,
             remote_unlock_grace_ms: 60_000,
             conflict_cooldown_ms: 1500,

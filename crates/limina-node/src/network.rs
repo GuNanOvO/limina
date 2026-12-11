@@ -3,7 +3,10 @@
 //! tombstones so stale invitations cannot resurrect them.
 
 use getrandom::getrandom;
-use limina_config::{NetworkRecord, NetworkStore, PeerStore};
+use limina_config::{
+    NEW_NETWORK_NAME, NetworkRecord, NetworkStore, PeerStore, UNNAMED_DEVICE_NAME,
+    is_legacy_placeholder_name,
+};
 use limina_layout::Topology;
 use limina_proto::{PeerId, Side, TopologyAnnounce};
 
@@ -289,6 +292,44 @@ impl NetworkState {
         Ok(changed)
     }
 
+    /// Separate stored display labels from old hostname-derived network names
+    /// and placeholder member names. This is a migration, not an ownership or
+    /// authorization decision.
+    pub fn migrate_names(&mut self, device_name: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let ids: Vec<String> = self
+            .store
+            .iter()
+            .map(|network| network.id.clone())
+            .collect();
+        for id in ids {
+            if let Some(mut record) = self.store.get(&id).cloned() {
+                if record.name == device_name || is_legacy_placeholder_name(&record.name) {
+                    record.name = NEW_NETWORK_NAME.to_owned();
+                    self.store.upsert(record)?;
+                }
+            }
+        }
+        let mut changed = false;
+        if let Some(topology) = self.topology.as_mut() {
+            let nodes: Vec<(PeerId, String)> = topology
+                .nodes()
+                .iter()
+                .map(|node| (node.peer, node.name.clone()))
+                .collect();
+            for (peer, name) in nodes {
+                if is_legacy_placeholder_name(&name)
+                    && topology.upsert_node(peer, UNNAMED_DEVICE_NAME)?.is_some()
+                {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.persist_topology()?;
+        }
+        Ok(())
+    }
+
     pub fn set_local_name(&mut self, name: &str) {
         self.local_name = name.to_owned();
         let local = self.local;
@@ -397,6 +438,30 @@ mod tests {
         assert_eq!(state.active(), Some(first.as_str()));
         state.leave_active().expect("leave");
         assert_eq!(state.active(), None);
+    }
+
+    #[test]
+    fn old_network_and_member_names_are_not_device_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = PeerId([1; 16]);
+        let path = dir.path().join("networks.toml");
+        let store = NetworkStore::load(&path).expect("load");
+        let mut state = NetworkState::load(store, local).expect("state");
+        let id = state.create_active("device-name").expect("network");
+        state.add_member(PeerId([2; 16]), "paired").expect("member");
+        state.migrate_names("device-name").expect("migrate");
+        assert_eq!(
+            state.store().get(&id).expect("network").name,
+            NEW_NETWORK_NAME
+        );
+        assert!(
+            state
+                .topology()
+                .expect("topology")
+                .nodes()
+                .iter()
+                .all(|node| node.name != "paired")
+        );
     }
 
     #[test]
