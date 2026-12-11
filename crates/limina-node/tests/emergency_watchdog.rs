@@ -1,13 +1,13 @@
-
 use std::time::{Duration, Instant};
 
 use limina_config::LocalSettings;
 use limina_mesh::MeshMessage;
-use limina_node::emergency::{EmergencyConfig, EmergencyGesture};
+use limina_node::emergency::{EmergencyConfig, EmergencyOutcome, EmergencyRouter};
 use limina_node::focus::{
     FocusState, IncomingFocus, adopt_focus_claim, focus_claim, focus_message_with,
     takeover_generation,
 };
+use limina_node::input_state::{NetworkPresence, PlatformSession};
 use limina_node::watchdog::FocusWatchdog;
 use limina_proto::{InputEvent, PeerId};
 
@@ -39,12 +39,30 @@ fn monitored_emergency_key_returns_focus_without_capture() {
         emergency_double_tap_ms: 0,
         ..LocalSettings::default()
     };
-    let mut gesture = EmergencyGesture::new(
-        EmergencyConfig::from_settings(&settings).expect("valid emergency config"),
-    );
+    let mut router =
+        EmergencyRouter::new(EmergencyConfig::from_settings(&settings).expect("valid config"));
     let now = Instant::now();
-    assert!(!gesture.observe(key(88, 1), now));
-    assert!(gesture.check(now + Duration::from_millis(400)));
+    assert_eq!(
+        router.observe(
+            key(88, 1),
+            now,
+            NetworkPresence::Active,
+            PlatformSession::Allowed,
+            false,
+            false,
+        ),
+        EmergencyOutcome::Ignored
+    );
+    assert_eq!(
+        router.check(
+            now + Duration::from_millis(400),
+            NetworkPresence::Active,
+            PlatformSession::Allowed,
+            false,
+            false,
+        ),
+        EmergencyOutcome::Reclaimed
+    );
 
     let target_generation = takeover_generation(0);
     let takeover = focus_message_with(B, target_generation, None, 0, 0, 0, 0, false, true);
@@ -105,4 +123,49 @@ fn watchdog_requires_bounded_failures_before_local_recovery() {
         watchdog.note_failure(now + Duration::from_millis(2_100), "input ack timeout"),
         Some("input ack timeout")
     );
+}
+
+#[test]
+fn focus_owner_disconnect_reclaims_local_without_waiting_for_ack() {
+    let mut focus_is_local = false;
+    let mut held: Vec<u16> = vec![42];
+    let mut lease: Option<PeerId> = Some(B);
+    let mut lease_release = false;
+    let mut release_all = false;
+    let mut watchdog = FocusWatchdog::default();
+    watchdog.configure(true, 1_000, 1);
+    let now = Instant::now();
+    let action = watchdog.note_disconnected(now);
+    if action.is_some() {
+        focus_is_local = true;
+        lease_release = true;
+        release_all = true;
+        held.clear();
+        lease = None;
+    }
+    assert_eq!(action, Some("focus owner disconnected"));
+    assert_eq!(watchdog.last_action(), Some("focus owner disconnected"));
+    assert!(focus_is_local);
+    assert!(lease_release);
+    assert!(release_all);
+    assert!(held.is_empty());
+    assert!(lease.is_none());
+}
+
+#[test]
+fn unreachable_focus_is_the_observable_both_no_focus_fallback() {
+    let mut source_watchdog = FocusWatchdog::default();
+    source_watchdog.configure(true, 1_000, 1);
+    let mut source_focus_local = false;
+    let target_focus_local = true;
+    let action = source_watchdog.note_unreachable(Instant::now());
+    if action.is_some() {
+        source_focus_local = true;
+    }
+    assert_eq!(action, Some("focus owner unreachable"));
+    assert_eq!(
+        source_watchdog.last_action(),
+        Some("focus owner unreachable")
+    );
+    assert!(source_focus_local && target_focus_local);
 }

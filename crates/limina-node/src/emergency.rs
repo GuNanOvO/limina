@@ -10,6 +10,7 @@ use limina_input::shortcuts::{Shortcut, parse_shortcut};
 use limina_proto::InputEvent;
 
 use crate::escape::RightShiftEscape;
+use crate::input_state::{NetworkPresence, PlatformSession};
 
 const EVENT_KEY: u16 = 1;
 const FALLBACK_SHORTCUT: &str = "Ctrl+Alt+Shift+F12";
@@ -191,9 +192,121 @@ impl EmergencyGesture {
     }
 }
 
+/// The local emergency runtime contract: when the gesture fires, produce
+/// one of three outcomes. The policy is deliberately independent of capture
+/// and of `focus_lock`; a target being operated remotely can always ask for
+/// its focus back locally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmergencyOutcome {
+    Ignored,
+    Refused,
+    Reclaimed,
+}
+
+pub const EMERGENCY_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// The runtime-facing state machine. Keeping the gate here makes the
+/// capture-off, away/locked, focus-lock, and rate-limit rules testable without
+/// constructing a full daemon.
+#[derive(Debug)]
+pub struct EmergencyRouter {
+    gesture: EmergencyGesture,
+    allow_inactive: bool,
+    last_trigger: Option<Instant>,
+}
+
+impl EmergencyRouter {
+    pub fn new(config: EmergencyConfig) -> Self {
+        Self {
+            allow_inactive: config.allow_inactive,
+            gesture: EmergencyGesture::new(config),
+            last_trigger: None,
+        }
+    }
+
+    pub fn config(&self) -> &EmergencyConfig {
+        self.gesture.config()
+    }
+
+    pub fn observe(
+        &mut self,
+        event: InputEvent,
+        now: Instant,
+        presence: NetworkPresence,
+        session: PlatformSession,
+        focus_local: bool,
+        lease_active: bool,
+    ) -> EmergencyOutcome {
+        let fired = self.gesture.observe(event, now);
+        self.finish(fired, now, presence, session, focus_local, lease_active)
+    }
+
+    pub fn check(
+        &mut self,
+        now: Instant,
+        presence: NetworkPresence,
+        session: PlatformSession,
+        focus_local: bool,
+        lease_active: bool,
+    ) -> EmergencyOutcome {
+        let fired = self.gesture.check(now);
+        self.finish(fired, now, presence, session, focus_local, lease_active)
+    }
+
+    pub fn consumes(&self, event: &InputEvent) -> bool {
+        self.gesture.consumes(event)
+    }
+
+    pub fn reset(&mut self) {
+        self.gesture.reset();
+    }
+
+    fn finish(
+        &mut self,
+        fired: bool,
+        now: Instant,
+        presence: NetworkPresence,
+        session: PlatformSession,
+        focus_local: bool,
+        lease_active: bool,
+    ) -> EmergencyOutcome {
+        if !fired {
+            return EmergencyOutcome::Ignored;
+        }
+        if !emergency_permitted(presence, session, self.allow_inactive) {
+            self.gesture.reset();
+            return EmergencyOutcome::Refused;
+        }
+        if focus_local && !lease_active {
+            return EmergencyOutcome::Ignored;
+        }
+        if self
+            .last_trigger
+            .is_some_and(|last| now.saturating_duration_since(last) < EMERGENCY_COOLDOWN)
+        {
+            self.gesture.reset();
+            return EmergencyOutcome::Refused;
+        }
+        self.last_trigger = Some(now);
+        EmergencyOutcome::Reclaimed
+    }
+}
+
+/// Away and locked sessions fail closed unless the user opted in. Left/closed
+/// networks stay local as well. `focus_lock` is intentionally not a parameter:
+/// it gates edge handoff, never local self-recovery.
+pub fn emergency_permitted(
+    presence: NetworkPresence,
+    session: PlatformSession,
+    allow_inactive: bool,
+) -> bool {
+    (presence == NetworkPresence::Active && session == PlatformSession::Allowed) || allow_inactive
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input_state::{NetworkPresence, PlatformSession};
     use limina_config::LocalSettings;
 
     fn settings(shortcut: &str) -> LocalSettings {
@@ -299,6 +412,115 @@ mod tests {
         assert!(!gesture.observe(key(56, 1), now));
         assert!(gesture.consumes(&key(37, 1)));
         assert!(!gesture.consumes(&key(88, 1)));
+    }
+
+    #[test]
+    fn router_refuses_away_and_locked_but_allows_explicit_opt_in() {
+        let config = EmergencyConfig::from_settings(&settings("F12")).expect("config");
+        let mut router = EmergencyRouter::new(config);
+        let now = Instant::now();
+        let press = key(88, 1);
+        assert_eq!(
+            router.observe(
+                press,
+                now,
+                NetworkPresence::Away,
+                PlatformSession::Allowed,
+                false,
+                false,
+            ),
+            EmergencyOutcome::Refused
+        );
+        router.reset();
+        assert_eq!(
+            router.observe(
+                press,
+                now,
+                NetworkPresence::Active,
+                PlatformSession::Locked,
+                false,
+                false,
+            ),
+            EmergencyOutcome::Refused
+        );
+
+        let mut allowed = settings("F12");
+        allowed.emergency_allow_inactive = true;
+        let mut router =
+            EmergencyRouter::new(EmergencyConfig::from_settings(&allowed).expect("config"));
+        assert_eq!(
+            router.observe(
+                press,
+                now,
+                NetworkPresence::Away,
+                PlatformSession::Locked,
+                false,
+                false,
+            ),
+            EmergencyOutcome::Reclaimed
+        );
+    }
+
+    #[test]
+    fn router_fires_without_capture_and_ignores_focus_lock() {
+        // There is no capture argument: the router is driven by the read-only
+        // monitor, so capture-off cannot disable the escape. `focus_lock` is
+        // likewise absent from this policy and can only gate edge handoff.
+        let mut router =
+            EmergencyRouter::new(EmergencyConfig::from_settings(&settings("F12")).expect("config"));
+        assert_eq!(
+            router.observe(
+                key(88, 1),
+                Instant::now(),
+                NetworkPresence::Active,
+                PlatformSession::Allowed,
+                false,
+                false,
+            ),
+            EmergencyOutcome::Reclaimed
+        );
+    }
+
+    #[test]
+    fn router_rate_limits_and_ignores_idle_local_focus() {
+        let mut router =
+            EmergencyRouter::new(EmergencyConfig::from_settings(&settings("F12")).expect("config"));
+        let now = Instant::now();
+        assert_eq!(
+            router.observe(
+                key(88, 1),
+                now,
+                NetworkPresence::Active,
+                PlatformSession::Allowed,
+                false,
+                false,
+            ),
+            EmergencyOutcome::Reclaimed
+        );
+        router.reset();
+        assert_eq!(
+            router.observe(
+                key(88, 1),
+                now + Duration::from_millis(500),
+                NetworkPresence::Active,
+                PlatformSession::Allowed,
+                false,
+                false,
+            ),
+            EmergencyOutcome::Refused
+        );
+        router.reset();
+        assert_eq!(
+            router.observe(
+                key(88, 1),
+                now + EMERGENCY_COOLDOWN,
+                NetworkPresence::Active,
+                PlatformSession::Allowed,
+                true,
+                false,
+            ),
+            EmergencyOutcome::Ignored
+        );
     }
 
     #[test]

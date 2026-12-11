@@ -39,7 +39,7 @@ use crate::helper_bridge::{
     set_local_capture, workspace_geometry,
 };
 use crate::pairing::PairingService;
-use limina_node::emergency::{EmergencyConfig, EmergencyGesture};
+use limina_node::emergency::{EmergencyConfig, EmergencyOutcome, EmergencyRouter};
 use limina_node::watchdog::FocusWatchdog;
 
 pub(crate) const CONTROL_CHANNEL: usize = 64;
@@ -1245,7 +1245,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut outputs_announce = tokio::time::interval(Duration::from_secs(5));
     outputs_announce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let emergency = EmergencyConfig::from_settings(&settings)
-        .map(EmergencyGesture::new)
+        .map(EmergencyRouter::new)
         .map_err(|err| tracing::warn!(%err, "emergency gesture disabled"))
         .ok();
     let mut focus_watchdog = FocusWatchdog::default();
@@ -1297,7 +1297,6 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         focus_watchdog,
         watchdog_pending: None,
         watchdog_last_action: String::new(),
-        last_emergency: None,
         // Safe boot state: no capture and no forwarding until the user
         // explicitly presses Resume. This prevents a headless/background
         // daemon from stealing input before the GUI exists.
@@ -1485,11 +1484,10 @@ struct Runtime {
     deferred_pointer: Vec<InputEvent>,
     early_pointer: Vec<(u32, Instant, Vec<InputEvent>)>,
     focus_guard_until: Option<Instant>,
-    emergency: Option<EmergencyGesture>,
+    emergency: Option<EmergencyRouter>,
     focus_watchdog: FocusWatchdog,
     watchdog_pending: Option<&'static str>,
     watchdog_last_action: String,
-    last_emergency: Option<Instant>,
     network_presence: NetworkPresence,
     away_network: Option<String>,
     capture_intent: CaptureIntent,
@@ -2194,12 +2192,23 @@ impl Runtime {
         // while another node owns focus and while this node is capturing
         // nothing.
         let now = Instant::now();
-        if self
-            .emergency
-            .as_mut()
-            .is_some_and(|gesture| gesture.check(now))
-        {
-            self.trigger_local_emergency().await;
+        let focus_local = self.focus == self.local;
+        let lease_active = self.input_lease.lease().is_some();
+        let emergency_outcome = self.emergency.as_mut().map(|router| {
+            router.check(
+                now,
+                self.network_presence,
+                self.platform_session,
+                focus_local,
+                lease_active,
+            )
+        });
+        match emergency_outcome {
+            Some(EmergencyOutcome::Reclaimed) => self.trigger_local_emergency().await,
+            Some(EmergencyOutcome::Refused) => {
+                tracing::info!("emergency gesture refused while inactive or rate-limited")
+            }
+            _ => {}
         }
         if let Some(reason) = self.watchdog_pending.take() {
             self.note_watchdog_action(reason);
@@ -2209,10 +2218,7 @@ impl Runtime {
                 Some(now + Duration::from_millis(self.settings.watchdog_timeout_ms.max(1_500)));
         }
         if self.focus != self.local && !self.connected.contains(&self.focus) {
-            if let Some(reason) = self
-                .focus_watchdog
-                .note_failure(now, "focus owner unreachable")
-            {
+            if let Some(reason) = self.focus_watchdog.note_unreachable(now) {
                 self.note_watchdog_action(reason);
             }
             tracing::warn!("focus watchdog: focus owner is unreachable; reclaiming local focus");
@@ -2423,13 +2429,9 @@ impl Runtime {
         );
     }
 
-    fn emergency_allowed(&self) -> bool {
-        self.session_enabled() || self.settings.emergency_allow_inactive
-    }
-
     fn reset_emergency_gesture(&mut self) {
-        if let Some(gesture) = self.emergency.as_mut() {
-            gesture.reset();
+        if let Some(router) = self.emergency.as_mut() {
+            router.reset();
         }
     }
 
@@ -2441,29 +2443,6 @@ impl Runtime {
     }
 
     async fn trigger_local_emergency(&mut self) {
-        if !self.emergency_allowed() {
-            tracing::info!(
-                network = ?self.network_presence,
-                session = ?self.platform_session,
-                "emergency gesture refused while inactive; enable emergency_allow_inactive"
-            );
-            self.reset_emergency_gesture();
-            return;
-        }
-        if self.focus == self.local && self.input_lease.lease().is_none() {
-            tracing::debug!("emergency gesture ignored; local focus is already idle");
-            return;
-        }
-        let now = Instant::now();
-        if self
-            .last_emergency
-            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(2))
-        {
-            tracing::info!("emergency gesture rate-limited");
-            self.reset_emergency_gesture();
-            return;
-        }
-        self.last_emergency = Some(now);
         tracing::info!("local emergency gesture reclaimed focus");
         self.reclaim_local_focus().await;
     }
@@ -2471,12 +2450,24 @@ impl Runtime {
     async fn on_local_key(&mut self, event: InputEvent) {
         self.recover_unlock_continuity_from_physical_input();
         let now = Instant::now();
-        let fired = self
-            .emergency
-            .as_mut()
-            .is_some_and(|gesture| gesture.observe(event, now));
-        if fired {
-            self.trigger_local_emergency().await;
+        let focus_local = self.focus == self.local;
+        let lease_active = self.input_lease.lease().is_some();
+        let outcome = self.emergency.as_mut().map(|router| {
+            router.observe(
+                event,
+                now,
+                self.network_presence,
+                self.platform_session,
+                focus_local,
+                lease_active,
+            )
+        });
+        match outcome {
+            Some(EmergencyOutcome::Reclaimed) => self.trigger_local_emergency().await,
+            Some(EmergencyOutcome::Refused) => {
+                tracing::info!("emergency gesture refused while inactive or rate-limited")
+            }
+            _ => {}
         }
     }
 
@@ -2554,7 +2545,7 @@ impl Runtime {
             }
         };
         let emergency = match EmergencyConfig::from_settings(&settings) {
-            Ok(config) => EmergencyGesture::new(config),
+            Ok(config) => EmergencyRouter::new(config),
             Err(err) => {
                 let _ = reply.send(Reply::coded(
                     ReplyCode::InvalidSettings,
@@ -4060,31 +4051,20 @@ impl Runtime {
             &self.peer_store,
             &self.connected,
         );
-        // A source that disappears can leave a held key or
-        // button in the local injector; always release them.
-        self.shortcut_filter.reset();
-        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         if self.focus == peer {
-            if let Some(reason) = self
-                .focus_watchdog
-                .note_failure(Instant::now(), "focus owner disconnected")
-            {
+            if let Some(reason) = self.focus_watchdog.note_disconnected(Instant::now()) {
                 self.note_watchdog_action(reason);
             }
-            self.focus = self.local;
-            self.input_lease.clear();
-            self.last_input_reject = None;
-            self.generation = next_generation(self.generation);
-            self.focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
+            // Use the same takeover path as an emergency: release any
+            // synthetic keys, drop the lease, clear deferred input, and
+            // announce a fresh local generation without waiting for the
+            // disappeared peer.
+            self.reclaim_local_focus().await;
+        } else {
+            // A source that disappears can leave a held key or button in the
+            // local injector; release them.
             self.shortcut_filter.reset();
             send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-            set_focus(
-                &self.shared_status,
-                self.focus,
-                self.generation,
-                self.local,
-                &self.focus_generation_path,
-            );
         }
         let desired = self.capture_desired();
         self.apply_capture(desired).await;

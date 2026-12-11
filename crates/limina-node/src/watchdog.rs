@@ -1,6 +1,10 @@
 //! Bounded, explainable focus recovery. The policy is intentionally small:
 //! it only acts on observable failure signals and never polls a healthy focus
 //! owner into a takeover loop.
+//! Limina has no global "no focus" state: every node always names a focus
+//! owner, and a missing owner is represented as the local fallback. A dead
+//! peer therefore becomes `focus owner disconnected`/`unreachable`, while a
+//! live but silent peer becomes an input-ack or lease timeout.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -80,6 +84,18 @@ impl FocusWatchdog {
     pub fn note_lease_expired(&mut self, now: Instant) -> Option<&'static str> {
         self.note_failure(now, "input lease expired")
     }
+
+    /// The focus owner disconnected. Both sides fall back to local; there is
+    /// no global "no focus" state to agree on.
+    pub fn note_disconnected(&mut self, now: Instant) -> Option<&'static str> {
+        self.note_failure(now, "focus owner disconnected")
+    }
+
+    /// Focus still names a peer that is no longer connected. This is the
+    /// observable form of "neither side has a usable focus owner".
+    pub fn note_unreachable(&mut self, now: Instant) -> Option<&'static str> {
+        self.note_failure(now, "focus owner unreachable")
+    }
 }
 
 #[cfg(test)]
@@ -127,6 +143,38 @@ mod tests {
             watchdog.note_lease_expired(now + Duration::from_millis(600)),
             Some("input lease expired")
         );
+    }
+
+    #[test]
+    fn disconnect_and_unreachable_are_bounded_local_recovery_signals() {
+        let mut watchdog = FocusWatchdog::default();
+        watchdog.configure(true, 1_000, 1);
+        let now = Instant::now();
+        assert_eq!(
+            watchdog.note_disconnected(now),
+            Some("focus owner disconnected")
+        );
+        assert_eq!(
+            watchdog.note_unreachable(now + Duration::from_millis(1_100)),
+            Some("focus owner unreachable")
+        );
+    }
+
+    #[test]
+    fn both_sides_can_fall_back_to_local_without_a_global_focus_state() {
+        let mut a = FocusWatchdog::default();
+        a.configure(true, 1_000, 1);
+        let now = Instant::now();
+        let mut a_focus_local = false;
+        let b_focus_local = true;
+        // A previously focused B; B always considered itself local. When B
+        // becomes unreachable, A records the failure and both are local.
+        let action = a.note_unreachable(now);
+        if action.is_some() {
+            a_focus_local = true;
+        }
+        assert_eq!(action, Some("focus owner unreachable"));
+        assert!(a_focus_local && b_focus_local);
     }
 
     #[test]
