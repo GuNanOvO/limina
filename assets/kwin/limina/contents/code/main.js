@@ -175,14 +175,18 @@ function onCursorChanged() {
     }
     const side = outerSide(screen, point);
     if (side === "") {
-        // Re-arm only after the pointer has left the edge zone. Without this,
-        // a target pinned at the outer pixel emits Edge on every tiny cursor
-        // update and the two nodes can ping-pong forever.
-        if (!edgeArmed || edgePending) {
-            callDBus(SERVICE, PATH, INTERFACE, "Leave");
+        // Re-arm only after the pointer is well clear of every edge. A
+        // 1px-inside point is still inside the injected warp's entry zone;
+        // re-arming there lets the next tiny motion immediately fire Edge and
+        // bounce focus back to the source. Require the 48px approach distance
+        // before leaving the edge state.
+        if (near === "") {
+            if (!edgeArmed || edgePending || lastEdgeSide !== "") {
+                callDBus(SERVICE, PATH, INTERFACE, "Leave");
+            }
+            edgeArmed = true;
+            lastEdgeSide = "";
         }
-        edgeArmed = true;
-        lastEdgeSide = "";
         return;
     }
     const now = Date.now();

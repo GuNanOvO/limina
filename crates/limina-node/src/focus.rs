@@ -132,9 +132,13 @@ pub fn focus_claim(state: FocusState, incoming: IncomingFocus) -> FocusClaim {
         && (state.focus == state.local || incoming.peer == state.focus);
     // A newer remote claim must be able to break a split where both nodes
     // believe they hold focus; only an older claim is stale.
+    // A takeover is allowed to bypass the short guard window, but it must
+    // not let an old explicit claim overwrite a newer focus generation. That
+    // is exactly how a reconnect/retry takeover from the previous owner can
+    // split the pair: each side adopts the other's older takeover and neither
+    // processes local input.
     let stale_owner_claim = state.focus == state.local
         && incoming.owner != state.local
-        && !incoming.takeover
         && incoming.incoming < state.generation;
     // A handoff from the peer that currently owns focus is authoritative even
     // when clock skew makes its generation look older. Without this, source
@@ -242,5 +246,28 @@ mod focus_claim_tests {
             generation: 99,
             owner_before_focus: false,
         }));
+    }
+
+    #[test]
+    fn stale_takeover_cannot_override_newer_local_focus() {
+        use limina_proto::PeerId;
+        let local = PeerId([1; 16]);
+        let remote = PeerId([2; 16]);
+        let claim = super::focus_claim(
+            super::FocusState {
+                local,
+                focus: local,
+                generation: 100,
+                guarded: false,
+            },
+            super::IncomingFocus {
+                peer: remote,
+                owner: remote,
+                incoming: 50,
+                has_side: false,
+                takeover: true,
+            },
+        );
+        assert!(!adopt_focus_claim(claim));
     }
 }

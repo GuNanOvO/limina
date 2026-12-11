@@ -1215,6 +1215,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         focus_announce,
         outputs_announce,
         edge_suppressed_until: None,
+        entry_edge: None,
         last_warp: None,
         warp_pending: false,
         deferred_pointer: Vec::new(),
@@ -1325,6 +1326,7 @@ struct Runtime {
     focus_announce: tokio::time::Interval,
     outputs_announce: tokio::time::Interval,
     edge_suppressed_until: Option<Instant>,
+    entry_edge: Option<Side>,
     last_warp: Option<(Instant, String)>,
     warp_pending: bool,
     deferred_pointer: Vec<InputEvent>,
@@ -1633,6 +1635,7 @@ impl Runtime {
     }
 
     fn cancel_pending_edge(&mut self) {
+        self.entry_edge = None;
         if let Some(pending) = self.pending_edge.take() {
             let _ = pending.reply.send(Reply::coded(
                 ReplyCode::EdgeDwellCancelled,
@@ -1701,6 +1704,13 @@ impl Runtime {
                 Reply::coded(ReplyCode::FocusNotLocal, "this node does not hold focus")
                     .with_param("peer", hex(&self.focus.0)),
             );
+            return;
+        }
+        if self.entry_edge == Some(side) {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::EntryEdgeSuppressed,
+                "entry edge is suppressed until the pointer leaves it",
+            ));
             return;
         }
         if self.corner_deadzone_hit(output, side, along) {
@@ -1792,6 +1802,7 @@ impl Runtime {
         let global_x = source_x + source_output.0 + local_x;
         let global_y = source_y + source_output.1 + local_y;
         self.shortcut_filter.reset();
+        self.entry_edge = None;
         self.focus = target;
         self.generation = next_generation(self.generation);
         self.focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
@@ -1965,6 +1976,7 @@ impl Runtime {
         send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
         self.local_capture = false;
         self.focus = self.local;
+        self.entry_edge = None;
         self.generation = takeover_generation(self.generation);
         set_focus(
             &self.shared_status,
@@ -2049,6 +2061,7 @@ impl Runtime {
         send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
         self.local_capture = false;
         self.focus = self.local;
+        self.entry_edge = None;
         self.generation = takeover_generation(self.generation);
         set_focus(
             &self.shared_status,
@@ -2121,6 +2134,7 @@ impl Runtime {
         send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
         self.local_capture = false;
         self.focus = self.local;
+        self.entry_edge = None;
         self.generation = takeover_generation(self.generation);
         set_focus(
             &self.shared_status,
@@ -2234,6 +2248,7 @@ impl Runtime {
         self.connected.clear();
         self.last_input.clear();
         self.focus = self.local;
+        self.entry_edge = None;
         self.generation = takeover_generation(self.generation);
         set_focus(
             &self.shared_status,
@@ -2515,6 +2530,7 @@ impl Runtime {
             return;
         }
         self.focus = self.local;
+        self.entry_edge = None;
         self.generation = takeover_generation(self.generation);
         self.focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
         self.shortcut_filter.reset();
@@ -3101,6 +3117,15 @@ impl Runtime {
             self.generation = incoming;
             let owner_changed = self.focus != owner;
             self.focus = owner;
+            // The source reports the edge it left. The receiving node enters
+            // through the opposite edge; suppress that exact edge until KWin
+            // reports the pointer has left it. Otherwise injected cursor
+            // motion on the entry pixel immediately bounces focus back.
+            self.entry_edge = if self.focus == self.local {
+                side.as_deref().and_then(Side::parse).map(Side::opposite)
+            } else {
+                None
+            };
             if self.focus != self.local {
                 self.shortcut_filter.reset();
             }
@@ -3443,6 +3468,7 @@ impl Runtime {
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         if self.focus == left {
             self.focus = self.local;
+            self.entry_edge = None;
             self.generation = takeover_generation(self.generation);
             self.focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
             self.mesh
@@ -3519,6 +3545,7 @@ impl Runtime {
         send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
         self.local_capture = false;
         self.focus = self.local;
+        self.entry_edge = None;
         self.generation = takeover_generation(self.generation);
         set_focus(
             &self.shared_status,
@@ -3643,6 +3670,7 @@ impl Runtime {
     /// layout-independent Right Shift hold.
     async fn reclaim_local_focus(&mut self) {
         self.focus = self.local;
+        self.entry_edge = None;
         self.generation = takeover_generation(self.generation);
         self.focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
         self.shortcut_filter.reset();
