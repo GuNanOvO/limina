@@ -2293,7 +2293,11 @@ impl Runtime {
             );
             return;
         }
-        if self.capture_intent == CaptureIntent::Off && self.lease_active() {
+        if self
+            .input_lease
+            .lease()
+            .is_some_and(|lease| lease.source == target && self.lease_active())
+        {
             self.return_to_source(target, side, reply).await;
             return;
         }

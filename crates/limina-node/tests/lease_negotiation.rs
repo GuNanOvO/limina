@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use limina_mesh::MeshMessage;
 use limina_node::hex;
-use limina_node::input_state::{LeasePolicy, TargetLeaseState};
+use limina_node::input_state::{CaptureIntent, LeasePolicy, TargetLeaseState};
 use limina_proto::PeerId;
 
 const A: PeerId = PeerId([0xaa; 16]);
@@ -221,6 +221,65 @@ fn target_return_releases_source_and_clears_target_lease() {
     assert_eq!(source.focus, A);
     assert!(!source.captured);
     assert!(!target.is_active(101));
+}
+
+struct ReturnTarget {
+    local: PeerId,
+    lease: TargetLeaseState,
+    capture: CaptureIntent,
+}
+
+impl ReturnTarget {
+    fn new(capture: CaptureIntent) -> Self {
+        Self {
+            local: B,
+            lease: TargetLeaseState::new(LeasePolicy::LocalPriority),
+            capture,
+        }
+    }
+
+    fn grant(&mut self, source: PeerId, epoch: u64, now: u64) {
+        self.lease
+            .try_acquire(self.local, source, epoch, now, TTL_MS)
+            .expect("target lease");
+    }
+
+    fn return_message(&self, source: PeerId, epoch: u64) -> MeshMessage {
+        let lease = self.lease.lease().expect("active lease");
+        assert_eq!(lease.source, source);
+        MeshMessage::LeaseRelease {
+            target: hex(&self.local.0),
+            source: hex(&source.0),
+            epoch,
+        }
+    }
+
+    fn accepts(&self, source: PeerId, now: u64) -> bool {
+        self.lease.inbound(source, now).is_ok()
+    }
+}
+
+#[test]
+fn target_return_works_with_capture_off_and_on() {
+    for capture in [CaptureIntent::Off, CaptureIntent::On] {
+        let mut target = ReturnTarget::new(capture);
+        target.grant(A, 7, 100);
+        let message = target.return_message(A, 7);
+        assert!(matches!(message, MeshMessage::LeaseRelease { .. }));
+        target.lease.clear();
+
+        let mut source = Source::new(A);
+        source.focus = B;
+        source.captured = true;
+        assert!(source.receive_release(B, message));
+        assert_eq!(source.focus, A);
+        assert!(!source.captured);
+        assert!(
+            !target.accepts(A, 101),
+            "target must not accept old input after return with capture={:?}",
+            target.capture
+        );
+    }
 }
 
 #[test]
