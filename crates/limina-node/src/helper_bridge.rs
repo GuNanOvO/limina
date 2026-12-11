@@ -134,6 +134,7 @@ pub(crate) async fn helper_loop(
         };
         let mut capture_updates = helper.take_capture_updates();
         let mut local_activity = helper.take_local_activity();
+        let mut local_keys = helper.take_local_keys();
         if let Err(err) = helper.warmup().await {
             tracing::warn!(%err, "helper warmup failed; retrying");
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -507,6 +508,18 @@ pub(crate) async fn helper_loop(
                         continue;
                     };
                     let _ = node_events.send(Event::LocalActivity { key }).await;
+                }
+                key = async {
+                    match local_keys.as_mut() {
+                        Some(keys) => keys.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(event) = key else {
+                        local_keys = None;
+                        continue;
+                    };
+                    let _ = node_events.send(Event::LocalKey { event }).await;
                 }
                 update = async {
                     match capture_updates.as_mut() {

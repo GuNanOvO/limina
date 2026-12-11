@@ -214,6 +214,8 @@ pub struct LocalSettings {
     pub emergency_hold_ms: u64,
     #[serde(default = "default_emergency_double_tap_ms")]
     pub emergency_double_tap_ms: u64,
+    #[serde(default)]
+    pub emergency_allow_inactive: bool,
     /// Watchdog configuration.
     #[serde(default)]
     pub watchdog_enabled: bool,
@@ -278,6 +280,7 @@ impl Default for LocalSettings {
             emergency_single_key: false,
             emergency_hold_ms: default_emergency_hold_ms(),
             emergency_double_tap_ms: default_emergency_double_tap_ms(),
+            emergency_allow_inactive: false,
             watchdog_enabled: false,
             watchdog_timeout_ms: default_watchdog_timeout_ms(),
             watchdog_threshold: default_watchdog_threshold(),
@@ -1387,6 +1390,7 @@ mod tests {
         assert!(!defaults.emergency_single_key);
         assert_eq!(defaults.emergency_hold_ms, 1200);
         assert_eq!(defaults.emergency_double_tap_ms, 350);
+        assert!(!defaults.emergency_allow_inactive);
         assert!(!defaults.watchdog_enabled);
         assert_eq!(defaults.watchdog_timeout_ms, 3000);
         assert_eq!(defaults.watchdog_threshold, 3);
@@ -1420,6 +1424,7 @@ mod tests {
             emergency_single_key: false,
             emergency_hold_ms: 1200,
             emergency_double_tap_ms: 350,
+            emergency_allow_inactive: true,
             watchdog_enabled: true,
             watchdog_timeout_ms: 3000,
             watchdog_threshold: 3,

@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use limina_proto::InputEvent;
 
 #[derive(Debug, Parser)]
 #[command(name = "liminad", version, about = "Limina symmetric node daemon")]
@@ -49,70 +48,4 @@ pub(crate) struct Args {
     #[cfg(target_os = "windows")]
     #[arg(long)]
     pub(crate) service: bool,
-}
-
-/// Local escape hatch for a single-keyboard setup: this chord is consumed by
-/// the daemon on every node, including a non-focus source, and reclaims focus
-/// locally with an explicit takeover.
-#[derive(Default)]
-pub(crate) struct FocusHotkey {
-    ctrl: bool,
-    alt: bool,
-    shift: bool,
-    f12_down: bool,
-}
-
-impl FocusHotkey {
-    pub(crate) fn feed(&mut self, events: &[InputEvent]) -> bool {
-        let mut trigger = false;
-        for event in events {
-            if event.kind != 1 {
-                continue;
-            }
-            let pressed = event.value != 0;
-            match event.code {
-                29 | 97 => self.ctrl = pressed,  // KEY_LEFTCTRL / RIGHTCTRL
-                56 | 100 => self.alt = pressed,  // KEY_LEFTALT / RIGHTALT
-                42 | 54 => self.shift = pressed, // KEY_LEFTSHIFT / RIGHTSHIFT
-                88 => {
-                    // KEY_F12: trigger once on the initial press.
-                    if event.value == 1 && !self.f12_down && self.ctrl && self.alt && self.shift {
-                        trigger = true;
-                    }
-                    self.f12_down = pressed;
-                }
-                _ => {}
-            }
-        }
-        trigger
-    }
-}
-
-#[cfg(test)]
-mod focus_hotkey_tests {
-    use super::*;
-
-    fn key(code: u16, value: i32) -> InputEvent {
-        InputEvent {
-            kind: 1,
-            code,
-            value,
-        }
-    }
-
-    #[test]
-    fn ctrl_alt_shift_f12_claims_focus() {
-        let mut hotkey = FocusHotkey::default();
-        assert!(!hotkey.feed(&[key(29, 1)]));
-        assert!(!hotkey.feed(&[key(56, 1)]));
-        assert!(!hotkey.feed(&[key(42, 1)]));
-        assert!(hotkey.feed(&[key(88, 1)]));
-        assert!(!hotkey.feed(&[key(88, 1)]));
-    }
-
-    #[test]
-    fn incomplete_chord_does_not_trigger() {
-        let mut hotkey = FocusHotkey::default();
-        assert!(!hotkey.feed(&[key(29, 1), key(56, 1), key(88, 1)]));
-    }
 }

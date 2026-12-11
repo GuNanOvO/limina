@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use limina_helper::{Request, WireMessage};
-use limina_input::{Capture, Injector, LocalMonitor, PreparedCapture, discover};
+use limina_input::{Capture, Injector, LocalMonitor, LocalMonitorEvent, PreparedCapture, discover};
 use limina_proto::{InputBatch, InputEvent};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -204,7 +204,7 @@ struct ClientState {
     grab_requested: bool,
     capture_events: Option<mpsc::Receiver<InputEvent>>,
     monitor: Option<LocalMonitor>,
-    local_activity: Option<mpsc::Receiver<bool>>,
+    local_activity: Option<mpsc::Receiver<LocalMonitorEvent>>,
     monitor_requested: bool,
 }
 
@@ -641,10 +641,11 @@ async fn handle_monitor_tick(state: &mut ClientState, out: &mpsc::Sender<WireMes
 async fn handle_local_activity(
     state: &mut ClientState,
     out: &mpsc::Sender<WireMessage>,
-    activity: Option<bool>,
+    activity: Option<LocalMonitorEvent>,
 ) -> bool {
     match activity {
-        Some(key) => {
+        Some(event) => {
+            let key = matches!(event, LocalMonitorEvent::Key(_));
             if tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 out.send(WireMessage::LocalActivity { key }),
@@ -653,6 +654,17 @@ async fn handle_local_activity(
             .is_err()
             {
                 return false;
+            }
+            if let LocalMonitorEvent::Key(event) = event {
+                if tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    out.send(WireMessage::LocalKey { event }),
+                )
+                .await
+                .is_err()
+                {
+                    return false;
+                }
             }
         }
         None => {
@@ -783,7 +795,7 @@ async fn handle_client(stream: UnixStream) -> io::Result<()> {
             activity = async {
                 match state.local_activity.as_mut() {
                     Some(activity) => activity.recv().await,
-                    None => std::future::pending::<Option<bool>>().await,
+                    None => std::future::pending::<Option<LocalMonitorEvent>>().await,
                 }
             } => {
                 if !handle_local_activity(&mut state, &out_tx, activity).await {

@@ -84,12 +84,10 @@ enum CommandLine {
         #[command(subcommand)]
         action: ConflictCommand,
     },
-    /// Emergency-focus configuration (runtime behavior is implemented separately).
     Emergency {
         #[command(subcommand)]
         action: EmergencyCommand,
     },
-    /// Watchdog configuration (runtime behavior is implemented separately).
     Watchdog {
         #[command(subcommand)]
         action: WatchdogCommand,
@@ -246,7 +244,6 @@ enum EmergencyCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Update emergency-focus configuration; runtime behavior is implemented separately.
     Set {
         #[arg(long)]
         shortcut: Option<String>,
@@ -261,6 +258,13 @@ enum EmergencyCommand {
         hold_ms: Option<u64>,
         #[arg(long)]
         double_tap_ms: Option<u64>,
+        #[arg(
+            long,
+            value_name = "BOOL",
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        allow_inactive: Option<bool>,
         #[arg(long)]
         json: bool,
     },
@@ -273,7 +277,6 @@ enum WatchdogCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Update watchdog configuration; runtime behavior is implemented separately.
     Set {
         #[arg(
             long,
@@ -827,25 +830,38 @@ fn conflict_command(socket: &Path, action: ConflictCommand) -> ExitCode {
     }
 }
 
+fn emergency_shortcut_label(status: &Status) -> &str {
+    if !status.emergency_shortcut.is_empty() {
+        &status.emergency_shortcut
+    } else if status.emergency_single_key {
+        "F12"
+    } else {
+        "Ctrl+Alt+Shift+F12"
+    }
+}
+
 fn emergency_command(socket: &Path, action: EmergencyCommand) -> ExitCode {
     match action {
         EmergencyCommand::Get { json } => match fetch_status(socket) {
             Ok(status) => {
                 let value = serde_json::json!({
                     "shortcut": status.emergency_shortcut,
+                    "effective_shortcut": emergency_shortcut_label(&status),
                     "single_key": status.emergency_single_key,
                     "hold_ms": status.emergency_hold_ms,
                     "double_tap_ms": status.emergency_double_tap_ms,
-                    "behavior": "s12",
+                    "allow_inactive": status.emergency_allow_inactive,
+                    "behavior": "active",
                 });
                 if json {
                     json_or_fail(&value)
                 } else {
-                    println!("shortcut:      {}", status.emergency_shortcut);
+                    println!("shortcut:      {}", emergency_shortcut_label(&status));
                     println!("single_key:    {}", status.emergency_single_key);
                     println!("hold_ms:       {}", status.emergency_hold_ms);
                     println!("double_tap_ms: {}", status.emergency_double_tap_ms);
-                    println!("behavior:      configuration only");
+                    println!("allow_inactive: {}", status.emergency_allow_inactive);
+                    println!("behavior:      active");
                     ExitCode::SUCCESS
                 }
             }
@@ -856,12 +872,14 @@ fn emergency_command(socket: &Path, action: EmergencyCommand) -> ExitCode {
             single_key,
             hold_ms,
             double_tap_ms,
+            allow_inactive,
             json,
         } => {
             if shortcut.is_none()
                 && single_key.is_none()
                 && hold_ms.is_none()
                 && double_tap_ms.is_none()
+                && allow_inactive.is_none()
             {
                 return fail("emergency set requires at least one field");
             }
@@ -873,6 +891,7 @@ fn emergency_command(socket: &Path, action: EmergencyCommand) -> ExitCode {
                         emergency_single_key: single_key,
                         emergency_hold_ms: hold_ms,
                         emergency_double_tap_ms: double_tap_ms,
+                        emergency_allow_inactive: allow_inactive,
                         ..SettingsPatch::default()
                     },
                 },
@@ -890,7 +909,8 @@ fn watchdog_command(socket: &Path, action: WatchdogCommand) -> ExitCode {
                     "enabled": status.watchdog_enabled,
                     "timeout_ms": status.watchdog_timeout_ms,
                     "threshold": status.watchdog_threshold,
-                    "behavior": "s12",
+                    "last_action": status.watchdog_last_action,
+                    "behavior": "active",
                 });
                 if json {
                     json_or_fail(&value)
@@ -898,7 +918,8 @@ fn watchdog_command(socket: &Path, action: WatchdogCommand) -> ExitCode {
                     println!("enabled:    {}", status.watchdog_enabled);
                     println!("timeout_ms: {}", status.watchdog_timeout_ms);
                     println!("threshold:  {}", status.watchdog_threshold);
-                    println!("behavior:   configuration only");
+                    println!("last_action: {}", status.watchdog_last_action);
+                    println!("behavior:   active");
                     ExitCode::SUCCESS
                 }
             }
@@ -2162,15 +2183,19 @@ fn print_status(status: &Status) {
         status.conflict_cooldown_ms, status.conflict_pointer_preempts
     );
     println!(
-        "emergency:   {} (single key {}, hold {} ms, double tap {} ms; behavior runtime)",
-        status.emergency_shortcut,
+        "emergency:   {} (single key {}, hold {} ms, double tap {} ms, inactive allowed {})",
+        emergency_shortcut_label(status),
         status.emergency_single_key,
         status.emergency_hold_ms,
-        status.emergency_double_tap_ms
+        status.emergency_double_tap_ms,
+        status.emergency_allow_inactive
     );
     println!(
-        "watchdog:    enabled {}, timeout {} ms, threshold {} (behavior runtime)",
-        status.watchdog_enabled, status.watchdog_timeout_ms, status.watchdog_threshold
+        "watchdog:    enabled {}, timeout {} ms, threshold {}, last action {:?})",
+        status.watchdog_enabled,
+        status.watchdog_timeout_ms,
+        status.watchdog_threshold,
+        status.watchdog_last_action
     );
     if status.arm_required {
         println!("armed:       {}", status.armed);
@@ -3149,13 +3174,15 @@ mod tests {
                 "--hold-ms",
                 "900",
                 "--double-tap-ms",
-                "300"
+                "300",
+                "--allow-inactive"
             ]),
             CommandLine::Emergency {
                 action: EmergencyCommand::Set {
                     shortcut: Some(shortcut),
                     hold_ms: Some(900),
                     double_tap_ms: Some(300),
+                    allow_inactive: Some(true),
                     ..
                 }
             } if shortcut == "Ctrl+Alt+Shift+F12"
@@ -3323,7 +3350,9 @@ mod tests {
             "emergency_single_key",
             "emergency_hold_ms",
             "emergency_double_tap_ms",
+            "emergency_allow_inactive",
             "watchdog_enabled",
+            "watchdog_last_action",
             "watchdog_timeout_ms",
             "watchdog_threshold",
             "local_name",

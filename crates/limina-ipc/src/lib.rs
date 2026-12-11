@@ -206,6 +206,8 @@ pub struct SettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emergency_double_tap_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emergency_allow_inactive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watchdog_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watchdog_timeout_ms: Option<u64>,
@@ -480,6 +482,10 @@ pub struct Status {
     pub emergency_hold_ms: u64,
     #[serde(default)]
     pub emergency_double_tap_ms: u64,
+    #[serde(default)]
+    pub emergency_allow_inactive: bool,
+    #[serde(default)]
+    pub watchdog_last_action: String,
     #[serde(default)]
     pub watchdog_enabled: bool,
     #[serde(default)]
@@ -799,6 +805,8 @@ mod tests {
                 emergency_single_key: false,
                 emergency_hold_ms: 0,
                 emergency_double_tap_ms: 0,
+                emergency_allow_inactive: false,
+                watchdog_last_action: String::new(),
                 watchdog_enabled: false,
                 watchdog_timeout_ms: 0,
                 watchdog_threshold: 0,
@@ -933,7 +941,8 @@ mod tests {
                 r#""unlock_grace_expires_in_ms":null,"#,
                 r#""conflict_cooldown_ms":0,"conflict_pointer_preempts":false,"#,
                 r#""emergency_shortcut":"","emergency_single_key":false,"emergency_hold_ms":0,"#,
-                r#""emergency_double_tap_ms":0,"watchdog_enabled":false,"#,
+                r#""emergency_double_tap_ms":0,"emergency_allow_inactive":false,"#,
+                r#""watchdog_last_action":"","watchdog_enabled":false,"#,
                 r#""watchdog_timeout_ms":0,"watchdog_threshold":0,"local_name":null}}"#,
             ),
         );
@@ -954,6 +963,7 @@ mod tests {
                 emergency_single_key: Some(false),
                 emergency_hold_ms: Some(1200),
                 emergency_double_tap_ms: Some(350),
+                emergency_allow_inactive: None,
                 watchdog_enabled: Some(true),
                 watchdog_timeout_ms: Some(3000),
                 watchdog_threshold: Some(3),

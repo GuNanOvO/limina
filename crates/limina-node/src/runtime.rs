@@ -15,7 +15,6 @@ use limina_ipc::{
 };
 use limina_layout::Layout;
 use limina_mesh::{MemberInfo, MeshEvent, MeshHandle, MeshMessage, start as start_mesh};
-use limina_node::escape::RightShiftEscape;
 use limina_node::focus::{
     FocusState, IncomingFocus, adopt_focus_claim, focus_claim, focus_message, focus_message_with,
     next_generation, set_focus, takeover_generation,
@@ -33,13 +32,15 @@ use limina_proto::{
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::cli::{Args, FocusHotkey};
+use crate::cli::Args;
 use crate::control::serve_control;
 use crate::helper_bridge::{
     HelperCommand, HelperHandle, helper_loop, inbound_input_allowed, output_rect, send_helper,
     set_local_capture, workspace_geometry,
 };
 use crate::pairing::PairingService;
+use limina_node::emergency::{EmergencyConfig, EmergencyGesture};
+use limina_node::watchdog::FocusWatchdog;
 
 pub(crate) const CONTROL_CHANNEL: usize = 64;
 pub(crate) const SESSION_PORT: u16 = 7381;
@@ -180,6 +181,9 @@ pub(crate) enum Event {
     EdgePrepare,
     LocalActivity {
         key: bool,
+    },
+    LocalKey {
+        event: InputEvent,
     },
     InputDevicesUnavailable,
     LogindState(LogindState),
@@ -1070,6 +1074,8 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         remote_unlock: settings.remote_unlock,
         require_arm: false,
         seat: args.seat.clone(),
+        emergency_allow_inactive: settings.emergency_allow_inactive,
+        watchdog_last_action: String::new(),
         peers: initial_peers,
         layout: Some(initial_layout),
         active_network: initial_active,
@@ -1238,6 +1244,16 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let focus_announce = tokio::time::interval(Duration::from_millis(200));
     let mut outputs_announce = tokio::time::interval(Duration::from_secs(5));
     outputs_announce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let emergency = EmergencyConfig::from_settings(&settings)
+        .map(EmergencyGesture::new)
+        .map_err(|err| tracing::warn!(%err, "emergency gesture disabled"))
+        .ok();
+    let mut focus_watchdog = FocusWatchdog::default();
+    focus_watchdog.configure(
+        settings.watchdog_enabled,
+        settings.watchdog_timeout_ms,
+        settings.watchdog_threshold,
+    );
     let mut runtime = Runtime {
         peer_store: store,
         layout,
@@ -1277,8 +1293,11 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         deferred_pointer: Vec::new(),
         early_pointer: Vec::new(),
         focus_guard_until: None,
-        focus_hotkey: FocusHotkey::default(),
-        right_shift_escape: RightShiftEscape::default(),
+        emergency,
+        focus_watchdog,
+        watchdog_pending: None,
+        watchdog_last_action: String::new(),
+        last_emergency: None,
         // Safe boot state: no capture and no forwarding until the user
         // explicitly presses Resume. This prevents a headless/background
         // daemon from stealing input before the GUI exists.
@@ -1312,6 +1331,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         pending_edge: None,
         pending_lease: None,
         last_input_applied: None,
+        pending_input_ack: None,
         edge_token: 0,
     };
     runtime.run_loop().await
@@ -1374,6 +1394,9 @@ fn apply_settings_patch(
     }
     if let Some(double_tap_ms) = patch.emergency_double_tap_ms {
         settings.emergency_double_tap_ms = double_tap_ms;
+    }
+    if let Some(allow_inactive) = patch.emergency_allow_inactive {
+        settings.emergency_allow_inactive = allow_inactive;
     }
     if let Some(enabled) = patch.watchdog_enabled {
         settings.watchdog_enabled = enabled;
@@ -1462,8 +1485,11 @@ struct Runtime {
     deferred_pointer: Vec<InputEvent>,
     early_pointer: Vec<(u32, Instant, Vec<InputEvent>)>,
     focus_guard_until: Option<Instant>,
-    focus_hotkey: FocusHotkey,
-    right_shift_escape: RightShiftEscape,
+    emergency: Option<EmergencyGesture>,
+    focus_watchdog: FocusWatchdog,
+    watchdog_pending: Option<&'static str>,
+    watchdog_last_action: String,
+    last_emergency: Option<Instant>,
     network_presence: NetworkPresence,
     away_network: Option<String>,
     capture_intent: CaptureIntent,
@@ -1496,6 +1522,7 @@ struct Runtime {
     pending_edge: Option<PendingEdge>,
     pending_lease: Option<PendingLease>,
     last_input_applied: Option<(PeerId, u64, u32)>,
+    pending_input_ack: Option<PendingInputAck>,
     edge_token: u64,
 }
 
@@ -1505,6 +1532,13 @@ struct PendingEdge {
     side: Side,
     along: u16,
     reply: oneshot::Sender<Reply>,
+}
+
+struct PendingInputAck {
+    peer: PeerId,
+    epoch: u32,
+    seq: u32,
+    deadline: Instant,
 }
 
 struct PendingLease {
@@ -1642,6 +1676,7 @@ impl Runtime {
             status.emergency_single_key = self.settings.emergency_single_key;
             status.emergency_hold_ms = self.settings.emergency_hold_ms;
             status.emergency_double_tap_ms = self.settings.emergency_double_tap_ms;
+            status.emergency_allow_inactive = self.settings.emergency_allow_inactive;
             status.watchdog_enabled = self.settings.watchdog_enabled;
             status.watchdog_timeout_ms = self.settings.watchdog_timeout_ms;
             status.watchdog_threshold = self.settings.watchdog_threshold;
@@ -1962,6 +1997,7 @@ impl Runtime {
         self.focus = self.local;
         self.entry_edge = None;
         self.input_lease.clear();
+        self.pending_input_ack = None;
         self.last_input_reject = None;
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
@@ -1991,6 +2027,19 @@ impl Runtime {
         }
     }
 
+    fn note_outbound_input(&mut self, peer: PeerId, epoch: u32, seq: u32) {
+        if !self.settings.watchdog_enabled || !self.session_enabled() {
+            self.pending_input_ack = None;
+            return;
+        }
+        self.pending_input_ack = Some(PendingInputAck {
+            peer,
+            epoch,
+            seq,
+            deadline: Instant::now() + Duration::from_millis(self.settings.watchdog_timeout_ms),
+        });
+    }
+
     async fn on_input_applied(
         &mut self,
         peer: PeerId,
@@ -2004,6 +2053,11 @@ impl Runtime {
             || self.focus != peer
         {
             return;
+        }
+        if self.pending_input_ack.as_ref().is_some_and(|pending| {
+            pending.peer == peer && u64::from(pending.epoch) == epoch && pending.seq <= seq
+        }) {
+            self.pending_input_ack = None;
         }
         self.last_input_applied = Some((peer, epoch, seq));
     }
@@ -2035,6 +2089,13 @@ impl Runtime {
         {
             return;
         }
+        self.pending_input_ack = None;
+        if let Some(action) = self
+            .focus_watchdog
+            .note_failure(Instant::now(), "input rejected")
+        {
+            self.note_watchdog_action(action);
+        }
         tracing::warn!(
             peer = %hex(&peer.0),
             epoch,
@@ -2042,18 +2103,7 @@ impl Runtime {
             %reason,
             "target rejected input; reclaiming local focus"
         );
-        self.mesh
-            .send(
-                peer,
-                MeshMessage::LeaseRelease {
-                    target: hex(&peer.0),
-                    source: hex(&self.local.0),
-                    epoch: u64::from(epoch),
-                },
-            )
-            .await;
-        self.input_lease.clear();
-        self.release_local_focus().await;
+        self.reclaim_local_focus().await;
     }
 
     async fn apply_capture(&mut self, desired: bool) {
@@ -2139,25 +2189,77 @@ impl Runtime {
         self.refresh_runtime_status();
         self.early_pointer
             .retain(|(_, at, _)| at.elapsed() < Duration::from_millis(100));
-        // A silent Right Shift hold produces no further input frames, so the
-        // 3 s emergency deadline must also be polled here. Only a captured
-        // local device stream can prove the key is still held: if capture was
-        // released or focus moved away, drop the stale hold instead of
-        // stealing focus back minutes later.
-        if self.session_enabled() && self.local_capture {
-            if self.right_shift_escape.check(Instant::now()) {
-                self.reclaim_local_focus().await;
-            }
-        } else {
-            self.right_shift_escape.reset();
-        }
+        // Holds produce no further input frames; poll the monitor-derived
+        // gesture. It is independent of capture and focus, so this works
+        // while another node owns focus and while this node is capturing
+        // nothing.
         let now = Instant::now();
+        if self
+            .emergency
+            .as_mut()
+            .is_some_and(|gesture| gesture.check(now))
+        {
+            self.trigger_local_emergency().await;
+        }
+        if let Some(reason) = self.watchdog_pending.take() {
+            self.note_watchdog_action(reason);
+            tracing::warn!(reason, "focus watchdog reclaiming local focus");
+            self.reclaim_local_focus().await;
+            self.focus_guard_until =
+                Some(now + Duration::from_millis(self.settings.watchdog_timeout_ms.max(1_500)));
+        }
+        if self.focus != self.local && !self.connected.contains(&self.focus) {
+            if let Some(reason) = self
+                .focus_watchdog
+                .note_failure(now, "focus owner unreachable")
+            {
+                self.note_watchdog_action(reason);
+            }
+            tracing::warn!("focus watchdog: focus owner is unreachable; reclaiming local focus");
+            self.reclaim_local_focus().await;
+            self.focus_guard_until =
+                Some(now + Duration::from_millis(self.settings.watchdog_timeout_ms.max(1_500)));
+        }
+        if self
+            .pending_input_ack
+            .as_ref()
+            .is_some_and(|pending| now >= pending.deadline && self.focus == pending.peer)
+        {
+            self.pending_input_ack = None;
+            if let Some(reason) = self.focus_watchdog.note_failure(now, "input ack timeout") {
+                self.note_watchdog_action(reason);
+            }
+            tracing::warn!("focus watchdog: input ack timed out; reclaiming local focus");
+            self.reclaim_local_focus().await;
+            self.focus_guard_until =
+                Some(now + Duration::from_millis(self.settings.watchdog_timeout_ms.max(1_500)));
+        }
         if self
             .pending_lease
             .as_ref()
             .is_some_and(|pending| now >= pending.deadline)
         {
             self.cancel_pending_lease("input lease ack timed out").await;
+            if let Some(reason) = self
+                .focus_watchdog
+                .note_failure(now, "input lease ack timeout")
+            {
+                self.note_watchdog_action(reason);
+            }
+        }
+        // A target that still owns local focus must not hold an expired
+        // remote lease. Clear synthetic state and record the bounded event.
+        if self.focus == self.local
+            && self
+                .input_lease
+                .lease()
+                .is_some_and(|_| !self.input_lease.is_active(Self::now_ms()))
+        {
+            self.input_lease.clear();
+            send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+            if let Some(reason) = self.focus_watchdog.note_lease_expired(now) {
+                self.note_watchdog_action(reason);
+            }
         }
         if self.pending_lease.is_none() && self.focus != self.local {
             self.mesh
@@ -2191,6 +2293,7 @@ impl Runtime {
         match event {
             Event::EdgePrepare => self.on_edge_prepare().await,
             Event::LocalActivity { key } => self.on_local_activity(key).await,
+            Event::LocalKey { event } => self.on_local_key(event).await,
             Event::InputDevicesUnavailable => self.on_input_devices_unavailable(),
             Event::LogindState(state) => self.on_logind_state(state).await,
             Event::PrepareForSleep(sleeping) => self.on_prepare_for_sleep(sleeping).await,
@@ -2320,6 +2423,63 @@ impl Runtime {
         );
     }
 
+    fn emergency_allowed(&self) -> bool {
+        self.session_enabled() || self.settings.emergency_allow_inactive
+    }
+
+    fn reset_emergency_gesture(&mut self) {
+        if let Some(gesture) = self.emergency.as_mut() {
+            gesture.reset();
+        }
+    }
+
+    fn note_watchdog_action(&mut self, reason: &'static str) {
+        self.watchdog_last_action = reason.to_owned();
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.watchdog_last_action = reason.to_owned();
+        }
+    }
+
+    async fn trigger_local_emergency(&mut self) {
+        if !self.emergency_allowed() {
+            tracing::info!(
+                network = ?self.network_presence,
+                session = ?self.platform_session,
+                "emergency gesture refused while inactive; enable emergency_allow_inactive"
+            );
+            self.reset_emergency_gesture();
+            return;
+        }
+        if self.focus == self.local && self.input_lease.lease().is_none() {
+            tracing::debug!("emergency gesture ignored; local focus is already idle");
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .last_emergency
+            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(2))
+        {
+            tracing::info!("emergency gesture rate-limited");
+            self.reset_emergency_gesture();
+            return;
+        }
+        self.last_emergency = Some(now);
+        tracing::info!("local emergency gesture reclaimed focus");
+        self.reclaim_local_focus().await;
+    }
+
+    async fn on_local_key(&mut self, event: InputEvent) {
+        self.recover_unlock_continuity_from_physical_input();
+        let now = Instant::now();
+        let fired = self
+            .emergency
+            .as_mut()
+            .is_some_and(|gesture| gesture.observe(event, now));
+        if fired {
+            self.trigger_local_emergency().await;
+        }
+    }
+
     async fn on_edge_prepare(&mut self) {
         if self.settings.focus_lock
             || self.warp_pending
@@ -2393,6 +2553,16 @@ impl Runtime {
                 return;
             }
         };
+        let emergency = match EmergencyConfig::from_settings(&settings) {
+            Ok(config) => EmergencyGesture::new(config),
+            Err(err) => {
+                let _ = reply.send(Reply::coded(
+                    ReplyCode::InvalidSettings,
+                    format!("emergency gesture rejected: {err}"),
+                ));
+                return;
+            }
+        };
         if let Err(err) = settings.save(&self.settings_path) {
             let _ = reply.send(Reply::coded(
                 ReplyCode::SettingsRejected,
@@ -2401,6 +2571,14 @@ impl Runtime {
             return;
         }
         self.settings = settings.clone();
+        self.pending_input_ack = None;
+        self.emergency = Some(emergency);
+        self.focus_watchdog.configure(
+            settings.watchdog_enabled,
+            settings.watchdog_timeout_ms,
+            settings.watchdog_threshold,
+        );
+        self.watchdog_pending = None;
         self.shortcut_filter.set_rules(rules);
         if let Some(milli) = patch.pointer_scale_milli {
             if !self.pointer_scaler.set_scale(f64::from(milli) / 1000.0) {
@@ -2421,9 +2599,11 @@ impl Runtime {
             status.emergency_single_key = settings.emergency_single_key;
             status.emergency_hold_ms = settings.emergency_hold_ms;
             status.emergency_double_tap_ms = settings.emergency_double_tap_ms;
+            status.emergency_allow_inactive = settings.emergency_allow_inactive;
             status.watchdog_enabled = settings.watchdog_enabled;
             status.watchdog_timeout_ms = settings.watchdog_timeout_ms;
             status.watchdog_threshold = settings.watchdog_threshold;
+            status.watchdog_last_action.clear();
         }
         self.conflict_cooldown_ms = settings.conflict_cooldown_ms;
         self.conflict_pointer_preempts = settings.conflict_pointer_preempts;
@@ -3394,8 +3574,7 @@ impl Runtime {
             send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
         }
         self.local_capture = false;
-        self.focus_hotkey = FocusHotkey::default();
-        self.right_shift_escape.reset();
+        self.reset_emergency_gesture();
         let _ = reply.send(Reply::ok("capture suspended", None));
     }
 
@@ -3514,8 +3693,7 @@ impl Runtime {
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
         self.local_capture = false;
-        self.focus_hotkey = FocusHotkey::default();
-        self.right_shift_escape.reset();
+        self.reset_emergency_gesture();
         self.pending.clear();
         self.deferred_pointer.clear();
         self.early_pointer.clear();
@@ -3601,8 +3779,7 @@ impl Runtime {
             return;
         }
         self.capture_intent = CaptureIntent::On;
-        self.focus_hotkey = FocusHotkey::default();
-        self.right_shift_escape.reset();
+        self.reset_emergency_gesture();
         let desired =
             restore_capture && self.focus != self.local && self.capture_intent == CaptureIntent::On;
         self.apply_capture(desired).await;
@@ -3636,8 +3813,7 @@ impl Runtime {
         self.recover_unlock_continuity_from_explicit_command();
         self.sleep_latch.forget();
         self.capture_intent = CaptureIntent::On;
-        self.focus_hotkey = FocusHotkey::default();
-        self.right_shift_escape.reset();
+        self.reset_emergency_gesture();
         let desired = self.capture_desired();
         self.apply_capture(desired).await;
         if let Ok(mut status) = self.shared_status.lock() {
@@ -3687,6 +3863,7 @@ impl Runtime {
         self.generation = takeover_generation(self.generation);
         self.focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
         self.input_lease.clear();
+        self.pending_input_ack = None;
         self.last_input_reject = None;
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
@@ -3872,6 +4049,7 @@ impl Runtime {
             );
         }
         self.input_lease.clear();
+        self.pending_input_ack = None;
         self.last_input_reject = None;
         self.last_input.remove(&peer);
         self.warp_pending = false;
@@ -3887,6 +4065,12 @@ impl Runtime {
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         if self.focus == peer {
+            if let Some(reason) = self
+                .focus_watchdog
+                .note_failure(Instant::now(), "focus owner disconnected")
+            {
+                self.note_watchdog_action(reason);
+            }
             self.focus = self.local;
             self.input_lease.clear();
             self.last_input_reject = None;
@@ -4444,6 +4628,12 @@ impl Runtime {
                 self.last_warp = None;
             }
             if owner_changed {
+                self.pending_input_ack = None;
+                if self.focus != self.local {
+                    if let Some(reason) = self.focus_watchdog.note_focus_change(Instant::now()) {
+                        self.watchdog_pending = Some(reason);
+                    }
+                }
                 // If set_local_capture is about to
                 // release a live grab, it already
                 // queues ReleaseAll. Remote->remote
@@ -5132,8 +5322,6 @@ impl Runtime {
 
     /// Emergency escape: reclaim local focus with a fresh generation, drop
     /// injected keys and the physical grab, and tell the mesh this was an
-    /// explicit takeover. Used by both the Ctrl+Alt+Shift+F12 chord and the
-    /// layout-independent Right Shift hold.
     async fn reclaim_local_focus(&mut self) {
         if self.focus != self.local {
             self.mesh
@@ -5176,10 +5364,6 @@ impl Runtime {
             self.local,
             &self.focus_generation_path,
         );
-        // Capture has been dropped, so the eventual Right Shift release will
-        // never reach observe(). Clear the latch now: the next captured press
-        // must be able to start a fresh hold.
-        self.right_shift_escape.reset();
     }
 
     async fn on_input_event(&mut self, event: InputEvent) {
@@ -5197,25 +5381,22 @@ impl Runtime {
         }
         let events = std::mem::take(&mut self.pending);
         self.seq = self.seq.wrapping_add(1);
-        // Track both escapes in every focus state; otherwise key releases
-        // while local leave stale state and a later hold or chord seizes
-        // focus.
-        let now = Instant::now();
-        let right_shift_escape = self.right_shift_escape.observe(&events, now);
-        let emergency = self.focus_hotkey.feed(&events);
         if !self.session_enabled() {
-            self.right_shift_escape.reset();
             return;
         }
-        // Right Shift works regardless of the keyboard layout and of the
-        // current focus; the F12 chord stays limited to a non-focus source.
-        if right_shift_escape || (self.focus != self.local && emergency) {
-            // The source is non-focus, so its helper is already
-            // forwarding this frame. Consume the key locally and
-            // take focus back with an explicit takeover.
-            self.reclaim_local_focus().await;
-            return;
+        if self.focus != self.local {
+            let consumed = self
+                .emergency
+                .as_ref()
+                .is_some_and(|gesture| events.iter().any(|event| gesture.consumes(event)));
+            if consumed {
+                return;
+            }
+            self.note_outbound_input(self.focus, self.generation as u32, self.seq);
         }
+        // Emergency keys come from the read-only monitor, not from the
+        // injected capture stream. Keeping this path out of the captured
+        // frame also keeps the physical escape key from being forwarded.
         if self.focus == self.local {
             // Local physical input is never filtered by `blocked_shortcuts`;
             // the filter is applied only when remote events are injected.
@@ -5557,6 +5738,7 @@ mod local_settings_tests {
             emergency_single_key: Some(true),
             emergency_hold_ms: Some(1200),
             emergency_double_tap_ms: Some(350),
+            emergency_allow_inactive: None,
             watchdog_enabled: Some(true),
             watchdog_timeout_ms: Some(3000),
             watchdog_threshold: Some(3),

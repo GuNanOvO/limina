@@ -5,12 +5,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod emergency;
 pub mod escape;
 pub mod focus;
 pub mod input_state;
 pub mod naming;
 pub mod network;
 pub mod release;
+pub mod watchdog;
 
 use std::fmt::Write as _;
 

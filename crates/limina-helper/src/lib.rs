@@ -44,6 +44,9 @@ pub enum WireMessage {
     LocalActivity {
         key: bool,
     },
+    LocalKey {
+        event: InputEvent,
+    },
     MonitorLost,
     /// A deferred grab finished. Sent without a request so a slow capture
     /// prewarm can never hold up release or warp commands.
@@ -66,6 +69,7 @@ pub struct HelperClient {
     replies: mpsc::Receiver<WireMessage>,
     events: Option<mpsc::Receiver<InputEvent>>,
     activity: Option<mpsc::Receiver<bool>>,
+    local_keys: Option<mpsc::Receiver<InputEvent>>,
     lost: Option<mpsc::Receiver<()>>,
     captures: Option<mpsc::Receiver<CaptureUpdate>>,
     reader: JoinHandle<()>,
@@ -78,6 +82,7 @@ impl HelperClient {
         let (reply_tx, replies) = mpsc::channel(64);
         let (event_tx, events) = mpsc::channel(1024);
         let (activity_tx, activity) = mpsc::channel::<bool>(16);
+        let (key_tx, local_keys) = mpsc::channel::<InputEvent>(128);
         let (lost_tx, lost) = mpsc::channel(4);
         let (capture_tx, captures) = mpsc::channel(4);
         let reader = tokio::spawn(async move {
@@ -107,6 +112,9 @@ impl HelperClient {
                         Ok(WireMessage::LocalActivity { key }) => {
                             let _ = activity_tx.try_send(key);
                         }
+                        Ok(WireMessage::LocalKey { event }) => {
+                            let _ = key_tx.try_send(event);
+                        }
                         Ok(WireMessage::MonitorLost) => {
                             let _ = lost_tx.try_send(());
                         }
@@ -131,6 +139,7 @@ impl HelperClient {
             replies,
             events: Some(events),
             activity: Some(activity),
+            local_keys: Some(local_keys),
             lost: Some(lost),
             captures: Some(captures),
             reader,
@@ -165,6 +174,10 @@ impl HelperClient {
 
     pub fn take_local_activity(&mut self) -> Option<mpsc::Receiver<bool>> {
         self.activity.take()
+    }
+
+    pub fn take_local_keys(&mut self) -> Option<mpsc::Receiver<InputEvent>> {
+        self.local_keys.take()
     }
 
     pub fn take_monitor_lost(&mut self) -> Option<mpsc::Receiver<()>> {
@@ -230,6 +243,7 @@ impl HelperClient {
                 Ok(Some(WireMessage::Event { .. }))
                 | Ok(Some(WireMessage::Events { .. }))
                 | Ok(Some(WireMessage::LocalActivity { .. }))
+                | Ok(Some(WireMessage::LocalKey { .. }))
                 | Ok(Some(WireMessage::MonitorLost))
                 | Ok(Some(WireMessage::Captured { .. })) => continue,
                 Ok(None) => return Err(io::Error::other("helper closed the connection")),
