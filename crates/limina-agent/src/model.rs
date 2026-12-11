@@ -36,6 +36,9 @@ pub struct Model {
     pub confirm: Option<ConfirmKind>,
     pub auto_resume_pending: bool,
     pub receiver: ReceiverSettings,
+    pub pairing_return: View,
+    pub diagnostics_open: bool,
+    pub close_request: bool,
 }
 
 /// Editable copy of the receiver-local preferences shown in Settings.
@@ -113,6 +116,9 @@ impl Default for Model {
             confirm: None,
             auto_resume_pending: false,
             receiver: ReceiverSettings::default(),
+            pairing_return: View::Layout,
+            diagnostics_open: false,
+            close_request: false,
         }
     }
 }
@@ -139,11 +145,14 @@ pub enum Action {
     Reconnect,
     Suspend,
     Resume,
+    Away,
+    ResumeNetwork,
     AutoResume,
     Initialize,
     Initialized(Result<String, String>),
     LanguageChanged,
     Pair,
+    PairingBack,
     StartPairing,
     ShowLayout,
     ShowSettings,
@@ -297,7 +306,7 @@ async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                             },
                         );
                         if model.view == View::Pairing {
-                            model.view = View::Status;
+                            model.view = model.pairing_return;
                         }
                         model.last_pairing_result = Some(result);
                     }
@@ -328,6 +337,9 @@ async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
 async fn show_pair(socket: &Path, model: &Arc<Mutex<Model>>) {
     if let Ok(mut model) = model.lock() {
         model.visible = true;
+        if model.view != View::Pairing {
+            model.pairing_return = model.view;
+        }
         model.view = View::Pairing;
         model.error = None;
     }
@@ -442,11 +454,37 @@ pub async fn worker(
                     }
                     Action::Hide => {
                         if !model.lock().map(|model| model.tray_available).unwrap_or(false) {
-                            std::process::exit(0);
+                            if let Ok(mut model) = model.lock() {
+                                model.visible = true;
+                                model.close_request = true;
+                            }
+                        } else {
+                            set_visible(&model, false);
                         }
-                        set_visible(&model, false);
                     }
                     Action::Refresh => refresh(&socket, &model).await,
+                    Action::Away => {
+                        let result = control(&socket, &Command::Away).await;
+                        if let Ok(mut model) = model.lock() {
+                            match result {
+                                Ok(reply) if reply.ok => model.error = None,
+                                Ok(reply) => model.error = Some(reply_error_text(&reply)),
+                                Err(err) => model.error = Some(err),
+                            }
+                        }
+                        refresh(&socket, &model).await;
+                    }
+                    Action::ResumeNetwork => {
+                        let result = control(&socket, &Command::ResumeNetwork).await;
+                        if let Ok(mut model) = model.lock() {
+                            match result {
+                                Ok(reply) if reply.ok => model.error = None,
+                                Ok(reply) => model.error = Some(reply_error_text(&reply)),
+                                Err(err) => model.error = Some(err),
+                            }
+                        }
+                        refresh(&socket, &model).await;
+                    }
                     Action::Reconnect => {
                         let result = control(&socket, &Command::Reconnect).await;
                         if let Ok(mut model) = model.lock() {
@@ -592,6 +630,14 @@ pub async fn worker(
                         refresh(&socket, &model).await;
                     }
                     Action::Pair => show_pair(&socket, &model).await,
+                    Action::PairingBack => {
+                        if let Ok(mut model) = model.lock() {
+                            model.view = model.pairing_return;
+                            model.visible = true;
+                            model.error = None;
+                        }
+                        refresh(&socket, &model).await;
+                    }
                     Action::LanguageChanged => {
                         if let Some(tray) = tray.as_ref() {
                             let _ = tray.update(|_| {}).await;
@@ -780,7 +826,7 @@ pub async fn worker(
                                 apply_reply(&model, reply);
                                 if ok {
                                     if let Ok(mut model) = model.lock() {
-                                        model.view = View::Status;
+                                        model.view = model.pairing_return;
                                         model.code.clear();
                                         model.notice =
                                             Some(t(Key::NoticePairingJoined).to_owned());

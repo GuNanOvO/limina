@@ -33,9 +33,7 @@ impl AgentApp {
                 ui.set_width(ui.available_width());
                 ui.label(label(t(Key::SettingsStartup)));
                 ui.add_space(6.0);
-                if ui
-                    .checkbox(&mut settings.autostart, t(Key::SettingsAutostart))
-                    .changed()
+                if Self::checkbox(ui, &mut settings.autostart, t(Key::SettingsAutostart)).changed()
                 {
                     if let Err(err) = settings.set_autostart(settings.autostart) {
                         autostart_error = Some(err.to_string());
@@ -43,8 +41,7 @@ impl AgentApp {
                     changed = true;
                 }
                 ui.add_space(8.0);
-                if ui
-                    .checkbox(&mut settings.auto_resume, t(Key::SettingsAutoResume))
+                if Self::checkbox(ui, &mut settings.auto_resume, t(Key::SettingsAutoResume))
                     .changed()
                 {
                     changed = true;
@@ -53,19 +50,13 @@ impl AgentApp {
                 ui.label(label(t(Key::SettingsLanguage)));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(settings.lang() == Lang::Zh, "简体中文")
-                        .clicked()
-                    {
+                    if Self::choice(ui, settings.lang() == Lang::Zh, "简体中文").clicked() {
                         settings.language = "zh".to_owned();
                         set_lang(Lang::Zh);
                         let _ = actions.send(Action::LanguageChanged);
                         changed = true;
                     }
-                    if ui
-                        .selectable_label(settings.lang() == Lang::En, "English")
-                        .clicked()
-                    {
+                    if Self::choice(ui, settings.lang() == Lang::En, "English").clicked() {
                         settings.language = "en".to_owned();
                         set_lang(Lang::En);
                         let _ = actions.send(Action::LanguageChanged);
@@ -96,20 +87,17 @@ impl AgentApp {
                 ui.add_space(6.0);
                 ui.add_enabled_ui(online, |ui| {
                     let mut focus_lock = model.receiver.focus_lock;
-                    if ui
-                        .checkbox(&mut focus_lock, t(Key::SettingsFocusLock))
-                        .changed()
-                    {
+                    if Self::checkbox(ui, &mut focus_lock, t(Key::SettingsFocusLock)).changed() {
                         model.receiver.focus_lock = focus_lock;
                         let _ = actions.send(Action::UpdateSettings(SettingsPatch {
                             focus_lock: Some(focus_lock),
                             ..Default::default()
                         }));
                     }
+                    ui.label(muted(t(Key::SettingsFocusLockHint), 10.0));
                     ui.add_space(10.0);
                     let mut remote_unlock = model.receiver.remote_unlock;
-                    if ui
-                        .checkbox(&mut remote_unlock, t(Key::SettingsRemoteUnlock))
+                    if Self::checkbox(ui, &mut remote_unlock, t(Key::SettingsRemoteUnlock))
                         .changed()
                     {
                         model.receiver.remote_unlock = remote_unlock;
@@ -222,17 +210,7 @@ impl AgentApp {
                     ui.label(egui::RichText::new(error).size(10.0).color(ERROR));
                 }
             });
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            if Self::secondary_button(ui, t(Key::NavStatus), 100.0).clicked() {
-                let _ = actions.send(Action::Show);
-            }
-            if Self::ghost_button(ui, t(Key::CommonClose)).clicked() {
-                let _ = actions.send(Action::Suspend);
-                let _ = actions.send(Action::Hide);
-            }
-        });
-        if !model.status.enabled {
+        if model.status.capture != "on" {
             ui.add_space(10.0);
             ui.label(muted(t(Key::SettingsSuspendedNote), 11.0));
         }

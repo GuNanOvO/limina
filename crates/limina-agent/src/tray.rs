@@ -37,7 +37,7 @@ impl Tray for AgentTray {
                 (
                     model.mode_line(),
                     peer_short(model.status.peer.as_deref()),
-                    model.status.enabled,
+                    model.status.capture == "on",
                     model.status.focus_lock,
                     model.link_error.is_none() && !model.status.role.is_empty(),
                 )

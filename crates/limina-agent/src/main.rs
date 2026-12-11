@@ -267,6 +267,7 @@ fn main() -> eframe::Result<()> {
     let actions_for_app = actions.clone();
     let repaint_for_app = repaint.clone();
     let settings_for_app = settings.clone();
+    let log_for_app = log.clone();
     let result = eframe::run_native(
         "Limina",
         native,
@@ -277,6 +278,7 @@ fn main() -> eframe::Result<()> {
                 actions_for_app,
                 repaint_for_app,
                 socket_for_app,
+                log_for_app,
                 settings_for_app,
                 initially_visible,
                 native_wayland,

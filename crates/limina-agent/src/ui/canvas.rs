@@ -8,7 +8,7 @@ use crate::i18n::{Key, t};
 use crate::model::{Action, peer_short};
 
 use super::theme::*;
-use super::views::layout::{peer_hex, topology_label};
+use super::views::layout::{peer_hex, topology_name};
 
 pub(crate) fn side_aligned_position(
     from: (i32, i32),
@@ -681,15 +681,15 @@ pub(crate) fn topology_canvas(
         painter.text(
             card.left_top() + egui::vec2(4.0, -17.0),
             egui::Align2::LEFT_TOP,
-            topology_label(topology, node.peer),
-            egui::FontId::new(11.0, semibold_family()),
+            topology_name(topology, node.peer),
+            egui::FontId::new(14.0, semibold_family()),
             if dimmed { MUTED } else { INK },
         );
         painter.text(
             card.left_bottom() + egui::vec2(5.0, -13.0),
             egui::Align2::LEFT_TOP,
             format!("{}×{}", shape.width, shape.height),
-            egui::FontId::new(8.0, egui::FontFamily::Monospace),
+            egui::FontId::new(11.5, egui::FontFamily::Monospace),
             MUTED,
         );
         if card.height() > 52.0 {
@@ -701,7 +701,7 @@ pub(crate) fn topology_canvas(
                 } else {
                     peer_short(Some(&peer_hex(node.peer)))
                 },
-                egui::FontId::new(8.5, semibold_family()),
+                egui::FontId::new(11.5, semibold_family()),
                 MUTED,
             );
         }

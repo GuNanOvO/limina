@@ -69,7 +69,7 @@ impl AgentApp {
     ) {
         ui.horizontal(|ui| {
             if Self::ghost_button(ui, t(Key::CommonBack)).clicked() {
-                let _ = actions.send(Action::Show);
+                let _ = actions.send(Action::PairingBack);
             }
         });
         ui.add_space(18.0);

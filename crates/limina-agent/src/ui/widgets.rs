@@ -29,7 +29,7 @@ impl AgentApp {
             egui::FontId::new(12.0, display_family()),
             INK,
         );
-        let mode = if !model.status.enabled {
+        let mode = if model.status.capture != "on" {
             t(Key::TitleCapturePaused)
         } else {
             t(Key::TitleSessionActive)
@@ -237,6 +237,36 @@ impl AgentApp {
         .inner
     }
 
+    pub(crate) fn checkbox(ui: &mut egui::Ui, checked: &mut bool, text: &str) -> egui::Response {
+        ui.scope(|ui| {
+            let mut visuals = ui.visuals().clone();
+            visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(251, 244, 245);
+            visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(251, 244, 245);
+            visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, ACCENT);
+            visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.5_f32, INK);
+            visuals.widgets.active.bg_fill = egui::Color32::from_rgb(251, 244, 245);
+            visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(251, 244, 245);
+            visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5_f32, ACCENT);
+            visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, INK);
+            ui.style_mut().visuals = visuals;
+            ui.add(egui::Checkbox::new(checked, text))
+        })
+        .inner
+    }
+
+    pub(crate) fn choice(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
+        ui.scope(|ui| {
+            let mut visuals = ui.visuals().clone();
+            visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(251, 244, 245);
+            visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(251, 244, 245);
+            visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
+            visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, INK);
+            ui.style_mut().visuals = visuals;
+            ui.selectable_label(selected, text)
+        })
+        .inner
+    }
+
     pub(crate) fn status_row(ui: &mut egui::Ui, label_text: &str, value: &str, accent: bool) {
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::hover());
@@ -299,7 +329,7 @@ impl AgentApp {
                     .color(INK),
             );
             ui.add_space(18.0);
-            let status = Self::nav_tab(ui, t(Key::NavStatus), model.view == View::Status, 46.0);
+            let status = Self::nav_tab(ui, t(Key::NavStatus), model.view == View::Status, 78.0);
             if status.clicked() {
                 let _ = actions.send(Action::Show);
             }
@@ -313,7 +343,7 @@ impl AgentApp {
                     egui::Stroke::new(2.0_f32, ACCENT),
                 );
             }
-            let layout = Self::nav_tab(ui, t(Key::NavLayout), model.view == View::Layout, 52.0);
+            let layout = Self::nav_tab(ui, t(Key::NavLayout), model.view == View::Layout, 118.0);
             if layout.clicked() {
                 let _ = actions.send(Action::ShowLayout);
             }
@@ -328,7 +358,7 @@ impl AgentApp {
                 );
             }
             let settings_tab =
-                Self::nav_tab(ui, t(Key::NavSettings), model.view == View::Settings, 62.0);
+                Self::nav_tab(ui, t(Key::NavSettings), model.view == View::Settings, 64.0);
             if settings_tab.clicked() {
                 let _ = actions.send(Action::ShowSettings);
             }

@@ -7,26 +7,9 @@ use crate::i18n::{self, Key, t};
 use crate::model::{Action, Model};
 
 use super::AgentApp;
-use super::theme::{CANVAS, INK, MUTED, display, label, muted, semibold};
+use super::theme::{CANVAS, ERROR, INK, MUTED, VERSION, display, label, muted, semibold};
 
 impl AgentApp {
-    /// A window close is a hard local stop: release the helper's grabs before
-    /// the process exits. Use a blocking Unix socket round trip so the daemon
-    /// has actually acknowledged the suspend, not merely queued an action.
-    fn suspend_now(&self) {
-        use std::io::{Read, Write};
-        let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&self.socket) else {
-            return;
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-        if stream.write_all(b"{\"cmd\":\"suspend\"}\n").is_err() {
-            return;
-        }
-        let mut reply = [0u8; 1024];
-        let _ = stream.read(&mut reply);
-    }
-
     fn shutdown_now(socket: std::path::PathBuf) {
         use std::io::{Read, Write};
         let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&socket) else {
@@ -42,12 +25,12 @@ impl AgentApp {
     }
 
     pub(crate) fn close_dialog(&mut self, ctx: &egui::Context) {
-        let tray = !self.native_wayland
-            && self
-                .model
-                .lock()
-                .map(|model| model.tray_available)
-                .unwrap_or(false);
+        let tray_available = self
+            .model
+            .lock()
+            .map(|model| model.tray_available)
+            .unwrap_or(false);
+        let can_hide = tray_available && !self.native_wayland;
         let mut choice = None;
         let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
         egui::Modal::new(egui::Id::new("close-limina-modal"))
@@ -61,13 +44,28 @@ impl AgentApp {
                 ui.set_width(360.0);
                 ui.label(display(t(Key::DialogCloseTitle), 24.0));
                 ui.add_space(6.0);
-                ui.label(muted(t(Key::DialogQuitDetail), 12.0));
+                ui.label(muted(
+                    t(if tray_available {
+                        Key::DialogQuitDetail
+                    } else {
+                        Key::DialogQuitDetailNoTray
+                    }),
+                    12.0,
+                ));
+                if can_hide {
+                    ui.add_space(4.0);
+                    ui.label(muted(t(Key::DialogTrayDetail), 11.0));
+                } else if tray_available {
+                    ui.add_space(4.0);
+                    ui.label(muted(t(Key::DialogWaylandDetail), 11.0));
+                }
                 ui.add_space(16.0);
                 ui.vertical(|ui| {
                     if AgentApp::primary_button(ui, t(Key::DialogQuit), 360.0).clicked() {
                         choice = Some(true);
                     }
-                    if tray && Self::secondary_button(ui, t(Key::DialogKeepInTray), 360.0).clicked()
+                    if can_hide
+                        && Self::secondary_button(ui, t(Key::DialogKeepInTray), 360.0).clicked()
                     {
                         choice = Some(false);
                     }
@@ -90,12 +88,124 @@ impl AgentApp {
                 });
             }
             Some(false) => {
-                self.suspend_now();
                 let _ = self.actions.send(Action::Hide);
                 self.close_prompt = false;
             }
             None => {}
         }
+    }
+}
+
+fn read_log_tail(path: &std::path::Path, max_bytes: u64, max_lines: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    let start = length.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut bytes = Vec::with_capacity((length - start) as usize);
+    file.read_to_end(&mut bytes).ok()?;
+    Some(log_tail(&String::from_utf8_lossy(&bytes), max_lines))
+}
+
+fn log_tail(text: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+pub(crate) fn diagnostics_dialog(
+    log_path: &std::path::Path,
+    diagnostics_error: &mut Option<String>,
+    ctx: &egui::Context,
+    model: &mut Model,
+) {
+    if !model.diagnostics_open {
+        return;
+    }
+    let status = &model.status;
+    let summary = format!(
+        "Limina {} | role={} | presence={} | capture={} effective={} | session={} | lease={} | lock_grant={} | network={}\nlog={}",
+        VERSION,
+        status.role,
+        status.presence,
+        status.capture,
+        status.capture_effective,
+        status.session,
+        status.lease.is_some(),
+        status.remote_lock_allowed,
+        status.active_network.as_deref().unwrap_or("none"),
+        log_path.display()
+    );
+    let tail = read_log_tail(log_path, 64 * 1024, 160)
+        .unwrap_or_else(|| t(Key::DiagnosticsNoLog).to_owned());
+    let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+    egui::Modal::new(egui::Id::new("limina-diagnostics-modal"))
+        .frame(
+            egui::Frame::new()
+                .fill(CANVAS)
+                .stroke(egui::Stroke::new(1.5_f32, INK))
+                .inner_margin(egui::Margin::same(20)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(display(t(Key::DiagnosticsTitle), 24.0));
+            ui.add_space(6.0);
+            ui.label(muted(t(Key::DiagnosticsDescription), 12.0));
+            ui.add_space(10.0);
+            ui.label(muted(&summary, 10.0));
+            ui.add_space(12.0);
+            ui.label(label(t(Key::DiagnosticsRecentLog)));
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(CANVAS)
+                .stroke(egui::Stroke::new(1.0_f32, INK))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&tail).monospace().size(10.0))
+                                    .wrap(),
+                            );
+                        });
+                });
+            if let Some(error) = diagnostics_error.as_ref() {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(error).size(10.0).color(ERROR));
+            }
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                if AgentApp::primary_button(ui, t(Key::DiagnosticsCopy), 150.0).clicked() {
+                    ctx.copy_text(format!("{summary}\n\n{tail}"));
+                    model.notice = Some(t(Key::DiagnosticsCopied).to_owned());
+                }
+                if AgentApp::secondary_button(ui, t(Key::DiagnosticsOpenLogs), 160.0).clicked() {
+                    *diagnostics_error = None;
+                    let directory = log_path
+                        .parent()
+                        .filter(|path| !path.as_os_str().is_empty())
+                        .unwrap_or_else(|| std::path::Path::new("."));
+                    if let Err(err) = std::process::Command::new("xdg-open")
+                        .arg(directory)
+                        .spawn()
+                    {
+                        *diagnostics_error = Some(i18n::format(
+                            Key::DiagnosticsOpenFailed,
+                            &[("error", &err.to_string())],
+                        ));
+                    }
+                }
+                if AgentApp::ghost_button(ui, t(Key::DiagnosticsClose)).clicked() {
+                    close = true;
+                }
+            });
+        });
+    if close {
+        model.diagnostics_open = false;
+        *diagnostics_error = None;
     }
 }
 
@@ -193,5 +303,21 @@ pub(crate) fn network_confirm_dialog(
         model.confirm = None;
     } else if cancel {
         model.confirm = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::log_tail;
+
+    #[test]
+    fn diagnostics_tail_is_bounded_and_keeps_the_newest_lines() {
+        let text = (0..200)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tail = log_tail(&text, 3);
+        assert_eq!(tail, "line 197\nline 198\nline 199");
+        assert_eq!(log_tail("only", 3), "only");
     }
 }

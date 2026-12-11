@@ -41,6 +41,23 @@ fn topology_neighbour(
         .map(|edge| edge.to)
 }
 
+pub(crate) fn topology_name(
+    topology: &limina_layout::Topology,
+    peer: limina_proto::PeerId,
+) -> String {
+    let raw = topology.node_name(peer).unwrap_or("node");
+    let name = if raw == "paired" || raw == "node" || raw.is_empty() {
+        t(Key::CommonUnnamedDevice)
+    } else {
+        i18n::display_device_name(raw)
+    };
+    let mut short: String = name.chars().take(24).collect();
+    if name.chars().count() > 24 {
+        short.push('…');
+    }
+    short
+}
+
 pub(crate) fn topology_label(
     topology: &limina_layout::Topology,
     peer: limina_proto::PeerId,
@@ -83,7 +100,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 ui.add_space(4.0);
                 ui.label(muted(t(Key::LayoutNoActiveNetworkDetail), 12.0));
                 ui.add_space(12.0);
-                if AgentApp::primary_button(ui, t(Key::CommonPairDevice), 170.0).clicked() {
+                if AgentApp::primary_button(ui, t(Key::CommonAddDevice), 150.0).clicked() {
                     let _ = actions.send(Action::Pair);
                 }
                 if AgentApp::secondary_button(ui, t(Key::CommonNewNetwork), 130.0).clicked() {
@@ -119,13 +136,15 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             return;
         }
     };
-    ui.horizontal_wrapped(|ui| {
+    AgentApp::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
         ui.label(label(t(Key::LayoutActiveNetwork)));
-        ui.label(semibold(i18n::display_network_name(&network.name), 13.0));
+        ui.add_space(3.0);
+        ui.label(display(i18n::display_network_name(&network.name), 18.0));
         let count = topology.nodes().len().to_string();
         ui.label(muted(
             i18n::format(Key::CommonMembers, &[("count", count.as_str())]),
-            11.0,
+            12.0,
         ));
         if AgentApp::secondary_button(ui, t(Key::CommonReconnect), 100.0).clicked() {
             let _ = actions.send(Action::Reconnect);
@@ -133,7 +152,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     });
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
-        if AgentApp::secondary_button(ui, t(Key::CommonPairDevice), 130.0).clicked() {
+        if AgentApp::secondary_button(ui, t(Key::CommonAddDevice), 130.0).clicked() {
             let _ = actions.send(Action::Pair);
         }
         if AgentApp::secondary_button(ui, t(Key::CommonNewNetwork), 116.0).clicked() {
@@ -175,6 +194,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             peer_hex(node.peer),
         )
     });
+    let mut copied_id: Option<String> = None;
     let mut edit: Option<(
         limina_proto::PeerId,
         limina_proto::Side,
@@ -212,8 +232,17 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                     } else {
                         i18n::display_device_name(&node.name)
                     };
-                    ui.label(semibold(name, 15.0));
-                    ui.label(muted(peer_short(Some(&peer_hex(node.peer))), 10.0));
+                    ui.label(semibold(name, 16.0));
+                    let full_id = peer_hex(node.peer);
+                    let id = ui
+                        .add(
+                            egui::Label::new(muted(peer_short(Some(&full_id)), 12.0))
+                                .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text(format!("{} · {}", full_id, t(Key::CommonCopyId)));
+                    if id.clicked() {
+                        copied_id = Some(full_id);
+                    }
                     if is_local {
                         ui.label(label(t(Key::CommonThisNode)));
                     }
@@ -223,7 +252,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                         t(Key::CommonOffline)
                     };
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(muted(status, 10.0));
+                        ui.label(muted(status, 12.0));
                     });
                 });
                 ui.add_space(6.0);
@@ -279,6 +308,11 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                     });
             });
         ui.add_space(8.0);
+    }
+
+    if let Some(id) = copied_id {
+        ui.ctx().copy_text(id);
+        model.notice = Some(t(Key::CommonCopied).to_owned());
     }
 
     if let Some((from, side, target)) = edit {

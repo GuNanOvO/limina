@@ -8,8 +8,8 @@ use super::super::AgentApp;
 use super::super::theme::*;
 
 fn focus_title(model: &Model) -> Key {
-    if !model.status.enabled {
-        Key::StatusTitleStopped
+    if model.status.capture != "on" {
+        Key::StatusTitleCaptureOff
     } else if model.status.peer.is_some() {
         Key::StatusTitleRemote
     } else {
@@ -18,13 +18,86 @@ fn focus_title(model: &Model) -> Key {
 }
 
 fn focus_detail(model: &Model) -> Key {
-    if !model.status.enabled {
-        Key::StatusDetailStopped
+    if model.status.capture != "on" {
+        Key::StatusDetailCaptureOff
     } else if model.status.peer.is_some() {
         Key::StatusDetailRemote
     } else {
         Key::StatusDetailThisScreen
     }
+}
+
+fn participation_label(value: &str) -> &'static str {
+    match value {
+        "active" => t(Key::StatusParticipatingActive),
+        "away" => t(Key::StatusParticipatingAway),
+        "left" => t(Key::StatusParticipatingLeft),
+        "closed" => t(Key::StatusParticipatingClosed),
+        _ => t(Key::CommonNotReported),
+    }
+}
+
+fn capture_label(value: &str) -> &'static str {
+    if value == "on" {
+        t(Key::StatusCaptureOn)
+    } else {
+        t(Key::StatusCaptureOff)
+    }
+}
+
+fn effective_label(value: bool) -> &'static str {
+    if value {
+        t(Key::StatusEffectiveOn)
+    } else {
+        t(Key::StatusEffectiveOff)
+    }
+}
+
+fn session_label(value: &str) -> &'static str {
+    match value {
+        "allowed" => t(Key::StatusSessionAllowed),
+        "locked" => t(Key::StatusSessionLocked),
+        "inactive" => t(Key::StatusSessionInactive),
+        _ => t(Key::StatusSessionUnknown),
+    }
+}
+
+fn lease_label(lease: Option<&limina_ipc::LeaseView>) -> String {
+    let Some(lease) = lease else {
+        return t(Key::StatusLeaseNone).to_owned();
+    };
+    i18n::format(
+        Key::StatusLeaseValue,
+        &[
+            ("source", &peer_short(Some(&lease.source))),
+            ("target", &peer_short(Some(&lease.target))),
+            ("seconds", &(lease.remaining_ms / 1000).to_string()),
+        ],
+    )
+}
+
+fn lock_grant_label(status: &limina_ipc::Status) -> String {
+    let base = if status.remote_lock_allowed {
+        t(Key::StatusGrantAllowed)
+    } else {
+        t(Key::StatusGrantDenied)
+    };
+    let grace = match status.unlock_grace.as_str() {
+        "grace" => i18n::format(
+            Key::StatusGraceActive,
+            &[(
+                "seconds",
+                &status
+                    .unlock_grace_expires_in_ms
+                    .unwrap_or(0)
+                    .div_ceil(1000)
+                    .to_string(),
+            )],
+        ),
+        "expired" => t(Key::StatusGraceExpired).to_owned(),
+        _ => t(Key::StatusGraceNone).to_owned(),
+    };
+    format!("{base} · {grace}")
 }
 
 impl AgentApp {
@@ -95,7 +168,9 @@ impl AgentApp {
             &remote_label,
         );
 
-        let caption = if remote_focus {
+        let caption = if model.status.capture != "on" {
+            Key::StatusInputNotForwarded
+        } else if remote_focus {
             Key::StatusInputRouted
         } else {
             Key::StatusInputLocal
@@ -197,11 +272,22 @@ impl AgentApp {
                         ui.label(egui::RichText::new(error).size(11.0).color(ERROR));
                     }
                 });
+            ui.add_space(10.0);
+            if Self::secondary_button(ui, t(Key::StatusDiagnostics), 140.0).clicked() {
+                model.diagnostics_open = true;
+            }
             return;
         }
 
         ui.add_space(20.0);
-        ui.label(display(t(focus_title(model)), 29.0));
+        ui.horizontal(|ui| {
+            ui.label(display(t(focus_title(model)), 29.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if Self::secondary_button(ui, t(Key::StatusDiagnostics), 96.0).clicked() {
+                    model.diagnostics_open = true;
+                }
+            });
+        });
         ui.add_space(6.0);
         ui.label(muted(t(focus_detail(model)), 13.0));
         ui.add_space(12.0);
@@ -212,30 +298,9 @@ impl AgentApp {
             ui.set_width(ui.available_width());
             Self::status_row(
                 ui,
-                t(Key::StatusCapture),
-                t(if model.status.enabled {
-                    Key::StatusActive
-                } else {
-                    Key::StatusSuspended
-                }),
-                !model.status.enabled,
-            );
-            Self::status_row(
-                ui,
-                t(Key::StatusLink),
-                t(if model.status.connected {
-                    Key::StatusConnected
-                } else {
-                    Key::StatusNotConnected
-                }),
-                model.status.connected,
-            );
-            let count = model.status.peers.len().to_string();
-            Self::status_row(
-                ui,
-                t(Key::StatusMachines),
-                &i18n::format(Key::CommonPaired, &[("count", count.as_str())]),
-                false,
+                t(Key::StatusParticipation),
+                participation_label(&model.status.presence),
+                model.status.presence == "active",
             );
             let network_name = model
                 .status
@@ -250,33 +315,57 @@ impl AgentApp {
                 })
                 .map(|network| i18n::display_network_name(&network.name).to_owned())
                 .unwrap_or_else(|| t(Key::CommonNone).to_owned());
-            Self::status_row(ui, t(Key::StatusNetwork), &network_name, false);
-            let peer = model
-                .status
-                .peer
-                .as_deref()
-                .or_else(|| model.status.peers.first().map(|peer| peer.peer_id.as_str()));
-            Self::status_row(ui, t(Key::StatusPeer), &peer_short(peer), false);
-            let lock = if model.status.lock.is_empty() || model.status.lock == "Unknown" {
-                t(Key::CommonNotReported)
-            } else {
-                model.status.lock.as_str()
-            };
-            Self::status_row(ui, t(Key::StatusLock), lock, false);
+            Self::status_row(
+                ui,
+                t(Key::StatusNetwork),
+                &network_name,
+                model.status.active_network.is_some(),
+            );
+            Self::status_row(
+                ui,
+                t(Key::StatusCaptureIntent),
+                capture_label(&model.status.capture),
+                model.status.capture == "on",
+            );
+            Self::status_row(
+                ui,
+                t(Key::StatusCaptureEffective),
+                effective_label(model.status.capture_effective),
+                model.status.capture_effective,
+            );
+            Self::status_row(
+                ui,
+                t(Key::StatusLease),
+                &lease_label(model.status.lease.as_ref()),
+                model.status.lease.is_some(),
+            );
+            Self::status_row(
+                ui,
+                t(Key::StatusLockGrant),
+                &lock_grant_label(&model.status),
+                model.status.remote_lock_allowed,
+            );
+            Self::status_row(
+                ui,
+                t(Key::StatusSession),
+                session_label(&model.status.session),
+                model.status.session == "allowed",
+            );
+            let count = model.status.peers.len().to_string();
+            Self::status_row(
+                ui,
+                t(Key::StatusMachines),
+                &i18n::format(Key::CommonPaired, &[("count", count.as_str())]),
+                false,
+            );
         });
-
         ui.add_space(14.0);
         let primary_width = ui.available_width();
-        if model.status.active_network.is_none() {
-            if Self::primary_button(ui, t(Key::CommonPairDevice), primary_width).clicked() {
-                let _ = actions.send(Action::Pair);
-            }
-        } else if !model.status.enabled {
-            if Self::primary_button(ui, t(Key::StatusResumeCapture), primary_width).clicked() {
-                let _ = actions.send(Action::Resume);
-            }
-        } else if Self::primary_button(ui, t(Key::CommonPairDevice), primary_width).clicked() {
-            let _ = actions.send(Action::Pair);
+        if model.status.active_network.is_some()
+            && model.status.capture != "on"
+            && Self::primary_button(ui, t(Key::StatusResumeCapture), primary_width).clicked()
+        {
+            let _ = actions.send(Action::Resume);
         }
         ui.add_space(6.0);
         let active_network = model
@@ -297,15 +386,24 @@ impl AgentApp {
                 )
             });
         ui.horizontal_wrapped(|ui| {
-            if model.status.enabled {
-                if Self::secondary_button(ui, t(Key::StatusPause), 92.0).clicked() {
-                    let _ = actions.send(Action::Suspend);
+            if model.status.capture == "on"
+                && Self::secondary_button(ui, t(Key::StatusPause), 104.0).clicked()
+            {
+                let _ = actions.send(Action::Suspend);
+            }
+            if let Some((id, name)) = active_network.clone() {
+                if model.status.presence == "away" {
+                    if Self::secondary_button(ui, t(Key::StatusResumeNetwork), 124.0).clicked() {
+                        let _ = actions.send(Action::ResumeNetwork);
+                    }
+                } else if model.status.presence == "active"
+                    && Self::secondary_button(ui, t(Key::StatusAway), 118.0).clicked()
+                {
+                    let _ = actions.send(Action::Away);
                 }
                 if Self::secondary_button(ui, t(Key::CommonReconnect), 112.0).clicked() {
                     let _ = actions.send(Action::Reconnect);
                 }
-            }
-            if let Some((id, name)) = active_network.clone() {
                 if Self::secondary_button(ui, t(Key::CommonLeaveNetwork), 130.0).clicked() {
                     model.confirm = Some(crate::model::ConfirmKind::LeaveNetwork { id, name });
                 }
@@ -321,13 +419,6 @@ impl AgentApp {
                             .unwrap_or_default(),
                     });
                 }
-            }
-            if Self::secondary_button(ui, t(Key::StatusLayout), 92.0).clicked() {
-                let _ = actions.send(Action::ShowLayout);
-            }
-            if Self::ghost_button(ui, t(Key::CommonClose)).clicked() {
-                let _ = actions.send(Action::Suspend);
-                let _ = actions.send(Action::Hide);
             }
         });
 
@@ -353,13 +444,13 @@ impl AgentApp {
         }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            ui.label(label(t(if model.status.enabled {
+            ui.label(label(t(if model.status.capture == "on" {
                 Key::StatusEmergencyFocus
             } else {
                 Key::StatusCapturePausedLabel
             })));
             ui.label(
-                egui::RichText::new(t(if model.status.enabled {
+                egui::RichText::new(t(if model.status.capture == "on" {
                     Key::StatusHotkey
                 } else {
                     Key::StatusInputNotForwarded
@@ -381,5 +472,22 @@ impl AgentApp {
             ui.add_space(10.0);
             ui.label(muted(notice, 11.0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_title_tracks_capture_and_remote_focus() {
+        let mut model = Model::default();
+        assert_eq!(focus_title(&model), Key::StatusTitleCaptureOff);
+        model.status.capture = "on".to_owned();
+        assert_eq!(focus_title(&model), Key::StatusTitleThisScreen);
+        model.status.peer = Some("02020202020202020202020202020202".to_owned());
+        assert_eq!(focus_title(&model), Key::StatusTitleRemote);
+        model.status.capture = "off".to_owned();
+        assert_eq!(focus_title(&model), Key::StatusTitleCaptureOff);
     }
 }

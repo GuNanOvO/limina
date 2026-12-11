@@ -93,13 +93,16 @@ deployment; the repository never hardcodes an owner or domain.
 All machines use the same configuration. Install, run `sudo limina-setup` once,
 then open the tray:
 
-- **Pair device**: any member of the active network can show a code; the joining
+- **Add device**: any member of the active network can show a code; the joining
   device enters the address and code and is admitted to the whole network.
-- **Layout**: each machine is a card with Left/Right/Top/Bottom neighbours. The
-  graph is network-wide and synchronized; a node can edit any member's sides.
+- **Network & devices**: each machine is a card with Left/Right/Top/Bottom
+  neighbours. The graph is network-wide and synchronized; a node can edit any
+  member's sides.
 - **Networks**: a node can keep multiple networks, but only one is active.
-  *Pause* stops local capture. *Leave network* removes this node's membership.
-  *Close network* dissolves it for every connected member (a tombstone prevents
+  *Pause capture* stops local capture. *Away from network* suspends this node's
+  participation without dropping membership. *Leave network* removes this node's
+  membership.
+  *Dissolve network* removes it for every connected member (a tombstone prevents
   an old invitation from resurrecting it).
 - Capture is opt-in per session; there is no per-boot Enable step.
 
@@ -152,11 +155,13 @@ starts the services.
 Set `LIMINA_TARGET_UID` to each desktop user's UID; every node uses
 `--listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382 --discovery`.
 
-Closing the Limina window asks whether to keep it in the tray or quit. Keeping
-it in the tray sends `Suspend` and leaves the services running; quitting sends
-`Shutdown`, stops the system daemon/helper, and stops the user bridge. A
-signal from a logout or user-unit restart only sends `Suspend`, so the system
-services survive the session. On a single-keyboard setup,
+Closing the Limina window asks whether to hide it in the tray or quit when a
+tray can hide the window. Hiding only hides the window; capture and networking
+continue. Native Wayland and tray-less sessions offer quit or cancel instead,
+because the toplevel cannot be hidden there. Quitting stops capture, sends
+`Shutdown`, stops the system daemon/helper, and stops the user bridge. A signal
+from a logout or user-unit restart only sends `Suspend`, so the system services
+survive the session. On a single-keyboard setup,
 `Ctrl+Alt+Shift+F12` is consumed locally even when this node is not the focus
 owner and reclaims focus with an explicit takeover.
 

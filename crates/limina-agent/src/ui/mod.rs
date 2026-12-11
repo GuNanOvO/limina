@@ -21,19 +21,23 @@ pub struct AgentApp {
     actions: UnboundedSender<Action>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
     socket: std::path::PathBuf,
+    log_path: std::path::PathBuf,
     settings: Settings,
     close_prompt: bool,
+    diagnostics_error: Option<String>,
     quitting: bool,
     was_visible: bool,
     native_wayland: bool,
 }
 
 impl AgentApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         model: Arc<Mutex<Model>>,
         actions: UnboundedSender<Action>,
         repaint: Arc<Mutex<Option<egui::Context>>>,
         socket: std::path::PathBuf,
+        log_path: std::path::PathBuf,
         settings: Settings,
         initially_visible: bool,
         native_wayland: bool,
@@ -43,8 +47,10 @@ impl AgentApp {
             actions,
             repaint,
             socket,
+            log_path,
             settings,
             close_prompt: false,
+            diagnostics_error: None,
             quitting: false,
             was_visible: initially_visible,
             native_wayland,
@@ -62,6 +68,10 @@ impl eframe::App for AgentApp {
         };
         if ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_prompt = true;
+        }
+        if model.close_request {
+            model.close_request = false;
             self.close_prompt = true;
         }
         if model.visible != self.was_visible {
@@ -118,6 +128,7 @@ impl eframe::App for AgentApp {
                     });
             });
         modals::network_confirm_dialog(ctx, &mut model, &self.actions);
+        modals::diagnostics_dialog(&self.log_path, &mut self.diagnostics_error, ctx, &mut model);
         if self.quitting {
             egui::Modal::new(egui::Id::new("quitting-modal"))
                 .frame(
@@ -147,5 +158,64 @@ impl eframe::App for AgentApp {
             // with real input events.
             ctx.request_repaint_after(Duration::from_millis(900));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use limina_ipc::LeaseView;
+
+    fn run_view(ctx: &egui::Context, draw: impl FnOnce(&mut egui::Ui)) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(540.0, 560.0),
+            )),
+            ..Default::default()
+        };
+        let mut draw = Some(draw);
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if let Some(draw) = draw.take() {
+                        draw(ui);
+                    }
+                });
+            });
+        });
+    }
+
+    #[test]
+    fn narrow_scaled_status_and_settings_render() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        ctx.set_pixels_per_point(1.5);
+        let (actions, _rx) = tokio::sync::mpsc::unbounded_channel::<Action>();
+        let mut model = Model::default();
+        model.status.role = "local".to_owned();
+        model.status.enabled = true;
+        model.status.connected = true;
+        model.status.presence = "active".to_owned();
+        model.status.capture = "on".to_owned();
+        model.status.capture_effective = true;
+        model.status.session = "allowed".to_owned();
+        model.status.remote_lock_allowed = true;
+        model.status.unlock_grace = "grace".to_owned();
+        model.status.unlock_grace_expires_in_ms = Some(30_000);
+        model.status.lease = Some(LeaseView {
+            target: "02020202020202020202020202020202".to_owned(),
+            source: "01010101010101010101010101010101".to_owned(),
+            epoch: 3,
+            remaining_ms: 4_000,
+            policy: "local_priority".to_owned(),
+        });
+        run_view(&ctx, |ui| {
+            AgentApp::status_view(ui, &mut model, &actions);
+        });
+        let mut settings = Settings::default();
+        run_view(&ctx, |ui| {
+            AgentApp::settings_view(ui, &mut model, &mut settings, &actions);
+        });
     }
 }
