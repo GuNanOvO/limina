@@ -186,6 +186,9 @@ pub struct SettingsPatch {
     /// locked session. Local-only and off by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_unlock: Option<bool>,
+    /// Bounded continuation after remote unlock, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_unlock_grace_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict_cooldown_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -800,13 +803,14 @@ mod tests {
                 pointer_scale_milli: Some(1250),
                 focus_lock: Some(true),
                 remote_unlock: Some(true),
+                remote_unlock_grace_ms: Some(60_000),
                 conflict_cooldown_ms: Some(1500),
                 conflict_pointer_preempts: Some(false),
             },
         };
         round_trip_json(
             &command,
-            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"pointer_scale_milli":1250,"focus_lock":true,"remote_unlock":true,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false}}"#,
+            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"pointer_scale_milli":1250,"focus_lock":true,"remote_unlock":true,"remote_unlock_grace_ms":60000,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false}}"#,
         );
         let minimal: Command = serde_json::from_str(r#"{"cmd":"update_settings","patch":{}}"#)
             .expect("empty settings patch");

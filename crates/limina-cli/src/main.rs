@@ -92,9 +92,9 @@ enum CommandLine {
         #[command(subcommand)]
         action: BlockCommand,
     },
-    /// Lock focus to this machine until `limina unlock`.
+    /// Block this machine from edge handoff until `limina unlock`.
     Lock,
-    /// Release focus lock.
+    /// Allow edge handoff again.
     Unlock,
     /// Print a redacted local diagnostics report.
     Diag {
@@ -540,7 +540,7 @@ fn diag_command(socket: Option<&Path>, json: bool) -> ExitCode {
             println!("mode:               {}", diag_mode(status));
             println!("enabled:            {}", status.enabled);
             println!("features:           {}", diag_features(status).join(", "));
-            println!("focus lock:         {}", status.focus_lock);
+            println!("edge handoff blocked: {}", status.focus_lock);
             println!("blocked shortcuts:  {}", status.blocked_shortcuts.len());
             println!(
                 "pointer scale:      {:.3}",
@@ -578,7 +578,7 @@ fn diag_features(status: &Status) -> Vec<&'static str> {
         features.push("pointer-scale");
     }
     if status.focus_lock {
-        features.push("focus-lock");
+        features.push("edge-handoff-blocked");
     }
     features
 }
@@ -607,7 +607,7 @@ fn diag_report(
             "enabled": status.enabled,
             "connected": status.connected,
             "features": diag_features(status),
-            "focus_lock": status.focus_lock,
+            "edge_handoff_blocked": status.focus_lock,
             "blocked_shortcuts": status.blocked_shortcuts.len(),
             "corner_deadzone_px": status.corner_deadzone_px,
             "edge_dwell_ms": status.edge_dwell_ms,
@@ -2414,6 +2414,16 @@ mod tests {
         assert!(matches!(away.command, CommandLine::Away));
         let resume = Cli::try_parse_from(["limina", "resume-network"]).expect("resume-network");
         assert!(matches!(resume.command, CommandLine::ResumeNetwork));
+    }
+
+    #[test]
+    fn focus_lock_help_mentions_edge_handoff_not_strong_lock() {
+        use clap::CommandFactory;
+        let mut command = Cli::command();
+        let help = command.render_help().to_string();
+        assert!(help.contains("Block this machine from edge handoff"));
+        assert!(help.contains("Allow edge handoff again"));
+        assert!(!help.contains("Lock focus to this machine"));
     }
 
     #[test]

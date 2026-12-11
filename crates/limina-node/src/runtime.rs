@@ -20,7 +20,7 @@ use limina_node::focus::{
 use limina_node::hex;
 use limina_node::input_state::{
     CaptureIntent, InputOrigin, LeasePolicy, NetworkPresence, PlatformSession, RejectReason,
-    TargetLeaseState,
+    TargetLeaseState, UnlockContinuity,
 };
 use limina_node::network::NetworkState;
 use limina_proto::Role;
@@ -1261,6 +1261,8 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         away_network: None,
         capture_intent: CaptureIntent::Off,
         platform_session: PlatformSession::Unknown,
+        unlock_continuity: UnlockContinuity::Normal,
+        remote_unlock_source: None,
         input_lease: TargetLeaseState::new(LeasePolicy::LocalPriority),
         last_input_reject: None,
         local_capture: false,
@@ -1333,6 +1335,9 @@ fn apply_settings_patch(
     if let Some(remote_unlock) = patch.remote_unlock {
         settings.remote_unlock = remote_unlock;
     }
+    if let Some(grace_ms) = patch.remote_unlock_grace_ms {
+        settings.remote_unlock_grace_ms = grace_ms;
+    }
     if let Some(cooldown) = patch.conflict_cooldown_ms {
         settings.conflict_cooldown_ms = cooldown;
     }
@@ -1388,6 +1393,8 @@ struct Runtime {
     away_network: Option<String>,
     capture_intent: CaptureIntent,
     platform_session: PlatformSession,
+    unlock_continuity: UnlockContinuity,
+    remote_unlock_source: Option<PeerId>,
     input_lease: TargetLeaseState,
     last_input_reject: Option<(PeerId, u32, String)>,
     local_capture: bool,
@@ -1453,29 +1460,45 @@ impl Runtime {
             && self.platform_session == PlatformSession::Allowed
     }
 
-    fn inbound_allowed(&self) -> bool {
-        limina_node::input_state::inbound_allowed(
+    fn inbound_allowed_for(&self, source: PeerId) -> bool {
+        limina_node::input_state::inbound_allowed_with_continuity(
             self.network_presence,
             self.platform_session,
             self.remote_lock_allowed,
+            self.unlock_continuity,
+            source,
+            Self::now_ms(),
         )
+        .is_ok()
     }
 
-    fn inbound_reject_reason(&self) -> RejectReason {
-        if self.network_presence != NetworkPresence::Active {
-            return match self.network_presence {
-                NetworkPresence::Away => RejectReason::Away,
-                NetworkPresence::Left | NetworkPresence::Closed => RejectReason::Unreachable,
-                NetworkPresence::Active => unreachable!(),
-            };
+    fn inbound_reject_reason_for(&self, source: PeerId) -> RejectReason {
+        limina_node::input_state::inbound_allowed_with_continuity(
+            self.network_presence,
+            self.platform_session,
+            self.remote_lock_allowed,
+            self.unlock_continuity,
+            source,
+            Self::now_ms(),
+        )
+        .err()
+        .unwrap_or(RejectReason::NotTarget)
+    }
+
+    fn note_remote_unlock_source(&mut self, source: PeerId) {
+        if self.platform_session == PlatformSession::Locked && self.remote_lock_allowed {
+            self.remote_unlock_source = Some(source);
         }
-        match self.platform_session {
-            PlatformSession::Locked => RejectReason::Locked,
-            PlatformSession::Inactive | PlatformSession::Unknown => {
-                RejectReason::SessionUnavailable
-            }
-            PlatformSession::Allowed => RejectReason::NotTarget,
-        }
+    }
+
+    fn recover_unlock_continuity_from_physical_input(&mut self) {
+        self.unlock_continuity.recover_from_physical_input();
+        self.remote_unlock_source = None;
+    }
+
+    fn recover_unlock_continuity_from_explicit_command(&mut self) {
+        self.unlock_continuity.recover_from_explicit_command();
+        self.remote_unlock_source = None;
     }
 
     fn capture_desired(&self) -> bool {
@@ -1659,8 +1682,8 @@ impl Runtime {
         }
         let reason = if self.focus != self.local {
             Some(RejectReason::NotTarget)
-        } else if !self.inbound_allowed() {
-            Some(self.inbound_reject_reason())
+        } else if !self.inbound_allowed_for(peer) {
+            Some(self.inbound_reject_reason_for(peer))
         } else {
             None
         };
@@ -1695,6 +1718,7 @@ impl Runtime {
                 .await;
             return;
         }
+        self.note_remote_unlock_source(peer);
         self.focus = self.local;
         self.generation = epoch;
         self.last_input_reject = None;
@@ -1924,7 +1948,43 @@ impl Runtime {
         Ok(())
     }
 
+    async fn expire_unlock_grace(&mut self) {
+        let source = match self.unlock_continuity {
+            UnlockContinuity::Grace { source, .. } => Some(source),
+            _ => None,
+        };
+        if !self.unlock_continuity.expire_if_due(Self::now_ms()) {
+            return;
+        }
+        let lease = self.input_lease.lease();
+        if let Some(lease) = lease {
+            self.input_lease.clear();
+            self.reject_input(
+                lease.source,
+                lease.epoch as u32,
+                0,
+                RejectReason::UnlockGraceExpired,
+            )
+            .await;
+        } else if let Some(source) = source {
+            self.reject_input(
+                source,
+                self.generation as u32,
+                0,
+                RejectReason::UnlockGraceExpired,
+            )
+            .await;
+        }
+        self.shortcut_filter.reset();
+        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+        self.deferred_pointer.clear();
+        self.warp_pending = false;
+        self.remote_unlock_source = None;
+        tracing::info!("remote unlock grace expired; local recovery required");
+    }
+
     async fn on_focus_tick(&mut self) {
+        self.expire_unlock_grace().await;
         self.early_pointer
             .retain(|(_, at, _)| at.elapsed() < Duration::from_millis(100));
         // A silent Right Shift hold produces no further input frames, so the
@@ -2066,6 +2126,7 @@ impl Runtime {
     }
 
     async fn on_local_activity(&mut self, key: bool) {
+        self.recover_unlock_continuity_from_physical_input();
         if !key && !self.conflict_pointer_preempts {
             return;
         }
@@ -2202,6 +2263,9 @@ impl Runtime {
         if let Ok(mut status) = self.shared_status.lock() {
             status.remote_unlock = settings.remote_unlock;
         }
+        if !settings.remote_unlock {
+            self.recover_unlock_continuity_from_explicit_command();
+        }
         if !self.remote_lock_allowed && self.logind_lockdown {
             // Turning the opt-in off while locked must not leave synthetic
             // keys held on the lock screen.
@@ -2283,7 +2347,7 @@ impl Runtime {
         if self.settings.focus_lock {
             let _ = reply.send(Reply::coded(
                 ReplyCode::FocusLocked,
-                "focus lock is enabled",
+                "this machine is blocked from edge handoff",
             ));
             return;
         }
@@ -3089,6 +3153,8 @@ impl Runtime {
                 status.lock = label.to_owned();
             }
         }
+        let previous_session = self.platform_session;
+        let was_lockdown = self.logind_lockdown;
         let previous_remote_lock_allowed = self.remote_lock_allowed;
         self.remote_lock_allowed =
             remote_lock_input_allowed(&state, self.target_uid, self.settings.remote_unlock);
@@ -3107,6 +3173,33 @@ impl Runtime {
         };
         match policy {
             LogindPolicy::Allow => {
+                if previous_session == PlatformSession::Locked || was_lockdown {
+                    let source = self
+                        .remote_unlock_source
+                        .take()
+                        .filter(|_| self.settings.remote_unlock);
+                    if let Some(source) = source {
+                        let now = Self::now_ms();
+                        self.unlock_continuity.on_unlock(
+                            Some(source),
+                            now,
+                            self.settings.remote_unlock_grace_ms,
+                        );
+                        match self.unlock_continuity {
+                            UnlockContinuity::Grace { expires_at_ms, .. } => tracing::info!(
+                                source = hex(&source.0),
+                                grace_ms = self.settings.remote_unlock_grace_ms,
+                                expires_at_ms,
+                                "remote unlock ended; starting bounded input grace"
+                            ),
+                            UnlockContinuity::Expired => tracing::info!(
+                                source = hex(&source.0),
+                                "remote unlock ended; no grace configured, local recovery required"
+                            ),
+                            UnlockContinuity::Normal => {}
+                        }
+                    }
+                }
                 if self.logind_lockdown && logind_confirms_unlock(&state, self.target_uid) {
                     tracing::info!(
                         "logind session is available again; capture remains suspended until resumed"
@@ -3115,24 +3208,35 @@ impl Runtime {
                 }
             }
             LogindPolicy::Locked => {
+                if previous_session != PlatformSession::Locked {
+                    self.unlock_continuity.on_lock();
+                    self.remote_unlock_source = None;
+                }
                 if !self.logind_lockdown {
                     tracing::info!("logind session locked; releasing capture");
                 }
                 self.fail_closed_for_logind().await;
             }
             LogindPolicy::Inactive => {
+                self.unlock_continuity.on_lock();
+                self.remote_unlock_source = None;
                 if !self.logind_lockdown {
                     tracing::info!("logind session inactive; releasing capture");
                 }
                 self.fail_closed_for_logind().await;
             }
             LogindPolicy::Unknown => {
+                // Keep a locked-to-unlocked source across a transient unknown
+                // snapshot so the bounded grace can begin once logind
+                // confirms the target session.
                 if !self.logind_lockdown {
                     tracing::warn!("logind session state unknown; releasing capture");
                 }
                 self.fail_closed_for_logind().await;
             }
             LogindPolicy::UserMismatch { uid } => {
+                self.unlock_continuity.on_lock();
+                self.remote_unlock_source = None;
                 if !self.logind_lockdown {
                     tracing::info!(
                         active_uid = uid,
@@ -3275,6 +3379,7 @@ impl Runtime {
             ));
             return;
         }
+        self.recover_unlock_continuity_from_explicit_command();
         self.sleep_latch.forget();
         self.capture_intent = CaptureIntent::On;
         self.focus_hotkey = FocusHotkey::default();
@@ -3322,6 +3427,7 @@ impl Runtime {
             ));
             return;
         }
+        self.recover_unlock_continuity_from_explicit_command();
         self.focus = self.local;
         self.entry_edge = None;
         self.generation = takeover_generation(self.generation);
@@ -3528,8 +3634,8 @@ impl Runtime {
                 .await;
             return;
         }
-        if !self.inbound_allowed() {
-            let reason = self.inbound_reject_reason();
+        if !self.inbound_allowed_for(peer) {
+            let reason = self.inbound_reject_reason_for(peer);
             self.reject_input(peer, epoch, pointer_seq as u32, reason)
                 .await;
             return;
@@ -3575,6 +3681,7 @@ impl Runtime {
                 .await;
             return;
         }
+        self.note_remote_unlock_source(peer);
         self.last_input_reject = None;
         self.mesh
             .send(
@@ -3867,8 +3974,8 @@ impl Runtime {
                 .await;
             return;
         }
-        if !self.inbound_allowed() {
-            let reason = self.inbound_reject_reason();
+        if !self.inbound_allowed_for(source) {
+            let reason = self.inbound_reject_reason_for(source);
             self.reject_input(peer, epoch, input_seq, reason).await;
             return;
         }
@@ -3894,6 +4001,7 @@ impl Runtime {
             self.reject_input(peer, epoch, input_seq, reason).await;
             return;
         }
+        self.note_remote_unlock_source(source);
         self.last_input_reject = None;
         self.mesh
             .send(
@@ -4071,7 +4179,7 @@ impl Runtime {
                 // first crossing after a manual takeover).
                 // Warp on every edge-side handoff, not only
                 // when the local focus bit changed.
-                if let Some(side) = side.as_deref().filter(|_| self.inbound_allowed()) {
+                if let Some(side) = side.as_deref().filter(|_| self.inbound_allowed_for(peer)) {
                     // A warp leaves the target cursor
                     // on the outer pixel. KWin can
                     // emit one delayed entry edge after
@@ -4153,7 +4261,7 @@ impl Runtime {
             // Replay pointer packets that arrived
             // before the TCP Focus message established
             // this epoch.
-            if self.focus == self.local && self.inbound_allowed() {
+            if self.focus == self.local && self.inbound_allowed_for(peer) {
                 let expected = self.generation as u32;
                 let mut early = Vec::new();
                 let mut remaining = Vec::new();
@@ -4975,6 +5083,7 @@ mod local_settings_tests {
             pointer_scale_milli: Some(1500),
             focus_lock: Some(true),
             remote_unlock: Some(true),
+            remote_unlock_grace_ms: Some(60_000),
             conflict_cooldown_ms: Some(2200),
             conflict_pointer_preempts: Some(true),
         };
@@ -4988,6 +5097,7 @@ mod local_settings_tests {
         assert!(settings.conflict_pointer_preempts);
         assert!(settings.focus_lock);
         assert!(settings.remote_unlock);
+        assert_eq!(settings.remote_unlock_grace_ms, 60_000);
         assert_eq!(rules.len(), 2);
 
         let invalid = SettingsPatch {

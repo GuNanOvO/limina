@@ -199,6 +199,10 @@ pub struct LocalSettings {
     /// Allow the current focus owner to inject input while this target user's
     /// session is locked. Local-only and off by default.
     pub remote_unlock: bool,
+    /// Bounded continuation for the current remote-unlock source after the
+    /// session becomes unlocked. Zero requires local recovery immediately.
+    #[serde(default = "default_remote_unlock_grace_ms")]
+    pub remote_unlock_grace_ms: u64,
     pub conflict_cooldown_ms: u64,
     pub conflict_pointer_preempts: bool,
 }
@@ -211,6 +215,10 @@ fn default_pointer_scale() -> f64 {
     1.0
 }
 
+fn default_remote_unlock_grace_ms() -> u64 {
+    60_000
+}
+
 impl Default for LocalSettings {
     fn default() -> Self {
         Self {
@@ -220,6 +228,7 @@ impl Default for LocalSettings {
             pointer_scale: default_pointer_scale(),
             focus_lock: false,
             remote_unlock: false,
+            remote_unlock_grace_ms: default_remote_unlock_grace_ms(),
             conflict_cooldown_ms: 1500,
             conflict_pointer_preempts: false,
         }
@@ -260,6 +269,11 @@ impl LocalSettings {
         if self.edge_dwell_ms > 5000 {
             return Err(ConfigError::InvalidSettings(
                 "edge_dwell_ms must be <= 5000".to_owned(),
+            ));
+        }
+        if self.remote_unlock_grace_ms > 300_000 {
+            return Err(ConfigError::InvalidSettings(
+                "remote_unlock_grace_ms must be <= 300000".to_owned(),
             ));
         }
         if self.conflict_cooldown_ms > 10_000 {
@@ -1258,8 +1272,18 @@ mod tests {
     fn local_settings_remote_unlock_defaults_off() {
         let defaults = LocalSettings::default();
         assert!(!defaults.remote_unlock);
+        assert_eq!(defaults.remote_unlock_grace_ms, 60_000);
         assert_eq!(defaults.conflict_cooldown_ms, 1500);
         assert!(!defaults.conflict_pointer_preempts);
+    }
+
+    #[test]
+    fn old_settings_without_grace_get_the_bounded_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "remote_unlock = true\n").expect("write");
+        let settings = LocalSettings::load(&path).expect("load");
+        assert_eq!(settings.remote_unlock_grace_ms, 60_000);
     }
 
     #[test]
@@ -1273,6 +1297,7 @@ mod tests {
             pointer_scale: 1.5,
             focus_lock: true,
             remote_unlock: true,
+            remote_unlock_grace_ms: 60_000,
             conflict_cooldown_ms: 1500,
             conflict_pointer_preempts: false,
         };
