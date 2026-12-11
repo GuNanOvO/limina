@@ -41,6 +41,7 @@ use crate::pairing::PairingService;
 pub(crate) const CONTROL_CHANNEL: usize = 64;
 pub(crate) const SESSION_PORT: u16 = 7381;
 const LEASE_TTL_MS: u64 = 300_000;
+const LEASE_ACK_TIMEOUT: Duration = Duration::from_millis(450);
 
 /// Lock/session state resolved from systemd-logind. `None` means the value
 /// could not be determined; unknown state is fail-closed until a confirmed
@@ -1272,6 +1273,8 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         pointer_scaler,
         events_tx: events_tx.clone(),
         pending_edge: None,
+        pending_lease: None,
+        last_input_applied: None,
         edge_token: 0,
     };
     runtime.run_loop().await
@@ -1390,6 +1393,8 @@ struct Runtime {
     pointer_scaler: PointerScaler,
     events_tx: mpsc::Sender<Event>,
     pending_edge: Option<PendingEdge>,
+    pending_lease: Option<PendingLease>,
+    last_input_applied: Option<(PeerId, u64, u32)>,
     edge_token: u64,
 }
 
@@ -1398,6 +1403,19 @@ struct PendingEdge {
     output: u16,
     side: Side,
     along: u16,
+    reply: oneshot::Sender<Reply>,
+}
+
+struct PendingLease {
+    target: PeerId,
+    epoch: u64,
+    side: Side,
+    along: u16,
+    to_output: u16,
+    global_x: i32,
+    global_y: i32,
+    aligned: bool,
+    deadline: Instant,
     reply: oneshot::Sender<Reply>,
 }
 
@@ -1491,6 +1509,255 @@ impl Runtime {
             .await;
     }
 
+    async fn cancel_pending_lease(&mut self, message: &str) {
+        if let Some(pending) = self.pending_lease.take() {
+            self.mesh
+                .send(
+                    pending.target,
+                    MeshMessage::LeaseRelease {
+                        target: hex(&pending.target.0),
+                        source: hex(&self.local.0),
+                        epoch: pending.epoch,
+                    },
+                )
+                .await;
+            let _ = pending
+                .reply
+                .send(Reply::coded(ReplyCode::CaptureSuspended, message));
+        }
+    }
+
+    async fn commit_pending_lease(&mut self, pending: PendingLease, elapsed: Duration) {
+        self.pending_edge = None;
+        self.warp_pending = false;
+        self.deferred_pointer.clear();
+        self.shortcut_filter.reset();
+        self.entry_edge = None;
+        self.focus = pending.target;
+        self.generation = pending.epoch;
+        self.input_lease.clear();
+        self.last_input_reject = None;
+        self.focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
+        let message = focus_message_with(
+            self.focus,
+            self.generation,
+            Some(pending.side),
+            pending.along,
+            pending.to_output,
+            pending.global_x,
+            pending.global_y,
+            pending.aligned,
+            false,
+        );
+        self.mesh.broadcast(message).await;
+        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+        let desired = self.capture_desired();
+        self.apply_capture(desired).await;
+        set_focus(
+            &self.shared_status,
+            self.focus,
+            self.generation,
+            self.local,
+            &self.focus_generation_path,
+        );
+        tracing::info!(
+            elapsed_us = elapsed.as_micros() as u64,
+            side = pending.side.as_str(),
+            "edge switch completed"
+        );
+        let _ = pending.reply.send(Reply::ok("focus moved", None));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn on_lease_claim(
+        &mut self,
+        peer: PeerId,
+        target: String,
+        source: String,
+        epoch: u64,
+        side: Option<String>,
+        along: u16,
+        to_output: u16,
+        global_x: i32,
+        global_y: i32,
+        aligned: bool,
+    ) {
+        let Some(target) = parse_peer(&target) else {
+            return;
+        };
+        let Some(source) = parse_peer(&source) else {
+            return;
+        };
+        if target != self.local || source != peer {
+            return;
+        }
+        let reason = if self.focus != self.local {
+            Some(RejectReason::NotTarget)
+        } else if !self.inbound_allowed() {
+            Some(self.inbound_reject_reason())
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.mesh
+                .send(
+                    peer,
+                    MeshMessage::LeaseReject {
+                        target: hex(&self.local.0),
+                        source: hex(&peer.0),
+                        epoch,
+                        reason: format!("{reason:?}"),
+                    },
+                )
+                .await;
+            return;
+        }
+        if let Err(reason) =
+            self.input_lease
+                .try_acquire(self.local, source, epoch, Self::now_ms(), LEASE_TTL_MS)
+        {
+            self.mesh
+                .send(
+                    peer,
+                    MeshMessage::LeaseReject {
+                        target: hex(&self.local.0),
+                        source: hex(&peer.0),
+                        epoch,
+                        reason: format!("{reason:?}"),
+                    },
+                )
+                .await;
+            return;
+        }
+        self.focus = self.local;
+        self.generation = epoch;
+        self.last_input_reject = None;
+        self.mesh
+            .send(
+                peer,
+                MeshMessage::LeaseAck {
+                    target: hex(&self.local.0),
+                    source: hex(&peer.0),
+                    epoch,
+                },
+            )
+            .await;
+        tracing::info!(peer = %hex(&peer.0), epoch, side = ?side, along, to_output, global_x, global_y, aligned, "input lease granted");
+    }
+
+    async fn on_lease_ack(&mut self, peer: PeerId, target: String, source: String, epoch: u64) {
+        let Some(target) = parse_peer(&target) else {
+            return;
+        };
+        let Some(source) = parse_peer(&source) else {
+            return;
+        };
+        if source != self.local || target != peer {
+            return;
+        }
+        let Some(pending) = self.pending_lease.take() else {
+            self.mesh
+                .send(
+                    peer,
+                    MeshMessage::LeaseRelease {
+                        target: hex(&peer.0),
+                        source: hex(&self.local.0),
+                        epoch,
+                    },
+                )
+                .await;
+            return;
+        };
+        if pending.target != target || pending.epoch != epoch || self.focus != self.local {
+            self.pending_lease = Some(pending);
+            return;
+        }
+        let elapsed = LEASE_ACK_TIMEOUT
+            .saturating_sub(pending.deadline.saturating_duration_since(Instant::now()));
+        self.commit_pending_lease(pending, elapsed).await;
+    }
+
+    async fn on_lease_reject(
+        &mut self,
+        peer: PeerId,
+        target: String,
+        source: String,
+        epoch: u64,
+        reason: String,
+    ) {
+        if parse_peer(&source) != Some(self.local) || parse_peer(&target) != Some(peer) {
+            return;
+        }
+        let Some(pending) = self.pending_lease.take() else {
+            return;
+        };
+        if pending.target != peer || pending.epoch != epoch {
+            self.pending_lease = Some(pending);
+            return;
+        }
+        tracing::warn!(peer = %hex(&peer.0), epoch, %reason, "input lease rejected");
+        let _ = pending.reply.send(Reply::coded(
+            ReplyCode::CaptureSuspended,
+            format!("lease rejected: {reason}"),
+        ));
+        self.mesh
+            .send(
+                peer,
+                MeshMessage::LeaseRelease {
+                    target: hex(&peer.0),
+                    source: hex(&self.local.0),
+                    epoch,
+                },
+            )
+            .await;
+    }
+
+    async fn on_lease_release(&mut self, peer: PeerId, target: String, source: String, epoch: u64) {
+        let Some(target) = parse_peer(&target) else {
+            return;
+        };
+        let Some(source) = parse_peer(&source) else {
+            return;
+        };
+        if target == self.local && source == peer {
+            self.input_lease.release(source, epoch);
+            return;
+        }
+        if source == self.local && target == peer && self.focus == peer {
+            self.reclaim_local_focus().await;
+        }
+    }
+
+    async fn on_input_applied(
+        &mut self,
+        peer: PeerId,
+        target: String,
+        source: String,
+        epoch: u64,
+        seq: u32,
+    ) {
+        if parse_peer(&source) != Some(self.local)
+            || parse_peer(&target) != Some(peer)
+            || self.focus != peer
+        {
+            return;
+        }
+        self.last_input_applied = Some((peer, epoch, seq));
+    }
+
+    async fn on_heartbeat(&mut self, peer: PeerId, target: String, source: String, epoch: u64) {
+        if parse_peer(&target) != Some(self.local) || parse_peer(&source) != Some(peer) {
+            return;
+        }
+        if self.focus != self.local {
+            return;
+        }
+        let _ = self
+            .input_lease
+            .try_acquire(self.local, peer, epoch, Self::now_ms(), LEASE_TTL_MS);
+        self.last_input_reject = None;
+    }
+
     async fn on_input_rejected(
         &mut self,
         peer: PeerId,
@@ -1512,6 +1779,16 @@ impl Runtime {
             %reason,
             "target rejected input; reclaiming local focus"
         );
+        self.mesh
+            .send(
+                peer,
+                MeshMessage::LeaseRelease {
+                    target: hex(&peer.0),
+                    source: hex(&self.local.0),
+                    epoch: u64::from(epoch),
+                },
+            )
+            .await;
         self.input_lease.clear();
         self.reclaim_local_focus().await;
     }
@@ -1567,9 +1844,29 @@ impl Runtime {
         } else {
             self.right_shift_escape.reset();
         }
-        self.mesh
-            .broadcast(focus_message(self.focus, self.generation, None, 0, 0))
-            .await;
+        let now = Instant::now();
+        if self
+            .pending_lease
+            .as_ref()
+            .is_some_and(|pending| now >= pending.deadline)
+        {
+            self.cancel_pending_lease("input lease ack timed out").await;
+        }
+        if self.pending_lease.is_none() && self.focus != self.local {
+            self.mesh
+                .broadcast(focus_message(self.focus, self.generation, None, 0, 0))
+                .await;
+            self.mesh
+                .send(
+                    self.focus,
+                    MeshMessage::Heartbeat {
+                        target: hex(&self.focus.0),
+                        source: hex(&self.local.0),
+                        epoch: self.generation,
+                    },
+                )
+                .await;
+        }
     }
 
     async fn on_outputs_tick(&mut self) {
@@ -1600,7 +1897,10 @@ impl Runtime {
             } => self.on_edge_command(output, side, along, reply).await,
             Event::UpdateSettings { patch, reply } => self.on_update_settings(patch, reply).await,
             Event::EdgeDwell { token } => self.on_edge_dwell(token).await,
-            Event::EdgeCancel => self.cancel_pending_edge(),
+            Event::EdgeCancel => {
+                self.cancel_pending_edge();
+                self.cancel_pending_lease("edge cancelled").await;
+            }
             Event::OutputsReported { revision, outputs } => {
                 self.peer_outputs
                     .insert(self.local, (revision, outputs.clone()));
@@ -1836,7 +2136,6 @@ impl Runtime {
         reply: oneshot::Sender<Reply>,
         allow_dwell: bool,
     ) {
-        let edge_started = Instant::now();
         if !self.session_enabled() {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,
@@ -1946,6 +2245,13 @@ impl Runtime {
             });
             return;
         }
+        if self.pending_lease.is_some() {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::CaptureSuspended,
+                "input lease is already pending",
+            ));
+            return;
+        }
         // A new outgoing edge invalidates any warp still in
         // flight for the old direction.
         self.pending_edge = None;
@@ -1976,42 +2282,42 @@ impl Runtime {
         let local_y = i32::from(along.min(1000)) * i32::from(source_output.3) / 1000;
         let global_x = source_x + source_output.0 + local_x;
         let global_y = source_y + source_output.1 + local_y;
-        self.shortcut_filter.reset();
-        self.entry_edge = None;
-        self.focus = target;
-        self.generation = next_generation(self.generation);
-        self.input_lease.clear();
-        self.last_input_reject = None;
-        self.focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
-        let message = focus_message_with(
-            self.focus,
-            self.generation,
-            Some(side),
+        let epoch = next_generation(self.generation);
+        let pending = PendingLease {
+            target,
+            epoch,
+            side,
             along,
-            target_output,
+            to_output: target_output,
             global_x,
             global_y,
             aligned,
-            false,
-        );
-        self.mesh.broadcast(message).await;
-        self.shortcut_filter.reset();
-        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        let desired = self.capture_desired();
-        self.apply_capture(desired).await;
-        set_focus(
-            &self.shared_status,
-            self.focus,
-            self.generation,
-            self.local,
-            &self.focus_generation_path,
-        );
+            deadline: Instant::now() + LEASE_ACK_TIMEOUT,
+            reply,
+        };
+        self.pending_lease = Some(pending);
+        self.mesh
+            .send(
+                target,
+                MeshMessage::LeaseClaim {
+                    target: hex(&target.0),
+                    source: hex(&self.local.0),
+                    epoch,
+                    side: Some(side.as_str().to_owned()),
+                    along,
+                    to_output: target_output,
+                    global_x,
+                    global_y,
+                    aligned,
+                },
+            )
+            .await;
         tracing::info!(
-            elapsed_us = edge_started.elapsed().as_micros() as u64,
+            peer = %hex(&target.0),
+            epoch,
             side = side.as_str(),
-            "edge switch completed"
+            "edge claim pending"
         );
-        let _ = reply.send(Reply::ok("focus moved", None));
     }
 
     async fn on_peer_paired(&mut self, peer: PeerId, network: String, inviter: bool) {
@@ -2143,6 +2449,7 @@ impl Runtime {
             let _ = reply.send(Reply::ok("network already active", None));
             return;
         }
+        self.cancel_pending_lease("network switched").await;
         self.network_presence = NetworkPresence::Left;
         self.capture_intent = CaptureIntent::Off;
         self.input_lease.clear();
@@ -2220,6 +2527,7 @@ impl Runtime {
             );
             return;
         }
+        self.cancel_pending_lease("network left").await;
         let epoch = self
             .network_state
             .lock()
@@ -2296,6 +2604,7 @@ impl Runtime {
             );
             return;
         }
+        self.cancel_pending_lease("network closed").await;
         let epoch = self
             .network_state
             .lock()
@@ -2433,6 +2742,7 @@ impl Runtime {
     }
 
     async fn on_reconnect(&mut self, reply: oneshot::Sender<Reply>) {
+        self.cancel_pending_lease("mesh reconnect").await;
         self.force_focus_takeover = true;
         self.connected.clear();
         self.last_input.clear();
@@ -2463,6 +2773,7 @@ impl Runtime {
 
     async fn on_suspend(&mut self, reply: oneshot::Sender<Reply>) {
         self.sleep_latch.forget();
+        self.cancel_pending_lease("capture suspended").await;
         if self.capture_intent == CaptureIntent::Off && !self.local_capture {
             let _ = reply.send(Reply::ok("capture already suspended", None));
             return;
@@ -2696,6 +3007,7 @@ impl Runtime {
     }
 
     async fn on_shutdown(&mut self, reply: oneshot::Sender<Reply>) {
+        self.cancel_pending_lease("daemon shutdown").await;
         self.capture_intent = CaptureIntent::Off;
         self.input_lease.clear();
         self.last_input_reject = None;
@@ -2835,14 +3147,8 @@ impl Runtime {
         }
         if !self.focus_initialized {
             self.focus_initialized = true;
-            let mut lowest = self.local;
-            for peer in &self.connected {
-                if peer.0 < lowest.0 {
-                    lowest = *peer;
-                }
-            }
-            let owner_changed = lowest != self.focus;
-            self.focus = lowest;
+            let owner_changed = self.focus != self.local;
+            self.focus = self.local;
             // Always stamp the first claim after a daemon start.
             // Sending generation 0 lets a peer with an older claim
             // keep focus indefinitely across restarts.
@@ -2852,8 +3158,6 @@ impl Runtime {
                 self.shortcut_filter.reset();
                 send_helper(&self.helper, HelperCommand::ReleaseAll).await;
             }
-            let message = focus_message(self.focus, self.generation, None, 0, 0);
-            self.mesh.broadcast(message).await;
             set_focus(
                 &self.shared_status,
                 self.focus,
@@ -2863,30 +3167,12 @@ impl Runtime {
             );
             let desired = self.capture_desired();
             self.apply_capture(desired).await;
-        } else {
+        } else if self.focus != self.local {
             self.mesh
                 .send(peer, focus_message(self.focus, self.generation, None, 0, 0))
                 .await;
         }
-        if self.force_focus_takeover && self.focus == self.local {
-            // A reconnect/activate reset focus locally. A normal
-            // claim is rejected by a peer that still believes it
-            // owns focus, so publish an explicit takeover.
-            self.mesh
-                .broadcast(focus_message_with(
-                    self.local,
-                    self.generation,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    false,
-                    true,
-                ))
-                .await;
-            self.force_focus_takeover = false;
-        }
+        self.force_focus_takeover = false;
         let desired = self.capture_desired();
         self.apply_capture(desired).await;
     }
@@ -2902,6 +3188,7 @@ impl Runtime {
             return;
         }
         tracing::info!(peer=%hex(&peer.0), "mesh disconnected");
+        self.cancel_pending_lease("target disconnected").await;
         self.connected.remove(&peer);
         self.input_lease.clear();
         self.last_input_reject = None;
@@ -2919,18 +3206,11 @@ impl Runtime {
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         if self.focus == peer {
-            let mut lowest = self.local;
-            for peer in &self.connected {
-                if peer.0 < lowest.0 {
-                    lowest = *peer;
-                }
-            }
-            self.focus = lowest;
+            self.focus = self.local;
+            self.input_lease.clear();
+            self.last_input_reject = None;
             self.generation = next_generation(self.generation);
             self.focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
-            self.mesh
-                .broadcast(focus_message(self.focus, self.generation, None, 0, 0))
-                .await;
             self.shortcut_filter.reset();
             send_helper(&self.helper, HelperCommand::ReleaseAll).await;
             set_focus(
@@ -3015,6 +3295,17 @@ impl Runtime {
             return;
         }
         self.last_input_reject = None;
+        self.mesh
+            .send(
+                peer,
+                MeshMessage::InputApplied {
+                    target: hex(&self.local.0),
+                    source: hex(&peer.0),
+                    epoch: self.generation,
+                    seq: pointer_seq as u32,
+                },
+            )
+            .await;
         // UDP has its own replay window and relative motion is
         // additive; the strict TCP sequence ordering below
         // must not discard an out-of-order UDP frame. Doing so
@@ -3067,6 +3358,56 @@ impl Runtime {
                 self.on_input_rejected(peer, source, epoch, seq, reason)
                     .await
             }
+            MeshMessage::LeaseClaim {
+                target,
+                source,
+                epoch,
+                side,
+                along,
+                to_output,
+                global_x,
+                global_y,
+                aligned,
+            } => {
+                self.on_lease_claim(
+                    peer, target, source, epoch, side, along, to_output, global_x, global_y,
+                    aligned,
+                )
+                .await
+            }
+            MeshMessage::LeaseAck {
+                target,
+                source,
+                epoch,
+            } => self.on_lease_ack(peer, target, source, epoch).await,
+            MeshMessage::LeaseReject {
+                target,
+                source,
+                epoch,
+                reason,
+            } => {
+                self.on_lease_reject(peer, target, source, epoch, reason)
+                    .await
+            }
+            MeshMessage::LeaseRelease {
+                target,
+                source,
+                epoch,
+            } => self.on_lease_release(peer, target, source, epoch).await,
+            MeshMessage::InputApplied {
+                target,
+                source,
+                epoch,
+                seq,
+            } => {
+                self.on_input_applied(peer, target, source, epoch, seq)
+                    .await
+            }
+            MeshMessage::Heartbeat {
+                target,
+                source,
+                epoch,
+            } => self.on_heartbeat(peer, target, source, epoch).await,
             MeshMessage::Focus {
                 owner,
                 generation,
@@ -3265,6 +3606,17 @@ impl Runtime {
             return;
         }
         self.last_input_reject = None;
+        self.mesh
+            .send(
+                peer,
+                MeshMessage::InputApplied {
+                    target: hex(&self.local.0),
+                    source: hex(&source.0),
+                    epoch: self.generation,
+                    seq: input_seq,
+                },
+            )
+            .await;
         let mut events = self.shortcut_filter.filter(&events);
         self.pointer_scaler.apply(&mut events);
         if self.warp_pending
@@ -3782,6 +4134,7 @@ impl Runtime {
         if active.as_deref() != Some(network.as_str()) {
             return;
         }
+        self.cancel_pending_lease("network closed by peer").await;
         self.network_presence = NetworkPresence::Closed;
         self.capture_intent = CaptureIntent::Off;
         self.input_lease.clear();
@@ -3919,6 +4272,18 @@ impl Runtime {
     /// explicit takeover. Used by both the Ctrl+Alt+Shift+F12 chord and the
     /// layout-independent Right Shift hold.
     async fn reclaim_local_focus(&mut self) {
+        if self.focus != self.local {
+            self.mesh
+                .send(
+                    self.focus,
+                    MeshMessage::LeaseRelease {
+                        target: hex(&self.focus.0),
+                        source: hex(&self.local.0),
+                        epoch: self.generation,
+                    },
+                )
+                .await;
+        }
         self.focus = self.local;
         self.entry_edge = None;
         self.generation = takeover_generation(self.generation);

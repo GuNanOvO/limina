@@ -30,7 +30,7 @@ mod udp;
 
 pub const MESH_PORT: u16 = 7381;
 pub const POINTER_UDP_PORT: u16 = udp::UDP_PORT;
-pub const MESH_VERSION: u16 = 3;
+pub const MESH_VERSION: u16 = 4;
 const LINE_LIMIT: usize = 512 * 1024;
 const MAX_NETWORK_MEMBERS: usize = 64;
 
@@ -70,6 +70,50 @@ pub enum MeshMessage {
         epoch: u32,
         seq: u32,
         reason: String,
+    },
+    LeaseClaim {
+        target: String,
+        source: String,
+        epoch: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        side: Option<String>,
+        #[serde(default)]
+        along: u16,
+        #[serde(default)]
+        to_output: u16,
+        #[serde(default)]
+        global_x: i32,
+        #[serde(default)]
+        global_y: i32,
+        #[serde(default)]
+        aligned: bool,
+    },
+    LeaseAck {
+        target: String,
+        source: String,
+        epoch: u64,
+    },
+    LeaseReject {
+        target: String,
+        source: String,
+        epoch: u64,
+        reason: String,
+    },
+    LeaseRelease {
+        target: String,
+        source: String,
+        epoch: u64,
+    },
+    InputApplied {
+        target: String,
+        source: String,
+        epoch: u64,
+        seq: u32,
+    },
+    Heartbeat {
+        target: String,
+        source: String,
+        epoch: u64,
     },
     Focus {
         owner: String,
@@ -297,7 +341,12 @@ fn coalesce_pointer_events(events: &[InputEvent]) -> Vec<InputEvent> {
 fn reliable_message(message: &MeshMessage) -> bool {
     match message {
         MeshMessage::Input { .. } | MeshMessage::Ping => false,
-        MeshMessage::InputRejected { .. } => true,
+        MeshMessage::InputRejected { .. }
+        | MeshMessage::LeaseClaim { .. }
+        | MeshMessage::LeaseAck { .. }
+        | MeshMessage::LeaseReject { .. }
+        | MeshMessage::LeaseRelease { .. } => true,
+        MeshMessage::InputApplied { .. } | MeshMessage::Heartbeat { .. } => false,
         MeshMessage::Focus { side: Some(_), .. }
         | MeshMessage::Focus { takeover: true, .. }
         | MeshMessage::NetworkClosed { .. }
@@ -1383,15 +1432,37 @@ mod wire_golden_tests {
     fn hello_json_matches_golden() {
         round_trip_json(
             &MeshMessage::Hello {
-                version: 3,
+                version: 4,
                 peer_id: peer(1),
                 name: "desk".to_owned(),
                 network_id: "home".to_owned(),
                 udp_port: 7381,
             },
             concat!(
-                r#"{"cmd":"hello","version":3,"peer_id":"01010101010101010101010101010101","#,
+                r#"{"cmd":"hello","version":4,"peer_id":"01010101010101010101010101010101","#,
                 r#""name":"desk","network_id":"home","udp_port":7381}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn lease_claim_json_matches_golden() {
+        round_trip_json(
+            &MeshMessage::LeaseClaim {
+                target: peer(3),
+                source: peer(2),
+                epoch: 7,
+                side: Some("right".to_owned()),
+                along: 500,
+                to_output: 0,
+                global_x: 960,
+                global_y: 540,
+                aligned: false,
+            },
+            concat!(
+                r#"{"cmd":"lease_claim","target":"03030303030303030303030303030303","#,
+                r#""source":"02020202020202020202020202020202","epoch":7,"side":"right","#,
+                r#""along":500,"to_output":0,"global_x":960,"global_y":540,"aligned":false}"#,
             ),
         );
     }
