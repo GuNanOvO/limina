@@ -15,6 +15,8 @@ pub enum Backend {
     X11,
     /// Wayland layer-shell edge bridge.
     LayerShell,
+    /// GNOME Shell extension D-Bus bridge.
+    Gnome,
     /// Headless wait for SIGTERM/Ctrl-C, without D-Bus or X11.
     None,
 }
@@ -25,6 +27,7 @@ pub enum EffectiveBackend {
     Kwin,
     X11,
     LayerShell,
+    Gnome,
     None,
 }
 
@@ -35,6 +38,7 @@ pub enum RouteReason {
     X11Flag,
     X11Session,
     KdeDesktop,
+    GnomeDesktop,
     LayerShellDesktop,
     UnsupportedDesktop,
 }
@@ -68,6 +72,8 @@ pub fn resolve_backend(
                 Resolution::new(EffectiveBackend::X11, RouteReason::X11Session)
             } else if is_kde_desktop(current_desktop) {
                 Resolution::new(EffectiveBackend::Kwin, RouteReason::KdeDesktop)
+            } else if is_gnome_desktop(current_desktop) {
+                Resolution::new(EffectiveBackend::Gnome, RouteReason::GnomeDesktop)
             } else if is_layer_shell_desktop(current_desktop) {
                 Resolution::new(EffectiveBackend::LayerShell, RouteReason::LayerShellDesktop)
             } else {
@@ -77,6 +83,7 @@ pub fn resolve_backend(
         Backend::Kwin => Resolution::new(EffectiveBackend::Kwin, RouteReason::Explicit),
         Backend::X11 => Resolution::new(EffectiveBackend::X11, RouteReason::Explicit),
         Backend::LayerShell => Resolution::new(EffectiveBackend::LayerShell, RouteReason::Explicit),
+        Backend::Gnome => Resolution::new(EffectiveBackend::Gnome, RouteReason::Explicit),
         Backend::None => Resolution::new(EffectiveBackend::None, RouteReason::Explicit),
     }
 }
@@ -94,10 +101,20 @@ fn is_kde_desktop(current_desktop: Option<&str>) -> bool {
     })
 }
 
+/// GNOME Shell (including Ubuntu and other derived sessions) runs the
+/// extension that owns the bridge D-Bus name.
+fn is_gnome_desktop(current_desktop: Option<&str>) -> bool {
+    current_desktop.is_some_and(|value| {
+        value
+            .split(':')
+            .any(|part| part.trim().eq_ignore_ascii_case("gnome"))
+    })
+}
+
 /// Desktops whose Wayland compositor implements `zwlr_layer_shell_v1`.
 /// Layer-shell is a wlroots protocol, but several independent compositors
 /// implement it for panels and overlays. GNOME/Mutter and KWin do not, and are
-/// routed elsewhere (or to the headless backend).
+/// routed to their dedicated D-Bus backends.
 fn is_layer_shell_desktop(current_desktop: Option<&str>) -> bool {
     current_desktop.is_some_and(|value| {
         value.split(':').any(|part| {
@@ -143,6 +160,7 @@ mod tests {
             (Backend::Kwin, EffectiveBackend::Kwin),
             (Backend::X11, EffectiveBackend::X11),
             (Backend::LayerShell, EffectiveBackend::LayerShell),
+            (Backend::Gnome, EffectiveBackend::Gnome),
             (Backend::None, EffectiveBackend::None),
         ] {
             let resolution = resolve(requested, false, Some("wayland"), Some("GNOME"));
@@ -167,6 +185,7 @@ mod tests {
             Backend::Kwin,
             Backend::X11,
             Backend::LayerShell,
+            Backend::Gnome,
             Backend::None,
         ] {
             let resolution = resolve(requested, true, Some("wayland"), Some("GNOME"));
@@ -210,8 +229,34 @@ mod tests {
     }
 
     #[test]
+    fn auto_uses_gnome_on_gnome_desktops() {
+        for desktop in [
+            "GNOME",
+            "gnome",
+            "ubuntu:GNOME",
+            "GNOME-Classic:GNOME",
+            "pop:GNOME",
+        ] {
+            let resolution = resolve(Backend::Auto, false, Some("wayland"), Some(desktop));
+            assert_eq!(
+                resolution.backend,
+                EffectiveBackend::Gnome,
+                "desktop {desktop}"
+            );
+            assert_eq!(resolution.reason, RouteReason::GnomeDesktop);
+        }
+    }
+
+    #[test]
+    fn auto_prefers_x11_over_gnome() {
+        let resolution = resolve(Backend::Auto, false, Some("x11"), Some("ubuntu:GNOME"));
+        assert_eq!(resolution.backend, EffectiveBackend::X11);
+        assert_eq!(resolution.reason, RouteReason::X11Session);
+    }
+
+    #[test]
     fn auto_falls_back_to_none_on_unsupported_wayland() {
-        let resolution = resolve(Backend::Auto, false, Some("wayland"), Some("GNOME"));
+        let resolution = resolve(Backend::Auto, false, Some("wayland"), Some("MATE"));
         assert_eq!(resolution.backend, EffectiveBackend::None);
         assert_eq!(resolution.reason, RouteReason::UnsupportedDesktop);
     }
@@ -253,8 +298,8 @@ mod tests {
     }
 
     #[test]
-    fn auto_does_not_treat_a_non_kde_wayland_desktop_as_kwin_or_layer_shell() {
-        for desktop in ["GNOME", "ubuntu:GNOME", "X-Cinnamon", "MATE", "unknown"] {
+    fn auto_falls_back_to_none_on_other_wayland_desktops() {
+        for desktop in ["X-Cinnamon", "MATE", "unknown"] {
             let resolution = resolve(Backend::Auto, false, Some("wayland"), Some(desktop));
             assert_eq!(
                 resolution.backend,

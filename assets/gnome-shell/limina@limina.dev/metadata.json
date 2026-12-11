@@ -1,0 +1,9 @@
+{
+  "uuid": "limina@limina.dev",
+  "name": "Limina Edge Bridge",
+  "description": "Reports outer screen-edge crossings to Limina and hides the pointer while a remote node controls this display. 向 Limina 后台服务报告屏幕外边缘穿越，并在远端控制本机时隐藏指针。",
+  "url": "https://github.com/limina/limina",
+  "version": 1,
+  "shell-version": ["45", "46", "47", "48"],
+  "session-modes": ["user"]
+}

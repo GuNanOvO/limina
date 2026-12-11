@@ -62,6 +62,11 @@ sudo install -Dm644 packaging/tmpfiles/limina.conf /etc/tmpfiles.d/limina.conf
 sudo install -Dm644 packaging/desktop/limina-agent.desktop /usr/share/applications/limina-agent.desktop
 sudo install -Dm644 assets/branding/limina-logo.svg /usr/share/icons/hicolor/scalable/apps/limina.svg
 sudo install -Dm755 packaging/limina-askpass.sh /usr/lib/limina/limina-askpass
+sudo install -d -m755 /usr/share/gnome-shell/extensions/limina@limina.dev
+sudo install -m644 assets/gnome-shell/limina@limina.dev/metadata.json \
+    assets/gnome-shell/limina@limina.dev/extension.js \
+    assets/gnome-shell/limina@limina.dev/geometry.js \
+    /usr/share/gnome-shell/extensions/limina@limina.dev/
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/limina.conf || true
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=input --action=change
@@ -134,6 +139,16 @@ if [ -S "/run/user/$TARGET_UID/bus" ]; then
         sudo -u "$TARGET_USER" env "${USER_ENV[@]}" qdbus6 org.kde.KWin /Scripting unloadScript limina-edge || true
         sudo -u "$TARGET_USER" env "${USER_ENV[@]}" qdbus6 org.kde.KWin /Scripting start || true
         sudo -u "$TARGET_USER" env "${USER_ENV[@]}" qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure || true
+    fi
+    # System extensions are rescanned by GNOME Shell at login. Enabling is
+    # still attempted for a running GNOME session; a shell that has not seen
+    # the new directory yet rejects it, and the setting is picked up after
+    # the next login.
+    if [ -d /usr/share/gnome-shell/extensions/limina@limina.dev ] \
+        && command -v gnome-extensions >/dev/null 2>&1 \
+        && pgrep -u "$TARGET_UID" -x gnome-shell >/dev/null 2>&1; then
+        sudo -u "$TARGET_USER" env "${USER_ENV[@]}" \
+            gnome-extensions enable limina@limina.dev >/dev/null 2>&1 || true
     fi
 fi
 

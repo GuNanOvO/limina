@@ -84,6 +84,16 @@ if [ -S "/run/user/$TARGET_UID/bus" ]; then
     USER_ENV=(XDG_RUNTIME_DIR="/run/user/$TARGET_UID" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus")
     sudo -u "$TARGET_USER" env "${USER_ENV[@]}" systemctl --user daemon-reload || true
     sudo -u "$TARGET_USER" env "${USER_ENV[@]}" systemctl --user enable --now limina-agent limina-bridge || true
+    # GNOME Shell only rescans the system extension directory at login, so a
+    # running shell may reject this on a fresh install. The setting persists
+    # once the extension is visible; other desktops and headless installs
+    # never take this path because they have no gnome-shell process.
+    if [ -d /usr/share/gnome-shell/extensions/limina@limina.dev ] \
+        && command -v gnome-extensions >/dev/null 2>&1 \
+        && pgrep -u "$TARGET_UID" -x gnome-shell >/dev/null 2>&1; then
+        sudo -u "$TARGET_USER" env "${USER_ENV[@]}" \
+            gnome-extensions enable limina@limina.dev >/dev/null 2>&1 || true
+    fi
     if command -v qdbus6 >/dev/null 2>&1; then
         sudo -u "$TARGET_USER" env "${USER_ENV[@]}" qdbus6 org.kde.KWin /Scripting unloadScript limina-edge || true
         sudo -u "$TARGET_USER" env "${USER_ENV[@]}" qdbus6 org.kde.KWin /Scripting start || true

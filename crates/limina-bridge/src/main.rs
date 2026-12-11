@@ -7,6 +7,7 @@
 mod backend;
 mod clipboard;
 mod control;
+mod gnome;
 mod kwin;
 mod layer_shell;
 mod none;
@@ -178,6 +179,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .then(|| clipboard::Clipboard::spawn(socket.clone()));
     let result: Result<(), Box<dyn std::error::Error>> = match resolution.backend {
         EffectiveBackend::Kwin => kwin::run(socket, &args.bus_name).await,
+        EffectiveBackend::Gnome => gnome::run(socket)
+            .await
+            .map_err(|err| -> Box<dyn std::error::Error> { err }),
         EffectiveBackend::X11 => {
             println!("limina-bridge: X11 polling -> {}", socket.display());
             x11::run(socket, edge_repeat_interval(args.edge_repeat_ms))
@@ -269,6 +273,7 @@ mod tests {
             ("kwin", Backend::Kwin),
             ("x11", Backend::X11),
             ("layer-shell", Backend::LayerShell),
+            ("gnome", Backend::Gnome),
             ("none", Backend::None),
         ] {
             let args = parse_args(&["limina-bridge", "--backend", value]).expect("backend parses");

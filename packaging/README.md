@@ -73,7 +73,8 @@ template at `/usr/share/limina/autostart/limina.desktop` for manual opt-in.
 Both desktop entries have no `OnlyShowIn` restriction, so they also work on
 GNOME, wlroots, and plain X11 sessions. `/usr/local/bin/limina-setup` is the explicit privileged setup step:
 it writes the common node configuration, installs the KWin edge plugin for KDE
-Plasma, and starts the system daemon/helper plus the user tray/bridge. The
+Plasma, enables the bundled GNOME Shell extension on GNOME, and starts the
+system daemon/helper plus the user tray/bridge. The
 session bridge selects its backend at runtime: the KWin D-Bus script on KDE
 Plasma, pointer polling on X11, and pure-Rust wlroots layer-shell bars on
 Sway/Hyprland/compatible compositors. The tray exposes symmetric pairing and
@@ -83,7 +84,8 @@ for the control socket.
 The installer creates the `limina` system user, installs the units, and, when
 run from a terminal, asks for the role, peer address, seat, remote-unlock, and
 arm policy. It enables the agent/bridge when a user systemd bus is available,
-and enables the KWin edge plugin when KDE tooling is present. To avoid prompts,
+enables the KWin edge plugin when KDE tooling is present, and enables the
+GNOME Shell extension when a GNOME Shell session is running. To avoid prompts,
 set `LIMINA_ROLE`, `LIMINA_PEER`, `LIMINA_SEAT`, `LIMINA_REMOTE_UNLOCK=1`, and
 `LIMINA_REQUIRE_ARM=1` (or `LIMINA_NONINTERACTIVE=1`).
 
@@ -124,14 +126,40 @@ and does not open the GUI. Manual tray
 or bridge processes are detected as running too. The KWin edge script is
 refreshed independently. The KWin script cache occasionally survives even
 `unloadScript`; log out and back in once if the edge behavior does not change.
+The GNOME Shell extension files are replaced by the package and load at the
+next login.
 
 X11 sessions use the same bridge binary; it switches to root-pointer polling
 automatically when `XDG_SESSION_TYPE=x11` (or with `--x11`). KDE Plasma uses
 the KWin D-Bus script. Known layer-shell compositors (Hyprland, Sway, Wayfire,
 River, Labwc, COSMIC, Niri, Treeland, and similar) select the pure-Rust
-layer-shell backend; GNOME Wayland intentionally falls back to headless until
-its extension exists. The backend is chosen at runtime, so the same package
-and autostart entry serve every supported desktop.
+layer-shell backend. GNOME Wayland uses the bundled `limina@limina.dev`
+GNOME Shell extension; GNOME on X11 uses the X11 backend. The backend is
+chosen at runtime, so the same package and autostart entry serve every
+supported desktop.
+
+### GNOME Shell extension
+
+All package formats and `packaging/install.sh` install the extension under
+`/usr/share/gnome-shell/extensions/limina@limina.dev/`. `limina-setup` runs
+`gnome-extensions enable limina@limina.dev` when the `gnome-extensions` tool
+exists, the target user's session bus is reachable, and a `gnome-shell`
+process is running. Failures are ignored, so KDE, wlroots, X11, and headless
+installations are unaffected and do not depend on `gnome-shell`.
+
+GNOME Shell only rescans the system extension directory at login. If the
+extension was installed after the current login, log out and back in once,
+then enable it:
+
+```bash
+gnome-extensions enable limina@limina.dev
+```
+
+The extension exports `org.limina.GnomeShell` at `/org/limina/GnomeShell`
+(interface `org.limina.GnomeShell.Bridge`) on the session bus. It reports
+output geometry and outer-edge crossings, and hides or restores the pointer
+through `SetCursorHidden`. It is not active on the lock screen and always
+restores the cursor when the shell disables it.
 
 The wizard starts the per-user pieces when it can reach the user systemd bus;
 otherwise start them after login:

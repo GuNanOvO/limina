@@ -1733,6 +1733,7 @@ name = "limina-bridge"
 version = "0.3.70"
 dependencies = [
  "clap",
+ "futures-util",
  "getrandom 0.2.17",
  "limina-ipc",
  "limina-proto",

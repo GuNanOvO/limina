@@ -137,6 +137,21 @@ contents:
     file_info:
       mode: 0644
 
+  # GNOME Shell edge bridge. GNOME discovers system extensions in this
+  # directory; limina-setup enables it only inside a GNOME session.
+  - src: assets/gnome-shell/limina@limina.dev/metadata.json
+    dst: /usr/share/gnome-shell/extensions/limina@limina.dev/metadata.json
+    file_info:
+      mode: 0644
+  - src: assets/gnome-shell/limina@limina.dev/extension.js
+    dst: /usr/share/gnome-shell/extensions/limina@limina.dev/extension.js
+    file_info:
+      mode: 0644
+  - src: assets/gnome-shell/limina@limina.dev/geometry.js
+    dst: /usr/share/gnome-shell/extensions/limina@limina.dev/geometry.js
+    file_info:
+      mode: 0644
+
 scripts:
   postinstall: packaging/nfpm/postinstall.sh
   preremove: packaging/nfpm/preremove.sh

@@ -58,6 +58,7 @@ mkdir -p "$STAGE/DEBIAN" \
   "$STAGE/etc/tmpfiles.d" \
   "$STAGE/usr/share/doc/limina" \
   "$STAGE/usr/share/limina/kwin" \
+  "$STAGE/usr/share/gnome-shell/extensions/limina@limina.dev" \
   "$STAGE/usr/lib/limina"
 
 install -m755 target/release/limina-node "$STAGE/usr/local/bin/liminad"
@@ -81,6 +82,12 @@ install -m644 packaging/tmpfiles/limina.conf "$STAGE/etc/tmpfiles.d/limina.conf"
 install -m644 README.md "$STAGE/usr/share/doc/limina/README.md"
 printf '%s\n' "$VERSION" >"$STAGE/usr/share/doc/limina/VERSION"
 cp -r assets/kwin/limina "$STAGE/usr/share/limina/kwin/limina-edge"
+install -m644 assets/gnome-shell/limina@limina.dev/metadata.json \
+  "$STAGE/usr/share/gnome-shell/extensions/limina@limina.dev/metadata.json"
+install -m644 assets/gnome-shell/limina@limina.dev/extension.js \
+  "$STAGE/usr/share/gnome-shell/extensions/limina@limina.dev/extension.js"
+install -m644 assets/gnome-shell/limina@limina.dev/geometry.js \
+  "$STAGE/usr/share/gnome-shell/extensions/limina@limina.dev/geometry.js"
 
 cat >"$STAGE/DEBIAN/control" <<CONTROL
 Package: limina
