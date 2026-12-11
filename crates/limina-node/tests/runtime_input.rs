@@ -1,6 +1,8 @@
+use limina_mesh::MeshMessage;
+use limina_node::hex;
 use limina_node::input_state::{
     CaptureIntent, InputOrigin, LeasePolicy, NetworkPresence, PlatformSession, RejectReason,
-    TargetLeaseState, edge_allowed, inbound_allowed,
+    TargetLeaseState, edge_allowed, inbound_allowed, rejection_targets_local,
 };
 use limina_proto::PeerId;
 
@@ -14,6 +16,7 @@ struct RuntimeNode {
     capture: CaptureIntent,
     session: PlatformSession,
     focus_local: bool,
+    focus: Option<PeerId>,
     lease: TargetLeaseState,
     captured: bool,
 }
@@ -26,6 +29,7 @@ impl RuntimeNode {
             capture: CaptureIntent::Off,
             session: PlatformSession::Allowed,
             focus_local: true,
+            focus: None,
             lease: TargetLeaseState::new(LeasePolicy::LocalPriority),
             captured: false,
         }
@@ -33,6 +37,7 @@ impl RuntimeNode {
 
     fn receive_focus(&mut self, source: PeerId, generation: u64, now_ms: u64) {
         self.focus_local = true;
+        self.focus = None;
         let _ = self
             .lease
             .try_acquire(self.local, source, generation, now_ms, TTL_MS);
@@ -52,6 +57,29 @@ impl RuntimeNode {
         edge_allowed(self.presence, self.capture, origin)
     }
 
+    fn reject(&self, source: PeerId, epoch: u32, seq: u32) -> MeshMessage {
+        MeshMessage::InputRejected {
+            source: hex(&source.0),
+            epoch,
+            seq,
+            reason: "NoLease".to_owned(),
+        }
+    }
+
+    fn receive_rejection(&mut self, peer: PeerId, message: MeshMessage) -> bool {
+        let MeshMessage::InputRejected { source, epoch, .. } = message else {
+            return false;
+        };
+        if !rejection_targets_local(&source, self.local) || self.focus != Some(peer) || epoch != 1 {
+            return false;
+        }
+        self.focus = None;
+        self.focus_local = true;
+        self.captured = false;
+        self.lease.clear();
+        true
+    }
+
     fn suspend(&mut self) -> bool {
         if self.capture == CaptureIntent::Off && !self.captured {
             return false;
@@ -60,6 +88,21 @@ impl RuntimeNode {
         self.captured = false;
         true
     }
+}
+
+#[test]
+fn target_rejection_reaches_the_source_and_reclaims_it() {
+    let target = RuntimeNode::new(B);
+    let message = target.reject(A, 1, 7);
+
+    let mut source = RuntimeNode::new(A);
+    source.capture = CaptureIntent::On;
+    source.captured = true;
+    source.focus = Some(B);
+
+    assert!(source.receive_rejection(B, message));
+    assert_eq!(source.focus, None);
+    assert!(!source.captured);
 }
 
 #[test]

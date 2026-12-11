@@ -1482,7 +1482,7 @@ impl Runtime {
             .send(
                 peer,
                 MeshMessage::InputRejected {
-                    source: hex(&self.local.0),
+                    source: hex(&peer.0),
                     epoch,
                     seq,
                     reason,
@@ -1499,7 +1499,10 @@ impl Runtime {
         seq: u32,
         reason: String,
     ) {
-        if source != hex(&self.local.0) || self.focus != peer || epoch != self.generation as u32 {
+        if !limina_node::input_state::rejection_targets_local(&source, self.local)
+            || self.focus != peer
+            || epoch != self.generation as u32
+        {
             return;
         }
         tracing::warn!(

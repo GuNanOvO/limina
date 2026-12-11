@@ -173,6 +173,10 @@ impl TargetLeaseState {
     }
 }
 
+pub fn rejection_targets_local(source: &str, local: PeerId) -> bool {
+    source == crate::hex(&local.0)
+}
+
 pub fn inbound_allowed(
     presence: NetworkPresence,
     session: PlatformSession,
@@ -669,6 +673,12 @@ mod tests {
         assert!(!lease.is_active(15));
         lease.clear();
         assert!(lease.lease().is_none());
+    }
+
+    #[test]
+    fn rejection_targets_local_uses_the_input_source() {
+        assert!(rejection_targets_local(&crate::hex(&A.0), A));
+        assert!(!rejection_targets_local(&crate::hex(&A.0), B));
     }
 
     #[test]
