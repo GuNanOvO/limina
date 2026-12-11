@@ -437,9 +437,13 @@ impl Topology {
             let (Some(from_node), Some(to_node)) = (from_node, to_node) else {
                 continue;
             };
-            if geometry_known
-                && edge_overlap(&node_output(&from_node), side, &node_output(&to_node)).is_none()
-            {
+            if !geometry_known {
+                // 0,0 is a legitimate canvas coordinate, not proof that the
+                // surviving neighbours touch. Without explicit placement
+                // geometry, leave a hole instead of inventing a detour.
+                continue;
+            }
+            if edge_overlap(&node_output(&from_node), side, &node_output(&to_node)).is_none() {
                 continue;
             }
             self.announce.edges.push(TopologyEdge {
@@ -1483,6 +1487,22 @@ mod position_edges_tests {
                 .edges()
                 .iter()
                 .any(|edge| edge.from == b || edge.to == b)
+        );
+    }
+    #[test]
+    fn unplaced_leave_chain_leaves_a_hole() {
+        let a = peer(1);
+        let b = peer(2);
+        let c = peer(3);
+        let mut topology = Topology::empty(a, "a");
+        topology.upsert_node(b, "b").expect("b");
+        topology.upsert_node(c, "c").expect("c");
+        topology.set_edge(a, a, Side::Right, b).expect("a-b");
+        topology.set_edge(a, b, Side::Right, c).expect("b-c");
+        topology.remove_node(b).expect("remove");
+        assert!(
+            topology.edges().is_empty(),
+            "unknown geometry must not become a detour"
         );
     }
 }
