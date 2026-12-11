@@ -18,6 +18,7 @@ use limina_node::focus::{
     next_generation, set_focus, takeover_generation,
 };
 use limina_node::hex;
+use limina_node::input_state::{CaptureIntent, NetworkPresence, PlatformSession};
 use limina_node::network::NetworkState;
 use limina_proto::Role;
 use limina_proto::{
@@ -87,14 +88,6 @@ pub(crate) fn remote_lock_input_allowed(
         && state.locked == Some(true)
         && state.active == Some(true)
         && state.active_uid == Some(target_uid)
-}
-
-fn inbound_session_allows_input(
-    session_enabled: bool,
-    logind_lockdown: bool,
-    remote_lock_allowed: bool,
-) -> bool {
-    (session_enabled && !logind_lockdown) || remote_lock_allowed
 }
 
 fn remote_unlock_gate_closed(previous: bool, next: bool) -> bool {
@@ -1048,6 +1041,11 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         let topology = state.topology().map(|topology| topology.announcement());
         (active, networks, topology)
     };
+    let initial_presence = if initial_active.is_some() {
+        NetworkPresence::Active
+    } else {
+        NetworkPresence::Left
+    };
     let status = Arc::new(Mutex::new(Status {
         role: "node".to_owned(),
         local_peer_id: hex(&local.0),
@@ -1247,7 +1245,10 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         // Safe boot state: no capture and no forwarding until the user
         // explicitly presses Resume. This prevents a headless/background
         // daemon from stealing input before the GUI exists.
-        session_enabled: false,
+        network_presence: initial_presence,
+        capture_intent: CaptureIntent::Off,
+        platform_session: PlatformSession::Unknown,
+        remote_input_active_until: None,
         local_capture: false,
         target_uid: uid,
         seat: args.seat.clone(),
@@ -1359,7 +1360,10 @@ struct Runtime {
     focus_guard_until: Option<Instant>,
     focus_hotkey: FocusHotkey,
     right_shift_escape: RightShiftEscape,
-    session_enabled: bool,
+    network_presence: NetworkPresence,
+    capture_intent: CaptureIntent,
+    platform_session: PlatformSession,
+    remote_input_active_until: Option<Instant>,
     local_capture: bool,
     target_uid: u32,
     seat: String,
@@ -1401,6 +1405,37 @@ enum Wake {
 }
 
 impl Runtime {
+    fn session_enabled(&self) -> bool {
+        self.network_presence == NetworkPresence::Active
+            && self.platform_session == PlatformSession::Allowed
+    }
+
+    fn inbound_allowed(&self) -> bool {
+        limina_node::input_state::inbound_allowed(
+            self.network_presence,
+            self.platform_session,
+            self.remote_lock_allowed,
+        )
+    }
+
+    fn capture_desired(&self) -> bool {
+        self.capture_intent == CaptureIntent::On && self.focus != self.local
+    }
+
+    fn remote_input_active(&self) -> bool {
+        self.remote_input_active_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn mark_remote_input(&mut self) {
+        self.remote_input_active_until = Some(Instant::now() + Duration::from_secs(2));
+    }
+
+    async fn apply_capture(&mut self, desired: bool) {
+        let enabled = self.session_enabled();
+        set_local_capture(&self.helper, &mut self.local_capture, desired, enabled).await;
+    }
+
     async fn run_loop(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         loop {
             let wake = tokio::select! {
@@ -1440,7 +1475,7 @@ impl Runtime {
         // local device stream can prove the key is still held: if capture was
         // released or focus moved away, drop the stale hold instead of
         // stealing focus back minutes later.
-        if self.session_enabled && self.local_capture {
+        if self.session_enabled() && self.local_capture {
             if self.right_shift_escape.check(Instant::now()) {
                 self.reclaim_local_focus().await;
             }
@@ -1550,7 +1585,7 @@ impl Runtime {
         {
             return;
         }
-        if self.session_enabled && self.focus == self.local {
+        if self.session_enabled() && self.focus == self.local {
             let active = self
                 .network_state
                 .lock()
@@ -1717,7 +1752,7 @@ impl Runtime {
         allow_dwell: bool,
     ) {
         let edge_started = Instant::now();
-        if !self.session_enabled {
+        if !self.session_enabled() {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,
                 "capture is suspended",
@@ -1746,6 +1781,19 @@ impl Runtime {
                 Reply::coded(ReplyCode::FocusNotLocal, "this node does not hold focus")
                     .with_param("peer", hex(&self.focus.0)),
             );
+            return;
+        }
+        if limina_node::input_state::edge_allowed(
+            self.network_presence,
+            self.capture_intent,
+            self.remote_input_active(),
+        )
+        .is_err()
+        {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::CaptureSuspended,
+                "capture is off for a local edge origin",
+            ));
             return;
         }
         if self.entry_edge == Some(side) {
@@ -1862,13 +1910,8 @@ impl Runtime {
         self.mesh.broadcast(message).await;
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        set_local_capture(
-            &self.helper,
-            &mut self.local_capture,
-            true,
-            self.session_enabled,
-        )
-        .await;
+        let desired = self.capture_desired();
+        self.apply_capture(desired).await;
         set_focus(
             &self.shared_status,
             self.focus,
@@ -1963,6 +2006,8 @@ impl Runtime {
         match created {
             Ok((id, active)) => {
                 if active {
+                    self.network_presence = NetworkPresence::Active;
+                    self.capture_intent = CaptureIntent::Off;
                     self.mesh.set_network(id.clone());
                     self.mesh.reconnect();
                 }
@@ -2009,7 +2054,8 @@ impl Runtime {
             let _ = reply.send(Reply::ok("network already active", None));
             return;
         }
-        self.session_enabled = false;
+        self.network_presence = NetworkPresence::Left;
+        self.capture_intent = CaptureIntent::Off;
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
         }
@@ -2033,6 +2079,8 @@ impl Runtime {
         };
         match activated {
             Ok(()) => {
+                self.network_presence = NetworkPresence::Active;
+                self.capture_intent = CaptureIntent::Off;
                 self.force_focus_takeover = true;
                 self.mesh.set_network(id.clone());
                 self.mesh.reconnect();
@@ -2094,7 +2142,8 @@ impl Runtime {
                 peer: hex(&self.local.0),
             })
             .await;
-        self.session_enabled = false;
+        self.network_presence = NetworkPresence::Left;
+        self.capture_intent = CaptureIntent::Off;
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
         }
@@ -2167,7 +2216,8 @@ impl Runtime {
                 by: hex(&self.local.0),
             })
             .await;
-        self.session_enabled = false;
+        self.network_presence = NetworkPresence::Closed;
+        self.capture_intent = CaptureIntent::Off;
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
         }
@@ -2314,11 +2364,11 @@ impl Runtime {
 
     async fn on_suspend(&mut self, reply: oneshot::Sender<Reply>) {
         self.sleep_latch.forget();
-        if !self.session_enabled {
+        if self.capture_intent == CaptureIntent::Off {
             let _ = reply.send(Reply::ok("capture already suspended", None));
             return;
         }
-        self.session_enabled = false;
+        self.capture_intent = CaptureIntent::Off;
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
         }
@@ -2357,7 +2407,14 @@ impl Runtime {
             self.deferred_pointer.clear();
             self.warp_pending = false;
         }
-        match logind_policy(&state, self.target_uid) {
+        let policy = logind_policy(&state, self.target_uid);
+        self.platform_session = match policy {
+            LogindPolicy::Allow => PlatformSession::Allowed,
+            LogindPolicy::Locked => PlatformSession::Locked,
+            LogindPolicy::Inactive | LogindPolicy::UserMismatch { .. } => PlatformSession::Inactive,
+            LogindPolicy::Unknown => PlatformSession::Unknown,
+        };
+        match policy {
             LogindPolicy::Allow => {
                 if self.logind_lockdown && logind_confirms_unlock(&state, self.target_uid) {
                     tracing::info!(
@@ -2417,7 +2474,7 @@ impl Runtime {
     }
 
     async fn fail_closed_for_logind(&mut self) {
-        self.session_enabled = false;
+        self.capture_intent = CaptureIntent::Off;
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
         }
@@ -2438,7 +2495,7 @@ impl Runtime {
         if sleeping {
             let first = self
                 .sleep_latch
-                .enter(self.session_enabled, self.local_capture);
+                .enter(self.session_enabled(), self.local_capture);
             if first {
                 tracing::info!(
                     restore_session = self.sleep_latch.restore_session,
@@ -2449,7 +2506,7 @@ impl Runtime {
             // Even when a previous wake signal was lost, a new suspend must
             // release the grab. The first latch keeps the pre-sleep restore
             // state; Resume/Suspend invalidate a stale latch explicitly.
-            self.session_enabled = false;
+            self.capture_intent = CaptureIntent::Off;
             if let Ok(mut status) = self.shared_status.lock() {
                 status.enabled = false;
             }
@@ -2487,23 +2544,19 @@ impl Runtime {
             );
             // A control Resume could have raced the wake notification. Enforce
             // the fail-closed state instead of trusting the pre-sleep latch.
-            self.session_enabled = false;
+            self.capture_intent = CaptureIntent::Off;
             if let Ok(mut status) = self.shared_status.lock() {
                 status.enabled = false;
             }
             self.release_for_stop().await;
             return;
         }
-        self.session_enabled = true;
+        self.capture_intent = CaptureIntent::On;
         self.focus_hotkey = FocusHotkey::default();
         self.right_shift_escape.reset();
-        set_local_capture(
-            &self.helper,
-            &mut self.local_capture,
-            restore_capture && self.focus != self.local,
-            self.session_enabled,
-        )
-        .await;
+        let desired =
+            restore_capture && self.focus != self.local && self.capture_intent == CaptureIntent::On;
+        self.apply_capture(desired).await;
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = true;
         }
@@ -2532,16 +2585,11 @@ impl Runtime {
             return;
         }
         self.sleep_latch.forget();
-        self.session_enabled = true;
+        self.capture_intent = CaptureIntent::On;
         self.focus_hotkey = FocusHotkey::default();
         self.right_shift_escape.reset();
-        set_local_capture(
-            &self.helper,
-            &mut self.local_capture,
-            self.focus != self.local,
-            self.session_enabled,
-        )
-        .await;
+        let desired = self.capture_desired();
+        self.apply_capture(desired).await;
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = true;
         }
@@ -2549,7 +2597,7 @@ impl Runtime {
     }
 
     async fn on_shutdown(&mut self, reply: oneshot::Sender<Reply>) {
-        self.session_enabled = false;
+        self.capture_intent = CaptureIntent::Off;
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
         }
@@ -2586,13 +2634,7 @@ impl Runtime {
         self.focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        set_local_capture(
-            &self.helper,
-            &mut self.local_capture,
-            false,
-            self.session_enabled,
-        )
-        .await;
+        self.apply_capture(false).await;
         let message =
             focus_message_with(self.focus, self.generation, None, 0, 0, 0, 0, false, true);
         self.mesh.broadcast(message).await;
@@ -2716,13 +2758,8 @@ impl Runtime {
                 self.local,
                 &self.focus_generation_path,
             );
-            set_local_capture(
-                &self.helper,
-                &mut self.local_capture,
-                self.focus != self.local,
-                self.session_enabled,
-            )
-            .await;
+            let desired = self.capture_desired();
+            self.apply_capture(desired).await;
         } else {
             self.mesh
                 .send(peer, focus_message(self.focus, self.generation, None, 0, 0))
@@ -2747,13 +2784,8 @@ impl Runtime {
                 .await;
             self.force_focus_takeover = false;
         }
-        set_local_capture(
-            &self.helper,
-            &mut self.local_capture,
-            self.focus != self.local,
-            self.session_enabled,
-        )
-        .await;
+        let desired = self.capture_desired();
+        self.apply_capture(desired).await;
     }
 
     async fn on_disconnected(&mut self, peer: PeerId, network: String) {
@@ -2804,13 +2836,8 @@ impl Runtime {
                 &self.focus_generation_path,
             );
         }
-        set_local_capture(
-            &self.helper,
-            &mut self.local_capture,
-            self.focus != self.local,
-            self.session_enabled,
-        )
-        .await;
+        let desired = self.capture_desired();
+        self.apply_capture(desired).await;
     }
 
     async fn on_pointer(
@@ -2830,11 +2857,7 @@ impl Runtime {
         if active.as_deref() != Some(network.as_str())
             || !self.connected.contains(&peer)
             || self.focus != self.local
-            || !inbound_session_allows_input(
-                self.session_enabled,
-                self.logind_lockdown,
-                self.remote_lock_allowed,
-            )
+            || !self.inbound_allowed()
             || events.len() > 64
             || events
                 .iter()
@@ -2842,6 +2865,7 @@ impl Runtime {
         {
             return;
         }
+        self.mark_remote_input();
         let mut events = events;
         self.pointer_scaler.apply(&mut events);
         if epoch != self.generation as u32 {
@@ -3065,17 +3089,14 @@ impl Runtime {
         };
         if source != peer
             || self.focus != self.local
-            || !inbound_session_allows_input(
-                self.session_enabled,
-                self.logind_lockdown,
-                self.remote_lock_allowed,
-            )
+            || !self.inbound_allowed()
             || epoch != self.generation as u32
             || events.len() > 512
             || !inbound_input_allowed(&events)
         {
             return;
         }
+        self.mark_remote_input();
         let mut events = self.shortcut_filter.filter(&events);
         self.pointer_scaler.apply(&mut events);
         if self.warp_pending
@@ -3201,7 +3222,7 @@ impl Runtime {
                 // queues ReleaseAll. Remote->remote
                 // changes still need an explicit one.
                 let will_release =
-                    self.local_capture && (self.focus == self.local || !self.session_enabled);
+                    self.local_capture && (self.focus == self.local || !self.session_enabled());
                 if !will_release {
                     self.shortcut_filter.reset();
                     send_helper(&self.helper, HelperCommand::ReleaseAll).await;
@@ -3221,22 +3242,15 @@ impl Runtime {
                 self.local,
                 &self.focus_generation_path,
             );
-            set_local_capture(
-                &self.helper,
-                &mut self.local_capture,
-                self.focus != self.local,
-                self.session_enabled,
-            )
-            .await;
+            let desired = self.capture_desired();
+            self.apply_capture(desired).await;
             if self.focus == self.local {
                 // A peer can enter an edge of a node that
                 // already owns focus (for example the
                 // first crossing after a manual takeover).
                 // Warp on every edge-side handoff, not only
                 // when the local focus bit changed.
-                if let Some(side) = side.as_deref().filter(|_| {
-                    (self.session_enabled && !self.logind_lockdown) || self.remote_lock_allowed
-                }) {
+                if let Some(side) = side.as_deref().filter(|_| self.inbound_allowed()) {
                     // A warp leaves the target cursor
                     // on the outer pixel. KWin can
                     // emit one delayed entry edge after
@@ -3318,9 +3332,7 @@ impl Runtime {
             // Replay pointer packets that arrived
             // before the TCP Focus message established
             // this epoch.
-            if self.focus == self.local
-                && ((self.session_enabled && !self.logind_lockdown) || self.remote_lock_allowed)
-            {
+            if self.focus == self.local && self.inbound_allowed() {
                 let expected = self.generation as u32;
                 let mut early = Vec::new();
                 let mut remaining = Vec::new();
@@ -3541,13 +3553,8 @@ impl Runtime {
                 self.local,
                 &self.focus_generation_path,
             );
-            set_local_capture(
-                &self.helper,
-                &mut self.local_capture,
-                self.focus != self.local,
-                self.session_enabled,
-            )
-            .await;
+            let desired = self.capture_desired();
+            self.apply_capture(desired).await;
         }
         refresh_network_status(
             &self.shared_status,
@@ -3595,7 +3602,8 @@ impl Runtime {
         if active.as_deref() != Some(network.as_str()) {
             return;
         }
-        self.session_enabled = false;
+        self.network_presence = NetworkPresence::Closed;
+        self.capture_intent = CaptureIntent::Off;
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
             status.pairing_error = Some(format!("network closed by {}", hex(&sender.0)));
@@ -3735,13 +3743,7 @@ impl Runtime {
         self.focus_guard_until = Some(Instant::now() + Duration::from_millis(40));
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        set_local_capture(
-            &self.helper,
-            &mut self.local_capture,
-            false,
-            self.session_enabled,
-        )
-        .await;
+        self.apply_capture(false).await;
         self.mesh
             .broadcast(focus_message_with(
                 self.local,
@@ -3789,7 +3791,7 @@ impl Runtime {
         let now = Instant::now();
         let right_shift_escape = self.right_shift_escape.observe(&events, now);
         let emergency = self.focus_hotkey.feed(&events);
-        if !self.session_enabled {
+        if !self.session_enabled() {
             self.right_shift_escape.reset();
             return;
         }
@@ -3954,16 +3956,6 @@ mod logind_policy_tests {
             logind_policy(&state(Some(false), None), TARGET),
             LogindPolicy::Unknown
         );
-    }
-
-    #[test]
-    fn inbound_input_requires_an_enabled_unlocked_session_or_locked_remote_opt_in() {
-        assert!(super::inbound_session_allows_input(true, false, false));
-        assert!(!super::inbound_session_allows_input(false, false, false));
-        assert!(!super::inbound_session_allows_input(true, true, false));
-        assert!(!super::inbound_session_allows_input(false, true, false));
-        assert!(super::inbound_session_allows_input(false, true, true));
-        assert!(super::inbound_session_allows_input(true, true, true));
     }
 
     #[test]

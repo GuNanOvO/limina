@@ -163,6 +163,34 @@ impl TargetLeaseState {
     }
 }
 
+pub fn inbound_allowed(
+    presence: NetworkPresence,
+    session: PlatformSession,
+    remote_lock_allowed: bool,
+) -> bool {
+    presence == NetworkPresence::Active
+        && (session == PlatformSession::Allowed || remote_lock_allowed)
+}
+
+pub fn edge_allowed(
+    presence: NetworkPresence,
+    capture: CaptureIntent,
+    remote_input_active: bool,
+) -> Result<(), RejectReason> {
+    if presence != NetworkPresence::Active {
+        return Err(match presence {
+            NetworkPresence::Away => RejectReason::Away,
+            NetworkPresence::Left | NetworkPresence::Closed => RejectReason::Unreachable,
+            NetworkPresence::Active => unreachable!(),
+        });
+    }
+    if capture == CaptureIntent::On || remote_input_active {
+        Ok(())
+    } else {
+        Err(RejectReason::CaptureOff)
+    }
+}
+
 pub fn origin_allowed(
     presence: NetworkPresence,
     capture: CaptureIntent,
@@ -537,6 +565,59 @@ mod tests {
                 InputOrigin::RemoteRelay
             ),
             InputDisposition::Reject(RejectReason::NotTarget)
+        );
+    }
+
+    #[test]
+    fn inbound_allowed_ignores_capture_and_handles_remote_lock() {
+        assert!(inbound_allowed(
+            NetworkPresence::Active,
+            PlatformSession::Allowed,
+            false
+        ));
+        assert!(!inbound_allowed(
+            NetworkPresence::Active,
+            PlatformSession::Locked,
+            false
+        ));
+        assert!(inbound_allowed(
+            NetworkPresence::Active,
+            PlatformSession::Locked,
+            true
+        ));
+        assert!(!inbound_allowed(
+            NetworkPresence::Away,
+            PlatformSession::Allowed,
+            false
+        ));
+        assert!(!inbound_allowed(
+            NetworkPresence::Away,
+            PlatformSession::Locked,
+            true
+        ));
+    }
+
+    #[test]
+    fn edge_gate_separates_origin_from_return() {
+        assert_eq!(
+            edge_allowed(NetworkPresence::Active, CaptureIntent::On, false),
+            Ok(())
+        );
+        assert_eq!(
+            edge_allowed(NetworkPresence::Active, CaptureIntent::Off, false),
+            Err(RejectReason::CaptureOff)
+        );
+        assert_eq!(
+            edge_allowed(NetworkPresence::Active, CaptureIntent::Off, true),
+            Ok(())
+        );
+        assert_eq!(
+            edge_allowed(NetworkPresence::Away, CaptureIntent::On, true),
+            Err(RejectReason::Away)
+        );
+        assert_eq!(
+            edge_allowed(NetworkPresence::Left, CaptureIntent::On, true),
+            Err(RejectReason::Unreachable)
         );
     }
 
