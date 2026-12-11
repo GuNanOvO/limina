@@ -1568,6 +1568,53 @@ impl Runtime {
         let _ = pending.reply.send(Reply::ok("focus moved", None));
     }
 
+    async fn return_to_source(
+        &mut self,
+        target: PeerId,
+        side: Side,
+        reply: oneshot::Sender<Reply>,
+    ) {
+        let Some(lease) = self.input_lease.lease() else {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::FocusNotLocal,
+                "no input lease to return",
+            ));
+            return;
+        };
+        if lease.source != target {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::FocusNotLocal,
+                "return edge is not the lease source",
+            ));
+            return;
+        }
+        self.input_lease.clear();
+        self.last_input_reject = None;
+        self.shortcut_filter.reset();
+        self.entry_edge = None;
+        self.focus = self.local;
+        self.apply_capture(false).await;
+        set_focus(
+            &self.shared_status,
+            self.local,
+            self.generation,
+            self.local,
+            &self.focus_generation_path,
+        );
+        self.mesh
+            .send(
+                target,
+                MeshMessage::LeaseRelease {
+                    target: hex(&self.local.0),
+                    source: hex(&target.0),
+                    epoch: lease.epoch,
+                },
+            )
+            .await;
+        tracing::info!(peer = %hex(&target.0), side = side.as_str(), "input lease returned");
+        let _ = reply.send(Reply::ok("focus returned", None));
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn on_lease_claim(
         &mut self,
@@ -1712,6 +1759,35 @@ impl Runtime {
             .await;
     }
 
+    async fn release_local_focus(&mut self) {
+        if self.focus != self.local {
+            self.mesh
+                .send(
+                    self.focus,
+                    MeshMessage::LeaseRelease {
+                        target: hex(&self.focus.0),
+                        source: hex(&self.local.0),
+                        epoch: self.generation,
+                    },
+                )
+                .await;
+        }
+        self.focus = self.local;
+        self.entry_edge = None;
+        self.input_lease.clear();
+        self.last_input_reject = None;
+        self.shortcut_filter.reset();
+        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+        self.apply_capture(false).await;
+        set_focus(
+            &self.shared_status,
+            self.local,
+            self.generation,
+            self.local,
+            &self.focus_generation_path,
+        );
+    }
+
     async fn on_lease_release(&mut self, peer: PeerId, target: String, source: String, epoch: u64) {
         let Some(target) = parse_peer(&target) else {
             return;
@@ -1724,7 +1800,7 @@ impl Runtime {
             return;
         }
         if source == self.local && target == peer && self.focus == peer {
-            self.reclaim_local_focus().await;
+            self.release_local_focus().await;
         }
     }
 
@@ -1790,7 +1866,7 @@ impl Runtime {
             )
             .await;
         self.input_lease.clear();
-        self.reclaim_local_focus().await;
+        self.release_local_focus().await;
     }
 
     async fn apply_capture(&mut self, desired: bool) {
@@ -2215,6 +2291,10 @@ impl Runtime {
                 )
                 .with_param("peer", hex(&target.0)),
             );
+            return;
+        }
+        if self.capture_intent == CaptureIntent::Off && self.lease_active() {
+            self.return_to_source(target, side, reply).await;
             return;
         }
         if allow_dwell && self.settings.edge_dwell_ms > 0 {

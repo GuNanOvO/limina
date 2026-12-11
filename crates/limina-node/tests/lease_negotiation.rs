@@ -92,6 +92,25 @@ impl Source {
         true
     }
 
+    fn receive_release(&mut self, from: PeerId, message: MeshMessage) -> bool {
+        let MeshMessage::LeaseRelease { target, source, .. } = message else {
+            return false;
+        };
+        if source != hex(&self.local.0) || target != hex(&from.0) || self.focus != from {
+            return false;
+        }
+        self.focus = self.local;
+        self.captured = false;
+        true
+    }
+
+    fn disconnect(&mut self, _peer: PeerId) -> bool {
+        let had_state = self.pending.take().is_some() || self.focus != self.local;
+        self.focus = self.local;
+        self.captured = false;
+        had_state
+    }
+
     fn timeout(&mut self, now: Instant) -> bool {
         let Some(pending) = self.pending.take() else {
             return false;
@@ -182,6 +201,41 @@ fn reject_for_another_epoch_does_not_cancel() {
     };
     assert!(!source.reject(B, wrong_epoch));
     assert!(source.pending.is_some());
+}
+
+#[test]
+fn target_return_releases_source_and_clears_target_lease() {
+    let mut target = TargetLeaseState::new(LeasePolicy::LocalPriority);
+    target.try_acquire(B, A, 7, 100, TTL_MS).expect("lease");
+    let mut source = Source::new(A);
+    source.focus = B;
+    source.captured = true;
+
+    let release = MeshMessage::LeaseRelease {
+        target: hex(&B.0),
+        source: hex(&A.0),
+        epoch: 7,
+    };
+    assert!(source.receive_release(B, release));
+    target.clear();
+    assert_eq!(source.focus, A);
+    assert!(!source.captured);
+    assert!(!target.is_active(101));
+}
+
+#[test]
+fn disconnect_clears_pending_and_active_lease() {
+    let mut source = Source::new(A);
+    source.claim(B, 9, Instant::now());
+    assert!(source.disconnect(B));
+    assert!(source.pending.is_none());
+    assert_eq!(source.focus, A);
+    assert!(!source.captured);
+
+    let mut target = TargetLeaseState::new(LeasePolicy::LocalPriority);
+    target.try_acquire(B, A, 7, 100, TTL_MS).expect("lease");
+    target.clear();
+    assert!(!target.is_active(101));
 }
 
 #[test]

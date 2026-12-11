@@ -215,20 +215,6 @@ pub struct KeyUpAll {
     pub epoch: u32,
 }
 
-/// Receiver acknowledges the highest applied input sequence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InputApplied {
-    pub epoch: u32,
-    pub seq: u32,
-}
-
-/// Liveness message. Both directions send these regardless of traffic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Heartbeat {
-    pub epoch: u32,
-    pub seq: u32,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputAnnounce {
     pub id: u16,
@@ -442,8 +428,6 @@ pub enum Message {
     FocusReleased(FocusReleased),
     InputState(InputState),
     KeyUpAll(KeyUpAll),
-    InputApplied(InputApplied),
-    Heartbeat(Heartbeat),
     Input(InputBatch),
     Clipboard(ClipboardMessage),
 }
@@ -601,8 +585,6 @@ mod tests {
             keys: vec![30, 31],
         }));
         round_trip(&Message::KeyUpAll(KeyUpAll { peer, epoch: 2 }));
-        round_trip(&Message::InputApplied(InputApplied { epoch: 2, seq: 9 }));
-        round_trip(&Message::Heartbeat(Heartbeat { epoch: 2, seq: 10 }));
         round_trip(&Message::Layout(LayoutAnnounce {
             revision: 1,
             outputs: vec![OutputAnnounce {
@@ -721,7 +703,7 @@ mod tests {
         "00",
     );
 
-    const INPUT_FRAME_GOLDEN: &str = "4c4d00010000000a0b020b02011e02000000";
+    const INPUT_FRAME_GOLDEN: &str = "4c4d00010000000a09020b02011e02000000";
 
     fn assert_frame_golden(message: Message, golden: &str) {
         let encoded = encode_frame(&message).expect("encode");
@@ -892,8 +874,7 @@ mod tests {
 
     #[test]
     fn trailing_bytes_are_rejected() {
-        let encoded =
-            encode_frame(&Message::Heartbeat(Heartbeat { epoch: 1, seq: 1 })).expect("encode");
+        let encoded = encode_frame(&Message::Hello(hello())).expect("encode");
         let mut body = encoded[HEADER_LEN..].to_vec();
         body.push(0xff);
         let mut framed = encoded[..HEADER_LEN].to_vec();
@@ -907,12 +888,11 @@ mod tests {
 
     #[test]
     fn trailing_bytes_after_frame_are_returned_as_unconsumed() {
-        let encoded =
-            encode_frame(&Message::Heartbeat(Heartbeat { epoch: 1, seq: 1 })).expect("encode");
+        let encoded = encode_frame(&Message::Hello(hello())).expect("encode");
         let mut buf = encoded.clone();
         buf.extend_from_slice(&[0, 1, 2]);
         let (message, consumed) = decode_frame(&buf).expect("decode");
-        assert_eq!(message, Message::Heartbeat(Heartbeat { epoch: 1, seq: 1 }));
+        assert_eq!(message, Message::Hello(hello()));
         assert_eq!(consumed, encoded.len());
     }
 
