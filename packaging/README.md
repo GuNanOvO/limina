@@ -194,3 +194,12 @@ pairing, a real KWin cursor edge crossing, target warp, local
 capture/injection, remote input from a non-focus node, non-focus cursor
 hiding, and helper restarts that leave the mesh intact. The remaining field
 test is physical hardware.
+
+## Windows
+
+`packaging/windows/` contains WiX, Scoop, winget, ZIP staging, and
+service-registration templates. They use `example.com` and `__VERSION__`
+placeholders; fill them in the release pipeline. Scoop installs per-user and
+does not register a service. The MSI template installs `limina-node` as the
+`LiminaNode` service; UAC/UIPI behavior still depends on the signed binary and
+service account policy. No kernel filter or virtual HID driver is shipped.

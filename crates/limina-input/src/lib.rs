@@ -4,7 +4,7 @@
 //! [`InputBackend`] factory) while the rest of the engine stays independent
 //! of Linux device APIs.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(target_os = "windows"), forbid(unsafe_code))]
 
 use std::collections::BTreeSet;
 use std::io;
@@ -14,6 +14,7 @@ use limina_proto::InputEvent as WireEvent;
 
 pub mod pointer;
 pub mod shortcuts;
+pub mod windows_convert;
 
 pub const EV_SYN: u16 = 0;
 pub const EV_KEY: u16 = 1;
@@ -185,7 +186,7 @@ pub use linux::{
 #[cfg(any(test, target_os = "windows", target_os = "macos"))]
 pub mod unsupported;
 
-#[cfg(any(test, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 pub mod windows;
 
 #[cfg(any(test, target_os = "macos"))]
@@ -196,25 +197,6 @@ mod platform_tests {
     use std::io;
 
     use crate::InputBackend;
-
-    #[test]
-    fn windows_skeleton_reports_unsupported() {
-        let backend = crate::windows::WindowsBackend;
-        assert_eq!(
-            backend
-                .discover()
-                .expect_err("skeleton must not discover")
-                .kind(),
-            io::ErrorKind::Unsupported
-        );
-        assert_eq!(
-            backend
-                .injector()
-                .expect_err("skeleton must not inject")
-                .kind(),
-            io::ErrorKind::Unsupported
-        );
-    }
 
     #[test]
     fn macos_skeleton_reports_unsupported() {

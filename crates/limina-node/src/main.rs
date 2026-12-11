@@ -11,6 +11,8 @@ mod control;
 mod helper_bridge;
 mod pairing;
 mod runtime;
+#[cfg(target_os = "windows")]
+mod windows_service;
 
 use clap::Parser;
 
@@ -20,5 +22,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_max_level(tracing::Level::INFO)
         .init();
     let args = cli::Args::parse();
+    #[cfg(target_os = "windows")]
+    if args.service {
+        return windows_service::run(args).map_err(Into::into);
+    }
     runtime::run(args).await
 }

@@ -12,5 +12,9 @@ tokio.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+crossbeam-queue.workspace = true
+windows-sys.workspace = true
+
 [lints]
 workspace = true

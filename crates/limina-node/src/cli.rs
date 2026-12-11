@@ -45,6 +45,10 @@ pub(crate) struct Args {
     /// Enable clipboard sharing with paired peers. Off by default.
     #[arg(long)]
     pub(crate) clipboard: bool,
+    /// Run under the Windows Service Control Manager.
+    #[cfg(target_os = "windows")]
+    #[arg(long)]
+    pub(crate) service: bool,
 }
 
 /// Local escape hatch for a single-keyboard setup: this chord is consumed by

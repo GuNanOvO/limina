@@ -1,0 +1,25 @@
+{
+  "version": "__VERSION__",
+  "description": "Keyboard and pointer sharing between machines over an authenticated mesh.",
+  "homepage": "https://example.com/limina",
+  "license": "MIT OR Apache-2.0",
+  "architecture": {
+    "64bit": {
+      "url": "https://example.com/limina/releases/download/v__VERSION__/limina-__VERSION__-windows-x86_64.zip",
+      "hash": "__SHA256__"
+    }
+  },
+  "bin": ["limina.exe", "limina-agent.exe", "limina-bridge.exe"],
+  "shortcuts": [["limina-agent.exe", "Limina"]],
+  "checkver": {
+    "url": "https://example.com/limina/releases/latest",
+    "regex": "v([\\d.]+)"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://example.com/limina/releases/download/v$version/limina-$version-windows-x86_64.zip"
+      }
+    }
+  }
+}

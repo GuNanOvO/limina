@@ -1,0 +1,22 @@
+PackageIdentifier: Limina.Limina
+PackageVersion: __VERSION__
+PackageLocale: en-US
+Publisher: Limina
+PackageName: Limina
+License: MIT OR Apache-2.0
+ShortDescription: Keyboard and pointer sharing between machines.
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: limina.exe
+        PortableCommandAlias: limina
+      - RelativeFilePath: limina-agent.exe
+        PortableCommandAlias: limina-agent
+      - RelativeFilePath: limina-bridge.exe
+        PortableCommandAlias: limina-bridge
+    InstallerUrl: https://example.com/limina/releases/download/v__VERSION__/limina-__VERSION__-windows-x86_64.zip
+    InstallerSha256: __SHA256__
+ManifestType: singleton
+ManifestVersion: 1.6.0

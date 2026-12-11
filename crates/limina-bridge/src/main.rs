@@ -2,7 +2,7 @@
 //! Backends only forward cursor hints and visibility requests. The bridge has
 //! no input device access and cannot grant focus.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(target_os = "windows"), forbid(unsafe_code))]
 
 mod backend;
 mod clipboard;
@@ -11,6 +11,9 @@ mod gnome;
 mod kwin;
 mod layer_shell;
 mod none;
+#[cfg(target_os = "windows")]
+mod windows;
+mod windows_display;
 mod x11;
 
 use std::path::{Path, PathBuf};
