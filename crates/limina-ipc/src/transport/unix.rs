@@ -49,7 +49,12 @@ fn peer_identity(stream: &UnixStream) -> PeerIdentity {
         .and_then(|cred| cred.pid())
         .and_then(|pid| u32::try_from(pid).ok());
     let exe = pid.and_then(peer_exe);
-    PeerIdentity { pid, uid, exe }
+    PeerIdentity {
+        pid,
+        uid,
+        exe,
+        session_id: None,
+    }
 }
 
 fn peer_exe(pid: u32) -> Option<PathBuf> {

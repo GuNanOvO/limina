@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
 
-use crate::{Args, WireMessage, handle_client};
+use crate::unix::{Args, handle_client};
+use limina_helper::WireMessage;
 
 /// Occupancy flag for the single active control connection.
 #[derive(Debug, Default)]

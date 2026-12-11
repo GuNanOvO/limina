@@ -24,7 +24,7 @@ use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
     ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-    WAIT_OBJECT_0,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     EXPLICIT_ACCESS_W, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SE_KERNEL_OBJECT, SET_ACCESS,
@@ -34,7 +34,7 @@ use windows_sys::Win32::Security::{
     ACL, CreateWellKnownSid, EqualSid, GetTokenInformation, InitializeSecurityDescriptor,
     OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
     SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER,
-    TokenUser, WinLocalSystemSid,
+    TokenUser, WinInteractiveSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_APPEND_DATA, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
@@ -47,10 +47,15 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     WaitNamedPipeW,
 };
-use windows_sys::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+use windows_sys::Win32::System::RemoteDesktop::{
+    ProcessIdToSessionId, WTS_SESSION_INFOW, WTS_SESSIONSTATE_LOCK, WTSActive,
+    WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW,
+    WTSQuerySessionInformationW, WTSQueryUserToken, WTSSessionInfoEx,
+};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, ResetEvent, WaitForSingleObject,
+    CreateEventW, CreateProcessAsUserW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, ResetEvent, STARTUPINFOW, WaitForSingleObject,
 };
 
 use super::{BoxStream, ControlConnection, PeerIdentity};
@@ -73,14 +78,16 @@ const SECURITY_DESCRIPTOR_REVISION_1: u32 = 1;
 pub struct ControlListener {
     path: PathBuf,
     pending: Option<NamedPipeServer>,
+    audience: PipeAudience,
 }
 
 impl ControlListener {
     pub(super) async fn bind(path: &Path) -> io::Result<Self> {
-        let pending = create_pipe_instance(path, true)?;
+        let pending = create_pipe_instance(path, true, PipeAudience::Interactive)?;
         Ok(Self {
             path: path.to_path_buf(),
             pending: Some(pending),
+            audience: PipeAudience::Interactive,
         })
     }
 
@@ -88,12 +95,12 @@ impl ControlListener {
     pub async fn accept(&mut self) -> io::Result<ControlConnection> {
         let server = match self.pending.take() {
             Some(server) => server,
-            None => create_pipe_instance(&self.path, false)?,
+            None => create_pipe_instance(&self.path, false, self.audience)?,
         };
         // Keep a listening instance available for the next client while this
         // one connects. If instance creation fails the current accept still
         // proceeds; the next accept retries and surfaces the error.
-        if let Ok(next) = create_pipe_instance(&self.path, false) {
+        if let Ok(next) = create_pipe_instance(&self.path, false, self.audience) {
             self.pending = Some(next);
         }
         server.connect().await?;
@@ -105,6 +112,24 @@ impl ControlListener {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Bind a helper pipe that only the current interactive user and SYSTEM may
+/// connect to. The service is LocalSystem; the helper runs in the user's
+/// session, so this is the narrowest DACL that still permits service control.
+pub async fn bind_current_user(path: &Path) -> io::Result<ControlListener> {
+    let pending = create_pipe_instance(path, true, PipeAudience::CurrentUser)?;
+    Ok(ControlListener {
+        path: path.to_path_buf(),
+        pending: Some(pending),
+        audience: PipeAudience::CurrentUser,
+    })
+}
+
+pub fn current_session_id() -> Option<u32> {
+    let mut session = 0u32;
+    // SAFETY: ProcessIdToSessionId writes one u32 into the provided slot.
+    (unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } != 0).then_some(session)
 }
 
 pub(super) async fn connect_stream(path: &Path) -> io::Result<BoxStream> {
@@ -147,9 +172,73 @@ pub(super) async fn connect_stream(path: &Path) -> io::Result<BoxStream> {
     }
 }
 
-fn create_pipe_instance(path: &Path, first: bool) -> io::Result<NamedPipeServer> {
+pub(super) async fn connect_user_stream(path: &Path, expected_exe: &Path) -> io::Result<BoxStream> {
     let name = wide(path.as_os_str());
-    let mut security = PipeSecurity::new()?;
+    let deadline = Instant::now()
+        .checked_add(CONNECT_BUSY_TIMEOUT)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
+    loop {
+        // SAFETY: same arguments as connect_stream; this client intentionally
+        // does not require a LocalSystem server.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                CLIENT_ACCESS,
+                0,
+                null(),
+                OPEN_EXISTING,
+                CLIENT_OPEN_FLAGS,
+                null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            // SAFETY: CreateFileW returned a fresh overlapped pipe handle.
+            let client = unsafe { NamedPipeClient::from_raw_handle(handle as RawHandle) }?;
+            verify_server_image(client.as_raw_handle() as HANDLE, expected_exe)?;
+            return Ok(Box::new(client));
+        }
+        let err = io::Error::last_os_error();
+        let busy = err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32);
+        if !busy || Instant::now() >= deadline {
+            return Err(err);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn verify_server_image(pipe: HANDLE, expected: &Path) -> io::Result<()> {
+    let mut server_pid = 0u32;
+    // SAFETY: `pipe` is a connected client handle and the out slot is valid.
+    if unsafe { GetNamedPipeServerProcessId(pipe, &mut server_pid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let Some(image) = process_image(server_pid) else {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "helper server image unavailable",
+        ));
+    };
+    if image == expected {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "helper pipe server is {}, expected {}",
+                image.display(),
+                expected.display()
+            ),
+        ))
+    }
+}
+
+fn create_pipe_instance(
+    path: &Path,
+    first: bool,
+    audience: PipeAudience,
+) -> io::Result<NamedPipeServer> {
+    let name = wide(path.as_os_str());
+    let mut security = PipeSecurity::new(audience)?;
     let attributes = security.attributes();
     let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
     if first {
@@ -179,7 +268,16 @@ fn create_pipe_instance(path: &Path, first: bool) -> io::Result<NamedPipeServer>
     unsafe { NamedPipeServer::from_raw_handle(handle as RawHandle) }
 }
 
-/// DACL and security descriptor granting the active interactive user client
+#[derive(Clone, Copy)]
+enum PipeAudience {
+    /// Service control: any interactive user may connect, but only SYSTEM may
+    /// create pipe instances.
+    Interactive,
+    /// Per-session helper: only the helper's own user and SYSTEM.
+    CurrentUser,
+}
+
+/// DACL and security descriptor granting the configured audience client
 /// access and LocalSystem full pipe access.
 struct PipeSecurity {
     descriptor: SECURITY_DESCRIPTOR,
@@ -190,48 +288,31 @@ struct PipeSecurity {
 }
 
 impl PipeSecurity {
-    fn new() -> io::Result<Self> {
+    fn new(audience: PipeAudience) -> io::Result<Self> {
         let own_token = process_token()?;
         let own_user = TokenUserSid::from_token(own_token.raw())?;
         let system_sid = local_system_sid()?;
         let system_sid_ptr: PSID = system_sid.as_ptr().cast_mut().cast();
 
-        // A LocalSystem service's own token identifies only SYSTEM, which
-        // would lock out the interactive user the per-session helper runs as.
-        // Resolve the active console session's user and grant that SID. If it
-        // cannot be resolved, fail closed; never widen to a group such as
-        // Authenticated Users or Everyone.
         // SAFETY: both SIDs are valid and alive for this call.
         let running_as_system = unsafe { EqualSid(own_user.sid(), system_sid_ptr) } != 0;
-        let session_user;
-        let interactive_sid = if running_as_system {
-            session_user = active_console_user_sid()?;
-            session_user.sid()
-        } else {
-            // Development and non-service runs: the daemon already runs as
-            // the interactive user that needs access.
-            own_user.sid()
-        };
-
         let mut entries = Vec::with_capacity(2);
-        if running_as_system {
-            // The service creates every pipe instance, so SYSTEM keeps the
-            // instance-creation right. The interactive user gets only
-            // CLIENT_ACCESS, which omits FILE_CREATE_PIPE_INSTANCE and thus
-            // cannot arm a squatted instance under this name.
+        if matches!(audience, PipeAudience::Interactive) && running_as_system {
+            // Service control: interactive users only get client access, so
+            // they cannot create a competing pipe instance.
+            let interactive = well_known_sid(WinInteractiveSid)?;
+            entries.push(explicit_access(
+                interactive.as_ptr().cast_mut().cast(),
+                CLIENT_ACCESS,
+            ));
             entries.push(explicit_access(system_sid_ptr, SERVER_ACCESS));
-            // SAFETY: both SIDs come from successful calls above and stay
-            // alive for this call.
-            if unsafe { EqualSid(interactive_sid, system_sid_ptr) } == 0 {
-                entries.push(explicit_access(interactive_sid, CLIENT_ACCESS));
-            }
         } else {
-            // A development daemon and its clients share this token, so there
-            // is no privilege boundary to protect; the daemon still needs the
-            // instance-creation right to keep accepting connections.
-            entries.push(explicit_access(interactive_sid, SERVER_ACCESS));
+            // A development daemon, or a per-session helper running as the
+            // target user, shares its token with its clients. The pipe is
+            // reachable only by that user and SYSTEM. The service is SYSTEM.
+            entries.push(explicit_access(own_user.sid(), SERVER_ACCESS));
             // SAFETY: both SIDs are valid and alive for this call.
-            if unsafe { EqualSid(interactive_sid, system_sid_ptr) } == 0 {
+            if unsafe { EqualSid(own_user.sid(), system_sid_ptr) } == 0 {
                 entries.push(explicit_access(system_sid_ptr, SERVER_ACCESS));
             }
         }
@@ -379,56 +460,27 @@ fn process_is_local_system() -> bool {
     unsafe { EqualSid(user.sid(), system.as_ptr().cast_mut().cast()) != 0 }
 }
 
-/// Whether this process can act as the production pipe server: it is
-/// LocalSystem and there is an interactive console user to grant access.
+const SID_WORDS: usize = SECURITY_MAX_SID_SIZE as usize / size_of::<u32>();
+
 #[cfg(test)]
 pub(super) fn can_serve_system_pipe() -> bool {
-    process_is_local_system() && active_console_user_sid().is_ok()
+    process_is_local_system() && active_session_id().is_some()
 }
 
 /// SID of the user logged on to the active console session.
-fn active_console_user_sid() -> io::Result<TokenUserSid> {
-    // SAFETY: no arguments; returns u32::MAX when no console session is
-    // attached.
-    let session = unsafe { WTSGetActiveConsoleSessionId() };
-    // Session 0 is the non-interactive services session on supported Windows
-    // versions; a token there is not the interactive user this DACL targets.
-    if session == u32::MAX || session == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "no active console user session",
-        ));
-    }
-    let mut token = null_mut();
-    // SAFETY: `token` points at a writable HANDLE slot. WTSQueryUserToken
-    // succeeds only when the caller holds SE_TCB_NAME (LocalSystem does) and
-    // a user is logged on to the session.
-    if unsafe { WTSQueryUserToken(session, &mut token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let token = OwnedHandle::new(token)?;
-    TokenUserSid::from_token(token.raw())
-}
-
-const SID_WORDS: usize = SECURITY_MAX_SID_SIZE as usize / size_of::<u32>();
-
-fn local_system_sid() -> io::Result<[u32; SID_WORDS]> {
+fn well_known_sid(kind: i32) -> io::Result<[u32; SID_WORDS]> {
     let mut sid = [0u32; SID_WORDS];
     let mut length = SECURITY_MAX_SID_SIZE;
     // SAFETY: `sid` is SECURITY_MAX_SID_SIZE bytes and `length` is its size
     // in bytes.
-    if unsafe {
-        CreateWellKnownSid(
-            WinLocalSystemSid,
-            null_mut(),
-            sid.as_mut_ptr().cast(),
-            &mut length,
-        )
-    } == 0
-    {
+    if unsafe { CreateWellKnownSid(kind, null_mut(), sid.as_mut_ptr().cast(), &mut length) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(sid)
+}
+
+fn local_system_sid() -> io::Result<[u32; SID_WORDS]> {
+    well_known_sid(WinLocalSystemSid)
 }
 
 /// Whether the process token for `pid` belongs to LocalSystem.
@@ -532,11 +584,168 @@ fn client_identity(server: &NamedPipeServer) -> PeerIdentity {
         return PeerIdentity::default();
     }
     let exe = process_image(pid);
+    let mut session_id = 0u32;
+    // SAFETY: ProcessIdToSessionId writes one u32 into the provided slot.
+    let session_id = if unsafe { ProcessIdToSessionId(pid, &mut session_id) } != 0 {
+        Some(session_id)
+    } else {
+        None
+    };
     PeerIdentity {
         pid: Some(pid),
         uid: None,
         exe,
+        session_id,
     }
+}
+
+/// Active interactive session, preferring the console and falling back to
+/// an active RDP session.
+pub fn active_session_id() -> Option<u32> {
+    // Prefer an actually active session. The console session id can still be
+    // reported while that session is disconnected (for example an RDP login),
+    // so enumerate before falling back.
+    // SAFETY: WTSGetActiveConsoleSessionId has no preconditions.
+    let console = unsafe { WTSGetActiveConsoleSessionId() };
+    let mut sessions: *mut WTS_SESSION_INFOW = null_mut();
+    let mut count = 0u32;
+    // SAFETY: the out parameters are valid; WTS owns the returned array.
+    let ok = unsafe { WTSEnumerateSessionsW(null_mut(), 0, 1, &mut sessions, &mut count) };
+    if ok == 0 || sessions.is_null() {
+        return (console != u32::MAX && console != 0).then_some(console);
+    }
+    let mut console_active = None;
+    let mut any_active = None;
+    // SAFETY: WTS returned `count` initialized entries.
+    for index in 0..count as usize {
+        // SAFETY: WTS allocated `count` initialized entries.
+        let session = unsafe { &*sessions.add(index) };
+        if session.State == WTSActive && session.SessionId != 0 {
+            any_active.get_or_insert(session.SessionId);
+            if session.SessionId == console {
+                console_active = Some(session.SessionId);
+            }
+        }
+    }
+    // SAFETY: WTSEnumerateSessionsW allocated this array.
+    unsafe { WTSFreeMemory(sessions.cast()) };
+    console_active.or(any_active)
+}
+/// Whether the session's input desktop is locked. `None` means the query is
+/// unavailable and callers must fail closed.
+pub fn session_locked(session: u32) -> Option<bool> {
+    let mut buffer: *mut u16 = null_mut();
+    let mut bytes = 0u32;
+    // SAFETY: the out parameters are valid; WTS owns the returned buffer.
+    let ok = unsafe {
+        WTSQuerySessionInformationW(
+            null_mut(),
+            session,
+            WTSSessionInfoEx,
+            &mut buffer,
+            &mut bytes,
+        )
+    };
+    if ok == 0 || buffer.is_null() {
+        return None;
+    }
+    let result = if bytes as usize >= size_of::<WTSINFOEXW>() {
+        // SAFETY: the buffer is at least a full WTSINFOEXW.
+        let info = unsafe { &*(buffer.cast::<WTSINFOEXW>()) };
+        if info.Level == 1 {
+            // SAFETY: Level 1 selects the level-1 arm of the union.
+            let flags = unsafe { info.Data.WTSInfoExLevel1.SessionFlags };
+            Some(flags == WTS_SESSIONSTATE_LOCK as i32)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // SAFETY: WTSQuerySessionInformationW allocated this buffer.
+    unsafe { WTSFreeMemory(buffer.cast()) };
+    result
+}
+
+/// Start the per-session helper with the active user's token. The service
+/// runs as LocalSystem in Session 0; this is the only process that must cross
+/// into an interactive session.
+pub fn spawn_session_helper(
+    helper: &Path,
+    pipe: &Path,
+    session: u32,
+    require_exe: Option<&Path>,
+) -> io::Result<u32> {
+    let mut token = null_mut();
+    // SAFETY: WTSQueryUserToken returns a new primary token for the session.
+    if unsafe { WTSQueryUserToken(session, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token = OwnedHandle::new(token)?;
+    let mut command = format!(
+        "\"{}\" --pipe \"{}\" --session {session}",
+        helper.display(),
+        pipe.display()
+    );
+    if let Some(exe) = require_exe {
+        command.push_str(&format!(" --require-exe \"{}\"", exe.display()));
+    }
+    let application = wide(helper.as_os_str());
+    let mut command: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..STARTUPINFOW::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    // SAFETY: all buffers are NUL-terminated and live for the call; the
+    // returned process/thread handles are closed below.
+    let ok = unsafe {
+        CreateProcessAsUserW(
+            token.raw(),
+            application.as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            0,
+            null(),
+            null(),
+            &startup,
+            &mut process,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if !process.hThread.is_null() {
+        // SAFETY: CreateProcessAsUserW returned this thread handle.
+        unsafe { CloseHandle(process.hThread) };
+    }
+    if !process.hProcess.is_null() {
+        // SAFETY: CreateProcessAsUserW returned this process handle.
+        unsafe { CloseHandle(process.hProcess) };
+    }
+    Ok(process.dwProcessId)
+}
+
+pub fn process_alive(pid: u32) -> bool {
+    // SAFETY: OpenProcess returns a new handle closed by OwnedHandle.
+    let process = unsafe { OpenProcess(0x0010_0000, 0, pid) };
+    let Ok(process) = OwnedHandle::new(process) else {
+        return false;
+    };
+    // SAFETY: the handle has SYNCHRONIZE access.
+    unsafe { WaitForSingleObject(process.raw(), 0) == WAIT_TIMEOUT }
+}
+
+pub fn terminate_process(pid: u32) {
+    // SAFETY: OpenProcess returns a new handle closed by OwnedHandle.
+    let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    let Ok(process) = OwnedHandle::new(process) else {
+        return;
+    };
+    // SAFETY: the handle was opened for PROCESS_TERMINATE.
+    let _ = unsafe { windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), 1) };
 }
 
 fn process_image(pid: u32) -> Option<PathBuf> {

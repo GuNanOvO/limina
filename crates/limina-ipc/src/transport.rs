@@ -3,11 +3,12 @@
 //! one compact JSON object per line, terminated by `\n`. This module only
 //! moves the socket plumbing out of the daemon, CLI, bridge, and agent.
 //! On Unix the transport uses Tokio's [`UnixListener`]/[`UnixStream`]. On
-//! Windows it uses byte-mode named pipes. The Windows listener applies a DACL
-//! that grants access only to the active interactive user and to LocalSystem;
-//! if that security descriptor cannot be built, binding fails instead of
-//! falling back to an accessible default descriptor. Windows clients reject a
-//! server that cannot be identified as LocalSystem.
+//! Windows it uses byte-mode named pipes. The daemon control listener applies
+//! a DACL that grants interactive logon SIDs client access and LocalSystem
+//! instance-creation access; per-session helper pipes use the helper user and
+//! LocalSystem. If the security descriptor cannot be built, binding fails
+//! instead of falling back to an accessible default descriptor. Windows
+//! clients reject a daemon server that is not LocalSystem.
 //! [`UnixListener`]: tokio::net::UnixListener
 //! [`UnixStream`]: tokio::net::UnixStream
 
@@ -30,9 +31,12 @@ use unix::{BlockingStream, connect_stream};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::ControlListener;
+use windows::{BlockingStream, connect_stream, connect_user_stream};
 #[cfg(windows)]
-use windows::{BlockingStream, connect_stream};
+pub use windows::{
+    ControlListener, active_session_id, bind_current_user, current_session_id, process_alive,
+    session_locked, spawn_session_helper, terminate_process,
+};
 
 #[cfg(not(any(unix, windows)))]
 compile_error!("limina-ipc control transport supports only Unix and Windows");
@@ -63,6 +67,7 @@ pub struct PeerIdentity {
     pub pid: Option<u32>,
     pub uid: Option<u32>,
     pub exe: Option<PathBuf>,
+    pub session_id: Option<u32>,
 }
 
 impl PeerIdentity {
@@ -84,6 +89,14 @@ pub async fn bind(path: &Path) -> io::Result<ControlListener> {
 /// Connect to the control endpoint at `path`.
 pub async fn connect(path: &Path) -> io::Result<ControlClient> {
     let stream = connect_stream(path).await?;
+    Ok(ControlClient::new(stream))
+}
+
+/// Connect to a per-user helper pipe and verify its server executable. Unlike
+/// the daemon control pipe the helper is intentionally not LocalSystem.
+#[cfg(windows)]
+pub async fn connect_user(path: &Path, expected_exe: &Path) -> io::Result<ControlClient> {
+    let stream = connect_user_stream(path, expected_exe).await?;
     Ok(ControlClient::new(stream))
 }
 

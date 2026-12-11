@@ -1,12 +1,11 @@
-use std::io::{BufRead, BufReader, IsTerminal, Write};
+use std::io::IsTerminal;
 use std::net::SocketAddr;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use limina_ipc::{Command, PeerOutputs, Reply, SettingsPatch, Status};
+use limina_ipc::{BlockingControlClient, Command, PeerOutputs, Reply, SettingsPatch, Status};
 use limina_proto::{
     LayoutAnnounce, LayoutEdge, OutputAnnounce, PeerId, Side, TopologyAnnounce, TopologyEdge,
     TopologyNode,
@@ -20,7 +19,6 @@ const SUDO_ARGV: &[&str] = &[SETUP_SCRIPT];
 #[derive(Debug, Parser)]
 #[command(name = "limina", version, about = "The threshold between machines")]
 struct Cli {
-    /// Daemon control socket. Defaults to /run/limina/control.sock, then $XDG_RUNTIME_DIR/limina/control.sock.
     #[arg(long, global = true)]
     control_socket: Option<PathBuf>,
 
@@ -2118,16 +2116,9 @@ fn yes_no(value: bool) -> &'static str {
 }
 
 fn send(socket: &Path, command: &Command) -> Result<Reply, Box<dyn std::error::Error>> {
-    let mut stream = UnixStream::connect(socket)?;
-    let mut payload = serde_json::to_vec(command)?;
-    payload.push(b'\n');
-    stream.write_all(&payload)?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
-        return Err("daemon closed the control socket".into());
-    }
-    Ok(serde_json::from_str(line.trim())?)
+    let mut client = BlockingControlClient::connect(socket)?;
+    let response = client.request(&serde_json::to_string(command)?)?;
+    Ok(serde_json::from_str(response.trim())?)
 }
 
 fn fail(message: impl std::fmt::Display) -> ExitCode {

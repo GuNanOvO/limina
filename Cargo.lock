@@ -1795,6 +1795,7 @@ version = "0.3.70"
 dependencies = [
  "clap",
  "limina-input",
+ "limina-ipc",
  "limina-proto",
  "sd-notify",
  "serde",

@@ -9,9 +9,16 @@ use std::path::PathBuf;
 
 mod transport;
 
+#[cfg(windows)]
+pub use transport::connect_user;
 pub use transport::{
     BlockingControlClient, ControlClient, ControlConnection, ControlListener, ControlReadHalf,
     ControlWriteHalf, DEFAULT_BLOCKING_TIMEOUT, PeerIdentity, WINDOWS_PIPE_PATH, bind, connect,
+};
+#[cfg(windows)]
+pub use transport::{
+    active_session_id, bind_current_user, current_session_id, process_alive, session_locked,
+    spawn_session_helper, terminate_process,
 };
 
 /// Resolve the daemon control endpoint. `LIMINA_CONTROL_SOCKET` overrides

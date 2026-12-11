@@ -5,17 +5,25 @@
 use std::io;
 use std::path::Path;
 
+use limina_ipc::ControlWriteHalf;
+#[cfg(unix)]
+use limina_ipc::connect;
+
+pub mod session;
 use limina_proto::{InputBatch, InputEvent};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+
+/// Helper wire-protocol version. A daemon refuses a helper with a different
+/// value rather than interpreting an incompatible request stream.
+pub const PROTOCOL_VERSION: &str = "1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Ping,
+    Version,
     Warmup,
     Prepare,
     Grab,
@@ -63,9 +71,8 @@ pub struct CaptureUpdate {
     pub message: String,
 }
 
-#[derive(Debug)]
 pub struct HelperClient {
-    writer: tokio::net::unix::OwnedWriteHalf,
+    writer: ControlWriteHalf,
     replies: mpsc::Receiver<WireMessage>,
     events: Option<mpsc::Receiver<InputEvent>>,
     activity: Option<mpsc::Receiver<bool>>,
@@ -77,8 +84,31 @@ pub struct HelperClient {
 
 impl HelperClient {
     pub async fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
-        let stream = UnixStream::connect(path).await?;
-        let (read, write) = stream.into_split();
+        Self::connect_with_expected(path, None).await
+    }
+
+    pub async fn connect_with_expected(
+        path: impl AsRef<Path>,
+        _expected_exe: Option<&Path>,
+    ) -> io::Result<Self> {
+        #[cfg(unix)]
+        let (mut read, write) = connect(path.as_ref()).await?.into_split();
+        #[cfg(windows)]
+        let (mut read, write) = {
+            let exe = _expected_exe
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|exe| exe.parent().map(|dir| dir.join("limina-helper.exe")))
+                })
+                .ok_or_else(|| io::Error::other("cannot resolve helper executable"))?;
+            limina_ipc::connect_user(path.as_ref(), &exe)
+                .await?
+                .into_split()
+        };
+        #[cfg(not(any(unix, windows)))]
+        let (mut read, write) = return Err(io::Error::other("unsupported platform"));
         let (reply_tx, replies) = mpsc::channel(64);
         let (event_tx, events) = mpsc::channel(1024);
         let (activity_tx, activity) = mpsc::channel::<bool>(16);
@@ -86,10 +116,12 @@ impl HelperClient {
         let (lost_tx, lost) = mpsc::channel(4);
         let (capture_tx, captures) = mpsc::channel(4);
         let reader = tokio::spawn(async move {
-            let mut lines = BufReader::new(read).lines();
+            let mut line = String::new();
             loop {
-                match lines.next_line().await {
-                    Ok(Some(line)) => match serde_json::from_str::<WireMessage>(&line) {
+                line.clear();
+                match read.read_line(&mut line).await {
+                    Ok(0) => break,
+                    Ok(_) => match serde_json::from_str::<WireMessage>(&line) {
                         Ok(WireMessage::Reply { ok, message }) => {
                             if reply_tx
                                 .send(WireMessage::Reply { ok, message })
@@ -126,7 +158,6 @@ impl HelperClient {
                             break;
                         }
                     },
-                    Ok(None) => break,
                     Err(err) => {
                         eprintln!("limina-helper-client: read failed: {err}");
                         break;
@@ -158,6 +189,10 @@ impl HelperClient {
     /// must notice this even while it has no command to send.
     pub fn is_closed(&self) -> bool {
         self.reader.is_finished()
+    }
+
+    pub async fn version(&mut self) -> io::Result<String> {
+        self.request(Request::Version).await
     }
 
     pub async fn warmup(&mut self) -> io::Result<()> {
@@ -211,13 +246,11 @@ impl HelperClient {
     /// Queue an input batch without waiting for a helper reply. The reply
     /// round-trip is on the hot path and used to stall release/warp commands.
     pub async fn apply_fast(&mut self, batch: &InputBatch) -> io::Result<()> {
-        let mut line = serde_json::to_vec(&Request::ApplyFast {
-            batch: batch.clone(),
-        })
-        .map_err(io::Error::other)?;
-        line.push(b'\n');
-        self.writer.write_all(&line).await?;
-        self.writer.flush().await
+        self.writer
+            .write_json_line(&Request::ApplyFast {
+                batch: batch.clone(),
+            })
+            .await
     }
 
     pub async fn release_all(&mut self) -> io::Result<()> {
@@ -229,10 +262,7 @@ impl HelperClient {
     }
 
     async fn request(&mut self, request: Request) -> io::Result<String> {
-        let mut line = serde_json::to_vec(&request).map_err(io::Error::other)?;
-        line.push(b'\n');
-        self.writer.write_all(&line).await?;
-        self.writer.flush().await?;
+        self.writer.write_json_line(&request).await?;
         loop {
             match tokio::time::timeout(std::time::Duration::from_secs(2), self.replies.recv()).await
             {
@@ -264,7 +294,7 @@ impl Drop for HelperClient {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod client_lifecycle_tests {
     use super::HelperClient;
     use std::time::Duration;
