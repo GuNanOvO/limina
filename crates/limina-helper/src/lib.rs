@@ -113,6 +113,12 @@ impl HelperClient {
         self.events.take()
     }
 
+    /// True once the reader has seen EOF or a protocol/read error. The daemon
+    /// must notice this even while it has no command to send.
+    pub fn is_closed(&self) -> bool {
+        self.reader.is_finished()
+    }
+
     pub async fn warmup(&mut self) -> io::Result<()> {
         self.request(Request::Warmup).await.map(|_| ())
     }
@@ -208,5 +214,36 @@ impl HelperClient {
 impl Drop for HelperClient {
     fn drop(&mut self) {
         self.reader.abort();
+    }
+}
+
+#[cfg(test)]
+mod client_lifecycle_tests {
+    use super::HelperClient;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn reader_closure_is_visible_while_the_client_is_idle() {
+        let path = std::env::temp_dir().join(format!(
+            "limina-helper-lifecycle-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind test socket");
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("accept test client");
+        });
+        let client = HelperClient::connect(&path)
+            .await
+            .expect("connect test client");
+        server.await.expect("server task");
+        for _ in 0..50 {
+            if client.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(client.is_closed(), "closed helper reader was not detected");
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -1535,10 +1535,11 @@ impl Runtime {
     }
 
     fn on_input_devices_unavailable(&mut self) {
-        // Stop the 15s regrab loop from repeatedly scanning an
-        // input-less machine. A later focus transition will
-        // request capture again if devices appear.
-        self.local_capture = false;
+        // Keep the requested capture state. The helper loop owns the retry
+        // and will grab as soon as a device appears or the helper restarts.
+        // Dropping this flag here made a later hotplug look like "not
+        // requested", so a remote focus could never get local input back.
+        tracing::debug!("local helper has no input devices; capture intent retained");
     }
 
     fn on_warp_started(&mut self, warp_generation: u32) {

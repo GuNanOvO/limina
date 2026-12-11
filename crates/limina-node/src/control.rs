@@ -262,7 +262,7 @@ pub(crate) async fn serve_control(
                 && matches!(peer_exe, Some(ProcExe::Unreadable))
                 && pid.is_some_and(|pid| cmdline_matches_allowlist(pid, &allowlist));
             if cross_uid_fallback {
-                tracing::warn!(
+                tracing::debug!(
                     uid,
                     pid = ?pid,
                     "control peer exe is unreadable cross-uid; accepted via cmdline allowlist"

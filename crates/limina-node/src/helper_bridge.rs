@@ -157,7 +157,16 @@ pub(crate) async fn helper_loop(
             tracing::debug!(%err, "startup helper release was a no-op");
         }
         tracing::info!("helper connected; local capture requested={capture_requested}");
-        let mut regrab = tokio::time::interval(Duration::from_millis(250));
+        // A helper can disappear while this loop is idle (device removal,
+        // service restart). Detect the dead reader and reconnect even when no
+        // command is queued. Otherwise the daemon keeps a stale helper handle
+        // and silently stops forwarding local input.
+        let mut health = tokio::time::interval(Duration::from_secs(1));
+        health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Do not hammer discover() on a machine with no keyboard/pointer.
+        // Keep the requested capture intent, though: a later hotplug or
+        // helper restart must restore the grab without another focus change.
+        let mut regrab = tokio::time::interval(Duration::from_secs(5));
         regrab.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pending_apply: Vec<InputEvent> = Vec::new();
         loop {
@@ -267,7 +276,6 @@ pub(crate) async fn helper_loop(
                                         }
                                         Err(err) if helper_has_no_devices(&err) => {
                                             captured = false;
-                                            capture_requested = false;
                                             let _ = node_events
                                                 .send(Event::InputDevicesUnavailable)
                                                 .await;
@@ -385,7 +393,6 @@ pub(crate) async fn helper_loop(
                                 }
                                 Err(err) if helper_has_no_devices(&err) => {
                                     captured = false;
-                                    capture_requested = false;
                                     let _ = node_events
                                         .send(Event::InputDevicesUnavailable)
                                         .await;
@@ -451,6 +458,12 @@ pub(crate) async fn helper_loop(
                         None => break,
                     }
                 }
+                _ = health.tick() => {
+                    if helper.is_closed() {
+                        tracing::warn!("helper connection closed; reconnecting");
+                        break;
+                    }
+                }
                 _ = regrab.tick(), if capture_requested && !captured => {
                     match helper.grab().await {
                         Ok(()) => {
@@ -465,7 +478,6 @@ pub(crate) async fn helper_loop(
                             }
                         }
                         Err(err) if helper_has_no_devices(&err) => {
-                            capture_requested = false;
                             let _ = node_events.send(Event::InputDevicesUnavailable).await;
                         }
                         Err(err) => tracing::warn!(%err, "helper re-grab failed"),
