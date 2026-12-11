@@ -5,7 +5,7 @@
 use limina_proto::{ClipboardMessage, LayoutAnnounce, OutputAnnounce, Side, TopologyAnnounce};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Resolve the daemon control socket. A root-owned system daemon uses
 /// `/run/limina/control.sock`; a per-user development daemon falls back to
@@ -14,17 +14,25 @@ pub fn default_control_socket() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("LIMINA_CONTROL_SOCKET") {
         return Some(PathBuf::from(path));
     }
-    let system = PathBuf::from("/run/limina/control.sock");
-    // The packaged system unit may not have created its socket yet (for
-    // example the tray autostarts before the first-run setup). Prefer the
-    // system path whenever the packaged unit is installed, otherwise a
-    // graphical bootstrap would get stuck on the per-user development path.
-    let system_unit = Path::new("/etc/systemd/system/limina-system.service");
-    if system.exists() || system_unit.exists() {
-        return Some(system);
+    #[cfg(unix)]
+    {
+        let system = PathBuf::from("/run/limina/control.sock");
+        // The packaged system unit may not have created its socket yet (for
+        // example the tray autostarts before the first-run setup). Prefer the
+        // system path whenever the packaged unit is installed, otherwise a
+        // graphical bootstrap would get stuck on the per-user development path.
+        let system_unit = std::path::Path::new("/etc/systemd/system/limina-system.service");
+        if system.exists() || system_unit.exists() {
+            return Some(system);
+        }
     }
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(|runtime| PathBuf::from(runtime).join("limina/control.sock"))
+    #[cfg(unix)]
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+    #[cfg(not(unix))]
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .or_else(|| std::env::var_os("TEMP"))
+        .or_else(|| std::env::var_os("TMP"));
+    runtime.map(|runtime| PathBuf::from(runtime).join("limina/control.sock"))
 }
 
 /// A clipboard event streamed to a subscribed bridge connection.

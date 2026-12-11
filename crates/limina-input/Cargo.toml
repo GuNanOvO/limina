@@ -7,8 +7,10 @@ rust-version.workspace = true
 
 [dependencies]
 limina-proto = { path = "../limina-proto" }
-evdev.workspace = true
 tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev.workspace = true
 
 [lints]
 workspace = true

@@ -5,7 +5,6 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -127,11 +126,25 @@ pub struct Paths {
 
 impl Paths {
     pub fn from_env() -> Result<Self, ConfigError> {
+        #[cfg(unix)]
         let config_base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
             .ok_or(ConfigError::MissingHome)?;
+        #[cfg(not(unix))]
+        let config_base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+            .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+            .ok_or(ConfigError::MissingHome)?;
+        #[cfg(unix)]
         let runtime_base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .ok_or(ConfigError::MissingRuntime)?;
+        #[cfg(not(unix))]
+        let runtime_base = std::env::var_os("XDG_RUNTIME_DIR")
+            .or_else(|| std::env::var_os("TEMP"))
+            .or_else(|| std::env::var_os("TMP"))
             .map(PathBuf::from)
             .ok_or(ConfigError::MissingRuntime)?;
         Ok(Self::from_dirs(
@@ -189,7 +202,7 @@ impl Identity {
             seed.copy_from_slice(&bytes);
             let signing = SigningKey::from_bytes(&seed);
             seed.fill(0);
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            set_private_mode(&path, 0o600)?;
             signing
         } else {
             let mut seed = Zeroizing::new([0u8; 32]);
@@ -524,13 +537,14 @@ impl PeerStore {
             }
         }
         let lock_path = self.path.with_extension("lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(lock_path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(lock_path)?;
         file.lock_exclusive()?;
         Ok(file)
     }
@@ -811,12 +825,19 @@ impl BootPermit {
 }
 
 pub fn boot_id() -> Result<String, ConfigError> {
-    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
-    let id = id.trim();
-    if id.is_empty() {
-        return Err(ConfigError::MissingBootId);
+    #[cfg(target_os = "linux")]
+    {
+        let id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(ConfigError::MissingBootId);
+        }
+        Ok(id.to_owned())
     }
-    Ok(id.to_owned())
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(ConfigError::MissingBootId)
+    }
 }
 
 fn load_or_create_tls(config_dir: &Path) -> Result<TlsIdentity, ConfigError> {
@@ -825,7 +846,7 @@ fn load_or_create_tls(config_dir: &Path) -> Result<TlsIdentity, ConfigError> {
     if cert_path.exists() && key_path.exists() {
         let cert = fs::read(&cert_path)?;
         let key = fs::read(&key_path)?;
-        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
+        set_private_mode(&key_path, 0o600)?;
         return Ok(TlsIdentity::from_parts(cert, key));
     }
     let tls = TlsIdentity::generate()?;
@@ -836,7 +857,7 @@ fn load_or_create_tls(config_dir: &Path) -> Result<TlsIdentity, ConfigError> {
 
 fn ensure_private_dir(path: &Path) -> Result<(), ConfigError> {
     fs::create_dir_all(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    set_private_mode(path, 0o700)?;
     Ok(())
 }
 
@@ -848,15 +869,31 @@ fn write_private(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
     }
     let temp = path.with_extension("tmp");
     let _ = fs::remove_file(&temp);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
     file.write_all(contents)?;
     file.sync_all()?;
     fs::rename(&temp, path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    set_private_mode(path, 0o600)?;
+    Ok(())
+}
+
+fn set_private_mode(path: &Path, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
     Ok(())
 }
 
@@ -898,7 +935,18 @@ fn hex_nibble(byte: u8) -> Result<u8, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
+
+    fn assert_private_mode(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(path).expect("metadata").mode() & 0o777, 0o600);
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(path.exists());
+        }
+    }
 
     #[test]
     fn identity_is_stable_and_private() {
@@ -914,7 +962,7 @@ mod tests {
         assert_eq!(loaded.peer_id(), peer);
         assert_eq!(loaded.public_key(), public);
         let path = dir.path().join(IDENTITY_FILE);
-        assert_eq!(fs::metadata(&path).expect("metadata").mode() & 0o777, 0o600);
+        assert_private_mode(&path);
         assert_eq!(fs::read_to_string(&path).expect("read").trim().len(), 64);
     }
 
@@ -926,13 +974,7 @@ mod tests {
         drop(identity);
         let loaded = Identity::load_or_create(dir.path()).expect("load");
         assert_eq!(loaded.tls().fingerprint(), pin);
-        assert_eq!(
-            fs::metadata(dir.path().join(TLS_KEY_FILE))
-                .expect("tls key metadata")
-                .mode()
-                & 0o777,
-            0o600
-        );
+        assert_private_mode(&dir.path().join(TLS_KEY_FILE));
         assert!(!loaded.tls().cert_der().is_empty());
     }
 
@@ -965,7 +1007,7 @@ mod tests {
         store.upsert(second.clone()).expect("upsert second");
         assert!(store.contains(first.peer_id));
         assert_eq!(store.get(first.peer_id), Some(&first));
-        assert_eq!(fs::metadata(&path).expect("metadata").mode() & 0o777, 0o600);
+        assert_private_mode(&path);
 
         let mut loaded = PeerStore::load(&path).expect("load");
         assert_eq!(loaded.iter().count(), 2);
@@ -1028,10 +1070,7 @@ mod tests {
         assert!(permit.is_enabled(1000, "boot-a"));
         assert!(!permit.is_enabled(1001, "boot-a"));
         assert!(!permit.is_enabled(1000, "boot-b"));
-        assert_eq!(
-            fs::metadata(permit.path()).expect("metadata").mode() & 0o777,
-            0o600
-        );
+        assert_private_mode(permit.path());
         permit.disable().expect("disable");
         assert!(!permit.is_enabled(1000, "boot-a"));
         permit.disable().expect("idempotent disable");
@@ -1124,6 +1163,7 @@ mod tests {
         assert_eq!(paths.permit_path(), Path::new("/runtime/limina/enabled"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn boot_id_is_available_on_linux() {
         let id = boot_id().expect("boot id");
