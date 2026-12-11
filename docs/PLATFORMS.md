@@ -1,73 +1,99 @@
-# Platform roadmap
+# Platform status and capability boundary
+
+Status date: 2026-12-12.
+
+This document is the public support statement. A feature marked **implemented**
+has code and automated tests; it is not a hardware-verification claim. A
+feature marked **unverified** must not be presented as working on that desktop
+or machine.
+
+## Capability matrix
+
+| Capability | KDE Wayland | GNOME Wayland | X11 | Windows | macOS |
+|---|---|---|---|---|---|
+| Ordinary interactive desktop | implemented; hardware unverified | implemented; hardware unverified | implemented; hardware unverified | implemented; hardware unverified | unsupported |
+| Edge/approach bridge | KWin script | GNOME Shell extension + bridge | XRandR/XCB bridge | service/helper backend; no desktop-edge bridge claim | unsupported |
+| Physical input capture | Linux helper (`evdev`) | Linux helper (`evdev`) | Linux helper (`evdev`) | per-session helper (low-level hooks/Raw Input) | unsupported |
+| Input injection | Linux helper (`uinput`) | Linux helper (`uinput`) | Linux helper (`uinput`) | `SendInput`; UIPI boundary applies | unsupported |
+| Lock-screen input | Linux only, explicit opt-in, bounded grace; hardware unverified | not supported as a verified path; lock screen not assumed | not verified | **unsupported** | **unsupported** |
+| UAC / secure desktop | not applicable | not applicable | not applicable | **unsupported** | not applicable |
+| Multi-monitor / per-output topology | implemented in layout/bridge; hardware unverified | implemented in layout/bridge; hardware unverified | implemented in X11 bridge/layout; hardware unverified | display geometry code exists; hardware unverified | unsupported |
+| SSH / no-keyboard CLI configuration | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI named-pipe path implemented; Windows host/CI unverified | not applicable |
+| Signed production package | Linux packaging separate | Linux packaging separate | Linux packaging separate | build/CI path exists; no production Authenticode certificate or Windows run | no |
+
+“Linux only” lock-screen support means the daemon can use logind lock state and
+an explicitly enabled, source-bound 60-second grace after unlock. It does not
+mean that a lock screen can be remotely unlocked on every Linux desktop.
 
 ## Linux / KDE Wayland
 
-Status: primary implementation.
+Status: primary implementation, historically exercised in QEMU; physical
+hardware verification pending.
 
 - KWin script reports outer-edge hints over D-Bus.
-- `limina-bridge` forwards hints to the daemon control socket.
+- `limina-bridge` forwards hints to the control endpoint.
 - `limina-helper` owns evdev/uinput and is the only input grabber/injector.
-- logind supplies active-session/lock state; remote unlock is verified on a
-  Plasma Wayland lock screen in QEMU.
-- N-machine layout announcements, UDP discovery, and capture hotplug exist.
+- logind supplies active-session/lock state; remote unlock is bounded to the
+  current source and requires explicit opt-in.
+- Per-output topology and multi-screen edge projection are implemented in the
+  layout layer; the KWin/bridge geometry path still needs a real multi-monitor
+  run before it can be called verified.
+
+## Linux / GNOME Wayland
+
+Status: implemented bridge/extension path; **hardware unverified**.
+
+- The GNOME backend and Shell extension are present under
+  `crates/limina-bridge` and `assets/gnome-shell`.
+- The extension uses Shell/Mutter barriers and reports screens; the input
+  capture/injection path is the same Linux helper as KDE.
+- The extension does not provide a lock-screen edge bridge. GNOME lock-screen
+  behavior is not claimed as supported or verified.
+- A GNOME logout/login or extension reload may be required after installation.
 
 ## Linux / X11
 
-Status: implemented edge bridge, needs field validation.
+Status: implemented XRandR/XCB bridge; **hardware unverified**.
 
-`limina-bridge` detects `XDG_SESSION_TYPE=x11` (or `--x11`) and polls the X11
-root pointer with XCB/x11rb. It forwards the same `edge` JSON command as the KWin
-bridge; the daemon/helper path is unchanged.
-
-Known limits:
-
-- root-screen outer edges only; nested Xinerama/RandR layouts need per-output
-  geometry;
-- X11 lock screen handling must still be validated;
-- XTest/uinput capture policy remains helper-owned.
+- XRandR monitor geometry is used for per-output edges and internal-seam
+  suppression.
+- XFixes cursor hide/show is paired; XTest is not used for capture.
+- Lock-screen behavior and traditional screensavers remain unverified.
+- Root-screen and nested/multi-monitor geometry need field acceptance before
+  being called verified.
 
 ## Windows
 
-Feasibility: possible, but not a port of the Linux helper.
+Status: normal interactive desktop implementation only; **hardware and CI
+unverified**.
 
-Required pieces:
-
-- low-level keyboard/mouse hook (`WH_KEYBOARD_LL`/`WH_MOUSE_LL`) or Raw Input;
-- `SendInput` injection with a dedicated process boundary;
-- monitor topology from `EnumDisplayMonitors`/`GetMonitorInfo`;
-- session lock detection via WTS APIs;
-- secure desktop/UAC is explicitly out of scope for remote unlock;
-- service/helper split and code-signing.
-
-The wire protocol (`limina-proto`) and pairing/TLS crates are platform-neutral;
-the current `limina-helper` is Linux-specific and must not be reused.
+- The LocalSystem service owns mesh/state/control; one helper runs per active
+  WTS session on an independent named pipe.
+- The helper owns low-level hooks, Raw Input, `SendInput`, and read-only local
+  key monitoring for emergency focus.
+- Control/helper pipes use DACL, executable identity, session checks, and an
+  optional Authenticode requirement; node/helper protocol and package versions
+  must match.
+- **Explicitly unsupported:** UAC elevation prompts, the secure desktop,
+  lock-screen input, remote unlock, and any promise that other same-user
+  programs cannot read or inject input.
+- Windows real hardware, clean install/uninstall/upgrade, ordinary-user
+  behavior, UIPI outcomes, and simultaneous console/RDP operation remain
+  unverified. The CI workflow and unsigned development package exist; hardware
+  verification remains pending.
 
 ## macOS
 
-Feasibility: possible with Accessibility/CGEvent permissions.
-
-Required pieces:
-
-- `CGEventTap` capture and `CGEventPost` injection;
-- accessibility permission onboarding;
-- `NSScreen`/CoreGraphics display topology;
-- loginwindow/lock-screen behavior explicitly out of scope;
-- signed app/helper with TCC permissions.
+**Unsupported / not started.** No macOS functionality, signing, permission
+onboarding, Retina/multi-Space behavior, Secure Input handling, or
+loginwindow/lock-screen support is claimed. Do not install or describe the
+current release as macOS-capable.
 
 ## Cross-platform boundary
 
-Keep these platform-neutral:
+Platform-neutral: `limina-proto`, `limina-mesh`, `limina-pair`, `limina-tls`,
+`limina-layout`, discovery, and the core focus/input state policy.
 
-- `limina-proto`, `limina-net`, `limina-pair`, `limina-session`, `limina-core`;
-- TLS identity/pinning and discovery announcements.
+Platform adapters own: edge/cursor observation, display topology, local
+lock/session state, input capture/injection, and first-run permission UX.
 
-Platform adapters own only:
-
-- edge/cursor observation;
-- screen topology;
-- local lock/session state;
-- input capture/injection;
-- first-run permission UX.
-
-The current repository does not claim Windows/macOS support; this document is the
-implementation boundary for future ports.

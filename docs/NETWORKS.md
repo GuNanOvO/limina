@@ -130,3 +130,4 @@ topology value.
   NAT-traversal or endpoint-exchange protocol.
 - The topology editor chooses automatic positions; card coordinates are a
   local view and intentionally not synced.
+

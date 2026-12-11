@@ -32,12 +32,13 @@ The focus node is the only node that injects input and owns the visible pointer.
 - tray agent with network invitations, status, and a shared topology graph;
 - root-owned system daemon and state.
 
-Verified in two QEMU Debian nodes with real Plasma Wayland sessions and the
-privileged helper: pairing, mesh reconnect, focus selection, a real KWin
-cursor edge crossing, target warp, non-focus cursor hiding, helper restarts
-without dropping the mesh, local capture/injection (`KEY_A`), and remote input
-from the non-focused node injected into the focused node (`KEY_C`). Physical
-two-host field testing remains open.
+Historical validation in two QEMU Debian nodes with Plasma Wayland sessions
+covered pairing, mesh reconnect, focus selection, a KWin cursor edge crossing,
+target warp, non-focus cursor hiding, helper restarts without dropping the
+mesh, local capture/injection (`KEY_A`), and remote input from the non-focused
+node injected into the focused node (`KEY_C`). Physical two-host, GNOME/X11,
+multi-monitor, lock-screen, and Windows field testing remain open. See
+[`docs/PLATFORMS.md`](docs/PLATFORMS.md).
 
 ## Architecture
 
