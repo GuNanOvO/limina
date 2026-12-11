@@ -32,6 +32,9 @@ const KEY_LEFTCTRL: u16 = 29;
 const KEY_LEFTALT: u16 = 56;
 const KEY_RIGHTCTRL: u16 = 97;
 const KEY_RIGHTALT: u16 = 100;
+const KEY_LEFTMETA: u16 = 125;
+const KEY_RIGHTMETA: u16 = 126;
+const KEY_L: u16 = 38;
 const KEY_DELETE: u16 = 111;
 const KEY_BACKSPACE: u16 = 14;
 const KEY_SYSRQ: u16 = 99;
@@ -138,7 +141,9 @@ pub fn is_blocked_key(event: &WireEvent, held: &HeldInput) -> bool {
     let vt_switch = matches!(event.code, 59..=68 | 87 | 88);
     let ctrl = held.contains_key(KEY_LEFTCTRL) || held.contains_key(KEY_RIGHTCTRL);
     let alt = held.contains_key(KEY_LEFTALT) || held.contains_key(KEY_RIGHTALT);
-    ctrl && alt && (vt_switch || matches!(event.code, KEY_DELETE | KEY_BACKSPACE))
+    let super_key = held.contains_key(KEY_LEFTMETA) || held.contains_key(KEY_RIGHTMETA);
+    (ctrl && alt && (vt_switch || matches!(event.code, KEY_DELETE | KEY_BACKSPACE)))
+        || (super_key && event.code == KEY_L)
 }
 
 /// Capture side of an input backend.

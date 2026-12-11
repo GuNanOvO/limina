@@ -975,25 +975,33 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let _ = fs::set_permissions(&paths.config_dir, fs::Permissions::from_mode(0o700));
     fs::create_dir_all(&paths.runtime_dir)?;
     let settings_path = paths.settings_path();
-    let mut settings = match LocalSettings::load(&settings_path) {
+    let settings = match LocalSettings::load(&settings_path) {
         Ok(settings) => settings,
         Err(err) => {
             tracing::warn!(%err, "local settings invalid; using defaults");
             LocalSettings::default()
         }
     };
-    let mut shortcut_rules = Vec::with_capacity(settings.blocked_shortcuts.len());
-    let mut effective_shortcuts = Vec::with_capacity(settings.blocked_shortcuts.len());
+    let mut shortcut_rules: Vec<Shortcut> = Vec::with_capacity(settings.blocked_shortcuts.len());
     for shortcut in &settings.blocked_shortcuts {
         match parse_shortcut(shortcut) {
             Ok(rule) => {
+                if let Some(reason) = rule.reserved_reason() {
+                    tracing::warn!(%shortcut, reason, "ignoring reserved blocked shortcut");
+                    continue;
+                }
+                if shortcut_rules
+                    .iter()
+                    .any(|existing| existing.same_chord(&rule))
+                {
+                    tracing::warn!(%shortcut, "ignoring duplicate blocked shortcut");
+                    continue;
+                }
                 shortcut_rules.push(rule);
-                effective_shortcuts.push(shortcut.clone());
             }
             Err(err) => tracing::warn!(%err, "ignoring invalid blocked shortcut"),
         }
     }
-    settings.blocked_shortcuts = effective_shortcuts;
     let mut pointer_scaler = PointerScaler::default();
     if !pointer_scaler.set_scale(settings.pointer_scale) {
         tracing::warn!("invalid pointer_scale in local settings; using 1.0");
@@ -1383,9 +1391,37 @@ fn apply_settings_patch(
         settings.conflict_pointer_preempts = pointer;
     }
     settings.validate().map_err(|err| err.to_string())?;
+    let strict_shortcuts = patch.blocked_shortcuts.is_some();
     let mut rules = Vec::with_capacity(settings.blocked_shortcuts.len());
     for shortcut in &settings.blocked_shortcuts {
-        rules.push(parse_shortcut(shortcut).map_err(|err| err.to_string())?);
+        let rule = match parse_shortcut(shortcut) {
+            Ok(rule) => rule,
+            Err(err) => {
+                if strict_shortcuts {
+                    return Err(err.to_string());
+                }
+                tracing::warn!(%err, "ignoring invalid blocked shortcut");
+                continue;
+            }
+        };
+        if let Some(reason) = rule.reserved_reason() {
+            if strict_shortcuts {
+                return Err(format!("shortcut `{shortcut}` is reserved: {reason}"));
+            }
+            tracing::warn!(%shortcut, reason, "ignoring reserved blocked shortcut");
+            continue;
+        }
+        if rules
+            .iter()
+            .any(|existing: &Shortcut| existing.same_chord(&rule))
+        {
+            if strict_shortcuts {
+                return Err(format!("shortcut `{shortcut}` duplicates another shortcut"));
+            }
+            tracing::warn!(%shortcut, "ignoring duplicate blocked shortcut");
+            continue;
+        }
+        rules.push(rule);
     }
     Ok((settings, rules))
 }
@@ -5181,6 +5217,8 @@ impl Runtime {
             return;
         }
         if self.focus == self.local {
+            // Local physical input is never filtered by `blocked_shortcuts`;
+            // the filter is applied only when remote events are injected.
             send_helper(
                 &self.helper,
                 HelperCommand::Apply(InputBatch {
@@ -5448,6 +5486,52 @@ mod local_settings_tests {
     use limina_ipc::SettingsPatch;
 
     #[test]
+    fn unrelated_patches_tolerate_legacy_shortcut_entries() {
+        let legacy = LocalSettings {
+            blocked_shortcuts: vec!["Power".to_owned(), "Ctrl+Nope".to_owned()],
+            ..Default::default()
+        };
+        let patch = SettingsPatch {
+            focus_lock: Some(true),
+            ..Default::default()
+        };
+        let (settings, rules) =
+            apply_settings_patch(legacy, &patch).expect("unrelated patch must still apply");
+        assert!(settings.focus_lock);
+        assert!(rules.is_empty());
+    }
+
+    #[test]
+    fn duplicate_chords_are_rejected_order_independently() {
+        let patch = SettingsPatch {
+            blocked_shortcuts: Some(vec!["a+b+c".to_owned(), "c+b+a".to_owned()]),
+            ..Default::default()
+        };
+        let err = apply_settings_patch(LocalSettings::default(), &patch)
+            .expect_err("duplicate chord must be rejected");
+        assert!(err.contains("duplicates"), "{err}");
+    }
+
+    #[test]
+    fn reserved_shortcuts_are_rejected_by_the_patch_path() {
+        for shortcut in [
+            "Power",
+            "SysRq",
+            "Ctrl+Alt+Delete",
+            "Ctrl+Alt+F1",
+            "Super+L",
+        ] {
+            let patch = SettingsPatch {
+                blocked_shortcuts: Some(vec![shortcut.to_owned()]),
+                ..Default::default()
+            };
+            let err = apply_settings_patch(LocalSettings::default(), &patch)
+                .expect_err("reserved shortcut must be rejected");
+            assert!(err.contains("reserved"), "{shortcut}: {err}");
+        }
+    }
+
+    #[test]
     fn corner_deadzone_scales_with_edge_extent() {
         assert!(!in_corner_deadzone(500, 1080, 0));
         assert!(in_corner_deadzone(0, 1080, 32));
@@ -5462,7 +5546,7 @@ mod local_settings_tests {
     #[test]
     fn settings_patch_validates_and_builds_shortcut_rules() {
         let patch = SettingsPatch {
-            blocked_shortcuts: Some(vec!["Super+L".to_owned(), "Power".to_owned()]),
+            blocked_shortcuts: Some(vec!["Ctrl+Alt+K".to_owned(), "a+b+c".to_owned()]),
             corner_deadzone_px: Some(24),
             edge_dwell_ms: Some(250),
             pointer_scale_milli: Some(1500),

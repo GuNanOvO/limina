@@ -1717,6 +1717,7 @@ dependencies = [
  "eframe",
  "ksni",
  "limina-discovery",
+ "limina-input",
  "limina-ipc",
  "limina-layout",
  "limina-proto",

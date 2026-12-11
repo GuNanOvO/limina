@@ -15,6 +15,7 @@ eframe.workspace = true
 ksni.workspace = true
 limina-ipc = { path = "../limina-ipc" }
 limina-layout = { path = "../limina-layout" }
+limina-input = { path = "../limina-input" }
 limina-proto = { path = "../limina-proto" }
 limina-discovery = { path = "../limina-discovery" }
 serde.workspace = true

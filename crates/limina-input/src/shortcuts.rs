@@ -1,4 +1,6 @@
 //! Receiver-local blocked-shortcut parsing and filtering.
+//! Filters are applied only to input injected by a remote peer; the local
+//! physical keyboard and pointer bypass this path.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -39,11 +41,14 @@ impl ModifierMask {
     }
 }
 
-/// One blocked key press, optionally requiring modifier keys to be held.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One blocked chord: every key must be held together, and the final key
+/// press is the one dropped from the remote stream. `key` remains the
+/// terminal non-modifier key for diagnostics and backwards compatibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shortcut {
     pub modifiers: ModifierMask,
     pub key: u16,
+    pub keys: Vec<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,46 +65,275 @@ impl fmt::Display for ShortcutError {
 
 impl std::error::Error for ShortcutError {}
 
-/// Parse `Power`, `Super+L`, `Ctrl+Alt+Delete`, and similar strings.
+/// Parse `Power`, `Super+L`, `Ctrl+Alt+Delete`, or an arbitrary simultaneous
+/// chord such as `a+b+c`. Component order is preserved for display; matching
+/// and conflict checks compare the key set order-independently.
 pub fn parse_shortcut(input: &str) -> Result<Shortcut, ShortcutError> {
-    let mut parts: Vec<&str> = input.split('+').map(str::trim).collect();
-    if parts.iter().any(|part| part.is_empty()) {
-        return Err(ShortcutError {
-            input: input.to_owned(),
-            reason: "empty component",
-        });
-    }
-    let key_name = parts.pop().ok_or_else(|| ShortcutError {
-        input: input.to_owned(),
-        reason: "missing key",
-    })?;
-    let mut modifiers = ModifierMask::empty();
-    for part in parts {
-        let modifier = match part.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => ModifierMask::CTRL,
-            "shift" => ModifierMask::SHIFT,
-            "alt" | "option" => ModifierMask::ALT,
-            "super" | "meta" | "win" | "command" | "cmd" => ModifierMask::SUPER,
-            _ => {
+    Shortcut::parse(input)
+}
+
+impl Shortcut {
+    pub fn parse(input: &str) -> Result<Self, ShortcutError> {
+        let parts: Vec<&str> = input.split('+').map(str::trim).collect();
+        if parts.is_empty() || parts.iter().any(|part| part.is_empty()) {
+            return Err(ShortcutError {
+                input: input.to_owned(),
+                reason: "empty component",
+            });
+        }
+        if parts.len() > 8 {
+            return Err(ShortcutError {
+                input: input.to_owned(),
+                reason: "chord has too many keys",
+            });
+        }
+        let mut keys = Vec::with_capacity(parts.len());
+        let mut modifiers = ModifierMask::empty();
+        let mut terminal = None;
+        for part in parts {
+            let code = if let Some(code) = modifier_code(part) {
+                modifiers = modifiers.union(ModifierMask(modifier_bit(code)));
+                code
+            } else {
+                let code =
+                    limina_proto::keymap::evdev_from_name(part).ok_or_else(|| ShortcutError {
+                        input: input.to_owned(),
+                        reason: "unknown key",
+                    })?;
+                terminal = Some(code);
+                code
+            };
+            if keys.contains(&code) {
                 return Err(ShortcutError {
                     input: input.to_owned(),
-                    reason: "unknown modifier",
+                    reason: "duplicate key",
                 });
             }
+            keys.push(code);
+        }
+        let Some(key) = terminal else {
+            return Err(ShortcutError {
+                input: input.to_owned(),
+                reason: "chord must include a non-modifier key",
+            });
         };
-        modifiers = modifiers.union(modifier);
+        Ok(Self {
+            modifiers,
+            key,
+            keys,
+        })
     }
-    let key = limina_proto::keymap::evdev_from_name(key_name).ok_or_else(|| ShortcutError {
-        input: input.to_owned(),
-        reason: "unknown key",
-    })?;
-    if modifier_bit(key) != 0 {
-        return Err(ShortcutError {
-            input: input.to_owned(),
-            reason: "main key must not be a modifier",
-        });
+
+    /// Stable, order-preserving text representation.
+    pub fn chord(&self) -> String {
+        self.keys
+            .iter()
+            .map(|code| key_name(*code).unwrap_or("Unknown").to_owned())
+            .collect::<Vec<_>>()
+            .join("+")
     }
-    Ok(Shortcut { modifiers, key })
+
+    pub fn same_chord(&self, other: &Self) -> bool {
+        let mut mine = self.keys.clone();
+        let mut theirs = other.keys.clone();
+        mine.sort_unstable();
+        theirs.sort_unstable();
+        mine == theirs
+    }
+
+    /// Reserved keys are accepted by the parser so old settings remain
+    /// readable, but the daemon refuses to create a filter for them.
+    pub fn reserved_reason(&self) -> Option<&'static str> {
+        let has = |code: u16| self.keys.contains(&code);
+        if has(116) {
+            return Some("Power is reserved by the system");
+        }
+        if has(142) || has(143) || has(205) {
+            return Some("Sleep/WakeUp/Suspend is reserved by the system");
+        }
+        if has(99) {
+            return Some("SysRq/Print Screen is reserved by the system");
+        }
+        let ctrl = has(29) || has(97);
+        let alt = has(56) || has(100);
+        let super_key = has(125) || has(126);
+        if ctrl && alt && (has(111) || has(14)) {
+            return Some("Ctrl+Alt+Delete/Backspace is reserved by the system");
+        }
+        if ctrl && alt && (59..=68).any(has) || ctrl && alt && (has(87) || has(88)) {
+            return Some("Ctrl+Alt+F1..F12 is reserved by the system");
+        }
+        if super_key && has(38) {
+            return Some("Super+L is reserved by the desktop");
+        }
+        None
+    }
+
+    pub fn matches(&self, key: u16, is_held: impl Fn(u16) -> bool) -> bool {
+        modifier_bit(key) == 0
+            && self.keys.iter().all(|code| {
+                *code == key
+                    || match modifier_bit(*code) {
+                        MOD_CTRL => is_held(29) || is_held(97),
+                        MOD_SHIFT => is_held(42) || is_held(54),
+                        MOD_ALT => is_held(56) || is_held(100),
+                        MOD_SUPER => is_held(125) || is_held(126),
+                        _ => is_held(*code),
+                    }
+            })
+    }
+}
+
+fn modifier_code(name: &str) -> Option<u16> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "ctrl" | "control" | "leftctrl" | "leftcontrol" => Some(29),
+        "rctrl" | "rightctrl" | "rightcontrol" => Some(97),
+        "shift" | "leftshift" => Some(42),
+        "rshift" | "rightshift" => Some(54),
+        "alt" | "option" | "leftalt" => Some(56),
+        "ralt" | "rightalt" => Some(100),
+        "super" | "meta" | "win" | "command" | "cmd" | "leftmeta" | "leftsuper" => Some(125),
+        "rsuper" | "rightmeta" | "rightsuper" => Some(126),
+        _ => None,
+    }
+}
+
+pub const KEY_NAMES: &[&str] = &[
+    "esc",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "0",
+    "minus",
+    "equal",
+    "backspace",
+    "tab",
+    "q",
+    "w",
+    "e",
+    "r",
+    "t",
+    "y",
+    "u",
+    "i",
+    "o",
+    "p",
+    "leftbrace",
+    "rightbrace",
+    "enter",
+    "a",
+    "s",
+    "d",
+    "f",
+    "g",
+    "h",
+    "j",
+    "k",
+    "l",
+    "semicolon",
+    "apostrophe",
+    "grave",
+    "backslash",
+    "z",
+    "x",
+    "c",
+    "v",
+    "b",
+    "n",
+    "m",
+    "comma",
+    "period",
+    "slash",
+    "kpasterisk",
+    "space",
+    "capslock",
+    "f1",
+    "f2",
+    "f3",
+    "f4",
+    "f5",
+    "f6",
+    "f7",
+    "f8",
+    "f9",
+    "f10",
+    "numlock",
+    "scrolllock",
+    "kp7",
+    "kp8",
+    "kp9",
+    "kpminus",
+    "kp4",
+    "kp5",
+    "kp6",
+    "kpplus",
+    "kp1",
+    "kp2",
+    "kp3",
+    "kp0",
+    "kpdot",
+    "f11",
+    "f12",
+    "kpenter",
+    "kpslash",
+    "printscreen",
+    "home",
+    "up",
+    "pageup",
+    "left",
+    "right",
+    "end",
+    "down",
+    "pagedown",
+    "insert",
+    "delete",
+    "mute",
+    "volumedown",
+    "volumeup",
+    "power",
+    "kpequal",
+    "pause",
+    "menu",
+    "nextsong",
+    "playpause",
+    "prevsong",
+    "stopcd",
+    "f13",
+    "f14",
+    "f15",
+    "f16",
+    "f17",
+    "f18",
+    "f19",
+    "f20",
+    "f21",
+    "f22",
+    "f23",
+    "f24",
+];
+
+pub fn key_name(code: u16) -> Option<&'static str> {
+    match code {
+        29 => return Some("Ctrl"),
+        97 => return Some("RCtrl"),
+        42 => return Some("Shift"),
+        54 => return Some("RShift"),
+        56 => return Some("Alt"),
+        100 => return Some("RAlt"),
+        125 => return Some("Super"),
+        126 => return Some("RSuper"),
+        _ => {}
+    }
+    KEY_NAMES
+        .iter()
+        .copied()
+        .find(|name| limina_proto::keymap::evdev_from_name(name) == Some(code))
 }
 
 /// Receive-side filter that drops matching presses and their paired releases.
@@ -166,18 +400,9 @@ impl ShortcutFilter {
     }
 
     fn matches(&self, key: u16) -> bool {
-        let held = self.held_mask();
         self.rules
             .iter()
-            .any(|rule| rule.key == key && held.contains(rule.modifiers))
-    }
-
-    fn held_mask(&self) -> ModifierMask {
-        let mut mask = ModifierMask::empty();
-        for code in self.held.keys() {
-            mask = mask.union(ModifierMask(modifier_bit(code)));
-        }
-        mask
+            .any(|rule| rule.matches(key, |code| self.held.contains_key(code)))
     }
 }
 
@@ -219,6 +444,7 @@ mod tests {
             Shortcut {
                 modifiers: ModifierMask::empty(),
                 key: 116,
+                keys: vec![116],
             }
         );
         assert_eq!(
@@ -318,14 +544,89 @@ mod tests {
     }
 
     #[test]
+    fn arbitrary_chords_match_and_serialize_order_independently() {
+        let chord = parse_shortcut("a+b+c").expect("three-key chord");
+        assert_eq!(chord.keys, vec![30, 48, 46]);
+        assert_eq!(chord.chord(), "a+b+c");
+        let reordered = parse_shortcut("c+a+b").expect("reordered");
+        assert!(chord.same_chord(&reordered));
+        assert!(!chord.same_chord(&parse_shortcut("a+b").expect("shorter")));
+        let mut filter = ShortcutFilter::new(vec![chord]);
+        let forwarded = filter.filter(&[
+            key(30, 1),
+            key(48, 1),
+            key(46, 1),
+            key(46, 0),
+            key(30, 0),
+            key(48, 0),
+        ]);
+        assert_eq!(codes(&forwarded), vec![(30, 1), (48, 1), (30, 0), (48, 0)]);
+
+        let mut reversed = ShortcutFilter::new(vec![parse_shortcut("a+b+c").expect("chord")]);
+        let forwarded = reversed.filter(&[
+            key(46, 1),
+            key(48, 1),
+            key(30, 1),
+            key(30, 0),
+            key(46, 0),
+            key(48, 0),
+        ]);
+        assert_eq!(codes(&forwarded), vec![(46, 1), (48, 1), (46, 0), (48, 0)]);
+    }
+
+    #[test]
+    fn reserved_combinations_are_flagged_without_breaking_parsing() {
+        for input in [
+            "Power",
+            "SysRq",
+            "Ctrl+Alt+Delete",
+            "Ctrl+Alt+F1",
+            "Ctrl+Alt+F11",
+            "Ctrl+Alt+F12",
+            "Super+L",
+        ] {
+            let shortcut = parse_shortcut(input).expect(input);
+            assert!(shortcut.reserved_reason().is_some(), "{input}");
+        }
+        assert!(
+            parse_shortcut("Ctrl+Alt+K")
+                .expect("safe")
+                .reserved_reason()
+                .is_none()
+        );
+        assert!(
+            parse_shortcut("a+b+c")
+                .expect("safe")
+                .reserved_reason()
+                .is_none()
+        );
+        assert!(parse_shortcut("Ctrl+Shift").is_err());
+        assert!(parse_shortcut("a+a").is_err());
+    }
+
+    #[test]
     fn mouse_buttons_can_be_blocked_by_their_evdev_names() {
         // Mouse buttons are not currently in the text vocabulary; keep the
         // matcher honest by constructing the rule directly.
         let mut filter = ShortcutFilter::new(vec![Shortcut {
             modifiers: ModifierMask::empty(),
             key: 0x110,
+            keys: vec![0x110],
         }]);
         assert!(is_button(0x110));
         assert!(filter.filter(&[key(0x110, 1)]).is_empty());
+    }
+    #[test]
+    fn standard_modifier_rules_match_either_side() {
+        let mut filter = ShortcutFilter::new(vec![parse_shortcut("Ctrl+K").expect("rule")]);
+        let forwarded = filter.filter(&[key(97, 1), key(37, 1), key(37, 0), key(97, 0)]);
+        assert_eq!(codes(&forwarded), vec![(97, 1), (97, 0)]);
+    }
+
+    #[test]
+    fn modifier_order_never_blocks_the_modifier_itself() {
+        let mut filter = ShortcutFilter::new(vec![parse_shortcut("a+Ctrl").expect("rule")]);
+        let forwarded = filter.filter(&[key(29, 1), key(30, 1), key(30, 0), key(29, 0)]);
+        assert_eq!(codes(&forwarded), vec![(29, 1), (29, 0)]);
     }
 }

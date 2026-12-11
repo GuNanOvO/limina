@@ -213,6 +213,14 @@ mod tests {
         run_view(&ctx, |ui| {
             AgentApp::status_view(ui, &mut model, &actions);
         });
+        model.receiver.blocked_shortcuts =
+            vec![crate::model::ShortcutRow::from_chord("Ctrl+Alt+a+b+c")];
+        model.shortcut_capture = Some(crate::model::ShortcutCapture {
+            row: 0,
+            slot: 0,
+            filter: String::new(),
+            captured: Vec::new(),
+        });
         let mut settings = Settings::default();
         run_view(&ctx, |ui| {
             AgentApp::settings_view(ui, &mut model, &mut settings, &actions);

@@ -7,6 +7,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+use limina_input::shortcuts::{Shortcut, parse_shortcut};
+
 use crate::i18n::{self, Key, t};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +41,7 @@ pub struct Model {
     pub pairing_return: View,
     pub diagnostics_open: bool,
     pub close_request: bool,
+    pub shortcut_capture: Option<ShortcutCapture>,
 }
 
 /// Editable copy of the receiver-local preferences shown in Settings.
@@ -47,7 +50,7 @@ pub struct Model {
 /// buffer and the worker re-syncs it after updates settle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiverSettings {
-    pub blocked_shortcuts: String,
+    pub blocked_shortcuts: Vec<ShortcutRow>,
     pub corner_deadzone_px: u16,
     pub edge_dwell_ms: u64,
     pub pointer_scale_milli: u16,
@@ -55,10 +58,73 @@ pub struct ReceiverSettings {
     pub remote_unlock: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutRow {
+    pub slots: Vec<String>,
+}
+
+impl Default for ShortcutRow {
+    fn default() -> Self {
+        Self {
+            slots: vec![String::new()],
+        }
+    }
+}
+
+impl ShortcutRow {
+    pub fn from_chord(text: &str) -> Self {
+        let slots: Vec<String> = text.split('+').map(|part| part.trim().to_owned()).collect();
+        if slots.is_empty() {
+            Self::default()
+        } else {
+            Self { slots }
+        }
+    }
+
+    fn effective_slots(&self) -> Vec<&str> {
+        let end = self
+            .slots
+            .iter()
+            .rposition(|slot| !slot.trim().is_empty())
+            .map_or(0, |index| index + 1);
+        self.slots[..end].iter().map(|slot| slot.trim()).collect()
+    }
+
+    pub fn chord(&self) -> String {
+        self.effective_slots().join("+")
+    }
+
+    pub fn apply_capture(&mut self, slot: usize, keys: &[String]) {
+        let mut slots = self.slots.clone();
+        while slots.len() < slot {
+            slots.push(String::new());
+        }
+        if keys.len() == 1 && slot < slots.len() {
+            slots[slot] = keys[0].clone();
+            if slot + 1 == slots.len() {
+                slots.push(String::new());
+            }
+        } else {
+            slots.truncate(slot);
+            slots.extend(keys.iter().cloned());
+            slots.push(String::new());
+        }
+        self.slots = slots;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutCapture {
+    pub row: usize,
+    pub slot: usize,
+    pub filter: String,
+    pub captured: Vec<String>,
+}
+
 impl Default for ReceiverSettings {
     fn default() -> Self {
         Self {
-            blocked_shortcuts: String::new(),
+            blocked_shortcuts: Vec::new(),
             corner_deadzone_px: 0,
             edge_dwell_ms: 0,
             pointer_scale_milli: 1000,
@@ -71,7 +137,11 @@ impl Default for ReceiverSettings {
 impl ReceiverSettings {
     fn from_status(status: &Status) -> Self {
         Self {
-            blocked_shortcuts: status.blocked_shortcuts.join(", "),
+            blocked_shortcuts: status
+                .blocked_shortcuts
+                .iter()
+                .map(|shortcut| ShortcutRow::from_chord(shortcut))
+                .collect(),
             corner_deadzone_px: status.corner_deadzone_px,
             edge_dwell_ms: status.edge_dwell_ms,
             pointer_scale_milli: status.pointer_scale_milli,
@@ -81,13 +151,39 @@ impl ReceiverSettings {
     }
 }
 
-/// Split the comma-separated shortcuts field into the names the daemon expects.
-pub fn parse_shortcuts(text: &str) -> Vec<String> {
-    text.split(&[',', ';', '，', '、'][..])
-        .map(str::trim)
-        .filter(|shortcut| !shortcut.is_empty())
-        .map(str::to_owned)
-        .collect()
+/// Immediate validation for the structured editor. A trailing empty slot is
+/// an editing affordance; an empty slot in the middle is incomplete.
+pub fn shortcut_row_errors(rows: &[ShortcutRow]) -> Vec<Option<String>> {
+    let mut errors = Vec::with_capacity(rows.len());
+    let mut seen: Vec<Shortcut> = Vec::new();
+    for row in rows {
+        let slots = row.effective_slots();
+        if slots.is_empty() || slots.iter().any(|slot| slot.is_empty()) {
+            errors.push(Some(t(Key::SettingsShortcutIncomplete).to_owned()));
+            continue;
+        }
+        let input = slots.join("+");
+        match parse_shortcut(&input) {
+            Err(err) => errors.push(Some(i18n::format(
+                Key::SettingsShortcutInvalid,
+                &[("error", &err.to_string())],
+            ))),
+            Ok(shortcut) => {
+                if let Some(reason) = shortcut.reserved_reason() {
+                    errors.push(Some(i18n::format(
+                        Key::SettingsShortcutReserved,
+                        &[("reason", reason)],
+                    )));
+                } else if seen.iter().any(|existing| existing.same_chord(&shortcut)) {
+                    errors.push(Some(t(Key::SettingsShortcutDuplicate).to_owned()));
+                } else {
+                    seen.push(shortcut);
+                    errors.push(None);
+                }
+            }
+        }
+    }
+    errors
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +215,7 @@ impl Default for Model {
             pairing_return: View::Layout,
             diagnostics_open: false,
             close_request: false,
+            shortcut_capture: None,
         }
     }
 }
@@ -385,6 +482,7 @@ async fn cancel(socket: &Path, model: &Arc<Mutex<Model>>) {
 }
 
 async fn update_settings(socket: &Path, model: &Arc<Mutex<Model>>, patch: SettingsPatch) {
+    let shortcuts_changed = patch.blocked_shortcuts.is_some();
     let result = control(socket, &Command::UpdateSettings { patch }).await;
     let ok = matches!(&result, Ok(reply) if reply.ok);
     match result {
@@ -395,7 +493,12 @@ async fn update_settings(socket: &Path, model: &Arc<Mutex<Model>>, patch: Settin
     refresh(socket, model).await;
     if ok {
         if let Ok(mut model) = model.lock() {
+            let pending_shortcuts = model.receiver.blocked_shortcuts.clone();
             model.receiver = ReceiverSettings::from_status(&model.status);
+            if !shortcuts_changed {
+                model.receiver.blocked_shortcuts = pending_shortcuts;
+            }
+            model.notice = Some(t(Key::SettingsSaved).to_owned());
         }
     }
 }
@@ -650,6 +753,7 @@ pub async fn worker(
                             model.visible = true;
                             model.view = View::Settings;
                             model.error = None;
+                            model.shortcut_capture = None;
                             if !model.status.role.is_empty() {
                                 model.receiver = ReceiverSettings::from_status(&model.status);
                             }
@@ -917,5 +1021,33 @@ mod tests {
         let model = Model::default();
         assert!(!model.visible);
         assert_eq!(model.view, View::Status);
+    }
+    #[test]
+    fn shortcut_rows_capture_slots_and_validate_conflicts() {
+        set_lang(Lang::En);
+        let mut row = ShortcutRow::from_chord("a+b");
+        row.apply_capture(2, &["c".to_owned()]);
+        assert_eq!(row.chord(), "a+b+c");
+        assert_eq!(row.slots.last().map(String::as_str), Some(""));
+        let mut middle = ShortcutRow::from_chord("Ctrl+Alt+a");
+        middle.apply_capture(1, &["Shift".to_owned()]);
+        assert_eq!(middle.chord(), "Ctrl+Shift+a");
+
+        let mut rows = vec![ShortcutRow::from_chord("a+b+c")];
+        assert_eq!(shortcut_row_errors(&rows), vec![None]);
+        rows.push(ShortcutRow::from_chord("c+b+a"));
+        assert!(
+            shortcut_row_errors(&rows)[1]
+                .as_deref()
+                .is_some_and(|error| error.contains("duplicates"))
+        );
+        rows[1] = ShortcutRow::from_chord("Super+L");
+        assert!(
+            shortcut_row_errors(&rows)[1]
+                .as_deref()
+                .is_some_and(|error| error.contains("reserved"))
+        );
+        rows[1] = ShortcutRow::default();
+        assert!(shortcut_row_errors(&rows)[1].is_some());
     }
 }
