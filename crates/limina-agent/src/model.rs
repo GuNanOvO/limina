@@ -385,7 +385,7 @@ fn wake(repaint: &Arc<Mutex<Option<eframe::egui::Context>>>, visible: bool) {
 }
 
 async fn attempt_resume(socket: &Path, model: &Arc<Mutex<Model>>) {
-    let result = control(socket, &Command::Resume).await;
+    let result = control(socket, &Command::Capture { enabled: true }).await;
     if let Ok(mut model) = model.lock() {
         match result {
             Ok(reply) if reply.ok => {
@@ -446,7 +446,7 @@ pub async fn worker(
                         if let Ok(mut model) = model.lock() {
                             model.auto_resume_pending = false;
                         }
-                        let result = control(&socket, &Command::Suspend).await;
+                        let result = control(&socket, &Command::Capture { enabled: false }).await;
                         if let Ok(mut model) = model.lock() {
                             match result {
                                 Ok(reply) if reply.ok => model.error = None,

@@ -84,7 +84,7 @@ pub enum Command {
     NetworkCreate {
         name: Option<String>,
     },
-    /// Make a stored network active. Capture stays suspended until Resume.
+    /// Make a stored network active. Capture stays off until `capture on`.
     NetworkActivate {
         id: String,
     },
@@ -97,6 +97,10 @@ pub enum Command {
     NetworkClose {
         network: String,
     },
+    /// Temporarily leave the active network without dropping membership.
+    Away,
+    /// Return from Away to the active network.
+    ResumeNetwork,
     /// Replace the active network's topology. The daemon stamps the author.
     SetTopology {
         topology: TopologyAnnounce,
@@ -143,10 +147,10 @@ pub enum Command {
     TakeFocus,
     /// Drop all mesh sessions and let the reconnect loop dial again.
     Reconnect,
-    /// Stop local capture and forwarding; release the helper's grabs.
-    Suspend,
-    /// Re-enable local capture and forwarding.
-    Resume,
+    /// Request or release local capture independently of network presence.
+    Capture {
+        enabled: bool,
+    },
     /// Stop helper capture and exit the daemon and helper cleanly.
     Shutdown,
     /// Stream remote clipboard offers/chunks to the bridge. The connection
@@ -574,8 +578,8 @@ mod tests {
             },
             Command::TakeFocus,
             Command::Reconnect,
-            Command::Suspend,
-            Command::Resume,
+            Command::Capture { enabled: false },
+            Command::Capture { enabled: true },
         ] {
             let json = serde_json::to_string(&command).expect("encode");
             let decoded: Command = serde_json::from_str(&json).expect("decode");

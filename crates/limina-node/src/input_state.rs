@@ -14,6 +14,13 @@ pub enum CaptureIntent {
     Off,
 }
 
+/// Local capture is wanted only while the user asked for it and focus is on
+/// another machine. Away, local focus, and a disabled capture intent all keep
+/// the helper grab closed.
+pub fn capture_desired(intent: CaptureIntent, focus: PeerId, local: PeerId) -> bool {
+    intent == CaptureIntent::On && focus != local
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlatformSession {
     Allowed,

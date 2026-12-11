@@ -30,7 +30,7 @@ mod udp;
 
 pub const MESH_PORT: u16 = 7381;
 pub const POINTER_UDP_PORT: u16 = udp::UDP_PORT;
-pub const MESH_VERSION: u16 = 4;
+pub const MESH_VERSION: u16 = 5;
 const LINE_LIMIT: usize = 512 * 1024;
 const MAX_NETWORK_MEMBERS: usize = 64;
 
@@ -144,6 +144,13 @@ pub enum MeshMessage {
         epoch: u64,
         inviter: String,
         member: MemberInfo,
+    },
+    /// The named peer is temporarily away but remains a member.
+    NetworkMemberPresence {
+        network: String,
+        epoch: u64,
+        peer: String,
+        away: bool,
     },
     /// The named peer left voluntarily. Peers never kick each other.
     NetworkMemberLeft {
@@ -350,6 +357,7 @@ fn reliable_message(message: &MeshMessage) -> bool {
         MeshMessage::Focus { side: Some(_), .. }
         | MeshMessage::Focus { takeover: true, .. }
         | MeshMessage::NetworkClosed { .. }
+        | MeshMessage::NetworkMemberPresence { .. }
         | MeshMessage::NetworkMemberLeft { .. }
         | MeshMessage::NetworkMemberJoined { .. }
         | MeshMessage::NetworkSnapshot { .. }
@@ -1432,15 +1440,31 @@ mod wire_golden_tests {
     fn hello_json_matches_golden() {
         round_trip_json(
             &MeshMessage::Hello {
-                version: 4,
+                version: 5,
                 peer_id: peer(1),
                 name: "desk".to_owned(),
                 network_id: "home".to_owned(),
                 udp_port: 7381,
             },
             concat!(
-                r#"{"cmd":"hello","version":4,"peer_id":"01010101010101010101010101010101","#,
+                r#"{"cmd":"hello","version":5,"peer_id":"01010101010101010101010101010101","#,
                 r#""name":"desk","network_id":"home","udp_port":7381}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn network_member_presence_json_matches_golden() {
+        round_trip_json(
+            &MeshMessage::NetworkMemberPresence {
+                network: "home".to_owned(),
+                epoch: 3,
+                peer: peer(1),
+                away: true,
+            },
+            concat!(
+                r#"{"cmd":"network_member_presence","network":"home","epoch":3,"#,
+                r#""peer":"01010101010101010101010101010101","away":true}"#,
             ),
         );
     }

@@ -225,6 +225,12 @@ pub(crate) enum Event {
         network: String,
         reply: oneshot::Sender<Reply>,
     },
+    Away {
+        reply: oneshot::Sender<Reply>,
+    },
+    ResumeNetwork {
+        reply: oneshot::Sender<Reply>,
+    },
     SetTopology {
         topology: TopologyAnnounce,
         reply: oneshot::Sender<Reply>,
@@ -235,10 +241,8 @@ pub(crate) enum Event {
     Reconnect {
         reply: oneshot::Sender<Reply>,
     },
-    Suspend {
-        reply: oneshot::Sender<Reply>,
-    },
-    Resume {
+    Capture {
+        enabled: bool,
         reply: oneshot::Sender<Reply>,
     },
     Shutdown {
@@ -1254,6 +1258,7 @@ pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         // explicitly presses Resume. This prevents a headless/background
         // daemon from stealing input before the GUI exists.
         network_presence: initial_presence,
+        away_network: None,
         capture_intent: CaptureIntent::Off,
         platform_session: PlatformSession::Unknown,
         input_lease: TargetLeaseState::new(LeasePolicy::LocalPriority),
@@ -1380,6 +1385,7 @@ struct Runtime {
     focus_hotkey: FocusHotkey,
     right_shift_escape: RightShiftEscape,
     network_presence: NetworkPresence,
+    away_network: Option<String>,
     capture_intent: CaptureIntent,
     platform_session: PlatformSession,
     input_lease: TargetLeaseState,
@@ -1473,7 +1479,7 @@ impl Runtime {
     }
 
     fn capture_desired(&self) -> bool {
-        self.capture_intent == CaptureIntent::On && self.focus != self.local
+        limina_node::input_state::capture_desired(self.capture_intent, self.focus, self.local)
     }
 
     fn now_ms() -> u64 {
@@ -2042,10 +2048,18 @@ impl Runtime {
             Event::NetworkActivate { id, reply } => self.on_network_activate(id, reply).await,
             Event::NetworkLeave { network, reply } => self.on_network_leave(network, reply).await,
             Event::NetworkClose { network, reply } => self.on_network_close(network, reply).await,
+            Event::Away { reply } => self.on_away(reply).await,
+            Event::ResumeNetwork { reply } => self.on_resume_network(reply).await,
             Event::SetTopology { topology, reply } => self.on_set_topology(topology, reply).await,
             Event::Reconnect { reply } => self.on_reconnect(reply).await,
-            Event::Suspend { reply } => self.on_suspend(reply).await,
-            Event::Resume { reply } => self.on_resume(reply).await,
+            Event::Capture {
+                enabled: false,
+                reply,
+            } => self.on_capture_off(reply).await,
+            Event::Capture {
+                enabled: true,
+                reply,
+            } => self.on_capture_on(reply).await,
             Event::Shutdown { reply } => self.on_shutdown(reply).await,
             Event::TakeFocus { reply } => self.on_take_focus(reply).await,
         }
@@ -2580,6 +2594,31 @@ impl Runtime {
             let _ = reply.send(Reply::ok("network already active", None));
             return;
         }
+        let previous = self
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .active()
+            .map(ToOwned::to_owned);
+        if let Some(previous) = previous.filter(|previous| previous != &id) {
+            let epoch = self
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .store()
+                .get(&previous)
+                .map(|record| record.membership_epoch)
+                .unwrap_or(1);
+            self.mesh
+                .broadcast(MeshMessage::NetworkMemberPresence {
+                    network: previous.clone(),
+                    epoch,
+                    peer: hex(&self.local.0),
+                    away: true,
+                })
+                .await;
+            self.away_network = Some(previous);
+        }
         self.cancel_pending_lease("network switched").await;
         self.network_presence = NetworkPresence::Left;
         self.capture_intent = CaptureIntent::Off;
@@ -2609,6 +2648,9 @@ impl Runtime {
         match activated {
             Ok(()) => {
                 self.network_presence = NetworkPresence::Active;
+                if self.away_network.as_deref() == Some(id.as_str()) {
+                    self.away_network = None;
+                }
                 self.capture_intent = CaptureIntent::Off;
                 self.input_lease.clear();
                 self.last_input_reject = None;
@@ -2752,6 +2794,7 @@ impl Runtime {
             })
             .await;
         self.network_presence = NetworkPresence::Closed;
+        self.away_network = None;
         self.capture_intent = CaptureIntent::Off;
         self.input_lease.clear();
         self.last_input_reject = None;
@@ -2872,14 +2915,51 @@ impl Runtime {
         }
     }
 
-    async fn on_reconnect(&mut self, reply: oneshot::Sender<Reply>) {
-        self.cancel_pending_lease("mesh reconnect").await;
-        self.force_focus_takeover = true;
-        self.connected.clear();
-        self.last_input.clear();
+    async fn on_away(&mut self, reply: oneshot::Sender<Reply>) {
+        let active = self
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .active()
+            .map(ToOwned::to_owned);
+        let Some(network) = active else {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::NoActiveNetwork,
+                "no active network",
+            ));
+            return;
+        };
+        if self.network_presence == NetworkPresence::Away {
+            let _ = reply.send(Reply::ok("network already away", None));
+            return;
+        }
+        self.cancel_pending_lease("network away").await;
+        if let Some(lease) = self.input_lease.lease() {
+            self.mesh
+                .send(
+                    lease.source,
+                    MeshMessage::InputRejected {
+                        source: hex(&lease.source.0),
+                        epoch: lease.epoch as u32,
+                        seq: 0,
+                        reason: format!("{:?}", RejectReason::Away),
+                    },
+                )
+                .await;
+        }
+        self.input_lease.clear();
+        self.last_input_reject = None;
+        self.network_presence = NetworkPresence::Away;
+        self.local_capture = false;
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.enabled = false;
+        }
         self.focus = self.local;
         self.entry_edge = None;
-        self.generation = takeover_generation(self.generation);
+        self.shortcut_filter.reset();
+        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+        send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
+        self.apply_capture(false).await;
         set_focus(
             &self.shared_status,
             self.local,
@@ -2887,11 +2967,81 @@ impl Runtime {
             self.local,
             &self.focus_generation_path,
         );
+        let epoch = self
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .store()
+            .get(&network)
+            .map(|record| record.membership_epoch)
+            .unwrap_or(1);
+        self.mesh
+            .broadcast(MeshMessage::NetworkMemberPresence {
+                network,
+                epoch,
+                peer: hex(&self.local.0),
+                away: true,
+            })
+            .await;
+        let _ = reply.send(Reply::ok("network away", None));
+    }
+
+    async fn on_resume_network(&mut self, reply: oneshot::Sender<Reply>) {
+        if self.network_presence != NetworkPresence::Away {
+            let _ = reply.send(Reply::ok("network already active", None));
+            return;
+        }
+        let Some(network) = self
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .active()
+            .map(ToOwned::to_owned)
+        else {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::NoActiveNetwork,
+                "no active network",
+            ));
+            return;
+        };
+        let epoch = self
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .store()
+            .get(&network)
+            .map(|record| record.membership_epoch)
+            .unwrap_or(1);
+        self.network_presence = NetworkPresence::Active;
+        self.last_input_reject = None;
+        let desired = self.capture_desired();
+        self.apply_capture(desired).await;
+        self.mesh.set_network(network.clone());
+        self.mesh.reconnect();
+        self.mesh
+            .broadcast(MeshMessage::NetworkMemberPresence {
+                network,
+                epoch,
+                peer: hex(&self.local.0),
+                away: false,
+            })
+            .await;
+        refresh_network_status(
+            &self.shared_status,
+            &self.network_state,
+            &self.peer_store,
+            &self.connected,
+        );
+        let _ = reply.send(Reply::ok("network active", None));
+    }
+
+    async fn on_reconnect(&mut self, reply: oneshot::Sender<Reply>) {
+        self.cancel_pending_lease("mesh reconnect").await;
+        self.connected.clear();
+        self.last_input.clear();
+        self.last_input_reject = None;
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        self.local_capture = false;
-        self.input_lease.clear();
-        self.last_input_reject = None;
         self.mesh.reconnect();
         refresh_network_status(
             &self.shared_status,
@@ -2902,7 +3052,7 @@ impl Runtime {
         let _ = reply.send(Reply::ok("mesh reconnect requested", None));
     }
 
-    async fn on_suspend(&mut self, reply: oneshot::Sender<Reply>) {
+    async fn on_capture_off(&mut self, reply: oneshot::Sender<Reply>) {
         self.sleep_latch.forget();
         self.cancel_pending_lease("capture suspended").await;
         if self.capture_intent == CaptureIntent::Off && !self.local_capture {
@@ -3104,7 +3254,7 @@ impl Runtime {
         tracing::info!("sleep ended; capture restored");
     }
 
-    async fn on_resume(&mut self, reply: oneshot::Sender<Reply>) {
+    async fn on_capture_on(&mut self, reply: oneshot::Sender<Reply>) {
         if self
             .network_state
             .lock()
@@ -3575,6 +3725,14 @@ impl Runtime {
                 member,
                 ..
             } => self.on_member_joined(peer, network, inviter, member).await,
+            MeshMessage::NetworkMemberPresence {
+                network,
+                peer,
+                away,
+                ..
+            } => {
+                tracing::info!(%network, peer, away, "network member presence changed");
+            }
             MeshMessage::NetworkMemberLeft {
                 network,
                 peer: left,
@@ -4267,6 +4425,7 @@ impl Runtime {
         }
         self.cancel_pending_lease("network closed by peer").await;
         self.network_presence = NetworkPresence::Closed;
+        self.away_network = None;
         self.capture_intent = CaptureIntent::Off;
         self.input_lease.clear();
         self.last_input_reject = None;

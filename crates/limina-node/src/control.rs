@@ -475,6 +475,30 @@ pub(crate) async fn handle_control(
                     })
                 }
             }
+            Command::Away => {
+                let (tx, rx) = oneshot::channel();
+                if events.send(Event::Away { reply: tx }).await.is_err() {
+                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                } else {
+                    rx.await.unwrap_or_else(|_| {
+                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                    })
+                }
+            }
+            Command::ResumeNetwork => {
+                let (tx, rx) = oneshot::channel();
+                if events
+                    .send(Event::ResumeNetwork { reply: tx })
+                    .await
+                    .is_err()
+                {
+                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                } else {
+                    rx.await.unwrap_or_else(|_| {
+                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                    })
+                }
+            }
             Command::TakeFocus => {
                 let (tx, rx) = oneshot::channel();
                 if events.send(Event::TakeFocus { reply: tx }).await.is_err() {
@@ -509,19 +533,13 @@ pub(crate) async fn handle_control(
                     })
                 }
             }
-            Command::Suspend => {
+            Command::Capture { enabled } => {
                 let (tx, rx) = oneshot::channel();
-                if events.send(Event::Suspend { reply: tx }).await.is_err() {
-                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                } else {
-                    rx.await.unwrap_or_else(|_| {
-                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                    })
-                }
-            }
-            Command::Resume => {
-                let (tx, rx) = oneshot::channel();
-                if events.send(Event::Resume { reply: tx }).await.is_err() {
+                if events
+                    .send(Event::Capture { enabled, reply: tx })
+                    .await
+                    .is_err()
+                {
                     Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
                 } else {
                     rx.await.unwrap_or_else(|_| {

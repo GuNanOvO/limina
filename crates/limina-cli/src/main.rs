@@ -67,10 +67,21 @@ enum CommandLine {
     Focus,
     /// Drop all mesh sessions and let the reconnect loop dial again.
     Reconnect,
-    /// Stop local capture and forwarding.
+    /// Turn local capture and forwarding on or off.
+    Capture {
+        #[arg(value_enum)]
+        action: ToggleAction,
+    },
+    /// Deprecated alias for `capture off`.
+    #[command(hide = true)]
     Suspend,
-    /// Re-enable local capture and forwarding.
+    /// Deprecated alias for `capture on`.
+    #[command(hide = true)]
     Resume,
+    /// Temporarily leave the active network without dropping membership.
+    Away,
+    /// Return from Away to the active network.
+    ResumeNetwork,
     /// Allow the current focus owner to inject input while this machine is locked.
     RemoteUnlock {
         #[arg(value_enum)]
@@ -311,8 +322,22 @@ fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCod
         } => pair_command(&socket, action, connect, code, name),
         CommandLine::Focus => send_and_print(&socket, &Command::TakeFocus),
         CommandLine::Reconnect => send_and_print(&socket, &Command::Reconnect),
-        CommandLine::Suspend => send_and_print(&socket, &Command::Suspend),
-        CommandLine::Resume => send_and_print(&socket, &Command::Resume),
+        CommandLine::Capture { action } => send_and_print(
+            &socket,
+            &Command::Capture {
+                enabled: matches!(action, ToggleAction::On),
+            },
+        ),
+        CommandLine::Suspend => {
+            eprintln!("warning: `suspend` is deprecated; use `capture off`");
+            send_and_print(&socket, &Command::Capture { enabled: false })
+        }
+        CommandLine::Resume => {
+            eprintln!("warning: `resume` is deprecated; use `capture on`");
+            send_and_print(&socket, &Command::Capture { enabled: true })
+        }
+        CommandLine::Away => send_and_print(&socket, &Command::Away),
+        CommandLine::ResumeNetwork => send_and_print(&socket, &Command::ResumeNetwork),
         CommandLine::RemoteUnlock { action } => {
             update_remote_unlock(&socket, matches!(action, ToggleAction::On))
         }
@@ -2381,6 +2406,44 @@ mod tests {
         assert!(lines.iter().any(|line| line.contains("home")));
         let reply = Reply::ok("pairing", Some(Status::default()));
         assert!(pair_start_lines(&reply).is_err());
+    }
+
+    #[test]
+    fn away_and_resume_network_parse() {
+        let away = Cli::try_parse_from(["limina", "away"]).expect("away");
+        assert!(matches!(away.command, CommandLine::Away));
+        let resume = Cli::try_parse_from(["limina", "resume-network"]).expect("resume-network");
+        assert!(matches!(resume.command, CommandLine::ResumeNetwork));
+    }
+
+    #[test]
+    fn capture_on_off_and_legacy_aliases_parse() {
+        let on = Cli::try_parse_from(["limina", "capture", "on"]).expect("capture on");
+        assert!(matches!(
+            on.command,
+            CommandLine::Capture {
+                action: ToggleAction::On
+            }
+        ));
+        let off = Cli::try_parse_from(["limina", "capture", "off"]).expect("capture off");
+        assert!(matches!(
+            off.command,
+            CommandLine::Capture {
+                action: ToggleAction::Off
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["limina", "suspend"])
+                .expect("legacy suspend")
+                .command,
+            CommandLine::Suspend
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["limina", "resume"])
+                .expect("legacy resume")
+                .command,
+            CommandLine::Resume
+        ));
     }
 
     #[test]
