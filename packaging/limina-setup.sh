@@ -34,20 +34,6 @@ install -d -m755 /etc/limina
 chmod 644 /etc/limina/limina.env
 
 systemctl daemon-reload
-# Stop stale GUI clients before restarting the capture owner. Their SIGTERM
-# handler releases any capture lease through the still-running daemon.
-if [ -S "/run/user/$TARGET_UID/bus" ]; then
-    pkill -TERM -u "$TARGET_UID" -x limina-agent >/dev/null 2>&1 || true
-    pkill -TERM -u "$TARGET_UID" -x limina-bridge >/dev/null 2>&1 || true
-    i=0
-    while pgrep -u "$TARGET_UID" -x limina-agent >/dev/null 2>&1 ||           pgrep -u "$TARGET_UID" -x limina-bridge >/dev/null 2>&1; do
-        i=$((i + 1))
-        [ "$i" -ge 20 ] && break
-        sleep 0.1
-    done
-    pkill -KILL -u "$TARGET_UID" -x limina-agent >/dev/null 2>&1 || true
-    pkill -KILL -u "$TARGET_UID" -x limina-bridge >/dev/null 2>&1 || true
-fi
 # Migrate away from the old directly started helper. Its process owns the
 # listen path until it stops, so clear the stale socket before the socket
 # unit takes over. The socket unit is the only long-lived listener now.
@@ -61,7 +47,30 @@ systemctl start limina-helper.socket
 # Do not start limina-helper.service here: the socket unit starts it when
 # liminad connects, and it should not stay running without a client.
 systemctl enable limina-system.service
-systemctl restart limina-system.service
+systemctl reset-failed limina-system.service 2>/dev/null || true
+if ! systemctl restart limina-system.service; then
+    echo "limina-setup: limina-system.service failed to start" >&2
+    systemctl status --no-pager limina-system.service 2>&1 | tail -20 >&2 || true
+    exit 1
+fi
+if ! systemctl is-active --quiet limina-system.service; then
+    echo "limina-setup: limina-system.service is not active" >&2
+    systemctl status --no-pager limina-system.service 2>&1 | tail -20 >&2 || true
+    exit 1
+fi
+# The unit's ExecStartPost chowns this socket, but it can race the daemon's
+# bind. Wait for it and enforce ownership here before the GUI connects.
+i=0
+while [ ! -S /run/limina/control.sock ] && [ "$i" -lt 100 ]; do
+    i=$((i + 1))
+    sleep 0.05
+done
+if [ ! -S /run/limina/control.sock ]; then
+    echo "limina-setup: limina-system.service did not create /run/limina/control.sock" >&2
+    systemctl status --no-pager limina-system.service 2>&1 | tail -20 >&2 || true
+    exit 1
+fi
+chown "$TARGET_UID" /run/limina/control.sock
 
 if [ -d /usr/share/limina/kwin/limina-edge ]; then
     KWIN_DIR="$TARGET_HOME/.local/share/kwin/scripts/limina-edge"

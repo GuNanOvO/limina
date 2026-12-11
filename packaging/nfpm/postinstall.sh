@@ -96,6 +96,7 @@ if command -v systemctl >/dev/null 2>&1; then
     fi
     if systemctl is-enabled --quiet limina-system.service 2>/dev/null \
         || systemctl is-active --quiet limina-system.service 2>/dev/null; then
+        systemctl reset-failed limina-system.service >/dev/null 2>&1 || true
         systemctl try-restart limina-system.service >/dev/null 2>&1 || true
     fi
 fi

@@ -485,6 +485,7 @@ pub async fn worker(
                                 let output = tokio::process::Command::new("/usr/bin/sudo")
                                     .arg("-A")
                                     .env("SUDO_ASKPASS", askpass)
+                                    .env("SUDO_ASKPASS_REQUIRE", "force")
                                     .arg(setup)
                                     .output()
                                     .await;
