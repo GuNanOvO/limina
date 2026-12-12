@@ -102,10 +102,12 @@ Depends: libc6 (>= 2.39), libgcc-s1, systemd, udev, sudo
 Recommends: pkexec | policykit-1, kdialog | zenity, fonts-noto-cjk
 Description: symmetric software KVM mesh for Linux desktops
  Limina forwards physical keyboard and pointer input between equal Linux
- nodes over mutual TLS. Every node captures local input; one logical focus
- determines which node injects. Pairing is explicit; roles were removed.
- The session bridge selects its KWin D-Bus, X11 pointer-polling, or
- wlroots layer-shell backend at runtime for the running desktop session.
+ nodes over mutual TLS. A node captures its input only after a target
+ accepts a per-target lease; capture-off targets still accept input and
+ return it through their entry edge. Focus is a display projection; pairing
+ is explicit and roles were removed. The session bridge selects its KWin
+ D-Bus, X11 pointer-polling, or wlroots layer-shell backend at runtime for
+ the running desktop session.
 CONTROL
 
 cat >"$STAGE/DEBIAN/postinst" <<'POSTINST'
