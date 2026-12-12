@@ -4121,6 +4121,9 @@ impl Runtime {
         }
         tracing::info!(peer=%hex(&peer.0), "mesh connected");
         self.connected.insert(peer);
+        if self.focus == peer {
+            self.reconnect_grace_until = None;
+        }
         self.last_input.remove(&peer);
         {
             let (revision, outputs) = local_outputs(&self.layout);
@@ -4275,14 +4278,7 @@ impl Runtime {
             .is_some_and(|until| Instant::now() < until);
         if self.focus == peer {
             if !reconnect_grace {
-                if let Some(reason) = self.focus_watchdog.note_disconnected(Instant::now()) {
-                    self.note_watchdog_action(reason);
-                }
-                // Use the same takeover path as an emergency: release any
-                // synthetic keys, drop the lease, clear deferred input, and
-                // announce a fresh local generation without waiting for the
-                // disappeared peer.
-                self.reclaim_local_focus().await;
+                self.reconnect_grace_until = Some(Instant::now() + Duration::from_secs(3));
             }
         } else {
             // A source that disappears can leave a held key or button in the
