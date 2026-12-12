@@ -389,7 +389,7 @@ pub(crate) fn topology_canvas(
     }
 
     let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), 300.0),
+        egui::vec2(ui.available_width(), 380.0),
         egui::Sense::hover(),
     );
     let idle_viewport = canvas_viewport(rect, &positions, &shapes);
