@@ -56,7 +56,7 @@ case "$(uname -m)" in
 esac
 
 if [ -z "$VERSION" ]; then
-    printf 'get-limina: set LIMINA_VERSION to the release version (for example LIMINA_VERSION=0.3.70).\n' >&2
+    printf 'get-limina: set LIMINA_VERSION to the release version (for example LIMINA_VERSION=0.3.71).\n' >&2
     exit 1
 fi
 VERSION=${VERSION#v}

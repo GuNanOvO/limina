@@ -34,7 +34,7 @@ pointer datagrams to the forwarded port.
 
 ```sh
 curl -fsSL https://github.com/GuNanOvO/limina/releases/latest/download/get-limina.sh \
-  | LIMINA_VERSION=0.3.70 sh
+  | LIMINA_VERSION=0.3.71 sh
 ```
 
 `get-limina.sh` is POSIX `sh`, checks `SHA256SUMS`, supports APT/DNF/pacman,
@@ -85,7 +85,7 @@ Or build a Debian package and local APT repository:
 ```bash
 packaging/deb/build.sh
 packaging/deb/make-repo.sh
-sudo apt install ./dist/deb/limina_0.3.70_amd64.deb
+sudo apt install ./dist/deb/limina_0.3.71_amd64.deb
 sudo limina-setup
 ```
 
@@ -157,7 +157,7 @@ journalctl -u limina-system -f
 Reinstalling is enough; no manual `systemctl restart` is needed:
 
 ```bash
-sudo apt install ./dist/deb/limina_0.3.70_amd64.deb
+sudo apt install ./dist/deb/limina_0.3.71_amd64.deb
 ```
 
 The package restarts only components that were running before the upgrade:
