@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use limina_ipc::{
-    BlockingControlClient, Command, PeerOutputs, Reply, SettingsPatch, Status, Support,
+    BlockingControlClient, Command, LeaseView, PeerOutputs, Reply, SettingsPatch, Status, Support,
     capability_matrix,
 };
 use limina_proto::{
@@ -735,6 +735,14 @@ fn focus_status(socket: &Path, json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn lease_state_suffix(lease: &LeaseView) -> String {
+    lease
+        .state
+        .as_deref()
+        .map(|state| format!(", {state}"))
+        .unwrap_or_default()
+}
+
 fn lease_status(socket: &Path, json: bool) -> ExitCode {
     let status = match fetch_status(socket) {
         Ok(status) => status,
@@ -742,17 +750,44 @@ fn lease_status(socket: &Path, json: bool) -> ExitCode {
     };
     if json {
         return json_or_fail(&serde_json::json!({
+            "outbound": status.outbound,
+            "inbound": status.inbound,
             "lease": status.lease,
             "reject": status.reject,
             "presence": status.presence,
             "capture": status.capture,
         }));
     }
+    match status.outbound.as_ref() {
+        Some(lease) => println!(
+            "outbound: {} epoch {} ({} ms, {}{})",
+            lease.target,
+            lease.epoch,
+            lease.remaining_ms,
+            lease.policy,
+            lease_state_suffix(lease)
+        ),
+        None => println!("outbound: none"),
+    }
+    match status.inbound.as_ref() {
+        Some(lease) => println!(
+            "inbound:  {} epoch {} ({} ms, {}{})",
+            lease.source,
+            lease.epoch,
+            lease.remaining_ms,
+            lease.policy,
+            lease_state_suffix(lease)
+        ),
+        None => println!("inbound:  none"),
+    }
     match status.lease.as_ref() {
         Some(lease) => {
             println!("target:   {}", lease.target);
             println!("source:   {}", lease.source);
             println!("epoch:    {}", lease.epoch);
+            if let Some(state) = lease.state.as_deref() {
+                println!("state:    {state}");
+            }
             println!("remaining:{} ms", lease.remaining_ms);
             println!("policy:   {}", lease.policy);
         }
@@ -2214,10 +2249,35 @@ fn print_status(status: &Status) {
         "remote unlock: {} (grant: {})",
         status.remote_unlock, status.remote_lock_allowed
     );
+    match status.outbound.as_ref() {
+        Some(lease) => println!(
+            "outbound:    {} epoch {} ({} ms{})",
+            lease.target,
+            lease.epoch,
+            lease.remaining_ms,
+            lease_state_suffix(lease)
+        ),
+        None => println!("outbound:    none"),
+    }
+    match status.inbound.as_ref() {
+        Some(lease) => println!(
+            "inbound:     {} epoch {} ({} ms{})",
+            lease.source,
+            lease.epoch,
+            lease.remaining_ms,
+            lease_state_suffix(lease)
+        ),
+        None => println!("inbound:     none"),
+    }
     if let Some(lease) = status.lease.as_ref() {
         println!(
-            "lease:       {} -> {} epoch {} ({} ms, {})",
-            lease.source, lease.target, lease.epoch, lease.remaining_ms, lease.policy
+            "lease:       {} -> {} epoch {} ({} ms, {}{})",
+            lease.source,
+            lease.target,
+            lease.epoch,
+            lease.remaining_ms,
+            lease.policy,
+            lease_state_suffix(lease)
         );
     } else {
         println!("lease:       none");
@@ -3390,6 +3450,8 @@ mod tests {
             "capture_effective",
             "session",
             "lease",
+            "outbound",
+            "inbound",
             "reject",
             "remote_lock_allowed",
             "lock_grant",

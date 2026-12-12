@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use limina_ipc::Status;
-use limina_mesh::MeshMessage;
-use limina_proto::{PeerId, Side};
+use limina_proto::PeerId;
 
 use crate::hex;
+use crate::input_state::{InboundLease, OutboundLease, OutboundState};
 
 pub fn set_focus(
     status: &Arc<Mutex<Status>>,
@@ -18,15 +18,62 @@ pub fn set_focus(
     if let Ok(mut status) = status.lock() {
         status.epoch = generation as u32;
         status.peer = (focus != self_id).then(|| hex(&focus.0));
-        status.mode = if focus == self_id {
-            "Focus: self".to_owned()
-        } else {
-            format!("Focus: {}", &hex(&focus.0)[..8])
-        };
+        status.mode = focus_mode(focus, self_id);
     }
     // Persist outside the async main loop. A synchronous disk write here
     // delayed focus/input processing on the handoff path.
     persist_focus(persist.to_path_buf(), generation);
+}
+
+/// The user-visible label of the compatibility focus projection.
+pub fn focus_mode(owner: PeerId, local: PeerId) -> String {
+    if owner == local {
+        "Focus: self".to_owned()
+    } else {
+        format!("Focus: {}", &hex(&owner.0)[..8])
+    }
+}
+
+/// Compatibility focus projection derived from the per-target leases. The
+/// owner is the active outbound target; an inbound lease never changes local
+/// ownership. `epoch` is the outbound lease epoch, falling back to the local
+/// generation while no outbound is active. This projection is for status and
+/// UI only; input routing is decided by the leases themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusProjection {
+    pub owner: PeerId,
+    pub epoch: u64,
+    pub outbound: Option<PeerId>,
+    pub inbound: Option<PeerId>,
+}
+
+impl FocusProjection {
+    pub fn is_local(self, local: PeerId) -> bool {
+        self.owner == local
+    }
+}
+
+pub fn project_focus(
+    local: PeerId,
+    generation: u64,
+    outbound: Option<OutboundLease>,
+    inbound: Option<InboundLease>,
+) -> FocusProjection {
+    let inbound = inbound.map(|lease| lease.source);
+    match outbound.filter(|lease| lease.state == OutboundState::Active) {
+        Some(lease) => FocusProjection {
+            owner: lease.target,
+            epoch: lease.epoch,
+            outbound: Some(lease.target),
+            inbound,
+        },
+        None => FocusProjection {
+            owner: local,
+            epoch: generation,
+            outbound: None,
+            inbound,
+        },
+    }
 }
 
 fn persist_focus(path: PathBuf, generation: u64) {
@@ -55,131 +102,6 @@ pub fn takeover_generation(current: u64) -> u64 {
     next_generation(current.saturating_add(FOCUS_TAKEOVER_MARGIN_MS))
 }
 
-pub fn focus_message(
-    focus: PeerId,
-    generation: u64,
-    side: Option<Side>,
-    along: u16,
-    to_output: u16,
-) -> MeshMessage {
-    focus_message_with(
-        focus, generation, side, along, to_output, 0, 0, false, false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)] // One privacy-preserving constructor for every Focus variant.
-pub fn focus_message_with(
-    focus: PeerId,
-    generation: u64,
-    side: Option<Side>,
-    along: u16,
-    to_output: u16,
-    global_x: i32,
-    global_y: i32,
-    aligned: bool,
-    takeover: bool,
-) -> MeshMessage {
-    MeshMessage::Focus {
-        owner: hex(&focus.0),
-        generation,
-        side: side.map(|side| match side {
-            Side::Left => "left".to_owned(),
-            Side::Right => "right".to_owned(),
-            Side::Top => "top".to_owned(),
-            Side::Bottom => "bottom".to_owned(),
-        }),
-        along,
-        to_output,
-        global_x,
-        global_y,
-        aligned,
-        takeover,
-    }
-}
-
-/// Local focus state at the moment a claim arrives.
-#[derive(Debug, Clone, Copy)]
-pub struct FocusState {
-    pub local: PeerId,
-    pub focus: PeerId,
-    pub generation: u64,
-    pub guarded: bool,
-}
-
-/// A claim parsed from an incoming `MeshMessage::Focus`.
-#[derive(Debug, Clone, Copy)]
-pub struct IncomingFocus {
-    pub peer: PeerId,
-    pub owner: PeerId,
-    pub incoming: u64,
-    pub has_side: bool,
-    pub takeover: bool,
-}
-
-/// Classify an incoming focus claim against the local state.
-/// This is the entire adoption policy; the caller supplies the guard window
-/// and edge side so the decision stays free of clocks and I/O.
-pub fn focus_claim(state: FocusState, incoming: IncomingFocus) -> FocusClaim {
-    // The focus owner is the only node whose edge script may originate a
-    // handoff. A non-owner can keep reporting a stale edge for a few frames
-    // after losing focus; accepting those claims causes a ping-pong loop.
-    // A target may still believe it owns a remote focus when the return edge
-    // arrives. An edge claim that names this node as the new owner is
-    // authoritative regardless of the old local focus bit; otherwise the
-    // return crossing is rejected and the two nodes disagree about ownership.
-    let direct_edge_claim = incoming.owner == state.local
-        && incoming.has_side
-        && (state.focus == state.local || incoming.peer == state.focus);
-    // A newer remote claim must be able to break a split where both nodes
-    // believe they hold focus; only an older claim is stale.
-    // A takeover is allowed to bypass the short guard window, but it must
-    // not let an old explicit claim overwrite a newer focus generation. That
-    // is exactly how a reconnect/retry takeover from the previous owner can
-    // split the pair: each side adopts the other's older takeover and neither
-    // processes local input.
-    let stale_owner_claim = state.focus == state.local
-        && incoming.owner != state.local
-        && incoming.incoming < state.generation;
-    // A handoff from the peer that currently owns focus is authoritative even
-    // when clock skew makes its generation look older. Without this, source
-    // and target can both believe they are the owner and inputs stop
-    // crossing. An explicit takeover bypasses both the stale-owner and guard
-    // checks; it is how the operator recovers when both sides disagree.
-    let from_current_owner = incoming.peer == state.focus && incoming.has_side;
-    FocusClaim {
-        takeover: incoming.takeover,
-        guarded: state.guarded,
-        direct_edge: direct_edge_claim,
-        stale_owner_claim,
-        from_current_owner,
-        incoming: incoming.incoming,
-        generation: state.generation,
-        owner_before_focus: incoming.owner != state.focus && incoming.owner.0 < state.focus.0,
-    }
-}
-
-#[derive(Debug)]
-pub struct FocusClaim {
-    pub takeover: bool,
-    pub guarded: bool,
-    pub direct_edge: bool,
-    pub stale_owner_claim: bool,
-    pub from_current_owner: bool,
-    pub incoming: u64,
-    pub generation: u64,
-    pub owner_before_focus: bool,
-}
-
-pub fn adopt_focus_claim(claim: FocusClaim) -> bool {
-    (claim.takeover || !claim.guarded || claim.direct_edge)
-        && !claim.stale_owner_claim
-        && (claim.takeover
-            || claim.from_current_owner
-            || claim.direct_edge
-            || claim.incoming > claim.generation
-            || (claim.incoming == claim.generation && claim.owner_before_focus))
-}
-
 pub fn next_generation(current: u64) -> u64 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -189,85 +111,51 @@ pub fn next_generation(current: u64) -> u64 {
 }
 
 #[cfg(test)]
-mod focus_claim_tests {
-    use super::{FocusClaim, adopt_focus_claim};
+mod projection_tests {
+    use super::{focus_mode, project_focus};
+    use crate::input_state::{InboundLease, OutboundLease, OutboundState};
+    use limina_proto::PeerId;
 
     #[test]
-    fn direct_edge_claim_wins_even_when_old_generation_is_equal() {
-        assert!(adopt_focus_claim(FocusClaim {
-            takeover: false,
-            guarded: true,
-            direct_edge: true,
-            stale_owner_claim: false,
-            from_current_owner: false,
-            incoming: 7,
-            generation: 7,
-            owner_before_focus: false,
-        }));
-    }
-
-    #[test]
-    fn stale_owner_claim_is_rejected() {
-        assert!(!adopt_focus_claim(FocusClaim {
-            takeover: false,
-            guarded: false,
-            direct_edge: false,
-            stale_owner_claim: true,
-            from_current_owner: true,
-            incoming: 99,
-            generation: 1,
-            owner_before_focus: true,
-        }));
-    }
-
-    #[test]
-    fn guard_rejects_non_edge_claim() {
-        assert!(!adopt_focus_claim(FocusClaim {
-            takeover: false,
-            guarded: true,
-            direct_edge: false,
-            stale_owner_claim: false,
-            from_current_owner: true,
-            incoming: 99,
-            generation: 1,
-            owner_before_focus: true,
-        }));
-    }
-
-    #[test]
-    fn takeover_bypasses_guard() {
-        assert!(adopt_focus_claim(FocusClaim {
-            takeover: true,
-            guarded: true,
-            direct_edge: false,
-            stale_owner_claim: false,
-            from_current_owner: false,
-            incoming: 1,
-            generation: 99,
-            owner_before_focus: false,
-        }));
-    }
-
-    #[test]
-    fn stale_takeover_cannot_override_newer_local_focus() {
-        use limina_proto::PeerId;
+    fn projection_prefers_the_active_outbound_lease() {
         let local = PeerId([1; 16]);
-        let remote = PeerId([2; 16]);
-        let claim = super::focus_claim(
-            super::FocusState {
-                local,
-                focus: local,
-                generation: 100,
-                guarded: false,
-            },
-            super::IncomingFocus {
-                peer: remote,
-                owner: remote,
-                incoming: 50,
-                has_side: false,
-                takeover: true,
-            },
+        let target = PeerId([2; 16]);
+        let source = PeerId([3; 16]);
+        let inbound = InboundLease {
+            source,
+            epoch: 4,
+            expires_at_ms: 10,
+        };
+        let provisional = project_focus(
+            local,
+            9,
+            Some(OutboundLease {
+                target,
+                epoch: 9,
+                state: OutboundState::Provisional,
+                expires_at_ms: 10,
+            }),
+            Some(inbound),
         );
-        assert!(!adopt_focus_claim(claim));
+        assert_eq!(provisional.owner, local);
+        assert_eq!(provisional.epoch, 9);
+        assert_eq!(provisional.inbound, Some(source));
+
+        let active = project_focus(
+            local,
+            9,
+            Some(OutboundLease {
+                target,
+                epoch: 11,
+                state: OutboundState::Active,
+                expires_at_ms: 10,
+            }),
+            None,
+        );
+        assert_eq!(active.owner, target);
+        assert_eq!(active.epoch, 11);
+        assert_eq!(active.outbound, Some(target));
+        assert!(!active.is_local(local));
+        assert_eq!(focus_mode(target, local), "Focus: 02020202");
     }
 }

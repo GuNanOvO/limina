@@ -209,6 +209,7 @@ mod tests {
             epoch: 3,
             remaining_ms: 4_000,
             policy: "local_priority".to_owned(),
+            state: Some("provisional".to_owned()),
         });
         run_view(&ctx, |ui| {
             AgentApp::status_view(ui, &mut model, &actions);

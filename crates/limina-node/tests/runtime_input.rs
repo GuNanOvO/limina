@@ -1,278 +1,253 @@
-use limina_mesh::MeshMessage;
-use limina_node::hex;
+//! Target-side lease behavior: one inbound source, capture-off acceptance,
+//! local-input preemption, reciprocal arbitration, disconnect cleanup, and the
+//! input gate. Everything drives the production `LeaseBook` and `input_state`
+//! policy functions rather than a copy of the runtime handlers.
+
+use limina_node::focus::project_focus;
 use limina_node::input_state::{
-    CaptureIntent, InputOrigin, LeasePolicy, NetworkPresence, PlatformSession, RejectReason,
-    TargetLeaseState, edge_allowed, inbound_allowed, rejection_targets_local,
+    CaptureIntent, InputOrigin, LeaseBook, NetworkPresence, PlatformSession, RejectReason,
+    edge_allowed, inbound_allowed,
 };
 use limina_proto::PeerId;
 
 const A: PeerId = PeerId([0xaa; 16]);
 const B: PeerId = PeerId([0xbb; 16]);
+const C: PeerId = PeerId([0xcc; 16]);
 const TTL_MS: u64 = 300_000;
+const LOCAL_GENERATION: u64 = 11;
 
-struct RuntimeNode {
-    local: PeerId,
-    presence: NetworkPresence,
-    capture: CaptureIntent,
-    session: PlatformSession,
-    focus_local: bool,
-    focus: Option<PeerId>,
-    lease: TargetLeaseState,
-    captured: bool,
-    generation: u64,
-    held: Vec<u16>,
-}
-
-impl RuntimeNode {
-    fn new(local: PeerId) -> Self {
-        Self {
-            local,
-            presence: NetworkPresence::Active,
-            capture: CaptureIntent::Off,
-            session: PlatformSession::Allowed,
-            focus_local: true,
-            focus: None,
-            lease: TargetLeaseState::new(LeasePolicy::LocalPriority),
-            captured: false,
-            generation: 1,
-            held: Vec::new(),
-        }
-    }
-
-    fn receive_focus(&mut self, source: PeerId, generation: u64, now_ms: u64) {
-        self.focus_local = true;
-        self.focus = None;
-        let _ = self
-            .lease
-            .try_acquire(self.local, source, generation, now_ms, TTL_MS);
-    }
-
-    fn accept_input(&self, source: PeerId, now_ms: u64, remote_lock_allowed: bool) -> bool {
-        inbound_allowed(self.presence, self.session, remote_lock_allowed)
-            && self.lease.inbound(source, now_ms).is_ok()
-    }
-
-    fn edge(&self, now_ms: u64) -> Result<(), RejectReason> {
-        let origin = if self.capture == CaptureIntent::Off && self.lease.is_active(now_ms) {
-            InputOrigin::LocalInjectedReturn
-        } else {
-            InputOrigin::LocalPhysical
-        };
-        edge_allowed(self.presence, self.capture, origin)
-    }
-
-    fn reject(&self, source: PeerId, epoch: u32, seq: u32) -> MeshMessage {
-        MeshMessage::InputRejected {
-            source: hex(&source.0),
-            epoch,
-            seq,
-            reason: "NoLease".to_owned(),
-        }
-    }
-
-    fn receive_rejection(&mut self, peer: PeerId, message: MeshMessage) -> bool {
-        let MeshMessage::InputRejected { source, epoch, .. } = message else {
-            return false;
-        };
-        if !rejection_targets_local(&source, self.local)
-            || self.focus != Some(peer)
-            || epoch != self.generation as u32
-        {
-            return false;
-        }
-        self.focus = None;
-        self.focus_local = true;
-        self.captured = false;
-        self.held.clear();
-        self.lease.clear();
-        true
-    }
-
-    fn preempt_local(
-        &mut self,
-        key: bool,
-        pointer_preempts: bool,
-        now: u64,
-        cooldown_ms: u64,
-    ) -> Option<PeerId> {
-        if !key && !pointer_preempts {
-            return None;
-        }
-        let lease = self.lease.lease()?;
-        self.lease.revoke_for_local_input(now, cooldown_ms)?;
-        self.captured = false;
-        self.held.clear();
-        Some(lease.source)
-    }
-
-    fn suspend(&mut self) -> bool {
-        if self.capture == CaptureIntent::Off && !self.captured {
-            return false;
-        }
-        self.capture = CaptureIntent::Off;
-        self.captured = false;
-        true
-    }
+fn accept(book: &mut LeaseBook, local: PeerId, source: PeerId, epoch: u64, now_ms: u64) {
+    book.accept_claim(local, source, epoch, now_ms, TTL_MS)
+        .expect("claim accepted");
 }
 
 #[test]
-fn target_rejection_reaches_the_source_and_reclaims_it() {
-    let target = RuntimeNode::new(B);
-    let message = target.reject(A, 1, 7);
-
-    let mut source = RuntimeNode::new(A);
-    source.capture = CaptureIntent::On;
-    source.captured = true;
-    source.focus = Some(B);
-
-    assert!(source.receive_rejection(B, message));
-    assert_eq!(source.focus, None);
-    assert!(!source.captured);
-}
-
-#[test]
-fn capture_off_target_accepts_relay_and_returns() {
-    let mut target = RuntimeNode::new(B);
-    target.capture = CaptureIntent::Off;
-
-    target.receive_focus(A, 1, 100);
-    assert!(target.accept_input(A, 101, false));
-    assert_eq!(target.edge(101), Ok(()));
-}
-
-#[test]
-fn capture_off_target_without_lease_cannot_origin() {
-    let target = RuntimeNode::new(B);
-    assert_eq!(target.edge(100), Err(RejectReason::CaptureOff));
-}
-
-#[test]
-fn suspended_source_does_not_close_target_inbound() {
-    let mut source = RuntimeNode::new(A);
-    source.capture = CaptureIntent::On;
-    source.captured = true;
-    let mut target = RuntimeNode::new(B);
-    target.receive_focus(A, 2, 100);
-
-    assert!(source.suspend());
-    assert!(!source.captured);
-    assert_eq!(source.capture, CaptureIntent::Off);
-    assert!(target.accept_input(A, 101, false));
-    assert_eq!(target.edge(101), Ok(()));
-}
-
-#[test]
-fn locked_target_rejects_without_remote_lock_and_accepts_with_it() {
-    let mut target = RuntimeNode::new(B);
-    target.receive_focus(A, 3, 100);
-    target.session = PlatformSession::Locked;
-    assert!(!target.accept_input(A, 101, false));
-    assert!(target.accept_input(A, 101, true));
-}
-
-#[test]
-fn suspend_releases_a_stale_capture_even_when_intent_is_off() {
-    let mut node = RuntimeNode::new(A);
-    node.capture = CaptureIntent::Off;
-    node.captured = true;
-    assert!(node.suspend());
-    assert!(!node.captured);
-}
-
-#[test]
-fn suspended_target_keeps_lease_return() {
-    let mut target = RuntimeNode::new(B);
-    target.capture = CaptureIntent::On;
-    target.captured = true;
-    target.receive_focus(A, 4, 100);
-    assert!(target.suspend());
-    assert!(target.accept_input(A, 101, false));
-    assert_eq!(target.edge(101), Ok(()));
-}
-
-#[test]
-fn local_key_preempts_with_capture_off_and_on() {
-    for capture in [CaptureIntent::Off, CaptureIntent::On] {
-        let mut target = RuntimeNode::new(B);
-        target.capture = capture;
-        target.receive_focus(A, 5, 100);
-        assert_eq!(target.preempt_local(true, false, 101, 50), Some(A));
-        assert!(!target.accept_input(A, 101, false));
-        assert_eq!(target.preempt_local(true, false, 101, 50), None);
-    }
-}
-
-#[test]
-fn pointer_activity_does_not_preempt_by_default() {
-    let mut target = RuntimeNode::new(B);
-    target.receive_focus(A, 6, 100);
-    assert_eq!(target.preempt_local(false, false, 101, 50), None);
-    assert!(target.accept_input(A, 101, false));
-}
-
-#[test]
-fn cooldown_blocks_then_allows_a_new_lease() {
-    let mut target = RuntimeNode::new(B);
-    target.receive_focus(A, 7, 100);
-    assert_eq!(target.preempt_local(true, false, 101, 50), Some(A));
-    assert!(target.lease.try_acquire(B, A, 8, 120, TTL_MS).is_err());
-    assert!(target.lease.try_acquire(B, A, 8, 151, TTL_MS).is_ok());
-}
-
-#[test]
-fn local_preemption_clears_held_keys_and_buttons() {
-    let mut target = RuntimeNode::new(B);
-    target.receive_focus(A, 10, 100);
-    target.held = vec![30, 272];
-    assert_eq!(target.preempt_local(true, false, 101, 50), Some(A));
-    assert!(target.held.is_empty());
-    assert!(!target.captured);
-}
-
-#[test]
-fn second_keyboard_input_is_safe_after_first_preemption() {
-    let mut target = RuntimeNode::new(B);
-    target.receive_focus(A, 11, 100);
-    target.held = vec![30];
-    assert_eq!(target.preempt_local(true, false, 101, 50), Some(A));
-    assert!(target.held.is_empty());
-    assert_eq!(target.preempt_local(true, false, 102, 50), None);
-    assert!(target.held.is_empty());
-    assert!(!target.accept_input(A, 102, false));
-}
-
-#[test]
-fn pointer_preemption_is_opt_in() {
-    let mut target = RuntimeNode::new(B);
-    target.receive_focus(A, 12, 100);
-    assert_eq!(target.preempt_local(false, true, 101, 50), Some(A));
-    assert!(!target.accept_input(A, 101, false));
-}
-
-#[test]
-fn local_input_rejection_reaches_source_with_reason() {
-    let mut target = RuntimeNode::new(B);
-    target.receive_focus(A, 13, 100);
-    let source_id = target.preempt_local(true, false, 101, 50).expect("preempt");
-    let rejection = MeshMessage::InputRejected {
-        source: hex(&source_id.0),
-        epoch: 13,
-        seq: 0,
-        reason: "LocalInput".to_owned(),
-    };
-    assert!(matches!(
-        &rejection,
-        MeshMessage::InputRejected { reason, .. } if reason == "LocalInput"
+fn capture_off_target_accepts_inbound_and_can_return_it() {
+    let mut target = LeaseBook::new();
+    let inbound = target
+        .accept_claim(B, A, 7, 1_000, TTL_MS)
+        .expect("capture-off target accepts relayed input")
+        .inbound;
+    assert_eq!(inbound.source, A);
+    assert_eq!(target.inbound_allows(A, 7, 1_001), Ok(inbound));
+    assert!(inbound_allowed(
+        NetworkPresence::Active,
+        PlatformSession::Allowed,
+        false
     ));
 
-    let mut source = RuntimeNode::new(source_id);
-    source.focus = Some(B);
-    source.captured = true;
-    source.generation = 13;
-    source.held = vec![30];
-    assert!(source.receive_rejection(B, rejection));
-    assert_eq!(source.focus, None);
-    assert!(!source.captured);
-    assert!(source.held.is_empty());
-    assert!(!target.accept_input(source_id, 101, false));
+    assert_eq!(
+        edge_allowed(
+            NetworkPresence::Active,
+            CaptureIntent::Off,
+            InputOrigin::LocalInjectedReturn
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        edge_allowed(
+            NetworkPresence::Active,
+            CaptureIntent::Off,
+            InputOrigin::LocalPhysical
+        ),
+        Err(RejectReason::CaptureOff)
+    );
+
+    let returned = target
+        .clear_inbound_if(A, 7)
+        .expect("the target can return the lease");
+    assert_eq!(returned, inbound);
+    assert!(target.inbound().is_none());
+    assert_eq!(
+        target.inbound_allows(A, 7, 1_002),
+        Err(RejectReason::NoLease)
+    );
+    assert!(target.clear_inbound_if(A, 7).is_none());
+    assert!(project_focus(B, LOCAL_GENERATION, target.outbound(), target.inbound()).is_local(B));
+}
+
+#[test]
+fn local_input_preempts_only_inbound_and_never_takes_over_the_source() {
+    let mut target = LeaseBook::new();
+    accept(&mut target, B, A, 7, 1_000);
+    assert!(target.outbound().is_none());
+
+    let revoked = target
+        .revoke_inbound_for_local_input(1_100, 50)
+        .expect("local input preempts the inbound lease");
+    assert_eq!(revoked.source, A);
+    assert_eq!(revoked.epoch, 7);
+    assert!(target.inbound().is_none());
+    assert_eq!(
+        target.inbound_allows(A, 7, 1_101),
+        Err(RejectReason::NoLease)
+    );
+    assert_eq!(target.cooldown_until_ms(), Some(1_150));
+    target.record_rejection(A, 7, "LocalInput");
+    assert_eq!(target.rejection(), Some((A, 7, "LocalInput")));
+    assert!(target.outbound().is_none());
+    assert!(project_focus(B, LOCAL_GENERATION, target.outbound(), target.inbound()).is_local(B));
+
+    let mut source = LeaseBook::new();
+    source
+        .begin_outbound(B, 7, 1_000, TTL_MS)
+        .expect("outbound claim");
+    source
+        .activate_outbound(B, 7, 1_000, TTL_MS)
+        .expect("ack activates");
+    assert!(source.outbound().expect("active outbound").is_active());
+    let released = source
+        .clear_outbound_if(B, 7)
+        .expect("the source clears its own outbound");
+    assert_eq!(released.target, B);
+    assert!(source.outbound().is_none());
+    assert!(
+        target.outbound().is_none(),
+        "preemption must not fabricate an outbound lease on the target"
+    );
+
+    assert_eq!(
+        target.accept_claim(B, A, 8, 1_149, TTL_MS),
+        Err(RejectReason::Cooldown)
+    );
+    assert!(target.accept_claim(B, A, 8, 1_150, TTL_MS).is_ok());
+}
+
+#[test]
+fn first_input_after_ack_requires_the_matching_source_and_epoch() {
+    let mut target = LeaseBook::new();
+    accept(&mut target, B, A, 7, 1_000);
+
+    let mut source = LeaseBook::new();
+    source
+        .begin_outbound(B, 7, 1_000, TTL_MS)
+        .expect("outbound claim");
+    let active = source
+        .activate_outbound(B, 7, 1_050, TTL_MS)
+        .expect("ack activates");
+    assert!(active.is_active());
+
+    assert!(
+        target.inbound_allows(A, 7, 1_051).is_ok(),
+        "the first frame after the ack is accepted"
+    );
+    assert_eq!(
+        target.inbound_allows(A, 6, 1_051),
+        Err(RejectReason::NoLease),
+        "a stale epoch is rejected, not silently dropped"
+    );
+    assert_eq!(
+        target.inbound_allows(C, 7, 1_051),
+        Err(RejectReason::SourceMismatch)
+    );
+    assert_eq!(
+        LeaseBook::new().inbound_allows(A, 7, 1_051),
+        Err(RejectReason::NoLease)
+    );
+
+    target.clear_inbound_if(A, 7);
+    assert_eq!(
+        target.inbound_allows(A, 7, 1_052),
+        Err(RejectReason::NoLease)
+    );
+}
+
+fn reciprocal_books() -> (LeaseBook, LeaseBook) {
+    let mut a = LeaseBook::new();
+    let mut b = LeaseBook::new();
+    a.begin_outbound(B, 7, 1_000, TTL_MS).expect("A claims B");
+    b.begin_outbound(A, 7, 1_000, TTL_MS).expect("B claims A");
+    (a, b)
+}
+
+#[test]
+fn reciprocal_claims_converge_on_the_smaller_peer_for_both_orders() {
+    for a_first in [true, false] {
+        let (mut a, mut b) = reciprocal_books();
+        let at_a;
+        let at_b;
+        if a_first {
+            at_a = a.accept_claim(A, B, 7, 1_010, TTL_MS);
+            at_b = b.accept_claim(B, A, 7, 1_010, TTL_MS);
+        } else {
+            at_b = b.accept_claim(B, A, 7, 1_010, TTL_MS);
+            at_a = a.accept_claim(A, B, 7, 1_010, TTL_MS);
+        }
+
+        assert_eq!(
+            at_a.expect_err("the larger peer refuses the reciprocal claim"),
+            RejectReason::Reciprocal
+        );
+        let accepted = at_b.expect("the smaller peer accepts the reciprocal claim");
+        assert_eq!(accepted.inbound.source, A);
+        assert_eq!(
+            accepted
+                .cancelled_outbound
+                .expect("own outbound cancelled")
+                .target,
+            A
+        );
+
+        assert!(a.inbound().is_none());
+        assert_eq!(a.outbound().expect("A keeps its outbound").target, B);
+        assert!(b.outbound().is_none());
+        assert_eq!(b.inbound().expect("B keeps A's inbound").source, A);
+
+        a.activate_outbound(B, 7, 1_100, TTL_MS)
+            .expect("B acknowledges A's claim");
+        assert_eq!(
+            project_focus(A, LOCAL_GENERATION, a.outbound(), a.inbound()).owner,
+            B
+        );
+        assert!(project_focus(B, LOCAL_GENERATION, b.outbound(), b.inbound()).is_local(B));
+    }
+}
+
+#[test]
+fn a_second_source_gets_lease_busy_and_the_first_keeps_the_target() {
+    let mut target = LeaseBook::new();
+    accept(&mut target, B, C, 3, 1_000);
+
+    assert_eq!(
+        target.accept_claim(B, A, 4, 1_010, TTL_MS),
+        Err(RejectReason::LeaseBusy)
+    );
+    assert_eq!(target.inbound().expect("C keeps the lease").source, C);
+    assert_eq!(
+        target.inbound_allows(A, 4, 1_011),
+        Err(RejectReason::SourceMismatch)
+    );
+}
+
+#[test]
+fn disconnect_clears_only_leases_touching_that_peer() {
+    let mut book = LeaseBook::new();
+    book.begin_outbound(B, 7, 1_000, TTL_MS)
+        .expect("outbound claim");
+    book.activate_outbound(B, 7, 1_000, TTL_MS)
+        .expect("ack activates");
+    accept(&mut book, A, C, 3, 1_000);
+
+    let outbound = book.outbound().expect("outbound to B");
+    let cleared = book
+        .clear_outbound_if(outbound.target, outbound.epoch)
+        .expect("B's disconnect clears the outbound");
+    assert_eq!(cleared.target, B);
+    assert!(book.outbound().is_none());
+    assert_eq!(book.inbound().expect("C survives B's disconnect").source, C);
+    assert_eq!(
+        book.inbound_allows(B, 7, 1_100),
+        Err(RejectReason::SourceMismatch),
+        "reconnect must not recreate a lease for the disconnected peer"
+    );
+    assert!(book.inbound_allows(C, 3, 1_100).is_ok());
+
+    let inbound = book.inbound().expect("inbound from C");
+    book.clear_inbound_if(inbound.source, inbound.epoch)
+        .expect("C's disconnect clears the inbound");
+    assert!(book.inbound().is_none());
+    assert!(book.outbound().is_none());
+    assert_eq!(book.inbound_allows(C, 3, 1_200), Err(RejectReason::NoLease));
+    assert_eq!(book.inbound_allows(B, 7, 1_200), Err(RejectReason::NoLease));
+    assert!(project_focus(A, LOCAL_GENERATION, book.outbound(), book.inbound()).is_local(A));
 }

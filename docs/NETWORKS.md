@@ -19,6 +19,17 @@ pairwise mesh.
 - **Topology**: the physical arrangement. Each node has at most one neighbour
   on Left/Right/Top/Bottom. An edge is stored twice and must be reciprocal:
   `A.right = B` requires `B.left = A`.
+- **Capture**: a per-session switch for this node's own physical keyboard and
+  pointer. Capture on permits local physical input to leave for a linked node;
+  capture off keeps it local. Capture does not gate membership, reachability,
+  or whether this node accepts injected input.
+- **Link (lease)**: a temporary, accepted association between one source and
+  one target. The source sends its captured physical input; the target injects
+  it. A node has at most one outbound link (the node it operates) and at most
+  one inbound link (the node operating it).
+- **Focus**: the node the UI presents as the current operating target. It is a
+  projection of the active link, kept for display, compatibility, and emergency
+  recovery; it is not the authority that admits input.
 
 ## Lifecycle
 
@@ -37,20 +48,83 @@ pairwise mesh.
 4. Every member adds missing peer records from the snapshot, pins them, and
    dials. The mesh converges to a full mesh over the active network.
 5. A node that already has an active network stores a newly joined network as
-   **inactive**. Switching networks suspends capture first, drops all old mesh
-   sessions, and reloads the new network's peers/topology.
+   **inactive**. Switching networks turns local capture off, drops all existing
+   links and old mesh sessions, and reloads the new network's peers/topology.
 
-### Pause, leave, close
+### Capture, away, leave, close
 
 | Action | Local effect | Remote effect |
 |---|---|---|
-| Pause (`Suspend`) | Release physical grabs; release injected keys; stop outbound capture. Inbound injection remains available. | None. The node can still be a focus target. |
-| Leave network | Remove the active network's local memberships and topology; stop capture; drop sessions; no active network. | Live members receive `NetworkMemberLeft` and remove the peer. Offline members learn nothing until they reconnect. |
-| Close network | Broadcast `NetworkClosed`, stop capture, drop sessions, remove memberships, retain a closed tombstone. | Connected members do the same and retain the tombstone. A closed id cannot be invited or resurrected. |
+| Capture off (`capture off`; deprecated `suspend` alias; *Pause capture*) | Release captured devices and injected keys/buttons; stop forwarding local physical input; keep local input local. Inbound injection and the return edge stay available. | None. The node remains connected and can still be a target. |
+| Capture on (`capture on`; deprecated top-level `resume` alias) | Permit local physical input to cross to a target once a link is accepted. It does not create a link by itself. | None. |
+| Away (`away`, `network pause`; return with `resume-network` or `network resume`; *Away from network*) | End links touching this node; stop capture; keep local input local. Membership and mesh sessions remain. | Existing links end; peers see this node as away and it is neither a target nor a source. |
+| Leave network | Remove the active network's local memberships and topology; stop capture; end links; drop sessions; no active network. | Live members receive `NetworkMemberLeft`, remove the peer, and end links to it. Offline members learn nothing until they reconnect. |
+| Close network | Broadcast `NetworkClosed`, stop capture, end links, drop sessions, remove memberships, retain a closed tombstone. | Connected members do the same and retain the tombstone. A closed id cannot be invited or resurrected. |
 
-`Settings.auto_resume` is a user preference, not a membership operation.
-Signals from logout or a user-unit restart send only `Suspend`; the explicit
+`Settings.auto_resume` re-enables capture after login for this user; it is a
+user preference, not a membership operation. A logout or user-unit restart
+stops capture only, so the system daemon and helper keep running. The explicit
 Quit dialog is the only path that sends `Shutdown` to the system daemon/helper.
+
+Reconnect (`limina reconnect`, or automatic re-dial after a mesh failure)
+rebuilds mesh sessions only. It does not choose a focus target or restore a
+link: dropping the sessions also drops the links they carried, input returns to
+the node that produced it, and the next real edge crossing creates a new link.
+Away is not cleared by reconnect; resuming is explicit. Resuming from away
+makes the node available again, but it does not restore a focus target or a
+link; the next real edge crossing creates a new one.
+
+## Input links and capture
+
+Capture and participation are separate. Capture decides only whether this
+node's own physical keyboard and pointer may enter the network; it does not
+decide membership, reachability, or whether the node accepts remote input.
+
+- **Capture on** allows local physical input to be offered to a target. It does
+  not move control by itself: the target must accept the link first, and local
+  input stays local until it does.
+- **Capture off** releases the local grab and stops forwarding. It does not make
+  the node away, does not block inbound injection, and does not end membership:
+  a capture-off target still accepts input from an accepted source, and a
+  pointer injected onto it can still leave through its entry edge to return
+  control to the source. While capture is off, no local physical input is
+  forwarded even if an outbound link exists.
+- Only the node that produces physical input needs capture on. Capture is not
+  shared state, and a target does not need to enable capture in order to be
+  operated.
+
+A link is directional. Each node has at most one outbound link (the node it
+operates) and at most one inbound link (the node operating it). Links on
+different nodes are independent: `A -> C` and `D -> E` can be active at the same
+time. A pair cannot hold links in both directions at once; simultaneous claims
+resolve to one direction.
+
+The tray and `limina status` show the machine this node is operating
+(outbound) and the machine operating it (inbound).
+
+The target, not the source, decides whether to accept a link. It refuses a
+claim when the node is away, locked without explicit opt-in, already controlled
+by another source, or in cooldown after local preemption. It ends an active
+inbound link when the node becomes away, locks without explicit opt-in, or
+loses the peer. A source that is refused, times out, or loses the connection
+stops forwarding and keeps input local. Refusal and drop reasons are reported
+in status and UI, not only in logs.
+
+Local physical input on an injected target takes priority. A local key or
+button cancels the inbound link, releases injected keys and buttons, and keeps
+the node local; with pointer preemption enabled, pointer movement does the
+same. The source returns to local input and does not gain control of the target
+in exchange.
+
+A link returns when the pointer leaves the target through the edge it entered.
+Arriving at that edge is not enough to bounce the pointer back: the pointer
+must first move into the target, then leave through the same edge.
+
+Focus is a UI and compatibility projection derived from links, not the
+authority that admits input; a focus update alone neither creates nor ends a
+link. The local emergency shortcut always works: it cancels every link that
+touches this node and returns local control without requiring agreement from
+another node.
 
 ## Topology algorithm
 
@@ -64,7 +138,8 @@ topology value.
   nodes, self edges, two edges from the same node/side, two links between the
   same pair, and missing reciprocal edges.
 - The local four-edge `Layout` is a projection of the global graph for the
-  local node. Focus routing still evaluates only that local projection.
+  local node. Link resolution evaluates only that local projection; the
+  network-wide graph remains authoritative for topology.
 - Every `SetTopology` request must contain exactly the active member set;
   remote `Topology` messages must be authored by the connected sender and
   contain no non-members.
@@ -92,7 +167,7 @@ topology value.
    session that finishes a handshake after a switch re-checks the live network
    before it is installed. Mesh events carry the network id and are ignored
    after a switch.
-2. A message from an inactive/closed network never reaches focus, input, or
+2. A message from an inactive/closed network never reaches link, input, or
    topology handlers. Sessions are cancelled on network switches, not merely
    removed from a map.
 3. Network close is accepted only from the authenticated session peer, and
@@ -103,9 +178,9 @@ topology value.
    unambiguous; `u64::MAX` revisions are rejected.
 6. Input batches are bounded to 512 events and deduplicated by
    `(source, epoch, seq)`; the source must equal the TLS peer.
-7. Focus owner claims must name a directly connected active member. A takeover
-   may only name the sender or receiver. Focus generation is not advanced by a
-   rejected claim.
+7. A link claim must name a directly connected active member. Only the target
+   admits an inbound link, and it admits at most one source. A stale release or
+   rejection cannot clear a newer link.
 8. Pairing is single-use and short-lived. The network id/name are part of the
    authenticated transcript, so a code cannot be replayed into another
    network. `__inactive__` is reserved and cannot be a stored network id.

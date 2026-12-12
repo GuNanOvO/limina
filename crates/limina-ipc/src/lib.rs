@@ -380,6 +380,10 @@ pub struct LeaseView {
     pub epoch: u64,
     pub remaining_ms: u64,
     pub policy: String,
+    /// `provisional` until the target acknowledges the claim, then `active`.
+    /// Absent in payloads produced before the state was exposed.
+    #[serde(default)]
+    pub state: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -466,8 +470,15 @@ pub struct Status {
     pub capture_effective: bool,
     #[serde(default)]
     pub session: String,
+    /// Compatibility projection of the active lease; prefer `outbound`/`inbound`.
     #[serde(default)]
     pub lease: Option<LeaseView>,
+    /// Lease this node holds on a remote target.
+    #[serde(default)]
+    pub outbound: Option<LeaseView>,
+    /// Lease a remote source holds on this node.
+    #[serde(default)]
+    pub inbound: Option<LeaseView>,
     #[serde(default)]
     pub reject: Option<RejectView>,
     #[serde(default)]
@@ -803,6 +814,8 @@ mod tests {
                 capture_effective: false,
                 session: "unknown".to_owned(),
                 lease: None,
+                outbound: None,
+                inbound: None,
                 reject: None,
                 remote_lock_allowed: false,
                 lock_grant: false,
@@ -945,7 +958,8 @@ mod tests {
                 r#""require_arm":false,"seat":"","peers":[],"networks":[],"peer_outputs":[],"#,
                 r#""pairing_active":false,"blocked_shortcuts":[],"corner_deadzone_px":0,"#,
                 r#""edge_dwell_ms":0,"pointer_scale_milli":1000,"focus_lock":false,"#,
-                r#""presence":"","capture":"","capture_effective":false,"session":"","lease":null,"reject":null,"#,
+                r#""presence":"","capture":"","capture_effective":false,"session":"","lease":null,"#,
+                r#""outbound":null,"inbound":null,"reject":null,"#,
                 r#""remote_lock_allowed":false,"lock_grant":false,"unlock_grace":"","#,
                 r#""unlock_grace_expires_in_ms":null,"#,
                 r#""conflict_cooldown_ms":0,"conflict_pointer_preempts":false,"#,
@@ -1054,9 +1068,28 @@ mod tests {
     }
 
     #[test]
+    fn lease_view_state_round_trips_with_exact_json() {
+        round_trip_json(
+            &LeaseView {
+                target: "02020202020202020202020202020202".to_owned(),
+                source: "01010101010101010101010101010101".to_owned(),
+                epoch: 7,
+                remaining_ms: 3_800,
+                policy: "local_priority".to_owned(),
+                state: Some("provisional".to_owned()),
+            },
+            concat!(
+                r#"{"target":"02020202020202020202020202020202","#,
+                r#""source":"01010101010101010101010101010101","epoch":7,"#,
+                r#""remaining_ms":3800,"policy":"local_priority","state":"provisional"}"#,
+            ),
+        );
+    }
+
+    #[test]
     fn legacy_status_payload_defaults_newer_fields() {
         let reply: Reply = serde_json::from_str(
-            r#"{"ok":true,"message":"running","status":{"role":"node","mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true}}"#,
+            r#"{"ok":true,"message":"running","status":{"role":"node","mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"outbound":{"target":"02020202020202020202020202020202","source":"01010101010101010101010101010101","epoch":3,"remaining_ms":1500,"policy":"local_priority"}}}"#,
         )
         .expect("legacy status decode");
         let status = reply.status.expect("status present");
@@ -1086,6 +1119,12 @@ mod tests {
         assert_eq!(status.pairing, None);
         assert_eq!(status.pairing_error, None);
         assert_eq!(status.pairing_result, None);
+        assert_eq!(status.lease, None);
+        let outbound = status.outbound.expect("legacy outbound lease");
+        assert_eq!(outbound.epoch, 3);
+        assert_eq!(outbound.state, None);
+        assert_eq!(status.inbound, None);
+        assert_eq!(status.reject, None);
     }
 
     #[test]

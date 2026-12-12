@@ -7,24 +7,28 @@
 **The threshold between machines.**
 
 Limina is a software KVM: one keyboard and mouse control multiple computers
-over the LAN, with focus following the pointer across screen edges.
+over the LAN, with input following accepted links across configured screen
+edges.
 
 ## Status
 
 Limina is now a symmetric KVM mesh. There is no controller/controlled role:
 every node captures its local physical keyboard and pointer, joins the same
-peer mesh, and sends input to the node that currently holds the logical focus.
-The focus node is the only node that injects input and owns the visible pointer.
+peer mesh, and offers that input to the target it is currently linked to. A
+node has at most one outbound link (the node it operates) and one inbound link
+(the node operating it); both directions are independent. The target accepts
+the link and injects input. Focus is only a UI/compatibility projection of the
+outbound link, not a routing authority.
 
 - SPAKE2 one-time-code pairing with pinned Ed25519 identities and mutual TLS;
 - network objects with member snapshots and full-mesh peer sessions; a node may
   store several networks but only one is active;
-- one logical focus shared by the active network; focus moves when the pointer
-  crosses a configured screen edge;
+- per-target accepted leases; a source sends input only to its active outbound
+  target, and the target validates each claim and release;
 - network-wide topology: every machine has at most one neighbour on each side,
   reciprocal edges are validated, and edits converge by Lamport revision/author;
-- physical input from any node can move the one logical pointer or type on the
-  focused node;
+- physical input from any node can move the pointer or type on its accepted
+  target; capture-off targets still accept input and the return edge;
 - session edge bridge: KWin D-Bus script on KDE Plasma, pointer polling on X11,
   wlroots layer-shell capture bars on Sway/Hyprland/compatible compositors,
   selected at runtime;
@@ -36,7 +40,7 @@ The focus node is the only node that injects input and owns the visible pointer.
 
 | Crate | Purpose |
 |---|---|
-| `limina-node` | Symmetric node daemon: capture, focus routing, helper injection |
+| `limina-node` | Symmetric node daemon: capture, per-target leases, helper injection |
 | `limina-mesh` | Full-mesh TLS transport and deterministic session dedup |
 | `limina-pair` | SPAKE2 pairing and pinned identity proofs |
 | `limina-config` | Identity, TLS certificate, pinned peers |
@@ -47,9 +51,10 @@ The focus node is the only node that injects input and owns the visible pointer.
 | `limina-ipc` | JSON-line control protocol |
 | `limina-cli` | `limina` CLI |
 
-Flow: every node's helper grabs local input → `limina-node` routes events to the
-focus node → focus node injects through uinput → edge event from the session
-bridge → focus message to the peer on that edge.
+Flow: every node's helper grabs local input → `limina-node` resolves the active
+outbound target → target accepts the claim and injects through uinput → the
+source sends input only while the lease is active. Reaching the entry edge from
+inside the target releases the lease and returns input locally.
 
 ## Install
 
@@ -92,9 +97,10 @@ then open the tray:
   neighbours. The graph is network-wide and synchronized; a node can edit any
   member's sides.
 - **Networks**: a node can keep multiple networks, but only one is active.
-  *Pause capture* stops local capture. *Away from network* suspends this node's
-  participation without dropping membership. *Leave network* removes this node's
-  membership.
+  *Pause capture* stops local capture and forwarding but keeps inbound input and
+  the return edge available. *Away from network* ends links touching this node
+  and suspends participation without dropping membership. *Leave network*
+  removes this node's membership.
   *Dissolve network* removes it for every connected member (a tombstone prevents
   an old invitation from resurrecting it).
 - Capture is opt-in per session; there is no per-boot Enable step.
@@ -116,8 +122,10 @@ Because Tailscale/WireGuard/TUN are usually point-to-point, use
 `--target IP:PORT` (or `LIMINA_DISCOVERY_TARGET`) for directed discovery.
 The agent UI follows the same environment configuration.
 
-A focus edge is only honored on the node that currently holds focus. Input from
-any other node is routed to that focus node.
+An edge crossing is resolved locally by the node producing physical input; it
+claims the peer on that side, and the target admits the claim only if it has no
+conflicting inbound lease. Capture-off targets still accept injected input and
+can return it through their entry edge.
 
 Clipboard sync is opt-in on both sides: start `liminad --clipboard` and
 `limina-bridge --clipboard`. Text, PNG images, and `text/uri-list` files are
@@ -155,21 +163,23 @@ because the toplevel cannot be hidden there. Quitting stops capture, sends
 `Shutdown`, stops the system daemon/helper, and stops the user bridge. A signal
 from a logout or user-unit restart only sends `Suspend`, so the system services
 survive the session. On a single-keyboard setup,
-`Ctrl+Alt+Shift+F12` is consumed locally even when this node is not the focus
-owner and reclaims focus with an explicit takeover.
+`Ctrl+Alt+Shift+F12` is consumed locally even when this node is not the
+outbound owner; it cancels every link touching this node and returns input
+locally.
 
 ## Security invariants
 
-- All inter-node input is sent only to the current focus node.
-- A non-focus node never injects; its physical devices are grabbed by the helper
-  and its events are routed to the focus node.
-- Focus changes are explicit mesh messages with a monotonic generation; stale
-  focus messages are ignored.
+- Inter-node input is sent only to the node that accepted the sender's active
+  outbound lease.
+- A target injects only while its inbound lease names that source and epoch;
+  claims, releases, and session changes clear stale grants.
+- Lease claims, acknowledgements, and releases carry epochs; stale or
+  mismatched messages are rejected and do not restore a lease.
 - Pairing is SPAKE2 with transcript-bound confirmation and a single-use code.
   Each pairing hello carries an Ed25519 proof binding the peer id to the pinned
   self-signed TLS certificate.
 - Mesh transport is mutual TLS with explicit certificate pinning.
-- The helper starts disarmed, owns evdev/uinput, and never decides focus.
+- The helper starts disarmed, owns evdev/uinput, and never decides links.
 - The daemon runs as the dedicated `limina` user; the control socket is owned by
   `LIMINA_TARGET_UID` and other UIDs are rejected via `SO_PEERCRED`.
 - The helper is further restricted to the exact `limina-system.service` cgroup.

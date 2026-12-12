@@ -62,16 +62,88 @@ fn session_label(value: &str) -> &'static str {
     }
 }
 
-fn lease_label(lease: Option<&limina_ipc::LeaseView>) -> String {
-    let Some(lease) = lease else {
-        return t(Key::StatusLeaseNone).to_owned();
-    };
+fn lease_state_label(state: Option<&str>) -> &'static str {
+    match state {
+        Some("active") => t(Key::StatusLeaseStateActive),
+        Some("provisional") => t(Key::StatusLeaseStateProvisional),
+        None | Some(_) => t(Key::CommonNotReported),
+    }
+}
+
+fn legacy_lease_label(lease: &limina_ipc::LeaseView) -> String {
     i18n::format(
         Key::StatusLeaseValue,
         &[
             ("source", &peer_short(Some(&lease.source))),
             ("target", &peer_short(Some(&lease.target))),
             ("seconds", &(lease.remaining_ms / 1000).to_string()),
+        ],
+    )
+}
+
+fn lease_peer_label(peer: &str, state: Option<&str>, remaining_ms: u64, key: Key) -> String {
+    i18n::format(
+        key,
+        &[
+            ("peer", &peer_short(Some(peer))),
+            ("state", lease_state_label(state)),
+            ("seconds", &(remaining_ms / 1000).to_string()),
+        ],
+    )
+}
+
+fn outbound_label(lease: Option<&limina_ipc::LeaseView>) -> String {
+    match lease {
+        Some(lease) => lease_peer_label(
+            &lease.target,
+            lease.state.as_deref(),
+            lease.remaining_ms,
+            Key::StatusOutboundValue,
+        ),
+        None => t(Key::StatusLeaseNone).to_owned(),
+    }
+}
+
+fn inbound_label(lease: Option<&limina_ipc::LeaseView>) -> String {
+    match lease {
+        Some(lease) => lease_peer_label(
+            &lease.source,
+            lease.state.as_deref(),
+            lease.remaining_ms,
+            Key::StatusInboundValue,
+        ),
+        None => t(Key::StatusLeaseNone).to_owned(),
+    }
+}
+
+fn reject_reason_label(reason: &str) -> String {
+    let key = match reason {
+        "Away" => Key::StatusRejectAway,
+        "Locked" => Key::StatusRejectLocked,
+        "NoLease" => Key::StatusRejectNoLease,
+        "LeaseBusy" => Key::StatusRejectBusy,
+        "Cooldown" => Key::StatusRejectCooldown,
+        "FocusLock" => Key::StatusRejectFocusLock,
+        "Unreachable" => Key::StatusRejectUnreachable,
+        "CaptureOff" => Key::StatusRejectCaptureOff,
+        "LeaseExpired" => Key::StatusRejectExpired,
+        "SourceMismatch" => Key::StatusRejectSourceMismatch,
+        "NotTarget" => Key::StatusRejectNotTarget,
+        "SessionUnavailable" => Key::StatusRejectSession,
+        "UnlockGraceExpired" => Key::StatusRejectGrace,
+        "InvalidInput" => Key::StatusRejectInvalid,
+        "LocalInput" => Key::StatusRejectLocalInput,
+        _ => return reason.to_owned(),
+    };
+    t(key).to_owned()
+}
+
+fn reject_label(reject: &limina_ipc::RejectView) -> String {
+    i18n::format(
+        Key::StatusRejectValue,
+        &[
+            ("peer", &peer_short(Some(&reject.peer))),
+            ("reason", &reject_reason_label(&reject.reason)),
         ],
     )
 }
@@ -333,12 +405,30 @@ impl AgentApp {
                 effective_label(model.status.capture_effective),
                 model.status.capture_effective,
             );
-            Self::status_row(
-                ui,
-                t(Key::StatusLease),
-                &lease_label(model.status.lease.as_ref()),
-                model.status.lease.is_some(),
-            );
+            let has_directional_lease =
+                model.status.outbound.is_some() || model.status.inbound.is_some();
+            if has_directional_lease {
+                Self::status_row(
+                    ui,
+                    t(Key::StatusOutbound),
+                    &outbound_label(model.status.outbound.as_ref()),
+                    model.status.outbound.is_some(),
+                );
+                Self::status_row(
+                    ui,
+                    t(Key::StatusInbound),
+                    &inbound_label(model.status.inbound.as_ref()),
+                    model.status.inbound.is_some(),
+                );
+            } else if let Some(lease) = model.status.lease.as_ref() {
+                Self::status_row(ui, t(Key::StatusLease), &legacy_lease_label(lease), true);
+            } else {
+                Self::status_row(ui, t(Key::StatusOutbound), &outbound_label(None), false);
+                Self::status_row(ui, t(Key::StatusInbound), &inbound_label(None), false);
+            }
+            if let Some(reject) = model.status.reject.as_ref() {
+                Self::status_row(ui, t(Key::StatusReject), &reject_label(reject), true);
+            }
             Self::status_row(
                 ui,
                 t(Key::StatusLockGrant),
