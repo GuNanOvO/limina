@@ -17,11 +17,11 @@ the numbers, which are trend indicators rather than exact metrics.
   declarations are skipped and nested items are counted separately.
 - Struct fields: braced-body fields including inline attributes and multiple
   fields per line; tuple structs count elements; unit structs zero.
-- Impl methods: four-space-indented ``fn`` declarations in an ``impl`` body;
+- Impl methods: ``fn`` tokens at the top brace depth of an ``impl`` body;
   inherent impl blocks with the same type are summed.
 - Allows: comma-separated tokens count per matching lint; inner
   ``#![allow(...)]`` and text in strings/comments are ignored. Build scripts
-  are outside scope; nested block comments are not modelled.
+  are outside scope. Block comments are matched with nesting.
 - Ambiguous selectors fail ``--check``; macros are scanned as ordinary text.
 
 Exit codes: 0 success, 1 budget exceeded, 2 invalid/missing/ambiguous input.
@@ -50,7 +50,7 @@ Function = namedtuple("Function", "name path line lines")
 Struct = namedtuple("Struct", "name path line fields")
 Impl = namedtuple("Impl", "name path line methods inherent")
 
-TOKEN = re.compile(r'//[^\n]*|/\*.*?\*/|b?r(#*)".*?"\1|b?"(?:\\.|[^"\\])*"'
+TOKEN = re.compile(r'//[^\n]*|/\*|b?r(#*)".*?"\1|b?"(?:\\.|[^"\\])*"'
                    r"|'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]+\}|.)|[^\\'\n])'", re.S)
 CFG_TEST = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 MODULE = re.compile(r"(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+[A-Za-z_]\w*\s*\{")
@@ -59,8 +59,6 @@ STRUCT = re.compile(r"(?<![\w$])struct\s+(?:r#)?([A-Za-z_]\w*)")
 IMPL = re.compile(r"(?<![\w$])impl\b")
 ATTR_START = re.compile(r"#\s*\[[^\]]*\]")
 FIELD_COUNT = re.compile(r"(?:^|,)\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:r#)?[A-Za-z_]\w*\s*:", re.M)
-METHOD_COUNT = re.compile(r"(?m)^ {4}(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?"
-                          r"(?:unsafe\s+)?(?:extern\s+\"[^\"]*\"\s+)?fn\s+[A-Za-z_]")
 ALLOW = re.compile(r"(?<![A-Za-z0-9_])allow\s*\(")
 
 class ReportError(Exception):
@@ -70,11 +68,19 @@ def is_ident(char):
     return char.isalnum() or char == "_"
 
 def mask(text):
-    out = list(text)
-    for match in TOKEN.finditer(text):
-        for index in range(match.start(), match.end()):
-            if out[index] != "\n":
-                out[index] = " "
+    out, position = list(text), 0
+    while (match := TOKEN.search(text, position)) is not None:
+        start = match.start()
+        if text.startswith("/*", start):
+            end, depth = start + 2, 1
+            while end < len(text) and depth:
+                if text.startswith("/*", end): depth, end = depth + 1, end + 2
+                elif text.startswith("*/", end): depth, end = depth - 1, end + 2
+                else: end += 1
+        else:
+            end = match.end()
+        out[start:end] = ["\n" if char == "\n" else " " for char in text[start:end]]
+        position = end
     return "".join(out)
 
 def find_close(text, index, opening, closing):
@@ -200,6 +206,24 @@ def strip_leading_generics(header):
                 return text[index + 1:].strip()
     return text
 
+def method_count(masked, opening, closing):
+    depth = count = 0
+    index = opening + 1
+    while index < closing:
+        char = masked[index]
+        if char == "{": depth += 1
+        elif char == "}": depth = max(0, depth - 1)
+        elif depth == 0 and masked.startswith("fn", index) and not is_ident(masked[index - 1]):
+            after = index + 2
+            while after < closing and masked[after].isspace(): after += 1
+            if after < closing and (masked[after].isalpha() or masked[after] == "_"):
+                count += 1
+                while after < closing and is_ident(masked[after]): after += 1
+                index = after
+                continue
+        index += 1
+    return count
+
 def impl_stats(masked, relative, line_of, in_tests):
     result = []
     for match in IMPL.finditer(masked):
@@ -209,8 +233,8 @@ def impl_stats(masked, relative, line_of, in_tests):
         if close < 0: continue
         header = " ".join(masked[match.end():opening].split())
         header = strip_leading_generics(header).split(" where ", 1)[0]
-        methods = len(METHOD_COUNT.findall(masked[opening + 1:close]))
-        result.append(Impl(header, relative, line_of(match.start()), methods, " for " not in header))
+        result.append(Impl(header, relative, line_of(match.start()),
+                           method_count(masked, opening, close), " for " not in header))
     return result
 
 def allow_counts(masked):
@@ -391,12 +415,16 @@ def main(argv=None):
             results, errors, code = check_budget(budget, data["metrics"], data["ambiguous"])
         except ReportError as error:
             print(f"arch_report: error: {error}", file=sys.stderr); return 2
-        for item in results:
-            actual = "?" if item["actual"] is None else item["actual"]
-            print(f"  {item['status']:<9} {item['metric']}  {actual} <= {item['budget']}")
-        for error in errors:
-            print(f"  error: {error}")
-        print(f"arch budget check {'PASS' if code == 0 else 'FAIL'} ({shown(path)})")
+        if args.json:
+            print(json.dumps({"budget": shown(path), "passed": code == 0,
+                              "results": results, "errors": errors}, indent=2, sort_keys=True))
+        else:
+            for item in results:
+                actual = "?" if item["actual"] is None else item["actual"]
+                print(f"  {item['status']:<9} {item['metric']}  {actual} <= {item['budget']}")
+            for error in errors:
+                print(f"  error: {error}")
+            print(f"arch budget check {'PASS' if code == 0 else 'FAIL'} ({shown(path)})")
         return code
     if args.json: print(json.dumps(payload(data), indent=2, sort_keys=True))
     else: print_report(data)

@@ -26,7 +26,7 @@ struct Sample {
     e: HashMap<String, u8>,
 }
 impl Sample {
-    fn one(&self) {}
+    #[inline] fn one(&self) {}
     async fn two() {}
     fn three(&self) {
         fn nested() {}
@@ -76,6 +76,28 @@ class StructureTests(unittest.TestCase):
     def test_inline_field_attributes_and_multiple_fields(self):
         sample = next(item for item in self.data["structs"] if item.name == "Sample")
         self.assertEqual(sample.fields, 5)
+
+    def test_multiple_fields_on_one_line(self):
+        data = analyze_source("struct Inline { a: u8, b: u8 }\n")
+        fields = {item.name: item.fields for item in data["structs"]}
+        self.assertEqual(fields, {"Inline": 2})
+
+    def test_nested_block_comments_are_masked(self):
+        source = "/* outer /* inner */ struct Hidden { x: u8 } */\nfn visible() {}\n"
+        data = analyze_source(source)
+        self.assertEqual([item.name for item in data["functions"]], ["visible"])
+        self.assertEqual(data["structs"], [])
+
+    def test_multiline_combined_allow_list(self):
+        source = (
+            "#[allow(\n"
+            "    dead_code,\n"
+            "    clippy::too_many_arguments,\n"
+            ")]\n"
+            "fn multiline() {}\n"
+        )
+        data = analyze_source(source)
+        self.assertEqual((data["too_many_arguments"], data["dead_code"]), (1, 1))
 
     def test_tuple_and_unit_struct_fields(self):
         data = analyze_source("struct Tuple(u8, Vec<u8>);\nstruct Unit;\nstruct Trailing(u8,);\n")
@@ -178,6 +200,34 @@ class MainTests(unittest.TestCase):
         code, output = self.run_main(budget)
         self.assertEqual(code, 1, output)
         self.assertIn("exceeds budget", output)
+
+    def test_check_json_payload(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            budget = required_budget()
+            path = write_budget(temporary, budget)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                code = arch_report.main(["--check", "--json", "--budget", str(path)])
+            payload = json.loads(output.getvalue())
+        self.assertEqual(code, 0, payload)
+        self.assertTrue(payload["passed"])
+        self.assertEqual(len(payload["results"]), 6)
+        self.assertEqual(payload["errors"], [])
+        self.assertTrue(payload["budget"].endswith("budget.json"))
+
+    def test_check_json_reports_exceeded(self):
+        budget = required_budget()
+        budget[arch_report.REQUIRED_METRICS[0]] = 0
+        with tempfile.TemporaryDirectory() as temporary:
+            path = write_budget(temporary, budget)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                code = arch_report.main(["--check", "--json", "--budget", str(path)])
+            payload = json.loads(output.getvalue())
+        self.assertEqual(code, 1, payload)
+        self.assertFalse(payload["passed"])
+        self.assertIn("exceeded", {item["status"] for item in payload["results"]})
+        self.assertTrue(any("exceeds budget" in error for error in payload["errors"]))
 
     def test_main_missing_required_metric_is_input_error(self):
         budget = required_budget()
