@@ -22,7 +22,7 @@
                       Name="LiminaNode"
                       DisplayName="Limina Node"
                       Description="Limina privileged input service"
-                      Arguments="--service --require-signature"
+                      Arguments="$(var.ServiceArguments)"
                       Start="auto"
                       Type="ownProcess"
                       ErrorControl="normal" />

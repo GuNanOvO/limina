@@ -9,4 +9,4 @@ if (-not $service) {
 Write-Output "service: $($service.Status)"
 & sc.exe qc $ServiceName
 Write-Output "control pipe: \\.\pipe\limina-control"
-Write-Output "helper pipe:  \\.\pipe\limina-helper"
+Write-Output "helper pipe:  \\.\pipe\limina-helper-<session>"

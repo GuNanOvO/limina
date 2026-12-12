@@ -41,9 +41,24 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
     if (-not $Upgrade) {
         throw "service already exists: $ServiceName; use -Upgrade for a controlled reinstall"
     }
-    & sc.exe stop $ServiceName
-    & sc.exe delete $ServiceName
+    & sc.exe stop $ServiceName | Out-Null
+    for ($i = 0; $i -lt 60; $i++) {
+        $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+        if (-not $existing -or $existing.Status -eq "Stopped") { break }
+        Start-Sleep -Milliseconds 500
+    }
+    if ($existing -and $existing.Status -ne "Stopped") {
+        throw "service did not stop before upgrade: $ServiceName"
+    }
+    & sc.exe delete $ServiceName | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "could not remove the existing service for upgrade" }
+    for ($i = 0; $i -lt 60; $i++) {
+        if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+        throw "service is still marked for deletion: $ServiceName"
+    }
 }
 
 $binPath = "`"$resolved`" --service"

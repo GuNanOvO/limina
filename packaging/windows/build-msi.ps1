@@ -30,11 +30,14 @@ foreach ($name in @("limina-node.exe", "limina-helper.exe", "limina.exe")) {
 }
 $outDir = Split-Path -Parent $Output
 if ($outDir) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
+$serviceArguments = if ($Sign) { "--service --require-signature" } else { "--service" }
 & wix.exe build `
+    -arch x64 `
     -d Version=$Version `
     -d StageDir=$StageDir `
     -d UpgradeCode=$UpgradeCode `
     -d ServiceComponentGuid=$ServiceComponentGuid `
+    -d "ServiceArguments=$serviceArguments" `
     -o $Output `
     (Join-Path $PSScriptRoot "limina.wxs")
 if ($LASTEXITCODE -ne 0) { throw "WiX build failed" }
