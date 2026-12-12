@@ -5,6 +5,8 @@ Requires=systemd-udevd.service
 Requires=limina-helper.socket
 After=systemd-udevd.service
 After=limina-helper.socket
+Wants=systemd-modules-load.service
+After=systemd-modules-load.service
 
 [Service]
 WatchdogSec=30s

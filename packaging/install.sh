@@ -55,6 +55,7 @@ sudo ln -sf ../../bin/limina-setup /usr/local/bin/limina-setup
 sudo ln -sf ../../bin/limina-setup /usr/local/sbin/limina-setup
 
 sudo install -Dm644 packaging/udev/70-limina.rules /etc/udev/rules.d/70-limina.rules
+sudo install -Dm644 packaging/modules-load/limina.conf /etc/modules-load.d/limina.conf
 sudo install -Dm644 packaging/systemd/limina-helper.service /etc/systemd/system/limina-helper.service
 sudo install -Dm644 packaging/systemd/limina-helper.socket /etc/systemd/system/limina-helper.socket
 sudo install -Dm644 packaging/systemd/limina-system.service /etc/systemd/system/limina-system.service
@@ -68,6 +69,7 @@ sudo install -m644 assets/gnome-shell/limina@limina.dev/metadata.json \
     assets/gnome-shell/limina@limina.dev/geometry.js \
     /usr/share/gnome-shell/extensions/limina@limina.dev/
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/limina.conf || true
+sudo /sbin/modprobe uinput || true
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=input --action=change
 sudo udevadm trigger --name-match=/dev/uinput --action=change || true

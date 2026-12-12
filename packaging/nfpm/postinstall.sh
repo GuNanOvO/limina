@@ -48,6 +48,8 @@ if command -v systemd-tmpfiles >/dev/null 2>&1; then
     systemd-tmpfiles --create /etc/tmpfiles.d/limina.conf >/dev/null 2>&1 || true
 fi
 
+/sbin/modprobe uinput >/dev/null 2>&1 || true
+
 if command -v udevadm >/dev/null 2>&1; then
     udevadm control --reload-rules >/dev/null 2>&1 || true
     udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1 || true

@@ -56,6 +56,7 @@ mkdir -p "$STAGE/DEBIAN" \
   "$STAGE/usr/lib/systemd/user" \
   "$STAGE/etc/udev/rules.d" \
   "$STAGE/etc/tmpfiles.d" \
+  "$STAGE/etc/modules-load.d" \
   "$STAGE/usr/share/doc/limina" \
   "$STAGE/usr/share/limina/kwin" \
   "$STAGE/usr/share/gnome-shell/extensions/limina@limina.dev" \
@@ -78,6 +79,7 @@ install -m644 packaging/desktop/limina-agent.desktop "$STAGE/usr/share/applicati
 install -m644 assets/branding/limina-logo.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/limina.svg"
 install -m755 packaging/limina-askpass.sh "$STAGE/usr/lib/limina/limina-askpass"
 install -m644 packaging/udev/70-limina.rules "$STAGE/etc/udev/rules.d/70-limina.rules"
+install -m644 packaging/modules-load/limina.conf "$STAGE/etc/modules-load.d/limina.conf"
 install -m644 packaging/tmpfiles/limina.conf "$STAGE/etc/tmpfiles.d/limina.conf"
 install -m644 README.md "$STAGE/usr/share/doc/limina/README.md"
 printf '%s\n' "$VERSION" >"$STAGE/usr/share/doc/limina/VERSION"
@@ -136,6 +138,7 @@ install -d -m755 -o limina -g limina /run/limina
 install -d -m755 -o limina-helper -g limina-helper /run/limina-helper
 install -d -m755 /etc/limina
 systemd-tmpfiles --create /etc/tmpfiles.d/limina.conf || true
+/sbin/modprobe uinput >/dev/null 2>&1 || true
 systemctl daemon-reload >/dev/null 2>&1 || true
 udevadm control --reload-rules >/dev/null 2>&1 || true
 udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1 || true
