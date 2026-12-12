@@ -236,7 +236,7 @@ pub(crate) fn network_switcher(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(semibold(i18n::display_network_name(&network.name), 12.0));
-                    let count = network.members.len().to_string();
+                    let count = network.member_count().to_string();
                     ui.label(muted(
                         i18n::format(Key::NetworkMembersInactive, &[("count", count.as_str())]),
                         10.0,

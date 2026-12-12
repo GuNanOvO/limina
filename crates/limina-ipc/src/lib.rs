@@ -554,6 +554,17 @@ pub struct NetworkView {
     pub topology: Option<TopologyAnnounce>,
 }
 
+impl NetworkView {
+    /// Topology nodes include the local member; peer records do not. Prefer
+    /// the graph when it exists so the network list and the device list report
+    /// the same membership count.
+    pub fn member_count(&self) -> usize {
+        self.topology
+            .as_ref()
+            .map_or(self.members.len(), |topology| topology.nodes.len())
+    }
+}
+
 /// A pending pairing listener.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingInfo {
@@ -1158,6 +1169,33 @@ mod tests {
         assert_eq!(topology.nodes[0].x, 0);
         assert_eq!(topology.nodes[0].y, 0);
         assert!(!topology.aligned);
+    }
+
+    #[test]
+    fn network_view_member_count_prefers_topology_nodes() {
+        let mut topology = sample_topology();
+        topology.nodes.push(limina_proto::TopologyNode {
+            peer: limina_proto::PeerId([2; 16]),
+            name: "laptop".to_owned(),
+            x: 1920,
+            y: 0,
+            presence: Default::default(),
+        });
+        let view = NetworkView {
+            id: "network".to_owned(),
+            name: "home".to_owned(),
+            active: true,
+            closed: false,
+            membership_epoch: 1,
+            members: vec![PeerView {
+                peer_id: "02020202020202020202020202020202".to_owned(),
+                name: "laptop".to_owned(),
+                address: None,
+                connected: true,
+            }],
+            topology: Some(topology),
+        };
+        assert_eq!(view.member_count(), 2);
     }
 
     #[test]

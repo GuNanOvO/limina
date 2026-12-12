@@ -1376,7 +1376,7 @@ fn network_lines(status: &Status) -> Vec<String> {
             network.name,
             yes_no(network.active),
             yes_no(network.closed),
-            network.members.len()
+            network.member_count()
         ));
     }
     lines
