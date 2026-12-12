@@ -26,9 +26,6 @@ wayland-protocols-wlr = { version = "=0.3.9", default-features = false, features
 x11rb.workspace = true
 zbus.workspace = true
 
-[target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { workspace = true }
-
 [dev-dependencies]
 tempfile.workspace = true
 

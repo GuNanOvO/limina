@@ -191,7 +191,7 @@ pub use linux::{
 #[cfg(any(test, target_os = "windows", target_os = "macos"))]
 pub mod unsupported;
 
-#[cfg(target_os = "windows")]
+#[cfg(any(test, target_os = "windows"))]
 pub mod windows;
 
 #[cfg(any(test, target_os = "macos"))]
