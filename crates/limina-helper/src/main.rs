@@ -829,7 +829,6 @@ mod unix {
         }
         reader.abort();
         writer.abort();
-        let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
         Ok(())
     }
 
