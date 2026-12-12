@@ -2221,7 +2221,12 @@ impl Runtime {
             return;
         }
         let now = Self::now_ms();
-        if self.input_lease.inbound(peer, now).is_ok() {
+        if self
+            .input_lease
+            .lease()
+            .is_some_and(|lease| lease.source == peer && lease.epoch == epoch)
+            && self.input_lease.inbound(peer, now).is_ok()
+        {
             let _ = self
                 .input_lease
                 .try_acquire(self.local, peer, epoch, now, LEASE_TTL_MS);
