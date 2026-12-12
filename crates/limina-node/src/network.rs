@@ -606,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn topology_uses_signed_pairing_name_over_unsigned_hello() {
+    fn topology_uses_authenticated_announced_name() {
         let dir = tempfile::tempdir().expect("tempdir");
         let local = PeerId([1; 16]);
         let other = PeerId([2; 16]);
@@ -617,7 +617,7 @@ mod tests {
         state.add_member(other, &name).expect("member");
         assert_eq!(
             state.topology().expect("topology").node_name(other),
-            Some("Studio")
+            Some("Other")
         );
     }
 

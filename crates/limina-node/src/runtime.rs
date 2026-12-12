@@ -144,31 +144,59 @@ struct SleepLatch {
     sleeping: bool,
     restore_session: bool,
     restore_capture: bool,
+    restore_intent: Option<CaptureIntent>,
 }
 
 impl SleepLatch {
     /// Enter sleep. A duplicate `true` (for example after a lost wake
     /// signal) still requires a release, but drops the stale restore state so
     /// a later wake cannot re-enable capture from an earlier cycle.
+    #[cfg(test)]
     fn enter(&mut self, session_enabled: bool, local_capture: bool) -> bool {
+        let intent = if local_capture {
+            CaptureIntent::On
+        } else {
+            CaptureIntent::Off
+        };
+        self.enter_with_intent(session_enabled, local_capture, intent)
+    }
+
+    fn enter_with_intent(
+        &mut self,
+        session_enabled: bool,
+        local_capture: bool,
+        capture_intent: CaptureIntent,
+    ) -> bool {
         if self.sleeping {
             self.restore_session = false;
             self.restore_capture = false;
+            self.restore_intent = None;
             return false;
         }
         self.sleeping = true;
         self.restore_session = session_enabled;
         self.restore_capture = local_capture;
+        self.restore_intent = Some(capture_intent);
         true
     }
 
     /// Clear the latch. Returns the state saved by the first `enter`.
+    #[cfg(test)]
     fn leave(&mut self) -> Option<(bool, bool)> {
+        self.leave_with_intent()
+            .map(|(session_enabled, local_capture, _)| (session_enabled, local_capture))
+    }
+
+    fn leave_with_intent(&mut self) -> Option<(bool, bool, CaptureIntent)> {
         if !self.sleeping {
             return None;
         }
         self.sleeping = false;
-        Some((self.restore_session, self.restore_capture))
+        Some((
+            self.restore_session,
+            self.restore_capture,
+            self.restore_intent.unwrap_or(CaptureIntent::Off),
+        ))
     }
 
     /// Drop a latch that can no longer receive its wake signal. Explicit
@@ -1404,6 +1432,7 @@ async fn run_inner(
         warp_pending: false,
         deferred_pointer: Vec::new(),
         early_pointer: Vec::new(),
+        reconnect_grace_until: None,
         focus_guard_until: None,
         emergency,
         focus_watchdog,
@@ -1595,7 +1624,8 @@ struct Runtime {
     last_warp: Option<(Instant, String)>,
     warp_pending: bool,
     deferred_pointer: Vec<InputEvent>,
-    early_pointer: Vec<(u32, Instant, Vec<InputEvent>)>,
+    early_pointer: Vec<(u32, PeerId, Instant, Vec<InputEvent>)>,
+    reconnect_grace_until: Option<Instant>,
     focus_guard_until: Option<Instant>,
     emergency: Option<EmergencyRouter>,
     focus_watchdog: FocusWatchdog,
@@ -1810,14 +1840,6 @@ impl Runtime {
         self.input_lease.is_active(Self::now_ms())
     }
 
-    fn edge_origin(&self) -> InputOrigin {
-        if self.capture_intent == CaptureIntent::Off && self.lease_active() {
-            InputOrigin::LocalInjectedReturn
-        } else {
-            InputOrigin::LocalPhysical
-        }
-    }
-
     async fn reject_input(&mut self, peer: PeerId, epoch: u32, seq: u32, reason: RejectReason) {
         let reason = format!("{reason:?}");
         let already_sent =
@@ -1841,6 +1863,22 @@ impl Runtime {
                 },
             )
             .await;
+    }
+
+    async fn release_outgoing_lease(&mut self) {
+        let target = self.focus;
+        if target != self.local {
+            self.mesh
+                .send(
+                    target,
+                    MeshMessage::LeaseRelease {
+                        target: hex(&target.0),
+                        source: hex(&self.local.0),
+                        epoch: self.generation,
+                    },
+                )
+                .await;
+        }
     }
 
     async fn cancel_pending_lease(&mut self, message: &str) {
@@ -2182,10 +2220,13 @@ impl Runtime {
         if self.focus != self.local {
             return;
         }
-        let _ = self
-            .input_lease
-            .try_acquire(self.local, peer, epoch, Self::now_ms(), LEASE_TTL_MS);
-        self.last_input_reject = None;
+        let now = Self::now_ms();
+        if self.input_lease.inbound(peer, now).is_ok() {
+            let _ = self
+                .input_lease
+                .try_acquire(self.local, peer, epoch, now, LEASE_TTL_MS);
+            self.last_input_reject = None;
+        }
     }
 
     async fn on_input_rejected(
@@ -2309,7 +2350,7 @@ impl Runtime {
         self.expire_unlock_grace().await;
         self.refresh_runtime_status();
         self.early_pointer
-            .retain(|(_, at, _)| at.elapsed() < Duration::from_millis(100));
+            .retain(|(_, _, at, _)| at.elapsed() < Duration::from_millis(100));
         // Holds produce no further input frames; poll the monitor-derived
         // gesture. It is independent of capture and focus, so this works
         // while another node owns focus and while this node is capturing
@@ -2340,7 +2381,8 @@ impl Runtime {
             self.focus_guard_until =
                 Some(now + Duration::from_millis(self.settings.watchdog_timeout_ms.max(1_500)));
         }
-        if self.focus != self.local && !self.connected.contains(&self.focus) {
+        let reconnect_grace = self.reconnect_grace_until.is_some_and(|until| now < until);
+        if self.focus != self.local && !self.connected.contains(&self.focus) && !reconnect_grace {
             if let Some(reason) = self.focus_watchdog.note_unreachable(now) {
                 self.note_watchdog_action(reason);
             }
@@ -2832,19 +2874,6 @@ impl Runtime {
             );
             return;
         }
-        if limina_node::input_state::edge_allowed(
-            self.network_presence,
-            self.capture_intent,
-            self.edge_origin(),
-        )
-        .is_err()
-        {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::CaptureSuspended,
-                "capture is off for a local edge origin",
-            ));
-            return;
-        }
         if self.entry_edge == Some(side) {
             let _ = reply.send(Reply::coded(
                 ReplyCode::EntryEdgeSuppressed,
@@ -2880,6 +2909,29 @@ impl Runtime {
                 )
                 .with_param("peer", hex(&target.0)),
             );
+            return;
+        }
+        let origin = if self.capture_intent == CaptureIntent::Off
+            && self
+                .input_lease
+                .lease()
+                .is_some_and(|lease| lease.source == target && self.lease_active())
+        {
+            InputOrigin::LocalInjectedReturn
+        } else {
+            InputOrigin::LocalPhysical
+        };
+        if limina_node::input_state::edge_allowed(
+            self.network_presence,
+            self.capture_intent,
+            origin,
+        )
+        .is_err()
+        {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::CaptureSuspended,
+                "capture is off for this edge origin",
+            ));
             return;
         }
         if self
@@ -3118,7 +3170,7 @@ impl Runtime {
             .active()
             .map(ToOwned::to_owned)
             == Some(id.clone());
-        if already_active {
+        if already_active && self.network_presence == NetworkPresence::Active {
             let _ = reply.send(Reply::ok("network already active", None));
             return;
         }
@@ -3128,6 +3180,18 @@ impl Runtime {
             .expect("network state mutex")
             .active()
             .map(ToOwned::to_owned);
+        let activated = {
+            let mut state = self.network_state.lock().expect("network state mutex");
+            state.activate(&id)
+        };
+        if let Err(err) = activated {
+            let _ = reply.send(
+                Reply::coded(ReplyCode::NetworkSetupFailed, err.to_string())
+                    .with_param("network", id),
+            );
+            return;
+        }
+        self.release_outgoing_lease().await;
         if let Some(previous) = previous.filter(|previous| previous != &id) {
             let epoch = self
                 .network_state
@@ -3169,46 +3233,32 @@ impl Runtime {
             self.local,
             &self.focus_generation_path,
         );
-        let activated = {
-            let mut state = self.network_state.lock().expect("network state mutex");
-            state.activate(&id)
-        };
-        match activated {
-            Ok(()) => {
-                self.network_presence = NetworkPresence::Active;
-                if self.away_network.as_deref() == Some(id.as_str()) {
-                    self.away_network = None;
-                }
-                self.capture_intent = CaptureIntent::Off;
-                self.input_lease.clear();
-                self.last_input_reject = None;
-                self.force_focus_takeover = true;
-                self.mesh.set_network(id.clone());
-                self.mesh.reconnect();
-                self.connected.clear();
-                self.last_input.clear();
-                refresh_network_status(
-                    &self.shared_status,
-                    &self.network_state,
-                    &self.peer_store,
-                    &self.connected,
-                );
-                sync_layout_from_topology(
-                    &self.network_state,
-                    &self.layout,
-                    &self.layout_path,
-                    &self.shared_status,
-                    self.local,
-                );
-                let _ = reply.send(Reply::ok(format!("network {id} activated"), None));
-            }
-            Err(err) => {
-                let _ = reply.send(
-                    Reply::coded(ReplyCode::NetworkSetupFailed, err.to_string())
-                        .with_param("network", id),
-                );
-            }
+        self.network_presence = NetworkPresence::Active;
+        if self.away_network.as_deref() == Some(id.as_str()) {
+            self.away_network = None;
         }
+        self.capture_intent = CaptureIntent::Off;
+        self.input_lease.clear();
+        self.last_input_reject = None;
+        self.force_focus_takeover = true;
+        self.mesh.set_network(id.clone());
+        self.mesh.reconnect();
+        self.connected.clear();
+        self.last_input.clear();
+        refresh_network_status(
+            &self.shared_status,
+            &self.network_state,
+            &self.peer_store,
+            &self.connected,
+        );
+        sync_layout_from_topology(
+            &self.network_state,
+            &self.layout,
+            &self.layout_path,
+            &self.shared_status,
+            self.local,
+        );
+        let _ = reply.send(Reply::ok(format!("network {id} activated"), None));
     }
 
     async fn on_network_leave(&mut self, network: String, reply: oneshot::Sender<Reply>) {
@@ -3228,6 +3278,7 @@ impl Runtime {
             );
             return;
         }
+        self.release_outgoing_lease().await;
         self.cancel_pending_lease("network left").await;
         let epoch = self
             .network_state
@@ -3305,6 +3356,7 @@ impl Runtime {
             );
             return;
         }
+        self.release_outgoing_lease().await;
         self.cancel_pending_lease("network closed").await;
         let epoch = self
             .network_state
@@ -3505,6 +3557,7 @@ impl Runtime {
             let _ = reply.send(Reply::ok("network already away", None));
             return;
         }
+        self.release_outgoing_lease().await;
         self.cancel_pending_lease("network away").await;
         if let Some(lease) = self.input_lease.lease() {
             self.mesh
@@ -3611,6 +3664,9 @@ impl Runtime {
         self.last_input_reject = None;
         let desired = self.capture_desired();
         self.apply_capture(desired).await;
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.enabled = self.capture_intent == CaptureIntent::On;
+        }
         self.mesh.set_network(network.clone());
         self.mesh.reconnect();
         self.mesh
@@ -3649,6 +3705,7 @@ impl Runtime {
 
     async fn on_reconnect(&mut self, reply: oneshot::Sender<Reply>) {
         self.cancel_pending_lease("mesh reconnect").await;
+        self.reconnect_grace_until = Some(Instant::now() + Duration::from_secs(3));
         self.connected.clear();
         self.last_input.clear();
         self.last_input_reject = None;
@@ -3834,9 +3891,11 @@ impl Runtime {
     /// allows input. Repeated sleep notifications keep the first saved state.
     async fn on_prepare_for_sleep(&mut self, sleeping: bool) {
         if sleeping {
-            let first = self
-                .sleep_latch
-                .enter(self.session_enabled(), self.local_capture);
+            let first = self.sleep_latch.enter_with_intent(
+                self.session_enabled(),
+                self.local_capture,
+                self.capture_intent,
+            );
             if first {
                 tracing::info!(
                     restore_session = self.sleep_latch.restore_session,
@@ -3855,7 +3914,9 @@ impl Runtime {
             return;
         }
 
-        let Some((restore_session, restore_capture)) = self.sleep_latch.leave() else {
+        let Some((restore_session, restore_capture, restore_intent)) =
+            self.sleep_latch.leave_with_intent()
+        else {
             return;
         };
         // Query logind after wake instead of trusting the last snapshot: the
@@ -3895,13 +3956,13 @@ impl Runtime {
             self.release_for_stop().await;
             return;
         }
-        self.capture_intent = CaptureIntent::On;
+        self.capture_intent = restore_intent;
         self.reset_emergency_gesture();
         let desired =
             restore_capture && self.focus != self.local && self.capture_intent == CaptureIntent::On;
         self.apply_capture(desired).await;
         if let Ok(mut status) = self.shared_status.lock() {
-            status.enabled = true;
+            status.enabled = self.capture_intent == CaptureIntent::On;
         }
         tracing::info!("sleep ended; capture restored");
     }
@@ -4044,6 +4105,15 @@ impl Runtime {
         }
         let peer_name =
             limina_node::naming::trusted_peer_name(Some(&stored_name), Some(&peer_name));
+        {
+            let mut store = self.peer_store.lock().expect("peer store mutex");
+            if let Some(mut record) = store.get_in(&network, peer).cloned() {
+                if record.name != peer_name {
+                    record.name = peer_name.clone();
+                    let _ = store.upsert(record);
+                }
+            }
+        }
         tracing::info!(peer=%hex(&peer.0), "mesh connected");
         self.connected.insert(peer);
         self.last_input.remove(&peer);
@@ -4144,7 +4214,13 @@ impl Runtime {
             return;
         }
         tracing::info!(peer=%hex(&peer.0), "mesh disconnected");
-        self.cancel_pending_lease("target disconnected").await;
+        if self
+            .pending_lease
+            .as_ref()
+            .is_some_and(|pending| pending.target == peer)
+        {
+            self.cancel_pending_lease("target disconnected").await;
+        }
         self.connected.remove(&peer);
         let unreachable = {
             let mut state = self.network_state.lock().expect("network state mutex");
@@ -4165,8 +4241,20 @@ impl Runtime {
                 self.local,
             );
         }
-        self.input_lease.clear();
-        self.pending_input_ack = None;
+        if self
+            .input_lease
+            .lease()
+            .is_some_and(|lease| lease.source == peer)
+        {
+            self.input_lease.clear();
+        }
+        if self
+            .pending_input_ack
+            .as_ref()
+            .is_some_and(|pending| pending.peer == peer)
+        {
+            self.pending_input_ack = None;
+        }
         self.last_input_reject = None;
         self.last_input.remove(&peer);
         self.warp_pending = false;
@@ -4177,15 +4265,20 @@ impl Runtime {
             &self.peer_store,
             &self.connected,
         );
+        let reconnect_grace = self
+            .reconnect_grace_until
+            .is_some_and(|until| Instant::now() < until);
         if self.focus == peer {
-            if let Some(reason) = self.focus_watchdog.note_disconnected(Instant::now()) {
-                self.note_watchdog_action(reason);
+            if !reconnect_grace {
+                if let Some(reason) = self.focus_watchdog.note_disconnected(Instant::now()) {
+                    self.note_watchdog_action(reason);
+                }
+                // Use the same takeover path as an emergency: release any
+                // synthetic keys, drop the lease, clear deferred input, and
+                // announce a fresh local generation without waiting for the
+                // disappeared peer.
+                self.reclaim_local_focus().await;
             }
-            // Use the same takeover path as an emergency: release any
-            // synthetic keys, drop the lease, clear deferred input, and
-            // announce a fresh local generation without waiting for the
-            // disappeared peer.
-            self.reclaim_local_focus().await;
         } else {
             // A source that disappears can leave a held key or button in the
             // local injector; release them.
@@ -4242,12 +4335,13 @@ impl Runtime {
             if let Some(entry) = self
                 .early_pointer
                 .iter_mut()
-                .find(|(candidate, _, _)| *candidate == epoch)
+                .find(|(candidate, source, _, _)| *candidate == epoch && *source == peer)
             {
-                let room = 2048usize.saturating_sub(entry.2.len());
-                entry.2.extend(events.into_iter().take(room));
+                let room = 2048usize.saturating_sub(entry.3.len());
+                entry.3.extend(events.into_iter().take(room));
             } else if self.early_pointer.len() < 16 {
-                self.early_pointer.push((epoch, Instant::now(), events));
+                self.early_pointer
+                    .push((epoch, peer, Instant::now(), events));
             }
             return;
         }
@@ -4703,15 +4797,7 @@ impl Runtime {
             let owner_changed = self.focus != owner;
             self.focus = owner;
             self.last_input_reject = None;
-            if self.focus == self.local {
-                let _ = self.input_lease.try_acquire(
-                    self.local,
-                    peer,
-                    self.generation,
-                    Self::now_ms(),
-                    LEASE_TTL_MS,
-                );
-            } else {
+            if self.focus != self.local {
                 self.input_lease.clear();
             }
             // The source reports the edge it left. The receiving node enters
@@ -4859,11 +4945,11 @@ impl Runtime {
                 let expected = self.generation as u32;
                 let mut early = Vec::new();
                 let mut remaining = Vec::new();
-                for (epoch, at, events) in self.early_pointer.drain(..) {
-                    if epoch == expected {
+                for (epoch, source, at, events) in self.early_pointer.drain(..) {
+                    if epoch == expected && source == peer {
                         early.extend(events);
                     } else {
-                        remaining.push((epoch, at, events));
+                        remaining.push((epoch, source, at, events));
                     }
                 }
                 self.early_pointer = remaining;
@@ -5146,6 +5232,15 @@ impl Runtime {
         if active.as_deref() != Some(network.as_str()) {
             return;
         }
+        if away
+            && self
+                .input_lease
+                .lease()
+                .is_some_and(|lease| lease.source == target)
+        {
+            self.input_lease.clear();
+            self.last_input_reject = None;
+        }
         let changed = {
             let mut state = self.network_state.lock().expect("network state mutex");
             let presence = if away {
@@ -5201,6 +5296,14 @@ impl Runtime {
             let _ = state.raise_membership_epoch(epoch);
             state.remove_member(left)
         };
+        if self
+            .input_lease
+            .lease()
+            .is_some_and(|lease| lease.source == left)
+        {
+            self.input_lease.clear();
+            self.last_input_reject = None;
+        }
         {
             let mut store = self.peer_store.lock().expect("peer store mutex");
             let _ = store.remove_in(&network, left);
@@ -5491,18 +5594,36 @@ impl Runtime {
             return;
         }
         if self.focus != self.local {
-            let consumed = self
-                .emergency
-                .as_ref()
-                .is_some_and(|gesture| events.iter().any(|event| gesture.consumes(event)));
+            let now = Instant::now();
+            let lease_active = self.input_lease.lease().is_some();
+            let mut consumed = false;
+            let mut reclaimed = false;
+            if let Some(router) = self.emergency.as_mut() {
+                for event in &events {
+                    consumed |= router.consumes(event);
+                    if router.observe(
+                        *event,
+                        now,
+                        self.network_presence,
+                        self.platform_session,
+                        false,
+                        lease_active,
+                    ) == EmergencyOutcome::Reclaimed
+                    {
+                        reclaimed = true;
+                        break;
+                    }
+                }
+            }
+            if reclaimed {
+                self.trigger_local_emergency().await;
+                return;
+            }
             if consumed {
                 return;
             }
             self.note_outbound_input(self.focus, self.generation as u32, self.seq);
         }
-        // Emergency keys come from the read-only monitor, not from the
-        // injected capture stream. Keeping this path out of the captured
-        // frame also keeps the physical escape key from being forwarded.
         if self.focus == self.local {
             // Local physical input is never filtered by `blocked_shortcuts`;
             // the filter is applied only when remote events are injected.
@@ -5763,6 +5884,21 @@ mod logind_policy_tests {
         assert_eq!(latch.leave(), Some((false, false)));
         assert!(latch.enter(true, false));
         assert_eq!(latch.leave(), Some((true, false)));
+    }
+
+    #[test]
+    fn sleep_latch_preserves_an_explicit_capture_intent() {
+        let mut latch = super::SleepLatch::default();
+        assert!(latch.enter_with_intent(true, false, super::CaptureIntent::Off));
+        assert_eq!(
+            latch.leave_with_intent(),
+            Some((true, false, super::CaptureIntent::Off))
+        );
+        assert!(latch.enter_with_intent(true, true, super::CaptureIntent::On));
+        assert_eq!(
+            latch.leave_with_intent(),
+            Some((true, true, super::CaptureIntent::On))
+        );
     }
 }
 

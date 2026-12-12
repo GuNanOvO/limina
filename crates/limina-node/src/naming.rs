@@ -47,12 +47,11 @@ pub fn device_name_update_message(name: &str) -> String {
     format!("device name set to {name}; mesh sessions will reconnect with the new name")
 }
 
-/// Prefer the name established by the signed pairing record. A mesh hello name
-/// is only a fallback for records that predate signed device names.
+/// Prefer the authenticated name announced by the pinned peer.
 pub fn trusted_peer_name(stored: Option<&str>, announced: Option<&str>) -> String {
-    stored
+    announced
         .and_then(normalize_name)
-        .or_else(|| announced.and_then(normalize_name))
+        .or_else(|| stored.and_then(normalize_name))
         .unwrap_or_else(|| UNNAMED_DEVICE_NAME.to_owned())
 }
 
@@ -118,13 +117,14 @@ mod tests {
     }
 
     #[test]
-    fn signed_pairing_name_wins_over_unsigned_mesh_hello() {
-        assert_eq!(trusted_peer_name(Some("Studio"), Some("Other")), "Studio");
+    fn authenticated_announced_name_wins_over_stored_name() {
+        assert_eq!(trusted_peer_name(Some("Studio"), Some("Other")), "Other");
         assert_eq!(
             trusted_peer_name(Some(UNNAMED_DEVICE_NAME), Some("Other")),
-            UNNAMED_DEVICE_NAME
+            "Other"
         );
         assert_eq!(trusted_peer_name(None, Some("Legacy")), "Legacy");
+        assert_eq!(trusted_peer_name(Some("Studio"), None), "Studio");
     }
 
     #[test]
