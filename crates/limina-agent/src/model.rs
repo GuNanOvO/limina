@@ -354,6 +354,11 @@ fn setup_error_text(error: SetupError) -> String {
         }
         SetupError::HelperMissing => t(Key::SetupHelperMissing).to_owned(),
         SetupError::Unsupported => t(Key::SetupFailed).to_owned(),
+        SetupError::Multiple(errors) => errors
+            .into_iter()
+            .map(setup_error_text)
+            .collect::<Vec<_>>()
+            .join("\n"),
     }
 }
 
@@ -1045,6 +1050,20 @@ mod tests {
         assert_eq!(
             setup_error_text(SetupError::Unsupported),
             "administrator setup failed"
+        );
+    }
+
+    #[test]
+    fn multiple_setup_failures_keep_both_messages() {
+        use crate::platform::setup::SetupError;
+
+        set_lang(Lang::En);
+        assert_eq!(
+            setup_error_text(SetupError::Multiple(vec![
+                SetupError::SudoFailed("denied".to_owned()),
+                SetupError::PkexecFailed("denied".to_owned()),
+            ])),
+            "sudo setup failed: denied\npkexec setup failed: denied"
         );
     }
 }

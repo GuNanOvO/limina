@@ -14,14 +14,16 @@ pub(crate) use unix::{autostart, diagnostics, paths, service, setup, shutdown};
 #[cfg(windows)]
 pub(crate) use windows::{autostart, diagnostics, paths, service, setup, shutdown};
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SetupError {
-    #[cfg_attr(windows, expect(dead_code))]
+    #[cfg_attr(all(windows, not(test)), expect(dead_code))]
     SudoFailed(String),
-    #[cfg_attr(windows, expect(dead_code))]
+    #[cfg_attr(all(windows, not(test)), expect(dead_code))]
     PkexecFailed(String),
-    #[cfg_attr(windows, expect(dead_code))]
+    #[cfg_attr(all(windows, not(test)), expect(dead_code))]
     HelperMissing,
     #[cfg_attr(all(unix, not(test)), expect(dead_code))]
     Unsupported,
+    #[cfg_attr(all(windows, not(test)), expect(dead_code))]
+    Multiple(Vec<SetupError>),
 }

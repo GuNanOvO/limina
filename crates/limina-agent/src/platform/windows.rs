@@ -65,7 +65,7 @@ pub(crate) mod autostart {
     pub(crate) fn set(_enabled: bool) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "autostart is not supported on Windows",
+            crate::i18n::t(crate::i18n::Key::CapabilitiesUnsupported),
         ))
     }
 
@@ -173,7 +173,7 @@ pub(crate) mod diagnostics {
     pub(crate) fn open_path(_path: &Path) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "opening paths is not supported on Windows",
+            crate::i18n::t(crate::i18n::Key::CapabilitiesUnsupported),
         ))
     }
 

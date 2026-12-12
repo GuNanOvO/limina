@@ -363,9 +363,37 @@ pub(crate) mod setup {
             }
         }
 
-        match failures.into_iter().next() {
-            Some(error) => Err(error),
-            None => Err(SetupError::HelperMissing),
+        failure_result(failures)
+    }
+
+    fn failure_result(mut failures: Vec<SetupError>) -> Result<String, SetupError> {
+        if failures.len() > 1 {
+            return Err(SetupError::Multiple(failures));
+        }
+        Err(failures.pop().unwrap_or(SetupError::HelperMissing))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{SetupError, failure_result};
+
+        #[test]
+        fn multiple_failures_are_kept_in_order() {
+            assert_eq!(
+                failure_result(vec![
+                    SetupError::SudoFailed("sudo denied".to_owned()),
+                    SetupError::PkexecFailed("pkexec denied".to_owned()),
+                ]),
+                Err(SetupError::Multiple(vec![
+                    SetupError::SudoFailed("sudo denied".to_owned()),
+                    SetupError::PkexecFailed("pkexec denied".to_owned()),
+                ]))
+            );
+        }
+
+        #[test]
+        fn empty_failures_report_the_missing_helper() {
+            assert_eq!(failure_result(Vec::new()), Err(SetupError::HelperMissing));
         }
     }
 }
