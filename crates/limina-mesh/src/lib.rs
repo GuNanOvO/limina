@@ -30,7 +30,7 @@ mod udp;
 
 pub const MESH_PORT: u16 = 7381;
 pub const POINTER_UDP_PORT: u16 = udp::UDP_PORT;
-pub const MESH_VERSION: u16 = 6;
+pub const MESH_VERSION: u16 = 7;
 const LINE_LIMIT: usize = 512 * 1024;
 const MAX_NETWORK_MEMBERS: usize = 64;
 
@@ -103,6 +103,35 @@ pub enum MeshMessage {
         target: String,
         source: String,
         epoch: u64,
+    },
+    /// The current target asks the source to retarget its session to `to`.
+    LeaseHandoff {
+        owner: String,
+        from: String,
+        to: String,
+        epoch: u64,
+        handoff_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        side: Option<String>,
+        #[serde(default)]
+        along: u16,
+        #[serde(default)]
+        to_output: u16,
+        #[serde(default)]
+        global_x: i32,
+        #[serde(default)]
+        global_y: i32,
+        #[serde(default)]
+        aligned: bool,
+    },
+    /// The source declined a handoff request; the old target keeps its lease.
+    LeaseHandoffReject {
+        owner: String,
+        from: String,
+        to: String,
+        epoch: u64,
+        handoff_id: u64,
+        reason: String,
     },
     InputApplied {
         target: String,
@@ -359,7 +388,9 @@ fn reliable_message(message: &MeshMessage) -> bool {
         | MeshMessage::LeaseClaim { .. }
         | MeshMessage::LeaseAck { .. }
         | MeshMessage::LeaseReject { .. }
-        | MeshMessage::LeaseRelease { .. } => true,
+        | MeshMessage::LeaseRelease { .. }
+        | MeshMessage::LeaseHandoff { .. }
+        | MeshMessage::LeaseHandoffReject { .. } => true,
         MeshMessage::InputApplied { .. } | MeshMessage::Heartbeat { .. } => false,
         MeshMessage::Focus { side: Some(_), .. }
         | MeshMessage::Focus { takeover: true, .. }
@@ -1403,6 +1434,30 @@ mod priority_tests {
             by: "00".repeat(16),
         }));
     }
+    #[test]
+    fn lease_handoff_messages_use_control_queue() {
+        assert!(reliable_message(&MeshMessage::LeaseHandoff {
+            owner: "00".repeat(16),
+            from: "01".repeat(16),
+            to: "02".repeat(16),
+            epoch: 7,
+            handoff_id: 11,
+            side: None,
+            along: 0,
+            to_output: 0,
+            global_x: 0,
+            global_y: 0,
+            aligned: false,
+        }));
+        assert!(reliable_message(&MeshMessage::LeaseHandoffReject {
+            owner: "00".repeat(16),
+            from: "01".repeat(16),
+            to: "02".repeat(16),
+            epoch: 7,
+            handoff_id: 11,
+            reason: "not-current-target".to_owned(),
+        }));
+    }
 }
 
 #[cfg(test)]
@@ -1455,14 +1510,14 @@ mod wire_golden_tests {
     fn hello_json_matches_golden() {
         round_trip_json(
             &MeshMessage::Hello {
-                version: 6,
+                version: 7,
                 peer_id: peer(1),
                 name: "desk".to_owned(),
                 network_id: "home".to_owned(),
                 udp_port: 7381,
             },
             concat!(
-                r#"{"cmd":"hello","version":6,"peer_id":"01010101010101010101010101010101","#,
+                r#"{"cmd":"hello","version":7,"peer_id":"01010101010101010101010101010101","#,
                 r#""name":"desk","network_id":"home","udp_port":7381}"#,
             ),
         );
@@ -1502,6 +1557,77 @@ mod wire_golden_tests {
                 r#"{"cmd":"lease_claim","target":"03030303030303030303030303030303","#,
                 r#""source":"02020202020202020202020202020202","epoch":7,"side":"right","#,
                 r#""along":500,"to_output":0,"global_x":960,"global_y":540,"aligned":false}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn lease_handoff_json_matches_golden() {
+        round_trip_json(
+            &MeshMessage::LeaseHandoff {
+                owner: peer(2),
+                from: peer(3),
+                to: peer(4),
+                epoch: 7,
+                handoff_id: 11,
+                side: Some("right".to_owned()),
+                along: 500,
+                to_output: 1,
+                global_x: 1920,
+                global_y: 540,
+                aligned: true,
+            },
+            concat!(
+                r#"{"cmd":"lease_handoff","owner":"02020202020202020202020202020202","#,
+                r#""from":"03030303030303030303030303030303","#,
+                r#""to":"04040404040404040404040404040404","epoch":7,"handoff_id":11,"side":"right","#,
+                r#""along":500,"to_output":1,"global_x":1920,"global_y":540,"aligned":true}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn lease_handoff_defaults_optional_geometry() {
+        let message: MeshMessage = serde_json::from_str(concat!(
+            r#"{"cmd":"lease_handoff","owner":"02020202020202020202020202020202","#,
+            r#""from":"03030303030303030303030303030303","#,
+            r#""to":"04040404040404040404040404040404","epoch":7,"handoff_id":11}"#,
+        ))
+        .expect("lease handoff decode");
+        assert_eq!(
+            message,
+            MeshMessage::LeaseHandoff {
+                owner: peer(2),
+                from: peer(3),
+                to: peer(4),
+                epoch: 7,
+                handoff_id: 11,
+                side: None,
+                along: 0,
+                to_output: 0,
+                global_x: 0,
+                global_y: 0,
+                aligned: false,
+            }
+        );
+    }
+
+    #[test]
+    fn lease_handoff_reject_json_matches_golden() {
+        round_trip_json(
+            &MeshMessage::LeaseHandoffReject {
+                owner: peer(2),
+                from: peer(3),
+                to: peer(4),
+                epoch: 7,
+                handoff_id: 11,
+                reason: "not-current-target".to_owned(),
+            },
+            concat!(
+                r#"{"cmd":"lease_handoff_reject","owner":"02020202020202020202020202020202","#,
+                r#""from":"03030303030303030303030303030303","#,
+                r#""to":"04040404040404040404040404040404","epoch":7,"handoff_id":11,"#,
+                r#""reason":"not-current-target"}"#,
             ),
         );
     }
