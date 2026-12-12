@@ -823,10 +823,19 @@ pub(crate) fn topology_canvas(
             egui::pos2(rect.right() - 92.0, rect.top() + 8.0),
             egui::vec2(84.0, 24.0),
         );
-        if ui
-            .put(button_rect, egui::Button::new(t(Key::CommonUndo)))
-            .clicked()
-        {
+        // Paint the button in a child UI so it does not move the parent
+        // cursor back to the top of the canvas. `Ui::put` allocates in the
+        // parent layout; after the canvas that would place the device list
+        // over the graph.
+        let mut undo_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("canvas-undo")
+                .max_rect(button_rect)
+                .layout(egui::Layout::centered_and_justified(
+                    egui::Direction::TopDown,
+                )),
+        );
+        if undo_ui.add(egui::Button::new(t(Key::CommonUndo))).clicked() {
             if let Some(previous) = undo_after.take() {
                 let _ = actions.send(Action::SetTopology(previous.topology));
             }
@@ -944,6 +953,7 @@ mod canvas_drag_tests {
         let ctx = egui::Context::default();
         AgentApp::install_style(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let mut canvas_height = 0.0;
         let mut run = |events: Vec<egui::Event>| {
             let _ = ctx.run(
                 egui::RawInput {
@@ -953,6 +963,7 @@ mod canvas_drag_tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
+                        let top = ui.cursor().top();
                         topology_canvas(
                             ui,
                             &topology,
@@ -962,6 +973,7 @@ mod canvas_drag_tests {
                             &actions,
                             &mut error,
                         );
+                        canvas_height = ui.cursor().top() - top;
                     });
                 },
             );
@@ -981,6 +993,10 @@ mod canvas_drag_tests {
             pressed: false,
             modifiers: egui::Modifiers::default(),
         }]);
+        assert!(
+            canvas_height >= 380.0,
+            "canvas must reserve its 380 px height for the device list, got {canvas_height}"
+        );
         assert!(error.is_none(), "canvas error: {error:?}");
         let mut announcements = Vec::new();
         while let Ok(action) = received.try_recv() {
