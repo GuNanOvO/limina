@@ -118,6 +118,10 @@ class StructureTests(unittest.TestCase):
     def test_impl_methods_ignore_nested_functions(self):
         self.assertEqual(self.data["metrics"]["impl_methods:Sample"], 3)
 
+    def test_method_sharing_line_with_attribute_is_counted(self):
+        data = analyze_source("impl Pair {\n    #[inline] fn one() {}\n    fn two() {}\n}\n")
+        self.assertEqual(data["metrics"]["impl_methods:Pair"], 2)
+
     def test_function_span_covers_signature_through_closing_brace(self):
         data = analyze_source("fn outer() -> u8 {\n    let _ = \"{\";\n    1\n}\n")
         outer = next(item for item in data["functions"] if item.name == "outer")
