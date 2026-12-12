@@ -202,6 +202,10 @@ mod unix {
         });
     }
 
+    fn monitor_needs_refresh(has_monitor: bool, has_activity: bool) -> bool {
+        !(has_monitor && has_activity)
+    }
+
     struct ClientState {
         injector: Option<Injector>,
         prepared: Option<PreparedCapture>,
@@ -597,6 +601,13 @@ mod unix {
     }
 
     async fn handle_monitor_tick(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) -> bool {
+        // A healthy monitor already receives every device event. Restarting
+        // it every five seconds re-scans /dev/input and opens every device on
+        // this async request loop, which blocks Apply/Warp long enough to
+        // freeze injected input. Only rediscover after the monitor was lost.
+        if !monitor_needs_refresh(state.monitor.is_some(), state.local_activity.is_some()) {
+            return true;
+        }
         let devices = match discover() {
             Ok(devices) => devices,
             Err(err) => {
@@ -938,6 +949,13 @@ mod unix {
                 }
                 other => panic!("unexpected update: {other:?}"),
             }
+        }
+
+        #[test]
+        fn healthy_monitor_is_not_rescanned_on_every_tick() {
+            assert!(!monitor_needs_refresh(true, true));
+            assert!(monitor_needs_refresh(false, true));
+            assert!(monitor_needs_refresh(true, false));
         }
 
         #[test]
