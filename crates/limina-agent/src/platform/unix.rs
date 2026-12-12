@@ -1,0 +1,393 @@
+pub(crate) mod paths {
+    use std::env;
+    use std::path::{Path, PathBuf};
+
+    pub(crate) fn config_path() -> Option<PathBuf> {
+        config_base().map(|base| config_path_from(&base))
+    }
+
+    pub(crate) fn log_candidates() -> Vec<PathBuf> {
+        let temp = env::temp_dir().join("limina-agent.log");
+        let preferred = preferred_log_path(
+            env::var_os("LIMINA_AGENT_LOG").map(PathBuf::from),
+            env::var_os("XDG_STATE_HOME").map(PathBuf::from),
+            env::var_os("HOME").map(PathBuf::from),
+            temp.clone(),
+        );
+        let runtime = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        log_candidates_from(preferred, runtime, temp)
+    }
+
+    pub(super) fn config_base() -> Option<PathBuf> {
+        config_base_from(
+            env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+            env::var_os("HOME").map(PathBuf::from),
+        )
+    }
+
+    fn config_base_from(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+        xdg.or_else(|| home.map(|home| home.join(".config")))
+    }
+
+    fn config_path_from(base: &Path) -> PathBuf {
+        base.join("limina/agent.json")
+    }
+
+    fn preferred_log_path(
+        override_path: Option<PathBuf>,
+        state_home: Option<PathBuf>,
+        home: Option<PathBuf>,
+        temp: PathBuf,
+    ) -> PathBuf {
+        override_path
+            .or_else(|| {
+                state_home
+                    .or_else(|| home.map(|home| home.join(".local/state")))
+                    .map(|base| base.join("limina/agent.log"))
+            })
+            .unwrap_or(temp)
+    }
+
+    fn log_candidates_from(
+        preferred: PathBuf,
+        runtime: Option<PathBuf>,
+        temp: PathBuf,
+    ) -> Vec<PathBuf> {
+        let mut candidates = vec![preferred];
+        if let Some(runtime) = runtime {
+            candidates.push(runtime.join("limina-agent.log"));
+        }
+        candidates.push(temp);
+        candidates
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{config_base_from, config_path_from, log_candidates_from, preferred_log_path};
+        use std::path::PathBuf;
+
+        #[test]
+        fn config_base_prefers_xdg_config_home_over_home() {
+            let xdg = PathBuf::from("xdg");
+            let home = PathBuf::from("home");
+            assert_eq!(
+                config_base_from(Some(xdg.clone()), Some(home.clone())),
+                Some(xdg)
+            );
+            assert_eq!(
+                config_base_from(None, Some(home.clone())),
+                Some(home.join(".config"))
+            );
+            assert_eq!(config_base_from(None, None), None);
+        }
+
+        #[test]
+        fn config_path_is_below_the_xdg_config_base() {
+            let base = PathBuf::from("config");
+            assert_eq!(config_path_from(&base), base.join("limina/agent.json"));
+        }
+
+        #[test]
+        fn preferred_log_path_keeps_the_original_fallback_order() {
+            let override_path = PathBuf::from("custom/agent.log");
+            let state = PathBuf::from("state");
+            let home = PathBuf::from("home");
+            let temp = PathBuf::from("tmp/limina-agent.log");
+            assert_eq!(
+                preferred_log_path(
+                    Some(override_path.clone()),
+                    Some(state.clone()),
+                    Some(home.clone()),
+                    temp.clone()
+                ),
+                override_path
+            );
+            assert_eq!(
+                preferred_log_path(None, Some(state.clone()), Some(home.clone()), temp.clone()),
+                state.join("limina/agent.log")
+            );
+            assert_eq!(
+                preferred_log_path(None, None, Some(home.clone()), temp.clone()),
+                home.join(".local/state/limina/agent.log")
+            );
+            assert_eq!(preferred_log_path(None, None, None, temp.clone()), temp);
+        }
+
+        #[test]
+        fn log_candidates_keep_the_original_fallback_order() {
+            let preferred = PathBuf::from("state/limina/agent.log");
+            let runtime = PathBuf::from("runtime");
+            let temp = PathBuf::from("tmp/limina-agent.log");
+            assert_eq!(
+                log_candidates_from(preferred.clone(), Some(runtime), temp.clone()),
+                vec![
+                    preferred.clone(),
+                    PathBuf::from("runtime/limina-agent.log"),
+                    temp.clone()
+                ]
+            );
+            assert_eq!(
+                log_candidates_from(preferred.clone(), None, temp.clone()),
+                vec![preferred, temp]
+            );
+        }
+    }
+}
+
+pub(crate) mod autostart {
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    pub(crate) const AUTOSTART_ENTRY: &str = "[Desktop Entry]\nType=Application\nName=Limina\nComment=Start the Limina tray, edge bridge, and session\nExec=/usr/bin/systemctl --user start limina-agent.service limina-bridge.service\nTerminal=false\nNoDisplay=true\n";
+
+    pub(crate) fn path() -> Option<PathBuf> {
+        super::paths::config_base().map(|base| path_from(&base))
+    }
+
+    pub(crate) fn set(enabled: bool) -> io::Result<()> {
+        let path = path().ok_or_else(|| io::Error::other("no home directory"))?;
+        set_at(&path, enabled)
+    }
+
+    fn path_from(base: &Path) -> PathBuf {
+        base.join("autostart/limina.desktop")
+    }
+
+    fn set_at(path: &Path, enabled: bool) -> io::Result<()> {
+        if enabled {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, AUTOSTART_ENTRY)?;
+        } else if path.exists() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{AUTOSTART_ENTRY, path_from, set_at};
+        use std::fs;
+
+        fn entry_pairs(entry: &str) -> Vec<(&str, &str)> {
+            entry
+                .lines()
+                .skip(1)
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(|line| line.split_once('=').expect("desktop entry line has a key"))
+                .collect()
+        }
+
+        #[test]
+        fn autostart_entry_is_a_valid_desktop_neutral_xdg_entry() {
+            assert_eq!(AUTOSTART_ENTRY.lines().next(), Some("[Desktop Entry]"));
+            let pairs = entry_pairs(AUTOSTART_ENTRY);
+            assert!(
+                !pairs
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case("OnlyShowIn")),
+                "autostart entry must not restrict itself to one desktop"
+            );
+            assert!(
+                !pairs.iter().any(|(key, _)| key.starts_with("X-KDE-")),
+                "autostart entry must not carry KDE-only ordering keys"
+            );
+            let value = |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| *value)
+            };
+            assert_eq!(value("Type"), Some("Application"));
+            assert!(value("Name").is_some_and(|name| !name.is_empty()));
+            assert!(value("Exec").is_some_and(|exec| !exec.is_empty()));
+        }
+
+        #[test]
+        fn autostart_toggle_writes_and_removes_the_desktop_entry() {
+            let dir = tempfile::tempdir().expect("temporary autostart base");
+            let path = path_from(dir.path());
+            set_at(&path, true).expect("write autostart entry");
+            assert_eq!(
+                fs::read_to_string(&path).expect("read autostart entry"),
+                AUTOSTART_ENTRY
+            );
+            set_at(&path, true).expect("rewrite autostart entry");
+            set_at(&path, false).expect("remove autostart entry");
+            assert!(!path.exists());
+            set_at(&path, false).expect("disabling an absent entry is fine");
+        }
+    }
+}
+
+pub(crate) mod shutdown {
+    use std::io;
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    pub(crate) fn suspend_control(socket: &Path) {
+        let _ = send(socket, b"{\"cmd\":\"suspend\"}\n", Duration::from_secs(1));
+    }
+
+    pub(crate) fn send_shutdown(socket: &Path) {
+        let _ = send(socket, b"{\"cmd\":\"shutdown\"}\n", Duration::from_secs(2));
+    }
+
+    pub(crate) async fn watch(socket: PathBuf) {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+            return;
+        };
+        let Ok(mut interrupt) = signal(SignalKind::interrupt()) else {
+            return;
+        };
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        suspend_control(&socket);
+        std::process::exit(0);
+    }
+
+    fn send(socket: &Path, command: &[u8], timeout: Duration) -> io::Result<()> {
+        use std::io::{Read, Write};
+        let mut stream = UnixStream::connect(socket)?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        stream.write_all(command)?;
+        let mut reply = [0u8; 1024];
+        let _ = stream.read(&mut reply);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{send_shutdown, suspend_control};
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::path::Path;
+
+        fn capture(command: fn(&Path), expected: &str) {
+            let dir = tempfile::tempdir().expect("temporary socket directory");
+            let socket = dir.path().join("control.sock");
+            let listener = UnixListener::bind(&socket).expect("bind control socket");
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept control client");
+                let mut request = String::new();
+                BufReader::new(stream.try_clone().expect("clone control stream"))
+                    .read_line(&mut request)
+                    .expect("read control request");
+                stream
+                    .write_all(b"{\"ok\":true}\n")
+                    .expect("write control reply");
+                request
+            });
+            command(&socket);
+            assert_eq!(server.join().expect("control server"), expected);
+        }
+
+        #[test]
+        fn suspend_control_sends_the_suspend_command() {
+            capture(suspend_control, "{\"cmd\":\"suspend\"}\n");
+        }
+
+        #[test]
+        fn send_shutdown_sends_the_shutdown_command() {
+            capture(send_shutdown, "{\"cmd\":\"shutdown\"}\n");
+        }
+    }
+}
+
+pub(crate) mod setup {
+    pub(crate) use crate::platform::SetupError;
+
+    use std::path::Path;
+    use tokio::process::Command;
+
+    const SETUP: &str = "/usr/bin/limina-setup";
+    const ASKPASS: &str = "/usr/lib/limina/limina-askpass";
+
+    pub(crate) async fn run() -> Result<String, SetupError> {
+        let mut failures = Vec::new();
+
+        // Prefer sudo's native askpass integration; pkexec is a fallback for
+        // systems without a working sudo askpass or without sudo rights.
+        if Path::new("/usr/bin/sudo").exists() {
+            let output = Command::new("/usr/bin/sudo")
+                .arg("-A")
+                .env("SUDO_ASKPASS", ASKPASS)
+                .env("SUDO_ASKPASS_REQUIRE", "force")
+                .arg(SETUP)
+                .output()
+                .await;
+            match output {
+                Ok(output) if output.status.success() => {
+                    let message = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                    tracing::info!(%message, "sudo setup completed");
+                    return Ok(message);
+                }
+                Ok(output) => {
+                    let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                    tracing::warn!(%error, "sudo setup failed");
+                    failures.push(SetupError::SudoFailed(error));
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "could not launch sudo askpass");
+                    failures.push(SetupError::SudoFailed(err.to_string()));
+                }
+            }
+        }
+
+        if Path::new("/usr/bin/pkexec").exists() {
+            let output = Command::new("/usr/bin/pkexec").arg(SETUP).output().await;
+            match output {
+                Ok(output) if output.status.success() => {
+                    let message = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                    tracing::info!(%message, "pkexec setup completed");
+                    return Ok(message);
+                }
+                Ok(output) => {
+                    let error = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                    tracing::warn!(%error, "pkexec setup failed");
+                    failures.push(SetupError::PkexecFailed(error));
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "could not launch pkexec");
+                    failures.push(SetupError::PkexecFailed(err.to_string()));
+                }
+            }
+        }
+
+        match failures.into_iter().next() {
+            Some(error) => Err(error),
+            None => Err(SetupError::HelperMissing),
+        }
+    }
+}
+
+pub(crate) mod service {
+    use std::io;
+    use std::process::Command;
+
+    pub(crate) fn stop_bridge() -> io::Result<()> {
+        Command::new("systemctl")
+            .args(["--user", "stop", "limina-bridge.service"])
+            .status()
+            .map(|_| ())
+    }
+}
+
+pub(crate) mod diagnostics {
+    use std::io;
+    use std::path::Path;
+    use std::process::Command;
+
+    pub(crate) fn open_path(path: &Path) -> io::Result<()> {
+        Command::new("xdg-open").arg(path).spawn().map(|_| ())
+    }
+}

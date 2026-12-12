@@ -1,6 +1,7 @@
 mod i18n;
 mod instance;
 mod model;
+mod platform;
 mod settings;
 mod tray;
 mod ui;
@@ -52,45 +53,12 @@ enum StartView {
     Settings,
 }
 
-fn suspend_control(socket: &std::path::Path) {
-    use std::io::{Read, Write};
-    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket) else {
-        return;
-    };
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(1)));
-    if stream.write_all(b"{\"cmd\":\"suspend\"}\n").is_err() {
-        return;
-    }
-    let mut reply = [0u8; 1024];
-    let _ = stream.read(&mut reply);
-}
-
 fn default_socket() -> Option<PathBuf> {
     limina_ipc::default_control_socket()
 }
 
-fn log_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("LIMINA_AGENT_LOG") {
-        return PathBuf::from(path);
-    }
-    if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
-        return PathBuf::from(state).join("limina/agent.log");
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".local/state/limina/agent.log");
-    }
-    std::env::temp_dir().join("limina-agent.log")
-}
-
 fn init_logging() -> PathBuf {
-    let preferred = log_path();
-    let mut candidates = vec![preferred];
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-        candidates.push(PathBuf::from(runtime).join("limina-agent.log"));
-    }
-    candidates.push(std::env::temp_dir().join("limina-agent.log"));
-    for path in candidates {
+    for path in platform::paths::log_candidates() {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -209,28 +177,10 @@ fn main() -> eframe::Result<()> {
         repaint.clone(),
         tray_handle,
     ));
-    #[cfg(unix)]
-    {
-        // A user-service restart, logout, or plain SIGTERM must release local
-        // capture but leave the system daemon and helper running for the next
-        // login/session. Only the explicit Quit dialog requests Shutdown.
-        let signal_socket = socket_for_app.clone();
-        runtime.spawn(async move {
-            use tokio::signal::unix::{SignalKind, signal};
-            let Ok(mut terminate) = signal(SignalKind::terminate()) else {
-                return;
-            };
-            let Ok(mut interrupt) = signal(SignalKind::interrupt()) else {
-                return;
-            };
-            tokio::select! {
-                _ = terminate.recv() => {}
-                _ = interrupt.recv() => {}
-            }
-            suspend_control(&signal_socket);
-            std::process::exit(0);
-        });
-    }
+    // A user-service restart, logout, or plain SIGTERM must release local
+    // capture but leave the system daemon and helper running for the next
+    // login/session. Only the explicit Quit dialog requests Shutdown.
+    runtime.spawn(platform::shutdown::watch(socket_for_app.clone()));
     if settings.auto_resume {
         let _ = actions.send(Action::AutoResume);
     }

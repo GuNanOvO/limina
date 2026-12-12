@@ -1,29 +1,14 @@
-use std::time::Duration;
-
 use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
 use crate::model::{Action, Model};
+use crate::platform;
 
 use super::AgentApp;
 use super::theme::{CANVAS, ERROR, INK, MUTED, VERSION, display, label, muted, semibold};
 
 impl AgentApp {
-    fn shutdown_now(socket: std::path::PathBuf) {
-        use std::io::{Read, Write};
-        let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&socket) else {
-            return;
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        if stream.write_all(b"{\"cmd\":\"shutdown\"}\n").is_err() {
-            return;
-        }
-        let mut reply = [0u8; 1024];
-        let _ = stream.read(&mut reply);
-    }
-
     pub(crate) fn close_dialog(&mut self, ctx: &egui::Context) {
         let tray_available = self
             .model
@@ -80,10 +65,8 @@ impl AgentApp {
                 self.quitting = true;
                 let socket = self.socket.clone();
                 std::thread::spawn(move || {
-                    Self::shutdown_now(socket);
-                    let _ = std::process::Command::new("systemctl")
-                        .args(["--user", "stop", "limina-bridge.service"])
-                        .status();
+                    platform::shutdown::send_shutdown(&socket);
+                    let _ = platform::service::stop_bridge();
                     std::process::exit(0);
                 });
             }
@@ -188,10 +171,7 @@ pub(crate) fn diagnostics_dialog(
                         .parent()
                         .filter(|path| !path.as_os_str().is_empty())
                         .unwrap_or_else(|| std::path::Path::new("."));
-                    if let Err(err) = std::process::Command::new("xdg-open")
-                        .arg(directory)
-                        .spawn()
-                    {
+                    if let Err(err) = platform::diagnostics::open_path(directory) {
                         *diagnostics_error = Some(i18n::format(
                             Key::DiagnosticsOpenFailed,
                             &[("error", &err.to_string())],

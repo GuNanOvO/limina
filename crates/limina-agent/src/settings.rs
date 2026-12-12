@@ -1,6 +1,5 @@
 use std::fs;
 use std::io;
-use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -41,7 +40,7 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        let Some(path) = config_path() else {
+        let Some(path) = crate::platform::paths::config_path() else {
             return Self::default();
         };
         fs::read_to_string(path)
@@ -51,7 +50,7 @@ impl Settings {
     }
 
     pub fn save(&self) -> io::Result<()> {
-        let Some(path) = config_path() else {
+        let Some(path) = crate::platform::paths::config_path() else {
             return Ok(());
         };
         if let Some(parent) = path.parent() {
@@ -63,71 +62,7 @@ impl Settings {
 
     pub fn set_autostart(&mut self, enabled: bool) -> io::Result<()> {
         self.autostart = enabled;
-        let path = autostart_path().ok_or_else(|| io::Error::other("no home directory"))?;
-        if enabled {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(path, AUTOSTART_ENTRY)?;
-        } else if path.exists() {
-            fs::remove_file(path)?;
-        }
+        crate::platform::autostart::set(enabled)?;
         self.save()
-    }
-}
-
-fn config_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map(|base| base.join("limina/agent.json"))
-}
-
-fn autostart_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map(|base| base.join("autostart/limina.desktop"))
-}
-
-const AUTOSTART_ENTRY: &str = "[Desktop Entry]\nType=Application\nName=Limina\nComment=Start the Limina tray, edge bridge, and session\nExec=/usr/bin/systemctl --user start limina-agent.service limina-bridge.service\nTerminal=false\nNoDisplay=true\n";
-
-#[cfg(test)]
-mod tests {
-    use super::AUTOSTART_ENTRY;
-
-    fn entry_pairs(entry: &str) -> Vec<(&str, &str)> {
-        entry
-            .lines()
-            .skip(1)
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(|line| line.split_once('=').expect("desktop entry line has a key"))
-            .collect()
-    }
-
-    #[test]
-    fn autostart_entry_is_a_valid_desktop_neutral_xdg_entry() {
-        assert_eq!(AUTOSTART_ENTRY.lines().next(), Some("[Desktop Entry]"));
-        let pairs = entry_pairs(AUTOSTART_ENTRY);
-        assert!(
-            !pairs
-                .iter()
-                .any(|(key, _)| key.eq_ignore_ascii_case("OnlyShowIn")),
-            "autostart entry must not restrict itself to one desktop"
-        );
-        assert!(
-            !pairs.iter().any(|(key, _)| key.starts_with("X-KDE-")),
-            "autostart entry must not carry KDE-only ordering keys"
-        );
-        let value = |name: &str| {
-            pairs
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, value)| *value)
-        };
-        assert_eq!(value("Type"), Some("Application"));
-        assert!(value("Name").is_some_and(|name| !name.is_empty()));
-        assert!(value("Exec").is_some_and(|exec| !exec.is_empty()));
     }
 }

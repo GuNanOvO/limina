@@ -10,6 +10,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use limina_input::shortcuts::{Shortcut, parse_shortcut};
 
 use crate::i18n::{self, Key, t};
+use crate::platform::setup::SetupError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -345,6 +346,17 @@ fn reply_error_text(reply: &Reply) -> String {
     }
 }
 
+fn setup_error_text(error: SetupError) -> String {
+    match error {
+        SetupError::SudoFailed(error) => i18n::format(Key::SetupSudoFailed, &[("error", &error)]),
+        SetupError::PkexecFailed(error) => {
+            i18n::format(Key::SetupPkexecFailed, &[("error", &error)])
+        }
+        SetupError::HelperMissing => t(Key::SetupHelperMissing).to_owned(),
+        SetupError::Unsupported => t(Key::SetupFailed).to_owned(),
+    }
+}
+
 fn apply_reply(model: &Arc<Mutex<Model>>, reply: Reply) {
     let error_text = (!reply.ok).then(|| reply_error_text(&reply));
     if let Ok(mut model) = model.lock() {
@@ -646,76 +658,9 @@ pub async fn worker(
                         }
                         let actions_tx = actions_tx.clone();
                         tokio::spawn(async move {
-                            let setup = "/usr/bin/limina-setup";
-                            let askpass = "/usr/lib/limina/limina-askpass";
-                            let mut failures = Vec::new();
-
-                            // Prefer sudo's native askpass integration; pkexec is
-                            // a fallback for systems without a working sudo
-                            // askpass or without sudo rights.
-                            if std::path::Path::new("/usr/bin/sudo").exists() {
-                                let output = tokio::process::Command::new("/usr/bin/sudo")
-                                    .arg("-A")
-                                    .env("SUDO_ASKPASS", askpass)
-                                    .env("SUDO_ASKPASS_REQUIRE", "force")
-                                    .arg(setup)
-                                    .output()
-                                    .await;
-                                match output {
-                                    Ok(output) if output.status.success() => {
-                                        let message = String::from_utf8_lossy(&output.stdout)
-                                            .trim()
-                                            .to_owned();
-                                        tracing::info!(%message, "sudo setup completed");
-                                        let _ = actions_tx.send(Action::Initialized(Ok(message)));
-                                        return;
-                                    }
-                                    Ok(output) => {
-                                        let error = String::from_utf8_lossy(&output.stderr)
-                                            .trim()
-                                            .to_owned();
-                                        tracing::warn!(%error, "sudo setup failed");
-                                        failures.push(i18n::format(Key::SetupSudoFailed, &[("error", &error)]));
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(%err, "could not launch sudo askpass");
-                                        failures.push(i18n::format(Key::SetupSudoFailed, &[("error", &err.to_string())]));
-                                    }
-                                }
-                            }
-
-                            if std::path::Path::new("/usr/bin/pkexec").exists() {
-                                let output = tokio::process::Command::new("/usr/bin/pkexec")
-                                    .arg(setup)
-                                    .output()
-                                    .await;
-                                match output {
-                                    Ok(output) if output.status.success() => {
-                                        let message = String::from_utf8_lossy(&output.stdout)
-                                            .trim()
-                                            .to_owned();
-                                        tracing::info!(%message, "pkexec setup completed");
-                                        let _ = actions_tx.send(Action::Initialized(Ok(message)));
-                                        return;
-                                    }
-                                    Ok(output) => {
-                                        let error = String::from_utf8_lossy(&output.stderr)
-                                            .trim()
-                                            .to_owned();
-                                        tracing::warn!(%error, "pkexec setup failed");
-                                        failures.push(i18n::format(Key::SetupPkexecFailed, &[("error", &error)]));
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(%err, "could not launch pkexec");
-                                        failures.push(i18n::format(Key::SetupPkexecFailed, &[("error", &err.to_string())]));
-                                    }
-                                }
-                            }
-
-                            let result = if failures.is_empty() {
-                                Err(t(Key::SetupHelperMissing).to_owned())
-                            } else {
-                                Err(failures.join("\n"))
+                            let result = match crate::platform::setup::run().await {
+                                Ok(message) => Ok(message),
+                                Err(error) => Err(setup_error_text(error)),
                             };
                             let _ = actions_tx.send(Action::Initialized(result));
                         });
@@ -980,9 +925,7 @@ pub async fn worker(
                         // A tray Quit stops capture and tears down the daemon
                         // and helper, so no privileged process is left behind.
                         let _ = control(&socket, &Command::Shutdown).await;
-                        let _ = std::process::Command::new("systemctl")
-                            .args(["--user", "stop", "limina-bridge.service"])
-                            .status();
+                        let _ = crate::platform::service::stop_bridge();
                         std::process::exit(0);
                     }
                 }
@@ -1080,5 +1023,28 @@ mod tests {
         );
         rows[1] = ShortcutRow::default();
         assert!(shortcut_row_errors(&rows)[1].is_some());
+    }
+
+    #[test]
+    fn setup_errors_map_to_the_existing_messages() {
+        use crate::platform::setup::SetupError;
+
+        set_lang(Lang::En);
+        assert_eq!(
+            setup_error_text(SetupError::SudoFailed("denied".to_owned())),
+            "sudo setup failed: denied"
+        );
+        assert_eq!(
+            setup_error_text(SetupError::PkexecFailed("denied".to_owned())),
+            "pkexec setup failed: denied"
+        );
+        assert_eq!(
+            setup_error_text(SetupError::HelperMissing),
+            "no sudo or pkexec authentication helper is available"
+        );
+        assert_eq!(
+            setup_error_text(SetupError::Unsupported),
+            "administrator setup failed"
+        );
     }
 }
