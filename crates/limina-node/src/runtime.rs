@@ -101,6 +101,10 @@ pub(crate) fn remote_lock_input_allowed(
         && state.active_uid == Some(target_uid)
 }
 
+fn focus_owner_can_handoff(focus: PeerId, local: PeerId, source: PeerId) -> bool {
+    focus == local || focus == source
+}
+
 fn remote_unlock_gate_closed(previous: bool, next: bool) -> bool {
     previous && !next
 }
@@ -1964,11 +1968,12 @@ impl Runtime {
         self.last_input_reject = None;
         self.shortcut_filter.reset();
         self.entry_edge = None;
-        self.focus = self.local;
-        self.apply_capture(false).await;
+        self.focus = target;
+        let desired = self.capture_desired();
+        self.apply_capture(desired).await;
         set_focus(
             &self.shared_status,
-            self.local,
+            self.focus,
             self.generation,
             self.local,
             &self.focus_generation_path,
@@ -2010,7 +2015,7 @@ impl Runtime {
         if target != self.local || source != peer {
             return;
         }
-        let reason = if self.focus != self.local {
+        let reason = if !focus_owner_can_handoff(self.focus, self.local, source) {
             Some(RejectReason::NotTarget)
         } else if !self.inbound_allowed_for(peer) {
             Some(self.inbound_reject_reason_for(peer))
@@ -2879,13 +2884,6 @@ impl Runtime {
             );
             return;
         }
-        if self.entry_edge == Some(side) {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::EntryEdgeSuppressed,
-                "entry edge is suppressed until the pointer leaves it",
-            ));
-            return;
-        }
         if self.corner_deadzone_hit(output, side, along) {
             let _ = reply.send(Reply::coded(
                 ReplyCode::EdgeDeadzone,
@@ -2916,12 +2914,18 @@ impl Runtime {
             );
             return;
         }
-        let origin = if self.capture_intent == CaptureIntent::Off
-            && self
-                .input_lease
-                .lease()
-                .is_some_and(|lease| lease.source == target && self.lease_active())
-        {
+        let returning = self
+            .input_lease
+            .lease()
+            .is_some_and(|lease| lease.source == target && self.lease_active());
+        if self.entry_edge == Some(side) && !returning {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::EntryEdgeSuppressed,
+                "entry edge is suppressed until the pointer leaves it",
+            ));
+            return;
+        }
+        let origin = if self.capture_intent == CaptureIntent::Off && returning {
             InputOrigin::LocalInjectedReturn
         } else {
             InputOrigin::LocalPhysical
@@ -5671,9 +5675,11 @@ impl Runtime {
 #[cfg(test)]
 mod logind_policy_tests {
     use super::{
-        LogindPolicy, LogindState, lock_status_label, logind_confirms_unlock, logind_policy,
-        remote_lock_input_allowed, remote_unlock_gate_closed,
+        LogindPolicy, LogindState, focus_owner_can_handoff, lock_status_label,
+        logind_confirms_unlock, logind_policy, remote_lock_input_allowed,
+        remote_unlock_gate_closed,
     };
+    use limina_proto::PeerId;
 
     const TARGET: u32 = 1000;
 
@@ -5885,6 +5891,16 @@ mod logind_policy_tests {
         assert_eq!(latch.leave(), Some((false, false)));
         assert!(latch.enter(true, false));
         assert_eq!(latch.leave(), Some((true, false)));
+    }
+
+    #[test]
+    fn current_focus_owner_can_handoff_to_a_target() {
+        let local = PeerId([1; 16]);
+        let source = PeerId([2; 16]);
+        let third = PeerId([3; 16]);
+        assert!(focus_owner_can_handoff(local, local, source));
+        assert!(focus_owner_can_handoff(source, local, source));
+        assert!(!focus_owner_can_handoff(third, local, source));
     }
 
     #[test]
