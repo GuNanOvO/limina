@@ -1703,7 +1703,8 @@ struct Runtime {
     handoff_id: u64,
     last_remote_pointer_at: Option<Instant>,
     last_local_pointer_at: Option<Instant>,
-    /// `false` until the helper confirms its local activity monitor is live.
+    /// `false` until the helper confirms a trustworthy attribution state: a
+    /// live local activity monitor, or no local pointer devices at all.
     /// Without it a local crossing can never be attributed remotely.
     local_monitor_available: bool,
     edge_token: u64,

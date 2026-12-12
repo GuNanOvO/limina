@@ -401,7 +401,17 @@ mod unix {
         state.monitor_requested = true;
         match discover() {
             Ok(devices) if devices.is_empty() => {
-                reply(out, false, "no local devices").await;
+                // No physical pointer/keyboard means no local edge can be
+                // mistaken for remote injection. Treat this as a healthy
+                // attribution state instead of disabling target handoff on
+                // headless or input-less nodes. `monitor_tick` will install a
+                // real monitor if devices appear later.
+                reply(out, true, "monitor ready; no local devices").await;
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    out.send(WireMessage::MonitorReady),
+                )
+                .await;
             }
             Ok(devices) => match LocalMonitor::start(&devices).await {
                 Ok(mut new_monitor) => {
