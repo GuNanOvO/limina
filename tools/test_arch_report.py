@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Fixture tests for tools/arch_report.py. Standard library only.
+
+Run with: python3 tools/test_arch_report.py
+"""
+
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import arch_report
+
+
+SAMPLE = '''\
+#![allow(dead_code)]
+struct Sample {
+    a: u8,
+    #[serde(default)] pub b: u32,
+    #[cfg(feature = "x")] #[allow(dead_code)] c: u64,
+    pub(crate) d: Vec<u8>,
+    e: HashMap<String, u8>,
+}
+impl Sample {
+    fn one(&self) {}
+    async fn two() {}
+    fn three(&self) {
+        fn nested() {}
+    }
+}
+#[allow(dead_code, unused)]
+fn alpha() {
+    let text = "fn fake() { }";
+    // fn hidden() {}
+    /* struct Hidden { x: u8 } */
+    println!("{text}");
+}
+#[allow(clippy::too_many_arguments, dead_code)]
+fn beta() {}
+#[allow(unused, clippy::too_many_arguments)]
+fn gamma() {}
+'''
+
+
+def analyze_source(source, extra_files=None):
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        target = root / "crates" / "demo" / "src" / "lib.rs"
+        target.parent.mkdir(parents=True)
+        target.write_text(source, encoding="utf-8")
+        for name, text in (extra_files or {}).items():
+            path = root / "crates" / "demo" / "src" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        return arch_report.analyze(root)
+
+
+def write_budget(directory, metrics):
+    path = Path(directory) / "budget.json"
+    path.write_text(json.dumps({"version": 1, "metrics": metrics}), encoding="utf-8")
+    return path
+
+
+def required_budget(value=10**9):
+    return {metric: value for metric in arch_report.REQUIRED_METRICS}
+
+
+class StructureTests(unittest.TestCase):
+    def setUp(self):
+        self.data = analyze_source(SAMPLE)
+
+    def test_inline_field_attributes_and_multiple_fields(self):
+        sample = next(item for item in self.data["structs"] if item.name == "Sample")
+        self.assertEqual(sample.fields, 5)
+
+    def test_tuple_and_unit_struct_fields(self):
+        data = analyze_source("struct Tuple(u8, Vec<u8>);\nstruct Unit;\nstruct Trailing(u8,);\n")
+        fields = {item.name: item.fields for item in data["structs"]}
+        self.assertEqual(fields, {"Tuple": 2, "Unit": 0, "Trailing": 1})
+
+    def test_combined_allow_lists_and_inner_attribute(self):
+        self.assertEqual(self.data["too_many_arguments"], 2)
+        self.assertEqual(self.data["dead_code"], 3)
+
+    def test_comments_and_strings_are_ignored(self):
+        names = {item.name for item in self.data["functions"]}
+        self.assertTrue({"alpha", "beta", "gamma"} <= names)
+        self.assertNotIn("fake", names)
+        self.assertNotIn("hidden", names)
+        self.assertNotIn("Hidden", {item.name for item in self.data["structs"]})
+
+    def test_impl_methods_ignore_nested_functions(self):
+        self.assertEqual(self.data["metrics"]["impl_methods:Sample"], 3)
+
+    def test_function_span_covers_signature_through_closing_brace(self):
+        data = analyze_source("fn outer() -> u8 {\n    let _ = \"{\";\n    1\n}\n")
+        outer = next(item for item in data["functions"] if item.name == "outer")
+        self.assertEqual((outer.line, outer.lines), (1, 4))
+        self.assertEqual(data["metrics"]["function_lines:outer"], 4)
+
+
+class TestModuleTests(unittest.TestCase):
+    def test_standalone_test_modules_are_excluded_and_merged(self):
+        source = (
+            "fn production() {}\n"
+            "\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    fn test_one() {}\n"
+            "}\n"
+            "\n"
+            "#[cfg(test)]\n"
+            "mod more_tests {\n"
+            "    fn test_two() {}\n"
+            "}\n"
+        )
+        data = analyze_source(source)
+        first_attribute = source.index("#[cfg(test)]")
+        expected = source.count("\n", 0, first_attribute)
+        self.assertEqual(data["files"][0].lines, expected)
+        self.assertEqual({item.name for item in data["functions"]}, {"production"})
+
+    def test_test_only_field_does_not_start_an_excluded_region(self):
+        source = "struct Settings {\n    #[cfg(test)]\n    probe: u8,\n    value: u8,\n}\n"
+        data = analyze_source(source)
+        settings = next(item for item in data["structs"] if item.name == "Settings")
+        self.assertEqual(settings.fields, 2)
+        self.assertEqual(data["files"][0].lines, 5)
+
+
+class MetricTests(unittest.TestCase):
+    def test_duplicate_names_are_ambiguous_not_guessed(self):
+        data = analyze_source("fn dup() {}\nmod nested {\n    fn dup() {}\n}\n")
+        self.assertIn("function_lines:dup", data["ambiguous"])
+        self.assertNotIn("function_lines:dup", data["metrics"])
+
+    def test_required_metrics_are_enforced_by_load_budget(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            complete = required_budget(1)
+            self.assertEqual(arch_report.load_budget(write_budget(temporary, complete)), complete)
+            incomplete = dict(complete)
+            del incomplete["allow_dead_code"]
+            with self.assertRaises(arch_report.ReportError) as raised:
+                arch_report.load_budget(write_budget(temporary, incomplete))
+            self.assertIn("allow_dead_code", str(raised.exception))
+
+    def test_check_exit_codes(self):
+        budget = required_budget(10)
+        metrics = dict(budget)
+        self.assertEqual(arch_report.check_budget(budget, metrics, {})[2], 0)
+        metrics[arch_report.REQUIRED_METRICS[0]] = 11
+        self.assertEqual(arch_report.check_budget(budget, metrics, {})[2], 1)
+        del metrics[arch_report.REQUIRED_METRICS[1]]
+        self.assertEqual(arch_report.check_budget(budget, metrics, {})[2], 2)
+        metrics = dict(budget)
+        metrics[arch_report.REQUIRED_METRICS[0]] = 11
+        ambiguous = {arch_report.REQUIRED_METRICS[1]: ["a.rs:1"]}
+        self.assertEqual(arch_report.check_budget(budget, metrics, ambiguous)[2], 2)
+
+
+class MainTests(unittest.TestCase):
+    def run_main(self, budget):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = write_budget(temporary, budget)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                return arch_report.main(["--check", "--budget", str(path)]), output.getvalue()
+
+    def test_main_exit_codes(self):
+        code, output = self.run_main(required_budget())
+        self.assertEqual(code, 0, output)
+        budget = required_budget()
+        budget[arch_report.REQUIRED_METRICS[0]] = 0
+        code, output = self.run_main(budget)
+        self.assertEqual(code, 1, output)
+        self.assertIn("exceeds budget", output)
+
+    def test_main_missing_required_metric_is_input_error(self):
+        budget = required_budget()
+        del budget["allow_dead_code"]
+        code, output = self.run_main(budget)
+        self.assertEqual(code, 2, output)
+        self.assertIn("missing required metric", output)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
