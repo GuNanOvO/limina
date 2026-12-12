@@ -310,7 +310,14 @@ impl AgentApp {
                             ),
                             10.0,
                         ));
-                        if !row.hardware_verified {
+                        let supported = [
+                            row.ordinary_desktop,
+                            row.lock_screen,
+                            row.uac_secure_desktop,
+                        ]
+                        .iter()
+                        .any(|state| *state != limina_ipc::Support::Unsupported);
+                        if supported && !row.hardware_verified {
                             ui.label(muted(
                                 format!("({})", t(Key::CapabilitiesHardwarePending)),
                                 9.0,
