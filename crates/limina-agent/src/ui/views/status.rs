@@ -441,7 +441,15 @@ impl AgentApp {
                 session_label(&model.status.session),
                 model.status.session == "allowed",
             );
-            let count = model.status.peers.len().to_string();
+            let count = model
+                .status
+                .topology
+                .as_ref()
+                .map_or_else(
+                    || model.status.peers.len() + 1,
+                    |topology| topology.nodes.len(),
+                )
+                .to_string();
             Self::status_row(
                 ui,
                 t(Key::StatusMachines),
