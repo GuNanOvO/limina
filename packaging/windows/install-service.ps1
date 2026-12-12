@@ -61,7 +61,11 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
     }
 }
 
-$binPath = "`"$resolved`" --service"
+$dataRoot = Join-Path (Split-Path $resolved) "data"
+$configDir = Join-Path $dataRoot "config"
+$runtimeDir = Join-Path $dataRoot "runtime"
+New-Item -ItemType Directory -Force -Path $configDir, $runtimeDir | Out-Null
+$binPath = "`"$resolved`" --service --config-dir `"$configDir`" --runtime-dir `"$runtimeDir`""
 if ($resolvedHelper -ne (Join-Path (Split-Path $resolved) "limina-helper.exe")) {
     $binPath += " --helper-exe `"$resolvedHelper`""
 }
@@ -72,10 +76,20 @@ if ($RequireSignature) {
 if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed" }
 & sc.exe description $ServiceName "Limina privileged input service (ordinary interactive desktop only)"
 if ($LASTEXITCODE -ne 0) { throw "sc.exe description failed" }
+$logFile = Join-Path $dataRoot "node.log"
+try {
+    Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" `
+        -Name Environment -Value @("LIMINA_LOG_FILE=$logFile") -Type MultiString -ErrorAction Stop
+} catch {
+    Write-Warning "could not set service log file: $($_.Exception.Message)"
+}
 & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/none/0
 if ($LASTEXITCODE -ne 0) { throw "sc.exe failure policy failed" }
 & sc.exe start $ServiceName
 if ($LASTEXITCODE -ne 0) { throw "sc.exe start failed" }
 Write-Output "installed and started service $ServiceName"
+Write-Output "config: $configDir"
+Write-Output "runtime: $runtimeDir"
+Write-Output "log: $logFile"
 Write-Output "helper: $resolvedHelper"
 Write-Output "UAC, secure desktop, and lock-screen injection are intentionally not supported."

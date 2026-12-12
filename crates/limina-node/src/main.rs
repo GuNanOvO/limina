@@ -16,11 +16,40 @@ mod windows_service;
 
 use clap::Parser;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+#[cfg(windows)]
+fn init_tracing() {
+    if let Some(path) = std::env::var_os("LIMINA_LOG_FILE") {
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                let writer = std::sync::Mutex::new(file);
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::INFO)
+                    .with_writer(writer)
+                    .init();
+                return;
+            }
+            Err(err) => eprintln!("cannot open LIMINA_LOG_FILE={path:?}: {err}"),
+        }
+    }
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .init();
+}
+
+#[cfg(not(windows))]
+fn init_tracing() {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .init();
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    init_tracing();
     let args = cli::Args::parse();
     #[cfg(target_os = "windows")]
     if args.service {

@@ -27,8 +27,9 @@ use windows_sys::Win32::Foundation::{
     WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
-    EXPLICIT_ACCESS_W, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SE_KERNEL_OBJECT, SET_ACCESS,
-    SetEntriesInAclW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, EXPLICIT_ACCESS_W, GetSecurityInfo,
+    NO_MULTIPLE_TRUSTEE, SDDL_REVISION_1, SE_KERNEL_OBJECT, SET_ACCESS, SetEntriesInAclW,
+    TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::WinTrust::{
     WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
@@ -39,7 +40,7 @@ use windows_sys::Win32::Security::{
     ACL, CreateWellKnownSid, EqualSid, GetTokenInformation, InitializeSecurityDescriptor,
     OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
     SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER,
-    TokenUser, WinInteractiveSid, WinLocalSystemSid,
+    TokenUser, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_APPEND_DATA, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
@@ -280,6 +281,8 @@ fn verify_server_image(pipe: HANDLE, expected: &Path) -> io::Result<()> {
             "helper server image unavailable",
         ));
     };
+    let image = std::fs::canonicalize(&image).unwrap_or(image);
+    let expected = std::fs::canonicalize(expected).unwrap_or_else(|_| expected.to_path_buf());
     if image == expected {
         Ok(())
     } else {
@@ -322,7 +325,11 @@ fn create_pipe_instance(
         )
     };
     if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        return Err(io::Error::new(
+            err.kind(),
+            format!("CreateNamedPipeW({}): {err}", path.display()),
+        ));
     }
     // SAFETY: CreateNamedPipeW returned a new overlapped byte-mode server
     // handle; Tokio takes ownership and closes it exactly once. Tokio's
@@ -346,7 +353,10 @@ struct PipeSecurity {
     // Keeps the LocalAlloc'd ACL alive until CreateNamedPipeW copies the
     // security descriptor.
     #[allow(dead_code)]
-    acl: LocalAcl,
+    acl: Option<LocalAcl>,
+    // SDDL-built descriptor used for the service control pipe.
+    #[allow(dead_code)]
+    sddl: Option<LocalSddl>,
 }
 
 impl PipeSecurity {
@@ -358,27 +368,46 @@ impl PipeSecurity {
 
         // SAFETY: both SIDs are valid and alive for this call.
         let running_as_system = unsafe { EqualSid(own_user.sid(), system_sid_ptr) } != 0;
-        let mut entries = Vec::with_capacity(2);
         if matches!(audience, PipeAudience::Interactive) && running_as_system {
-            // Service control: interactive users only get client access, so
-            // they cannot create a competing pipe instance.
-            let interactive = well_known_sid(WinInteractiveSid)?;
-            entries.push(explicit_access(
-                interactive.as_ptr().cast_mut().cast(),
-                CLIENT_ACCESS,
-            ));
-            entries.push(explicit_access(system_sid_ptr, SERVER_ACCESS));
-        } else {
-            // A development daemon, or a per-session helper running as the
-            // target user, shares its token with its clients. The pipe is
-            // reachable only by that user and SYSTEM. The service is SYSTEM.
-            entries.push(explicit_access(own_user.sid(), SERVER_ACCESS));
-            // SAFETY: both SIDs are valid and alive for this call.
-            if unsafe { EqualSid(own_user.sid(), system_sid_ptr) } == 0 {
-                entries.push(explicit_access(system_sid_ptr, SERVER_ACCESS));
+            // Build the service-control DACL from SDDL. The ACL API rejected
+            // the interactive well-known group on some Windows builds with
+            // ERROR_INVALID_PARAMETER, even with the group trustee type.
+            // 0x12019B is CLIENT_ACCESS: generic read/write without
+            // FILE_CREATE_PIPE_INSTANCE. SYSTEM gets full control.
+            let sddl: Vec<u16> = "D:(A;;0x12019B;;;IU)(A;;GA;;;SY)\0"
+                .encode_utf16()
+                .collect();
+            let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+            // SAFETY: the SDDL is NUL-terminated and the out pointer is valid.
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
             }
+            if descriptor.is_null() {
+                return Err(io::Error::other("SDDL descriptor is empty"));
+            }
+            return Ok(Self {
+                descriptor: SECURITY_DESCRIPTOR::default(),
+                acl: None,
+                sddl: Some(LocalSddl(descriptor)),
+            });
         }
-
+        let mut entries = Vec::with_capacity(2);
+        // A development daemon, or a per-session helper running as the
+        // target user, shares its token with its clients. The pipe is
+        // reachable only by that user and SYSTEM. The service is SYSTEM.
+        entries.push(explicit_access(own_user.sid(), SERVER_ACCESS));
+        // SAFETY: both SIDs are valid and alive for this call.
+        if unsafe { EqualSid(own_user.sid(), system_sid_ptr) } == 0 {
+            entries.push(explicit_access(system_sid_ptr, SERVER_ACCESS));
+        }
         let mut acl = null_mut();
         // SAFETY: the entries reference valid SIDs; SetEntriesInAclW
         // allocates the returned ACL with LocalAlloc, owned by LocalAcl.
@@ -417,13 +446,21 @@ impl PipeSecurity {
             return Err(io::Error::last_os_error());
         }
 
-        Ok(Self { descriptor, acl })
+        Ok(Self {
+            descriptor,
+            acl: Some(acl),
+            sddl: None,
+        })
     }
 
     fn attributes(&mut self) -> SECURITY_ATTRIBUTES {
+        let descriptor = self.sddl.as_ref().map_or(
+            (&mut self.descriptor as *mut SECURITY_DESCRIPTOR).cast(),
+            |sddl| sddl.0,
+        );
         SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: (&mut self.descriptor as *mut SECURITY_DESCRIPTOR).cast(),
+            lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         }
     }
@@ -440,7 +477,22 @@ impl Drop for LocalAcl {
     }
 }
 
+/// A security descriptor allocated by the SDDL conversion API.
+struct LocalSddl(PSECURITY_DESCRIPTOR);
+
+impl Drop for LocalSddl {
+    fn drop(&mut self) {
+        // SAFETY: the SDDL conversion allocated this descriptor with
+        // LocalAlloc and it is freed exactly once.
+        let _ = unsafe { LocalFree(self.0) };
+    }
+}
+
 fn explicit_access(sid: PSID, access: u32) -> EXPLICIT_ACCESS_W {
+    explicit_access_for(sid, access, TRUSTEE_IS_USER)
+}
+
+fn explicit_access_for(sid: PSID, access: u32, trustee_type: i32) -> EXPLICIT_ACCESS_W {
     EXPLICIT_ACCESS_W {
         grfAccessPermissions: access,
         grfAccessMode: SET_ACCESS,
@@ -449,7 +501,7 @@ fn explicit_access(sid: PSID, access: u32) -> EXPLICIT_ACCESS_W {
             pMultipleTrustee: null_mut(),
             MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
             TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_USER,
+            TrusteeType: trustee_type,
             ptstrName: sid.cast(),
         },
     }
@@ -732,6 +784,7 @@ pub fn spawn_session_helper(
     pipe: &Path,
     session: u32,
     require_exe: Option<&Path>,
+    require_pid: Option<u32>,
     require_signature: bool,
 ) -> io::Result<u32> {
     let mut token = null_mut();
@@ -747,6 +800,9 @@ pub fn spawn_session_helper(
     );
     if let Some(exe) = require_exe {
         command.push_str(&format!(" --require-exe \"{}\"", exe.display()));
+    }
+    if let Some(pid) = require_pid {
+        command.push_str(&format!(" --require-pid {pid}"));
     }
     if require_signature {
         command.push_str(" --require-signature");

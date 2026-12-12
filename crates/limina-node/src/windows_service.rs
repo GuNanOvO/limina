@@ -8,8 +8,8 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use clap::Parser;
@@ -25,17 +25,29 @@ const SERVICE_NAME: &str = "LiminaNode";
 const HELPER_PIPE_PREFIX: &str = r"\\.\pipe\limina-helper-";
 const HELPER_EXE: &str = "limina-helper.exe";
 
-pub(crate) fn run(_args: Args) -> windows_service::Result<()> {
+/// The command line is parsed by `main` before the SCM dispatcher starts.
+/// `ServiceMain` does not receive the ImagePath arguments, so retain the parsed
+/// args and hand them to the service entry point instead of reparsing an empty
+/// argument list.
+static SERVICE_ARGS: OnceLock<Mutex<Option<Args>>> = OnceLock::new();
+
+pub(crate) fn run(args: Args) -> windows_service::Result<()> {
+    let slot = SERVICE_ARGS.get_or_init(|| Mutex::new(None));
+    *slot.lock().expect("service args mutex") = Some(args);
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)
 }
 
 define_windows_service!(ffi_service_main, service_main);
 
 fn service_main(arguments: Vec<OsString>) {
-    let _ = run_service(arguments);
+    let initial_args = SERVICE_ARGS.get().and_then(|slot| slot.lock().ok()?.take());
+    let _ = run_service(initial_args, arguments);
 }
 
-fn run_service(arguments: Vec<OsString>) -> windows_service::Result<()> {
+fn run_service(
+    initial_args: Option<Args>,
+    arguments: Vec<OsString>,
+) -> windows_service::Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let reconcile = Arc::new(AtomicBool::new(true));
     let handler_stop = Arc::clone(&stop);
@@ -65,16 +77,21 @@ fn run_service(arguments: Vec<OsString>) -> windows_service::Result<()> {
         process_id: None,
     })?;
 
-    let mut argv = vec![OsString::from("limina-node")];
-    argv.extend(arguments);
-    if !argv.iter().any(|arg| arg == "--service") {
-        argv.push(OsString::from("--service"));
-    }
-    let mut args = match Args::try_parse_from(argv) {
-        Ok(args) => args,
-        Err(err) => {
-            let _ = err.print();
-            return finish(&status_handle, ServiceExitCode::Win32(2));
+    let mut args = if let Some(mut args) = initial_args {
+        args.service = true;
+        args
+    } else {
+        let mut argv = vec![OsString::from("limina-node")];
+        argv.extend(arguments);
+        if !argv.iter().any(|arg| arg == "--service") {
+            argv.push(OsString::from("--service"));
+        }
+        match Args::try_parse_from(argv) {
+            Ok(args) => args,
+            Err(err) => {
+                let _ = err.print();
+                return finish(&status_handle, ServiceExitCode::Win32(2));
+            }
         }
     };
     if args.helper_socket.is_none() {
@@ -231,6 +248,7 @@ fn start_helper(
         &pipe,
         session,
         Some(node_exe),
+        Some(std::process::id()),
         require_signature,
     ) {
         Ok(pid) => {

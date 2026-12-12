@@ -25,6 +25,8 @@ struct Args {
     #[arg(long)]
     require_exe: Option<PathBuf>,
     #[arg(long)]
+    require_pid: Option<u32>,
+    #[arg(long)]
     session: Option<u32>,
     #[arg(long)]
     require_signature: bool,
@@ -59,6 +61,7 @@ async fn serve(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         if !authorized_client(
             connection.peer_identity(),
             args.require_exe.as_deref(),
+            args.require_pid,
             args.require_signature,
         ) {
             tracing::warn!(peer = ?connection.peer_identity(), "helper client rejected");
