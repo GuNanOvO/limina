@@ -263,7 +263,14 @@ pub enum Action {
     Discover,
     Discovered(Result<Vec<limina_discovery::Discovered>, String>),
     Cancel,
-    Submit { address: String, code: String },
+    Submit {
+        address: String,
+        code: String,
+    },
+    PairConnectResult {
+        token: u64,
+        result: Box<Result<Reply, String>>,
+    },
     Quit,
 }
 
@@ -473,10 +480,14 @@ async fn start_pairing(socket: &Path, model: &Arc<Mutex<Model>>) {
 }
 
 async fn cancel(socket: &Path, model: &Arc<Mutex<Model>>) {
-    if control(socket, &Command::PairCancel).await.is_ok() {
-        if let Ok(mut model) = model.lock() {
+    let result = control(socket, &Command::PairCancel).await;
+    if let Ok(mut model) = model.lock() {
+        model.busy = false;
+        if result.is_ok() {
             model.pairing = None;
             model.notice = Some(t(Key::NoticePairingCancelled).to_owned());
+        } else if let Err(err) = result {
+            model.error = Some(err);
         }
     }
 }
@@ -539,6 +550,7 @@ pub async fn worker(
 ) {
     let mut tick = tokio::time::interval(Duration::from_millis(900));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut pairing_token = 0u64;
     loop {
         tokio::select! {
             action = actions.recv() => {
@@ -901,46 +913,65 @@ pub async fn worker(
                             }
                         }
                     }
-                    Action::Cancel => cancel(&socket, &model).await,
+                    Action::Cancel => {
+                        if model.lock().map(|model| model.busy).unwrap_or(false) {
+                            pairing_token = pairing_token.wrapping_add(1);
+                            cancel(&socket, &model).await;
+                        }
+                    }
                     Action::Submit { address, code } => {
                         if let Ok(mut model) = model.lock() {
                             model.busy = true;
                             model.error = None;
                         }
-                        let reply = control(
-                            &socket,
-                            &Command::PairConnect {
-                                connect: address,
-                                code,
-                                name: None,
-                            },
-                        )
-                        .await;
-                        match reply {
-                            Ok(reply) => {
-                                if reply.code == Some(ReplyCode::PairingCancelled) {
+                        pairing_token = pairing_token.wrapping_add(1);
+                        let token = pairing_token;
+                        let socket = socket.clone();
+                        let actions_tx = actions_tx.clone();
+                        tokio::spawn(async move {
+                            let result = control(
+                                &socket,
+                                &Command::PairConnect {
+                                    connect: address,
+                                    code,
+                                    name: None,
+                                },
+                            )
+                            .await;
+                            let _ = actions_tx.send(Action::PairConnectResult {
+                                token,
+                                result: Box::new(result),
+                            });
+                        });
+                    }
+                    Action::PairConnectResult { token, result } => {
+                        if token == pairing_token {
+                            match *result {
+                                Ok(reply) => {
+                                    if reply.code == Some(ReplyCode::PairingCancelled) {
+                                        if let Ok(mut model) = model.lock() {
+                                            model.busy = false;
+                                            model.notice =
+                                                Some(t(Key::NoticePairingCancelled).to_owned());
+                                        }
+                                    } else {
+                                        let ok = reply.ok;
+                                        apply_reply(&model, reply);
+                                        if ok {
+                                            if let Ok(mut model) = model.lock() {
+                                                model.view = model.pairing_return;
+                                                model.code.clear();
+                                                model.notice =
+                                                    Some(t(Key::NoticePairingJoined).to_owned());
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
                                     if let Ok(mut model) = model.lock() {
                                         model.busy = false;
-                                        model.notice =
-                                            Some(t(Key::NoticePairingCancelled).to_owned());
+                                        model.error = Some(err);
                                     }
-                                    return;
-                                }
-                                let ok = reply.ok;
-                                apply_reply(&model, reply);
-                                if ok {
-                                    if let Ok(mut model) = model.lock() {
-                                        model.view = model.pairing_return;
-                                        model.code.clear();
-                                        model.notice =
-                                            Some(t(Key::NoticePairingJoined).to_owned());
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                if let Ok(mut model) = model.lock() {
-                                    model.busy = false;
-                                    model.error = Some(err);
                                 }
                             }
                         }
