@@ -68,8 +68,9 @@ sudo apt-get install limina
 ```
 
 For unsigned Pages metadata, use `[trusted=yes]` and understand the trust
-tradeoff. RPM clients use `baseurl=https://<pages-base>/rpm/x86_64` with
-`gpgcheck=1` and `gpgkey=https://<pages-base>/limina.gpg` when signed.
+tradeoff. The RPM repository and packages are not signed, so `gpgcheck=1`
+cannot be used against it; verify `SHA256SUMS` out of band or install the
+downloaded package directly.
 
 ## Install
 
@@ -123,12 +124,12 @@ shared network topology through **Pair** and **Layout**. No logout is required
 for the control socket.
 
 The installer creates the `limina` system user, installs the units, and, when
-run from a terminal, asks for the role, peer address, seat, remote-unlock, and
-arm policy. It enables the agent/bridge when a user systemd bus is available,
-enables the KWin edge plugin when KDE tooling is present, and enables the
-GNOME Shell extension when a GNOME Shell session is running. To avoid prompts,
-set `LIMINA_ROLE`, `LIMINA_PEER`, `LIMINA_SEAT`, `LIMINA_REMOTE_UNLOCK=1`, and
-`LIMINA_REQUIRE_ARM=1` (or `LIMINA_NONINTERACTIVE=1`).
+run from a terminal, asks only for the logind seat. It writes the same
+symmetric configuration on every node; peers are added later through pairing.
+It enables the agent/bridge when a user systemd bus is available, enables the
+KWin edge plugin when KDE tooling is present, and enables the GNOME Shell
+extension when a GNOME Shell session is running. Set `LIMINA_SEAT` to choose
+the seat without a prompt, or `LIMINA_NONINTERACTIVE=1` to accept the default.
 
 If `/etc/limina/limina.env` already exists it is left untouched. Edit it as
 root:

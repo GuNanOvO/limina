@@ -111,7 +111,7 @@ topology value.
    network. `__inactive__` is reserved and cannot be a stored network id.
 9. Leave/Close control commands carry the target network id and are rejected if
    that network is no longer active. Network snapshots are insert-only.
-10. `MESH_VERSION` is 3; a 0.3.25 peer is rejected at the Hello instead of
+10. `MESH_VERSION` is 6; a peer with another wire version is rejected at the Hello instead of
     repeatedly failing on unknown network messages.
 
 ## Known limits
@@ -130,4 +130,3 @@ topology value.
   NAT-traversal or endpoint-exchange protocol.
 - The topology editor chooses automatic positions; card coordinates are a
   local view and intentionally not synced.
-

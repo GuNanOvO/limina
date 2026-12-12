@@ -1,7 +1,5 @@
 # Platform status and capability boundary
 
-Status date: 2026-12-12.
-
 This document is the public support statement. A feature marked **implemented**
 has code and automated tests; it is not a hardware-verification claim. A
 feature marked **unverified** must not be presented as working on that desktop
@@ -19,7 +17,7 @@ or machine.
 | UAC / secure desktop | not applicable | not applicable | not applicable | **unsupported** | not applicable |
 | Multi-monitor / per-output topology | implemented in layout/bridge; hardware unverified | implemented in layout/bridge; hardware unverified | implemented in X11 bridge/layout; hardware unverified | display geometry code exists; hardware unverified | unsupported |
 | SSH / no-keyboard CLI configuration | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI named-pipe path implemented; Windows host/CI unverified | not applicable |
-| Signed production package | Linux packaging separate | Linux packaging separate | Linux packaging separate | build/CI path exists; no production Authenticode certificate or Windows run | no |
+| Signed production package | Linux packaging separate | Linux packaging separate | Linux packaging separate | unsigned development package only; no signed release or Windows run | no |
 
 “Linux only” lock-screen support means the daemon can use logind lock state and
 an explicitly enabled, source-bound 60-second grace after unlock. It does not
@@ -41,7 +39,8 @@ hardware verification pending.
 
 ## Linux / GNOME Wayland
 
-Status: implemented bridge/extension path; **hardware unverified**.
+Status: implemented bridge/extension path; physical hardware verification
+pending.
 
 - The GNOME backend and Shell extension are present under
   `crates/limina-bridge` and `assets/gnome-shell`.
@@ -53,7 +52,7 @@ Status: implemented bridge/extension path; **hardware unverified**.
 
 ## Linux / X11
 
-Status: implemented XRandR/XCB bridge; **hardware unverified**.
+Status: implemented XRandR/XCB bridge; physical hardware verification pending.
 
 - XRandR monitor geometry is used for per-output edges and internal-seam
   suppression.
@@ -77,10 +76,10 @@ unverified**.
 - **Explicitly unsupported:** UAC elevation prompts, the secure desktop,
   lock-screen input, remote unlock, and any promise that other same-user
   programs cannot read or inject input.
-- Windows real hardware, clean install/uninstall/upgrade, ordinary-user
+- Windows physical hardware, clean install/uninstall/upgrade, ordinary-user
   behavior, UIPI outcomes, and simultaneous console/RDP operation remain
-  unverified. The CI workflow and unsigned development package exist; hardware
-  verification remains pending.
+  unverified. The CI workflow and unsigned development package exist; no
+  signed release or Windows hardware run has been completed.
 
 ## macOS
 
@@ -96,4 +95,3 @@ Platform-neutral: `limina-proto`, `limina-mesh`, `limina-pair`, `limina-tls`,
 
 Platform adapters own: edge/cursor observation, display topology, local
 lock/session state, input capture/injection, and first-run permission UX.
-
