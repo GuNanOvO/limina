@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 
 /// Helper wire-protocol version. A daemon refuses a helper with a different
 /// value rather than interpreting an incompatible request stream.
-pub const PROTOCOL_VERSION: &str = "1";
+pub const PROTOCOL_VERSION: &str = "2";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn wire_version() -> String {
@@ -61,6 +61,9 @@ pub enum WireMessage {
         event: InputEvent,
     },
     MonitorLost,
+    /// The local activity monitor is live again after a device hotplug or an
+    /// internal restart. Distinguishes recovery from stale queued activity.
+    MonitorReady,
     /// A deferred grab finished. Sent without a request so a slow capture
     /// prewarm can never hold up release or warp commands.
     Captured {
@@ -83,6 +86,7 @@ pub struct HelperClient {
     activity: Option<mpsc::Receiver<bool>>,
     local_keys: Option<mpsc::Receiver<InputEvent>>,
     lost: Option<mpsc::Receiver<()>>,
+    ready: Option<mpsc::Receiver<()>>,
     captures: Option<mpsc::Receiver<CaptureUpdate>>,
     reader: JoinHandle<()>,
 }
@@ -119,6 +123,7 @@ impl HelperClient {
         let (activity_tx, activity) = mpsc::channel::<bool>(16);
         let (key_tx, local_keys) = mpsc::channel::<InputEvent>(128);
         let (lost_tx, lost) = mpsc::channel(4);
+        let (ready_tx, ready) = mpsc::channel(4);
         let (capture_tx, captures) = mpsc::channel(4);
         let reader = tokio::spawn(async move {
             let mut line = String::new();
@@ -155,6 +160,9 @@ impl HelperClient {
                         Ok(WireMessage::MonitorLost) => {
                             let _ = lost_tx.try_send(());
                         }
+                        Ok(WireMessage::MonitorReady) => {
+                            let _ = ready_tx.try_send(());
+                        }
                         Ok(WireMessage::Captured { ok, message }) => {
                             let _ = capture_tx.try_send(CaptureUpdate { ok, message });
                         }
@@ -177,6 +185,7 @@ impl HelperClient {
             activity: Some(activity),
             local_keys: Some(local_keys),
             lost: Some(lost),
+            ready: Some(ready),
             captures: Some(captures),
             reader,
         })
@@ -222,6 +231,10 @@ impl HelperClient {
 
     pub fn take_monitor_lost(&mut self) -> Option<mpsc::Receiver<()>> {
         self.lost.take()
+    }
+
+    pub fn take_monitor_ready(&mut self) -> Option<mpsc::Receiver<()>> {
+        self.ready.take()
     }
 
     pub async fn ping(&mut self) -> io::Result<()> {
@@ -280,6 +293,7 @@ impl HelperClient {
                 | Ok(Some(WireMessage::LocalActivity { .. }))
                 | Ok(Some(WireMessage::LocalKey { .. }))
                 | Ok(Some(WireMessage::MonitorLost))
+                | Ok(Some(WireMessage::MonitorReady))
                 | Ok(Some(WireMessage::Captured { .. })) => continue,
                 Ok(None) => return Err(io::Error::other("helper closed the connection")),
                 Err(_) => {
@@ -308,6 +322,14 @@ mod protocol_version_tests {
         let version = wire_version();
         assert!(version.contains(&format!("protocol={PROTOCOL_VERSION}")));
         assert!(version.contains(&format!("package={PACKAGE_VERSION}")));
+    }
+
+    #[test]
+    fn monitor_ready_is_an_explicit_wire_event() {
+        let line = serde_json::to_string(&super::WireMessage::MonitorReady).unwrap();
+        assert_eq!(line, r#"{"type":"monitor_ready"}"#);
+        let decoded: super::WireMessage = serde_json::from_str(&line).unwrap();
+        assert!(matches!(decoded, super::WireMessage::MonitorReady));
     }
 }
 

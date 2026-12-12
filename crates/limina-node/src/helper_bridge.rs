@@ -170,14 +170,28 @@ pub(crate) async fn helper_loop(
         let mut capture_updates = helper.take_capture_updates();
         let mut local_activity = helper.take_local_activity();
         let mut local_keys = helper.take_local_keys();
+        let mut monitor_lost = helper.take_monitor_lost();
+        let mut monitor_ready = helper.take_monitor_ready();
         if let Err(err) = helper.warmup().await {
             tracing::warn!(%err, "helper warmup failed; retrying");
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }
-        if let Err(err) = helper.monitor_local().await {
-            tracing::warn!(%err, "local activity monitor failed; continuing without preemption");
-        }
+        // Local-monitor health for this helper connection. The first activity
+        // frame after a hotplug proves the helper's monitor recovered without
+        // the daemon polling discover().
+        let mut monitor_available = match helper.monitor_local().await {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(%err, "local activity monitor failed; continuing without preemption");
+                false
+            }
+        };
+        let _ = node_events
+            .send(Event::LocalMonitor {
+                available: monitor_available,
+            })
+            .await;
         // Capture is opt-in: at boot/login the daemon and helper may be
         // running before any GUI exists. A reconnect must, however, restore a
         // capture the user already requested.
@@ -544,6 +558,12 @@ pub(crate) async fn helper_loop(
                         local_activity = None;
                         continue;
                     };
+                    if !monitor_available {
+                        // Activity can have been queued before a MonitorLost;
+                        // only an explicit MonitorReady may re-enable remote
+                        // edge attribution. Drop the stale frame.
+                        continue;
+                    }
                     let _ = node_events.send(Event::LocalActivity { key }).await;
                 }
                 key = async {
@@ -557,6 +577,40 @@ pub(crate) async fn helper_loop(
                         continue;
                     };
                     let _ = node_events.send(Event::LocalKey { event }).await;
+                }
+                lost = async {
+                    match monitor_lost.as_mut() {
+                        Some(lost) => lost.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if lost.is_none() {
+                        monitor_lost = None;
+                        continue;
+                    }
+                    if monitor_available {
+                        monitor_available = false;
+                        let _ = node_events
+                            .send(Event::LocalMonitor { available: false })
+                            .await;
+                    }
+                }
+                ready = async {
+                    match monitor_ready.as_mut() {
+                        Some(ready) => ready.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if ready.is_none() {
+                        monitor_ready = None;
+                        continue;
+                    }
+                    if !monitor_available {
+                        monitor_available = true;
+                        let _ = node_events
+                            .send(Event::LocalMonitor { available: true })
+                            .await;
+                    }
                 }
                 update = async {
                     match capture_updates.as_mut() {
@@ -647,6 +701,13 @@ pub(crate) async fn helper_loop(
             }
         }
         tracing::warn!("helper connection lost; reconnecting");
+        // A reconnect has to re-establish the monitor before remote edge
+        // attribution becomes trustworthy again.
+        if monitor_available {
+            let _ = node_events
+                .send(Event::LocalMonitor { available: false })
+                .await;
+        }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }

@@ -20,7 +20,7 @@ const INTERFACE_NAME = 'org.limina.GnomeShell.Bridge';
 
 // Re-arm a barrier even if Mutter fails to deliver its "left" signal (for
 // example when a barrier is torn down while the pointer is held on it).
-const LATCH_TIMEOUT_MS = 500;
+const LATCH_TIMEOUT_MS = 1500;
 
 const INTERFACE_XML = `
 <node>

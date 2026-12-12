@@ -1,4 +1,8 @@
+use std::time::Duration;
+
+use limina_ipc::{Reply, ReplyCode};
 use limina_proto::{InputEvent, PeerId, Side};
+use tokio::sync::oneshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkPresence {
@@ -247,6 +251,245 @@ impl InboundLease {
     }
 }
 
+/// How long injected pointer motion attributes a following edge crossing to
+/// the remote source. Local pointer activity after the injection overrides
+/// the attribution.
+pub const REMOTE_EDGE_WINDOW: Duration = Duration::from_millis(250);
+
+/// How long local pointer activity keeps a crossing local. The local monitor
+/// has to be quiet for this long before an edge report is trusted as remote;
+/// a single local frame racing the injected motion must win.
+pub const LOCAL_EDGE_QUIET: Duration = Duration::from_millis(300);
+
+/// How long a target waits before acting on a remotely attributed edge. The
+/// hold lets a local `LocalActivity` produced by the same physical motion
+/// arrive first, so the attribution is re-read instead of trusting a stale
+/// injection timestamp.
+pub const EDGE_ATTRIBUTION_HOLD: Duration = Duration::from_millis(40);
+
+/// True when the most recent pointer activity that reached this node was
+/// remote injection, not a local device. `since_remote`/`since_local` are
+/// elapsed times, so their ordering is the reverse of the event ordering.
+/// A local pointer event inside `LOCAL_EDGE_QUIET` always wins.
+pub fn remote_pointer_attributed(since_remote: Duration, since_local: Option<Duration>) -> bool {
+    since_remote <= REMOTE_EDGE_WINDOW
+        && since_local.is_none_or(|local| local >= LOCAL_EDGE_QUIET && since_remote <= local)
+}
+
+/// The source remembers the last handoff it committed or aborted. A retried
+/// request with the same `(from, epoch, handoff_id)` is answered with a reject
+/// instead of claiming a candidate again.
+pub fn handoff_already_resolved(
+    resolved: Option<(PeerId, u64, u64)>,
+    from: PeerId,
+    epoch: u64,
+    handoff_id: u64,
+) -> bool {
+    resolved.is_some_and(|(resolved_from, resolved_epoch, resolved_id)| {
+        resolved_from == from && resolved_epoch == epoch && resolved_id == handoff_id
+    })
+}
+
+/// True when `peer`/`epoch` is the in-flight handoff candidate. A candidate
+/// that rejects input or releases its provisional claim must abort the
+/// handoff immediately instead of waiting for an ack that is now invalid.
+pub fn handoff_candidate_matches(pending: Option<(PeerId, u64)>, peer: PeerId, epoch: u64) -> bool {
+    pending.is_some_and(|(next, next_epoch)| next == peer && next_epoch == epoch)
+}
+
+/// Candidate correlation for `InputRejected`, whose epoch is the 32-bit wire
+/// value. Lease epochs are 64-bit, so both ends must compare the truncated
+/// value exactly as `lease_epoch_matches_wire` does.
+pub fn handoff_candidate_matches_wire(
+    pending: Option<(PeerId, u64)>,
+    peer: PeerId,
+    epoch: u32,
+) -> bool {
+    pending.is_some_and(|(next, next_epoch)| {
+        next == peer && lease_epoch_matches_wire(next_epoch, epoch)
+    })
+}
+
+/// Input events that represent pointer motion: `EV_REL` and `EV_ABS`.
+pub fn is_pointer_motion(event: &InputEvent) -> bool {
+    matches!(event.kind, 2 | 3)
+}
+
+/// A target asks its source to move the session to an adjacent node. The
+/// target keeps this record until the source correlates a resolution with the
+/// exact request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetHandoff {
+    pub next: PeerId,
+    pub epoch: u64,
+    pub handoff_id: u64,
+    pub deadline_ms: u64,
+}
+
+impl TargetHandoff {
+    pub fn is_expired(self, now_ms: u64) -> bool {
+        now_ms >= self.deadline_ms
+    }
+
+    /// A `LeaseHandoffReject` clears the request only when every correlator
+    /// matches: the authenticated owner, this node as `from`, the candidate,
+    /// the inbound epoch, and the target-generated id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matches_reject(
+        self,
+        transport_peer: PeerId,
+        owner: PeerId,
+        local: PeerId,
+        from: PeerId,
+        to: PeerId,
+        epoch: u64,
+        handoff_id: u64,
+    ) -> bool {
+        owner == transport_peer
+            && from == local
+            && self.next == to
+            && self.epoch == epoch
+            && self.handoff_id == handoff_id
+    }
+}
+
+/// Target-side bookkeeping for a pending `LeaseHandoff` plus the bridge reply
+/// it is holding. KWin disarms its edge gate as soon as the D-Bus call returns
+/// accepted, so the reply must stay outstanding until the source commits the
+/// retarget (release) or rejects it. Every clearing path answers the held
+/// reply: there is no silent-drop route.
+#[derive(Default)]
+pub struct TargetHandoffSlot {
+    pending: Option<(TargetHandoff, oneshot::Sender<Reply>)>,
+}
+
+impl TargetHandoffSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pending(&self) -> Option<TargetHandoff> {
+        self.pending.as_ref().map(|(handoff, _)| *handoff)
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Hold `reply` for `handoff`, to be answered when the source resolves the
+    /// request. If another request is already outstanding, the new reply is
+    /// handed back to the caller, which answers it non-ok so the bridge stays
+    /// retryable while the first request finishes.
+    #[allow(clippy::result_large_err)]
+    pub fn begin(
+        &mut self,
+        handoff: TargetHandoff,
+        reply: oneshot::Sender<Reply>,
+    ) -> Result<(), oneshot::Sender<Reply>> {
+        if self.pending.is_some() {
+            return Err(reply);
+        }
+        self.pending = Some((handoff, reply));
+        Ok(())
+    }
+
+    /// The source committed the retarget and released this node. Accepting the
+    /// held reply disarms the edge gate because the pointer has moved on.
+    pub fn resolve_accepted(&mut self) -> bool {
+        let Some((_, reply)) = self.pending.take() else {
+            return false;
+        };
+        let _ = reply.send(Reply::ok("focus moved", None));
+        true
+    }
+
+    /// The handoff failed, timed out, or was superseded. Releasing the held
+    /// reply non-ok keeps the bridge armed so the user can retry from the edge.
+    pub fn reject(&mut self, reason: &str) -> bool {
+        let Some((_, reply)) = self.pending.take() else {
+            return false;
+        };
+        let _ = reply.send(Reply::coded(
+            ReplyCode::EntryEdgeSuppressed,
+            format!("handoff failed: {reason}; edge stays armed"),
+        ));
+        true
+    }
+}
+
+/// Why a `LeaseHandoff` request was refused. The variant name is sent back in
+/// `LeaseHandoffReject.reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffRejectReason {
+    WrongOwner,
+    SelfTarget,
+    NoSession,
+    NotCurrentTarget,
+    StaleEpoch,
+    NextUnreachable,
+}
+
+/// Validate a target's request to retarget the local session. The transport
+/// peer is checked by the caller; everything else that can be decided without
+/// mutable state lives here.
+pub fn validate_handoff_request(
+    local: PeerId,
+    owner: PeerId,
+    from: PeerId,
+    to: PeerId,
+    epoch: u64,
+    next_connected: bool,
+    outbound: Option<OutboundLease>,
+) -> Result<(), HandoffRejectReason> {
+    if owner != local {
+        return Err(HandoffRejectReason::WrongOwner);
+    }
+    if to == local || to == from {
+        return Err(HandoffRejectReason::SelfTarget);
+    }
+    let Some(outbound) = outbound.filter(|lease| lease.state == OutboundState::Active) else {
+        return Err(HandoffRejectReason::NoSession);
+    };
+    if outbound.target != from {
+        return Err(HandoffRejectReason::NotCurrentTarget);
+    }
+    if outbound.epoch != epoch {
+        return Err(HandoffRejectReason::StaleEpoch);
+    }
+    if !next_connected {
+        return Err(HandoffRejectReason::NextUnreachable);
+    }
+    Ok(())
+}
+
+/// Bound on physical input buffered while a handoff waits for its ack.
+pub const HANDOFF_BUFFER_LIMIT: usize = 2048;
+
+/// Append one complete input frame to the source's handoff buffer. Pointer
+/// frames are the first thing dropped when the buffer fills; held keys and
+/// their order survive so a slow handoff never leaves a key stuck down.
+pub fn push_handoff_events(buffer: &mut Vec<InputEvent>, frame: Vec<InputEvent>) {
+    buffer.extend(frame);
+    if buffer.len() <= HANDOFF_BUFFER_LIMIT {
+        return;
+    }
+    let excess = buffer.len() - HANDOFF_BUFFER_LIMIT;
+    let mut kept = Vec::with_capacity(HANDOFF_BUFFER_LIMIT);
+    let mut dropped = 0;
+    for event in buffer.drain(..) {
+        if dropped < excess && matches!(event.kind, 0 | 2) {
+            dropped += 1;
+            continue;
+        }
+        kept.push(event);
+    }
+    if kept.len() > HANDOFF_BUFFER_LIMIT {
+        let overflow = kept.len() - HANDOFF_BUFFER_LIMIT;
+        kept.drain(..overflow);
+    }
+    *buffer = kept;
+}
+
 /// `Input` and `InputRejected` carry a 32-bit epoch even though lease epochs
 /// are 64-bit. Both ends must compare the same truncated value; otherwise a
 /// real epoch over `u32::MAX` can never acknowledge a rejection.
@@ -266,6 +509,34 @@ pub fn is_return_edge(
 ) -> bool {
     entry_edge == Some(side)
         && inbound.is_some_and(|lease| lease.source == target && !lease.is_expired(now_ms))
+}
+
+/// What an edge crossing means on a node that currently has an inbound
+/// session. The entry edge is suppressed only before it is armed; once armed
+/// it is a normal crossing, so it can hand off to a neighbour that is not the
+/// source (for example D's entry edge back toward C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeDecision {
+    Suppressed,
+    ReturnToSource,
+    RequestHandoff,
+}
+
+pub fn target_edge_decision(
+    entry_edge: Option<Side>,
+    entry_armed: bool,
+    side: Side,
+    source: PeerId,
+    target: PeerId,
+) -> EdgeDecision {
+    if entry_edge == Some(side) && !entry_armed {
+        return EdgeDecision::Suppressed;
+    }
+    if target == source {
+        EdgeDecision::ReturnToSource
+    } else {
+        EdgeDecision::RequestHandoff
+    }
 }
 
 /// A target accepted a claim. `cancelled_outbound` is set when deterministic
@@ -324,7 +595,8 @@ impl LeaseBook {
 
     /// Start a new claim. Only one outbound lease may exist per node; a stale
     /// expired one is replaced. The new lease stays provisional until the
-    /// target acknowledges it.
+    /// target acknowledges it. A node that is currently a target never opens
+    /// its own outbound chain.
     pub fn begin_outbound(
         &mut self,
         target: PeerId,
@@ -332,6 +604,12 @@ impl LeaseBook {
         now_ms: u64,
         ttl_ms: u64,
     ) -> Result<OutboundLease, RejectReason> {
+        if let Some(current) = self.inbound {
+            if !current.is_expired(now_ms) {
+                return Err(RejectReason::LeaseBusy);
+            }
+            self.inbound = None;
+        }
         if let Some(current) = self.outbound {
             if !current.is_expired(now_ms) {
                 return Err(RejectReason::LeaseBusy);
@@ -346,6 +624,37 @@ impl LeaseBook {
         };
         self.outbound = Some(lease);
         Ok(lease)
+    }
+
+    /// Atomically move the session to the acknowledged handoff candidate. The
+    /// previous lease stays authoritative (and receives no input) until this
+    /// call. Returns the new active lease and the replaced one so the caller
+    /// can release the old target.
+    pub fn replace_outbound(
+        &mut self,
+        target: PeerId,
+        epoch: u64,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<(OutboundLease, OutboundLease), RejectReason> {
+        let Some(previous) = self.outbound else {
+            return Err(RejectReason::NoLease);
+        };
+        if previous.is_expired(now_ms) {
+            self.outbound = None;
+            return Err(RejectReason::LeaseExpired);
+        }
+        if target == previous.target {
+            return Err(RejectReason::NotTarget);
+        }
+        let lease = OutboundLease {
+            target,
+            epoch,
+            state: OutboundState::Active,
+            expires_at_ms: now_ms.saturating_add(ttl_ms),
+        };
+        self.outbound = Some(lease);
+        Ok((lease, previous))
     }
 
     /// Promote the matching provisional claim after a `LeaseAck`.
@@ -439,6 +748,10 @@ impl LeaseBook {
                 }
                 self.outbound = None;
                 cancelled_outbound = Some(outbound);
+            } else {
+                // Role exclusivity: a node that is operating a target may not
+                // become another session's target at the same time.
+                return Err(RejectReason::LeaseBusy);
             }
         }
         let inbound = InboundLease {
@@ -682,7 +995,9 @@ pub fn edge_allowed(
         InputOrigin::LocalInjectedReturn => Ok(()),
         InputOrigin::LocalPhysical if capture == CaptureIntent::On => Ok(()),
         InputOrigin::LocalPhysical => Err(RejectReason::CaptureOff),
-        InputOrigin::RemoteRelay => Err(RejectReason::NotTarget),
+        // A target relays injected pointer motion to its source regardless of
+        // its own capture intent; capture off only stops local physical input.
+        InputOrigin::RemoteRelay => Ok(()),
     }
 }
 
@@ -1140,7 +1455,15 @@ mod tests {
                 CaptureIntent::On,
                 InputOrigin::RemoteRelay
             ),
-            Err(RejectReason::NotTarget)
+            Ok(())
+        );
+        assert_eq!(
+            edge_allowed(
+                NetworkPresence::Active,
+                CaptureIntent::Off,
+                InputOrigin::RemoteRelay
+            ),
+            Ok(())
         );
     }
 
@@ -1234,13 +1557,332 @@ mod tests {
     }
 
     #[test]
-    fn non_reciprocal_outbound_and_inbound_may_coexist() {
+    fn role_exclusivity_refuses_a_second_role() {
+        // A node operating a target may not also become another session's
+        // target: there is no multi-hop chain.
         let mut book = LeaseBook::new();
         book.begin_outbound(C, 3, 0, 100).expect("outbound");
-        let accepted = book.accept_claim(B, A, 4, 10, 100).expect("claim");
-        assert!(accepted.cancelled_outbound.is_none());
+        assert_eq!(
+            book.accept_claim(B, A, 4, 10, 100),
+            Err(RejectReason::LeaseBusy)
+        );
         assert_eq!(book.outbound().map(|lease| lease.target), Some(C));
-        assert_eq!(book.inbound().map(|lease| lease.source), Some(A));
+        assert!(book.inbound().is_none());
+
+        // A node already acting as a target may not open its own outbound.
+        let mut book = LeaseBook::new();
+        book.accept_claim(B, A, 4, 0, 100).expect("claim");
+        assert_eq!(
+            book.begin_outbound(C, 5, 10, 100),
+            Err(RejectReason::LeaseBusy)
+        );
+        assert!(book.outbound().is_none());
+    }
+
+    #[test]
+    fn entry_edge_hands_off_to_a_neighbour_after_arming() {
+        // D entered from C (its left edge) and is controlled by A. Crossing the
+        // entry edge back toward C must ask A to retarget to C; it must not be
+        // suppressed just because C is not the session source.
+        assert_eq!(
+            target_edge_decision(Some(Side::Left), true, Side::Left, A, C),
+            EdgeDecision::RequestHandoff
+        );
+        // Before arming the same crossing is suppressed: the warp must not
+        // bounce the lease back on the first compositor report.
+        assert_eq!(
+            target_edge_decision(Some(Side::Left), false, Side::Left, A, C),
+            EdgeDecision::Suppressed
+        );
+        // An armed entry edge toward the source is the direct return.
+        assert_eq!(
+            target_edge_decision(Some(Side::Left), true, Side::Left, A, A),
+            EdgeDecision::ReturnToSource
+        );
+        assert_eq!(
+            target_edge_decision(Some(Side::Left), false, Side::Left, A, A),
+            EdgeDecision::Suppressed
+        );
+        // A different edge is a normal crossing even before arming.
+        assert_eq!(
+            target_edge_decision(Some(Side::Left), false, Side::Right, A, C),
+            EdgeDecision::RequestHandoff
+        );
+        assert_eq!(
+            target_edge_decision(Some(Side::Left), false, Side::Right, A, A),
+            EdgeDecision::ReturnToSource
+        );
+        assert_eq!(
+            target_edge_decision(None, false, Side::Top, A, C),
+            EdgeDecision::RequestHandoff
+        );
+    }
+
+    #[test]
+    fn replace_outbound_swaps_the_target_and_returns_the_previous_lease() {
+        let mut book = LeaseBook::new();
+        book.begin_outbound(B, 7, 100, 100).expect("claim");
+        let first = book.activate_outbound(B, 7, 110, 100).expect("ack");
+        assert_eq!(first.target, B);
+
+        let (current, previous) = book.replace_outbound(C, 9, 120, 100).expect("replace");
+        assert_eq!(current.target, C);
+        assert_eq!(current.epoch, 9);
+        assert_eq!(current.state, OutboundState::Active);
+        assert_eq!(current.expires_at_ms, 220);
+        assert_eq!(previous, first);
+        assert_eq!(book.outbound(), Some(current));
+
+        // The old target no longer owns the outbound slot.
+        assert!(book.clear_outbound_if(B, 7).is_none());
+        assert!(book.clear_outbound_if(C, 9).is_some());
+    }
+
+    #[test]
+    fn replace_outbound_requires_an_unexpired_session_and_a_new_target() {
+        let mut book = LeaseBook::new();
+        assert_eq!(
+            book.replace_outbound(B, 2, 10, 100),
+            Err(RejectReason::NoLease)
+        );
+
+        book.begin_outbound(B, 7, 100, 50).expect("claim");
+        book.activate_outbound(B, 7, 100, 50).expect("ack");
+        assert_eq!(
+            book.replace_outbound(B, 8, 120, 50),
+            Err(RejectReason::NotTarget)
+        );
+        assert_eq!(
+            book.replace_outbound(C, 8, 150, 50),
+            Err(RejectReason::LeaseExpired)
+        );
+        assert!(book.outbound().is_none());
+    }
+
+    #[test]
+    fn handoff_request_validation_checks_the_live_session() {
+        let mut book = LeaseBook::new();
+        book.begin_outbound(B, 7, 100, 100).expect("claim");
+        let active = book.activate_outbound(B, 7, 100, 100).expect("ack");
+
+        assert_eq!(
+            validate_handoff_request(B, B, B, C, 7, true, Some(active)),
+            Ok(())
+        );
+        assert_eq!(
+            validate_handoff_request(B, A, B, C, 7, true, Some(active)),
+            Err(HandoffRejectReason::WrongOwner)
+        );
+        assert_eq!(
+            validate_handoff_request(B, B, B, B, 7, true, Some(active)),
+            Err(HandoffRejectReason::SelfTarget)
+        );
+        assert_eq!(
+            validate_handoff_request(B, B, B, C, 7, true, None),
+            Err(HandoffRejectReason::NoSession)
+        );
+        assert_eq!(
+            validate_handoff_request(
+                B,
+                B,
+                B,
+                C,
+                7,
+                true,
+                Some(OutboundLease {
+                    state: OutboundState::Provisional,
+                    ..active
+                })
+            ),
+            Err(HandoffRejectReason::NoSession)
+        );
+        assert_eq!(
+            validate_handoff_request(B, B, C, B, 7, true, Some(active)),
+            Err(HandoffRejectReason::SelfTarget)
+        );
+        assert_eq!(
+            validate_handoff_request(B, B, A, C, 7, true, Some(active)),
+            Err(HandoffRejectReason::NotCurrentTarget)
+        );
+        assert_eq!(
+            validate_handoff_request(B, B, B, C, 6, true, Some(active)),
+            Err(HandoffRejectReason::StaleEpoch)
+        );
+        assert_eq!(
+            validate_handoff_request(B, B, B, C, 7, false, Some(active)),
+            Err(HandoffRejectReason::NextUnreachable)
+        );
+    }
+
+    #[test]
+    fn handoff_reject_needs_the_authenticated_owner_and_full_correlators() {
+        let pending = TargetHandoff {
+            next: C,
+            epoch: 11,
+            handoff_id: 42,
+            deadline_ms: 1_000,
+        };
+        assert!(pending.matches_reject(A, A, B, B, C, 11, 42));
+        // Spoofed transport peer, wrong owner, wrong from/to/epoch/id all fail.
+        assert!(!pending.matches_reject(C, A, B, B, C, 11, 42));
+        assert!(!pending.matches_reject(A, C, B, B, C, 11, 42));
+        assert!(!pending.matches_reject(A, A, B, C, C, 11, 42));
+        assert!(!pending.matches_reject(A, A, B, B, A, 11, 42));
+        assert!(!pending.matches_reject(A, A, B, B, C, 10, 42));
+        assert!(!pending.matches_reject(A, A, B, B, C, 11, 41));
+        assert!(!pending.is_expired(999));
+        assert!(pending.is_expired(1_000));
+    }
+
+    #[test]
+    fn remote_attribution_needs_a_recent_injection_after_local_activity() {
+        let window = REMOTE_EDGE_WINDOW;
+        let just_now = Duration::from_millis(10);
+        assert!(remote_pointer_attributed(just_now, None));
+        assert!(remote_pointer_attributed(window, None));
+        assert!(!remote_pointer_attributed(
+            window + Duration::from_millis(1),
+            None
+        ));
+        // A local pointer event newer than the injection overrides it.
+        assert!(!remote_pointer_attributed(
+            Duration::from_millis(80),
+            Some(Duration::from_millis(20))
+        ));
+        // A local event inside LOCAL_EDGE_QUIET also overrides an older
+        // injection; the monitor must be quiet before remote attribution.
+        assert!(!remote_pointer_attributed(
+            Duration::from_millis(20),
+            Some(Duration::from_millis(80))
+        ));
+        assert!(!remote_pointer_attributed(
+            Duration::from_millis(20),
+            Some(LOCAL_EDGE_QUIET - Duration::from_millis(1))
+        ));
+        assert!(remote_pointer_attributed(
+            Duration::from_millis(20),
+            Some(LOCAL_EDGE_QUIET)
+        ));
+        // Newer injection after a stale local event wins.
+        assert!(remote_pointer_attributed(
+            Duration::from_millis(10),
+            Some(Duration::from_millis(2_000))
+        ));
+        // The injection itself still has to sit inside the remote window.
+        assert!(!remote_pointer_attributed(
+            window + Duration::from_millis(1),
+            Some(Duration::from_millis(2_000))
+        ));
+    }
+
+    #[test]
+    fn resolved_handoff_ids_suppress_a_replayed_request() {
+        let resolved = Some((B, 11, 42));
+        assert!(handoff_already_resolved(resolved, B, 11, 42));
+        assert!(!handoff_already_resolved(resolved, C, 11, 42));
+        assert!(!handoff_already_resolved(resolved, B, 10, 42));
+        assert!(!handoff_already_resolved(resolved, B, 11, 41));
+        assert!(!handoff_already_resolved(None, B, 11, 42));
+    }
+
+    #[test]
+    fn handoff_candidate_matching_uses_the_claimed_epoch() {
+        let pending = Some((C, 12));
+        assert!(handoff_candidate_matches(pending, C, 12));
+        assert!(!handoff_candidate_matches(pending, C, 11));
+        assert!(!handoff_candidate_matches(pending, B, 12));
+        assert!(!handoff_candidate_matches(None, C, 12));
+
+        // Rejections carry the truncated epoch; a full 64-bit epoch must
+        // still correlate through the same value the target received.
+        let wide = Some((C, u64::from(u32::MAX) + 7));
+        assert!(handoff_candidate_matches_wire(wide, C, 6));
+        assert!(!handoff_candidate_matches_wire(wide, C, 7));
+        assert!(!handoff_candidate_matches_wire(wide, B, 6));
+        assert!(!handoff_candidate_matches_wire(None, C, 6));
+    }
+
+    #[test]
+    fn deferred_edge_reply_is_held_until_the_source_resolves_it() {
+        let pending = TargetHandoff {
+            next: C,
+            epoch: 11,
+            handoff_id: 42,
+            deadline_ms: 1_000,
+        };
+
+        // Accepted: the held reply is only sent when the source releases the
+        // old target, so KWin cannot disarm before the commit.
+        let mut slot = TargetHandoffSlot::new();
+        let (reply, mut resolved) = tokio::sync::oneshot::channel();
+        assert!(slot.begin(pending, reply).is_ok());
+        assert_eq!(slot.pending(), Some(pending));
+        assert!(resolved.try_recv().is_err());
+        assert!(slot.resolve_accepted());
+        let reply = resolved.try_recv().expect("accepted reply");
+        assert!(reply.ok);
+        assert_eq!(reply.message, "focus moved");
+        assert!(!slot.is_pending());
+
+        // Failed: the bridge receives a non-ok coded reply and stays armed.
+        let mut slot = TargetHandoffSlot::new();
+        let (reply, mut failed) = tokio::sync::oneshot::channel();
+        assert!(slot.begin(pending, reply).is_ok());
+        assert!(slot.reject("candidate rejected"));
+        let reply = failed.try_recv().expect("rejected reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ReplyCode::EntryEdgeSuppressed));
+        assert!(reply.message.contains("edge stays armed"));
+        assert!(!slot.is_pending());
+
+        // A second request cannot displace the held reply; it is returned so
+        // the caller can answer it non-ok without leaking the first one.
+        let mut slot = TargetHandoffSlot::new();
+        let (first, mut first_rx) = tokio::sync::oneshot::channel::<Reply>();
+        assert!(slot.begin(pending, first).is_ok());
+        let (second, _second_rx) = tokio::sync::oneshot::channel::<Reply>();
+        assert!(slot.begin(pending, second).is_err());
+        assert!(first_rx.try_recv().is_err());
+        assert!(slot.reject("superseded"));
+        assert!(!first_rx.try_recv().expect("first reply").ok);
+    }
+
+    #[test]
+    fn handoff_buffer_drops_old_pointer_frames_and_keeps_keys() {
+        let key = |code| InputEvent {
+            kind: 1,
+            code,
+            value: 1,
+        };
+        let motion = |code| InputEvent {
+            kind: 2,
+            code,
+            value: 3,
+        };
+        let syn = InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        };
+        let mut buffer = Vec::new();
+        push_handoff_events(
+            &mut buffer,
+            vec![key(30), motion(0), syn, key(31), motion(1), syn],
+        );
+        assert_eq!(buffer.len(), 6);
+
+        // Fill past the cap with pointer frames; the held keys survive.
+        let mut buffer = Vec::new();
+        push_handoff_events(&mut buffer, vec![key(30), motion(0), syn]);
+        let mut flood = Vec::with_capacity(HANDOFF_BUFFER_LIMIT);
+        for _ in 0..HANDOFF_BUFFER_LIMIT {
+            flood.push(motion(0));
+        }
+        flood.push(syn);
+        push_handoff_events(&mut buffer, flood);
+        assert_eq!(buffer.len(), HANDOFF_BUFFER_LIMIT);
+        assert_eq!(buffer[0], key(30));
+        assert!(buffer.iter().any(|event| event.kind == 1));
     }
 
     #[test]

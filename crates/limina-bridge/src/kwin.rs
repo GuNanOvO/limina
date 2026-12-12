@@ -115,7 +115,7 @@ impl Bridge {
             let Some(stream) = control.as_mut() else {
                 continue;
             };
-            let result = tokio::time::timeout(Duration::from_millis(500), async {
+            let result = tokio::time::timeout(Duration::from_millis(1_500), async {
                 stream.get_mut().write_all(&line).await?;
                 // Drain the one JSON reply. Keeping a persistent connection
                 // without reading would eventually fill the daemon's socket

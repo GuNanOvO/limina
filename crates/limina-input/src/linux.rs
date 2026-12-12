@@ -160,7 +160,10 @@ impl LocalMonitor {
                     let wire = to_wire(&event);
                     let event = match wire.kind {
                         EV_KEY => LocalMonitorEvent::Key(wire),
-                        EV_REL => LocalMonitorEvent::Pointer,
+                        // Absolute pointers (tablets, touchpads) count as
+                        // local pointer activity too; `is_pointer_motion`
+                        // treats EV_ABS the same way for remote injection.
+                        EV_REL | EV_ABS => LocalMonitorEvent::Pointer,
                         _ => continue,
                     };
                     let tx = sender.lock().await.clone();

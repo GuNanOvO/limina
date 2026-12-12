@@ -56,7 +56,7 @@ const TICK: Duration = Duration::from_millis(16);
 const STATUS_POLL: Duration = Duration::from_millis(50);
 const REBUILD_THROTTLE: Duration = Duration::from_millis(100);
 const REPORT_RETRY: Duration = Duration::from_millis(1000);
-const EDGE_REQUEST_TIMEOUT: Duration = Duration::from_millis(200);
+const EDGE_REQUEST_TIMEOUT: Duration = Duration::from_millis(1_500);
 const STATUS_MISS_LIMIT: u8 = 2;
 const NAMESPACE: &str = "limina-edge";
 

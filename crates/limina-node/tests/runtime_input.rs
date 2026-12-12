@@ -226,7 +226,11 @@ fn disconnect_clears_only_leases_touching_that_peer() {
         .expect("outbound claim");
     book.activate_outbound(B, 7, 1_000, TTL_MS)
         .expect("ack activates");
-    accept(&mut book, A, C, 3, 1_000);
+    // Role exclusivity: a node operating a target cannot also be a target.
+    assert_eq!(
+        book.accept_claim(A, C, 3, 1_000, TTL_MS),
+        Err(RejectReason::LeaseBusy)
+    );
 
     let outbound = book.outbound().expect("outbound to B");
     let cleared = book
@@ -234,7 +238,9 @@ fn disconnect_clears_only_leases_touching_that_peer() {
         .expect("B's disconnect clears the outbound");
     assert_eq!(cleared.target, B);
     assert!(book.outbound().is_none());
-    assert_eq!(book.inbound().expect("C survives B's disconnect").source, C);
+
+    accept(&mut book, A, C, 3, 1_100);
+    assert_eq!(book.inbound().expect("C's inbound").source, C);
     assert_eq!(
         book.inbound_allows(B, 7, 1_100),
         Err(RejectReason::SourceMismatch),

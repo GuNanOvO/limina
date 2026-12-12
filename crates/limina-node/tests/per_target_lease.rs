@@ -9,8 +9,8 @@
 
 use limina_node::focus::project_focus;
 use limina_node::input_state::{
-    InboundLease, LeaseBook, OutboundState, claim_entry_edge, entry_motion_arms, is_return_edge,
-    lease_epoch_matches_wire,
+    InboundLease, LeaseBook, OutboundState, RejectReason, claim_entry_edge, entry_motion_arms,
+    is_return_edge, lease_epoch_matches_wire,
 };
 use limina_proto::{InputEvent, PeerId, Side};
 
@@ -80,6 +80,45 @@ fn lease_stays_active_without_entry_motion_then_a_return_releases_once() {
 }
 
 #[test]
+fn handoff_abort_and_candidate_disconnect_keep_the_old_target() {
+    // The runtime keeps a retarget candidate only in `PendingHandoff`, while
+    // the active outbound lease stays on the old target until the candidate
+    // acknowledges. Abort/timeout/disconnect therefore release the candidate
+    // without touching the old lease.
+    let mut source = LeaseBook::new();
+    source
+        .begin_outbound(B, 7, 1_000, TTL_MS)
+        .expect("A claims B");
+    source
+        .activate_outbound(B, 7, 1_000, TTL_MS)
+        .expect("B acknowledges A's claim");
+
+    assert!(
+        source
+            .outbound()
+            .is_some_and(|lease| lease.target == B && lease.epoch == 7)
+    );
+    // A candidate release is a local no-op; the old session is untouched.
+    assert!(source.clear_outbound_if(C, 8).is_none());
+    assert_eq!(
+        source.outbound().map(|lease| (lease.target, lease.epoch)),
+        Some((B, 7))
+    );
+    // A candidate disconnect is the same release path.
+    assert!(source.clear_outbound_if(C, 8).is_none());
+    assert_eq!(
+        source.outbound().map(|lease| (lease.target, lease.epoch)),
+        Some((B, 7))
+    );
+    // Only the old target's own release ends the session.
+    assert_eq!(
+        source.clear_outbound_if(B, 7).map(|lease| lease.target),
+        Some(B)
+    );
+    assert!(source.outbound().is_none());
+}
+
+#[test]
 fn focus_projection_follows_only_an_active_outbound_lease() {
     let mut book = LeaseBook::new();
     let idle = project_focus(A, LOCAL_GENERATION, book.outbound(), book.inbound());
@@ -96,21 +135,33 @@ fn focus_projection_follows_only_an_active_outbound_lease() {
     assert!(inbound_only.outbound.is_none());
     assert_eq!(inbound_only.inbound, Some(C));
 
-    book.begin_outbound(B, 7, 1_000, TTL_MS)
+    // Role exclusivity: the node is a target now, so it cannot also become a
+    // source and open its own outbound link.
+    assert_eq!(
+        book.begin_outbound(B, 7, 1_000, TTL_MS),
+        Err(RejectReason::LeaseBusy)
+    );
+    assert!(book.outbound().is_none());
+
+    // A source has no inbound lease and projects its outbound only once the
+    // claim is acknowledged.
+    let mut source = LeaseBook::new();
+    source
+        .begin_outbound(B, 7, 1_000, TTL_MS)
         .expect("provisional claim");
-    let provisional = project_focus(A, LOCAL_GENERATION, book.outbound(), book.inbound());
+    let provisional = project_focus(A, LOCAL_GENERATION, source.outbound(), source.inbound());
     assert!(provisional.is_local(A));
     assert_eq!(provisional.epoch, LOCAL_GENERATION);
     assert!(provisional.outbound.is_none());
-    assert_eq!(provisional.inbound, Some(C));
 
-    book.activate_outbound(B, 7, 1_100, TTL_MS)
+    source
+        .activate_outbound(B, 7, 1_100, TTL_MS)
         .expect("ack activates");
-    let active = project_focus(A, LOCAL_GENERATION, book.outbound(), book.inbound());
+    let active = project_focus(A, LOCAL_GENERATION, source.outbound(), source.inbound());
     assert_eq!(active.owner, B);
     assert_eq!(active.epoch, 7);
     assert_eq!(active.outbound, Some(B));
-    assert_eq!(active.inbound, Some(C));
+    assert_eq!(active.inbound, None);
 }
 
 #[test]

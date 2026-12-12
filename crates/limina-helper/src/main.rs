@@ -408,6 +408,11 @@ mod unix {
                     state.local_activity = new_monitor.take_activity();
                     state.monitor = Some(new_monitor);
                     reply(out, true, "monitoring local input").await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        out.send(WireMessage::MonitorReady),
+                    )
+                    .await;
                 }
                 Err(err) => {
                     reply(out, false, format!("monitor failed: {err}")).await;
@@ -638,6 +643,15 @@ mod unix {
                     }
                     state.local_activity = new_monitor.take_activity();
                     state.monitor = Some(new_monitor);
+                    if tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        out.send(WireMessage::MonitorReady),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return false;
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(%err, "local monitor refresh failed");

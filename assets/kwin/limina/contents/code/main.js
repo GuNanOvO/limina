@@ -13,6 +13,10 @@ const EDGE_APPROACH = 48;
 const SEAM_TOLERANCE = 4;
 const EDGE_REPEAT_MS = 20;
 const APPROACH_REPEAT_MS = 250;
+// The daemon may hold the Edge reply while it re-checks remote attribution
+// and the source resolves a handoff (claim ack + release). Keep the edge
+// latched longer than that round trip; only a truly lost callback may reset.
+const EDGE_PENDING_MS = 1500;
 
 let lastEdgeAt = 0;
 let lastEdgeSide = "";
@@ -190,7 +194,7 @@ function onCursorChanged() {
         return;
     }
     const now = Date.now();
-    if (edgePending && now - edgePendingAt > 500) {
+    if (edgePending && now - edgePendingAt > EDGE_PENDING_MS) {
         // A lost/never-called D-Bus callback must not latch the edge forever.
         edgePending = false;
     }

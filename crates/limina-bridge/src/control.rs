@@ -17,7 +17,7 @@ use crate::{STATUS_FRAME, encode_frame, parse_reply};
 pub const STATUS_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Timeout for an edge or output-report request.
-pub const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// A long-lived control connection. The connection is dropped after any
 /// failure so the next request reconnects from scratch.
