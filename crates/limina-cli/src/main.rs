@@ -2134,9 +2134,8 @@ async fn discover_peers(
     }
     for peer in peers {
         println!(
-            "{}  {:?}  {}  {}:{}  pair {}:{}",
+            "{}  {}  {}:{}  pair {}:{}",
             hex(&peer.announcement.peer_id.0),
-            peer.announcement.role,
             peer.announcement.name,
             peer.address.ip(),
             peer.announcement.port,
