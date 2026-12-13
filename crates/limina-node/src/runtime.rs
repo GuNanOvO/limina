@@ -6070,3 +6070,546 @@ mod local_settings_tests {
         assert!(apply_settings_patch(LocalSettings::default(), &invalid_scale).is_err());
     }
 }
+
+#[cfg(test)]
+mod runtime_event_tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    struct FakeHelper {
+        handle: HelperHandle,
+        apply: mpsc::Receiver<HelperCommand>,
+        critical: mpsc::UnboundedReceiver<HelperCommand>,
+        warp: mpsc::Receiver<HelperCommand>,
+    }
+
+    fn fake_helper() -> FakeHelper {
+        let (apply, apply_rx) = mpsc::channel(8);
+        let (critical, critical_rx) = mpsc::unbounded_channel();
+        let (warp, warp_rx) = mpsc::channel(4);
+        FakeHelper {
+            handle: HelperHandle {
+                apply,
+                critical,
+                warp,
+            },
+            apply: apply_rx,
+            critical: critical_rx,
+            warp: warp_rx,
+        }
+    }
+
+    struct TestNode {
+        runtime: Runtime,
+        _dir: tempfile::TempDir,
+    }
+
+    /// Minimal production-shaped runtime: real identity, stores, layout, and
+    /// mesh on loopback, with a fake helper command sink. No D-Bus, devices, or
+    /// peer sockets are touched.
+    async fn test_node(helper: Option<HelperHandle>) -> TestNode {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_dir = dir.path().join("config");
+        std::fs::create_dir_all(&config_dir).expect("create config dir");
+        let identity = Arc::new(Identity::load_or_create(&config_dir).expect("identity"));
+        let local = identity.peer_id();
+        let store = Arc::new(Mutex::new(
+            PeerStore::load(dir.path().join("peers.toml")).expect("peer store"),
+        ));
+        let networks = NetworkStore::load(dir.path().join("networks.toml")).expect("network store");
+        let network_state = Arc::new(Mutex::new(
+            NetworkState::load(networks, local).expect("network state"),
+        ));
+        let layout_path = dir.path().join("layout.json");
+        let layout = Arc::new(Mutex::new(load_layout(&layout_path)));
+        let status = Arc::new(Mutex::new(Status::default()));
+        let (events_tx, events_rx) = mpsc::channel(CONTROL_CHANNEL);
+        let (mesh_tx, mesh_rx) = mpsc::channel(64);
+        let mesh = start_mesh(
+            identity.clone(),
+            "test-node".to_owned(),
+            "__inactive__".to_owned(),
+            store.clone(),
+            "127.0.0.1:0".parse().expect("listen address"),
+            0,
+            None,
+            mesh_tx,
+        )
+        .await
+        .expect("mesh starts on loopback");
+        let pairing = Arc::new(PairingService {
+            identity: identity.clone(),
+            store: store.clone(),
+            status: status.clone(),
+            local,
+            default_listen: "127.0.0.1:0".to_owned(),
+            session_port: 0,
+            task: Arc::new(Mutex::new(None)),
+            events: events_tx.clone(),
+            operation: Arc::new(tokio::sync::Mutex::new(())),
+            networks: network_state.clone(),
+            local_name: Arc::new(Mutex::new("test-node".to_owned())),
+            connect_cancel: Arc::new(Mutex::new(None)),
+            cooldown_until: Arc::new(Mutex::new(None)),
+            code_ttl: crate::pairing::PAIRING_CODE_TTL,
+        });
+        let (input_tx, input_rx) = mpsc::channel(16);
+        let (clipboard_tx, _clipboard_rx) = broadcast::channel(16);
+        let settings = LocalSettings::default();
+        let mut watchdog = tokio::time::interval(Duration::from_secs(5));
+        watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut focus_announce = tokio::time::interval(Duration::from_millis(200));
+        focus_announce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut outputs_announce = tokio::time::interval(Duration::from_secs(5));
+        outputs_announce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let settings_path = dir.path().join("settings.toml");
+        let focus_generation_path = dir.path().join("focus.generation");
+        let runtime = Runtime {
+            peer_store: store,
+            layout,
+            layout_path,
+            local,
+            name: "test-node".to_owned(),
+            network_state,
+            shared_status: status,
+            identity,
+            pairing,
+            peer_outputs: HashMap::new(),
+            mesh,
+            helper,
+            events_rx,
+            mesh_rx,
+            input_rx,
+            _input_keepalive: input_tx,
+            focus: local,
+            generation: 1,
+            focus_generation_path,
+            focus_initialized: false,
+            connected: HashSet::new(),
+            seq: 0,
+            pending: Vec::new(),
+            last_input: HashMap::new(),
+            watchdog,
+            focus_announce,
+            outputs_announce,
+            edge_suppressed_until: None,
+            entry_edge: None,
+            entry_edge_armed: false,
+            last_warp: None,
+            warp_pending: false,
+            deferred_pointer: Vec::new(),
+            early_pointer: Vec::new(),
+            emergency: None,
+            focus_watchdog: FocusWatchdog::default(),
+            watchdog_last_action: String::new(),
+            network_presence: NetworkPresence::Left,
+            away_network: None,
+            session: SessionGate::default(),
+            leases: LeaseBook::new(),
+            last_input_reject: None,
+            local_capture: false,
+            target_uid: 0,
+            seat: "seat-test".to_owned(),
+            conflict_cooldown_ms: settings.conflict_cooldown_ms,
+            conflict_pointer_preempts: settings.conflict_pointer_preempts,
+            clipboard_enabled: false,
+            clipboard_tx,
+            clipboard_dedupe: ClipboardDedupe::default(),
+            clipboard_active: HashMap::new(),
+            shutdown_requested: false,
+            shutdown: None,
+            settings_path,
+            settings,
+            shortcut_filter: ShortcutFilter::new(Vec::new()),
+            pointer_scaler: PointerScaler::default(),
+            events_tx,
+            pending_edge: None,
+            pending_lease: None,
+            last_input_applied: None,
+            pending_input_ack: None,
+            handoff: None,
+            handoff_buffer: Vec::new(),
+            target_handoff: TargetHandoffSlot::new(),
+            last_resolved_handoff: None,
+            handoff_id: 0,
+            last_remote_pointer_at: None,
+            last_local_pointer_at: None,
+            local_monitor_available: false,
+            edge_token: 0,
+        };
+        TestNode { runtime, _dir: dir }
+    }
+
+    fn allow_session(runtime: &mut Runtime) {
+        runtime.session.platform_session = PlatformSession::Allowed;
+        runtime.session.logind_lockdown = false;
+        runtime.network_presence = NetworkPresence::Active;
+    }
+
+    #[tokio::test]
+    async fn capture_off_releases_keys_before_the_grab_and_replies_once() {
+        let FakeHelper {
+            handle,
+            apply: _apply,
+            critical,
+            warp: _warp,
+        } = fake_helper();
+        let responder = tokio::spawn(async move {
+            let mut critical = critical;
+            let first = critical.recv().await.expect("release-all command");
+            let second = critical.recv().await.expect("release-local ack command");
+            let acked = match second {
+                HelperCommand::ReleaseLocalAck(ack) => ack.send(true).is_ok(),
+                _ => false,
+            };
+            (first, acked, critical)
+        });
+        let mut node = test_node(Some(handle)).await;
+        node.runtime.session.capture_intent = CaptureIntent::On;
+        node.runtime.local_capture = true;
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        node.runtime
+            .on_control_event(Event::Capture {
+                enabled: false,
+                reply: reply_tx,
+            })
+            .await;
+        let reply = reply_rx.await.expect("capture off reply");
+        assert!(reply.ok);
+        assert_eq!(reply.message, "capture suspended");
+        assert_eq!(reply.code, None);
+
+        let (first, acked, mut critical) = tokio::time::timeout(Duration::from_secs(2), responder)
+            .await
+            .expect("capture release commands timed out")
+            .expect("capture release responder");
+        assert!(matches!(first, HelperCommand::ReleaseAll));
+        assert!(acked, "the release-local acknowledgement must be answered");
+        assert!(!node.runtime.local_capture);
+        assert_eq!(node.runtime.session.capture_intent, CaptureIntent::Off);
+        assert!(
+            !node
+                .runtime
+                .shared_status
+                .lock()
+                .expect("status mutex")
+                .enabled
+        );
+
+        // Repeating the command is a reply-only no-op.
+        let (reply_tx, reply_rx) = oneshot::channel();
+        node.runtime
+            .on_control_event(Event::Capture {
+                enabled: false,
+                reply: reply_tx,
+            })
+            .await;
+        let reply = reply_rx.await.expect("repeated capture off reply");
+        assert!(reply.ok);
+        assert_eq!(reply.message, "capture already suspended");
+        assert!(
+            critical.try_recv().is_err(),
+            "no duplicate release commands"
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_on_refuses_until_session_and_network_allow_then_grabs_once() {
+        let FakeHelper {
+            handle,
+            apply: _apply,
+            critical,
+            warp: _warp,
+        } = fake_helper();
+        let mut critical = critical;
+        let mut node = test_node(Some(handle)).await;
+
+        // Capture-on checks the active network before the session gate.
+        let (reply_tx, reply_rx) = oneshot::channel();
+        node.runtime
+            .on_control_event(Event::Capture {
+                enabled: true,
+                reply: reply_tx,
+            })
+            .await;
+        let reply = reply_rx.await.expect("networkless capture reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ReplyCode::NoActiveNetwork));
+        assert_eq!(reply.message, "no active network");
+
+        node.runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .create_active("test-network")
+            .expect("active test network");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        node.runtime
+            .on_control_event(Event::Capture {
+                enabled: true,
+                reply: reply_tx,
+            })
+            .await;
+        let reply = reply_rx.await.expect("locked capture reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
+        assert_eq!(
+            reply.message,
+            "capture blocked: the session is locked or another user is active"
+        );
+        assert!(!node.runtime.local_capture);
+
+        node.runtime.session.platform_session = PlatformSession::Allowed;
+        node.runtime.session.logind_lockdown = false;
+        node.runtime.network_presence = NetworkPresence::Active;
+        node.runtime.focus = PeerId([0x22; 16]);
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        node.runtime
+            .on_control_event(Event::Capture {
+                enabled: true,
+                reply: reply_tx,
+            })
+            .await;
+        let reply = reply_rx.await.expect("accepted capture reply");
+        assert!(reply.ok);
+        assert_eq!(reply.message, "capture resumed");
+        assert!(node.runtime.local_capture);
+        assert!(matches!(critical.try_recv(), Ok(HelperCommand::GrabLocal)));
+        assert!(
+            node.runtime
+                .shared_status
+                .lock()
+                .expect("status mutex")
+                .enabled
+        );
+
+        // A repeated capture-on does not issue a second grab.
+        let (reply_tx, reply_rx) = oneshot::channel();
+        node.runtime
+            .on_control_event(Event::Capture {
+                enabled: true,
+                reply: reply_tx,
+            })
+            .await;
+        let reply = reply_rx.await.expect("repeated capture reply");
+        assert!(reply.ok);
+        assert!(node.runtime.local_capture);
+        assert!(
+            critical.try_recv().is_err(),
+            "capture grab is not duplicated"
+        );
+    }
+
+    #[tokio::test]
+    async fn outputs_hint_updates_status_and_unmapped_edges_are_refused() {
+        let FakeHelper {
+            handle,
+            apply: _apply,
+            critical: _critical,
+            warp: _warp,
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+
+        // Without an active network the edge command is suspended before any
+        // layout resolution happens.
+        let (reply_tx, reply_rx) = oneshot::channel();
+        node.runtime
+            .on_control_event(Event::Edge {
+                output: 0,
+                side: Side::Right,
+                along: 500,
+                reply: reply_tx,
+            })
+            .await;
+        let reply = reply_rx.await.expect("suspended edge reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
+        assert_eq!(reply.message, "capture is suspended");
+
+        allow_session(&mut node.runtime);
+        node.runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .create_active("test-network")
+            .expect("active test network");
+        node.runtime
+            .on_control_event(Event::OutputsReported {
+                revision: 5,
+                outputs: vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1280,
+                    height: 720,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+            })
+            .await;
+        {
+            let status = node.runtime.shared_status.lock().expect("status mutex");
+            let local = hex(&node.runtime.local.0);
+            let peer = status
+                .peer_outputs
+                .iter()
+                .find(|peer| peer.peer_id == local)
+                .expect("local output hint projected");
+            assert_eq!(peer.revision, 5);
+            assert_eq!(peer.outputs.len(), 1);
+            assert_eq!(peer.outputs[0].width, 1280);
+            assert!(status.layout.is_some(), "layout projected from topology");
+        }
+
+        // The output exists but no topology edge maps it, so the hint resolves
+        // to the explicit "no peer on that edge" reply.
+        let (reply_tx, reply_rx) = oneshot::channel();
+        node.runtime
+            .on_control_event(Event::Edge {
+                output: 0,
+                side: Side::Right,
+                along: 500,
+                reply: reply_tx,
+            })
+            .await;
+        let reply = reply_rx.await.expect("unmapped edge reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ReplyCode::NoPeerOnEdge));
+        assert_eq!(reply.params.get("output").map(String::as_str), Some("0"));
+        assert_eq!(reply.params.get("side").map(String::as_str), Some("right"));
+    }
+
+    #[tokio::test]
+    async fn lease_claim_and_release_project_status_and_release_the_helper_once() {
+        let FakeHelper {
+            handle,
+            apply: _apply,
+            critical,
+            warp: _warp,
+        } = fake_helper();
+        let mut critical = critical;
+        let mut node = test_node(Some(handle)).await;
+        allow_session(&mut node.runtime);
+        let peer = PeerId([0xaa; 16]);
+        let local = node.runtime.local;
+        let target = hex(&local.0);
+        let source = hex(&peer.0);
+
+        node.runtime
+            .on_lease_claim(
+                peer,
+                target.clone(),
+                source.clone(),
+                7,
+                None,
+                500,
+                0,
+                0,
+                0,
+                false,
+            )
+            .await;
+        node.runtime.refresh_runtime_status();
+        {
+            let status = node.runtime.shared_status.lock().expect("status mutex");
+            let inbound = status.inbound.as_ref().expect("inbound lease projected");
+            assert_eq!(inbound.target, target);
+            assert_eq!(inbound.source, source);
+            assert_eq!(inbound.epoch, 7);
+            assert_eq!(status.lease.as_ref().map(|lease| lease.epoch), Some(7));
+        }
+        assert!(
+            critical.try_recv().is_err(),
+            "a claim without a side does not warp"
+        );
+
+        node.runtime
+            .on_lease_release(peer, target.clone(), source.clone(), 7)
+            .await;
+        assert!(matches!(critical.try_recv(), Ok(HelperCommand::ReleaseAll)));
+        assert!(critical.try_recv().is_err());
+        node.runtime.refresh_runtime_status();
+        {
+            let status = node.runtime.shared_status.lock().expect("status mutex");
+            assert!(status.inbound.is_none());
+            assert!(status.lease.is_none());
+        }
+
+        // A stale/duplicate release cannot release the helper again.
+        node.runtime.on_lease_release(peer, target, source, 7).await;
+        assert!(critical.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn input_frames_wait_for_syn_and_forward_with_the_current_epoch() {
+        let FakeHelper {
+            handle,
+            apply,
+            critical,
+            warp: _warp,
+        } = fake_helper();
+        let mut apply = apply;
+        let mut critical = critical;
+        let mut node = test_node(Some(handle)).await;
+        allow_session(&mut node.runtime);
+        node.runtime.session.capture_intent = CaptureIntent::Off;
+        node.runtime.generation = 7;
+
+        node.runtime.on_input_event(rel_event(0, 1)).await;
+        assert!(
+            apply.try_recv().is_err(),
+            "a partial frame must wait for SYN_REPORT"
+        );
+
+        node.runtime.on_input_event(rel_event(1, 2)).await;
+        node.runtime.on_input_event(syn_event()).await;
+        let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
+            panic!("a completed local frame must be forwarded to the helper");
+        };
+        assert_eq!(batch.epoch, 7);
+        assert_eq!(batch.seq, 1);
+        assert_eq!(
+            batch.events,
+            vec![rel_event(0, 1), rel_event(1, 2), syn_event()]
+        );
+
+        // Capture-on with no outbound lease still consumes input locally.
+        node.runtime.session.capture_intent = CaptureIntent::On;
+        node.runtime.on_input_event(rel_event(0, 3)).await;
+        node.runtime.on_input_event(syn_event()).await;
+        let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
+            panic!("capture-on without a target must forward locally");
+        };
+        assert_eq!(batch.seq, 2);
+
+        // A session-disabled frame is dropped after the sequence advances.
+        node.runtime.session.capture_intent = CaptureIntent::Off;
+        node.runtime.session.platform_session = PlatformSession::Locked;
+        node.runtime.on_input_event(rel_event(0, 4)).await;
+        node.runtime.on_input_event(syn_event()).await;
+        assert!(
+            apply.try_recv().is_err(),
+            "session-disabled input is dropped"
+        );
+        assert!(critical.try_recv().is_err());
+    }
+
+    fn rel_event(code: u16, value: i32) -> InputEvent {
+        InputEvent {
+            kind: 2,
+            code,
+            value,
+        }
+    }
+
+    fn syn_event() -> InputEvent {
+        InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        }
+    }
+}

@@ -1195,3 +1195,403 @@ mod capture_release_tests {
         assert!(!capture_update_applies(true, false));
     }
 }
+
+#[cfg(test)]
+mod helper_loop_ordering_tests {
+    use std::time::Duration;
+
+    use limina_helper::{Request, WireMessage, wire_version};
+    use limina_proto::{InputBatch, InputEvent};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+    use tokio::sync::mpsc;
+
+    use super::{HelperCommand, helper_loop};
+    use crate::events::Event;
+
+    const WAIT: Duration = Duration::from_secs(3);
+
+    #[derive(Debug)]
+    struct Observed {
+        kind: &'static str,
+        batch: Option<InputBatch>,
+    }
+
+    fn rel(code: u16, value: i32) -> InputEvent {
+        InputEvent {
+            kind: 2,
+            code,
+            value,
+        }
+    }
+
+    fn syn() -> InputEvent {
+        InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        }
+    }
+
+    fn batch(epoch: u32, seq: u32, events: Vec<InputEvent>) -> InputBatch {
+        InputBatch { epoch, seq, events }
+    }
+
+    async fn reply(stream: &mut tokio::net::unix::OwnedWriteHalf, message: &str) {
+        let line = serde_json::to_string(&WireMessage::Reply {
+            ok: true,
+            message: message.to_owned(),
+        })
+        .expect("encode helper reply");
+        stream
+            .write_all(line.as_bytes())
+            .await
+            .expect("write helper reply");
+        stream
+            .write_all(b"\n")
+            .await
+            .expect("write helper reply terminator");
+    }
+
+    async fn serve_fake_helper(listener: UnixListener, observed: mpsc::UnboundedSender<Observed>) {
+        let (stream, _) = listener.accept().await.expect("accept helper client");
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        while let Some(line) = lines.next_line().await.expect("read helper request") {
+            let request: Request = serde_json::from_str(&line).expect("parse helper request");
+            let (kind, batch) = match request {
+                Request::Version => ("version", None),
+                Request::Warmup => ("warmup", None),
+                Request::MonitorLocal => ("monitor_local", None),
+                Request::MonitorStop => ("monitor_stop", None),
+                Request::Prepare => ("prepare", None),
+                Request::Grab => ("grab", None),
+                Request::Release => ("release", None),
+                Request::ReleaseAll => ("release_all", None),
+                Request::Shutdown => ("shutdown", None),
+                Request::Ping => ("ping", None),
+                Request::Apply { batch } => ("apply", Some(batch)),
+                Request::ApplyFast { batch } => ("apply_fast", Some(batch)),
+            };
+            let _ = observed.send(Observed { kind, batch });
+            // ApplyFast is deliberately fire-and-forget; a reply here would be
+            // consumed by the next request instead of the matching request.
+            if kind == "apply_fast" {
+                continue;
+            }
+            let message = if kind == "version" {
+                wire_version()
+            } else {
+                String::new()
+            };
+            reply(&mut write, &message).await;
+        }
+    }
+
+    async fn next_observed(observed: &mut mpsc::UnboundedReceiver<Observed>) -> Observed {
+        tokio::time::timeout(WAIT, observed.recv())
+            .await
+            .expect("helper command timed out")
+            .expect("helper observation channel closed")
+    }
+
+    struct Fixture {
+        commands: mpsc::Sender<HelperCommand>,
+        critical: mpsc::UnboundedSender<HelperCommand>,
+        warps: mpsc::Sender<HelperCommand>,
+        observed: mpsc::UnboundedReceiver<Observed>,
+        node_events: mpsc::Receiver<Event>,
+        task: tokio::task::JoinHandle<()>,
+        server: tokio::task::JoinHandle<()>,
+        _input_rx: mpsc::Receiver<InputEvent>,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn start() -> Fixture {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("helper.sock");
+        let listener = UnixListener::bind(&path).expect("bind fake helper socket");
+        let (observed_tx, observed) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_fake_helper(listener, observed_tx));
+
+        let (input_tx, input_rx) = mpsc::channel(8);
+        let (commands, commands_rx) = mpsc::channel(8);
+        let (critical, critical_rx) = mpsc::unbounded_channel();
+        let (warps, warp_rx) = mpsc::channel(4);
+        let (node_tx, node_rx) = mpsc::channel(16);
+        let task = tokio::spawn(helper_loop(
+            path,
+            None,
+            None,
+            input_tx,
+            commands_rx,
+            critical_rx,
+            warp_rx,
+            node_tx,
+        ));
+
+        let mut fixture = Fixture {
+            commands,
+            critical,
+            warps,
+            observed,
+            node_events: node_rx,
+            task,
+            server,
+            _input_rx: input_rx,
+            _dir: dir,
+        };
+        for expected in ["version", "warmup", "monitor_local", "release"] {
+            let item = next_observed(&mut fixture.observed).await;
+            assert_eq!(item.kind, expected, "unexpected startup sequence");
+        }
+        // The monitor health report is emitted before the startup release.
+        assert!(matches!(
+            fixture.node_events.try_recv(),
+            Ok(Event::LocalMonitor { available: true })
+        ));
+        fixture
+    }
+
+    async fn shutdown(mut fixture: Fixture) -> Vec<Observed> {
+        fixture
+            .commands
+            .send(HelperCommand::Shutdown)
+            .await
+            .expect("queue helper shutdown");
+        tokio::time::timeout(WAIT, fixture.task)
+            .await
+            .expect("helper loop did not exit")
+            .expect("helper loop task");
+        tokio::time::timeout(WAIT, fixture.server)
+            .await
+            .expect("fake helper did not exit")
+            .expect("fake helper task");
+        std::iter::from_fn(|| fixture.observed.try_recv().ok()).collect()
+    }
+
+    #[tokio::test]
+    async fn normal_commands_keep_apply_then_release_order() {
+        let mut fixture = start().await;
+        fixture
+            .commands
+            .send(HelperCommand::GrabLocal)
+            .await
+            .expect("grab");
+        assert_eq!(next_observed(&mut fixture.observed).await.kind, "grab");
+
+        fixture
+            .commands
+            .send(HelperCommand::Apply(batch(9, 4, vec![rel(0, 1), syn()])))
+            .await
+            .expect("apply");
+        let apply = next_observed(&mut fixture.observed).await;
+        assert_eq!(apply.kind, "apply_fast");
+        let apply_batch = apply.batch.expect("apply batch");
+        assert_eq!(apply_batch.events, vec![rel(0, 1), syn()]);
+
+        fixture
+            .commands
+            .send(HelperCommand::ReleaseAll)
+            .await
+            .expect("release all");
+        assert_eq!(
+            next_observed(&mut fixture.observed).await.kind,
+            "release_all"
+        );
+
+        fixture
+            .commands
+            .send(HelperCommand::ReleaseLocal)
+            .await
+            .expect("release local");
+        // Capture is held, so ReleaseLocal defers the physical release until
+        // the grace deadline while ReleaseAll was already sent.
+        assert_eq!(next_observed(&mut fixture.observed).await.kind, "release");
+
+        let rest = shutdown(fixture).await;
+        assert!(
+            rest.iter().all(|item| item.kind == "shutdown"),
+            "unexpected commands after release: {rest:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn critical_commands_preempt_a_queued_apply_but_keep_release_order() {
+        let mut fixture = start().await;
+        fixture
+            .critical
+            .send(HelperCommand::GrabLocal)
+            .expect("critical grab");
+        assert_eq!(next_observed(&mut fixture.observed).await.kind, "grab");
+
+        // Queue an apply and both release commands before the loop runs. The
+        // critical queue must be drained first, and ReleaseAll must precede
+        // the deferred physical release.
+        fixture
+            .commands
+            .try_send(HelperCommand::Apply(batch(3, 7, vec![rel(0, 2), syn()])))
+            .expect("queued apply");
+        fixture
+            .critical
+            .send(HelperCommand::ReleaseAll)
+            .expect("critical release all");
+        fixture
+            .critical
+            .send(HelperCommand::ReleaseLocal)
+            .expect("critical release local");
+
+        assert_eq!(
+            next_observed(&mut fixture.observed).await.kind,
+            "release_all"
+        );
+        assert_eq!(
+            next_observed(&mut fixture.observed).await.kind,
+            "apply_fast"
+        );
+        assert_eq!(next_observed(&mut fixture.observed).await.kind, "release");
+
+        let rest = shutdown(fixture).await;
+        assert!(
+            rest.iter().all(|item| item.kind == "shutdown"),
+            "unexpected commands after release: {rest:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn warp_outranks_a_queued_apply_from_an_older_generation() {
+        let mut fixture = start().await;
+
+        fixture
+            .commands
+            .try_send(HelperCommand::Apply(batch(9, 5, vec![rel(0, 4), syn()])))
+            .expect("queued stale apply");
+        fixture
+            .warps
+            .try_send(HelperCommand::Warp {
+                side: "right".to_owned(),
+                along: 500,
+                generation: 11,
+                output: (0, 0, 1920, 1080),
+                workspace: (0, 0, 1920, 1080),
+                entry: None,
+            })
+            .expect("queued warp");
+
+        let warp_apply = next_observed(&mut fixture.observed).await;
+        assert_eq!(warp_apply.kind, "apply");
+        let warp_batch = warp_apply.batch.expect("warp batch");
+        assert_eq!(warp_batch.epoch, 0, "warps use the absolute batch shape");
+        assert_eq!(
+            warp_batch
+                .events
+                .iter()
+                .map(|event| event.kind)
+                .collect::<Vec<_>>(),
+            vec![3, 3, 0]
+        );
+
+        let stale_apply = next_observed(&mut fixture.observed).await;
+        assert_eq!(stale_apply.kind, "apply_fast");
+        assert_eq!(
+            stale_apply.batch.expect("stale batch").events,
+            vec![rel(0, 4), syn()]
+        );
+
+        let started = tokio::time::timeout(WAIT, fixture.node_events.recv())
+            .await
+            .expect("warp started event timed out")
+            .expect("warp event channel closed");
+        assert!(matches!(started, Event::WarpStarted { generation: 11 }));
+        let completed = tokio::time::timeout(WAIT, fixture.node_events.recv())
+            .await
+            .expect("warp completed event timed out")
+            .expect("warp event channel closed");
+        assert!(matches!(completed, Event::WarpCompleted { generation: 11 }));
+
+        let rest = shutdown(fixture).await;
+        assert!(
+            rest.iter().all(|item| item.kind == "shutdown"),
+            "unexpected commands after warp: {rest:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn release_local_without_a_held_grab_does_not_release_twice() {
+        let mut fixture = start().await;
+        fixture
+            .commands
+            .send(HelperCommand::ReleaseAll)
+            .await
+            .expect("release all");
+        assert_eq!(
+            next_observed(&mut fixture.observed).await.kind,
+            "release_all"
+        );
+        fixture
+            .commands
+            .send(HelperCommand::ReleaseLocal)
+            .await
+            .expect("release local");
+        // The startup connection never grabbed, so ReleaseAll was the only
+        // physical release; ReleaseLocal must not duplicate it.
+        let rest = shutdown(fixture).await;
+        assert!(
+            rest.iter().all(|item| item.kind == "shutdown"),
+            "unexpected commands after release: {rest:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_apply_batches_coalesce_into_one_frame() {
+        let mut fixture = start().await;
+        // Both batches are queued before the loop can run, so the apply drain
+        // must merge them into a single coalesced frame.
+        fixture
+            .commands
+            .try_send(HelperCommand::Apply(batch(1, 1, vec![rel(0, 1), syn()])))
+            .expect("first apply");
+        fixture
+            .commands
+            .try_send(HelperCommand::Apply(batch(1, 2, vec![rel(0, 2), syn()])))
+            .expect("second apply");
+
+        let frame = next_observed(&mut fixture.observed).await;
+        assert_eq!(frame.kind, "apply_fast");
+        assert_eq!(
+            frame.batch.expect("coalesced batch").events,
+            vec![rel(0, 3), syn()]
+        );
+
+        let rest = shutdown(fixture).await;
+        assert_eq!(
+            rest.iter().filter(|item| item.kind == "apply_fast").count(),
+            0,
+            "queued applies must not produce a second frame"
+        );
+        assert!(rest.iter().all(|item| item.kind == "shutdown"));
+    }
+
+    #[tokio::test]
+    async fn repeated_critical_grab_is_not_duplicated() {
+        let mut fixture = start().await;
+        fixture
+            .critical
+            .send(HelperCommand::GrabLocal)
+            .expect("grab");
+        assert_eq!(next_observed(&mut fixture.observed).await.kind, "grab");
+        // The second grab is queued while the loop is idle; critical commands
+        // are FIFO, so shutdown only runs after it has been consumed.
+        fixture
+            .critical
+            .send(HelperCommand::GrabLocal)
+            .expect("repeated grab");
+
+        let mut rest = shutdown(fixture).await;
+        rest.retain(|item| item.kind == "grab");
+        assert!(
+            rest.is_empty(),
+            "a repeated grab must not re-send: {rest:?}"
+        );
+    }
+}
