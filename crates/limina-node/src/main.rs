@@ -7,10 +7,15 @@
 #![forbid(unsafe_code)]
 
 mod cli;
+mod consts;
 mod control;
+mod events;
 mod helper_bridge;
+mod layout_store;
 mod pairing;
+mod platform;
 mod runtime;
+mod status_view;
 #[cfg(target_os = "windows")]
 mod windows_service;
 

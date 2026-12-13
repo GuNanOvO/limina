@@ -1,0 +1,119 @@
+//! Events forwarded into the runtime event loop from control, pairing, mesh,
+//! and the helper bridge.
+
+use limina_ipc::{Reply, SettingsPatch};
+use limina_proto::{ClipboardMessage, InputEvent, OutputAnnounce, PeerId, Side, TopologyAnnounce};
+use tokio::sync::oneshot;
+
+use crate::runtime::LogindState;
+
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) enum Event {
+    EdgePrepare,
+    LocalActivity {
+        key: bool,
+    },
+    LocalKey {
+        event: InputEvent,
+    },
+    InputDevicesUnavailable,
+    LogindState(LogindState),
+    PrepareForSleep(bool),
+    ClipboardLocal {
+        message: ClipboardMessage,
+    },
+    WarpStarted {
+        generation: u32,
+    },
+    WarpCompleted {
+        generation: u32,
+    },
+    Edge {
+        output: u16,
+        side: Side,
+        along: u16,
+        reply: oneshot::Sender<Reply>,
+    },
+    OutputsReported {
+        revision: u64,
+        outputs: Vec<OutputAnnounce>,
+    },
+    PairDone,
+    PeerPaired {
+        peer: PeerId,
+        network: String,
+        inviter: bool,
+    },
+    NetworkPrepared {
+        id: String,
+    },
+    NetworkCreate {
+        name: Option<String>,
+        reply: oneshot::Sender<Reply>,
+    },
+    NetworkActivate {
+        id: String,
+        reply: oneshot::Sender<Reply>,
+    },
+    NetworkLeave {
+        network: String,
+        reply: oneshot::Sender<Reply>,
+    },
+    NetworkClose {
+        network: String,
+        reply: oneshot::Sender<Reply>,
+    },
+    SetDeviceName {
+        name: String,
+        reply: oneshot::Sender<Reply>,
+    },
+    Away {
+        reply: oneshot::Sender<Reply>,
+    },
+    ResumeNetwork {
+        reply: oneshot::Sender<Reply>,
+    },
+    SetTopology {
+        topology: TopologyAnnounce,
+        reply: oneshot::Sender<Reply>,
+    },
+    TakeFocus {
+        reply: oneshot::Sender<Reply>,
+    },
+    Reconnect {
+        reply: oneshot::Sender<Reply>,
+    },
+    Capture {
+        enabled: bool,
+        reply: oneshot::Sender<Reply>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<Reply>,
+    },
+    UpdateSettings {
+        patch: SettingsPatch,
+        reply: oneshot::Sender<Reply>,
+    },
+    EdgeDwell {
+        token: u64,
+    },
+    EdgeCancel,
+    /// A remotely attributed target edge, re-checked after
+    /// `EDGE_ATTRIBUTION_HOLD`. The original bridge reply is held until then.
+    EdgeHandoffProbe {
+        output: u16,
+        side: Side,
+        along: u16,
+        /// Inbound session the crossing belongs to; a new claim or release
+        /// during the hold invalidates the probe instead of retargeting the
+        /// wrong session.
+        source: PeerId,
+        epoch: u64,
+        reply: oneshot::Sender<Reply>,
+    },
+    /// Health of the helper's local activity monitor. Remote target handoffs
+    /// require a quiet local monitor, so its loss disables them.
+    LocalMonitor {
+        available: bool,
+    },
+}

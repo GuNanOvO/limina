@@ -1,9 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -11,10 +10,7 @@ use std::time::{Duration, Instant};
 use limina_config::{Identity, LocalSettings, NetworkStore, Paths, PeerRecord, PeerStore};
 use limina_input::pointer::PointerScaler;
 use limina_input::shortcuts::{Shortcut, ShortcutFilter, parse_shortcut};
-use limina_ipc::{
-    LeaseView, NetworkView, PeerOutputs, PeerView, RejectView, Reply, ReplyCode, SettingsPatch,
-    Status,
-};
+use limina_ipc::{LeaseView, RejectView, Reply, ReplyCode, SettingsPatch, Status};
 use limina_layout::Layout;
 use limina_mesh::{MemberInfo, MeshEvent, MeshHandle, MeshMessage, start as start_mesh};
 use limina_node::focus::{next_generation, project_focus, set_focus, takeover_generation};
@@ -30,23 +26,27 @@ use limina_node::input_state::{
 use limina_node::network::NetworkState;
 use limina_proto::Role;
 use limina_proto::{
-    ClipboardDedupe, ClipboardMessage, InputBatch, InputEvent, LayoutAnnounce, NodePresence,
-    OutputAnnounce, PeerId, Side, TopologyAnnounce, clipboard_offer_is_sensitive,
+    ClipboardDedupe, ClipboardMessage, InputBatch, InputEvent, NodePresence, OutputAnnounce,
+    PeerId, Side, TopologyAnnounce, clipboard_offer_is_sensitive,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::cli::Args;
+use crate::consts::SESSION_PORT;
 use crate::control::{ControlMode, serve_control};
+use crate::events::Event;
 use crate::helper_bridge::{
     HelperCommand, HelperHandle, helper_loop, inbound_input_allowed, output_rect, send_helper,
     set_local_capture, workspace_geometry,
 };
+use crate::layout_store::{load_layout, sync_layout_from_topology};
 use crate::pairing::PairingService;
+use crate::platform::libc_getuid;
+use crate::status_view::{network_views, peer_views, publish_peer_outputs, refresh_network_status};
 use limina_node::emergency::{EmergencyConfig, EmergencyOutcome, EmergencyRouter};
 use limina_node::watchdog::FocusWatchdog;
 
 pub(crate) const CONTROL_CHANNEL: usize = 64;
-pub(crate) const SESSION_PORT: u16 = 7381;
 const LEASE_TTL_MS: u64 = 300_000;
 const LEASE_ACK_TIMEOUT: Duration = Duration::from_millis(450);
 /// How long the source waits for the handoff candidate to acknowledge the
@@ -214,210 +214,6 @@ impl SleepLatch {
     }
 }
 
-#[cfg_attr(windows, allow(dead_code))]
-pub(crate) enum Event {
-    EdgePrepare,
-    LocalActivity {
-        key: bool,
-    },
-    LocalKey {
-        event: InputEvent,
-    },
-    InputDevicesUnavailable,
-    LogindState(LogindState),
-    PrepareForSleep(bool),
-    ClipboardLocal {
-        message: ClipboardMessage,
-    },
-    WarpStarted {
-        generation: u32,
-    },
-    WarpCompleted {
-        generation: u32,
-    },
-    Edge {
-        output: u16,
-        side: Side,
-        along: u16,
-        reply: oneshot::Sender<Reply>,
-    },
-    OutputsReported {
-        revision: u64,
-        outputs: Vec<OutputAnnounce>,
-    },
-    PairDone,
-    PeerPaired {
-        peer: PeerId,
-        network: String,
-        inviter: bool,
-    },
-    NetworkPrepared {
-        id: String,
-    },
-    NetworkCreate {
-        name: Option<String>,
-        reply: oneshot::Sender<Reply>,
-    },
-    NetworkActivate {
-        id: String,
-        reply: oneshot::Sender<Reply>,
-    },
-    NetworkLeave {
-        network: String,
-        reply: oneshot::Sender<Reply>,
-    },
-    NetworkClose {
-        network: String,
-        reply: oneshot::Sender<Reply>,
-    },
-    SetDeviceName {
-        name: String,
-        reply: oneshot::Sender<Reply>,
-    },
-    Away {
-        reply: oneshot::Sender<Reply>,
-    },
-    ResumeNetwork {
-        reply: oneshot::Sender<Reply>,
-    },
-    SetTopology {
-        topology: TopologyAnnounce,
-        reply: oneshot::Sender<Reply>,
-    },
-    TakeFocus {
-        reply: oneshot::Sender<Reply>,
-    },
-    Reconnect {
-        reply: oneshot::Sender<Reply>,
-    },
-    Capture {
-        enabled: bool,
-        reply: oneshot::Sender<Reply>,
-    },
-    Shutdown {
-        reply: oneshot::Sender<Reply>,
-    },
-    UpdateSettings {
-        patch: SettingsPatch,
-        reply: oneshot::Sender<Reply>,
-    },
-    EdgeDwell {
-        token: u64,
-    },
-    EdgeCancel,
-    /// A remotely attributed target edge, re-checked after
-    /// `EDGE_ATTRIBUTION_HOLD`. The original bridge reply is held until then.
-    EdgeHandoffProbe {
-        output: u16,
-        side: Side,
-        along: u16,
-        /// Inbound session the crossing belongs to; a new claim or release
-        /// during the hold invalidates the probe instead of retargeting the
-        /// wrong session.
-        source: PeerId,
-        epoch: u64,
-        reply: oneshot::Sender<Reply>,
-    },
-    /// Health of the helper's local activity monitor. Remote target handoffs
-    /// require a quiet local monitor, so its loss disables them.
-    LocalMonitor {
-        available: bool,
-    },
-}
-
-pub(crate) fn peer_views(store: &PeerStore, connected: &HashSet<PeerId>) -> Vec<PeerView> {
-    store
-        .iter()
-        .map(|record| PeerView {
-            peer_id: hex(&record.peer_id.0),
-            name: record.name.clone(),
-            address: record.address.clone(),
-            connected: connected.contains(&record.peer_id),
-        })
-        .collect()
-}
-
-pub(crate) fn peer_view(record: &PeerRecord, connected: &HashSet<PeerId>) -> PeerView {
-    PeerView {
-        peer_id: hex(&record.peer_id.0),
-        name: record.name.clone(),
-        address: record.address.clone(),
-        connected: connected.contains(&record.peer_id),
-    }
-}
-
-pub(crate) fn network_views(
-    networks: &NetworkStore,
-    store: &Arc<Mutex<PeerStore>>,
-    connected: &HashSet<PeerId>,
-    active: Option<&str>,
-) -> Vec<NetworkView> {
-    let store = store.lock().expect("peer store mutex");
-    networks
-        .iter()
-        .map(|network| NetworkView {
-            id: network.id.clone(),
-            name: network.name.clone(),
-            active: active == Some(network.id.as_str()),
-            closed: network.closed,
-            membership_epoch: network.membership_epoch,
-            members: store
-                .iter_network(&network.id)
-                .map(|record| peer_view(record, connected))
-                .collect(),
-            topology: network.topology.clone(),
-        })
-        .collect()
-}
-
-pub(crate) fn refresh_network_status(
-    status: &Arc<Mutex<Status>>,
-    networks: &Arc<Mutex<NetworkState>>,
-    store: &Arc<Mutex<PeerStore>>,
-    connected: &HashSet<PeerId>,
-) {
-    let state = networks.lock().expect("network state mutex");
-    let active = state.active().map(ToOwned::to_owned);
-    let topology = state.topology().map(|topology| topology.announcement());
-    let views = network_views(state.store(), store, connected, active.as_deref());
-    let active_peers = active
-        .as_deref()
-        .map(|id| {
-            store
-                .lock()
-                .expect("peer store mutex")
-                .iter_network(id)
-                .map(|record| peer_view(record, connected))
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Ok(mut status) = status.lock() {
-        status.active_network = active;
-        status.networks = views;
-        status.topology = topology;
-        status.peers = active_peers;
-        status.connected = !connected.is_empty();
-    }
-}
-
-pub(crate) fn refresh_peer_views(status: &Arc<Mutex<Status>>, store: &PeerStore) {
-    if let Ok(mut status) = status.lock() {
-        let previous = status.peers.clone();
-        status.peers = store
-            .iter()
-            .map(|record| PeerView {
-                peer_id: hex(&record.peer_id.0),
-                name: record.name.clone(),
-                address: record.address.clone(),
-                connected: previous
-                    .iter()
-                    .find(|view| view.peer_id == hex(&record.peer_id.0))
-                    .is_some_and(|view| view.connected),
-            })
-            .collect();
-    }
-}
-
 pub(crate) fn hex_decode(text: &str) -> Option<Vec<u8>> {
     if text.len() % 2 != 0 {
         return None;
@@ -512,104 +308,9 @@ pub(crate) fn valid_outputs(outputs: &[OutputAnnounce]) -> bool {
         }
 }
 
-pub(crate) fn publish_peer_outputs(
-    status: &Arc<Mutex<Status>>,
-    peer_outputs: &HashMap<PeerId, (u64, Vec<OutputAnnounce>)>,
-) {
-    let mut views: Vec<PeerOutputs> = peer_outputs
-        .iter()
-        .map(|(peer, (revision, outputs))| PeerOutputs {
-            peer_id: hex(&peer.0),
-            revision: *revision,
-            outputs: outputs.clone(),
-        })
-        .collect();
-    views.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
-    if let Ok(mut status) = status.lock() {
-        status.peer_outputs = views;
-    }
-}
-
 pub(crate) fn local_outputs(layout: &Arc<Mutex<Layout>>) -> (u64, Vec<OutputAnnounce>) {
     let graph = layout.lock().expect("layout mutex");
     (graph.revision(), graph.outputs().to_vec())
-}
-
-pub(crate) fn sync_layout_from_topology(
-    networks: &Arc<Mutex<NetworkState>>,
-    layout: &Arc<Mutex<Layout>>,
-    layout_path: &Path,
-    status: &Arc<Mutex<Status>>,
-    local: PeerId,
-) {
-    let mut graph = layout.lock().expect("layout mutex");
-    let outputs = if graph.outputs().is_empty() {
-        vec![OutputAnnounce {
-            id: 0,
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-            scale_milli: 1000,
-            seat: "seat0".to_owned(),
-        }]
-    } else {
-        graph.outputs().to_vec()
-    };
-    let announcement = {
-        let state = networks.lock().expect("network state mutex");
-        state
-            .topology()
-            .map(|topology| topology.local_layout_with_outputs(local, &outputs))
-    };
-    let Some(announcement) = announcement else {
-        return;
-    };
-    if graph.set(outputs, announcement.edges).is_ok() {
-        let announcement = graph.announcement();
-        if let Err(err) = persist_layout(layout_path, &announcement) {
-            tracing::warn!(%err, "layout projection not persisted");
-        }
-        if let Ok(mut status) = status.lock() {
-            status.layout_revision = Some(announcement.revision);
-            status.layout = Some(announcement);
-        }
-    }
-}
-
-pub(crate) fn load_layout(path: &std::path::Path) -> Layout {
-    let mut layout = Layout::new();
-    let Ok(text) = fs::read_to_string(path) else {
-        return layout;
-    };
-    if let Ok(announce) = serde_json::from_str::<LayoutAnnounce>(&text) {
-        if let Err(err) = layout.apply(announce) {
-            tracing::warn!(?err, "persisted layout rejected");
-        }
-    }
-    layout
-}
-
-pub(crate) fn persist_layout(path: &std::path::Path, announce: &LayoutAnnounce) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let data = serde_json::to_vec_pretty(announce).map_err(io::Error::other)?;
-    let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, data)?;
-    fs::rename(temporary, path)
-}
-
-#[cfg(unix)]
-pub(crate) fn gid_for_name(name: &str) -> Option<u32> {
-    let groups = fs::read_to_string("/etc/group").ok()?;
-    groups.lines().find_map(|line| {
-        let mut fields = line.split(':');
-        let entry = fields.next()?;
-        fields.next()?;
-        let gid = fields.next()?.parse().ok()?;
-        (entry == name).then_some(gid)
-    })
 }
 
 pub(crate) fn parse_peer(text: &str) -> Option<PeerId> {
@@ -621,26 +322,6 @@ pub(crate) fn parse_peer(text: &str) -> Option<PeerId> {
         *slot = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
     }
     Some(PeerId(id))
-}
-
-// `#![forbid(unsafe_code)]` is deliberate for the daemon; fetch the uid through
-// a safe helper instead of introducing raw libc calls.
-#[cfg(unix)]
-pub(crate) fn libc_getuid() -> u32 {
-    let uid = std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|text| {
-            text.lines()
-                .find_map(|line| line.strip_prefix("Uid:"))
-                .and_then(|fields| fields.split_whitespace().next())
-                .and_then(|uid| uid.parse().ok())
-        });
-    uid.unwrap_or(0)
-}
-
-#[cfg(windows)]
-pub(crate) fn libc_getuid() -> u32 {
-    0
 }
 
 #[cfg(unix)]

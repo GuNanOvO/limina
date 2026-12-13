@@ -11,10 +11,11 @@ use limina_ipc::{
 use limina_layout::Layout;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::events::Event;
+use crate::layout_store::persist_layout;
 use crate::pairing::PairingService;
 #[cfg(unix)]
-use crate::runtime::gid_for_name;
-use crate::runtime::{Event, persist_layout};
+use crate::platform::gid_for_name;
 
 /// Overrides the executable allowlist for development and integration tests.
 /// Absolute paths are merged into the built-in list; relative entries are

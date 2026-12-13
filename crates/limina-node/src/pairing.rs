@@ -16,7 +16,9 @@ use limina_tls::fingerprint;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::runtime::{Event, SESSION_PORT, refresh_network_status, refresh_peer_views};
+use crate::consts::SESSION_PORT;
+use crate::events::Event;
+use crate::status_view::{refresh_network_status, refresh_peer_views};
 
 const PAIRING_COOLDOWN: Duration = Duration::from_secs(10);
 pub(crate) const PAIRING_CODE_TTL: Duration = Duration::from_secs(120);

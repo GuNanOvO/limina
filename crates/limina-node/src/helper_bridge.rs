@@ -8,7 +8,7 @@ use limina_layout::Layout;
 use limina_proto::{InputBatch, InputEvent};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::runtime::Event;
+use crate::events::Event;
 
 /// Keep the physical grab briefly after focus returns locally. Rapid
 /// back-and-forth crossings otherwise pay a pause/resume handshake (and may
