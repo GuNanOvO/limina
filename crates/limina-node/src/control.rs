@@ -231,7 +231,13 @@ fn authorize_windows_peer_for_session(
         .exe
         .as_deref()
         .ok_or(ControlReject::ExeUnavailable { uid: 0, pid })?;
-    if peer.session_id == Some(0) || peer.session_id != active_session {
+    // Fail closed on unknown identity: only a known, equal, non-zero session
+    // on both sides passes. `(None, None)` must not compare equal here.
+    let session_allowed = matches!(
+        (peer.session_id, active_session),
+        (Some(session), Some(active)) if session != 0 && session == active
+    );
+    if !session_allowed {
         return Err(ControlReject::ExeNotAllowed {
             uid: 0,
             pid,
@@ -987,6 +993,30 @@ mod windows_control_access_tests {
         let peer = peer(Some(42), Some(exe.clone()), Some(ACTIVE_SESSION));
         assert_eq!(
             authorize_windows_peer_for_session(&peer, None, &allowlist, false),
+            Err(ControlReject::ExeNotAllowed {
+                uid: 0,
+                pid: 42,
+                exe,
+            })
+        );
+    }
+
+    #[test]
+    fn unknown_peer_session_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = temp_binary(&dir, "limina.exe");
+        let allowlist = vec![exe.clone()];
+        let peer = peer(Some(42), Some(exe.clone()), None);
+        assert_eq!(
+            authorize_windows_peer_for_session(&peer, None, &allowlist, false),
+            Err(ControlReject::ExeNotAllowed {
+                uid: 0,
+                pid: 42,
+                exe: exe.clone(),
+            })
+        );
+        assert_eq!(
+            authorize_windows_peer_for_session(&peer, Some(ACTIVE_SESSION), &allowlist, false),
             Err(ControlReject::ExeNotAllowed {
                 uid: 0,
                 pid: 42,
