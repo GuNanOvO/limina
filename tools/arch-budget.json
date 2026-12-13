@@ -5,7 +5,7 @@
     "production_lines:crates/limina-node/src/runtime.rs": 5796,
     "struct_fields:Runtime": 71,
     "impl_methods:Runtime": 94,
-    "function_lines:helper_loop": 566,
+    "function_lines:helper_loop": 138,
     "allow_too_many_arguments": 21,
     "allow_dead_code": 6
   }

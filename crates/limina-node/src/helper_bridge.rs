@@ -1,14 +1,18 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use limina_helper::{HelperClient, HelperEvent};
+use limina_helper::HelperClient;
 use limina_layout::Layout;
 use limina_proto::{InputBatch, InputEvent};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::events::Event;
+
+mod session;
+
+use session::{Flow, HelperSession, StartFailure};
 
 /// Keep the physical grab briefly after focus returns locally. Rapid
 /// back-and-forth crossings otherwise pay a pause/resume handshake (and may
@@ -107,21 +111,6 @@ pub(crate) fn helper_path(base: &std::path::Path, prefix: Option<&str>) -> PathB
     base.to_path_buf()
 }
 
-async fn apply_pending(helper: &mut HelperClient, pending: &mut Vec<InputEvent>) -> bool {
-    if pending.is_empty() {
-        return true;
-    }
-    let events = coalesce_pointer_events(std::mem::take(pending));
-    helper
-        .apply_fast(&InputBatch {
-            epoch: 0,
-            seq: 0,
-            events,
-        })
-        .await
-        .is_ok()
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn helper_loop(
     path: PathBuf,
@@ -136,7 +125,7 @@ pub(crate) async fn helper_loop(
     let mut capture_requested = false;
     loop {
         let active_path = helper_path(&path, pipe_prefix.as_deref());
-        let mut helper = match HelperClient::connect_with_expected(
+        let helper = match HelperClient::connect_with_expected(
             &active_path,
             expected_exe.as_deref(),
         )
@@ -149,75 +138,15 @@ pub(crate) async fn helper_loop(
                 continue;
             }
         };
-        let expected_version = limina_helper::wire_version();
-        match helper.version().await {
-            Ok(version) if version == expected_version => {}
-            Ok(version) => {
-                tracing::warn!(
-                    version,
-                    expected = %expected_version,
-                    "helper protocol/package version mismatch; refusing this helper"
-                );
+        let mut session = HelperSession::new(helper, capture_requested);
+        match session.start(&node_events).await {
+            Ok(()) => {}
+            Err(StartFailure::Retry) => {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
-            Err(err) => {
-                tracing::warn!(%err, "helper version request failed; retrying");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            }
+            Err(StartFailure::Fatal) => return,
         }
-        let mut control_events = helper.take_control_events();
-        if let Err(err) = helper.warmup().await {
-            tracing::warn!(%err, "helper warmup failed; retrying");
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            continue;
-        }
-        // Local-monitor health for this helper connection. The first activity
-        // frame after a hotplug proves the helper's monitor recovered without
-        // the daemon polling discover().
-        let mut monitor_available = match helper.monitor_local().await {
-            Ok(()) => true,
-            Err(err) => {
-                tracing::warn!(%err, "local activity monitor failed; continuing without preemption");
-                false
-            }
-        };
-        let _ = node_events
-            .send(Event::LocalMonitor {
-                available: monitor_available,
-            })
-            .await;
-        // Capture is opt-in: at boot/login the daemon and helper may be
-        // running before any GUI exists. A reconnect must, however, restore a
-        // capture the user already requested.
-        let mut events: Option<mpsc::Receiver<InputEvent>> = None;
-        let mut captured = false;
-        if capture_requested {
-            match helper.grab().await {
-                Ok(()) => {
-                    captured = true;
-                    events = helper.take_events();
-                    if events.is_none() {
-                        tracing::warn!("helper reconnect did not expose an event stream");
-                        break;
-                    }
-                }
-                Err(err) if helper_has_no_devices(&err) => {
-                    tracing::info!("helper reconnect has no input devices yet");
-                }
-                Err(err) if helper_is_prewarming(&err) => {
-                    tracing::info!("helper reconnect is prewarming capture");
-                }
-                Err(err) => {
-                    tracing::warn!(%err, "helper reconnect grab failed");
-                    break;
-                }
-            }
-        } else if let Err(err) = helper.release().await {
-            tracing::debug!(%err, "startup helper release was a no-op");
-        }
-        tracing::info!("helper connected; local capture requested={capture_requested}");
         // A helper can disappear while this loop is idle (device removal,
         // service restart). Detect the dead reader and reconnect even when no
         // command is queued. Otherwise the daemon keeps a stale helper handle
@@ -231,457 +160,89 @@ pub(crate) async fn helper_loop(
         session_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut regrab = tokio::time::interval(Duration::from_secs(5));
         regrab.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut pending_apply: Vec<InputEvent> = Vec::new();
-        let mut release_deadline: Option<tokio::time::Instant> = None;
         loop {
-            // Warp and critical control commands outrank both the apply
-            // batch queue and local capture. The bounded apply channel only
-            // runs when no critical command is waiting, so it cannot starve
-            // release/grab during a handoff.
-            tokio::select! {
+            let flow = tokio::select! {
                 biased;
                 command = warps.recv(), if critical.is_empty() => {
-                    let Some(HelperCommand::Warp { side, along, generation, output, workspace, entry }) = command else {
-                        return;
-                    };
-                    if !apply_pending(&mut helper, &mut pending_apply).await {
-                        let _ = node_events
-                            .send(Event::WarpCompleted { generation })
-                            .await;
-                        break;
-                    }
-                    // Suppress the entry edge before the cursor moves: the
-                    // compositor can report the edge before this task would
-                    // otherwise finish logging the warp.
-                    let _ = node_events
-                        .send(Event::WarpStarted {
-                            generation,
-                        })
-                        .await;
-                    let warp_started = Instant::now();
-                    let warp_result = helper_warp(&mut helper, &side, along, output, workspace, entry).await;
-                    let _ = node_events
-                        .send(Event::WarpCompleted { generation })
-                        .await;
-                    if let Err(err) = warp_result {
-                        // A warp failure must not tear down a healthy helper:
-                        // keyboard/pointer input continues even if the
-                        // compositor rejected this one placement.
-                        tracing::warn!(%err, "edge warp failed");
-                    } else {
-                        tracing::info!(
-                            elapsed_us = warp_started.elapsed().as_micros() as u64,
-                            side,
-                            "edge warp completed"
-                        );
-                    }
+                    session.handle_warp(command, false, true, &node_events).await
                 }
                 command = commands.recv(), if critical.is_empty() => {
-                    match command {
-                        Some(HelperCommand::ApplyNow(batch)) => {
-                            let batch = InputBatch {
-                                events: coalesce_pointer_events(batch.events),
-                                ..batch
-                            };
-                            if helper.apply_fast(&batch).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(HelperCommand::Apply(batch)) => {
-                            pending_apply.extend(batch.events);
-                            // Drain all already-queued apply batches so a
-                            // 1000Hz source becomes one coalesced frame, not
-                            // one SYN per packet.
-                            while let Ok(next) = commands.try_recv() {
-                                match next {
-                                    HelperCommand::Apply(batch)
-                                    | HelperCommand::ApplyNow(batch) => {
-                                        pending_apply.extend(batch.events);
-                                    }
-                                    _ => break,
-                                }
-                            }
-                            if !apply_pending(&mut helper, &mut pending_apply).await {
-                                break;
-                            }
-                        }
-                        Some(command) => {
-                            if !apply_pending(&mut helper, &mut pending_apply).await {
-                                break;
-                            }
-                            match command {
-                                HelperCommand::ReleaseAll => {
-                                    if helper.release_all().await.is_err() {
-                                        break;
-                                    }
-                                }
-                                HelperCommand::PrepareLocal => {
-                                    if !captured {
-                                        if let Err(err) = helper.prepare().await {
-                                            tracing::debug!(%err, "helper prepare failed");
-                                        }
-                                    }
-                                }
-                                HelperCommand::GrabLocal => {
-                                    capture_requested = true;
-                                    release_deadline = None;
-                                    if captured {
-                                        // A quick return crossing landed in the
-                                        // release grace period; the device grab
-                                        // is still live.
-                                        continue;
-                                    }
-                                    match helper.grab().await {
-                                        Ok(()) => {
-                                            captured = true;
-                                            tracing::info!("local capture grabbed");
-                                            if events.is_none() {
-                                                events = helper.take_events();
-                                            }
-                                            if events.is_none() {
-                                                tracing::warn!(
-                                                    "helper grab succeeded without an event stream"
-                                                );
-                                                break;
-                                            }
-                                        }
-                                        Err(err) if helper_has_no_devices(&err) => {
-                                            captured = false;
-                                            let _ = node_events
-                                                .send(Event::InputDevicesUnavailable)
-                                                .await;
-                                        }
-                                        Err(err) if helper_is_prewarming(&err) => {
-                                            captured = false;
-                                        }
-                                        Err(_) => break,
-                                    }
-                                }
-                                HelperCommand::ReleaseLocal => {
-                                    capture_requested = false;
-                                    if captured {
-                                        release_deadline = Some(
-                                            tokio::time::Instant::now() + CAPTURE_RELEASE_GRACE,
-                                        );
-                                    } else {
-                                        release_deadline = None;
-                                        if let Some(rx) = events.as_mut() {
-                                            while rx.try_recv().is_ok() {}
-                                        }
-                                    }
-                                }
-                                HelperCommand::ReleaseLocalAck(ack) => {
-                                    capture_requested = false;
-                                    captured = false;
-                                    if let Some(rx) = events.as_mut() {
-                                        while rx.try_recv().is_ok() {}
-                                    }
-                                    let ok = helper.release().await.is_ok();
-                                    let _ = ack.send(ok);
-                                    if !ok {
-                                        break;
-                                    }
-                                }
-                                HelperCommand::Shutdown => {
-                                    let _ = helper.shutdown().await;
-                                    return;
-                                }
-                                HelperCommand::Warp { side, along, generation, output, workspace, entry } => {
-                                    let _ = node_events
-                                        .send(Event::WarpStarted {
-                                            generation,
-                                        })
-                                        .await;
-                                    let warp_started = Instant::now();
-                                    let warp_result = helper_warp(&mut helper, &side, along, output, workspace, entry).await;
-                                    let _ = node_events
-                                        .send(Event::WarpCompleted { generation })
-                                        .await;
-                                    if let Err(err) = warp_result {
-                                        tracing::warn!(%err, "edge warp failed");
-                                    } else {
-                                        tracing::info!(
-                                            elapsed_us = warp_started.elapsed().as_micros() as u64,
-                                            side,
-                                            "edge warp completed"
-                                        );
-                                    }
-                                }
-                                HelperCommand::Apply(_) => {}
-                                HelperCommand::ApplyNow(batch) => {
-                                    let batch = InputBatch {
-                                        events: coalesce_pointer_events(batch.events),
-                                        ..batch
-                                    };
-                                    if helper.apply_fast(&batch).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        None => return,
-                    }
+                    let Some(command) = command else { return; };
+                    session
+                        .handle_command(command, false, &mut commands, &node_events)
+                        .await
                 }
                 command = critical.recv() => {
                     let Some(command) = command else { return; };
-                    if !apply_pending(&mut helper, &mut pending_apply).await {
-                        break;
-                    }
-                    let ok = match command {
-                        HelperCommand::ReleaseAll => helper.release_all().await.is_ok(),
-                        HelperCommand::ReleaseLocal => {
-                            capture_requested = false;
-                            if captured {
-                                release_deadline = Some(
-                                    tokio::time::Instant::now() + CAPTURE_RELEASE_GRACE,
-                                );
-                                true
-                            } else {
-                                release_deadline = None;
-                                if let Some(rx) = events.as_mut() {
-                                    while rx.try_recv().is_ok() {}
-                                }
-                                helper.release().await.is_ok()
-                            }
-                        }
-                        HelperCommand::ReleaseLocalAck(ack) => {
-                            capture_requested = false;
-                            captured = false;
-                            if let Some(rx) = events.as_mut() {
-                                while rx.try_recv().is_ok() {}
-                            }
-                            let ok = helper.release().await.is_ok();
-                            let _ = ack.send(ok);
-                            ok
-                        }
-                        HelperCommand::PrepareLocal => {
-                            if !captured {
-                                if let Err(err) = helper.prepare().await {
-                                    tracing::debug!(%err, "helper prepare failed");
-                                }
-                            }
-                            true
-                        }
-                        HelperCommand::GrabLocal => {
-                            capture_requested = true;
-                            release_deadline = None;
-                            if captured {
-                                true
-                            } else {
-                            match helper.grab().await {
-                                Ok(()) => {
-                                    captured = true;
-                                    if events.is_none() {
-                                        events = helper.take_events();
-                                    }
-                                    events.is_some()
-                                }
-                                Err(err) if helper_has_no_devices(&err) => {
-                                    captured = false;
-                                    let _ = node_events
-                                        .send(Event::InputDevicesUnavailable)
-                                        .await;
-                                    true
-                                }
-                                Err(err) if helper_is_prewarming(&err) => {
-                                    captured = false;
-                                    true
-                                }
-                                Err(_) => false,
-                            }
-                            }
-                        }
-                        HelperCommand::Shutdown => {
-                            let _ = helper.shutdown().await;
-                            false
-                        }
-                        HelperCommand::Warp { side, along, generation, output, workspace, entry } => {
-                            let _ = node_events
-                                .send(Event::WarpStarted {
-                                    generation,
-                                })
-                                .await;
-                            let warp_started = Instant::now();
-                            let ok = helper_warp(&mut helper, &side, along, output, workspace, entry).await.is_ok();
-                            let _ = node_events
-                                .send(Event::WarpCompleted { generation })
-                                .await;
-                            tracing::info!(
-                                elapsed_us = warp_started.elapsed().as_micros() as u64,
-                                side,
-                                "edge warp completed"
-                            );
-                            ok
-                        }
-                        HelperCommand::Apply(_) => true,
-                        HelperCommand::ApplyNow(batch) => {
-                            let batch = InputBatch {
-                                events: coalesce_pointer_events(batch.events),
-                                ..batch
-                            };
-                            helper.apply_fast(&batch).await.is_ok()
-                        }
-                    };
-                    if !ok {
-                        break;
-                    }
+                    session
+                        .handle_command(command, true, &mut commands, &node_events)
+                        .await
                 }
                 event = async {
-                    match events.as_mut() {
+                    match session.events.as_mut() {
                         Some(events) => events.recv().await,
                         None => std::future::pending().await,
                     }
-                } => {
-                    match event {
-                        Some(event) => {
-                            // Local capture must never block the control
-                            // path. If the node is temporarily behind, drop a
-                            // pointer frame rather than delaying release/warp.
-                            if input_tx.try_send(event).is_err() {
-                                tracing::debug!("local input queue full; dropping frame");
-                            }
+                } => match event {
+                    Some(event) => {
+                        // Local capture must never block the control path. If
+                        // the node is temporarily behind, drop a pointer frame
+                        // rather than delaying release/warp.
+                        if input_tx.try_send(event).is_err() {
+                            tracing::debug!("local input queue full; dropping frame");
                         }
-                        None => break,
+                        Flow::Continue
                     }
-                }
+                    None => Flow::Reconnect,
+                },
                 event = async {
-                    match control_events.as_mut() {
+                    match session.control_events.as_mut() {
                         Some(control) => control.recv().await,
                         None => std::future::pending().await,
                     }
-                } => {
-                    let Some(event) = event else { break; };
-                    match event {
-                        HelperEvent::CaptureUpdate(update) => {
-                            if update.ok {
-                                if !capture_update_applies(capture_requested, update.ok) {
-                                    // A release raced the deferred grab. Undo
-                                    // the helper side instead of marking a
-                                    // released capture as live.
-                                    let _ = helper.release().await;
-                                    continue;
-                                }
-                                captured = true;
-                                if events.is_none() {
-                                    events = helper.take_events();
-                                }
-                                if events.is_some() {
-                                    tracing::info!("local capture grabbed");
-                                } else {
-                                    tracing::warn!("helper grab succeeded without an event stream");
-                                    break;
-                                }
-                            } else {
-                                captured = false;
-                                if update.message.contains("no keyboard or pointer found") {
-                                    let _ = node_events.send(Event::InputDevicesUnavailable).await;
-                                } else {
-                                    tracing::debug!(
-                                        message = %update.message,
-                                        "deferred capture failed"
-                                    );
-                                }
-                            }
-                        }
-                        HelperEvent::LocalActivity { key } => {
-                            if !monitor_available {
-                                // Activity can have been queued before a
-                                // MonitorLost; only an explicit MonitorReady
-                                // may re-enable remote edge attribution. Drop
-                                // the stale frame.
-                                continue;
-                            }
-                            let _ = node_events.send(Event::LocalActivity { key }).await;
-                        }
-                        HelperEvent::LocalKey { event } => {
-                            let _ = node_events.send(Event::LocalKey { event }).await;
-                        }
-                        HelperEvent::MonitorLost => {
-                            if monitor_available {
-                                monitor_available = false;
-                                let _ = node_events
-                                    .send(Event::LocalMonitor { available: false })
-                                    .await;
-                            }
-                        }
-                        HelperEvent::MonitorReady => {
-                            if !monitor_available {
-                                monitor_available = true;
-                                let _ = node_events
-                                    .send(Event::LocalMonitor { available: true })
-                                    .await;
-                            }
-                        }
-                        // Tasks 2.5 (outputs), 2.6 (edge), and 2.7 (UIPI
-                        // capture state) own these events. The wire and
-                        // channel contract exists, but the helper does not
-                        // produce them yet.
-                        event @ (HelperEvent::Outputs(_)
-                        | HelperEvent::Edge { .. }
-                        | HelperEvent::CaptureBlocked { .. }
-                        | HelperEvent::CaptureReady { .. }) => {
-                            tracing::debug!(?event, "helper control event has no consumer yet");
-                        }
-                    }
-                }
+                } => match event {
+                    Some(event) => session.handle_control_event(event, &node_events).await,
+                    None => Flow::Reconnect,
+                },
                 _ = async {
-                    match release_deadline {
+                    match session.release_deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending().await,
                     }
-                }, if release_deadline.is_some() => {
-                    release_deadline = None;
-                    captured = false;
-                    if let Some(rx) = events.as_mut() {
-                        while rx.try_recv().is_ok() {}
-                    }
-                    if helper.release().await.is_err() {
-                        break;
-                    }
+                }, if session.release_deadline.is_some() => {
+                    session.flush_release_deadline().await
                 }
                 _ = health.tick() => {
-                    if helper.is_closed() {
+                    if session.is_closed() {
                         tracing::warn!("helper connection closed; reconnecting");
-                        break;
+                        Flow::Reconnect
+                    } else {
+                        Flow::Continue
                     }
                 }
                 _ = session_tick.tick(), if cfg!(windows) => {
                     if helper_path(&path, pipe_prefix.as_deref()) != active_path {
                         tracing::info!("active Windows session changed; reconnecting helper");
-                        break;
+                        Flow::Reconnect
+                    } else {
+                        Flow::Continue
                     }
                 }
-                _ = regrab.tick(), if capture_requested && !captured => {
-                    match helper.grab().await {
-                        Ok(()) => {
-                            captured = true;
-                            if events.is_none() {
-                                events = helper.take_events();
-                            }
-                            if events.is_some() {
-                                tracing::info!("local input devices appeared; grabbing");
-                            } else {
-                                break;
-                            }
-                        }
-                        Err(err) if helper_has_no_devices(&err) => {
-                            let _ = node_events.send(Event::InputDevicesUnavailable).await;
-                        }
-                        Err(err) if helper_is_prewarming(&err) => {
-                            // The helper will send CaptureUpdate::ok when the
-                            // deferred grab completes; never wait for a device
-                            // scan on the command path.
-                            captured = false;
-                        }
-                        Err(err) => tracing::warn!(%err, "helper re-grab failed"),
-                    }
+                _ = regrab.tick(), if session.capture_requested && !session.captured => {
+                    session.regrab(&node_events).await
                 }
+            };
+            match flow {
+                Flow::Continue => {}
+                Flow::Reconnect => break,
+                Flow::Exit => return,
             }
         }
         tracing::warn!("helper connection lost; reconnecting");
         // A reconnect has to re-establish the monitor before remote edge
         // attribution becomes trustworthy again.
-        if monitor_available {
+        capture_requested = session.capture_requested;
+        if session.monitor_available {
             let _ = node_events
                 .send(Event::LocalMonitor { available: false })
                 .await;

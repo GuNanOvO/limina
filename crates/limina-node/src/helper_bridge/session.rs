@@ -1,0 +1,524 @@
+//! Per-connection helper state machine.
+//!
+//! `helper_loop` owns connection/retry and the `select!` orchestration; this
+//! module owns the state that lives for one helper connection: the client,
+//! capture state, event receivers, and the deferred release deadline.
+
+use std::io;
+use std::time::Instant;
+
+use limina_helper::{HelperClient, HelperEvent};
+use limina_proto::{InputBatch, InputEvent};
+use tokio::sync::mpsc;
+
+use crate::events::Event;
+
+use super::{
+    CAPTURE_RELEASE_GRACE, HelperCommand, capture_update_applies, coalesce_pointer_events,
+    helper_has_no_devices, helper_is_prewarming, helper_warp,
+};
+
+/// What the connection loop must do after delegating work to the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Flow {
+    /// Keep this connection and continue the select loop.
+    Continue,
+    /// Drop this helper connection and retry after the usual backoff.
+    Reconnect,
+    /// Stop the helper task entirely.
+    Exit,
+}
+
+/// Startup failure classification for the connection/retry loop.
+pub(crate) enum StartFailure {
+    /// Retry the connection after the usual backoff.
+    Retry,
+    /// Stop the helper task; reconnecting cannot recover this helper.
+    Fatal,
+}
+
+enum GrabOutcome {
+    Grabbed,
+    NoStream,
+    NoDevices,
+    Prewarming,
+    Failed(io::Error),
+}
+
+pub(crate) struct HelperSession {
+    client: HelperClient,
+    pub(super) captured: bool,
+    pub(super) capture_requested: bool,
+    pub(super) events: Option<mpsc::Receiver<InputEvent>>,
+    pub(super) control_events: Option<mpsc::Receiver<HelperEvent>>,
+    pending_apply: Vec<InputEvent>,
+    pub(super) release_deadline: Option<tokio::time::Instant>,
+    pub(super) monitor_available: bool,
+}
+
+impl HelperSession {
+    /// Wrap a freshly connected client. Building the session before the
+    /// handshake keeps the connection and its receivers alive through a retry
+    /// backoff, matching the pre-extraction inline locals.
+    pub(crate) fn new(client: HelperClient, capture_requested: bool) -> Self {
+        Self {
+            client,
+            captured: false,
+            capture_requested,
+            events: None,
+            control_events: None,
+            pending_apply: Vec::new(),
+            release_deadline: None,
+            monitor_available: false,
+        }
+    }
+
+    /// Finish the startup handshake and restore the previous capture intent.
+    /// Version mismatch and warmup failures ask the loop to reconnect; an
+    /// unreadable capture event stream or an unexpected grab failure ends the
+    /// helper task, exactly as before.
+    pub(crate) async fn start(
+        &mut self,
+        node_events: &mpsc::Sender<Event>,
+    ) -> Result<(), StartFailure> {
+        let expected_version = limina_helper::wire_version();
+        match self.client.version().await {
+            Ok(version) if version == expected_version => {}
+            Ok(version) => {
+                tracing::warn!(
+                    version,
+                    expected = %expected_version,
+                    "helper protocol/package version mismatch; refusing this helper"
+                );
+                return Err(StartFailure::Retry);
+            }
+            Err(err) => {
+                tracing::warn!(%err, "helper version request failed; retrying");
+                return Err(StartFailure::Retry);
+            }
+        }
+        self.control_events = self.client.take_control_events();
+        if let Err(err) = self.client.warmup().await {
+            tracing::warn!(%err, "helper warmup failed; retrying");
+            return Err(StartFailure::Retry);
+        }
+        // Local-monitor health for this helper connection. The first activity
+        // frame after a hotplug proves the helper's monitor recovered without
+        // the daemon polling discover().
+        self.monitor_available = match self.client.monitor_local().await {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "local activity monitor failed; continuing without preemption"
+                );
+                false
+            }
+        };
+        let _ = node_events
+            .send(Event::LocalMonitor {
+                available: self.monitor_available,
+            })
+            .await;
+        // Capture is opt-in: at boot/login the daemon and helper may be
+        // running before any GUI exists. A reconnect must, however, restore a
+        // capture the user already requested.
+        if self.capture_requested {
+            match self.grab().await {
+                GrabOutcome::Grabbed => {}
+                GrabOutcome::NoStream => {
+                    tracing::warn!("helper reconnect did not expose an event stream");
+                    return Err(StartFailure::Fatal);
+                }
+                GrabOutcome::NoDevices => {
+                    tracing::info!("helper reconnect has no input devices yet");
+                }
+                GrabOutcome::Prewarming => {
+                    tracing::info!("helper reconnect is prewarming capture");
+                }
+                GrabOutcome::Failed(err) => {
+                    tracing::warn!(%err, "helper reconnect grab failed");
+                    return Err(StartFailure::Fatal);
+                }
+            }
+        } else if let Err(err) = self.client.release().await {
+            tracing::debug!(%err, "startup helper release was a no-op");
+        }
+        tracing::info!(
+            "helper connected; local capture requested={}",
+            self.capture_requested
+        );
+        Ok(())
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.client.is_closed()
+    }
+
+    /// Flush locally queued input as one coalesced frame. A failed apply
+    /// means the helper connection is unusable, matching the old inline
+    /// `apply_pending` helper.
+    pub(crate) async fn apply_pending(&mut self) -> bool {
+        if self.pending_apply.is_empty() {
+            return true;
+        }
+        let events = coalesce_pointer_events(std::mem::take(&mut self.pending_apply));
+        self.client
+            .apply_fast(&InputBatch {
+                epoch: 0,
+                seq: 0,
+                events,
+            })
+            .await
+            .is_ok()
+    }
+
+    /// Execute one command from the normal (`critical == false`) or unbounded
+    /// critical queue. Both queues share one executor; the flag selects only
+    /// the genuinely different ack/ordering behavior.
+    pub(crate) async fn handle_command(
+        &mut self,
+        command: HelperCommand,
+        critical: bool,
+        commands: &mut mpsc::Receiver<HelperCommand>,
+        node_events: &mpsc::Sender<Event>,
+    ) -> Flow {
+        match command {
+            HelperCommand::Apply(batch) if !critical => {
+                self.pending_apply.extend(batch.events);
+                // Drain all already-queued apply batches so a 1000Hz source
+                // becomes one coalesced frame, not one SYN per packet.
+                while let Ok(next) = commands.try_recv() {
+                    match next {
+                        HelperCommand::Apply(batch) | HelperCommand::ApplyNow(batch) => {
+                            self.pending_apply.extend(batch.events);
+                        }
+                        _ => break,
+                    }
+                }
+                if self.apply_pending().await {
+                    Flow::Continue
+                } else {
+                    Flow::Reconnect
+                }
+            }
+            HelperCommand::ApplyNow(batch) if !critical => self.apply_now(batch).await,
+            command => {
+                // Everything else flushes locally queued input first so an
+                // apply cannot overtake a release, grab, or shutdown.
+                if !self.apply_pending().await {
+                    return Flow::Reconnect;
+                }
+                match command {
+                    HelperCommand::ApplyNow(batch) => self.apply_now(batch).await,
+                    HelperCommand::ReleaseAll => {
+                        if self.client.release_all().await.is_ok() {
+                            Flow::Continue
+                        } else {
+                            Flow::Reconnect
+                        }
+                    }
+                    HelperCommand::ReleaseLocal => {
+                        self.capture_requested = false;
+                        if self.captured {
+                            self.release_deadline =
+                                Some(tokio::time::Instant::now() + CAPTURE_RELEASE_GRACE);
+                            Flow::Continue
+                        } else {
+                            self.release_deadline = None;
+                            self.drain_events();
+                            // The normal queue never re-sends a physical
+                            // release that the startup/connection path
+                            // already performed; the critical queue does.
+                            if critical && self.client.release().await.is_err() {
+                                Flow::Reconnect
+                            } else {
+                                Flow::Continue
+                            }
+                        }
+                    }
+                    HelperCommand::ReleaseLocalAck(ack) => {
+                        self.capture_requested = false;
+                        self.captured = false;
+                        self.drain_events();
+                        let ok = self.client.release().await.is_ok();
+                        let _ = ack.send(ok);
+                        if ok { Flow::Continue } else { Flow::Reconnect }
+                    }
+                    HelperCommand::PrepareLocal => {
+                        if !self.captured {
+                            if let Err(err) = self.client.prepare().await {
+                                tracing::debug!(%err, "helper prepare failed");
+                            }
+                        }
+                        Flow::Continue
+                    }
+                    HelperCommand::GrabLocal => {
+                        self.capture_requested = true;
+                        self.release_deadline = None;
+                        if self.captured {
+                            // A quick return crossing landed in the release
+                            // grace period; the device grab is still live.
+                            return Flow::Continue;
+                        }
+                        let outcome = self.grab().await;
+                        // The critical queue is the focus path: it has never
+                        // logged the deferred grab on success.
+                        if !critical
+                            && matches!(outcome, GrabOutcome::Grabbed | GrabOutcome::NoStream)
+                        {
+                            tracing::info!("local capture grabbed");
+                        }
+                        match outcome {
+                            GrabOutcome::Grabbed => Flow::Continue,
+                            GrabOutcome::NoStream => {
+                                if !critical {
+                                    tracing::warn!("helper grab succeeded without an event stream");
+                                }
+                                Flow::Reconnect
+                            }
+                            GrabOutcome::NoDevices => {
+                                let _ = node_events.send(Event::InputDevicesUnavailable).await;
+                                Flow::Continue
+                            }
+                            GrabOutcome::Prewarming => Flow::Continue,
+                            GrabOutcome::Failed(_) => Flow::Reconnect,
+                        }
+                    }
+                    HelperCommand::Shutdown => {
+                        let _ = self.client.shutdown().await;
+                        // The normal queue ends the task; a shutdown routed
+                        // through the critical queue has always reconnected.
+                        if critical {
+                            Flow::Reconnect
+                        } else {
+                            Flow::Exit
+                        }
+                    }
+                    warp @ HelperCommand::Warp { .. } => {
+                        self.handle_warp(Some(warp), critical, false, node_events)
+                            .await
+                    }
+                    HelperCommand::Apply(_) => Flow::Continue,
+                }
+            }
+        }
+    }
+
+    /// Warp priority arm or a warp arriving on a command queue. `flush`
+    /// selects the priority-arm contract: flush pending input first and emit
+    /// `WarpCompleted` if that flush fails.
+    pub(crate) async fn handle_warp(
+        &mut self,
+        command: Option<HelperCommand>,
+        critical: bool,
+        flush: bool,
+        node_events: &mpsc::Sender<Event>,
+    ) -> Flow {
+        let Some(HelperCommand::Warp {
+            side,
+            along,
+            generation,
+            output,
+            workspace,
+            entry,
+        }) = command
+        else {
+            return Flow::Exit;
+        };
+        if flush && !self.apply_pending().await {
+            let _ = node_events.send(Event::WarpCompleted { generation }).await;
+            return Flow::Reconnect;
+        }
+        // Suppress the entry edge before the cursor moves: the compositor can
+        // report the edge before this task would otherwise finish logging the
+        // warp.
+        let _ = node_events.send(Event::WarpStarted { generation }).await;
+        let warp_started = Instant::now();
+        let warp_result =
+            helper_warp(&mut self.client, &side, along, output, workspace, entry).await;
+        let _ = node_events.send(Event::WarpCompleted { generation }).await;
+        if critical {
+            tracing::info!(
+                elapsed_us = warp_started.elapsed().as_micros() as u64,
+                side,
+                "edge warp completed"
+            );
+            if warp_result.is_ok() {
+                Flow::Continue
+            } else {
+                Flow::Reconnect
+            }
+        } else {
+            if let Err(err) = warp_result {
+                // A warp failure must not tear down a healthy helper:
+                // keyboard/pointer input continues even if the compositor
+                // rejected this one placement.
+                tracing::warn!(%err, "edge warp failed");
+            } else {
+                tracing::info!(
+                    elapsed_us = warp_started.elapsed().as_micros() as u64,
+                    side,
+                    "edge warp completed"
+                );
+            }
+            Flow::Continue
+        }
+    }
+
+    /// Apply one ordered helper control event. A closed control channel is
+    /// handled by the loop (which reconnects); every event here either
+    /// continues or reports the connection as broken.
+    pub(crate) async fn handle_control_event(
+        &mut self,
+        event: HelperEvent,
+        node_events: &mpsc::Sender<Event>,
+    ) -> Flow {
+        match event {
+            HelperEvent::CaptureUpdate(update) => {
+                if update.ok {
+                    if !capture_update_applies(self.capture_requested, update.ok) {
+                        // A release raced the deferred grab. Undo the helper
+                        // side instead of marking a released capture as live.
+                        let _ = self.client.release().await;
+                        return Flow::Continue;
+                    }
+                    self.captured = true;
+                    if self.events.is_none() {
+                        self.events = self.client.take_events();
+                    }
+                    if self.events.is_some() {
+                        tracing::info!("local capture grabbed");
+                    } else {
+                        tracing::warn!("helper grab succeeded without an event stream");
+                        return Flow::Reconnect;
+                    }
+                } else {
+                    self.captured = false;
+                    if update.message.contains("no keyboard or pointer found") {
+                        let _ = node_events.send(Event::InputDevicesUnavailable).await;
+                    } else {
+                        tracing::debug!(
+                            message = %update.message,
+                            "deferred capture failed"
+                        );
+                    }
+                }
+            }
+            HelperEvent::LocalActivity { key } => {
+                if !self.monitor_available {
+                    // Activity can have been queued before a MonitorLost;
+                    // only an explicit MonitorReady may re-enable remote edge
+                    // attribution. Drop the stale frame.
+                    return Flow::Continue;
+                }
+                let _ = node_events.send(Event::LocalActivity { key }).await;
+            }
+            HelperEvent::LocalKey { event } => {
+                let _ = node_events.send(Event::LocalKey { event }).await;
+            }
+            HelperEvent::MonitorLost => {
+                if self.monitor_available {
+                    self.monitor_available = false;
+                    let _ = node_events
+                        .send(Event::LocalMonitor { available: false })
+                        .await;
+                }
+            }
+            HelperEvent::MonitorReady => {
+                if !self.monitor_available {
+                    self.monitor_available = true;
+                    let _ = node_events
+                        .send(Event::LocalMonitor { available: true })
+                        .await;
+                }
+            }
+            // Tasks 2.5 (outputs), 2.6 (edge), and 2.7 (UIPI capture state)
+            // own these events. The wire and channel contract exists, but the
+            // helper does not produce them yet.
+            event @ (HelperEvent::Outputs(_)
+            | HelperEvent::Edge { .. }
+            | HelperEvent::CaptureBlocked { .. }
+            | HelperEvent::CaptureReady { .. }) => {
+                tracing::debug!(?event, "helper control event has no consumer yet");
+            }
+        }
+        Flow::Continue
+    }
+
+    /// Release the physical grab once the post-focus grace deadline expires.
+    pub(crate) async fn flush_release_deadline(&mut self) -> Flow {
+        self.release_deadline = None;
+        self.captured = false;
+        self.drain_events();
+        if self.client.release().await.is_err() {
+            Flow::Reconnect
+        } else {
+            Flow::Continue
+        }
+    }
+
+    /// Retry a requested grab while the helper has no devices yet. Runs only
+    /// while capture is requested and not held.
+    pub(crate) async fn regrab(&mut self, node_events: &mpsc::Sender<Event>) -> Flow {
+        match self.grab().await {
+            GrabOutcome::Grabbed => {
+                tracing::info!("local input devices appeared; grabbing");
+                Flow::Continue
+            }
+            GrabOutcome::NoStream => Flow::Reconnect,
+            GrabOutcome::NoDevices => {
+                let _ = node_events.send(Event::InputDevicesUnavailable).await;
+                Flow::Continue
+            }
+            GrabOutcome::Prewarming => Flow::Continue,
+            GrabOutcome::Failed(err) => {
+                tracing::warn!(%err, "helper re-grab failed");
+                Flow::Continue
+            }
+        }
+    }
+
+    async fn grab(&mut self) -> GrabOutcome {
+        match self.client.grab().await {
+            Ok(()) => {
+                self.captured = true;
+                if self.events.is_none() {
+                    self.events = self.client.take_events();
+                }
+                if self.events.is_some() {
+                    GrabOutcome::Grabbed
+                } else {
+                    GrabOutcome::NoStream
+                }
+            }
+            Err(err) if helper_has_no_devices(&err) => {
+                self.captured = false;
+                GrabOutcome::NoDevices
+            }
+            Err(err) if helper_is_prewarming(&err) => {
+                self.captured = false;
+                GrabOutcome::Prewarming
+            }
+            Err(err) => GrabOutcome::Failed(err),
+        }
+    }
+
+    async fn apply_now(&mut self, batch: InputBatch) -> Flow {
+        let batch = InputBatch {
+            events: coalesce_pointer_events(batch.events),
+            ..batch
+        };
+        if self.client.apply_fast(&batch).await.is_ok() {
+            Flow::Continue
+        } else {
+            Flow::Reconnect
+        }
+    }
+
+    fn drain_events(&mut self) {
+        if let Some(rx) = self.events.as_mut() {
+            while rx.try_recv().is_ok() {}
+        }
+    }
+}
