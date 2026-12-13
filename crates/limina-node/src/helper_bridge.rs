@@ -1196,7 +1196,10 @@ mod capture_release_tests {
     }
 }
 
-#[cfg(test)]
+// The fake helper is a Unix-socket server; the wire behavior it pins is
+// platform-independent, so Windows keeps the runtime tests but omits this
+// harness rather than carrying a second socket implementation.
+#[cfg(all(test, unix))]
 mod helper_loop_ordering_tests {
     use std::time::Duration;
 
