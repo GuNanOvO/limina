@@ -1733,4 +1733,40 @@ mod helper_loop_ordering_tests {
             "control events must not issue helper commands: {rest:?}"
         );
     }
+
+    #[tokio::test]
+    async fn stale_capture_update_releases_and_failure_reports_unavailable() {
+        let mut fixture = start().await;
+
+        // Startup never requested capture, so an unsolicited successful
+        // update must undo the helper-side grab and surface no node event.
+        fixture.script(WireMessage::Captured {
+            ok: true,
+            message: "late grab".to_owned(),
+        });
+        assert_eq!(next_observed(&mut fixture.observed).await.kind, "release");
+
+        // A failed update is reported as unavailable devices.
+        fixture.script(WireMessage::Captured {
+            ok: false,
+            message: "no keyboard or pointer found".to_owned(),
+        });
+        assert!(matches!(
+            next_node_event(&mut fixture.node_events).await,
+            Event::InputDevicesUnavailable
+        ));
+        assert!(
+            matches!(
+                fixture.node_events.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "stale capture update must not surface another node event"
+        );
+
+        let rest = shutdown(fixture).await;
+        assert!(
+            rest.iter().all(|item| item.kind == "shutdown"),
+            "unexpected helper commands after capture updates: {rest:?}"
+        );
+    }
 }
