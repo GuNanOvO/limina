@@ -10,14 +10,14 @@ use limina_ipc::ControlWriteHalf;
 use limina_ipc::connect;
 
 pub mod session;
-use limina_proto::{InputBatch, InputEvent};
+use limina_proto::{InputBatch, InputEvent, OutputAnnounce};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 /// Helper wire-protocol version. A daemon refuses a helper with a different
 /// value rather than interpreting an incompatible request stream.
-pub const PROTOCOL_VERSION: &str = "2";
+pub const PROTOCOL_VERSION: &str = "3";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn wire_version() -> String {
@@ -41,7 +41,7 @@ pub enum Request {
     Shutdown,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WireMessage {
     Reply {
@@ -70,10 +70,68 @@ pub enum WireMessage {
         ok: bool,
         message: String,
     },
+    /// Display outputs available to the interactive session. Produced by the
+    /// Windows output reporting.
+    Outputs {
+        outputs: Vec<OutputAnnounce>,
+    },
+    /// A pointer reached a physical outer edge. Produced by the Windows edge
+    /// edge detection.
+    Edge {
+        output: u16,
+        side: String,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    /// Injection is blocked at an integrity boundary. Produced by the UIPI
+    /// UIPI boundary detection.
+    CaptureBlocked {
+        reason: String,
+        generation: u32,
+    },
+    /// Injection may resume after a `CaptureBlocked`. Produced by the UIPI
+    /// UIPI boundary detection.
+    CaptureReady {
+        generation: u32,
+    },
+}
+
+/// Control-plane event from the helper. The reader preserves wire order on a
+/// single bounded channel; input events keep their separate data-plane
+/// channel because a slow consumer may drop them without losing control.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HelperEvent {
+    CaptureUpdate(CaptureUpdate),
+    LocalActivity {
+        key: bool,
+    },
+    LocalKey {
+        event: InputEvent,
+    },
+    MonitorLost,
+    MonitorReady,
+    Outputs(Vec<OutputAnnounce>),
+    Edge {
+        output: u16,
+        side: String,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    CaptureBlocked {
+        reason: String,
+        generation: u32,
+    },
+    CaptureReady {
+        generation: u32,
+    },
 }
 
 /// Result of a grab that the helper completed after acknowledging it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CaptureUpdate {
     pub ok: bool,
     pub message: String,
@@ -83,11 +141,7 @@ pub struct HelperClient {
     writer: ControlWriteHalf,
     replies: mpsc::Receiver<WireMessage>,
     events: Option<mpsc::Receiver<InputEvent>>,
-    activity: Option<mpsc::Receiver<bool>>,
-    local_keys: Option<mpsc::Receiver<InputEvent>>,
-    lost: Option<mpsc::Receiver<()>>,
-    ready: Option<mpsc::Receiver<()>>,
-    captures: Option<mpsc::Receiver<CaptureUpdate>>,
+    control: Option<mpsc::Receiver<HelperEvent>>,
     reader: JoinHandle<()>,
 }
 
@@ -120,11 +174,7 @@ impl HelperClient {
         let (mut read, write) = return Err(io::Error::other("unsupported platform"));
         let (reply_tx, replies) = mpsc::channel(64);
         let (event_tx, events) = mpsc::channel(1024);
-        let (activity_tx, activity) = mpsc::channel::<bool>(16);
-        let (key_tx, local_keys) = mpsc::channel::<InputEvent>(128);
-        let (lost_tx, lost) = mpsc::channel(4);
-        let (ready_tx, ready) = mpsc::channel(4);
-        let (capture_tx, captures) = mpsc::channel(4);
+        let (control_tx, control) = mpsc::channel(64);
         let reader = tokio::spawn(async move {
             let mut line = String::new();
             loop {
@@ -151,20 +201,54 @@ impl HelperClient {
                                 let _ = event_tx.try_send(event);
                             }
                         }
+                        // Control events share one bounded channel so their
+                        // wire order survives; a full queue drops the frame
+                        // rather than stalling replies or input.
                         Ok(WireMessage::LocalActivity { key }) => {
-                            let _ = activity_tx.try_send(key);
+                            let _ = control_tx.try_send(HelperEvent::LocalActivity { key });
                         }
                         Ok(WireMessage::LocalKey { event }) => {
-                            let _ = key_tx.try_send(event);
+                            let _ = control_tx.try_send(HelperEvent::LocalKey { event });
                         }
                         Ok(WireMessage::MonitorLost) => {
-                            let _ = lost_tx.try_send(());
+                            let _ = control_tx.try_send(HelperEvent::MonitorLost);
                         }
                         Ok(WireMessage::MonitorReady) => {
-                            let _ = ready_tx.try_send(());
+                            let _ = control_tx.try_send(HelperEvent::MonitorReady);
                         }
                         Ok(WireMessage::Captured { ok, message }) => {
-                            let _ = capture_tx.try_send(CaptureUpdate { ok, message });
+                            let _ =
+                                control_tx.try_send(HelperEvent::CaptureUpdate(CaptureUpdate {
+                                    ok,
+                                    message,
+                                }));
+                        }
+                        Ok(WireMessage::Outputs { outputs }) => {
+                            let _ = control_tx.try_send(HelperEvent::Outputs(outputs));
+                        }
+                        Ok(WireMessage::Edge {
+                            output,
+                            side,
+                            x,
+                            y,
+                            width,
+                            height,
+                        }) => {
+                            let _ = control_tx.try_send(HelperEvent::Edge {
+                                output,
+                                side,
+                                x,
+                                y,
+                                width,
+                                height,
+                            });
+                        }
+                        Ok(WireMessage::CaptureBlocked { reason, generation }) => {
+                            let _ = control_tx
+                                .try_send(HelperEvent::CaptureBlocked { reason, generation });
+                        }
+                        Ok(WireMessage::CaptureReady { generation }) => {
+                            let _ = control_tx.try_send(HelperEvent::CaptureReady { generation });
                         }
                         Err(err) => {
                             eprintln!("limina-helper-client: bad line: {err}");
@@ -182,11 +266,7 @@ impl HelperClient {
             writer: write,
             replies,
             events: Some(events),
-            activity: Some(activity),
-            local_keys: Some(local_keys),
-            lost: Some(lost),
-            ready: Some(ready),
-            captures: Some(captures),
+            control: Some(control),
             reader,
         })
     }
@@ -195,8 +275,8 @@ impl HelperClient {
         self.events.take()
     }
 
-    pub fn take_capture_updates(&mut self) -> Option<mpsc::Receiver<CaptureUpdate>> {
-        self.captures.take()
+    pub fn take_control_events(&mut self) -> Option<mpsc::Receiver<HelperEvent>> {
+        self.control.take()
     }
 
     /// True once the reader has seen EOF or a protocol/read error. The daemon
@@ -219,22 +299,6 @@ impl HelperClient {
 
     pub async fn stop_local_monitor(&mut self) -> io::Result<()> {
         self.request(Request::MonitorStop).await.map(|_| ())
-    }
-
-    pub fn take_local_activity(&mut self) -> Option<mpsc::Receiver<bool>> {
-        self.activity.take()
-    }
-
-    pub fn take_local_keys(&mut self) -> Option<mpsc::Receiver<InputEvent>> {
-        self.local_keys.take()
-    }
-
-    pub fn take_monitor_lost(&mut self) -> Option<mpsc::Receiver<()>> {
-        self.lost.take()
-    }
-
-    pub fn take_monitor_ready(&mut self) -> Option<mpsc::Receiver<()>> {
-        self.ready.take()
     }
 
     pub async fn ping(&mut self) -> io::Result<()> {
@@ -294,7 +358,11 @@ impl HelperClient {
                 | Ok(Some(WireMessage::LocalKey { .. }))
                 | Ok(Some(WireMessage::MonitorLost))
                 | Ok(Some(WireMessage::MonitorReady))
-                | Ok(Some(WireMessage::Captured { .. })) => continue,
+                | Ok(Some(WireMessage::Captured { .. }))
+                | Ok(Some(WireMessage::Outputs { .. }))
+                | Ok(Some(WireMessage::Edge { .. }))
+                | Ok(Some(WireMessage::CaptureBlocked { .. }))
+                | Ok(Some(WireMessage::CaptureReady { .. })) => continue,
                 Ok(None) => return Err(io::Error::other("helper closed the connection")),
                 Err(_) => {
                     return Err(io::Error::new(
@@ -315,39 +383,140 @@ impl Drop for HelperClient {
 
 #[cfg(test)]
 mod protocol_version_tests {
-    use super::{PACKAGE_VERSION, PROTOCOL_VERSION, wire_version};
+    use super::{PACKAGE_VERSION, PROTOCOL_VERSION, WireMessage, wire_version};
+    use limina_proto::OutputAnnounce;
 
     #[test]
     fn wire_version_carries_protocol_and_package_versions() {
         let version = wire_version();
-        assert!(version.contains(&format!("protocol={PROTOCOL_VERSION}")));
+        assert_eq!(version, format!("protocol=3;package={PACKAGE_VERSION}"));
         assert!(version.contains(&format!("package={PACKAGE_VERSION}")));
     }
 
     #[test]
+    fn old_protocol_two_is_rejected_by_exact_comparison() {
+        let old = format!("protocol=2;package={PACKAGE_VERSION}");
+        assert_eq!(PROTOCOL_VERSION, "3");
+        assert_ne!(wire_version(), old);
+    }
+
+    #[test]
     fn monitor_ready_is_an_explicit_wire_event() {
-        let line = serde_json::to_string(&super::WireMessage::MonitorReady).unwrap();
+        let line = serde_json::to_string(&WireMessage::MonitorReady).unwrap();
         assert_eq!(line, r#"{"type":"monitor_ready"}"#);
-        let decoded: super::WireMessage = serde_json::from_str(&line).unwrap();
-        assert!(matches!(decoded, super::WireMessage::MonitorReady));
+        let decoded: WireMessage = serde_json::from_str(&line).unwrap();
+        assert!(matches!(decoded, WireMessage::MonitorReady));
+    }
+
+    #[test]
+    fn future_control_wire_messages_round_trip_with_expected_tags() {
+        let outputs = vec![OutputAnnounce {
+            id: 2,
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        }];
+        let messages = [
+            (
+                WireMessage::Outputs {
+                    outputs: outputs.clone(),
+                },
+                "outputs",
+            ),
+            (
+                WireMessage::Edge {
+                    output: 2,
+                    side: "left".to_owned(),
+                    x: -1920,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                "edge",
+            ),
+            (
+                WireMessage::CaptureBlocked {
+                    reason: "secure desktop".to_owned(),
+                    generation: 7,
+                },
+                "capture_blocked",
+            ),
+            (WireMessage::CaptureReady { generation: 7 }, "capture_ready"),
+        ];
+        for (message, tag) in messages {
+            let value = serde_json::to_value(&message).expect("encode wire message");
+            assert_eq!(value["type"], tag);
+            let decoded: WireMessage = serde_json::from_value(value).expect("decode wire message");
+            assert_eq!(decoded, message);
+        }
     }
 }
 
 #[cfg(all(test, unix))]
 mod client_lifecycle_tests {
-    use super::HelperClient;
+    use super::{CaptureUpdate, HelperClient, HelperEvent, WireMessage};
+    use limina_proto::{InputEvent, OutputAnnounce};
     use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     #[tokio::test]
-    async fn capture_updates_are_routed_without_being_taken_as_replies() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-
+    async fn control_events_are_ordered_on_one_channel_and_never_replies() {
         let path = std::env::temp_dir().join(format!(
-            "limina-helper-capture-update-{}.sock",
+            "limina-helper-control-events-{}.sock",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
         let listener = tokio::net::UnixListener::bind(&path).expect("bind test socket");
+
+        let key = InputEvent {
+            kind: 1,
+            code: 30,
+            value: 1,
+        };
+        let outputs = vec![OutputAnnounce {
+            id: 2,
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        }];
+        let scripted = [
+            WireMessage::MonitorLost,
+            WireMessage::LocalActivity { key: true },
+            WireMessage::LocalKey { event: key },
+            WireMessage::MonitorReady,
+            WireMessage::Captured {
+                ok: true,
+                message: "grabbed".to_owned(),
+            },
+            WireMessage::Outputs {
+                outputs: outputs.clone(),
+            },
+            WireMessage::Edge {
+                output: 2,
+                side: "left".to_owned(),
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            WireMessage::CaptureBlocked {
+                reason: "secure desktop".to_owned(),
+                generation: 7,
+            },
+            WireMessage::CaptureReady { generation: 7 },
+        ];
+        let mut lines = String::new();
+        for message in &scripted {
+            lines.push_str(&serde_json::to_string(message).expect("encode control event"));
+            lines.push('\n');
+        }
+
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.expect("accept test client");
             let mut request = String::new();
@@ -357,28 +526,57 @@ mod client_lifecycle_tests {
             }
             assert!(request.contains("\"cmd\":\"ping\""), "{request}");
             stream
-                .write_all(
-                    b"{\"type\":\"captured\",\"ok\":true,\"message\":\"grabbed\"}\n\
-                      {\"type\":\"reply\",\"ok\":true,\"message\":\"pong\"}\n",
-                )
+                .write_all(lines.as_bytes())
                 .await
-                .expect("write replies");
+                .expect("write control events");
+            stream
+                .write_all(b"{\"type\":\"reply\",\"ok\":true,\"message\":\"pong\"}\n")
+                .await
+                .expect("write reply");
             stream.flush().await.expect("flush replies");
         });
         let mut client = HelperClient::connect(&path)
             .await
             .expect("connect test client");
-        let mut updates = client
-            .take_capture_updates()
-            .expect("capture update channel");
+        let mut control = client.take_control_events().expect("control event channel");
         client.ping().await.expect("ping");
-        let update = tokio::time::timeout(Duration::from_secs(1), updates.recv())
-            .await
-            .expect("capture update timeout")
-            .expect("capture update");
-        assert!(update.ok);
-        assert_eq!(update.message, "grabbed");
+
+        let expected = [
+            HelperEvent::MonitorLost,
+            HelperEvent::LocalActivity { key: true },
+            HelperEvent::LocalKey { event: key },
+            HelperEvent::MonitorReady,
+            HelperEvent::CaptureUpdate(CaptureUpdate {
+                ok: true,
+                message: "grabbed".to_owned(),
+            }),
+            HelperEvent::Outputs(outputs),
+            HelperEvent::Edge {
+                output: 2,
+                side: "left".to_owned(),
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            HelperEvent::CaptureBlocked {
+                reason: "secure desktop".to_owned(),
+                generation: 7,
+            },
+            HelperEvent::CaptureReady { generation: 7 },
+        ];
+        for expected in expected {
+            let actual = tokio::time::timeout(Duration::from_secs(1), control.recv())
+                .await
+                .expect("control event timeout")
+                .expect("control event");
+            assert_eq!(actual, expected);
+        }
         server.await.expect("server task");
+        let end = tokio::time::timeout(Duration::from_secs(1), control.recv())
+            .await
+            .expect("control channel closure timeout");
+        assert!(end.is_none(), "unexpected extra control event");
         let _ = std::fs::remove_file(path);
     }
 

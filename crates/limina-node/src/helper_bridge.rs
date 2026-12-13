@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use limina_helper::HelperClient;
+use limina_helper::{HelperClient, HelperEvent};
 use limina_layout::Layout;
 use limina_proto::{InputBatch, InputEvent};
 use tokio::sync::{mpsc, oneshot};
@@ -167,11 +167,7 @@ pub(crate) async fn helper_loop(
                 continue;
             }
         }
-        let mut capture_updates = helper.take_capture_updates();
-        let mut local_activity = helper.take_local_activity();
-        let mut local_keys = helper.take_local_keys();
-        let mut monitor_lost = helper.take_monitor_lost();
-        let mut monitor_ready = helper.take_monitor_ready();
+        let mut control_events = helper.take_control_events();
         if let Err(err) = helper.warmup().await {
             tracing::warn!(%err, "helper warmup failed; retrying");
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -548,101 +544,83 @@ pub(crate) async fn helper_loop(
                         None => break,
                     }
                 }
-                activity = async {
-                    match local_activity.as_mut() {
-                        Some(activity) => activity.recv().await,
+                event = async {
+                    match control_events.as_mut() {
+                        Some(control) => control.recv().await,
                         None => std::future::pending().await,
                     }
                 } => {
-                    let Some(key) = activity else {
-                        local_activity = None;
-                        continue;
-                    };
-                    if !monitor_available {
-                        // Activity can have been queued before a MonitorLost;
-                        // only an explicit MonitorReady may re-enable remote
-                        // edge attribution. Drop the stale frame.
-                        continue;
-                    }
-                    let _ = node_events.send(Event::LocalActivity { key }).await;
-                }
-                key = async {
-                    match local_keys.as_mut() {
-                        Some(keys) => keys.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    let Some(event) = key else {
-                        local_keys = None;
-                        continue;
-                    };
-                    let _ = node_events.send(Event::LocalKey { event }).await;
-                }
-                lost = async {
-                    match monitor_lost.as_mut() {
-                        Some(lost) => lost.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    if lost.is_none() {
-                        monitor_lost = None;
-                        continue;
-                    }
-                    if monitor_available {
-                        monitor_available = false;
-                        let _ = node_events
-                            .send(Event::LocalMonitor { available: false })
-                            .await;
-                    }
-                }
-                ready = async {
-                    match monitor_ready.as_mut() {
-                        Some(ready) => ready.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    if ready.is_none() {
-                        monitor_ready = None;
-                        continue;
-                    }
-                    if !monitor_available {
-                        monitor_available = true;
-                        let _ = node_events
-                            .send(Event::LocalMonitor { available: true })
-                            .await;
-                    }
-                }
-                update = async {
-                    match capture_updates.as_mut() {
-                        Some(updates) => updates.recv().await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    let Some(update) = update else { break; };
-                    if update.ok {
-                        if !capture_update_applies(capture_requested, update.ok) {
-                            // A release raced the deferred grab. Undo the
-                            // helper side instead of marking a released
-                            // capture as live.
-                            let _ = helper.release().await;
-                            continue;
+                    let Some(event) = event else { break; };
+                    match event {
+                        HelperEvent::CaptureUpdate(update) => {
+                            if update.ok {
+                                if !capture_update_applies(capture_requested, update.ok) {
+                                    // A release raced the deferred grab. Undo
+                                    // the helper side instead of marking a
+                                    // released capture as live.
+                                    let _ = helper.release().await;
+                                    continue;
+                                }
+                                captured = true;
+                                if events.is_none() {
+                                    events = helper.take_events();
+                                }
+                                if events.is_some() {
+                                    tracing::info!("local capture grabbed");
+                                } else {
+                                    tracing::warn!("helper grab succeeded without an event stream");
+                                    break;
+                                }
+                            } else {
+                                captured = false;
+                                if update.message.contains("no keyboard or pointer found") {
+                                    let _ = node_events.send(Event::InputDevicesUnavailable).await;
+                                } else {
+                                    tracing::debug!(
+                                        message = %update.message,
+                                        "deferred capture failed"
+                                    );
+                                }
+                            }
                         }
-                        captured = true;
-                        if events.is_none() {
-                            events = helper.take_events();
+                        HelperEvent::LocalActivity { key } => {
+                            if !monitor_available {
+                                // Activity can have been queued before a
+                                // MonitorLost; only an explicit MonitorReady
+                                // may re-enable remote edge attribution. Drop
+                                // the stale frame.
+                                continue;
+                            }
+                            let _ = node_events.send(Event::LocalActivity { key }).await;
                         }
-                        if events.is_some() {
-                            tracing::info!("local capture grabbed");
-                        } else {
-                            tracing::warn!("helper grab succeeded without an event stream");
-                            break;
+                        HelperEvent::LocalKey { event } => {
+                            let _ = node_events.send(Event::LocalKey { event }).await;
                         }
-                    } else {
-                        captured = false;
-                        if update.message.contains("no keyboard or pointer found") {
-                            let _ = node_events.send(Event::InputDevicesUnavailable).await;
-                        } else {
-                            tracing::debug!(message = %update.message, "deferred capture failed");
+                        HelperEvent::MonitorLost => {
+                            if monitor_available {
+                                monitor_available = false;
+                                let _ = node_events
+                                    .send(Event::LocalMonitor { available: false })
+                                    .await;
+                            }
+                        }
+                        HelperEvent::MonitorReady => {
+                            if !monitor_available {
+                                monitor_available = true;
+                                let _ = node_events
+                                    .send(Event::LocalMonitor { available: true })
+                                    .await;
+                            }
+                        }
+                        // Tasks 2.5 (outputs), 2.6 (edge), and 2.7 (UIPI
+                        // capture state) own these events. The wire and
+                        // channel contract exists, but the helper does not
+                        // produce them yet.
+                        event @ (HelperEvent::Outputs(_)
+                        | HelperEvent::Edge { .. }
+                        | HelperEvent::CaptureBlocked { .. }
+                        | HelperEvent::CaptureReady { .. }) => {
+                            tracing::debug!(?event, "helper control event has no consumer yet");
                         }
                     }
                 }
