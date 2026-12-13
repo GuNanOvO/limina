@@ -309,12 +309,15 @@ pub fn peer_short(peer: Option<&str>) -> String {
     }
 }
 
-async fn control(socket: &Path, command: &Command) -> Result<Reply, String> {
-    let timeout = match command {
-        Command::Status => Duration::from_secs(2),
+fn command_timeout(command: &Command) -> Duration {
+    match command {
+        Command::Status | Command::Shutdown => Duration::from_secs(2),
         _ => Duration::from_secs(40),
-    };
-    tokio::time::timeout(timeout, control_inner(socket, command))
+    }
+}
+
+async fn control(socket: &Path, command: &Command) -> Result<Reply, String> {
+    tokio::time::timeout(command_timeout(command), control_inner(socket, command))
         .await
         .map_err(|_| t(Key::ErrorDaemonTimeout).to_owned())?
 }
@@ -1001,6 +1004,13 @@ mod tests {
             .expect("control reply");
         assert!(reply.ok);
         server.await.expect("control server");
+    }
+
+    #[test]
+    fn control_timeout_matches_command_urgency() {
+        assert_eq!(command_timeout(&Command::Status), Duration::from_secs(2));
+        assert_eq!(command_timeout(&Command::Shutdown), Duration::from_secs(2));
+        assert_eq!(command_timeout(&Command::Away), Duration::from_secs(40));
     }
 
     #[test]
