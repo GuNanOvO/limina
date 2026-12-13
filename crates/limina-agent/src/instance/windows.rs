@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedSender;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, SetLastError, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForSingleObject,
@@ -98,6 +98,13 @@ impl OwnedHandle {
 
     /// Returns the mutex handle and whether this call created the object.
     fn create_mutex(name: &[u16]) -> Option<(Self, bool)> {
+        // CreateEventW may leave ERROR_ALREADY_EXISTS in the thread's last
+        // error, so reset it before asking CreateMutexW whether the mutex
+        // already existed; otherwise a primary could be taken for a secondary.
+        // SAFETY: SetLastError only writes this thread's last-error value.
+        unsafe {
+            SetLastError(0);
+        }
         // SAFETY: `name` is a valid NUL-terminated UTF-16 string and the
         // default security attributes are requested with null pointers.
         let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };

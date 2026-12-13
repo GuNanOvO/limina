@@ -58,6 +58,10 @@ pub(crate) mod autostart {
     use std::io;
     use std::path::{Path, PathBuf};
 
+    #[cfg_attr(
+        all(windows, not(test)),
+        expect(dead_code, reason = "only tests resolve the Windows autostart path")
+    )]
     pub(crate) fn path() -> Option<PathBuf> {
         env::var_os("APPDATA").map(|base| path_from(Path::new(&base)))
     }
@@ -69,6 +73,10 @@ pub(crate) mod autostart {
         ))
     }
 
+    #[cfg_attr(
+        all(windows, not(test)),
+        expect(dead_code, reason = "only tests resolve the Windows autostart path")
+    )]
     fn path_from(base: &Path) -> PathBuf {
         base.join("Microsoft/Windows/Start Menu/Programs/Startup/limina-agent.lnk")
     }
@@ -103,6 +111,13 @@ pub(crate) mod shutdown {
     use std::path::Path;
     use std::path::PathBuf;
 
+    #[cfg_attr(
+        all(windows, not(test)),
+        expect(
+            dead_code,
+            reason = "Windows has no suspend-on-signal path until the native helper"
+        )
+    )]
     pub(crate) fn suspend_control(_socket: &Path) {}
 
     pub(crate) fn send_shutdown(_socket: &Path) {}

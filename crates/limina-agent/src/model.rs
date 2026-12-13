@@ -220,6 +220,7 @@ impl Default for Model {
 }
 
 impl Model {
+    #[cfg(unix)]
     pub fn mode_line(&self) -> String {
         if self.status.role.is_empty() {
             t(Key::StatusWaitingForDaemon).to_owned()
@@ -252,6 +253,7 @@ pub enum Action {
     StartPairing,
     ShowLayout,
     ShowSettings,
+    #[cfg(unix)]
     SetFocusLock(bool),
     UpdateSettings(SettingsPatch),
     SetTopology(limina_proto::TopologyAnnounce),
@@ -717,6 +719,7 @@ pub async fn worker(
                             }
                         }
                     }
+                    #[cfg(unix)]
                     Action::SetFocusLock(enabled) => {
                         update_settings(
                             &socket,
