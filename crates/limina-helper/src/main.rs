@@ -21,6 +21,7 @@ mod unix {
     use std::time::{Duration, Instant};
 
     use clap::Parser;
+    use limina_helper::dispatch::{self, HelperBackend, Reply};
     use limina_helper::{Request, WireMessage};
     use limina_input::{
         Capture, Injector, LocalMonitor, LocalMonitorEvent, PreparedCapture, discover,
@@ -220,18 +221,59 @@ mod unix {
         monitor_requested: bool,
     }
 
-    async fn handle_ping(out: &mpsc::Sender<WireMessage>) {
-        reply(out, true, "limina-helper").await;
+    struct UnixBackend<'a> {
+        state: &'a mut ClientState,
+        out: &'a mpsc::Sender<WireMessage>,
     }
 
-    async fn handle_warmup(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) {
+    impl HelperBackend for UnixBackend<'_> {
+        async fn warmup(&mut self) -> Reply {
+            handle_warmup(self.state).await
+        }
+
+        async fn prepare(&mut self) -> Reply {
+            handle_prepare(self.state).await
+        }
+
+        async fn grab(&mut self) -> Reply {
+            handle_grab(self.state).await
+        }
+
+        async fn release(&mut self) -> Reply {
+            handle_release(self.state).await
+        }
+
+        async fn release_all(&mut self) -> Reply {
+            handle_release_all(self.state).await
+        }
+
+        async fn monitor_local(&mut self) -> Reply {
+            handle_monitor_local(self.state, self.out).await
+        }
+
+        async fn monitor_stop(&mut self) -> Reply {
+            handle_monitor_stop(self.state).await
+        }
+
+        async fn apply(&mut self, batch: &InputBatch) -> Reply {
+            handle_apply(self.state, batch).await
+        }
+
+        async fn apply_fast(&mut self, batch: &InputBatch) -> Option<Reply> {
+            handle_apply_fast(self.state, batch).await;
+            None
+        }
+
+        async fn shutdown(&mut self) -> Reply {
+            handle_shutdown(self.out).await
+        }
+    }
+
+    async fn handle_warmup(state: &mut ClientState) -> Reply {
         if state.injector.is_none() {
             match Injector::new() {
                 Ok(new_injector) => state.injector = Some(new_injector),
-                Err(err) => {
-                    reply(out, false, format!("uinput failed: {err}")).await;
-                    return;
-                }
+                Err(err) => return Reply::error(format!("uinput failed: {err}")),
             }
         }
         if state.prepared.is_none() {
@@ -244,83 +286,65 @@ mod unix {
                 }
             }
         }
-        reply(out, true, "warm").await;
+        Reply::ok("warm")
     }
 
-    async fn handle_prepare(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) {
+    async fn handle_prepare(state: &mut ClientState) -> Reply {
         if let Some(capture) = state.capture.as_ref() {
-            reply(
-                out,
-                true,
-                if capture.is_paused() {
-                    "already prepared"
-                } else {
-                    "already grabbing"
-                },
-            )
-            .await;
-            return;
+            return Reply::ok(if capture.is_paused() {
+                "already prepared"
+            } else {
+                "already grabbing"
+            });
         }
         if state.prepared.is_some() {
-            reply(out, true, "already prepared").await;
-            return;
+            return Reply::ok("already prepared");
         }
         if state.prewarm_pending {
-            reply(out, false, "capture prewarm in progress").await;
-            return;
+            return Reply::error("capture prewarm in progress");
         }
         if state
             .no_input_until
             .is_some_and(|until| Instant::now() < until)
         {
-            reply(out, false, "no keyboard or pointer found").await;
-            return;
+            return Reply::error("no keyboard or pointer found");
         }
         state.prewarm_pending = true;
         start_prewarm(&state.prewarm_tx);
-        reply(out, true, "capture prewarm started").await;
+        Reply::ok("capture prewarm started")
     }
 
-    async fn handle_grab(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) {
+    async fn handle_grab(state: &mut ClientState) -> Reply {
         if let Some(capture) = state.capture.as_mut() {
             if capture.is_paused() {
-                match capture.resume().await {
-                    Ok(()) => {
-                        // The event receiver was taken when this
-                        // capture was first created; resume
-                        // keeps using the same channel.
-                        reply(out, true, "grabbed").await;
-                    }
-                    Err(err) => {
-                        reply(out, false, format!("grab failed: {err}")).await;
-                    }
-                }
-            } else {
-                reply(out, true, "already grabbing").await;
+                return match capture.resume().await {
+                    // The event receiver was taken when this
+                    // capture was first created; resume
+                    // keeps using the same channel.
+                    Ok(()) => Reply::ok("grabbed"),
+                    Err(err) => Reply::error(format!("grab failed: {err}")),
+                };
             }
-            return;
+            return Reply::ok("already grabbing");
         }
         if state.capture.is_none() && state.prepared.is_none() {
             state.grab_requested = true;
             if state.prewarm_pending {
-                reply(out, false, "capture prewarm in progress").await;
-                return;
+                return Reply::error("capture prewarm in progress");
             }
             if state
                 .no_input_until
                 .is_some_and(|until| Instant::now() < until)
             {
                 state.grab_requested = false;
-                reply(out, false, "no keyboard or pointer found").await;
-                return;
+                return Reply::error("no keyboard or pointer found");
             }
             // A prewarm can take hundreds of milliseconds on a slow device scan.
             // Acknowledge now and report the result with WireMessage::Captured;
             // blocking this connection would also block release and warp.
             state.prewarm_pending = true;
             start_prewarm(&state.prewarm_tx);
-            reply(out, false, "capture prewarm in progress").await;
-            return;
+            return Reply::error("capture prewarm in progress");
         }
         state.grab_requested = false;
         let prepared_capture = state.prepared.take();
@@ -332,14 +356,10 @@ mod unix {
                     match discover() {
                         Ok(devices) if devices.is_empty() => {
                             state.no_input_until = Some(Instant::now() + Duration::from_secs(5));
-                            reply(out, false, "no keyboard or pointer found").await;
-                            return;
+                            return Reply::error("no keyboard or pointer found");
                         }
                         Ok(devices) => Capture::start(&devices).await,
-                        Err(err) => {
-                            reply(out, false, format!("discover failed: {err}")).await;
-                            return;
-                        }
+                        Err(err) => return Reply::error(format!("discover failed: {err}")),
                     }
                 }
             }
@@ -347,14 +367,10 @@ mod unix {
             match discover() {
                 Ok(devices) if devices.is_empty() => {
                     state.no_input_until = Some(Instant::now() + Duration::from_secs(5));
-                    reply(out, false, "no keyboard or pointer found").await;
-                    return;
+                    return Reply::error("no keyboard or pointer found");
                 }
                 Ok(devices) => Capture::start(&devices).await,
-                Err(err) => {
-                    reply(out, false, format!("discover failed: {err}")).await;
-                    return;
-                }
+                Err(err) => return Reply::error(format!("discover failed: {err}")),
             }
         };
         match result {
@@ -362,15 +378,13 @@ mod unix {
                 state.no_input_until = None;
                 state.capture_events = new_capture.take_events();
                 state.capture = Some(new_capture);
-                reply(out, true, "grabbed").await;
+                Reply::ok("grabbed")
             }
-            Err(err) => {
-                reply(out, false, format!("grab failed: {err}")).await;
-            }
+            Err(err) => Reply::error(format!("grab failed: {err}")),
         }
     }
 
-    async fn handle_release(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) {
+    async fn handle_release(state: &mut ClientState) -> Reply {
         // Focus moved away while a prewarm was in flight. Do not create a capture
         // behind the caller's back; the completion will only prepare devices.
         state.grab_requested = false;
@@ -380,7 +394,6 @@ mod unix {
         if let Some(events) = state.capture_events.as_mut() {
             while events.try_recv().is_ok() {}
         }
-        reply(out, true, "released").await;
         if state.capture.is_none()
             && !state.prewarm_pending
             && state.prepared.is_none()
@@ -391,9 +404,21 @@ mod unix {
             state.prewarm_pending = true;
             start_prewarm(&state.prewarm_tx);
         }
+        Reply::ok("released")
     }
 
-    async fn handle_monitor_local(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) {
+    async fn monitor_ready(out: &mpsc::Sender<WireMessage>) {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            out.send(WireMessage::MonitorReady),
+        )
+        .await;
+    }
+
+    async fn handle_monitor_local(
+        state: &mut ClientState,
+        out: &mpsc::Sender<WireMessage>,
+    ) -> Reply {
         if let Some(mut old) = state.monitor.take() {
             old.stop();
         }
@@ -406,56 +431,39 @@ mod unix {
                 // attribution state instead of disabling target handoff on
                 // headless or input-less nodes. `monitor_tick` will install a
                 // real monitor if devices appear later.
-                reply(out, true, "monitor ready; no local devices").await;
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    out.send(WireMessage::MonitorReady),
-                )
-                .await;
+                monitor_ready(out).await;
+                Reply::ok("monitor ready; no local devices")
             }
             Ok(devices) => match LocalMonitor::start(&devices).await {
                 Ok(mut new_monitor) => {
                     state.local_activity = new_monitor.take_activity();
                     state.monitor = Some(new_monitor);
-                    reply(out, true, "monitoring local input").await;
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        out.send(WireMessage::MonitorReady),
-                    )
-                    .await;
+                    monitor_ready(out).await;
+                    Reply::ok("monitoring local input")
                 }
-                Err(err) => {
-                    reply(out, false, format!("monitor failed: {err}")).await;
-                }
+                Err(err) => Reply::error(format!("monitor failed: {err}")),
             },
-            Err(err) => {
-                reply(out, false, format!("discover failed: {err}")).await;
-            }
+            Err(err) => Reply::error(format!("discover failed: {err}")),
         }
     }
 
-    async fn handle_monitor_stop(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) {
+    async fn handle_monitor_stop(state: &mut ClientState) -> Reply {
         state.monitor_requested = false;
         if let Some(mut old) = state.monitor.take() {
             old.stop();
         }
         state.local_activity = None;
-        reply(out, true, "monitor stopped").await;
+        Reply::ok("monitor stopped")
     }
 
-    async fn handle_apply(
-        state: &mut ClientState,
-        out: &mpsc::Sender<WireMessage>,
-        batch: &InputBatch,
-    ) {
+    async fn handle_apply(state: &mut ClientState, batch: &InputBatch) -> Reply {
         let has_absolute = batch.events.iter().any(|event| event.kind == 3);
         if state.injector.is_none() {
             match Injector::new() {
                 Ok(new_injector) => state.injector = Some(new_injector),
                 Err(err) => {
                     if !has_absolute {
-                        reply(out, false, format!("uinput failed: {err}")).await;
-                        return;
+                        return Reply::error(format!("uinput failed: {err}"));
                     }
                 }
             }
@@ -475,14 +483,14 @@ mod unix {
                         tracing::debug!(%err, "X11 absolute warp fallback was a no-op");
                     }
                 }
-                reply(out, true, "applied").await
+                Reply::ok("applied")
             }
             _ if has_absolute => match x11_warp_absolute(&batch.events) {
-                Ok(()) => reply(out, true, "applied via X11").await,
-                Err(err) => reply(out, false, format!("absolute warp failed: {err}")).await,
+                Ok(()) => Reply::ok("applied via X11"),
+                Err(err) => Reply::error(format!("absolute warp failed: {err}")),
             },
-            Some(Err(err)) => reply(out, false, format!("apply failed: {err}")).await,
-            None => reply(out, false, "uinput unavailable").await,
+            Some(Err(err)) => Reply::error(format!("apply failed: {err}")),
+            None => Reply::error("uinput unavailable"),
         }
     }
 
@@ -506,22 +514,20 @@ mod unix {
         }
     }
 
-    async fn handle_shutdown(out: &mpsc::Sender<WireMessage>) {
-        reply(out, true, "shutting down").await;
+    async fn handle_shutdown(out: &mpsc::Sender<WireMessage>) -> Reply {
+        dispatch::reply(out, true, "shutting down").await;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         std::process::exit(0);
     }
 
-    async fn handle_release_all(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) {
+    async fn handle_release_all(state: &mut ClientState) -> Reply {
         let result = match state.injector.as_mut() {
             Some(injector) => injector.release_all(),
             None => Ok(()),
         };
         match result {
-            Ok(()) => reply(out, true, "released all").await,
-            Err(err) => {
-                reply(out, false, format!("release failed: {err}")).await;
-            }
+            Ok(()) => Reply::ok("released all"),
+            Err(err) => Reply::error(format!("release failed: {err}")),
         }
     }
 
@@ -536,14 +542,14 @@ mod unix {
         let requested = std::mem::take(&mut state.grab_requested);
         let Some((candidate, empty)) = prepared_new else {
             if requested {
-                captured(out, false, "capture prewarm failed").await;
+                dispatch::captured(out, false, "capture prewarm failed").await;
             }
             return;
         };
         if empty {
             state.no_input_until = Some(Instant::now() + Duration::from_secs(5));
             if requested {
-                captured(out, false, "no keyboard or pointer found").await;
+                dispatch::captured(out, false, "no keyboard or pointer found").await;
             }
         } else if let Some(candidate) = candidate {
             state.no_input_until = None;
@@ -553,29 +559,21 @@ mod unix {
                         Ok(mut new_capture) => {
                             state.capture_events = new_capture.take_events();
                             state.capture = Some(new_capture);
-                            captured(out, true, "grabbed").await;
+                            dispatch::captured(out, true, "grabbed").await;
                         }
                         Err(err) => {
-                            captured(out, false, format!("grab failed: {err}")).await;
+                            dispatch::captured(out, false, format!("grab failed: {err}")).await;
                         }
                     }
                 } else {
-                    captured(out, false, "already capturing").await;
+                    dispatch::captured(out, false, "already capturing").await;
                 }
             } else if state.prepared.is_none() && state.capture.is_none() {
                 state.prepared = Some(candidate);
             }
         } else if requested {
-            captured(out, false, "capture prewarm failed").await;
+            dispatch::captured(out, false, "capture prewarm failed").await;
         }
-    }
-
-    async fn captured(out: &mpsc::Sender<WireMessage>, ok: bool, message: impl Into<String>) {
-        let message = WireMessage::Captured {
-            ok,
-            message: message.into(),
-        };
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), out.send(message)).await;
     }
 
     async fn handle_capture_event(
@@ -800,21 +798,15 @@ mod unix {
                 biased;
                 request = requests.recv() => {
                     let Some(request) = request else { break; };
-                    match request {
-                        Request::Ping => handle_ping(&out_tx).await,
-                    Request::Version => {
-                        reply(&out_tx, true, &limina_helper::wire_version()).await
-                    }
-                        Request::Warmup => handle_warmup(&mut state, &out_tx).await,
-                        Request::Prepare => handle_prepare(&mut state, &out_tx).await,
-                        Request::Grab => handle_grab(&mut state, &out_tx).await,
-                        Request::Release => handle_release(&mut state, &out_tx).await,
-                        Request::MonitorLocal => handle_monitor_local(&mut state, &out_tx).await,
-                        Request::MonitorStop => handle_monitor_stop(&mut state, &out_tx).await,
-                        Request::Apply { batch } => handle_apply(&mut state, &out_tx, &batch).await,
-                        Request::ApplyFast { batch } => handle_apply_fast(&mut state, &batch).await,
-                        Request::Shutdown => handle_shutdown(&out_tx).await,
-                        Request::ReleaseAll => handle_release_all(&mut state, &out_tx).await,
+                    let reply = {
+                        let mut backend = UnixBackend {
+                            state: &mut state,
+                            out: &out_tx,
+                        };
+                        dispatch::handle(request, &mut backend).await
+                    };
+                    if let Some(reply) = reply {
+                        reply.send(&out_tx).await;
                     }
                 }
                 prepared_new = prewarm_rx.recv() => {
@@ -908,14 +900,6 @@ mod unix {
             .map_err(|err| io::Error::other(format!("X11 flush: {err}")))
     }
 
-    async fn reply(out: &mpsc::Sender<WireMessage>, ok: bool, message: impl Into<String>) {
-        let message = WireMessage::Reply {
-            ok,
-            message: message.into(),
-        };
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), out.send(message)).await;
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -947,16 +931,10 @@ mod unix {
         #[tokio::test]
         async fn grab_acknowledges_a_pending_prewarm_immediately() {
             let (mut state, _prewarm_rx) = test_state(true, false);
-            let (out_tx, mut out_rx) = mpsc::channel(4);
-            handle_grab(&mut state, &out_tx).await;
+            let reply = handle_grab(&mut state).await;
             assert!(state.grab_requested);
-            match out_rx.try_recv().expect("grab reply") {
-                WireMessage::Reply { ok, message } => {
-                    assert!(!ok);
-                    assert!(message.contains("prewarm"), "{message}");
-                }
-                other => panic!("unexpected reply: {other:?}"),
-            }
+            assert!(!reply.ok);
+            assert!(reply.message.contains("prewarm"), "{}", reply.message);
         }
 
         #[tokio::test]

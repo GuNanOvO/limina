@@ -9,6 +9,7 @@ use limina_ipc::ControlWriteHalf;
 #[cfg(unix)]
 use limina_ipc::connect;
 
+pub mod dispatch;
 pub mod session;
 use limina_proto::{InputBatch, InputEvent, OutputAnnounce};
 use serde::{Deserialize, Serialize};

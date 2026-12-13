@@ -7,10 +7,12 @@
 use std::path::PathBuf;
 
 use clap::Parser;
+use limina_helper::dispatch::{self, HelperBackend, Reply};
 use limina_helper::session::authorized_client;
 use limina_helper::{Request, WireMessage};
 use limina_input::windows::{Capture, Injector, WindowsMonitorEvent};
-use limina_ipc::{ControlConnection, bind_current_user};
+use limina_ipc::{ControlConnection, ControlWriteHalf, bind_current_user};
+use limina_proto::{InputBatch, InputEvent};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Parser)]
@@ -75,18 +77,117 @@ async fn serve(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+struct WindowsState {
+    capture: Capture,
+    local_events: mpsc::Receiver<WindowsMonitorEvent>,
+    events: mpsc::Receiver<InputEvent>,
+    injector: Option<Injector>,
+    write: ControlWriteHalf,
+    stopping: bool,
+}
+
+impl HelperBackend for WindowsState {
+    fn ping(&self) -> Reply {
+        Reply::ok("pong")
+    }
+
+    async fn warmup(&mut self) -> Reply {
+        Reply::ok("ok")
+    }
+
+    async fn prepare(&mut self) -> Reply {
+        Reply::ok("ok")
+    }
+
+    async fn grab(&mut self) -> Reply {
+        match self.capture.resume().await {
+            Ok(()) => Reply::ok("grabbed"),
+            Err(err) => Reply::error(err.to_string()),
+        }
+    }
+
+    async fn release(&mut self) -> Reply {
+        if let Err(err) = self.capture.pause().await {
+            return Reply::error(err.to_string());
+        }
+        match self.injector.as_mut() {
+            Some(injector) => match injector.release_all() {
+                Ok(()) => Reply::ok("released"),
+                Err(err) => Reply::error(err.to_string()),
+            },
+            None => Reply::ok("released"),
+        }
+    }
+
+    async fn release_all(&mut self) -> Reply {
+        match self.injector.as_mut() {
+            Some(injector) => match injector.release_all() {
+                Ok(()) => Reply::ok("released"),
+                Err(err) => Reply::error(err.to_string()),
+            },
+            None => Reply::ok("released"),
+        }
+    }
+
+    async fn monitor_local(&mut self) -> Reply {
+        Reply::ok("monitoring local input")
+    }
+
+    async fn monitor_stop(&mut self) -> Reply {
+        Reply::ok("ok")
+    }
+
+    async fn apply(&mut self, batch: &InputBatch) -> Reply {
+        if self.injector.is_none() {
+            match Injector::new() {
+                Ok(value) => self.injector = Some(value),
+                Err(err) => return Reply::error(err.to_string()),
+            }
+        }
+        match self
+            .injector
+            .as_mut()
+            .map(|injector| injector.apply(&batch.events))
+        {
+            Some(Ok(())) => Reply::ok("applied"),
+            Some(Err(err)) => Reply::error(err.to_string()),
+            None => Reply::error("injector unavailable"),
+        }
+    }
+
+    async fn apply_fast(&mut self, batch: &InputBatch) -> Option<Reply> {
+        if self.injector.is_none() {
+            if let Ok(value) = Injector::new() {
+                self.injector = Some(value);
+            }
+        }
+        if let Some(injector) = self.injector.as_mut() {
+            if let Err(err) = injector.apply(&batch.events) {
+                tracing::warn!(%err, "fast input apply failed");
+            }
+        }
+        None
+    }
+
+    async fn shutdown(&mut self) -> Reply {
+        let reply = Reply::ok("shutdown");
+        let _ = self.write.write_json_line(&reply.clone().into_wire()).await;
+        self.stopping = true;
+        reply
+    }
+}
+
 async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
-    let (mut read, mut write) = connection.into_split();
+    let (mut read, write) = connection.into_split();
     let mut capture = Capture::start()?;
     capture.pause().await?;
-    let mut local_events = capture
+    let local_events = capture
         .take_local_activity()
         .ok_or_else(|| std::io::Error::other("local monitor unavailable"))?;
     let mut capture_events = capture
         .take_events()
         .ok_or_else(|| std::io::Error::other("capture stream unavailable"))?;
-    let mut injector: Option<Injector> = None;
-    let (event_tx, mut event_rx) = mpsc::channel(1024);
+    let (event_tx, events) = mpsc::channel(1024);
     tokio::spawn(async move {
         while let Some(event) = capture_events.recv().await {
             if event_tx.send(event).await.is_err() {
@@ -94,6 +195,14 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
             }
         }
     });
+    let mut state = WindowsState {
+        capture,
+        local_events,
+        events,
+        injector: None,
+        write,
+        stopping: false,
+    };
     let mut line = String::new();
     loop {
         tokio::select! {
@@ -105,7 +214,7 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
                 let request = match serde_json::from_str::<Request>(line.trim()) {
                     Ok(request) => request,
                     Err(err) => {
-                        write.write_json_line(&WireMessage::Reply {
+                        state.write.write_json_line(&WireMessage::Reply {
                             ok: false,
                             message: format!("invalid request: {err}"),
                         }).await?;
@@ -114,91 +223,34 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
                     }
                 };
                 line.clear();
-                let (ok, message) = match request {
-                    Request::Ping => (true, "pong".to_owned()),
-                    Request::Version => (true, limina_helper::wire_version()),
-                    Request::Warmup | Request::Prepare | Request::MonitorStop => (true, "ok".to_owned()),
-                    Request::MonitorLocal => (true, "monitoring local input".to_owned()),
-                    Request::Grab => match capture.resume().await {
-                        Ok(()) => (true, "grabbed".to_owned()),
-                        Err(err) => (false, err.to_string()),
-                    },
-                    Request::Release => {
-                        if let Err(err) = capture.pause().await {
-                            (false, err.to_string())
-                        } else if let Some(injector) = injector.as_mut() {
-                            match injector.release_all() {
-                                Ok(()) => (true, "released".to_owned()),
-                                Err(err) => (false, err.to_string()),
-                            }
-                        } else {
-                            (true, "released".to_owned())
-                        }
-                    }
-                    Request::ReleaseAll => {
-                        if let Some(injector) = injector.as_mut() {
-                            match injector.release_all() {
-                                Ok(()) => (true, "released".to_owned()),
-                                Err(err) => (false, err.to_string()),
-                            }
-                        } else { (true, "released".to_owned()) }
-                    }
-                    Request::ApplyFast { batch } => {
-                        if injector.is_none() {
-                            if let Ok(value) = Injector::new() { injector = Some(value); }
-                        }
-                        if let Some(injector) = injector.as_mut() {
-                            if let Err(err) = injector.apply(&batch.events) {
-                                tracing::warn!(%err, "fast input apply failed");
-                            }
-                        }
-                        line.clear();
-                        continue;
-                    }
-                    Request::Apply { batch } => {
-                        if injector.is_none() {
-                            match Injector::new() {
-                                Ok(value) => injector = Some(value),
-                                Err(err) => {
-                                    write.write_json_line(&WireMessage::Reply { ok: false, message: err.to_string() }).await?;
-                                    continue;
-                                }
-                            }
-                        }
-                        match injector.as_mut().map(|injector| injector.apply(&batch.events)) {
-                            Some(Ok(())) => (true, "applied".to_owned()),
-                            Some(Err(err)) => (false, err.to_string()),
-                            None => (false, "injector unavailable".to_owned()),
-                        }
-                    }
-                    Request::Shutdown => {
-                        let _ = write.write_json_line(&WireMessage::Reply { ok: true, message: "shutdown".to_owned() }).await;
-                        break;
-                    }
-                };
-                write.write_json_line(&WireMessage::Reply { ok, message }).await?;
-            }
-            event = event_rx.recv() => {
-                if let Some(event) = event {
-                    write.write_json_line(&WireMessage::Events { events: vec![event] }).await?;
+                if let Some(reply) = dispatch::handle(request, &mut state).await {
+                    state.write.write_json_line(&reply.into_wire()).await?;
+                }
+                if state.stopping {
+                    break;
                 }
             }
-            local = local_events.recv() => {
+            event = state.events.recv() => {
+                if let Some(event) = event {
+                    state.write.write_json_line(&WireMessage::Events { events: vec![event] }).await?;
+                }
+            }
+            local = state.local_events.recv() => {
                 match local {
                     Some(WindowsMonitorEvent::Key(event)) => {
-                        write.write_json_line(&WireMessage::LocalActivity { key: true }).await?;
-                        write.write_json_line(&WireMessage::LocalKey { event }).await?;
+                        state.write.write_json_line(&WireMessage::LocalActivity { key: true }).await?;
+                        state.write.write_json_line(&WireMessage::LocalKey { event }).await?;
                     }
                     Some(WindowsMonitorEvent::Pointer) => {
-                        write.write_json_line(&WireMessage::LocalActivity { key: false }).await?;
+                        state.write.write_json_line(&WireMessage::LocalActivity { key: false }).await?;
                     }
                     None => break,
                 }
             }
         }
     }
-    capture.stop_and_drain().await;
-    if let Some(injector) = injector.as_mut() {
+    state.capture.stop_and_drain().await;
+    if let Some(injector) = state.injector.as_mut() {
         let _ = injector.release_all();
     }
     Ok(())

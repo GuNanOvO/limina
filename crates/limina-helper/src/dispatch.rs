@@ -1,0 +1,297 @@
+//! Shared request routing and reply envelopes for the platform helpers.
+//!
+//! The wire protocol is platform neutral. Device capture/injection, monitor
+//! sources, and the historical stop semantics stay in each platform backend;
+//! this module only maps a [`Request`] to the matching backend method and
+//! carries the reply that the connection loop must write.
+
+use std::time::Duration;
+
+use limina_proto::InputBatch;
+use tokio::sync::mpsc;
+
+use crate::{Request, WireMessage};
+
+const SEND_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// One reply frame. The transport loop owns delivery so both helpers can use
+/// the same routing table without sharing a socket or channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    pub ok: bool,
+    pub message: String,
+}
+
+impl Reply {
+    pub fn ok(message: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            message: message.into(),
+        }
+    }
+
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            message: message.into(),
+        }
+    }
+
+    pub fn into_wire(self) -> WireMessage {
+        WireMessage::Reply {
+            ok: self.ok,
+            message: self.message,
+        }
+    }
+
+    /// Send this reply with the helpers' two-second write bound.
+    pub async fn send(self, out: &mpsc::Sender<WireMessage>) {
+        reply(out, self.ok, self.message).await;
+    }
+}
+
+/// Platform adapter for the requests that need capture or injection work.
+///
+/// Implementations own their device handles and stop semantics. The shared
+/// dispatcher never inspects backend state; it only routes the request and
+/// returns the reply for the connection loop to write.
+#[allow(async_fn_in_trait)]
+pub trait HelperBackend {
+    /// Liveness reply. Unix and Windows historically used different text.
+    fn ping(&self) -> Reply {
+        Reply::ok("limina-helper")
+    }
+
+    async fn warmup(&mut self) -> Reply;
+    async fn prepare(&mut self) -> Reply;
+    async fn grab(&mut self) -> Reply;
+    async fn release(&mut self) -> Reply;
+    async fn release_all(&mut self) -> Reply;
+    async fn monitor_local(&mut self) -> Reply;
+    async fn monitor_stop(&mut self) -> Reply;
+    async fn apply(&mut self, batch: &InputBatch) -> Reply;
+    async fn apply_fast(&mut self, batch: &InputBatch) -> Option<Reply>;
+
+    /// Write the platform's final reply and perform its stop semantics.
+    ///
+    /// Unix exits the helper process; Windows ends the current client loop.
+    /// The shared dispatcher returns `None` afterwards and must not write a
+    /// second frame.
+    async fn shutdown(&mut self) -> Reply;
+}
+
+/// Route one request to the platform backend.
+///
+/// `Some` is the reply the connection loop must write. `None` means no frame
+/// is written here: `ApplyFast` is fire-and-forget, and `Shutdown` is
+/// completed by the backend's own stop path.
+pub async fn handle<B: HelperBackend>(request: Request, backend: &mut B) -> Option<Reply> {
+    match request {
+        Request::Ping => Some(backend.ping()),
+        Request::Version => Some(Reply::ok(crate::wire_version())),
+        Request::Warmup => Some(backend.warmup().await),
+        Request::Prepare => Some(backend.prepare().await),
+        Request::Grab => Some(backend.grab().await),
+        Request::Release => Some(backend.release().await),
+        Request::ReleaseAll => Some(backend.release_all().await),
+        Request::MonitorLocal => Some(backend.monitor_local().await),
+        Request::MonitorStop => Some(backend.monitor_stop().await),
+        Request::Apply { batch } => Some(backend.apply(&batch).await),
+        Request::ApplyFast { batch } => {
+            drop(backend.apply_fast(&batch).await);
+            None
+        }
+        Request::Shutdown => {
+            drop(backend.shutdown().await);
+            None
+        }
+    }
+}
+
+/// Send a reply frame with the helpers' two-second write bound.
+pub async fn reply(out: &mpsc::Sender<WireMessage>, ok: bool, message: impl Into<String>) {
+    let message = WireMessage::Reply {
+        ok,
+        message: message.into(),
+    };
+    let _ = tokio::time::timeout(SEND_TIMEOUT, out.send(message)).await;
+}
+
+/// Send a deferred capture result with the same write bound.
+pub async fn captured(out: &mpsc::Sender<WireMessage>, ok: bool, message: impl Into<String>) {
+    let message = WireMessage::Captured {
+        ok,
+        message: message.into(),
+    };
+    let _ = tokio::time::timeout(SEND_TIMEOUT, out.send(message)).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use limina_proto::InputEvent;
+
+    #[derive(Default)]
+    struct FakeBackend {
+        calls: Vec<&'static str>,
+        applied: Vec<InputEvent>,
+        fast_applied: Vec<InputEvent>,
+    }
+
+    impl HelperBackend for FakeBackend {
+        async fn warmup(&mut self) -> Reply {
+            self.calls.push("warmup");
+            Reply::ok("warm")
+        }
+
+        async fn prepare(&mut self) -> Reply {
+            self.calls.push("prepare");
+            Reply::ok("prepared")
+        }
+
+        async fn grab(&mut self) -> Reply {
+            self.calls.push("grab");
+            Reply::ok("grabbed")
+        }
+
+        async fn release(&mut self) -> Reply {
+            self.calls.push("release");
+            Reply::ok("released")
+        }
+
+        async fn release_all(&mut self) -> Reply {
+            self.calls.push("release_all");
+            Reply::ok("released all")
+        }
+
+        async fn monitor_local(&mut self) -> Reply {
+            self.calls.push("monitor_local");
+            Reply::ok("monitoring local input")
+        }
+
+        async fn monitor_stop(&mut self) -> Reply {
+            self.calls.push("monitor_stop");
+            Reply::ok("monitor stopped")
+        }
+
+        async fn apply(&mut self, batch: &InputBatch) -> Reply {
+            self.calls.push("apply");
+            self.applied.extend_from_slice(&batch.events);
+            Reply::ok("applied")
+        }
+
+        async fn apply_fast(&mut self, batch: &InputBatch) -> Option<Reply> {
+            self.calls.push("apply_fast");
+            self.fast_applied.extend_from_slice(&batch.events);
+            Some(Reply::ok("must not be sent"))
+        }
+
+        async fn shutdown(&mut self) -> Reply {
+            self.calls.push("shutdown");
+            Reply::ok("shutting down")
+        }
+    }
+
+    fn event(code: u16) -> InputEvent {
+        InputEvent {
+            kind: 1,
+            code,
+            value: 1,
+        }
+    }
+
+    fn batch(events: Vec<InputEvent>) -> InputBatch {
+        InputBatch {
+            epoch: 7,
+            seq: 9,
+            events,
+        }
+    }
+
+    #[tokio::test]
+    async fn ping_and_version_use_shared_replies() {
+        let mut backend = FakeBackend::default();
+        assert_eq!(
+            handle(Request::Ping, &mut backend).await,
+            Some(Reply::ok("limina-helper"))
+        );
+        assert_eq!(
+            handle(Request::Version, &mut backend).await,
+            Some(Reply::ok(crate::wire_version()))
+        );
+        assert!(backend.calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn warmup_delegates_to_the_backend() {
+        let mut backend = FakeBackend::default();
+        assert_eq!(
+            handle(Request::Warmup, &mut backend).await,
+            Some(Reply::ok("warm"))
+        );
+        assert_eq!(backend.calls, ["warmup"]);
+    }
+
+    #[tokio::test]
+    async fn apply_forwards_the_batch_and_returns_the_reply() {
+        let mut backend = FakeBackend::default();
+        let batch = batch(vec![event(30), event(31)]);
+        assert_eq!(
+            handle(
+                Request::Apply {
+                    batch: batch.clone()
+                },
+                &mut backend
+            )
+            .await,
+            Some(Reply::ok("applied"))
+        );
+        assert_eq!(backend.applied, batch.events);
+    }
+
+    #[tokio::test]
+    async fn apply_fast_is_fire_and_forget() {
+        let mut backend = FakeBackend::default();
+        let batch = batch(vec![event(32)]);
+        assert_eq!(
+            handle(
+                Request::ApplyFast {
+                    batch: batch.clone()
+                },
+                &mut backend
+            )
+            .await,
+            None
+        );
+        assert_eq!(backend.calls, ["apply_fast"]);
+        assert_eq!(backend.fast_applied, batch.events);
+    }
+
+    #[tokio::test]
+    async fn shutdown_is_completed_by_the_backend() {
+        let mut backend = FakeBackend::default();
+        assert_eq!(handle(Request::Shutdown, &mut backend).await, None);
+        assert_eq!(backend.calls, ["shutdown"]);
+    }
+
+    #[tokio::test]
+    async fn reply_and_captured_keep_their_wire_shape() {
+        let (tx, mut rx) = mpsc::channel(2);
+        Reply::ok("done").send(&tx).await;
+        captured(&tx, false, "no devices").await;
+        assert_eq!(
+            rx.recv().await,
+            Some(WireMessage::Reply {
+                ok: true,
+                message: "done".to_owned()
+            })
+        );
+        assert_eq!(
+            rx.recv().await,
+            Some(WireMessage::Captured {
+                ok: false,
+                message: "no devices".to_owned()
+            })
+        );
+    }
+}
