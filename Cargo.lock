@@ -1901,7 +1901,6 @@ dependencies = [
 name = "limina-proto"
 version = "0.3.79"
 dependencies = [
- "postcard",
  "serde",
  "sha2",
 ]
