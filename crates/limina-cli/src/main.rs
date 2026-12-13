@@ -1720,29 +1720,8 @@ fn edit_topology(
     }
     // Validate and build the projected local layout before changing the
     // network topology, so a bad output hint cannot leave a half-applied edit.
-    let hinted = match hint {
-        Some(hint) => {
-            let Some(layout) = status.layout.as_ref() else {
-                return fail("output hints require a local layout, but the daemon reported none");
-            };
-            match hinted_layout(layout, &status.peer_outputs, target, side, hint) {
-                Ok(layout) => Some(layout),
-                Err(err) => return fail(err),
-            }
-        }
-        None => None,
-    };
-    let updated = match edit {
-        TopologyEdit::Link => {
-            let (from_output, to_output) = hint
-                .map(|hint| (hint.from_output, hint.to_output))
-                .unwrap_or((0, 0));
-            link_topology_outputs(topology, local, target, side, from_output, to_output)
-        }
-        TopologyEdit::Unlink => unlink_topology(topology, local, target, side),
-    };
-    let topology = match updated {
-        Ok(topology) => topology,
+    let (topology, hinted) = match plan_topology_edit(&status, local, target, side, edit, hint) {
+        Ok(plan) => plan,
         Err(err) => return fail(err),
     };
     let command = Command::SetTopology { topology };
@@ -1760,6 +1739,47 @@ fn edit_topology(
         }
         Err(err) => fail(format!("set topology failed: {err}")),
     }
+}
+
+fn plan_topology_edit(
+    status: &Status,
+    local: PeerId,
+    target: PeerId,
+    side: Side,
+    edit: TopologyEdit,
+    hint: Option<LayoutHint>,
+) -> Result<(TopologyAnnounce, Option<LayoutAnnounce>), String> {
+    let topology = status
+        .topology
+        .as_ref()
+        .ok_or_else(|| "active network has no topology".to_owned())?;
+    let hinted = match hint {
+        Some(hint) => {
+            let Some(layout) = status.layout.as_ref() else {
+                return Err(
+                    "output hints require a local layout, but the daemon reported none".to_owned(),
+                );
+            };
+            Some(hinted_layout(
+                layout,
+                &status.peer_outputs,
+                target,
+                side,
+                hint,
+            )?)
+        }
+        None => None,
+    };
+    let updated = match edit {
+        TopologyEdit::Link => {
+            let (from_output, to_output) = hint
+                .map(|hint| (hint.from_output, hint.to_output))
+                .unwrap_or((0, 0));
+            link_topology_outputs(topology, local, target, side, from_output, to_output)?
+        }
+        TopologyEdit::Unlink => unlink_topology(topology, local, target, side)?,
+    };
+    Ok((updated, hinted))
 }
 
 fn send_layout(socket: &Path, announce: LayoutAnnounce) -> ExitCode {
@@ -2848,6 +2868,51 @@ mod tests {
     }
 
     #[test]
+    fn unknown_output_hints_are_rejected_before_topology_edits() {
+        let (layout, peer_outputs) = layout_hint_fixture();
+        // A half-edge would fail canonical topology validation, so an
+        // "invalid topology" error would prove the edit was attempted before
+        // the output hint gate.
+        let mut malformed = topology_graph();
+        malformed.edges = vec![topology_edge(peer(1), Side::Right, peer(2), 0, 0)];
+        let status = Status {
+            topology: Some(malformed),
+            layout: Some(layout),
+            peer_outputs,
+            ..Status::default()
+        };
+        let err = plan_topology_edit(
+            &status,
+            peer(1),
+            peer(2),
+            Side::Right,
+            TopologyEdit::Link,
+            Some(LayoutHint {
+                from_output: 9,
+                to_output: 0,
+            }),
+        )
+        .expect_err("unknown local output");
+        assert!(err.contains("local output 9"));
+        assert!(!err.contains("invalid topology"));
+
+        let err = plan_topology_edit(
+            &status,
+            peer(1),
+            peer(2),
+            Side::Right,
+            TopologyEdit::Link,
+            Some(LayoutHint {
+                from_output: 0,
+                to_output: 9,
+            }),
+        )
+        .expect_err("unknown remote output");
+        assert!(err.contains("has no output 9"));
+        assert!(!err.contains("invalid topology"));
+    }
+
+    #[test]
     fn parses_legacy_pair_flags() {
         let command = parse_cli(&[
             "limina",
@@ -3196,15 +3261,15 @@ mod tests {
         assert!(err.contains(&hex(&local.0)));
         assert!(err.contains(&hex(&target.0)));
 
-        let mut duplicate_slot = base.clone();
-        duplicate_slot.edges = vec![
+        let mut duplicate_output_side = base.clone();
+        duplicate_output_side.edges = vec![
             topology_edge(local, Side::Right, target, 2, 7),
             topology_edge(target, Side::Left, local, 7, 2),
             topology_edge(local, Side::Right, other, 2, 0),
             topology_edge(other, Side::Left, local, 0, 2),
         ];
-        let err = link_topology_outputs(&duplicate_slot, local, target, Side::Left, 0, 0)
-            .expect_err("duplicate output slot");
+        let err = link_topology_outputs(&duplicate_output_side, local, target, Side::Left, 0, 0)
+            .expect_err("duplicate side at output 2");
         assert!(err.contains("invalid topology"));
         assert!(err.contains("more than one link"));
         assert!(err.contains("right"));
@@ -3827,5 +3892,53 @@ mod tests {
         assert_eq!(back.to_output, 3);
         assert_eq!(updated.author, local);
         assert_eq!(updated.revision, graph.revision + 1);
+    }
+
+    #[test]
+    fn link_and_unlink_preserve_non_primary_output_slots() {
+        let local = peer(1);
+        let target = peer(2);
+        let other = peer(0xab);
+        let mut graph = topology_graph();
+        graph.edges = vec![
+            topology_edge(local, Side::Top, other, 5, 9),
+            topology_edge(other, Side::Bottom, local, 9, 5),
+        ];
+        let linked = link_topology_outputs(&graph, local, target, Side::Right, 3, 7).expect("link");
+        let forward = linked
+            .edges
+            .iter()
+            .find(|edge| edge.from == local && edge.to == target)
+            .expect("forward");
+        assert_eq!(forward.from_output, 3);
+        assert_eq!(forward.to_output, 7);
+        let back = linked
+            .edges
+            .iter()
+            .find(|edge| edge.from == target && edge.to == local)
+            .expect("back");
+        assert_eq!(back.from_output, 7);
+        assert_eq!(back.to_output, 3);
+        assert!(
+            linked
+                .edges
+                .contains(&topology_edge(local, Side::Top, other, 5, 9))
+        );
+        assert!(
+            linked
+                .edges
+                .contains(&topology_edge(other, Side::Bottom, local, 9, 5))
+        );
+
+        let unlinked = unlink_topology(&linked, local, target, Side::Right).expect("unlink");
+        assert_eq!(
+            unlinked.edges,
+            vec![
+                topology_edge(local, Side::Top, other, 5, 9),
+                topology_edge(other, Side::Bottom, local, 9, 5),
+            ]
+        );
+        assert_eq!(unlinked.author, local);
+        assert_eq!(unlinked.revision, linked.revision + 1);
     }
 }
