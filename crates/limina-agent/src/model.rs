@@ -240,6 +240,8 @@ pub enum Action {
     Hide,
     Refresh,
     Reconnect,
+    Operate(String),
+    ReleaseTarget,
     Suspend,
     Resume,
     Away,
@@ -620,6 +622,28 @@ pub async fn worker(
                     }
                     Action::Reconnect => {
                         let result = control(&socket, &Command::Reconnect).await;
+                        if let Ok(mut model) = model.lock() {
+                            match result {
+                                Ok(reply) if reply.ok => model.error = None,
+                                Ok(reply) => model.error = Some(reply_error_text(&reply)),
+                                Err(err) => model.error = Some(err),
+                            }
+                        }
+                        refresh(&socket, &model).await;
+                    }
+                    Action::Operate(target) => {
+                        let result = control(&socket, &Command::Operate { target }).await;
+                        if let Ok(mut model) = model.lock() {
+                            match result {
+                                Ok(reply) if reply.ok => model.error = None,
+                                Ok(reply) => model.error = Some(reply_error_text(&reply)),
+                                Err(err) => model.error = Some(err),
+                            }
+                        }
+                        refresh(&socket, &model).await;
+                    }
+                    Action::ReleaseTarget => {
+                        let result = control(&socket, &Command::ReleaseTarget).await;
                         if let Ok(mut model) = model.lock() {
                             match result {
                                 Ok(reply) if reply.ok => model.error = None,
@@ -1011,6 +1035,85 @@ mod tests {
         assert_eq!(command_timeout(&Command::Status), Duration::from_secs(2));
         assert_eq!(command_timeout(&Command::Shutdown), Duration::from_secs(2));
         assert_eq!(command_timeout(&Command::Away), Duration::from_secs(40));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_dispatches_manual_target_actions() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let target = "00112233445566778899aabbccddeeff".to_owned();
+        let operate = format!("{{\"cmd\":\"operate\",\"target\":\"{target}\"}}\n");
+        let release = "{\"cmd\":\"release_target\"}\n".to_owned();
+        let status = "{\"cmd\":\"status\"}\n".to_owned();
+        let server = tokio::spawn(async move {
+            let mut operated = false;
+            let mut released = false;
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept agent");
+                let mut line = String::new();
+                BufReader::new(&mut stream)
+                    .read_line(&mut line)
+                    .await
+                    .expect("read control request");
+                if released {
+                    // The worker always refreshes after a control action.
+                    assert_eq!(line, status, "unexpected request after release");
+                    stream
+                        .write_all(b"{\"ok\":true,\"message\":\"ok\"}\n")
+                        .await
+                        .expect("write control reply");
+                    break;
+                }
+                if line == status {
+                    // The worker's periodic tick may interleave with actions.
+                } else if line == operate {
+                    assert!(!operated, "operate dispatched twice");
+                    operated = true;
+                } else if line == release {
+                    assert!(operated, "release dispatched before operate");
+                    released = true;
+                } else {
+                    panic!("unexpected control request: {line:?}");
+                }
+                stream
+                    .write_all(b"{\"ok\":true,\"message\":\"ok\"}\n")
+                    .await
+                    .expect("write control reply");
+            }
+        });
+
+        let model = Arc::new(Mutex::new(Model::default()));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = tokio::spawn(worker(
+            socket,
+            model.clone(),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        actions_tx
+            .send(Action::Operate(target))
+            .expect("queue operate");
+        actions_tx
+            .send(Action::ReleaseTarget)
+            .expect("queue release");
+        drop(actions_tx);
+
+        // The worker keeps its own action sender for spawned tasks, so the
+        // channel cannot be closed from the test. The fake control server is
+        // the completion signal: it answers the refresh after the release.
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("control server completes")
+            .expect("control server");
+        worker.abort();
+        let _ = worker.await;
+        assert!(model.lock().expect("model mutex").error.is_none());
     }
 
     #[test]

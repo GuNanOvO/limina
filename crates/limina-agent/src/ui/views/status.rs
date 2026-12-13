@@ -489,6 +489,11 @@ impl AgentApp {
             {
                 let _ = actions.send(Action::Suspend);
             }
+            if model.status.outbound.is_some()
+                && Self::secondary_button(ui, t(Key::CommonReturnLocal), 130.0).clicked()
+            {
+                let _ = actions.send(Action::ReleaseTarget);
+            }
             if let Some((id, name)) = active_network.clone() {
                 if model.status.presence == "away" {
                     if Self::secondary_button(ui, t(Key::StatusResumeNetwork), 124.0).clicked() {

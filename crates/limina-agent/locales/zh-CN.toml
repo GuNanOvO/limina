@@ -56,6 +56,8 @@ close_network_everyone = "为所有成员解散网络"
 add_device = "添加设备"
 copy_id = "复制设备 ID"
 copied = "已复制"
+control_device = "控制此设备"
+return_local = "返回本机"
 
 [status]
 waiting_for_daemon = "正在等待后台服务"

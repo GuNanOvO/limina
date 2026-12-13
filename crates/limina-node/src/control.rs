@@ -665,6 +665,34 @@ pub(crate) async fn handle_control(
                     })
                 }
             }
+            Command::Operate { target } => {
+                let (tx, rx) = oneshot::channel();
+                if events
+                    .send(Event::Operate { target, reply: tx })
+                    .await
+                    .is_err()
+                {
+                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                } else {
+                    rx.await.unwrap_or_else(|_| {
+                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                    })
+                }
+            }
+            Command::ReleaseTarget => {
+                let (tx, rx) = oneshot::channel();
+                if events
+                    .send(Event::ReleaseTarget { reply: tx })
+                    .await
+                    .is_err()
+                {
+                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                } else {
+                    rx.await.unwrap_or_else(|_| {
+                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+                    })
+                }
+            }
             Command::UpdateSettings { patch } => {
                 let (tx, rx) = oneshot::channel();
                 if events

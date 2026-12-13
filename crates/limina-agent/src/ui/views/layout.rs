@@ -29,6 +29,26 @@ fn parse_peer_id(text: &str) -> Option<limina_proto::PeerId> {
     Some(limina_proto::PeerId(id))
 }
 
+/// The control shown on a device card. Only a connected remote device is a
+/// valid manual target; the active outbound target offers the return action
+/// instead. Another active outbound still shows the control button so the
+/// daemon can explain the refusal.
+fn manual_control_action(
+    is_local: bool,
+    connected: bool,
+    outbound: Option<&str>,
+    peer: &str,
+) -> Option<Action> {
+    if is_local || !connected {
+        return None;
+    }
+    if outbound == Some(peer) {
+        Some(Action::ReleaseTarget)
+    } else {
+        Some(Action::Operate(peer.to_owned()))
+    }
+}
+
 fn topology_neighbour(
     topology: &limina_layout::Topology,
     from: limina_proto::PeerId,
@@ -210,6 +230,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 .any(|peer| peer.peer_id == peer_hex(node.peer) && peer.connected))
             && node.presence == limina_proto::NodePresence::Active;
         let available = node.presence == limina_proto::NodePresence::Active;
+        let full_id = peer_hex(node.peer);
         egui::Frame::new()
             .fill(if !available {
                 egui::Color32::from_rgb(238, 236, 237)
@@ -233,7 +254,6 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                         i18n::display_device_name(&node.name)
                     };
                     ui.label(semibold(name, 16.0));
-                    let full_id = peer_hex(node.peer);
                     let id = ui
                         .add(
                             egui::Label::new(muted(peer_short(Some(&full_id)), 12.0))
@@ -241,7 +261,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                         )
                         .on_hover_text(format!("{} · {}", full_id, t(Key::CommonCopyId)));
                     if id.clicked() {
-                        copied_id = Some(full_id);
+                        copied_id = Some(full_id.clone());
                     }
                     if is_local {
                         ui.label(label(t(Key::CommonThisNode)));
@@ -306,6 +326,26 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                             ui.end_row();
                         }
                     });
+                if let Some(action) = manual_control_action(
+                    is_local,
+                    connected,
+                    model
+                        .status
+                        .outbound
+                        .as_ref()
+                        .map(|lease| lease.target.as_str()),
+                    &full_id,
+                ) {
+                    ui.add_space(8.0);
+                    let label = if matches!(action, Action::ReleaseTarget) {
+                        t(Key::CommonReturnLocal)
+                    } else {
+                        t(Key::CommonControlDevice)
+                    };
+                    if AgentApp::secondary_button(ui, label, 168.0).clicked() {
+                        let _ = actions.send(action);
+                    }
+                }
             });
         ui.add_space(8.0);
     }
@@ -377,5 +417,43 @@ mod tests {
         let text = peer_hex(peer);
         assert_eq!(text.len(), 32);
         assert_eq!(parse_peer_id(&text), Some(peer));
+    }
+
+    #[test]
+    fn manual_control_action_tracks_connection_and_outbound_target() {
+        let peer = "00112233445566778899aabbccddeeff";
+        assert!(manual_control_action(true, true, None, peer).is_none());
+        assert!(manual_control_action(false, false, None, peer).is_none());
+
+        match manual_control_action(false, true, None, peer) {
+            Some(Action::Operate(target)) => assert_eq!(target, peer),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match manual_control_action(false, true, Some(peer), peer) {
+            Some(Action::ReleaseTarget) => {}
+            other => panic!("unexpected action: {other:?}"),
+        }
+        // Another active outbound still offers the control button so the
+        // daemon can explain the refusal.
+        match manual_control_action(false, true, Some("ffffffffffffffffffffffffffffffff"), peer) {
+            Some(Action::Operate(target)) => assert_eq!(target, peer),
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn manual_target_controls_are_localized() {
+        for lang in [i18n::Lang::En, i18n::Lang::Zh] {
+            assert!(!i18n::text(lang, Key::CommonControlDevice).is_empty());
+            assert!(!i18n::text(lang, Key::CommonReturnLocal).is_empty());
+        }
+        assert_ne!(
+            i18n::text(i18n::Lang::En, Key::CommonControlDevice),
+            i18n::text(i18n::Lang::Zh, Key::CommonControlDevice)
+        );
+        assert_ne!(
+            i18n::text(i18n::Lang::En, Key::CommonReturnLocal),
+            i18n::text(i18n::Lang::Zh, Key::CommonReturnLocal)
+        );
     }
 }

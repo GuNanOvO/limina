@@ -47,6 +47,7 @@ use crate::status_view::{network_views, peer_views, publish_peer_outputs, refres
 use limina_node::emergency::{EmergencyConfig, EmergencyOutcome, EmergencyRouter};
 use limina_node::watchdog::FocusWatchdog;
 
+mod manual;
 mod session;
 
 pub(crate) const CONTROL_CHANNEL: usize = 64;
@@ -1238,7 +1239,8 @@ struct PendingInputAck {
 struct PendingLease {
     target: PeerId,
     epoch: u64,
-    side: Side,
+    /// The edge a claim crossed, or `None` for a manual target switch.
+    side: Option<Side>,
     deadline: Instant,
     reply: oneshot::Sender<Reply>,
 }
@@ -1272,10 +1274,6 @@ impl Runtime {
         self.leases
             .outbound()
             .filter(|lease| lease.state == OutboundState::Active && !lease.is_expired(now))
-    }
-
-    fn inbound_active(&self) -> Option<InboundLease> {
-        self.leases.inbound()
     }
 
     /// Keep `focus`/`generation` as a pure projection of the outbound lease.
@@ -1573,11 +1571,18 @@ impl Runtime {
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         let desired = self.session.capture_desired(self.focus, self.local);
         self.apply_capture(desired).await;
-        tracing::info!(
-            elapsed_us = elapsed.as_micros() as u64,
-            side = pending.side.as_str(),
-            "edge switch completed"
-        );
+        match pending.side {
+            Some(side) => tracing::info!(
+                elapsed_us = elapsed.as_micros() as u64,
+                side = side.as_str(),
+                "edge switch completed"
+            ),
+            None => tracing::info!(
+                elapsed_us = elapsed.as_micros() as u64,
+                target = %hex(&pending.target.0),
+                "manual target switch completed"
+            ),
+        }
         let _ = pending.reply.send(Reply::ok("focus moved", None));
     }
 
@@ -1587,7 +1592,7 @@ impl Runtime {
         side: Side,
         reply: oneshot::Sender<Reply>,
     ) {
-        let Some(lease) = self.inbound_active() else {
+        let Some(lease) = self.leases.inbound() else {
             let _ = reply.send(Reply::coded(
                 ReplyCode::FocusNotLocal,
                 "no input lease to return",
@@ -2757,7 +2762,7 @@ impl Runtime {
         let now = Instant::now();
         let now_ms = Self::now_ms();
         let focus_local = self.focus == self.local;
-        let lease_active = self.inbound_active().is_some();
+        let lease_active = self.leases.inbound().is_some();
         let emergency_outcome = self.emergency.as_mut().map(|router| {
             router.check(
                 now,
@@ -2832,7 +2837,8 @@ impl Runtime {
             );
         }
         if self
-            .inbound_active()
+            .leases
+            .inbound()
             .is_some_and(|lease| lease.is_expired(now_ms))
         {
             self.leases.clear_inbound();
@@ -2896,7 +2902,10 @@ impl Runtime {
                 side,
                 along,
                 reply,
-            } => self.on_edge_command(output, side, along, reply).await,
+            } => {
+                self.on_edge_command_inner(output, side, along, reply, true)
+                    .await
+            }
             Event::EdgeHandoffProbe {
                 output,
                 side,
@@ -2993,6 +3002,8 @@ impl Runtime {
             } => self.on_capture_on(reply).await,
             Event::Shutdown { reply } => self.on_shutdown(reply).await,
             Event::TakeFocus { reply } => self.on_take_focus(reply).await,
+            Event::Operate { target, reply } => self.on_operate(target, reply).await,
+            Event::ReleaseTarget { reply } => self.on_release_target(reply).await,
         }
     }
 
@@ -3065,7 +3076,7 @@ impl Runtime {
         self.session.recover_unlock_from_physical_input();
         let now = Instant::now();
         let focus_local = self.focus == self.local;
-        let lease_active = self.inbound_active().is_some();
+        let lease_active = self.leases.inbound().is_some();
         let outcome = self.emergency.as_mut().map(|router| {
             router.observe(
                 event,
@@ -3267,17 +3278,6 @@ impl Runtime {
             Side::Top | Side::Bottom => width,
         });
         in_corner_deadzone(along, extent, self.settings.corner_deadzone_px)
-    }
-
-    async fn on_edge_command(
-        &mut self,
-        output: u16,
-        side: Side,
-        along: u16,
-        reply: oneshot::Sender<Reply>,
-    ) {
-        self.on_edge_command_inner(output, side, along, reply, true)
-            .await;
     }
 
     async fn on_edge_command_inner(
@@ -3511,7 +3511,7 @@ impl Runtime {
         let pending = PendingLease {
             target,
             epoch,
-            side,
+            side: Some(side),
             deadline: Instant::now() + LEASE_ACK_TIMEOUT,
             reply,
         };
@@ -5720,7 +5720,7 @@ impl Runtime {
         }
         if let Some(lease) = outbound {
             let now = Instant::now();
-            let lease_active = self.inbound_active().is_some();
+            let lease_active = self.leases.inbound().is_some();
             let mut consumed = false;
             let mut reclaimed = false;
             if let Some(router) = self.emergency.as_mut() {
@@ -6245,6 +6245,280 @@ mod runtime_event_tests {
         runtime.session.platform_session = PlatformSession::Allowed;
         runtime.session.logind_lockdown = false;
         runtime.network_presence = NetworkPresence::Active;
+    }
+
+    fn manual_ready(runtime: &mut Runtime, target: PeerId) {
+        allow_session(runtime);
+        runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .create_active("manual-network")
+            .expect("active manual network");
+        runtime.connected.insert(target);
+        runtime.session.capture_intent = CaptureIntent::On;
+    }
+
+    async fn operate(runtime: &mut Runtime, target: PeerId) -> oneshot::Receiver<Reply> {
+        let (reply, reply_rx) = oneshot::channel();
+        runtime
+            .on_control_event(Event::Operate {
+                target: hex(&target.0),
+                reply,
+            })
+            .await;
+        reply_rx
+    }
+
+    async fn release_target(runtime: &mut Runtime) -> Reply {
+        let (reply, reply_rx) = oneshot::channel();
+        runtime
+            .on_control_event(Event::ReleaseTarget { reply })
+            .await;
+        reply_rx.await.expect("release reply")
+    }
+
+    #[tokio::test]
+    async fn manual_operate_rejects_bad_targets_and_unready_state() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let local = runtime.local;
+        let target = PeerId([0xbb; 16]);
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_control_event(Event::Operate {
+                target: "not-a-peer".to_owned(),
+                reply: reply_tx,
+            })
+            .await;
+        let reply = reply_rx.await.expect("invalid target reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
+        assert!(runtime.pending_lease.is_none());
+
+        let mut reply_rx = operate(runtime, local).await;
+        let reply = reply_rx
+            .try_recv()
+            .expect("self target is rejected immediately");
+        assert_eq!(reply.code, Some(ReplyCode::FocusNotLocal));
+        assert!(runtime.pending_lease.is_none());
+
+        let mut reply_rx = operate(runtime, target).await;
+        let reply = reply_rx.try_recv().expect("missing network is rejected");
+        assert_eq!(reply.code, Some(ReplyCode::NoActiveNetwork));
+
+        runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .create_active("manual-network")
+            .expect("active manual network");
+        let mut reply_rx = operate(runtime, target).await;
+        let reply = reply_rx.try_recv().expect("offline target is rejected");
+        assert_eq!(reply.code, Some(ReplyCode::EdgePeerDisconnected));
+
+        runtime.connected.insert(target);
+        runtime.settings.focus_lock = true;
+        let mut reply_rx = operate(runtime, target).await;
+        let reply = reply_rx.try_recv().expect("focus lock is rejected");
+        assert_eq!(reply.code, Some(ReplyCode::FocusLocked));
+        runtime.settings.focus_lock = false;
+
+        runtime.session.capture_intent = CaptureIntent::Off;
+        let mut reply_rx = operate(runtime, target).await;
+        let reply = reply_rx.try_recv().expect("capture off is rejected");
+        assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
+        assert_eq!(reply.message, "capture is off");
+
+        runtime.session.capture_intent = CaptureIntent::On;
+        let mut reply_rx = operate(runtime, target).await;
+        let reply = reply_rx.try_recv().expect("blocked session is rejected");
+        assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
+        assert_eq!(reply.message, "capture is suspended");
+
+        allow_session(runtime);
+        runtime
+            .leases
+            .accept_claim(
+                local,
+                PeerId([0xee; 16]),
+                3,
+                Runtime::now_ms(),
+                LEASE_TTL_MS,
+            )
+            .expect("inbound lease");
+        let mut reply_rx = operate(runtime, target).await;
+        let reply = reply_rx.try_recv().expect("inbound lease is rejected");
+        assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
+        assert!(reply.message.contains("receiving input"));
+        runtime.leases.clear_inbound();
+
+        runtime
+            .leases
+            .begin_outbound(target, 4, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("outbound lease");
+        runtime
+            .leases
+            .activate_outbound(target, 4, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("active outbound lease");
+        let mut reply_rx = operate(runtime, target).await;
+        let reply = reply_rx.try_recv().expect("existing outbound is rejected");
+        assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
+        assert!(reply.message.contains("already operating"));
+        runtime.leases.clear_outbound();
+
+        // A valid claim leaves the reply pending; a second command is refused
+        // without replacing it.
+        let mut first_rx = operate(runtime, target).await;
+        let (pending_target, pending_side, pending_epoch) = {
+            let pending = runtime.pending_lease.as_ref().expect("claim pending");
+            (pending.target, pending.side, pending.epoch)
+        };
+        assert_eq!(pending_target, target);
+        assert_eq!(pending_side, None);
+        assert!(matches!(
+            first_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let mut second_rx = operate(runtime, target).await;
+        let reply = second_rx.try_recv().expect("pending claim is rejected");
+        assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
+        assert_eq!(reply.message, "input lease is already pending");
+        assert_eq!(
+            runtime.pending_lease.as_ref().map(|pending| pending.epoch),
+            Some(pending_epoch)
+        );
+
+        let _ = release_target(runtime).await;
+        let reply = first_rx.await.expect("cancelled claim reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.message, "manual release");
+        assert!(runtime.pending_lease.is_none());
+        assert!(runtime.leases.outbound().is_none());
+    }
+
+    #[tokio::test]
+    async fn manual_operate_ack_activates_outbound_and_replies_once() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let target = PeerId([0xcc; 16]);
+        manual_ready(runtime, target);
+
+        let reply_rx = operate(runtime, target).await;
+        let pending = runtime.pending_lease.as_ref().expect("claim pending");
+        let epoch = pending.epoch;
+        assert_eq!(pending.side, None);
+        assert_eq!(
+            runtime.leases.outbound().map(|lease| lease.state),
+            Some(OutboundState::Provisional)
+        );
+        assert_eq!(runtime.focus, runtime.local);
+
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        let reply = reply_rx.await.expect("ack reply");
+        assert!(reply.ok);
+        assert_eq!(reply.message, "focus moved");
+        assert!(runtime.pending_lease.is_none());
+        assert_eq!(
+            runtime.leases.outbound().map(|lease| lease.state),
+            Some(OutboundState::Active)
+        );
+        assert_eq!(runtime.focus, target);
+    }
+
+    #[tokio::test]
+    async fn manual_operate_reject_and_timeout_clear_pending_once() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let target = PeerId([0xdd; 16]);
+        manual_ready(runtime, target);
+
+        let reply_rx = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("claim pending").epoch;
+        runtime
+            .on_lease_reject(
+                target,
+                hex(&target.0),
+                hex(&runtime.local.0),
+                epoch,
+                "LeaseBusy".to_owned(),
+            )
+            .await;
+        let reply = reply_rx.await.expect("reject reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
+        assert_eq!(reply.message, "lease rejected: LeaseBusy");
+        assert!(runtime.pending_lease.is_none());
+        assert!(runtime.leases.outbound().is_none());
+        assert_eq!(runtime.focus, runtime.local);
+
+        let reply_rx = operate(runtime, target).await;
+        if let Some(pending) = runtime.pending_lease.as_mut() {
+            pending.deadline = Instant::now() - Duration::from_millis(1);
+        }
+        runtime.on_focus_tick().await;
+        let reply = reply_rx.await.expect("timeout reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
+        assert_eq!(reply.message, "input lease ack timed out");
+        assert!(runtime.pending_lease.is_none());
+        assert!(runtime.leases.outbound().is_none());
+        assert_eq!(runtime.focus, runtime.local);
+    }
+
+    #[tokio::test]
+    async fn manual_release_cancels_pending_stops_outbound_and_keeps_inbound() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let target = PeerId([0xab; 16]);
+        manual_ready(runtime, target);
+
+        let operate_rx = operate(runtime, target).await;
+        let reply = release_target(runtime).await;
+        assert!(reply.ok);
+        assert_eq!(reply.message, "target release cancelled");
+        let reply = operate_rx.await.expect("cancelled operate reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.message, "manual release");
+        assert!(runtime.pending_lease.is_none());
+
+        let reply = release_target(runtime).await;
+        assert!(reply.ok);
+        assert_eq!(reply.message, "already local");
+
+        let operate_rx = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("claim pending").epoch;
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        assert!(operate_rx.await.expect("ack reply").ok);
+        assert!(runtime.leases.outbound().is_some());
+        let reply = release_target(runtime).await;
+        assert!(reply.ok);
+        assert_eq!(reply.message, "returned to local");
+        assert!(runtime.leases.outbound().is_none());
+        assert_eq!(runtime.focus, runtime.local);
+
+        runtime
+            .leases
+            .accept_claim(
+                runtime.local,
+                PeerId([0xef; 16]),
+                7,
+                Runtime::now_ms(),
+                LEASE_TTL_MS,
+            )
+            .expect("inbound lease");
+        let reply = release_target(runtime).await;
+        assert!(reply.ok);
+        assert_eq!(reply.message, "already local");
+        assert!(
+            runtime.leases.inbound().is_some(),
+            "manual release never clears an inbound lease"
+        );
     }
 
     #[tokio::test]

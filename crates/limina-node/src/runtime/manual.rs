@@ -1,0 +1,144 @@
+//! Manual target switching: route input to a chosen peer and return local.
+//! Both paths reuse the edge lease claim/ack/timeout machinery; the only
+//! difference is that a manual claim has no side and no warp.
+
+use super::*;
+
+impl Runtime {
+    pub(super) async fn on_operate(&mut self, target: String, reply: oneshot::Sender<Reply>) {
+        let Some(target) = parse_peer(&target) else {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::CaptureSuspended,
+                "invalid target peer id",
+            ));
+            return;
+        };
+        if target == self.local {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::FocusNotLocal,
+                "focus is already local",
+            ));
+            return;
+        }
+        if self
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .active()
+            .is_none()
+        {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::NoActiveNetwork,
+                "no active network",
+            ));
+            return;
+        }
+        if !self.connected.contains(&target) {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::EdgePeerDisconnected,
+                "target peer is not connected",
+            ));
+            return;
+        }
+        if self.settings.focus_lock {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::FocusLocked,
+                "this machine is blocked from edge handoff",
+            ));
+            return;
+        }
+        if self.session.capture_intent == CaptureIntent::Off {
+            let _ = reply.send(Reply::coded(ReplyCode::CaptureSuspended, "capture is off"));
+            return;
+        }
+        if !self.session.session_enabled(self.network_presence) {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::CaptureSuspended,
+                "capture is suspended",
+            ));
+            return;
+        }
+        if self.leases.inbound().is_some() {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::CaptureSuspended,
+                "this node is receiving input from another target",
+            ));
+            return;
+        }
+        if self.pending_lease.is_some() {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::CaptureSuspended,
+                "input lease is already pending",
+            ));
+            return;
+        }
+        if let Some(lease) = self.leases.outbound() {
+            let _ = reply.send(
+                Reply::coded(
+                    ReplyCode::CaptureSuspended,
+                    "this node is already operating another target",
+                )
+                .with_param("peer", hex(&lease.target.0)),
+            );
+            return;
+        }
+        let epoch = next_generation(self.generation);
+        if let Err(reason) = self
+            .leases
+            .begin_outbound(target, epoch, Self::now_ms(), LEASE_TTL_MS)
+        {
+            let _ = reply.send(
+                Reply::coded(
+                    ReplyCode::CaptureSuspended,
+                    format!("input lease unavailable: {reason:?}"),
+                )
+                .with_param("peer", hex(&target.0)),
+            );
+            return;
+        }
+        self.pending_lease = Some(PendingLease {
+            target,
+            epoch,
+            side: None,
+            deadline: Instant::now() + LEASE_ACK_TIMEOUT,
+            reply,
+        });
+        self.mesh
+            .send(
+                target,
+                MeshMessage::LeaseClaim {
+                    target: hex(&target.0),
+                    source: hex(&self.local.0),
+                    epoch,
+                    side: None,
+                    along: 0,
+                    to_output: 0,
+                    global_x: 0,
+                    global_y: 0,
+                    aligned: false,
+                },
+            )
+            .await;
+        self.refresh_runtime_status();
+        tracing::info!(
+            peer = %hex(&target.0),
+            epoch,
+            "manual target claim pending"
+        );
+    }
+
+    pub(super) async fn on_release_target(&mut self, reply: oneshot::Sender<Reply>) {
+        if self.pending_lease.is_some() {
+            self.cancel_pending_lease("manual release").await;
+            self.refresh_runtime_status();
+            let _ = reply.send(Reply::ok("target release cancelled", None));
+        } else if self.leases.outbound().is_some() {
+            self.stop_outbound().await;
+            self.refresh_runtime_status();
+            let _ = reply.send(Reply::ok("returned to local", None));
+        } else {
+            self.refresh_runtime_status();
+            let _ = reply.send(Reply::ok("already local", None));
+        }
+    }
+}

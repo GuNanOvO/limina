@@ -165,6 +165,13 @@ pub enum Command {
     PairCancel,
     /// Claim focus on this node and broadcast the new generation.
     TakeFocus,
+    /// Route input to a chosen connected peer using the normal outbound lease
+    /// claim. The target is a 32-character hex peer id.
+    Operate {
+        target: String,
+    },
+    /// Return input to this node, clearing a manual or edge outbound target.
+    ReleaseTarget,
     /// Drop all mesh sessions and let the reconnect loop dial again.
     Reconnect,
     /// Request or release local capture independently of network presence.
@@ -742,6 +749,29 @@ mod tests {
             let decoded: Command = serde_json::from_str(&json).expect("decode");
             assert_eq!(decoded, command);
         }
+    }
+
+    #[test]
+    fn manual_target_commands_round_trip_and_keep_old_payloads() {
+        let target = "00112233445566778899aabbccddeeff".to_owned();
+        round_trip_json(
+            &Command::Operate {
+                target: target.clone(),
+            },
+            &format!(r#"{{"cmd":"operate","target":"{target}"}}"#),
+        );
+        round_trip_json(&Command::ReleaseTarget, r#"{"cmd":"release_target"}"#);
+
+        // The new variants are additive: earlier payloads still decode.
+        assert_eq!(
+            serde_json::from_str::<Command>(r#"{"cmd":"take_focus"}"#).expect("take focus"),
+            Command::TakeFocus
+        );
+        assert_eq!(
+            serde_json::from_str::<Command>(r#"{"cmd":"capture","enabled":true}"#)
+                .expect("capture"),
+            Command::Capture { enabled: true }
+        );
     }
 
     #[test]

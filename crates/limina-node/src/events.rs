@@ -80,6 +80,13 @@ pub(crate) enum Event {
     TakeFocus {
         reply: oneshot::Sender<Reply>,
     },
+    Operate {
+        target: String,
+        reply: oneshot::Sender<Reply>,
+    },
+    ReleaseTarget {
+        reply: oneshot::Sender<Reply>,
+    },
     Reconnect {
         reply: oneshot::Sender<Reply>,
     },
