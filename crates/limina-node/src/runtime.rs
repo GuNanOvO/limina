@@ -4332,11 +4332,8 @@ impl Runtime {
             ));
             return;
         }
-        if self.session.logind_lockdown {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::CaptureSuspended,
-                "capture blocked: the session is locked or another user is active",
-            ));
+        if let Some(refusal) = self.session.capture_on_refusal() {
+            let _ = reply.send(session::capture_on_refusal_reply(refusal));
             return;
         }
         self.session.recover_unlock_from_explicit_command();
@@ -5799,11 +5796,12 @@ impl Runtime {
 
 #[cfg(test)]
 mod session_gate_runtime_tests {
+    use limina_ipc::ReplyCode;
     use limina_node::input_state::{
         CaptureIntent, NetworkPresence, PlatformSession, RejectReason, UnlockContinuity,
         capture_desired, inbound_allowed_with_continuity,
     };
-    use limina_node::session::SessionGate;
+    use limina_node::session::{CaptureRefusal, SessionGate};
     use limina_proto::PeerId;
 
     const SOURCE: PeerId = PeerId([0xaa; 16]);
@@ -5893,6 +5891,45 @@ mod session_gate_runtime_tests {
             gate.inbound_reject_reason(NetworkPresence::Active, SOURCE, 0),
             RejectReason::SessionUnavailable
         );
+    }
+
+    #[test]
+    fn capture_on_command_refuses_blocked_and_locked_sessions() {
+        let blocked = SessionGate {
+            platform_session: PlatformSession::Blocked,
+            ..SessionGate::default()
+        };
+        assert_eq!(
+            blocked.capture_on_refusal(),
+            Some(CaptureRefusal::PlatformBlocked)
+        );
+        let reply = super::session::capture_on_refusal_reply(CaptureRefusal::PlatformBlocked);
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
+        assert_eq!(reply.message, "capture blocked: the session is unavailable");
+
+        let locked = SessionGate {
+            platform_session: PlatformSession::Locked,
+            logind_lockdown: true,
+            ..SessionGate::default()
+        };
+        let refusal = locked
+            .capture_on_refusal()
+            .expect("a logind lockdown must refuse capture on");
+        let reply = super::session::capture_on_refusal_reply(refusal);
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
+        assert_eq!(
+            reply.message,
+            "capture blocked: the session is locked or another user is active"
+        );
+
+        let allowed = SessionGate {
+            platform_session: PlatformSession::Allowed,
+            logind_lockdown: false,
+            ..SessionGate::default()
+        };
+        assert_eq!(allowed.capture_on_refusal(), None);
     }
 }
 

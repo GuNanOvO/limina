@@ -201,6 +201,16 @@ impl Default for SessionGate {
     }
 }
 
+/// Why a `capture on` request cannot be honored. The daemon maps both cases
+/// to the existing `CaptureSuspended` wire reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureRefusal {
+    /// The platform cannot guarantee a trusted input path (UIPI).
+    PlatformBlocked,
+    /// logind reports a locked, inactive, or foreign session.
+    LogindLockdown,
+}
+
 impl SessionGate {
     pub fn new() -> Self {
         Self::default()
@@ -210,6 +220,34 @@ impl SessionGate {
     /// platform session. `Blocked` is never enabled.
     pub fn session_enabled(&self, presence: NetworkPresence) -> bool {
         presence == NetworkPresence::Active && self.platform_session == PlatformSession::Allowed
+    }
+
+    /// Apply a resolved logind policy to the platform session. `Blocked` is
+    /// owned by its producer (UIPI) and survives ordinary logind snapshots;
+    /// only that producer may clear it.
+    pub fn apply_logind_policy(&mut self, policy: LogindPolicy) {
+        if self.platform_session == PlatformSession::Blocked {
+            return;
+        }
+        self.platform_session = match policy {
+            LogindPolicy::Allow => PlatformSession::Allowed,
+            LogindPolicy::Locked => PlatformSession::Locked,
+            LogindPolicy::Inactive | LogindPolicy::UserMismatch { .. } => PlatformSession::Inactive,
+            LogindPolicy::Unknown => PlatformSession::Unknown,
+        };
+    }
+
+    /// The fail-closed reason a `capture on` command must be refused before
+    /// it changes capture intent or status. `Blocked` takes precedence over a
+    /// stale logind lockdown.
+    pub fn capture_on_refusal(&self) -> Option<CaptureRefusal> {
+        if self.platform_session == PlatformSession::Blocked {
+            Some(CaptureRefusal::PlatformBlocked)
+        } else if self.logind_lockdown {
+            Some(CaptureRefusal::LogindLockdown)
+        } else {
+            None
+        }
     }
 
     pub fn inbound_allowed(&self, presence: NetworkPresence, source: PeerId, now_ms: u64) -> bool {
@@ -641,6 +679,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn blocked_platform_session_survives_logind_updates() {
+        let mut gate = SessionGate {
+            platform_session: PlatformSession::Blocked,
+            ..SessionGate::default()
+        };
+        for policy in [
+            LogindPolicy::Allow,
+            LogindPolicy::Locked,
+            LogindPolicy::Inactive,
+            LogindPolicy::Unknown,
+            LogindPolicy::UserMismatch { uid: 2000 },
+        ] {
+            gate.apply_logind_policy(policy);
+            assert_eq!(
+                gate.platform_session,
+                PlatformSession::Blocked,
+                "{policy:?} must not clear Blocked"
+            );
+        }
+
+        // Only the producer clears the state; the next logind snapshot then
+        // maps normally again.
+        gate.platform_session = PlatformSession::Allowed;
+        gate.apply_logind_policy(LogindPolicy::Locked);
+        assert_eq!(gate.platform_session, PlatformSession::Locked);
+        gate.apply_logind_policy(LogindPolicy::Allow);
+        assert_eq!(gate.platform_session, PlatformSession::Allowed);
+        gate.apply_logind_policy(LogindPolicy::Inactive);
+        assert_eq!(gate.platform_session, PlatformSession::Inactive);
+        gate.apply_logind_policy(LogindPolicy::Unknown);
+        assert_eq!(gate.platform_session, PlatformSession::Unknown);
+        gate.apply_logind_policy(LogindPolicy::UserMismatch { uid: 2000 });
+        assert_eq!(gate.platform_session, PlatformSession::Inactive);
+    }
+
+    #[test]
+    fn capture_on_refusal_prefers_blocked_then_lockdown() {
+        let blocked = SessionGate {
+            platform_session: PlatformSession::Blocked,
+            logind_lockdown: true,
+            ..SessionGate::default()
+        };
+        assert_eq!(
+            blocked.capture_on_refusal(),
+            Some(CaptureRefusal::PlatformBlocked)
+        );
+
+        for platform_session in [
+            PlatformSession::Allowed,
+            PlatformSession::Locked,
+            PlatformSession::Inactive,
+            PlatformSession::Unknown,
+        ] {
+            let gate = SessionGate {
+                platform_session,
+                logind_lockdown: true,
+                ..SessionGate::default()
+            };
+            assert_eq!(
+                gate.capture_on_refusal(),
+                Some(CaptureRefusal::LogindLockdown),
+                "{platform_session:?}"
+            );
+        }
+
+        let open = SessionGate {
+            platform_session: PlatformSession::Allowed,
+            logind_lockdown: false,
+            ..SessionGate::default()
+        };
+        assert_eq!(open.capture_on_refusal(), None);
     }
 
     #[test]

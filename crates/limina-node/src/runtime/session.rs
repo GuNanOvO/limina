@@ -3,11 +3,22 @@
 //! `limina_node::session::SessionGate`; this module owns the side effects.
 
 use limina_node::session::{
-    LogindPolicy, LogindState, lock_status_label, logind_confirms_unlock, logind_policy,
-    remote_lock_input_allowed, remote_unlock_gate_closed, sleep_wake_restores,
+    CaptureRefusal, LogindPolicy, LogindState, lock_status_label, logind_confirms_unlock,
+    logind_policy, remote_lock_input_allowed, remote_unlock_gate_closed, sleep_wake_restores,
 };
 
 use super::*;
+
+/// Map the pure `capture on` refusal to the existing fail-closed reply.
+pub(super) fn capture_on_refusal_reply(refusal: CaptureRefusal) -> Reply {
+    let message = match refusal {
+        CaptureRefusal::PlatformBlocked => "capture blocked: the session is unavailable",
+        CaptureRefusal::LogindLockdown => {
+            "capture blocked: the session is locked or another user is active"
+        }
+    };
+    Reply::coded(ReplyCode::CaptureSuspended, message)
+}
 
 impl Runtime {
     pub(super) async fn on_logind_state(&mut self, state: LogindState) {
@@ -33,12 +44,7 @@ impl Runtime {
             self.warp_pending = false;
         }
         let policy = logind_policy(&state, self.target_uid);
-        self.session.platform_session = match policy {
-            LogindPolicy::Allow => PlatformSession::Allowed,
-            LogindPolicy::Locked => PlatformSession::Locked,
-            LogindPolicy::Inactive | LogindPolicy::UserMismatch { .. } => PlatformSession::Inactive,
-            LogindPolicy::Unknown => PlatformSession::Unknown,
-        };
+        self.session.apply_logind_policy(policy);
         match policy {
             LogindPolicy::Allow => {
                 if previous_session == PlatformSession::Locked || was_lockdown {
