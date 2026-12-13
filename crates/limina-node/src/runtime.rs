@@ -47,8 +47,11 @@ use crate::status_view::{network_views, peer_views, publish_peer_outputs, refres
 use limina_node::emergency::{EmergencyConfig, EmergencyOutcome, EmergencyRouter};
 use limina_node::watchdog::FocusWatchdog;
 
+mod lease;
 mod manual;
 mod session;
+
+use lease::HandoffState;
 
 pub(crate) const CONTROL_CHANNEL: usize = 64;
 const LEASE_TTL_MS: u64 = 300_000;
@@ -1017,11 +1020,7 @@ async fn run_inner(
         pending_lease: None,
         last_input_applied: None,
         pending_input_ack: None,
-        handoff: None,
-        handoff_buffer: Vec::new(),
-        target_handoff: TargetHandoffSlot::new(),
-        last_resolved_handoff: None,
-        handoff_id: 0,
+        handoff: HandoffState::default(),
         last_remote_pointer_at: None,
         last_local_pointer_at: None,
         local_monitor_available: false,
@@ -1206,12 +1205,7 @@ struct Runtime {
     pending_lease: Option<PendingLease>,
     last_input_applied: Option<(PeerId, u64, u32)>,
     pending_input_ack: Option<PendingInputAck>,
-    handoff: Option<PendingHandoff>,
-    handoff_buffer: Vec<InputEvent>,
-    target_handoff: TargetHandoffSlot,
-    /// Last handoff this node committed or aborted, used to reject a replay.
-    last_resolved_handoff: Option<(PeerId, u64, u64)>,
-    handoff_id: u64,
+    handoff: HandoffState,
     last_remote_pointer_at: Option<Instant>,
     last_local_pointer_at: Option<Instant>,
     /// `false` until the helper confirms a trustworthy attribution state: a
@@ -1267,15 +1261,6 @@ enum Wake {
 }
 
 impl Runtime {
-    /// The active outbound lease: input may only leave this node after the
-    /// target acknowledged the claim.
-    fn outbound_active(&self) -> Option<OutboundLease> {
-        let now = Self::now_ms();
-        self.leases
-            .outbound()
-            .filter(|lease| lease.state == OutboundState::Active && !lease.is_expired(now))
-    }
-
     /// Keep `focus`/`generation` as a pure projection of the outbound lease.
     /// The inbound lease never changes local ownership.
     fn sync_focus_projection(&mut self) {
@@ -1323,7 +1308,8 @@ impl Runtime {
         // Any lease/release/handoff change invalidates a pending retarget
         // request on the target side. The held bridge reply must be answered
         // non-ok; dropping it would leave KWin latched on an accepted edge.
-        self.target_handoff
+        self.handoff
+            .target
             .reject("entry edge or lease state changed");
     }
 
@@ -1447,191 +1433,6 @@ impl Runtime {
             .await;
     }
 
-    /// Stop using the current target. The target clears its inbound lease;
-    /// this node returns to local input immediately.
-    async fn stop_outbound(&mut self) {
-        self.abort_handoff("outbound stopped", false).await;
-        self.target_handoff.reject("outbound stopped");
-        if let Some(lease) = self.leases.clear_outbound() {
-            self.mesh
-                .send(
-                    lease.target,
-                    MeshMessage::LeaseRelease {
-                        target: hex(&lease.target.0),
-                        source: hex(&self.local.0),
-                        epoch: lease.epoch,
-                    },
-                )
-                .await;
-        }
-        self.pending_input_ack = None;
-        self.entry_edge_armed = false;
-        self.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
-        self.sync_focus_projection();
-        self.shortcut_filter.reset();
-        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        let desired = self.session.capture_desired(self.focus, self.local);
-        self.apply_capture(desired).await;
-    }
-
-    /// Release every lease that touches this node. Used by emergency
-    /// recovery, shutdown, and network teardown. This is a direct release,
-    /// never a global focus takeover broadcast.
-    async fn release_all_leases(&mut self, reason: RejectReason) {
-        self.abort_handoff("leases cleared", false).await;
-        self.cancel_pending_lease("leases cleared").await;
-        if let Some(lease) = self.leases.clear_outbound() {
-            self.mesh
-                .send(
-                    lease.target,
-                    MeshMessage::LeaseRelease {
-                        target: hex(&lease.target.0),
-                        source: hex(&self.local.0),
-                        epoch: lease.epoch,
-                    },
-                )
-                .await;
-        }
-        if let Some(lease) = self.leases.clear_inbound() {
-            self.mesh
-                .send(
-                    lease.source,
-                    MeshMessage::InputRejected {
-                        source: hex(&lease.source.0),
-                        epoch: lease.epoch as u32,
-                        seq: 0,
-                        reason: format!("{reason:?}"),
-                    },
-                )
-                .await;
-        }
-        self.pending_input_ack = None;
-        self.clear_entry_edge();
-        self.sync_focus_projection();
-        self.shortcut_filter.reset();
-        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        let desired = self.session.capture_desired(self.focus, self.local);
-        self.apply_capture(desired).await;
-    }
-
-    async fn cancel_pending_lease(&mut self, message: &str) {
-        if let Some(pending) = self.pending_lease.take() {
-            self.leases.clear_outbound_if(pending.target, pending.epoch);
-            self.sync_focus_projection();
-            let desired = self.session.capture_desired(self.focus, self.local);
-            self.apply_capture(desired).await;
-            self.mesh
-                .send(
-                    pending.target,
-                    MeshMessage::LeaseRelease {
-                        target: hex(&pending.target.0),
-                        source: hex(&self.local.0),
-                        epoch: pending.epoch,
-                    },
-                )
-                .await;
-            let _ = pending
-                .reply
-                .send(Reply::coded(ReplyCode::CaptureSuspended, message));
-        }
-    }
-
-    async fn commit_pending_lease(&mut self, pending: PendingLease, elapsed: Duration) {
-        self.pending_edge = None;
-        self.warp_pending = false;
-        self.deferred_pointer.clear();
-        self.shortcut_filter.reset();
-        self.entry_edge_armed = false;
-        self.pending_lease = None;
-        let acked = self.leases.activate_outbound(
-            pending.target,
-            pending.epoch,
-            Self::now_ms(),
-            LEASE_TTL_MS,
-        );
-        if acked.is_none() {
-            self.mesh
-                .send(
-                    pending.target,
-                    MeshMessage::LeaseRelease {
-                        target: hex(&pending.target.0),
-                        source: hex(&self.local.0),
-                        epoch: pending.epoch,
-                    },
-                )
-                .await;
-            let _ = pending.reply.send(Reply::coded(
-                ReplyCode::CaptureSuspended,
-                "lease ack no longer matches the pending claim",
-            ));
-            return;
-        }
-        self.clear_rejection();
-        self.sync_focus_projection();
-        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        let desired = self.session.capture_desired(self.focus, self.local);
-        self.apply_capture(desired).await;
-        match pending.side {
-            Some(side) => tracing::info!(
-                elapsed_us = elapsed.as_micros() as u64,
-                side = side.as_str(),
-                "edge switch completed"
-            ),
-            None => tracing::info!(
-                elapsed_us = elapsed.as_micros() as u64,
-                target = %hex(&pending.target.0),
-                "manual target switch completed"
-            ),
-        }
-        let _ = pending.reply.send(Reply::ok("focus moved", None));
-    }
-
-    async fn return_to_source(
-        &mut self,
-        target: PeerId,
-        side: Side,
-        reply: oneshot::Sender<Reply>,
-    ) {
-        let Some(lease) = self.leases.inbound() else {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::FocusNotLocal,
-                "no input lease to return",
-            ));
-            return;
-        };
-        if lease.source != target {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::FocusNotLocal,
-                "return edge is not the lease source",
-            ));
-            return;
-        }
-        self.leases.clear_inbound_if(target, lease.epoch);
-        self.clear_entry_edge();
-        // A compositor can report the same crossing twice. The entry-edge
-        // arming rule is the real authority; this short guard only absorbs the
-        // duplicate report that would otherwise claim the source again.
-        self.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
-        self.clear_rejection();
-        self.shortcut_filter.reset();
-        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        self.sync_focus_projection();
-        let desired = self.session.capture_desired(self.focus, self.local);
-        self.apply_capture(desired).await;
-        self.mesh
-            .send(
-                target,
-                MeshMessage::LeaseRelease {
-                    target: hex(&self.local.0),
-                    source: hex(&target.0),
-                    epoch: lease.epoch,
-                },
-            )
-            .await;
-        tracing::info!(peer = %hex(&target.0), side = side.as_str(), "input lease returned");
-        let _ = reply.send(Reply::ok("focus returned", None));
-    }
-
     /// True when the latest pointer activity was injected by the session
     /// source rather than produced by a local device.
     fn remote_pointer_attributed(&self) -> bool {
@@ -1669,483 +1470,6 @@ impl Runtime {
             node_y + source_output.1 + local_y,
             aligned,
         )
-    }
-
-    /// A target asks the source to move the session to the neighbouring node
-    /// on this edge. The target never claims that neighbour itself.
-    #[allow(clippy::too_many_arguments)]
-    async fn request_target_handoff(
-        &mut self,
-        reply: oneshot::Sender<Reply>,
-        lease: InboundLease,
-        target: PeerId,
-        target_output: u16,
-        output: u16,
-        side: Side,
-        along: u16,
-    ) {
-        if self.settings.focus_lock {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::FocusLocked,
-                "this machine is blocked from edge handoff",
-            ));
-            return;
-        }
-        if !self.session.session_enabled(self.network_presence) {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::CaptureSuspended,
-                "capture is suspended",
-            ));
-            return;
-        }
-        if limina_node::input_state::edge_allowed(
-            self.network_presence,
-            self.session.capture_intent,
-            InputOrigin::RemoteRelay,
-        )
-        .is_err()
-        {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::CaptureSuspended,
-                "edge relays are suspended",
-            ));
-            return;
-        }
-        // Without a healthy local monitor this node cannot prove that the
-        // edge was remote rather than local physical input. Cross-machine
-        // handoff stays off; a local edge still works.
-        if !self.local_monitor_available {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::EntryEdgeSuppressed,
-                "local input monitor is unavailable",
-            ));
-            return;
-        }
-        let now_ms = Self::now_ms();
-        if lease.is_expired(now_ms) {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::EntryEdgeSuppressed,
-                "inbound lease expired",
-            ));
-            return;
-        }
-        // Best-effort attribution: an `Edge` report alone cannot prove the
-        // pointer is remote-injected. Without recent injection this is a local
-        // edge and must never retarget the source.
-        if !self.remote_pointer_attributed() {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::EntryEdgeSuppressed,
-                "edge was not attributed to remote input",
-            ));
-            return;
-        }
-        if self.target_handoff.is_pending() {
-            // The first request is still waiting for the source. Answer this
-            // duplicate non-ok (keeping KWin armed) and leave the original
-            // reply outstanding.
-            let _ = reply.send(Reply::coded(
-                ReplyCode::EntryEdgeSuppressed,
-                "a handoff request is already pending",
-            ));
-            return;
-        }
-        self.handoff_id = self.handoff_id.wrapping_add(1);
-        let handoff_id = self.handoff_id;
-        let (global_x, global_y, aligned) = self.edge_geometry(output, along);
-        let pending = TargetHandoff {
-            next: target,
-            epoch: lease.epoch,
-            handoff_id,
-            deadline_ms: now_ms.saturating_add(HANDOFF_PENDING_TTL_MS),
-        };
-        if let Err(reply) = self.target_handoff.begin(pending, reply) {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::EntryEdgeSuppressed,
-                "a handoff request is already pending",
-            ));
-            return;
-        }
-        self.mesh
-            .send(
-                lease.source,
-                MeshMessage::LeaseHandoff {
-                    owner: hex(&lease.source.0),
-                    from: hex(&self.local.0),
-                    to: hex(&target.0),
-                    epoch: lease.epoch,
-                    handoff_id,
-                    side: Some(side.as_str().to_owned()),
-                    along,
-                    to_output: target_output,
-                    global_x,
-                    global_y,
-                    aligned,
-                },
-            )
-            .await;
-        tracing::info!(
-            owner = %hex(&lease.source.0),
-            next = %hex(&target.0),
-            epoch = lease.epoch,
-            handoff_id,
-            side = side.as_str(),
-            "edge handoff requested from the session source; reply held until the source resolves it"
-        );
-    }
-
-    async fn send_handoff_reject(
-        &mut self,
-        from: PeerId,
-        to: PeerId,
-        epoch: u64,
-        handoff_id: u64,
-        reason: &str,
-    ) {
-        self.mesh
-            .send(
-                from,
-                MeshMessage::LeaseHandoffReject {
-                    owner: hex(&self.local.0),
-                    from: hex(&from.0),
-                    to: hex(&to.0),
-                    epoch,
-                    handoff_id,
-                    reason: reason.to_owned(),
-                },
-            )
-            .await;
-    }
-
-    /// Source side: the current target asked to move the session. The request
-    /// is authenticated against the current outbound lease before any state
-    /// changes; the old target keeps the lease until the candidate acks.
-    #[allow(clippy::too_many_arguments)]
-    async fn on_lease_handoff(
-        &mut self,
-        peer: PeerId,
-        owner: String,
-        from: String,
-        to: String,
-        epoch: u64,
-        handoff_id: u64,
-        side: Option<String>,
-        along: u16,
-        to_output: u16,
-        global_x: i32,
-        global_y: i32,
-        aligned: bool,
-    ) {
-        let (Some(owner), Some(from), Some(to)) =
-            (parse_peer(&owner), parse_peer(&from), parse_peer(&to))
-        else {
-            return;
-        };
-        // Transport authentication: only the current target may speak for it.
-        if peer != from || owner != self.local {
-            return;
-        }
-        if let Some(pending) = self.handoff {
-            if pending.handoff_id == handoff_id
-                && pending.from == from
-                && pending.next == to
-                && pending.from_epoch == epoch
-            {
-                // The target retried the same request; the claim is in flight.
-                return;
-            }
-            self.send_handoff_reject(from, to, epoch, handoff_id, "HandoffBusy")
-                .await;
-            return;
-        }
-        // A resolved request must never be claimed again, even if its reject
-        // or release was lost and the target retried the same id.
-        if handoff_already_resolved(self.last_resolved_handoff, from, epoch, handoff_id) {
-            self.send_handoff_reject(from, to, epoch, handoff_id, "HandoffResolved")
-                .await;
-            return;
-        }
-        if let Err(reason) = validate_handoff_request(
-            self.local,
-            owner,
-            from,
-            to,
-            epoch,
-            self.connected.contains(&to),
-            self.outbound_active(),
-        ) {
-            self.last_resolved_handoff = Some((from, epoch, handoff_id));
-            self.send_handoff_reject(from, to, epoch, handoff_id, &format!("{reason:?}"))
-                .await;
-            return;
-        }
-        let next_epoch = next_generation(self.generation.max(epoch));
-        self.pending_input_ack = None;
-        self.handoff_buffer.clear();
-        self.shortcut_filter.reset();
-        self.handoff = Some(PendingHandoff {
-            from,
-            from_epoch: epoch,
-            next: to,
-            next_epoch,
-            handoff_id,
-            deadline: Instant::now() + HANDOFF_ACK_TIMEOUT,
-        });
-        self.mesh
-            .send(
-                to,
-                MeshMessage::LeaseClaim {
-                    target: hex(&to.0),
-                    source: hex(&self.local.0),
-                    epoch: next_epoch,
-                    side,
-                    along,
-                    to_output,
-                    global_x,
-                    global_y,
-                    aligned,
-                },
-            )
-            .await;
-        tracing::info!(
-            from = %hex(&from.0),
-            next = %hex(&to.0),
-            from_epoch = epoch,
-            next_epoch,
-            handoff_id,
-            "handoff accepted; claiming the next target while holding the old one"
-        );
-    }
-
-    /// Target side: the source declined the retarget. Clear the matching
-    /// request and keep the inbound session.
-    #[allow(clippy::too_many_arguments)]
-    async fn on_handoff_reject(
-        &mut self,
-        peer: PeerId,
-        owner: String,
-        from: String,
-        to: String,
-        epoch: u64,
-        handoff_id: u64,
-        reason: String,
-    ) {
-        let (Some(owner), Some(from), Some(to)) =
-            (parse_peer(&owner), parse_peer(&from), parse_peer(&to))
-        else {
-            return;
-        };
-        let Some(pending) = self.target_handoff.pending() else {
-            return;
-        };
-        // The reject must come from the source that holds this inbound lease,
-        // not merely from any peer naming itself the owner.
-        let known_owner = self
-            .leases
-            .inbound()
-            .is_some_and(|lease| lease.source == owner && lease.epoch == pending.epoch);
-        if !known_owner
-            || !pending.matches_reject(peer, owner, self.local, from, to, epoch, handoff_id)
-        {
-            return;
-        }
-        self.target_handoff.reject(&reason);
-        tracing::warn!(
-            owner = %hex(&peer.0),
-            candidate = %hex(&to.0),
-            handoff_id,
-            %reason,
-            "source declined the edge handoff; keeping the inbound lease"
-        );
-    }
-
-    /// Source side: the candidate acknowledged. Atomically move the outbound
-    /// lease to it, release the old target, and replay buffered input.
-    async fn commit_handoff(&mut self, handoff: PendingHandoff) {
-        self.last_resolved_handoff = Some((handoff.from, handoff.from_epoch, handoff.handoff_id));
-        match self.leases.replace_outbound(
-            handoff.next,
-            handoff.next_epoch,
-            Self::now_ms(),
-            LEASE_TTL_MS,
-        ) {
-            Ok((lease, previous)) => {
-                self.mesh
-                    .send(
-                        handoff.from,
-                        MeshMessage::LeaseRelease {
-                            target: hex(&handoff.from.0),
-                            source: hex(&self.local.0),
-                            epoch: previous.epoch,
-                        },
-                    )
-                    .await;
-                self.pending_input_ack = None;
-                self.entry_edge_armed = false;
-                self.target_handoff.reject("handoff committed");
-                self.warp_pending = false;
-                self.deferred_pointer.clear();
-                self.early_pointer.clear();
-                self.shortcut_filter.reset();
-                self.clear_rejection();
-                self.sync_focus_projection();
-                let desired = self.session.capture_desired(self.focus, self.local);
-                self.apply_capture(desired).await;
-                self.flush_handoff_buffer_to(lease.target, lease.epoch)
-                    .await;
-                tracing::info!(
-                    from = %hex(&handoff.from.0),
-                    next = %hex(&handoff.next.0),
-                    epoch = lease.epoch,
-                    handoff_id = handoff.handoff_id,
-                    "input session retargeted"
-                );
-            }
-            Err(reason) => {
-                // The old lease vanished while waiting. Tell the old target
-                // that the retarget failed before any release clears its
-                // inbound lease, otherwise it could accept the held KWin edge
-                // even though this source stays local. Then release the
-                // candidate and return local; a ghost target must never stay
-                // claimed.
-                self.send_handoff_reject(
-                    handoff.from,
-                    handoff.next,
-                    handoff.from_epoch,
-                    handoff.handoff_id,
-                    "handoff acked but the old session was gone",
-                )
-                .await;
-                self.mesh
-                    .send(
-                        handoff.next,
-                        MeshMessage::LeaseRelease {
-                            target: hex(&handoff.next.0),
-                            source: hex(&self.local.0),
-                            epoch: handoff.next_epoch,
-                        },
-                    )
-                    .await;
-                self.handoff_buffer.clear();
-                self.pending_input_ack = None;
-                self.shortcut_filter.reset();
-                self.stop_outbound().await;
-                tracing::warn!(
-                    from = %hex(&handoff.from.0),
-                    next = %hex(&handoff.next.0),
-                    ?reason,
-                    "handoff acked but the old session was gone; staying local"
-                );
-            }
-        }
-    }
-
-    /// Abandon a pending retarget. The candidate is always released (even if
-    /// its ack was lost) and the old target is told the request failed so it
-    /// can clear its pending marker. `flush_to_old` replays buffered physical
-    /// input to the old session; teardown paths discard it.
-    async fn abort_handoff(&mut self, reason: &str, flush_to_old: bool) {
-        let Some(handoff) = self.handoff.take() else {
-            if !flush_to_old {
-                self.handoff_buffer.clear();
-            }
-            return;
-        };
-        self.last_resolved_handoff = Some((handoff.from, handoff.from_epoch, handoff.handoff_id));
-        self.mesh
-            .send(
-                handoff.next,
-                MeshMessage::LeaseRelease {
-                    target: hex(&handoff.next.0),
-                    source: hex(&self.local.0),
-                    epoch: handoff.next_epoch,
-                },
-            )
-            .await;
-        self.send_handoff_reject(
-            handoff.from,
-            handoff.next,
-            handoff.from_epoch,
-            handoff.handoff_id,
-            reason,
-        )
-        .await;
-        self.pending_input_ack = None;
-        self.shortcut_filter.reset();
-        let old_usable = self.leases.outbound().is_some_and(|lease| {
-            lease.target == handoff.from
-                && lease.epoch == handoff.from_epoch
-                && !lease.is_expired(Self::now_ms())
-                && self.connected.contains(&handoff.from)
-        });
-        if flush_to_old && old_usable {
-            self.flush_handoff_buffer_to(handoff.from, handoff.from_epoch)
-                .await;
-        } else {
-            self.handoff_buffer.clear();
-        }
-        tracing::warn!(
-            from = %hex(&handoff.from.0),
-            next = %hex(&handoff.next.0),
-            handoff_id = handoff.handoff_id,
-            %reason,
-            "input handoff aborted; keeping the previous target"
-        );
-    }
-
-    /// Replay physical input buffered during a handoff. Batches end on frame
-    /// boundaries and stay within the receiver's 512-event limit.
-    async fn flush_handoff_buffer_to(&mut self, target: PeerId, epoch: u64) {
-        let buffered = std::mem::take(&mut self.handoff_buffer);
-        if buffered.is_empty() {
-            return;
-        }
-        self.leases
-            .refresh_outbound(target, epoch, Self::now_ms(), LEASE_TTL_MS);
-        let mut batch = Vec::new();
-        for event in buffered {
-            let frame_end = event.kind == 0 && event.code == 0;
-            batch.push(event);
-            if frame_end || batch.len() >= 512 {
-                self.send_handoff_batch(target, epoch, std::mem::take(&mut batch))
-                    .await;
-            }
-        }
-        if !batch.is_empty() {
-            self.send_handoff_batch(target, epoch, batch).await;
-        }
-    }
-
-    async fn send_handoff_batch(&mut self, target: PeerId, epoch: u64, events: Vec<InputEvent>) {
-        self.seq = self.seq.wrapping_add(1);
-        let seq = self.seq;
-        self.note_outbound_input(target, epoch as u32, seq);
-        if events
-            .iter()
-            .all(|event| event.kind == 0 || event.kind == 2)
-        {
-            self.mesh
-                .send_pointer(
-                    target,
-                    InputBatch {
-                        epoch: epoch as u32,
-                        seq,
-                        events,
-                    },
-                )
-                .await;
-        } else {
-            self.mesh
-                .send(
-                    target,
-                    MeshMessage::Input {
-                        source: hex(&self.local.0),
-                        epoch: epoch as u32,
-                        seq,
-                        events,
-                    },
-                )
-                .await;
-        }
     }
 
     /// Arm entry-edge suppression and warp the cursor to the edge the source
@@ -2289,320 +1613,6 @@ impl Runtime {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn on_lease_claim(
-        &mut self,
-        peer: PeerId,
-        target: String,
-        source: String,
-        epoch: u64,
-        side: Option<String>,
-        along: u16,
-        to_output: u16,
-        global_x: i32,
-        global_y: i32,
-        aligned: bool,
-    ) {
-        let Some(target) = parse_peer(&target) else {
-            return;
-        };
-        let Some(source) = parse_peer(&source) else {
-            return;
-        };
-        if target != self.local || source != peer {
-            return;
-        }
-        if !self
-            .session
-            .inbound_allowed(self.network_presence, peer, Self::now_ms())
-        {
-            let reason =
-                self.session
-                    .inbound_reject_reason(self.network_presence, peer, Self::now_ms());
-            self.record_rejection(peer, epoch, reason);
-            self.mesh
-                .send(
-                    peer,
-                    MeshMessage::LeaseReject {
-                        target: hex(&self.local.0),
-                        source: hex(&peer.0),
-                        epoch,
-                        reason: format!("{reason:?}"),
-                    },
-                )
-                .await;
-            return;
-        }
-        let accepted =
-            match self
-                .leases
-                .accept_claim(self.local, source, epoch, Self::now_ms(), LEASE_TTL_MS)
-            {
-                Ok(accepted) => accepted,
-                Err(reason) => {
-                    self.record_rejection(peer, epoch, reason);
-                    self.mesh
-                        .send(
-                            peer,
-                            MeshMessage::LeaseReject {
-                                target: hex(&self.local.0),
-                                source: hex(&peer.0),
-                                epoch,
-                                reason: format!("{reason:?}"),
-                            },
-                        )
-                        .await;
-                    return;
-                }
-            };
-        if let Some(cancelled) = accepted.cancelled_outbound {
-            if self.handoff.is_some() {
-                self.abort_handoff("reciprocal claim cancelled the outbound", false)
-                    .await;
-            }
-            let owns_pending = self.pending_lease.as_ref().is_some_and(|pending| {
-                pending.target == cancelled.target && pending.epoch == cancelled.epoch
-            });
-            if owns_pending {
-                self.cancel_pending_lease("reciprocal input lease").await;
-            } else {
-                self.mesh
-                    .send(
-                        cancelled.target,
-                        MeshMessage::LeaseRelease {
-                            target: hex(&cancelled.target.0),
-                            source: hex(&self.local.0),
-                            epoch: cancelled.epoch,
-                        },
-                    )
-                    .await;
-            }
-            self.pending_input_ack = None;
-            self.shortcut_filter.reset();
-            self.sync_focus_projection();
-            let desired = self.session.capture_desired(self.focus, self.local);
-            self.apply_capture(desired).await;
-            tracing::info!(
-                peer = %hex(&peer.0),
-                epoch,
-                "reciprocal claim won by the smaller source; outbound released"
-            );
-        }
-        self.session.note_remote_unlock_source(peer);
-        self.clear_rejection();
-        // A fresh inbound epoch replaces any outstanding retarget request.
-        self.target_handoff
-            .reject("a new inbound claim superseded the handoff request");
-        self.begin_inbound_warp(
-            peer,
-            side.as_deref(),
-            along,
-            to_output,
-            global_x,
-            global_y,
-            aligned,
-        )
-        .await;
-        self.mesh
-            .send(
-                peer,
-                MeshMessage::LeaseAck {
-                    target: hex(&self.local.0),
-                    source: hex(&peer.0),
-                    epoch,
-                },
-            )
-            .await;
-        self.flush_early_pointer(peer, epoch).await;
-        tracing::info!(peer = %hex(&peer.0), epoch, side = ?side, along, to_output, global_x, global_y, aligned, "input lease granted");
-    }
-
-    async fn on_lease_ack(&mut self, peer: PeerId, target: String, source: String, epoch: u64) {
-        let Some(target) = parse_peer(&target) else {
-            return;
-        };
-        let Some(source) = parse_peer(&source) else {
-            return;
-        };
-        if source != self.local || target != peer {
-            return;
-        }
-        if let Some(handoff) = self
-            .handoff
-            .filter(|handoff| handoff.next == target && handoff.next_epoch == epoch)
-        {
-            self.handoff = None;
-            self.commit_handoff(handoff).await;
-            return;
-        }
-        let Some(pending) = self.pending_lease.take() else {
-            self.mesh
-                .send(
-                    peer,
-                    MeshMessage::LeaseRelease {
-                        target: hex(&peer.0),
-                        source: hex(&self.local.0),
-                        epoch,
-                    },
-                )
-                .await;
-            return;
-        };
-        if pending.target != target || pending.epoch != epoch {
-            self.pending_lease = Some(pending);
-            return;
-        }
-        let elapsed = LEASE_ACK_TIMEOUT
-            .saturating_sub(pending.deadline.saturating_duration_since(Instant::now()));
-        self.commit_pending_lease(pending, elapsed).await;
-    }
-
-    async fn on_lease_reject(
-        &mut self,
-        peer: PeerId,
-        target: String,
-        source: String,
-        epoch: u64,
-        reason: String,
-    ) {
-        if parse_peer(&source) != Some(self.local) || parse_peer(&target) != Some(peer) {
-            return;
-        }
-        if let Some(handoff) = self.handoff {
-            if handoff.next == peer && handoff.next_epoch == epoch {
-                self.abort_handoff("handoff candidate rejected", true).await;
-                return;
-            }
-        }
-        if self
-            .pending_lease
-            .as_ref()
-            .is_some_and(|pending| pending.target != peer || pending.epoch != epoch)
-        {
-            return;
-        }
-        let matching_pending = self
-            .pending_lease
-            .as_ref()
-            .is_some_and(|pending| pending.target == peer && pending.epoch == epoch);
-        let had_outbound = self
-            .leases
-            .outbound()
-            .is_some_and(|lease| lease.target == peer && lease.epoch == epoch);
-        if !matching_pending && !had_outbound {
-            return;
-        }
-        if matching_pending {
-            if let Some(pending) = self.pending_lease.take() {
-                let _ = pending.reply.send(Reply::coded(
-                    ReplyCode::CaptureSuspended,
-                    format!("lease rejected: {reason}"),
-                ));
-            }
-        }
-        self.leases.clear_outbound_if(peer, epoch);
-        self.pending_input_ack = None;
-        self.record_rejection_text(peer, epoch, reason.clone());
-        self.entry_edge_armed = false;
-        self.sync_focus_projection();
-        self.shortcut_filter.reset();
-        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        let desired = self.session.capture_desired(self.focus, self.local);
-        self.apply_capture(desired).await;
-        tracing::warn!(peer = %hex(&peer.0), epoch, %reason, "input lease rejected");
-        self.mesh
-            .send(
-                peer,
-                MeshMessage::LeaseRelease {
-                    target: hex(&peer.0),
-                    source: hex(&self.local.0),
-                    epoch,
-                },
-            )
-            .await;
-    }
-
-    async fn on_lease_release(&mut self, peer: PeerId, target: String, source: String, epoch: u64) {
-        let Some(target) = parse_peer(&target) else {
-            return;
-        };
-        let Some(source) = parse_peer(&source) else {
-            return;
-        };
-        if target == self.local && source == peer {
-            let Some(lease) = self.leases.clear_inbound_if(source, epoch) else {
-                return;
-            };
-            // A release from the source is how a committed retarget reaches
-            // this old target. Only now may the held edge reply be accepted;
-            // every other inbound teardown answers it non-ok below.
-            if self
-                .target_handoff
-                .pending()
-                .is_some_and(|handoff| handoff.epoch == epoch)
-            {
-                self.target_handoff.resolve_accepted();
-            }
-            self.clear_entry_edge();
-            self.clear_rejection();
-            self.shortcut_filter.reset();
-            send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-            self.sync_focus_projection();
-            let desired = self.session.capture_desired(self.focus, self.local);
-            self.apply_capture(desired).await;
-            tracing::info!(peer = %hex(&lease.source.0), epoch, "inbound lease released by source");
-            return;
-        }
-        if source == self.local && target == peer {
-            if handoff_candidate_matches(
-                self.handoff
-                    .map(|handoff| (handoff.next, handoff.next_epoch)),
-                peer,
-                epoch,
-            ) {
-                // The candidate gave up its provisional claim before acking.
-                // Do not wait for a late ack that would commit a dead target.
-                self.abort_handoff("handoff candidate released the claim", true)
-                    .await;
-                return;
-            }
-            if self
-                .handoff
-                .is_some_and(|handoff| handoff.from == peer && handoff.from_epoch == epoch)
-            {
-                // The old target preempted or returned while a retarget was in
-                // flight: drop the candidate and stay local.
-                self.abort_handoff("target released the session", false)
-                    .await;
-            }
-            let matching_pending = self
-                .pending_lease
-                .as_ref()
-                .is_some_and(|pending| pending.target == peer && pending.epoch == epoch);
-            if matching_pending {
-                if let Some(pending) = self.pending_lease.take() {
-                    let _ = pending.reply.send(Reply::coded(
-                        ReplyCode::CaptureSuspended,
-                        "target released the pending input lease",
-                    ));
-                }
-            }
-            let released = self.leases.clear_outbound_if(peer, epoch);
-            if released.is_none() {
-                return;
-            }
-            self.pending_input_ack = None;
-            self.entry_edge_armed = false;
-            self.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
-            self.sync_focus_projection();
-            self.shortcut_filter.reset();
-            send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-            let desired = self.session.capture_desired(self.focus, self.local);
-            self.apply_capture(desired).await;
-            tracing::info!(peer = %hex(&peer.0), epoch, "outbound lease released by target");
-        }
-    }
-
     fn note_outbound_input(&mut self, peer: PeerId, epoch: u32, seq: u32) {
         if !self.settings.watchdog_enabled || !self.session.session_enabled(self.network_presence) {
             self.pending_input_ack = None;
@@ -2641,62 +1651,6 @@ impl Runtime {
             self.pending_input_ack = None;
         }
         self.last_input_applied = Some((peer, epoch, seq));
-    }
-
-    async fn on_heartbeat(&mut self, peer: PeerId, target: String, source: String, epoch: u64) {
-        if parse_peer(&target) != Some(self.local) || parse_peer(&source) != Some(peer) {
-            return;
-        }
-        if self
-            .leases
-            .refresh_inbound(peer, epoch, Self::now_ms(), LEASE_TTL_MS)
-            .is_some()
-        {
-            self.session.note_remote_unlock_source(peer);
-        }
-    }
-
-    async fn on_input_rejected(
-        &mut self,
-        peer: PeerId,
-        source: String,
-        epoch: u32,
-        seq: u32,
-        reason: String,
-    ) {
-        if !limina_node::input_state::rejection_targets_local(&source, self.local) {
-            return;
-        }
-        if handoff_candidate_matches_wire(
-            self.handoff
-                .map(|handoff| (handoff.next, handoff.next_epoch)),
-            peer,
-            epoch,
-        ) {
-            // The candidate rejected input before (or instead of) acking.
-            // Releasing it and returning to the old target is the only safe
-            // outcome; a late ack must never commit it.
-            self.abort_handoff("handoff candidate rejected input", true)
-                .await;
-            return;
-        }
-        let Some(lease) = self.outbound_active() else {
-            return;
-        };
-        if lease.target != peer || !lease_epoch_matches_wire(lease.epoch, epoch) {
-            return;
-        }
-        self.leases
-            .record_rejection(peer, lease.epoch, reason.clone());
-        self.last_input_reject = Some((peer, epoch, reason.clone()));
-        tracing::warn!(
-            peer = %hex(&peer.0),
-            epoch,
-            seq,
-            %reason,
-            "target rejected input; releasing the outbound lease and staying local"
-        );
-        self.stop_outbound().await;
     }
 
     async fn apply_capture(&mut self, desired: bool) {
@@ -2816,7 +1770,11 @@ impl Runtime {
                 self.note_watchdog_action(reason);
             }
         }
-        if self.handoff.is_some_and(|handoff| now >= handoff.deadline) {
+        if self
+            .handoff
+            .pending
+            .is_some_and(|handoff| now >= handoff.deadline)
+        {
             self.abort_handoff("handoff ack timed out", true).await;
             if let Some(reason) = self
                 .focus_watchdog
@@ -2826,11 +1784,13 @@ impl Runtime {
             }
         }
         if self
-            .target_handoff
+            .handoff
+            .target
             .pending()
             .is_some_and(|handoff| handoff.is_expired(now_ms))
         {
-            self.target_handoff
+            self.handoff
+                .target
                 .reject("source did not resolve the handoff request in time");
             tracing::warn!(
                 "source did not resolve the edge handoff request; keeping the inbound lease"
@@ -3019,7 +1979,7 @@ impl Runtime {
         // that local device. Cancel the handoff and take the target local
         // instead of retargeting the source to a screen the user did not aim
         // at. Normal local pointer behavior is unchanged outside this window.
-        let pointer_cancels_handoff = !key && self.target_handoff.is_pending();
+        let pointer_cancels_handoff = !key && self.handoff.target.is_pending();
         if !key && !self.conflict_pointer_preempts && !pointer_cancels_handoff {
             return;
         }
@@ -3709,7 +2669,7 @@ impl Runtime {
                     self.network_presence = NetworkPresence::Active;
                     self.session.capture_intent = CaptureIntent::Off;
                     self.leases.clear_leases();
-                    self.target_handoff.reject("network session changed");
+                    self.handoff.target.reject("network session changed");
                     self.clear_rejection();
                     self.clear_entry_edge();
                     self.mesh.set_network(id.clone());
@@ -3798,7 +2758,7 @@ impl Runtime {
         self.network_presence = NetworkPresence::Left;
         self.session.capture_intent = CaptureIntent::Off;
         self.leases.clear_leases();
-        self.target_handoff.reject("network session changed");
+        self.handoff.target.reject("network session changed");
         self.clear_rejection();
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
@@ -3823,7 +2783,7 @@ impl Runtime {
         }
         self.session.capture_intent = CaptureIntent::Off;
         self.leases.clear_leases();
-        self.target_handoff.reject("network session changed");
+        self.handoff.target.reject("network session changed");
         self.clear_rejection();
         self.mesh.set_network(id.clone());
         self.mesh.reconnect();
@@ -3881,7 +2841,7 @@ impl Runtime {
         self.network_presence = NetworkPresence::Left;
         self.session.capture_intent = CaptureIntent::Off;
         self.leases.clear_leases();
-        self.target_handoff.reject("network session changed");
+        self.handoff.target.reject("network session changed");
         self.clear_rejection();
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
@@ -3960,7 +2920,7 @@ impl Runtime {
         self.away_network = None;
         self.session.capture_intent = CaptureIntent::Off;
         self.leases.clear_leases();
-        self.target_handoff.reject("network session changed");
+        self.handoff.target.reject("network session changed");
         self.clear_rejection();
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
@@ -4542,19 +3502,28 @@ impl Runtime {
         {
             self.cancel_pending_lease("target disconnected").await;
         }
-        if self.handoff.is_some_and(|handoff| handoff.next == peer) {
+        if self
+            .handoff
+            .pending
+            .is_some_and(|handoff| handoff.next == peer)
+        {
             self.abort_handoff("handoff candidate disconnected", true)
                 .await;
         }
-        if self.handoff.is_some_and(|handoff| handoff.from == peer) {
+        if self
+            .handoff
+            .pending
+            .is_some_and(|handoff| handoff.from == peer)
+        {
             self.abort_handoff("target disconnected", false).await;
         }
         if self
-            .target_handoff
+            .handoff
+            .target
             .pending()
             .is_some_and(|handoff| handoff.next == peer)
         {
-            self.target_handoff.reject("handoff candidate disconnected");
+            self.handoff.target.reject("handoff candidate disconnected");
         }
         self.connected.remove(&peer);
         let unreachable = {
@@ -5688,11 +4657,11 @@ impl Runtime {
         }
         let events = std::mem::take(&mut self.pending);
         self.seq = self.seq.wrapping_add(1);
-        if self.handoff.is_some() {
+        if self.handoff.pending.is_some() {
             // Physical input during a retarget belongs to neither the old nor
             // the new target yet. Keep it ordered and bounded; the commit or
             // abort path replays it to whichever target wins.
-            push_handoff_events(&mut self.handoff_buffer, events);
+            push_handoff_events(&mut self.handoff.buffer, events);
             return;
         }
         if !self.session.session_enabled(self.network_presence) {
@@ -6228,11 +5197,7 @@ mod runtime_event_tests {
             pending_lease: None,
             last_input_applied: None,
             pending_input_ack: None,
-            handoff: None,
-            handoff_buffer: Vec::new(),
-            target_handoff: TargetHandoffSlot::new(),
-            last_resolved_handoff: None,
-            handoff_id: 0,
+            handoff: HandoffState::default(),
             last_remote_pointer_at: None,
             last_local_pointer_at: None,
             local_monitor_available: false,
