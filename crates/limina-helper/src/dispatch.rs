@@ -16,10 +16,11 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One reply frame. The transport loop owns delivery so both helpers can use
 /// the same routing table without sharing a socket or channel.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Reply {
     pub ok: bool,
     pub message: String,
+    follow_up: Option<WireMessage>,
 }
 
 impl Reply {
@@ -27,6 +28,7 @@ impl Reply {
         Self {
             ok: true,
             message: message.into(),
+            follow_up: None,
         }
     }
 
@@ -34,19 +36,38 @@ impl Reply {
         Self {
             ok: false,
             message: message.into(),
+            follow_up: None,
         }
     }
 
+    pub fn with_follow_up(mut self, message: WireMessage) -> Self {
+        self.follow_up = Some(message);
+        self
+    }
+
     pub fn into_wire(self) -> WireMessage {
+        debug_assert!(
+            self.follow_up.is_none(),
+            "follow-up frames require Reply::send"
+        );
         WireMessage::Reply {
             ok: self.ok,
             message: self.message,
         }
     }
 
-    /// Send this reply with the helpers' two-second write bound.
+    /// Send this reply, then any follow-up frame, with the helpers'
+    /// two-second write bound for each frame.
     pub async fn send(self, out: &mpsc::Sender<WireMessage>) {
-        reply(out, self.ok, self.message).await;
+        let Self {
+            ok,
+            message,
+            follow_up,
+        } = self;
+        reply(out, ok, message).await;
+        if let Some(message) = follow_up {
+            let _ = tokio::time::timeout(SEND_TIMEOUT, out.send(message)).await;
+        }
     }
 }
 
@@ -275,10 +296,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reply_and_captured_keep_their_wire_shape() {
+    async fn reply_writes_exactly_one_frame_without_a_follow_up() {
         let (tx, mut rx) = mpsc::channel(2);
         Reply::ok("done").send(&tx).await;
-        captured(&tx, false, "no devices").await;
         assert_eq!(
             rx.recv().await,
             Some(WireMessage::Reply {
@@ -286,6 +306,31 @@ mod tests {
                 message: "done".to_owned()
             })
         );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn follow_up_is_written_after_the_reply() {
+        let (tx, mut rx) = mpsc::channel(2);
+        Reply::ok("monitoring local input")
+            .with_follow_up(WireMessage::MonitorReady)
+            .send(&tx)
+            .await;
+        assert_eq!(
+            rx.recv().await,
+            Some(WireMessage::Reply {
+                ok: true,
+                message: "monitoring local input".to_owned()
+            })
+        );
+        assert_eq!(rx.recv().await, Some(WireMessage::MonitorReady));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn captured_keeps_its_wire_shape() {
+        let (tx, mut rx) = mpsc::channel(1);
+        captured(&tx, false, "no devices").await;
         assert_eq!(
             rx.recv().await,
             Some(WireMessage::Captured {

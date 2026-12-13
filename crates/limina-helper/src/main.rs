@@ -248,7 +248,7 @@ mod unix {
         }
 
         async fn monitor_local(&mut self) -> Reply {
-            handle_monitor_local(self.state, self.out).await
+            handle_monitor_local(self.state).await
         }
 
         async fn monitor_stop(&mut self) -> Reply {
@@ -407,18 +407,7 @@ mod unix {
         Reply::ok("released")
     }
 
-    async fn monitor_ready(out: &mpsc::Sender<WireMessage>) {
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            out.send(WireMessage::MonitorReady),
-        )
-        .await;
-    }
-
-    async fn handle_monitor_local(
-        state: &mut ClientState,
-        out: &mpsc::Sender<WireMessage>,
-    ) -> Reply {
+    async fn handle_monitor_local(state: &mut ClientState) -> Reply {
         if let Some(mut old) = state.monitor.take() {
             old.stop();
         }
@@ -431,15 +420,14 @@ mod unix {
                 // attribution state instead of disabling target handoff on
                 // headless or input-less nodes. `monitor_tick` will install a
                 // real monitor if devices appear later.
-                monitor_ready(out).await;
                 Reply::ok("monitor ready; no local devices")
+                    .with_follow_up(WireMessage::MonitorReady)
             }
             Ok(devices) => match LocalMonitor::start(&devices).await {
                 Ok(mut new_monitor) => {
                     state.local_activity = new_monitor.take_activity();
                     state.monitor = Some(new_monitor);
-                    monitor_ready(out).await;
-                    Reply::ok("monitoring local input")
+                    Reply::ok("monitoring local input").with_follow_up(WireMessage::MonitorReady)
                 }
                 Err(err) => Reply::error(format!("monitor failed: {err}")),
             },
