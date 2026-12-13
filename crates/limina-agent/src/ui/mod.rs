@@ -82,8 +82,15 @@ impl eframe::App for AgentApp {
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 ctx.request_repaint();
-            } else if !self.native_wayland {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            } else {
+                // Windows hides the toplevel so the tray icon is the only
+                // way back; Linux keeps its existing minimize behavior.
+                #[cfg(windows)]
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                #[cfg(not(windows))]
+                if !self.native_wayland {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
             }
             self.was_visible = model.visible;
         }

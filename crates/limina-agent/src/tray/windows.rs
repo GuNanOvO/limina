@@ -1,47 +1,525 @@
-//! Compile-only Windows tray stub.
+//! Windows notification-area icon and close-to-tray lifecycle.
 //!
-//! A notification-area icon replaces this stub once implemented. Until then the
-//! window stays visible (`spawn` reports no tray), and the handle exposes the
-//! same show/quit actions the real tray will call.
+//! A dedicated thread owns a hidden window and its Win32 message loop, so the
+//! tray never blocks the eframe UI thread. Menu actions travel through the
+//! same [`Action`] channel as the Linux tray; the model worker remains the only
+//! code that mutates [`Model`].
 
+use std::cell::RefCell;
+use std::mem::size_of;
+use std::ptr::{null, null_mut};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedSender;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_SEPARATOR,
+    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CANCELMODE,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    WNDCLASSW, WS_EX_TOOLWINDOW,
+};
 
+use crate::i18n::{Key, t};
 use crate::model::{Action, Model};
+
+/// Callback message sent by the shell to the hidden window.
+const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
+/// Shell notification icon id; the window only owns one icon.
+const TRAY_ICON_ID: u32 = 1;
+/// Tooltip text shown when the pointer rests on the notification icon.
+const TOOLTIP: &str = "Limina";
+
+const SHOW_ID: usize = 1;
+const CAPTURE_ID: usize = 2;
+const PAIR_ID: usize = 3;
+const LAYOUT_ID: usize = 4;
+const QUIT_ID: usize = 5;
 
 /// Platform-neutral handle used by the model worker to refresh the menu.
 pub(crate) struct TrayHandle {
-    actions: UnboundedSender<Action>,
+    window: isize,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl TrayHandle {
+    /// The menu is rebuilt from the model on every right-click, so there is
+    /// nothing to push when the worker changes state.
     pub(crate) async fn update(&self) {}
+}
 
-    /// Show the window, matching the Linux tray's activate action.
-    #[expect(
-        dead_code,
-        reason = "compile-only Windows tray stub; wired when the tray icon is implemented"
-    )]
-    pub(crate) fn show(&self) {
-        let _ = self.actions.send(Action::Show);
-    }
-
-    /// Quit through the same action path as the Linux tray menu.
-    #[expect(
-        dead_code,
-        reason = "compile-only Windows tray stub; wired when the tray icon is implemented"
-    )]
-    pub(crate) fn quit(&self) {
-        let _ = self.actions.send(Action::Quit);
+impl Drop for TrayHandle {
+    fn drop(&mut self) {
+        // SAFETY: `window` was returned by a successful CreateWindowExW call
+        // and the tray thread keeps it alive until it processes these
+        // messages. Cancelling menu mode first lets a right-click menu that is
+        // still open release TrackPopupMenu; WM_CLOSE then removes the icon
+        // and runs the thread's normal shutdown path.
+        unsafe {
+            PostMessageW(self.window as HWND, WM_CANCELMODE, 0, 0);
+            PostMessageW(self.window as HWND, WM_CLOSE, 0, 0);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
-/// Windows has no notification-area icon yet; keeping the handle absent makes
-/// the window visible instead of hiding it beyond reach.
+/// Start the notification-area thread and wait until the icon is installed.
+///
+/// Returns `None` when the thread cannot be started, window/icon creation
+/// fails, or setup does not report back. The caller then leaves the window
+/// visible instead of hiding it with no way to restore it.
 pub(crate) async fn spawn(
-    _model: Arc<Mutex<Model>>,
-    _actions: UnboundedSender<Action>,
+    model: Arc<Mutex<Model>>,
+    actions: UnboundedSender<Action>,
 ) -> Option<TrayHandle> {
-    None
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let thread = match thread::Builder::new()
+        .name("limina-tray".to_owned())
+        .spawn(move || run(model, actions, ready_tx))
+    {
+        Ok(thread) => thread,
+        Err(err) => {
+            tracing::warn!(%err, "failed to start the Windows tray thread");
+            return None;
+        }
+    };
+    match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(window)) => Some(TrayHandle {
+            window,
+            thread: Some(thread),
+        }),
+        Ok(Err(err)) => {
+            tracing::warn!(%err, "Windows tray setup failed");
+            None
+        }
+        Err(err) => {
+            tracing::warn!(%err, "Windows tray setup did not complete");
+            None
+        }
+    }
+}
+
+/// Tray-thread entry point.
+fn run(
+    model: Arc<Mutex<Model>>,
+    actions: UnboundedSender<Action>,
+    ready: Sender<Result<isize, String>>,
+) {
+    let result = setup(model, actions);
+    match result {
+        Ok(window) => {
+            if ready.send(Ok(window as isize)).is_err() {
+                // The caller timed out before the icon was ready; tear the
+                // window down instead of leaving a detached message loop.
+                remove_icon(window);
+                // SAFETY: `window` was created by `setup` on this thread.
+                unsafe {
+                    DestroyWindow(window);
+                }
+                return;
+            }
+            message_loop();
+            remove_icon(window);
+        }
+        Err(err) => {
+            tracing::warn!(%err, "Windows tray setup failed");
+            let _ = ready.send(Err(err));
+        }
+    }
+    CONTEXT.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
+}
+
+/// Per-window data reachable from the window procedure on the tray thread.
+struct TrayContext {
+    model: Arc<Mutex<Model>>,
+    actions: UnboundedSender<Action>,
+}
+
+thread_local! {
+    /// The tray window procedure only runs on this thread, so a thread-local
+    /// avoids passing pointers through `GWLP_USERDATA`.
+    static CONTEXT: RefCell<Option<Arc<TrayContext>>> = const { RefCell::new(None) };
+}
+
+fn current_context() -> Option<Arc<TrayContext>> {
+    CONTEXT.with(|slot| slot.borrow().clone())
+}
+
+fn send_action(action: Action) {
+    if let Some(context) = current_context() {
+        let _ = context.actions.send(action);
+    }
+}
+
+fn capture_enabled() -> bool {
+    current_context()
+        .and_then(|context| {
+            context
+                .model
+                .lock()
+                .ok()
+                .map(|model| model.status.capture == "on")
+        })
+        .unwrap_or(false)
+}
+
+/// Create the hidden window and install the notification icon.
+fn setup(model: Arc<Mutex<Model>>, actions: UnboundedSender<Action>) -> Result<HWND, String> {
+    // SAFETY: requesting the current module handle has no preconditions.
+    let module = unsafe { GetModuleHandleW(null()) };
+    if module.is_null() {
+        return Err(format!(
+            "GetModuleHandleW failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // The process id keeps the class unique without embedding machine data.
+    let class_name = wide(&format!("LiminaAgentTrayWindow{}", std::process::id()));
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(window_proc),
+        hInstance: module,
+        lpszClassName: class_name.as_ptr(),
+        ..WNDCLASSW::default()
+    };
+    // SAFETY: `class` is fully initialized and `class_name` outlives the call
+    // and the window that uses the class.
+    let atom = unsafe { RegisterClassW(&class) };
+    if atom == 0 {
+        return Err(format!(
+            "RegisterClassW failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: a null instance requests the shared system application icon.
+    let icon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+    if icon.is_null() {
+        return Err(format!(
+            "LoadIconW failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let title = wide(TOOLTIP);
+    // SAFETY: the class name and title are NUL-terminated and live for the
+    // call; the window is a hidden tool window with no parent or menu.
+    let window = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            module,
+            null(),
+        )
+    };
+    if window.is_null() {
+        return Err(format!(
+            "CreateWindowExW failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    CONTEXT.with(|slot| {
+        *slot.borrow_mut() = Some(Arc::new(TrayContext { model, actions }));
+    });
+
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: TRAY_CALLBACK_MESSAGE,
+        hIcon: icon,
+        ..NOTIFYICONDATAW::default()
+    };
+    copy_tooltip(&mut data.szTip);
+    // SAFETY: `data` is a fully initialized NOTIFYICONDATAW for this window
+    // and the shell only reads it during the call.
+    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
+    if added == 0 {
+        // SAFETY: `window` is a live window created above on this thread.
+        unsafe {
+            DestroyWindow(window);
+        }
+        return Err(format!(
+            "Shell_NotifyIconW(NIM_ADD) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(window)
+}
+
+fn message_loop() {
+    let mut message = MSG::default();
+    loop {
+        // SAFETY: the message structure is valid for the duration of the call
+        // and this thread owns the queue being read.
+        let result = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
+        if result <= 0 {
+            break;
+        }
+        // SAFETY: GetMessageW returned a message for this thread.
+        unsafe {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+/// Remove the notification icon; safe to call when it was already removed.
+fn remove_icon(window: HWND) {
+    let data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: TRAY_ICON_ID,
+        ..NOTIFYICONDATAW::default()
+    };
+    // SAFETY: `data` identifies this window's icon and is only read during
+    // the call.
+    unsafe {
+        Shell_NotifyIconW(NIM_DELETE, &data);
+    }
+}
+
+/// Window procedure for the hidden tray window.
+///
+/// # Safety
+///
+/// Windows calls this with a live `HWND` owned by the tray thread; the pointer
+/// arguments are interpreted according to the documented message contract.
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        TRAY_CALLBACK_MESSAGE => {
+            match lparam as u32 {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => send_action(Action::Show),
+                WM_RBUTTONUP => show_menu(window),
+                _ => {}
+            }
+            0
+        }
+        WM_COMMAND => {
+            if let Some(command) = command_for_id(wparam & 0xffff) {
+                dispatch_command(window, command, capture_enabled());
+            }
+            0
+        }
+        WM_CLOSE => {
+            remove_icon(window);
+            // SAFETY: `window` is the live window that received WM_CLOSE on
+            // this thread; destroying it triggers WM_DESTROY below.
+            unsafe {
+                DestroyWindow(window);
+            }
+            0
+        }
+        WM_DESTROY => {
+            // SAFETY: this thread owns the message queue being ended.
+            unsafe {
+                PostQuitMessage(0);
+            }
+            0
+        }
+        _ => {
+            // SAFETY: defer unhandled messages to the default window
+            // procedure with the arguments Windows supplied.
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuCommand {
+    Show,
+    ToggleCapture,
+    Pair,
+    ShowLayout,
+    Quit,
+}
+
+fn command_for_id(id: usize) -> Option<MenuCommand> {
+    match id {
+        SHOW_ID => Some(MenuCommand::Show),
+        CAPTURE_ID => Some(MenuCommand::ToggleCapture),
+        PAIR_ID => Some(MenuCommand::Pair),
+        LAYOUT_ID => Some(MenuCommand::ShowLayout),
+        QUIT_ID => Some(MenuCommand::Quit),
+        _ => None,
+    }
+}
+
+fn capture_label(capture_enabled: bool) -> Key {
+    if capture_enabled {
+        Key::TrayStopCapture
+    } else {
+        Key::TrayResumeCapture
+    }
+}
+
+fn action_for(command: MenuCommand, capture_enabled: bool) -> Action {
+    match command {
+        MenuCommand::Show => Action::Show,
+        MenuCommand::ToggleCapture => {
+            if capture_enabled {
+                Action::Suspend
+            } else {
+                Action::Resume
+            }
+        }
+        MenuCommand::Pair => Action::Pair,
+        MenuCommand::ShowLayout => Action::ShowLayout,
+        MenuCommand::Quit => Action::Quit,
+    }
+}
+
+fn dispatch_command(window: HWND, command: MenuCommand, capture_enabled: bool) {
+    if command == MenuCommand::Quit {
+        // The worker handles Quit with process::exit, which bypasses TrayHandle
+        // drop; remove the icon now so it never outlives this process.
+        remove_icon(window);
+    }
+    send_action(action_for(command, capture_enabled));
+}
+
+/// Build and show the context menu at the pointer, then dispatch its command.
+fn show_menu(window: HWND) {
+    let Some(context) = current_context() else {
+        return;
+    };
+    let capture_enabled = context
+        .model
+        .lock()
+        .map(|model| model.status.capture == "on")
+        .unwrap_or(false);
+    // SAFETY: creating an empty popup menu has no preconditions.
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() {
+        return;
+    }
+    // There is no existing tray key meaning "Show"; `activate` is the
+    // localized term for the same left-click action.
+    append_item(menu, SHOW_ID, t(Key::CommonActivate));
+    append_item(menu, CAPTURE_ID, t(capture_label(capture_enabled)));
+    append_item(menu, PAIR_ID, t(Key::TrayPairDevice));
+    append_item(menu, LAYOUT_ID, t(Key::TrayScreenLayout));
+    // SAFETY: `menu` is live and a separator takes no text.
+    unsafe {
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    }
+    append_item(menu, QUIT_ID, t(Key::TrayQuitAgent));
+
+    let mut point = POINT { x: 0, y: 0 };
+    // SAFETY: `point` is writable for the duration of the call.
+    let positioned = unsafe { GetCursorPos(&mut point) };
+    if positioned == 0 {
+        point.x = 0;
+        point.y = 0;
+    }
+    // SAFETY: `window` is the live owner window receiving the menu messages.
+    unsafe {
+        SetForegroundWindow(window);
+    }
+    // SAFETY: `menu` is live, `window` owns the popup, and the requested flags
+    // are the documented combination for a tray context menu.
+    let selected = unsafe {
+        TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            point.x,
+            point.y,
+            0,
+            window,
+            null(),
+        )
+    };
+    // SAFETY: posting WM_NULL is the documented way to dismiss the menu
+    // cleanly; `menu` is no longer used after this point.
+    unsafe {
+        PostMessageW(window, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+    }
+    if let Some(command) = command_for_id(selected as usize) {
+        dispatch_command(window, command, capture_enabled);
+    }
+}
+
+/// Append one localized string item; the menu copies the text immediately.
+fn append_item(menu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU, id: usize, label: &str) {
+    let text = wide(label);
+    // SAFETY: `menu` is live, `text` is NUL-terminated for the call, and
+    // AppendMenuW copies the string into the menu.
+    unsafe {
+        AppendMenuW(menu, MF_STRING, id, text.as_ptr());
+    }
+}
+
+/// Encode a Rust string as a NUL-terminated UTF-16 buffer.
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Copy `TOOLTIP` into the fixed-size notification tooltip, leaving a NUL
+/// terminator from the zero-initialized array.
+fn copy_tooltip(tip: &mut [u16; 128]) {
+    for (slot, unit) in tip.iter_mut().zip(TOOLTIP.encode_utf16()) {
+        *slot = unit;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_commands_map_to_worker_actions() {
+        assert_eq!(command_for_id(SHOW_ID), Some(MenuCommand::Show));
+        assert_eq!(command_for_id(CAPTURE_ID), Some(MenuCommand::ToggleCapture));
+        assert_eq!(command_for_id(PAIR_ID), Some(MenuCommand::Pair));
+        assert_eq!(command_for_id(LAYOUT_ID), Some(MenuCommand::ShowLayout));
+        assert_eq!(command_for_id(QUIT_ID), Some(MenuCommand::Quit));
+        assert_eq!(command_for_id(0), None);
+        assert_eq!(command_for_id(99), None);
+
+        assert!(matches!(action_for(MenuCommand::Show, false), Action::Show));
+        assert!(matches!(
+            action_for(MenuCommand::ToggleCapture, true),
+            Action::Suspend
+        ));
+        assert!(matches!(
+            action_for(MenuCommand::ToggleCapture, false),
+            Action::Resume
+        ));
+        assert!(matches!(action_for(MenuCommand::Pair, false), Action::Pair));
+        assert!(matches!(
+            action_for(MenuCommand::ShowLayout, false),
+            Action::ShowLayout
+        ));
+        assert!(matches!(action_for(MenuCommand::Quit, false), Action::Quit));
+    }
+
+    #[test]
+    fn capture_label_follows_worker_status() {
+        assert_eq!(capture_label(true), Key::TrayStopCapture);
+        assert_eq!(capture_label(false), Key::TrayResumeCapture);
+    }
 }

@@ -1,8 +1,8 @@
 //! System tray facade.
 //!
-//! Linux uses `ksni` over StatusNotifierItem; Windows currently has a
-//! compile-only stub. The model worker only sees [`TrayHandle`], so the tray
-//! implementation stays behind this boundary.
+//! Linux uses `ksni` over StatusNotifierItem; Windows uses a native
+//! `Shell_NotifyIconW` window on a dedicated thread. The model worker only
+//! sees [`TrayHandle`], so the tray implementation stays behind this boundary.
 
 #[cfg(unix)]
 mod linux;
