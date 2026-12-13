@@ -561,7 +561,7 @@ pub async fn worker(
     actions_tx: tokio::sync::mpsc::UnboundedSender<Action>,
     mut actions: UnboundedReceiver<Action>,
     repaint: Arc<Mutex<Option<eframe::egui::Context>>>,
-    tray: Option<crate::tray::TrayHandle>,
+    mut tray: Option<crate::tray::TrayHandle>,
 ) {
     let mut tick = tokio::time::interval(Duration::from_millis(900));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -930,6 +930,10 @@ pub async fn worker(
                         // and helper, so no privileged process is left behind.
                         let _ = control(&socket, &Command::Shutdown).await;
                         let _ = crate::platform::service::stop_bridge();
+                        // Drop the tray before process::exit skips destructors;
+                        // the handle's drop removes the icon and joins its
+                        // thread with a bounded wait.
+                        drop(tray.take());
                         std::process::exit(0);
                     }
                 }

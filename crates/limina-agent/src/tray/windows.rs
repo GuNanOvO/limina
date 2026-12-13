@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -37,6 +37,8 @@ const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
 const TRAY_ICON_ID: u32 = 1;
 /// Tooltip text shown when the pointer rests on the notification icon.
 const TOOLTIP: &str = "Limina";
+/// How long shutdown waits for the tray thread before detaching it.
+const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
 const SHOW_ID: usize = 1;
 const CAPTURE_ID: usize = 2;
@@ -47,6 +49,9 @@ const QUIT_ID: usize = 5;
 /// Platform-neutral handle used by the model worker to refresh the menu.
 pub(crate) struct TrayHandle {
     window: isize,
+    // Mutex keeps the handle Sync: the worker holds `&TrayHandle` across the
+    // no-op `update` await, while only Drop touches the receiver.
+    done: Mutex<mpsc::Receiver<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -58,17 +63,34 @@ impl TrayHandle {
 
 impl Drop for TrayHandle {
     fn drop(&mut self) {
+        // Remove the icon from the worker thread before asking the tray
+        // thread to stop, so quitting does not depend on the message loop
+        // being responsive.
+        remove_icon(self.window as HWND);
         // SAFETY: `window` was returned by a successful CreateWindowExW call
         // and the tray thread keeps it alive until it processes these
         // messages. Cancelling menu mode first lets a right-click menu that is
-        // still open release TrackPopupMenu; WM_CLOSE then removes the icon
+        // still open release TrackPopupMenu; WM_CLOSE then destroys the window
         // and runs the thread's normal shutdown path.
         unsafe {
             PostMessageW(self.window as HWND, WM_CANCELMODE, 0, 0);
             PostMessageW(self.window as HWND, WM_CLOSE, 0, 0);
         }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let finished = match self.done.lock() {
+            Ok(done) => matches!(
+                done.recv_timeout(STOP_TIMEOUT),
+                Ok(()) | Err(RecvTimeoutError::Disconnected)
+            ),
+            Err(_) => false,
+        };
+        if finished {
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        } else {
+            // A menu loop or a blocked shell call owns the thread; do not
+            // hold process exit hostage, but leave a diagnostic behind.
+            tracing::warn!("Windows tray thread did not stop in time; detaching");
         }
     }
 }
@@ -83,9 +105,10 @@ pub(crate) async fn spawn(
     actions: UnboundedSender<Action>,
 ) -> Option<TrayHandle> {
     let (ready_tx, ready_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
     let thread = match thread::Builder::new()
         .name("limina-tray".to_owned())
-        .spawn(move || run(model, actions, ready_tx))
+        .spawn(move || run(model, actions, ready_tx, done_tx))
     {
         Ok(thread) => thread,
         Err(err) => {
@@ -96,6 +119,7 @@ pub(crate) async fn spawn(
     match ready_rx.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok(window)) => Some(TrayHandle {
             window,
+            done: Mutex::new(done_rx),
             thread: Some(thread),
         }),
         Ok(Err(err)) => {
@@ -114,6 +138,7 @@ fn run(
     model: Arc<Mutex<Model>>,
     actions: UnboundedSender<Action>,
     ready: Sender<Result<isize, String>>,
+    done: Sender<()>,
 ) {
     let result = setup(model, actions);
     match result {
@@ -126,10 +151,10 @@ fn run(
                 unsafe {
                     DestroyWindow(window);
                 }
-                return;
+            } else {
+                message_loop();
+                remove_icon(window);
             }
-            message_loop();
-            remove_icon(window);
         }
         Err(err) => {
             tracing::warn!(%err, "Windows tray setup failed");
@@ -139,6 +164,9 @@ fn run(
     CONTEXT.with(|slot| {
         let _ = slot.borrow_mut().take();
     });
+    // Wake a bounded TrayHandle drop even when setup failed or the caller
+    // timed out; the receiver is disconnected in those cases.
+    let _ = done.send(());
 }
 
 /// Per-window data reachable from the window procedure on the tray thread.
@@ -416,9 +444,7 @@ fn show_menu(window: HWND) {
     if menu.is_null() {
         return;
     }
-    // There is no existing tray key meaning "Show"; `activate` is the
-    // localized term for the same left-click action.
-    append_item(menu, SHOW_ID, t(Key::CommonActivate));
+    append_item(menu, SHOW_ID, t(Key::TrayShow));
     append_item(menu, CAPTURE_ID, t(capture_label(capture_enabled)));
     append_item(menu, PAIR_ID, t(Key::TrayPairDevice));
     append_item(menu, LAYOUT_ID, t(Key::TrayScreenLayout));

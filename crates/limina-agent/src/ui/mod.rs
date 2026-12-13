@@ -20,7 +20,6 @@ pub struct AgentApp {
     model: Arc<Mutex<Model>>,
     actions: UnboundedSender<Action>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
-    socket: std::path::PathBuf,
     log_path: std::path::PathBuf,
     settings: Settings,
     close_prompt: bool,
@@ -31,12 +30,10 @@ pub struct AgentApp {
 }
 
 impl AgentApp {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         model: Arc<Mutex<Model>>,
         actions: UnboundedSender<Action>,
         repaint: Arc<Mutex<Option<egui::Context>>>,
-        socket: std::path::PathBuf,
         log_path: std::path::PathBuf,
         settings: Settings,
         initially_visible: bool,
@@ -46,7 +43,6 @@ impl AgentApp {
             model,
             actions,
             repaint,
-            socket,
             log_path,
             settings,
             close_prompt: false,

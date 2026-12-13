@@ -120,20 +120,17 @@ pub(crate) mod shutdown {
     )]
     pub(crate) fn suspend_control(_socket: &Path) {}
 
-    pub(crate) fn send_shutdown(_socket: &Path) {}
-
     pub(crate) async fn watch(_socket: PathBuf) {}
 
     #[cfg(test)]
     mod tests {
-        use super::{send_shutdown, suspend_control, watch};
+        use super::{suspend_control, watch};
         use std::path::{Path, PathBuf};
         use std::time::Duration;
 
         #[test]
-        fn shutdown_commands_are_noops() {
+        fn suspend_control_is_a_noop() {
             suspend_control(Path::new("control.sock"));
-            send_shutdown(Path::new("control.sock"));
         }
 
         #[tokio::test]

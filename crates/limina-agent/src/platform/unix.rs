@@ -234,10 +234,6 @@ pub(crate) mod shutdown {
         let _ = send(socket, b"{\"cmd\":\"suspend\"}\n", Duration::from_secs(1));
     }
 
-    pub(crate) fn send_shutdown(socket: &Path) {
-        let _ = send(socket, b"{\"cmd\":\"shutdown\"}\n", Duration::from_secs(2));
-    }
-
     pub(crate) async fn watch(socket: PathBuf) {
         use tokio::signal::unix::{SignalKind, signal};
         let Ok(mut terminate) = signal(SignalKind::terminate()) else {
@@ -267,7 +263,7 @@ pub(crate) mod shutdown {
 
     #[cfg(test)]
     mod tests {
-        use super::{send_shutdown, suspend_control};
+        use super::suspend_control;
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixListener;
         use std::path::Path;
@@ -294,11 +290,6 @@ pub(crate) mod shutdown {
         #[test]
         fn suspend_control_sends_the_suspend_command() {
             capture(suspend_control, "{\"cmd\":\"suspend\"}\n");
-        }
-
-        #[test]
-        fn send_shutdown_sends_the_shutdown_command() {
-            capture(send_shutdown, "{\"cmd\":\"shutdown\"}\n");
         }
     }
 }

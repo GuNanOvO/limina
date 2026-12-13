@@ -63,12 +63,9 @@ impl AgentApp {
             Some(true) => {
                 self.close_prompt = false;
                 self.quitting = true;
-                let socket = self.socket.clone();
-                std::thread::spawn(move || {
-                    platform::shutdown::send_shutdown(&socket);
-                    let _ = platform::service::stop_bridge();
-                    std::process::exit(0);
-                });
+                // Let the worker own shutdown so it can tear down the tray
+                // before process::exit skips destructors.
+                let _ = self.actions.send(Action::Quit);
             }
             Some(false) => {
                 let _ = self.actions.send(Action::Hide);

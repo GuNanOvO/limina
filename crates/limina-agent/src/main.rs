@@ -164,7 +164,7 @@ fn main() -> eframe::Result<()> {
             model.visible = true;
         }
     }
-    let socket_for_app = socket.clone();
+    let watch_socket = socket.clone();
     runtime.spawn(model::worker(
         socket,
         model.clone(),
@@ -176,7 +176,7 @@ fn main() -> eframe::Result<()> {
     // A user-service restart, logout, or plain SIGTERM must release local
     // capture but leave the system daemon and helper running for the next
     // login/session. Only the explicit Quit dialog requests Shutdown.
-    runtime.spawn(platform::shutdown::watch(socket_for_app.clone()));
+    runtime.spawn(platform::shutdown::watch(watch_socket));
     if settings.auto_resume {
         let _ = actions.send(Action::AutoResume);
     }
@@ -223,7 +223,6 @@ fn main() -> eframe::Result<()> {
                 model_for_app,
                 actions_for_app,
                 repaint_for_app,
-                socket_for_app,
                 log_for_app,
                 settings_for_app,
                 initially_visible,
