@@ -3,8 +3,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use limina_ipc::{Command, PairingInfo, Reply, ReplyCode, SettingsPatch, Status};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use limina_input::shortcuts::{Shortcut, parse_shortcut};
@@ -320,18 +318,16 @@ async fn control(socket: &Path, command: &Command) -> Result<Reply, String> {
 }
 
 async fn control_inner(socket: &Path, command: &Command) -> Result<Reply, String> {
-    let mut stream = UnixStream::connect(socket)
+    let mut client = limina_ipc::connect(socket)
         .await
         .map_err(|err| i18n::format(Key::ErrorDaemonUnavailable, &[("error", &err.to_string())]))?;
-    let mut line = serde_json::to_vec(command).map_err(|err| err.to_string())?;
-    line.push(b'\n');
-    stream
-        .write_all(&line)
+    let line = serde_json::to_string(command).map_err(|err| err.to_string())?;
+    client
+        .write_line(&line)
         .await
         .map_err(|err| i18n::format(Key::ErrorControlWrite, &[("error", &err.to_string())]))?;
-    let mut reader = BufReader::new(stream);
     let mut reply = String::new();
-    reader
+    client
         .read_line(&mut reply)
         .await
         .map_err(|err| i18n::format(Key::ErrorControlRead, &[("error", &err.to_string())]))?;
@@ -563,7 +559,7 @@ pub async fn worker(
     actions_tx: tokio::sync::mpsc::UnboundedSender<Action>,
     mut actions: UnboundedReceiver<Action>,
     repaint: Arc<Mutex<Option<eframe::egui::Context>>>,
-    tray: Option<ksni::Handle<crate::tray::AgentTray>>,
+    tray: Option<crate::tray::TrayHandle>,
 ) {
     let mut tick = tokio::time::interval(Duration::from_millis(900));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -705,7 +701,7 @@ pub async fn worker(
                     }
                     Action::LanguageChanged => {
                         if let Some(tray) = tray.as_ref() {
-                            let _ = tray.update(|_| {}).await;
+                            tray.update().await;
                         }
                     }
                     Action::StartPairing => start_pairing(&socket, &model).await,
@@ -935,7 +931,7 @@ pub async fn worker(
                     }
                 }
                 if let Some(tray) = tray.as_ref() {
-                    let _ = tray.update(|_| {}).await;
+                    tray.update().await;
                 }
                 wake(&repaint, model.lock().map(|model| model.visible).unwrap_or(false));
             }
@@ -955,7 +951,7 @@ pub async fn worker(
                     refresh(&socket, &model).await;
                 }
                 if let Some(tray) = tray.as_ref() {
-                    let _ = tray.update(|_| {}).await;
+                    tray.update().await;
                 }
                 if let Ok(ctx) = repaint.lock() {
                     if let Some(ctx) = ctx.as_ref() {
@@ -971,6 +967,34 @@ pub async fn worker(
 mod tests {
     use super::*;
     use crate::i18n::{Lang, set_lang};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn control_inner_keeps_the_json_line_protocol() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept agent");
+            let mut request = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut request)
+                .await
+                .expect("read control request");
+            assert_eq!(request, "{\"cmd\":\"status\"}\n");
+            stream
+                .write_all(b"{\"ok\":true,\"message\":\"ok\"}\n")
+                .await
+                .expect("write control reply");
+        });
+        let reply = control_inner(&socket, &Command::Status)
+            .await
+            .expect("control reply");
+        assert!(reply.ok);
+        server.await.expect("control server");
+    }
 
     #[test]
     fn code_is_grouped_for_display() {

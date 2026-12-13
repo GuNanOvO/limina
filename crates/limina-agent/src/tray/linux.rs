@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use ksni::Tray;
+use ksni::TrayMethods;
 use ksni::menu::{MenuItem, StandardItem};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -161,4 +162,21 @@ impl Tray for AgentTray {
             .into(),
         ]
     }
+}
+
+/// Platform-neutral handle used by the model worker to refresh the menu.
+pub(crate) struct TrayHandle(ksni::Handle<AgentTray>);
+
+impl TrayHandle {
+    pub(crate) async fn update(&self) {
+        let _ = self.0.update(|_| {}).await;
+    }
+}
+
+pub(crate) async fn spawn(
+    model: Arc<Mutex<Model>>,
+    actions: UnboundedSender<Action>,
+) -> Option<TrayHandle> {
+    let tray = AgentTray { model, actions };
+    tray.spawn().await.ok().map(TrayHandle)
 }

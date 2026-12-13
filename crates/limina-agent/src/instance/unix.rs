@@ -12,7 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::model::Action;
 
-pub enum Instance {
+pub(crate) enum Instance {
     Primary(UnixListener),
     Secondary,
     Unavailable,
@@ -40,7 +40,7 @@ fn socket_path() -> Option<PathBuf> {
     Some(PathBuf::from(runtime).join(format!("limina-agent-{tag}.sock")))
 }
 
-pub fn claim() -> Instance {
+pub(crate) fn claim() -> Instance {
     let Some(path) = socket_path() else {
         return Instance::Unavailable;
     };
@@ -56,7 +56,7 @@ pub fn claim() -> Instance {
     }
 }
 
-pub fn serve(listener: UnixListener, actions: UnboundedSender<Action>) {
+pub(crate) fn serve(listener: UnixListener, actions: UnboundedSender<Action>) {
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else {

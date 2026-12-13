@@ -11,12 +11,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use clap::{Parser, ValueEnum};
-use ksni::TrayMethods;
 use tokio::sync::mpsc;
 
 use crate::model::{Action, Model, View};
 use crate::settings::Settings;
-use crate::tray::AgentTray;
 use crate::ui::AgentApp;
 
 #[derive(Debug, Parser)]
@@ -86,13 +84,14 @@ fn init_logging() -> PathBuf {
 fn main() -> eframe::Result<()> {
     let log = init_logging();
     let args = Args::parse();
-    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let has_wayland = cfg!(unix) && std::env::var_os("WAYLAND_DISPLAY").is_some();
     // Native Wayland currently cannot hide or unminimize a toplevel through
     // winit. Prefer XWayland for the small agent window when both backends are
     // available; --wayland keeps the native path for debugging.
     // Native Wayland + software GL is the stable path on KDE/KMS. X11 is
     // available explicitly for environments where its GL stack works.
-    let use_x11 = args.x11;
+    let use_x11 = cfg!(unix) && args.x11;
+    #[cfg(unix)]
     if use_x11 && std::env::var_os("WINIT_UNIX_BACKEND").is_none() {
         // SAFETY: this runs before any GUI thread is started; winit reads the
         // backend override during initialization.
@@ -101,6 +100,7 @@ fn main() -> eframe::Result<()> {
         }
     }
     let native_wayland = !use_x11 && has_wayland;
+    #[cfg(unix)]
     if native_wayland && !args.hardware_gl && std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_none() {
         // Some Mesa/KMS combinations create a GL config successfully but
         // paint a black window; the small egui surface does not need the GPU.
@@ -153,11 +153,7 @@ fn main() -> eframe::Result<()> {
         .enable_all()
         .build()
         .map_err(|err| eframe::Error::AppCreation(Box::new(err)))?;
-    let tray = AgentTray {
-        model: model.clone(),
-        actions: actions.clone(),
-    };
-    let tray_handle = runtime.block_on(tray.spawn()).ok();
+    let tray_handle = runtime.block_on(tray::spawn(model.clone(), actions.clone()));
     let tray_available = tray_handle.is_some();
     if !tray_available {
         tracing::warn!("system tray unavailable; opening the status window");
