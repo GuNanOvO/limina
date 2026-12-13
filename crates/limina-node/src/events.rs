@@ -5,7 +5,7 @@ use limina_ipc::{Reply, SettingsPatch};
 use limina_proto::{ClipboardMessage, InputEvent, OutputAnnounce, PeerId, Side, TopologyAnnounce};
 use tokio::sync::oneshot;
 
-use crate::runtime::LogindState;
+use crate::session_types::LogindState;
 
 #[cfg_attr(windows, allow(dead_code))]
 pub(crate) enum Event {

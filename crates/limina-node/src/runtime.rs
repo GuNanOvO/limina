@@ -42,6 +42,7 @@ use crate::helper_bridge::{
 use crate::layout_store::{load_layout, sync_layout_from_topology};
 use crate::pairing::PairingService;
 use crate::platform::libc_getuid;
+use crate::session_types::LogindState;
 use crate::status_view::{network_views, peer_views, publish_peer_outputs, refresh_network_status};
 use limina_node::emergency::{EmergencyConfig, EmergencyOutcome, EmergencyRouter};
 use limina_node::watchdog::FocusWatchdog;
@@ -55,16 +56,6 @@ const HANDOFF_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long a target keeps a handoff request outstanding. The source resolves
 /// it with a commit (release) or a `LeaseHandoffReject` well before this.
 const HANDOFF_PENDING_TTL_MS: u64 = 2_000;
-
-/// Lock/session state resolved from systemd-logind. `None` means the value
-/// could not be determined; unknown state is fail-closed until a confirmed
-/// unlocked target-user session is observed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct LogindState {
-    pub(crate) locked: Option<bool>,
-    pub(crate) active: Option<bool>,
-    pub(crate) active_uid: Option<u32>,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LogindPolicy {
@@ -6260,9 +6251,10 @@ impl Runtime {
 #[cfg(test)]
 mod logind_policy_tests {
     use super::{
-        LogindPolicy, LogindState, lock_status_label, logind_confirms_unlock, logind_policy,
+        LogindPolicy, lock_status_label, logind_confirms_unlock, logind_policy,
         remote_lock_input_allowed, remote_unlock_gate_closed,
     };
+    use crate::session_types::LogindState;
 
     const TARGET: u32 = 1000;
 
