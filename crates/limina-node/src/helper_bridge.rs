@@ -1182,7 +1182,7 @@ mod helper_loop_ordering_tests {
     use std::time::Duration;
 
     use limina_helper::{Request, WireMessage, wire_version};
-    use limina_proto::{InputBatch, InputEvent};
+    use limina_proto::{InputBatch, InputEvent, OutputAnnounce};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
     use tokio::sync::mpsc;
@@ -1234,38 +1234,70 @@ mod helper_loop_ordering_tests {
             .expect("write helper reply terminator");
     }
 
-    async fn serve_fake_helper(listener: UnixListener, observed: mpsc::UnboundedSender<Observed>) {
+    async fn write_wire(stream: &mut tokio::net::unix::OwnedWriteHalf, message: &WireMessage) {
+        let line = serde_json::to_string(message).expect("encode helper control event");
+        stream
+            .write_all(line.as_bytes())
+            .await
+            .expect("write helper control event");
+        stream
+            .write_all(b"\n")
+            .await
+            .expect("write helper control event terminator");
+        stream.flush().await.expect("flush helper control event");
+    }
+
+    async fn serve_fake_helper(
+        listener: UnixListener,
+        observed: mpsc::UnboundedSender<Observed>,
+        mut scripted: mpsc::UnboundedReceiver<WireMessage>,
+    ) {
         let (stream, _) = listener.accept().await.expect("accept helper client");
         let (read, mut write) = stream.into_split();
         let mut lines = BufReader::new(read).lines();
-        while let Some(line) = lines.next_line().await.expect("read helper request") {
-            let request: Request = serde_json::from_str(&line).expect("parse helper request");
-            let (kind, batch) = match request {
-                Request::Version => ("version", None),
-                Request::Warmup => ("warmup", None),
-                Request::MonitorLocal => ("monitor_local", None),
-                Request::MonitorStop => ("monitor_stop", None),
-                Request::Prepare => ("prepare", None),
-                Request::Grab => ("grab", None),
-                Request::Release => ("release", None),
-                Request::ReleaseAll => ("release_all", None),
-                Request::Shutdown => ("shutdown", None),
-                Request::Ping => ("ping", None),
-                Request::Apply { batch } => ("apply", Some(batch)),
-                Request::ApplyFast { batch } => ("apply_fast", Some(batch)),
-            };
-            let _ = observed.send(Observed { kind, batch });
-            // ApplyFast is deliberately fire-and-forget; a reply here would be
-            // consumed by the next request instead of the matching request.
-            if kind == "apply_fast" {
-                continue;
+        loop {
+            tokio::select! {
+                line = lines.next_line() => {
+                    let Some(line) = line.expect("read helper request") else {
+                        break;
+                    };
+                    let request: Request =
+                        serde_json::from_str(&line).expect("parse helper request");
+                    let (kind, batch) = match request {
+                        Request::Version => ("version", None),
+                        Request::Warmup => ("warmup", None),
+                        Request::MonitorLocal => ("monitor_local", None),
+                        Request::MonitorStop => ("monitor_stop", None),
+                        Request::Prepare => ("prepare", None),
+                        Request::Grab => ("grab", None),
+                        Request::Release => ("release", None),
+                        Request::ReleaseAll => ("release_all", None),
+                        Request::Shutdown => ("shutdown", None),
+                        Request::Ping => ("ping", None),
+                        Request::Apply { batch } => ("apply", Some(batch)),
+                        Request::ApplyFast { batch } => ("apply_fast", Some(batch)),
+                    };
+                    let _ = observed.send(Observed { kind, batch });
+                    // ApplyFast is deliberately fire-and-forget; a reply here
+                    // would be consumed by the next request instead of the
+                    // matching request.
+                    if kind == "apply_fast" {
+                        continue;
+                    }
+                    let message = if kind == "version" {
+                        wire_version()
+                    } else {
+                        String::new()
+                    };
+                    reply(&mut write, &message).await;
+                }
+                message = scripted.recv() => {
+                    let Some(message) = message else {
+                        break;
+                    };
+                    write_wire(&mut write, &message).await;
+                }
             }
-            let message = if kind == "version" {
-                wire_version()
-            } else {
-                String::new()
-            };
-            reply(&mut write, &message).await;
         }
     }
 
@@ -1280,6 +1312,7 @@ mod helper_loop_ordering_tests {
         commands: mpsc::Sender<HelperCommand>,
         critical: mpsc::UnboundedSender<HelperCommand>,
         warps: mpsc::Sender<HelperCommand>,
+        scripted: mpsc::UnboundedSender<WireMessage>,
         observed: mpsc::UnboundedReceiver<Observed>,
         node_events: mpsc::Receiver<Event>,
         task: tokio::task::JoinHandle<()>,
@@ -1288,12 +1321,28 @@ mod helper_loop_ordering_tests {
         _dir: tempfile::TempDir,
     }
 
+    impl Fixture {
+        fn script(&self, message: WireMessage) {
+            self.scripted
+                .send(message)
+                .expect("script fake helper control event");
+        }
+    }
+
+    async fn next_node_event(events: &mut mpsc::Receiver<Event>) -> Event {
+        tokio::time::timeout(WAIT, events.recv())
+            .await
+            .expect("node event timed out")
+            .expect("node event channel closed")
+    }
+
     async fn start() -> Fixture {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("helper.sock");
         let listener = UnixListener::bind(&path).expect("bind fake helper socket");
         let (observed_tx, observed) = mpsc::unbounded_channel();
-        let server = tokio::spawn(serve_fake_helper(listener, observed_tx));
+        let (scripted, scripted_rx) = mpsc::unbounded_channel();
+        let server = tokio::spawn(serve_fake_helper(listener, observed_tx, scripted_rx));
 
         let (input_tx, input_rx) = mpsc::channel(8);
         let (commands, commands_rx) = mpsc::channel(8);
@@ -1315,6 +1364,7 @@ mod helper_loop_ordering_tests {
             commands,
             critical,
             warps,
+            scripted,
             observed,
             node_events: node_rx,
             task,
@@ -1573,6 +1623,114 @@ mod helper_loop_ordering_tests {
         assert!(
             rest.is_empty(),
             "a repeated grab must not re-send: {rest:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_events_keep_capture_monitor_and_reserved_variant_behavior() {
+        let mut fixture = start().await;
+        fixture
+            .commands
+            .send(HelperCommand::GrabLocal)
+            .await
+            .expect("grab");
+        assert_eq!(next_observed(&mut fixture.observed).await.kind, "grab");
+
+        // A deferred capture update after a requested grab is accepted; it
+        // must not undo the capture or issue a release.
+        fixture.script(WireMessage::Captured {
+            ok: true,
+            message: "grabbed".to_owned(),
+        });
+        let key = InputEvent {
+            kind: 1,
+            code: 30,
+            value: 1,
+        };
+        fixture.script(WireMessage::LocalKey { event: key });
+        assert!(matches!(
+            next_node_event(&mut fixture.node_events).await,
+            Event::LocalKey { event } if event == key
+        ));
+
+        fixture.script(WireMessage::LocalActivity { key: true });
+        assert!(matches!(
+            next_node_event(&mut fixture.node_events).await,
+            Event::LocalActivity { key: true }
+        ));
+
+        fixture.script(WireMessage::MonitorLost);
+        assert!(matches!(
+            next_node_event(&mut fixture.node_events).await,
+            Event::LocalMonitor { available: false }
+        ));
+
+        // Activity queued while the monitor is down is suppressed, but keys
+        // are still forwarded and no event from the suppressed frame leaks.
+        fixture.script(WireMessage::LocalActivity { key: false });
+        fixture.script(WireMessage::LocalKey { event: key });
+        assert!(matches!(
+            next_node_event(&mut fixture.node_events).await,
+            Event::LocalKey { event } if event == key
+        ));
+        assert!(matches!(
+            fixture.node_events.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        fixture.script(WireMessage::MonitorReady);
+        assert!(matches!(
+            next_node_event(&mut fixture.node_events).await,
+            Event::LocalMonitor { available: true }
+        ));
+
+        fixture.script(WireMessage::LocalActivity { key: false });
+        assert!(matches!(
+            next_node_event(&mut fixture.node_events).await,
+            Event::LocalActivity { key: false }
+        ));
+
+        // The reserved 2.5/2.6/2.7 variants are accepted by the control arm
+        // and dropped; a trailing LocalKey proves they were consumed without
+        // surfacing node events or helper commands.
+        fixture.script(WireMessage::Outputs {
+            outputs: vec![OutputAnnounce {
+                id: 0,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+                seat: "seat0".to_owned(),
+            }],
+        });
+        fixture.script(WireMessage::Edge {
+            output: 0,
+            side: "left".to_owned(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
+        fixture.script(WireMessage::CaptureBlocked {
+            reason: "secure desktop".to_owned(),
+            generation: 9,
+        });
+        fixture.script(WireMessage::CaptureReady { generation: 9 });
+        fixture.script(WireMessage::LocalKey { event: key });
+        assert!(matches!(
+            next_node_event(&mut fixture.node_events).await,
+            Event::LocalKey { event } if event == key
+        ));
+        assert!(matches!(
+            fixture.node_events.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        let rest = shutdown(fixture).await;
+        assert!(
+            rest.iter().all(|item| item.kind == "shutdown"),
+            "control events must not issue helper commands: {rest:?}"
         );
     }
 }
