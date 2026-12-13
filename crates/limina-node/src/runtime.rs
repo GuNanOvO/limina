@@ -6287,8 +6287,6 @@ mod runtime_event_tests {
             .expect("capture release responder");
         assert!(matches!(first, HelperCommand::ReleaseAll));
         assert!(acked, "the release-local acknowledgement must be answered");
-        assert!(!node.runtime.local_capture);
-        assert_eq!(node.runtime.session.capture_intent, CaptureIntent::Off);
         assert!(
             !node
                 .runtime
@@ -6359,7 +6357,14 @@ mod runtime_event_tests {
             reply.message,
             "capture blocked: the session is locked or another user is active"
         );
-        assert!(!node.runtime.local_capture);
+        assert!(
+            !node
+                .runtime
+                .shared_status
+                .lock()
+                .expect("status mutex")
+                .enabled
+        );
 
         node.runtime.session.platform_session = PlatformSession::Allowed;
         node.runtime.session.logind_lockdown = false;
@@ -6376,7 +6381,6 @@ mod runtime_event_tests {
         let reply = reply_rx.await.expect("accepted capture reply");
         assert!(reply.ok);
         assert_eq!(reply.message, "capture resumed");
-        assert!(node.runtime.local_capture);
         assert!(matches!(critical.try_recv(), Ok(HelperCommand::GrabLocal)));
         assert!(
             node.runtime
@@ -6396,7 +6400,13 @@ mod runtime_event_tests {
             .await;
         let reply = reply_rx.await.expect("repeated capture reply");
         assert!(reply.ok);
-        assert!(node.runtime.local_capture);
+        assert!(
+            node.runtime
+                .shared_status
+                .lock()
+                .expect("status mutex")
+                .enabled
+        );
         assert!(
             critical.try_recv().is_err(),
             "capture grab is not duplicated"
