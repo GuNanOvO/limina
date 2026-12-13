@@ -208,12 +208,30 @@ fn authorize_windows_peer(
     allowlist: &[PathBuf],
     require_signature: bool,
 ) -> Result<(), ControlReject> {
+    authorize_windows_peer_for_session(
+        peer,
+        limina_ipc::active_session_id(),
+        allowlist,
+        require_signature,
+    )
+}
+
+/// Session and executable policy for a Windows control peer. Separate from
+/// [`authorize_windows_peer`] so the policy is testable without querying the
+/// live session; callers must pass `limina_ipc::active_session_id()`.
+#[cfg(windows)]
+fn authorize_windows_peer_for_session(
+    peer: &PeerIdentity,
+    active_session: Option<u32>,
+    allowlist: &[PathBuf],
+    require_signature: bool,
+) -> Result<(), ControlReject> {
     let pid = peer.pid.ok_or(ControlReject::PidUnavailable { uid: 0 })?;
     let exe = peer
         .exe
         .as_deref()
         .ok_or(ControlReject::ExeUnavailable { uid: 0, pid })?;
-    if peer.session_id == Some(0) || peer.session_id != limina_ipc::active_session_id() {
+    if peer.session_id == Some(0) || peer.session_id != active_session {
         return Err(ControlReject::ExeNotAllowed {
             uid: 0,
             pid,
@@ -891,5 +909,131 @@ mod control_access_tests {
             &allowlist,
             &[dir.path().to_path_buf()]
         ));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_control_access_tests {
+    use super::{ControlReject, PeerIdentity, authorize_windows_peer_for_session};
+    use std::fs;
+    use std::path::PathBuf;
+
+    const ACTIVE_SESSION: u32 = 2;
+
+    fn temp_binary(dir: &tempfile::TempDir, name: &str) -> PathBuf {
+        let path = dir.path().join(name);
+        fs::write(&path, b"test binary").expect("write test executable");
+        fs::canonicalize(path).expect("canonicalize test executable")
+    }
+
+    fn peer(pid: Option<u32>, exe: Option<PathBuf>, session_id: Option<u32>) -> PeerIdentity {
+        PeerIdentity {
+            pid,
+            uid: None,
+            exe,
+            session_id,
+        }
+    }
+
+    #[test]
+    fn allowlisted_peer_in_active_session_is_accepted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = temp_binary(&dir, "limina-agent.exe");
+        let allowlist = vec![exe.clone()];
+        let peer = peer(Some(42), Some(exe), Some(ACTIVE_SESSION));
+        assert_eq!(
+            authorize_windows_peer_for_session(&peer, Some(ACTIVE_SESSION), &allowlist, false),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn session_zero_is_rejected_even_when_reported_active() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = temp_binary(&dir, "limina.exe");
+        let allowlist = vec![exe.clone()];
+        let peer = peer(Some(42), Some(exe.clone()), Some(0));
+        assert_eq!(
+            authorize_windows_peer_for_session(&peer, Some(0), &allowlist, false),
+            Err(ControlReject::ExeNotAllowed {
+                uid: 0,
+                pid: 42,
+                exe,
+            })
+        );
+    }
+
+    #[test]
+    fn session_mismatch_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = temp_binary(&dir, "limina.exe");
+        let allowlist = vec![exe.clone()];
+        let peer = peer(Some(42), Some(exe.clone()), Some(ACTIVE_SESSION));
+        assert_eq!(
+            authorize_windows_peer_for_session(&peer, Some(ACTIVE_SESSION + 1), &allowlist, false),
+            Err(ControlReject::ExeNotAllowed {
+                uid: 0,
+                pid: 42,
+                exe,
+            })
+        );
+    }
+
+    #[test]
+    fn unknown_active_session_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = temp_binary(&dir, "limina.exe");
+        let allowlist = vec![exe.clone()];
+        let peer = peer(Some(42), Some(exe.clone()), Some(ACTIVE_SESSION));
+        assert_eq!(
+            authorize_windows_peer_for_session(&peer, None, &allowlist, false),
+            Err(ControlReject::ExeNotAllowed {
+                uid: 0,
+                pid: 42,
+                exe,
+            })
+        );
+    }
+
+    #[test]
+    fn executable_outside_the_allowlist_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let allowed = temp_binary(&dir, "limina.exe");
+        let other = temp_binary(&dir, "untrusted.exe");
+        let allowlist = vec![allowed];
+        let peer = peer(Some(42), Some(other.clone()), Some(ACTIVE_SESSION));
+        assert_eq!(
+            authorize_windows_peer_for_session(&peer, Some(ACTIVE_SESSION), &allowlist, false),
+            Err(ControlReject::ExeNotAllowed {
+                uid: 0,
+                pid: 42,
+                exe: other,
+            })
+        );
+    }
+
+    #[test]
+    fn missing_process_identity_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = temp_binary(&dir, "limina.exe");
+        let allowlist = vec![exe.clone()];
+        assert_eq!(
+            authorize_windows_peer_for_session(
+                &peer(None, Some(exe), Some(ACTIVE_SESSION)),
+                Some(ACTIVE_SESSION),
+                &allowlist,
+                false,
+            ),
+            Err(ControlReject::PidUnavailable { uid: 0 })
+        );
+        assert_eq!(
+            authorize_windows_peer_for_session(
+                &peer(Some(42), None, Some(ACTIVE_SESSION)),
+                Some(ACTIVE_SESSION),
+                &allowlist,
+                false,
+            ),
+            Err(ControlReject::ExeUnavailable { uid: 0, pid: 42 })
+        );
     }
 }

@@ -23,11 +23,15 @@ jobs:
       - name: Clippy Windows-capable crates
         run: >
           cargo clippy --locked -p limina-node -p limina-helper -p limina-cli
-          -p limina-ipc -p limina-input --all-targets -- -D warnings
+          -p limina-ipc -p limina-input -p limina-agent --all-targets -- -D warnings
       - name: Build Windows binaries
-        run: cargo build --locked -p limina-node -p limina-helper -p limina-cli
+        run: >
+          cargo build --locked -p limina-node -p limina-helper -p limina-cli
+          -p limina-agent
       - name: Test Windows-capable crates
-        run: cargo test --locked -p limina-node -p limina-helper -p limina-ipc -p limina-input
+        run: >
+          cargo test --locked -p limina-node -p limina-helper -p limina-ipc
+          -p limina-input -p limina-cli -p limina-agent
       - name: Build unsigned development package
         shell: pwsh
         run: ./packaging/windows/build.ps1 -Version "0.0.0-ci" -Configuration debug -Output "dist/windows-ci"
