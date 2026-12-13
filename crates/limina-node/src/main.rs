@@ -15,7 +15,6 @@ mod layout_store;
 mod pairing;
 mod platform;
 mod runtime;
-mod session_types;
 mod status_view;
 #[cfg(target_os = "windows")]
 mod windows_service;

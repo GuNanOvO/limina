@@ -24,6 +24,7 @@ use limina_node::input_state::{
     target_edge_decision, validate_handoff_request,
 };
 use limina_node::network::NetworkState;
+use limina_node::session::{LogindState, SessionGate, remote_lock_input_allowed};
 use limina_proto::Role;
 use limina_proto::{
     ClipboardDedupe, ClipboardMessage, InputBatch, InputEvent, NodePresence, OutputAnnounce,
@@ -42,10 +43,11 @@ use crate::helper_bridge::{
 use crate::layout_store::{load_layout, sync_layout_from_topology};
 use crate::pairing::PairingService;
 use crate::platform::libc_getuid;
-use crate::session_types::LogindState;
 use crate::status_view::{network_views, peer_views, publish_peer_outputs, refresh_network_status};
 use limina_node::emergency::{EmergencyConfig, EmergencyOutcome, EmergencyRouter};
 use limina_node::watchdog::FocusWatchdog;
+
+mod session;
 
 pub(crate) const CONTROL_CHANNEL: usize = 64;
 const LEASE_TTL_MS: u64 = 300_000;
@@ -56,154 +58,6 @@ const HANDOFF_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long a target keeps a handoff request outstanding. The source resolves
 /// it with a commit (release) or a `LeaseHandoffReject` well before this.
 const HANDOFF_PENDING_TTL_MS: u64 = 2_000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LogindPolicy {
-    Allow,
-    Locked,
-    Inactive,
-    Unknown,
-    UserMismatch { uid: u32 },
-}
-
-/// A locked session or a different active user must stop capture immediately.
-/// An unknown state preserves the existing capture behavior.
-pub(crate) fn logind_policy(state: &LogindState, target_uid: u32) -> LogindPolicy {
-    if state.locked == Some(true) {
-        return LogindPolicy::Locked;
-    }
-    if state.active == Some(false) {
-        return LogindPolicy::Inactive;
-    }
-    if let Some(uid) = state.active_uid {
-        if uid != target_uid {
-            return LogindPolicy::UserMismatch { uid };
-        }
-    }
-    if state.locked.is_none() || state.active.is_none() || state.active_uid.is_none() {
-        return LogindPolicy::Unknown;
-    }
-    LogindPolicy::Allow
-}
-
-/// Remote input is allowed while the target user's session is locked only
-/// when the local setting is enabled and logind confirms that exact state.
-pub(crate) fn remote_lock_input_allowed(
-    state: &LogindState,
-    target_uid: u32,
-    remote_unlock: bool,
-) -> bool {
-    remote_unlock
-        && state.locked == Some(true)
-        && state.active == Some(true)
-        && state.active_uid == Some(target_uid)
-}
-
-fn remote_unlock_gate_closed(previous: bool, next: bool) -> bool {
-    previous && !next
-}
-
-pub(crate) fn lock_status_label(locked: Option<bool>) -> &'static str {
-    match locked {
-        Some(true) => "Locked",
-        Some(false) => "Unlocked",
-        None => "Unknown",
-    }
-}
-
-/// Only a confirmed unlocked session for the target user clears a lockdown.
-/// An unknown state must not silently re-enable Resume after a lock.
-pub(crate) fn logind_confirms_unlock(state: &LogindState, target_uid: u32) -> bool {
-    state.locked == Some(false)
-        && state.active == Some(true)
-        && state.active_uid == Some(target_uid)
-}
-
-/// A wake may restore capture only if it was enabled before sleep and the
-/// latest logind snapshot still allows input for the target user. A missing
-/// snapshot, an active lockdown, or any policy other than `Allow` keeps
-/// capture suspended.
-fn sleep_wake_restores(
-    restore_session: bool,
-    logind_lockdown: bool,
-    last_logind: Option<&LogindState>,
-    target_uid: u32,
-) -> bool {
-    restore_session
-        && !logind_lockdown
-        && last_logind.is_some_and(|state| logind_policy(state, target_uid) == LogindPolicy::Allow)
-}
-
-/// Latches a PrepareForSleep cycle so repeated `true` notifications cannot
-/// overwrite the capture state saved by the first one. A `false` without a
-/// preceding `true` is ignored.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct SleepLatch {
-    sleeping: bool,
-    restore_session: bool,
-    restore_capture: bool,
-    restore_intent: Option<CaptureIntent>,
-}
-
-impl SleepLatch {
-    /// Enter sleep. A duplicate `true` (for example after a lost wake
-    /// signal) still requires a release, but drops the stale restore state so
-    /// a later wake cannot re-enable capture from an earlier cycle.
-    #[cfg(test)]
-    fn enter(&mut self, session_enabled: bool, local_capture: bool) -> bool {
-        let intent = if local_capture {
-            CaptureIntent::On
-        } else {
-            CaptureIntent::Off
-        };
-        self.enter_with_intent(session_enabled, local_capture, intent)
-    }
-
-    fn enter_with_intent(
-        &mut self,
-        session_enabled: bool,
-        local_capture: bool,
-        capture_intent: CaptureIntent,
-    ) -> bool {
-        if self.sleeping {
-            self.restore_session = false;
-            self.restore_capture = false;
-            self.restore_intent = None;
-            return false;
-        }
-        self.sleeping = true;
-        self.restore_session = session_enabled;
-        self.restore_capture = local_capture;
-        self.restore_intent = Some(capture_intent);
-        true
-    }
-
-    /// Clear the latch. Returns the state saved by the first `enter`.
-    #[cfg(test)]
-    fn leave(&mut self) -> Option<(bool, bool)> {
-        self.leave_with_intent()
-            .map(|(session_enabled, local_capture, _)| (session_enabled, local_capture))
-    }
-
-    fn leave_with_intent(&mut self) -> Option<(bool, bool, CaptureIntent)> {
-        if !self.sleeping {
-            return None;
-        }
-        self.sleeping = false;
-        Some((
-            self.restore_session,
-            self.restore_capture,
-            self.restore_intent.unwrap_or(CaptureIntent::Off),
-        ))
-    }
-
-    /// Drop a latch that can no longer receive its wake signal. Explicit
-    /// Resume/Suspend starts a new cycle, so stale restore state must not
-    /// survive a missed PrepareForSleep(false).
-    fn forget(&mut self) {
-        *self = Self::default();
-    }
-}
 
 pub(crate) fn hex_decode(text: &str) -> Option<Vec<u8>> {
     if text.len() % 2 != 0 {
@@ -1139,21 +993,14 @@ async fn run_inner(
         // daemon from stealing input before the GUI exists.
         network_presence: initial_presence,
         away_network: None,
-        capture_intent: CaptureIntent::Off,
-        platform_session: PlatformSession::Unknown,
-        unlock_continuity: UnlockContinuity::Normal,
-        remote_unlock_source: None,
+        session: SessionGate::default(),
         leases: LeaseBook::new(),
         last_input_reject: None,
         local_capture: false,
         target_uid: uid,
         seat: args.seat.clone(),
-        logind_lockdown: true,
-        remote_lock_allowed: false,
         conflict_cooldown_ms: settings.conflict_cooldown_ms,
         conflict_pointer_preempts: settings.conflict_pointer_preempts,
-        last_logind: None,
-        sleep_latch: SleepLatch::default(),
         clipboard_enabled: args.clipboard,
         clipboard_tx,
         clipboard_dedupe: ClipboardDedupe::default(),
@@ -1334,24 +1181,15 @@ struct Runtime {
     watchdog_last_action: String,
     network_presence: NetworkPresence,
     away_network: Option<String>,
-    capture_intent: CaptureIntent,
-    platform_session: PlatformSession,
-    unlock_continuity: UnlockContinuity,
-    remote_unlock_source: Option<PeerId>,
+    session: SessionGate,
     leases: LeaseBook,
     last_input_reject: Option<(PeerId, u32, String)>,
     local_capture: bool,
     target_uid: u32,
     #[cfg_attr(windows, allow(dead_code))]
     seat: String,
-    logind_lockdown: bool,
-    /// True only for a confirmed locked target-user session with the local
-    /// remote-unlock setting enabled. Local capture stays released.
-    remote_lock_allowed: bool,
     conflict_cooldown_ms: u64,
     conflict_pointer_preempts: bool,
-    last_logind: Option<LogindState>,
-    sleep_latch: SleepLatch,
     clipboard_enabled: bool,
     clipboard_tx: broadcast::Sender<ClipboardMessage>,
     clipboard_dedupe: ClipboardDedupe,
@@ -1427,56 +1265,6 @@ enum Wake {
 }
 
 impl Runtime {
-    fn session_enabled(&self) -> bool {
-        self.network_presence == NetworkPresence::Active
-            && self.platform_session == PlatformSession::Allowed
-    }
-
-    fn inbound_allowed_for(&self, source: PeerId) -> bool {
-        limina_node::input_state::inbound_allowed_with_continuity(
-            self.network_presence,
-            self.platform_session,
-            self.remote_lock_allowed,
-            self.unlock_continuity,
-            source,
-            Self::now_ms(),
-        )
-        .is_ok()
-    }
-
-    fn inbound_reject_reason_for(&self, source: PeerId) -> RejectReason {
-        limina_node::input_state::inbound_allowed_with_continuity(
-            self.network_presence,
-            self.platform_session,
-            self.remote_lock_allowed,
-            self.unlock_continuity,
-            source,
-            Self::now_ms(),
-        )
-        .err()
-        .unwrap_or(RejectReason::NotTarget)
-    }
-
-    fn note_remote_unlock_source(&mut self, source: PeerId) {
-        if self.platform_session == PlatformSession::Locked && self.remote_lock_allowed {
-            self.remote_unlock_source = Some(source);
-        }
-    }
-
-    fn recover_unlock_continuity_from_physical_input(&mut self) {
-        self.unlock_continuity.recover_from_physical_input();
-        self.remote_unlock_source = None;
-    }
-
-    fn recover_unlock_continuity_from_explicit_command(&mut self) {
-        self.unlock_continuity.recover_from_explicit_command();
-        self.remote_unlock_source = None;
-    }
-
-    fn capture_desired(&self) -> bool {
-        limina_node::input_state::capture_desired(self.capture_intent, self.focus, self.local)
-    }
-
     /// The active outbound lease: input may only leave this node after the
     /// target acknowledged the claim.
     fn outbound_active(&self) -> Option<OutboundLease> {
@@ -1548,11 +1336,12 @@ impl Runtime {
             NetworkPresence::Left => "left",
             NetworkPresence::Closed => "closed",
         };
-        let session = match self.platform_session {
+        let session = match self.session.platform_session {
             PlatformSession::Allowed => "allowed",
             PlatformSession::Locked => "locked",
             PlatformSession::Inactive => "inactive",
             PlatformSession::Unknown => "unknown",
+            PlatformSession::Blocked => "blocked",
         };
         let now = Self::now_ms();
         let outbound = self.leases.outbound().map(|lease| LeaseView {
@@ -1587,7 +1376,7 @@ impl Runtime {
                 epoch: *epoch,
                 reason: reason.clone(),
             });
-        let (unlock_grace, unlock_grace_expires_in_ms) = match self.unlock_continuity {
+        let (unlock_grace, unlock_grace_expires_in_ms) = match self.session.unlock_continuity {
             UnlockContinuity::Normal => ("none", None),
             UnlockContinuity::Grace { expires_at_ms, .. } => {
                 ("grace", Some(expires_at_ms.saturating_sub(now)))
@@ -1596,7 +1385,7 @@ impl Runtime {
         };
         if let Ok(mut status) = self.shared_status.lock() {
             status.presence = presence.to_owned();
-            status.capture = if self.capture_intent == CaptureIntent::On {
+            status.capture = if self.session.capture_intent == CaptureIntent::On {
                 "on"
             } else {
                 "off"
@@ -1608,8 +1397,8 @@ impl Runtime {
             status.outbound = outbound;
             status.inbound = inbound;
             status.reject = reject;
-            status.remote_lock_allowed = self.remote_lock_allowed;
-            status.lock_grant = self.remote_lock_allowed;
+            status.remote_lock_allowed = self.session.remote_lock_allowed;
+            status.lock_grant = self.session.remote_lock_allowed;
             status.unlock_grace = unlock_grace.to_owned();
             status.unlock_grace_expires_in_ms = unlock_grace_expires_in_ms;
             status.conflict_cooldown_ms = self.conflict_cooldown_ms;
@@ -1683,7 +1472,7 @@ impl Runtime {
         self.sync_focus_projection();
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        let desired = self.capture_desired();
+        let desired = self.session.capture_desired(self.focus, self.local);
         self.apply_capture(desired).await;
     }
 
@@ -1723,7 +1512,7 @@ impl Runtime {
         self.sync_focus_projection();
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        let desired = self.capture_desired();
+        let desired = self.session.capture_desired(self.focus, self.local);
         self.apply_capture(desired).await;
     }
 
@@ -1731,7 +1520,7 @@ impl Runtime {
         if let Some(pending) = self.pending_lease.take() {
             self.leases.clear_outbound_if(pending.target, pending.epoch);
             self.sync_focus_projection();
-            let desired = self.capture_desired();
+            let desired = self.session.capture_desired(self.focus, self.local);
             self.apply_capture(desired).await;
             self.mesh
                 .send(
@@ -1782,7 +1571,7 @@ impl Runtime {
         self.clear_rejection();
         self.sync_focus_projection();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        let desired = self.capture_desired();
+        let desired = self.session.capture_desired(self.focus, self.local);
         self.apply_capture(desired).await;
         tracing::info!(
             elapsed_us = elapsed.as_micros() as u64,
@@ -1822,7 +1611,7 @@ impl Runtime {
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         self.sync_focus_projection();
-        let desired = self.capture_desired();
+        let desired = self.session.capture_desired(self.focus, self.local);
         self.apply_capture(desired).await;
         self.mesh
             .send(
@@ -1897,7 +1686,7 @@ impl Runtime {
             ));
             return;
         }
-        if !self.session_enabled() {
+        if !self.session.session_enabled(self.network_presence) {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,
                 "capture is suspended",
@@ -1906,7 +1695,7 @@ impl Runtime {
         }
         if limina_node::input_state::edge_allowed(
             self.network_presence,
-            self.capture_intent,
+            self.session.capture_intent,
             InputOrigin::RemoteRelay,
         )
         .is_err()
@@ -2194,7 +1983,7 @@ impl Runtime {
                 self.shortcut_filter.reset();
                 self.clear_rejection();
                 self.sync_focus_projection();
-                let desired = self.capture_desired();
+                let desired = self.session.capture_desired(self.focus, self.local);
                 self.apply_capture(desired).await;
                 self.flush_handoff_buffer_to(lease.target, lease.epoch)
                     .await;
@@ -2518,8 +2307,13 @@ impl Runtime {
         if target != self.local || source != peer {
             return;
         }
-        if !self.inbound_allowed_for(peer) {
-            let reason = self.inbound_reject_reason_for(peer);
+        if !self
+            .session
+            .inbound_allowed(self.network_presence, peer, Self::now_ms())
+        {
+            let reason =
+                self.session
+                    .inbound_reject_reason(self.network_presence, peer, Self::now_ms());
             self.record_rejection(peer, epoch, reason);
             self.mesh
                 .send(
@@ -2581,7 +2375,7 @@ impl Runtime {
             self.pending_input_ack = None;
             self.shortcut_filter.reset();
             self.sync_focus_projection();
-            let desired = self.capture_desired();
+            let desired = self.session.capture_desired(self.focus, self.local);
             self.apply_capture(desired).await;
             tracing::info!(
                 peer = %hex(&peer.0),
@@ -2589,7 +2383,7 @@ impl Runtime {
                 "reciprocal claim won by the smaller source; outbound released"
             );
         }
-        self.note_remote_unlock_source(peer);
+        self.session.note_remote_unlock_source(peer);
         self.clear_rejection();
         // A fresh inbound epoch replaces any outstanding retarget request.
         self.target_handoff
@@ -2708,7 +2502,7 @@ impl Runtime {
         self.sync_focus_projection();
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        let desired = self.capture_desired();
+        let desired = self.session.capture_desired(self.focus, self.local);
         self.apply_capture(desired).await;
         tracing::warn!(peer = %hex(&peer.0), epoch, %reason, "input lease rejected");
         self.mesh
@@ -2749,7 +2543,7 @@ impl Runtime {
             self.shortcut_filter.reset();
             send_helper(&self.helper, HelperCommand::ReleaseAll).await;
             self.sync_focus_projection();
-            let desired = self.capture_desired();
+            let desired = self.session.capture_desired(self.focus, self.local);
             self.apply_capture(desired).await;
             tracing::info!(peer = %hex(&lease.source.0), epoch, "inbound lease released by source");
             return;
@@ -2798,14 +2592,14 @@ impl Runtime {
             self.sync_focus_projection();
             self.shortcut_filter.reset();
             send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-            let desired = self.capture_desired();
+            let desired = self.session.capture_desired(self.focus, self.local);
             self.apply_capture(desired).await;
             tracing::info!(peer = %hex(&peer.0), epoch, "outbound lease released by target");
         }
     }
 
     fn note_outbound_input(&mut self, peer: PeerId, epoch: u32, seq: u32) {
-        if !self.settings.watchdog_enabled || !self.session_enabled() {
+        if !self.settings.watchdog_enabled || !self.session.session_enabled(self.network_presence) {
             self.pending_input_ack = None;
             return;
         }
@@ -2853,7 +2647,7 @@ impl Runtime {
             .refresh_inbound(peer, epoch, Self::now_ms(), LEASE_TTL_MS)
             .is_some()
         {
-            self.note_remote_unlock_source(peer);
+            self.session.note_remote_unlock_source(peer);
         }
     }
 
@@ -2901,7 +2695,7 @@ impl Runtime {
     }
 
     async fn apply_capture(&mut self, desired: bool) {
-        let enabled = self.session_enabled();
+        let enabled = self.session.session_enabled(self.network_presence);
         set_local_capture(&self.helper, &mut self.local_capture, desired, enabled).await;
     }
 
@@ -2951,42 +2745,6 @@ impl Runtime {
         Ok(())
     }
 
-    async fn expire_unlock_grace(&mut self) {
-        let source = match self.unlock_continuity {
-            UnlockContinuity::Grace { source, .. } => Some(source),
-            _ => None,
-        };
-        if !self.unlock_continuity.expire_if_due(Self::now_ms()) {
-            return;
-        }
-        let lease = self.leases.inbound();
-        if let Some(lease) = lease {
-            self.leases.clear_inbound();
-            self.clear_entry_edge();
-            self.reject_input(
-                lease.source,
-                lease.epoch as u32,
-                0,
-                RejectReason::UnlockGraceExpired,
-            )
-            .await;
-        } else if let Some(source) = source {
-            self.reject_input(
-                source,
-                self.generation as u32,
-                0,
-                RejectReason::UnlockGraceExpired,
-            )
-            .await;
-        }
-        self.shortcut_filter.reset();
-        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        self.deferred_pointer.clear();
-        self.warp_pending = false;
-        self.remote_unlock_source = None;
-        tracing::info!("remote unlock grace expired; local recovery required");
-    }
-
     async fn on_focus_tick(&mut self) {
         self.expire_unlock_grace().await;
         self.refresh_runtime_status();
@@ -3004,7 +2762,7 @@ impl Runtime {
             router.check(
                 now,
                 self.network_presence,
-                self.platform_session,
+                self.session.platform_session,
                 focus_local,
                 lease_active,
             )
@@ -3244,7 +3002,7 @@ impl Runtime {
             // attribution even when it does not preempt the inbound lease.
             self.last_local_pointer_at = Some(Instant::now());
         }
-        self.recover_unlock_continuity_from_physical_input();
+        self.session.recover_unlock_from_physical_input();
         // A local pointer frame that lands while a remote handoff is waiting
         // for its source is ambiguous: the compositor Edge may have come from
         // that local device. Cancel the handoff and take the target local
@@ -3267,7 +3025,7 @@ impl Runtime {
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         self.sync_focus_projection();
-        let desired = self.capture_desired();
+        let desired = self.session.capture_desired(self.focus, self.local);
         self.apply_capture(desired).await;
         self.clear_rejection();
         self.reject_input(
@@ -3304,7 +3062,7 @@ impl Runtime {
     }
 
     async fn on_local_key(&mut self, event: InputEvent) {
-        self.recover_unlock_continuity_from_physical_input();
+        self.session.recover_unlock_from_physical_input();
         let now = Instant::now();
         let focus_local = self.focus == self.local;
         let lease_active = self.inbound_active().is_some();
@@ -3313,7 +3071,7 @@ impl Runtime {
                 event,
                 now,
                 self.network_presence,
-                self.platform_session,
+                self.session.platform_session,
                 focus_local,
                 lease_active,
             )
@@ -3336,7 +3094,7 @@ impl Runtime {
         {
             return;
         }
-        if self.session_enabled() && self.focus == self.local {
+        if self.session.session_enabled(self.network_presence) && self.focus == self.local {
             let active = self
                 .network_state
                 .lock()
@@ -3451,16 +3209,16 @@ impl Runtime {
         }
         self.conflict_cooldown_ms = settings.conflict_cooldown_ms;
         self.conflict_pointer_preempts = settings.conflict_pointer_preempts;
-        self.remote_lock_allowed = self.last_logind.is_some_and(|state| {
+        self.session.remote_lock_allowed = self.session.last_logind.is_some_and(|state| {
             remote_lock_input_allowed(&state, self.target_uid, settings.remote_unlock)
         });
         if let Ok(mut status) = self.shared_status.lock() {
             status.remote_unlock = settings.remote_unlock;
         }
         if !settings.remote_unlock {
-            self.recover_unlock_continuity_from_explicit_command();
+            self.session.recover_unlock_from_explicit_command();
         }
-        if !self.remote_lock_allowed && self.logind_lockdown {
+        if !self.session.remote_lock_allowed && self.session.logind_lockdown {
             // Turning the opt-in off while locked must not leave synthetic
             // keys held on the lock screen.
             self.shortcut_filter.reset();
@@ -3636,7 +3394,7 @@ impl Runtime {
         // a new target normally even if injected motion was recent.
         if limina_node::input_state::edge_allowed(
             self.network_presence,
-            self.capture_intent,
+            self.session.capture_intent,
             InputOrigin::LocalPhysical,
         )
         .is_err()
@@ -3654,7 +3412,7 @@ impl Runtime {
             ));
             return;
         }
-        if !self.session_enabled() {
+        if !self.session.session_enabled(self.network_presence) {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,
                 "capture is suspended",
@@ -3949,7 +3707,7 @@ impl Runtime {
             Ok((id, active)) => {
                 if active {
                     self.network_presence = NetworkPresence::Active;
-                    self.capture_intent = CaptureIntent::Off;
+                    self.session.capture_intent = CaptureIntent::Off;
                     self.leases.clear_leases();
                     self.target_handoff.reject("network session changed");
                     self.clear_rejection();
@@ -4038,7 +3796,7 @@ impl Runtime {
             self.away_network = Some(previous);
         }
         self.network_presence = NetworkPresence::Left;
-        self.capture_intent = CaptureIntent::Off;
+        self.session.capture_intent = CaptureIntent::Off;
         self.leases.clear_leases();
         self.target_handoff.reject("network session changed");
         self.clear_rejection();
@@ -4063,7 +3821,7 @@ impl Runtime {
         if self.away_network.as_deref() == Some(id.as_str()) {
             self.away_network = None;
         }
-        self.capture_intent = CaptureIntent::Off;
+        self.session.capture_intent = CaptureIntent::Off;
         self.leases.clear_leases();
         self.target_handoff.reject("network session changed");
         self.clear_rejection();
@@ -4121,7 +3879,7 @@ impl Runtime {
             })
             .await;
         self.network_presence = NetworkPresence::Left;
-        self.capture_intent = CaptureIntent::Off;
+        self.session.capture_intent = CaptureIntent::Off;
         self.leases.clear_leases();
         self.target_handoff.reject("network session changed");
         self.clear_rejection();
@@ -4200,7 +3958,7 @@ impl Runtime {
             .await;
         self.network_presence = NetworkPresence::Closed;
         self.away_network = None;
-        self.capture_intent = CaptureIntent::Off;
+        self.session.capture_intent = CaptureIntent::Off;
         self.leases.clear_leases();
         self.target_handoff.reject("network session changed");
         self.clear_rejection();
@@ -4473,10 +4231,10 @@ impl Runtime {
             .unwrap_or(1);
         self.network_presence = NetworkPresence::Active;
         self.clear_rejection();
-        let desired = self.capture_desired();
+        let desired = self.session.capture_desired(self.focus, self.local);
         self.apply_capture(desired).await;
         if let Ok(mut status) = self.shared_status.lock() {
-            status.enabled = self.capture_intent == CaptureIntent::On;
+            status.enabled = self.session.capture_intent == CaptureIntent::On;
         }
         self.mesh.set_network(network.clone());
         self.mesh.reconnect();
@@ -4532,14 +4290,14 @@ impl Runtime {
     }
 
     async fn on_capture_off(&mut self, reply: oneshot::Sender<Reply>) {
-        self.sleep_latch.forget();
+        self.session.forget_sleep();
         self.abort_handoff("capture suspended", true).await;
         self.cancel_pending_lease("capture suspended").await;
-        if self.capture_intent == CaptureIntent::Off && !self.local_capture {
+        if self.session.capture_intent == CaptureIntent::Off && !self.local_capture {
             let _ = reply.send(Reply::ok("capture already suspended", None));
             return;
         }
-        self.capture_intent = CaptureIntent::Off;
+        self.session.capture_intent = CaptureIntent::Off;
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
         }
@@ -4560,225 +4318,6 @@ impl Runtime {
         let _ = reply.send(Reply::ok("capture suspended", None));
     }
 
-    async fn on_logind_state(&mut self, state: LogindState) {
-        self.last_logind = Some(state);
-        let label = lock_status_label(state.locked);
-        if let Ok(mut status) = self.shared_status.lock() {
-            if status.lock != label {
-                status.lock = label.to_owned();
-            }
-        }
-        let previous_session = self.platform_session;
-        let was_lockdown = self.logind_lockdown;
-        let previous_remote_lock_allowed = self.remote_lock_allowed;
-        self.remote_lock_allowed =
-            remote_lock_input_allowed(&state, self.target_uid, self.settings.remote_unlock);
-        if remote_unlock_gate_closed(previous_remote_lock_allowed, self.remote_lock_allowed) {
-            self.shortcut_filter.reset();
-            send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-            self.deferred_pointer.clear();
-            self.warp_pending = false;
-        }
-        let policy = logind_policy(&state, self.target_uid);
-        self.platform_session = match policy {
-            LogindPolicy::Allow => PlatformSession::Allowed,
-            LogindPolicy::Locked => PlatformSession::Locked,
-            LogindPolicy::Inactive | LogindPolicy::UserMismatch { .. } => PlatformSession::Inactive,
-            LogindPolicy::Unknown => PlatformSession::Unknown,
-        };
-        match policy {
-            LogindPolicy::Allow => {
-                if previous_session == PlatformSession::Locked || was_lockdown {
-                    let source = self
-                        .remote_unlock_source
-                        .take()
-                        .filter(|_| self.settings.remote_unlock);
-                    if let Some(source) = source {
-                        let now = Self::now_ms();
-                        self.unlock_continuity.on_unlock(
-                            Some(source),
-                            now,
-                            self.settings.remote_unlock_grace_ms,
-                        );
-                        match self.unlock_continuity {
-                            UnlockContinuity::Grace { expires_at_ms, .. } => tracing::info!(
-                                source = hex(&source.0),
-                                grace_ms = self.settings.remote_unlock_grace_ms,
-                                expires_at_ms,
-                                "remote unlock ended; starting bounded input grace"
-                            ),
-                            UnlockContinuity::Expired => tracing::info!(
-                                source = hex(&source.0),
-                                "remote unlock ended; no grace configured, local recovery required"
-                            ),
-                            UnlockContinuity::Normal => {}
-                        }
-                    }
-                }
-                if self.logind_lockdown && logind_confirms_unlock(&state, self.target_uid) {
-                    tracing::info!(
-                        "logind session is available again; capture remains suspended until resumed"
-                    );
-                    self.logind_lockdown = false;
-                }
-            }
-            LogindPolicy::Locked => {
-                if previous_session != PlatformSession::Locked {
-                    self.unlock_continuity.on_lock();
-                    self.remote_unlock_source = None;
-                }
-                if !self.logind_lockdown {
-                    tracing::info!("logind session locked; releasing capture");
-                }
-                self.fail_closed_for_logind().await;
-            }
-            LogindPolicy::Inactive => {
-                self.unlock_continuity.on_lock();
-                self.remote_unlock_source = None;
-                if !self.logind_lockdown {
-                    tracing::info!("logind session inactive; releasing capture");
-                }
-                self.fail_closed_for_logind().await;
-            }
-            LogindPolicy::Unknown => {
-                // Keep a locked-to-unlocked source across a transient unknown
-                // snapshot so the bounded grace can begin once logind
-                // confirms the target session.
-                if !self.logind_lockdown {
-                    tracing::warn!("logind session state unknown; releasing capture");
-                }
-                self.fail_closed_for_logind().await;
-            }
-            LogindPolicy::UserMismatch { uid } => {
-                self.unlock_continuity.on_lock();
-                self.remote_unlock_source = None;
-                if !self.logind_lockdown {
-                    tracing::info!(
-                        active_uid = uid,
-                        target_uid = self.target_uid,
-                        "logind active user differs from the target user; releasing capture"
-                    );
-                }
-                self.fail_closed_for_logind().await;
-            }
-        }
-    }
-
-    /// Lock screen, logout, a user switch, or system sleep is a hard stop:
-    /// drop injected state and the local grab without waiting for a Suspend
-    /// command. Focus is deliberately left unchanged so peers are not
-    /// redirected into a locked or foreign session.
-    async fn release_for_stop(&mut self) {
-        self.abort_handoff("capture released", false).await;
-        // Release injected keys/buttons before the physical devices, matching
-        // the explicit Suspend ordering so a queued Apply cannot re-press.
-        self.shortcut_filter.reset();
-        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
-        self.local_capture = false;
-        self.reset_emergency_gesture();
-        self.pending.clear();
-        self.deferred_pointer.clear();
-        self.early_pointer.clear();
-        self.warp_pending = false;
-    }
-
-    async fn fail_closed_for_logind(&mut self) {
-        self.capture_intent = CaptureIntent::Off;
-        if let Ok(mut status) = self.shared_status.lock() {
-            status.enabled = false;
-        }
-        if self.logind_lockdown {
-            return;
-        }
-        self.logind_lockdown = true;
-        self.release_for_stop().await;
-        // Do not reclaim or broadcast focus: moving focus would make peers
-        // capture and send input into this locked/foreign session.
-    }
-
-    /// systemd-logind broadcasts PrepareForSleep before suspending and after
-    /// waking. Sleep is a hard stop; a wake restores only what was explicitly
-    /// enabled before sleep, and only while the latest logind snapshot still
-    /// allows input. Repeated sleep notifications keep the first saved state.
-    async fn on_prepare_for_sleep(&mut self, sleeping: bool) {
-        if sleeping {
-            let first = self.sleep_latch.enter_with_intent(
-                self.session_enabled(),
-                self.local_capture,
-                self.capture_intent,
-            );
-            if first {
-                tracing::info!(
-                    restore_session = self.sleep_latch.restore_session,
-                    restore_capture = self.sleep_latch.restore_capture,
-                    "systemd-logind is preparing for sleep; releasing capture"
-                );
-            }
-            // Even when a previous wake signal was lost, a new suspend must
-            // release the grab. The first latch keeps the pre-sleep restore
-            // state; Resume/Suspend invalidate a stale latch explicitly.
-            self.capture_intent = CaptureIntent::Off;
-            if let Ok(mut status) = self.shared_status.lock() {
-                status.enabled = false;
-            }
-            self.release_for_stop().await;
-            return;
-        }
-
-        let Some((restore_session, restore_capture, restore_intent)) =
-            self.sleep_latch.leave_with_intent()
-        else {
-            return;
-        };
-        // Query logind after wake instead of trusting the last snapshot: the
-        // session may have locked while suspended, and a stale pre-sleep
-        // "Allow" must never re-enable capture. If the query fails, stay
-        // fail-closed and let logind's normal monitor/Resume path recover.
-        #[cfg(unix)]
-        let fresh = if restore_session {
-            read_logind_snapshot(&self.seat).await
-        } else {
-            None
-        };
-        #[cfg(windows)]
-        let fresh = None;
-        if let Some(state) = fresh {
-            self.on_logind_state(state).await;
-        }
-        if !sleep_wake_restores(
-            restore_session,
-            self.logind_lockdown,
-            fresh.as_ref(),
-            self.target_uid,
-        ) {
-            tracing::info!(
-                restore_session,
-                logind_lockdown = self.logind_lockdown,
-                logind_state = ?self.last_logind,
-                fresh_logind = fresh.is_none(),
-                "sleep ended; capture remains suspended"
-            );
-            // A control Resume could have raced the wake notification. Enforce
-            // the fail-closed state instead of trusting the pre-sleep latch.
-            self.capture_intent = CaptureIntent::Off;
-            if let Ok(mut status) = self.shared_status.lock() {
-                status.enabled = false;
-            }
-            self.release_for_stop().await;
-            return;
-        }
-        self.capture_intent = restore_intent;
-        self.reset_emergency_gesture();
-        let desired =
-            restore_capture && self.focus != self.local && self.capture_intent == CaptureIntent::On;
-        self.apply_capture(desired).await;
-        if let Ok(mut status) = self.shared_status.lock() {
-            status.enabled = self.capture_intent == CaptureIntent::On;
-        }
-        tracing::info!("sleep ended; capture restored");
-    }
-
     async fn on_capture_on(&mut self, reply: oneshot::Sender<Reply>) {
         if self
             .network_state
@@ -4793,18 +4332,18 @@ impl Runtime {
             ));
             return;
         }
-        if self.logind_lockdown {
+        if self.session.logind_lockdown {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,
                 "capture blocked: the session is locked or another user is active",
             ));
             return;
         }
-        self.recover_unlock_continuity_from_explicit_command();
-        self.sleep_latch.forget();
-        self.capture_intent = CaptureIntent::On;
+        self.session.recover_unlock_from_explicit_command();
+        self.session.forget_sleep();
+        self.session.capture_intent = CaptureIntent::On;
         self.reset_emergency_gesture();
-        let desired = self.capture_desired();
+        let desired = self.session.capture_desired(self.focus, self.local);
         self.apply_capture(desired).await;
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = true;
@@ -4815,7 +4354,7 @@ impl Runtime {
     async fn on_shutdown(&mut self, reply: oneshot::Sender<Reply>) {
         self.release_all_leases(RejectReason::NotTarget).await;
         self.clear_rejection();
-        self.capture_intent = CaptureIntent::Off;
+        self.session.capture_intent = CaptureIntent::Off;
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
         }
@@ -4826,7 +4365,7 @@ impl Runtime {
     }
 
     async fn on_take_focus(&mut self, reply: oneshot::Sender<Reply>) {
-        if self.logind_lockdown {
+        if self.session.logind_lockdown {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,
                 "capture blocked: the session is locked, inactive, or another user is active",
@@ -4846,7 +4385,7 @@ impl Runtime {
             ));
             return;
         }
-        self.recover_unlock_continuity_from_explicit_command();
+        self.session.recover_unlock_from_explicit_command();
         self.reclaim_local_focus().await;
         let _ = reply.send(Reply::ok("focus claimed", None));
     }
@@ -4981,10 +4520,10 @@ impl Runtime {
                 self.local,
                 &self.focus_generation_path,
             );
-            let desired = self.capture_desired();
+            let desired = self.session.capture_desired(self.focus, self.local);
             self.apply_capture(desired).await;
         }
-        let desired = self.capture_desired();
+        let desired = self.session.capture_desired(self.focus, self.local);
         self.apply_capture(desired).await;
     }
 
@@ -5087,7 +4626,7 @@ impl Runtime {
             &self.peer_store,
             &self.connected,
         );
-        let desired = self.capture_desired();
+        let desired = self.session.capture_desired(self.focus, self.local);
         self.apply_capture(desired).await;
     }
 
@@ -5108,8 +4647,13 @@ impl Runtime {
         if active.as_deref() != Some(network.as_str()) || !self.connected.contains(&peer) {
             return;
         }
-        if !self.inbound_allowed_for(peer) {
-            let reason = self.inbound_reject_reason_for(peer);
+        if !self
+            .session
+            .inbound_allowed(self.network_presence, peer, Self::now_ms())
+        {
+            let reason =
+                self.session
+                    .inbound_reject_reason(self.network_presence, peer, Self::now_ms());
             self.reject_input(peer, epoch, pointer_seq as u32, reason)
                 .await;
             return;
@@ -5156,7 +4700,7 @@ impl Runtime {
         self.observe_inbound_motion(&events);
         self.leases
             .refresh_inbound(peer, lease.epoch, now, LEASE_TTL_MS);
-        self.note_remote_unlock_source(peer);
+        self.session.note_remote_unlock_source(peer);
         self.clear_rejection();
         self.mesh
             .send(
@@ -5469,8 +5013,13 @@ impl Runtime {
                 .await;
             return;
         }
-        if !self.inbound_allowed_for(source) {
-            let reason = self.inbound_reject_reason_for(source);
+        if !self
+            .session
+            .inbound_allowed(self.network_presence, source, Self::now_ms())
+        {
+            let reason =
+                self.session
+                    .inbound_reject_reason(self.network_presence, source, Self::now_ms());
             self.reject_input(peer, epoch, input_seq, reason).await;
             return;
         }
@@ -5506,7 +5055,7 @@ impl Runtime {
         self.observe_inbound_motion(&events);
         self.leases
             .refresh_inbound(source, lease.epoch, now, LEASE_TTL_MS);
-        self.note_remote_unlock_source(source);
+        self.session.note_remote_unlock_source(source);
         self.clear_rejection();
         self.mesh
             .send(
@@ -5914,7 +5463,7 @@ impl Runtime {
         publish_peer_outputs(&self.shared_status, &self.peer_outputs);
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        let desired = self.capture_desired();
+        let desired = self.session.capture_desired(self.focus, self.local);
         self.apply_capture(desired).await;
         refresh_network_status(
             &self.shared_status,
@@ -5966,7 +5515,7 @@ impl Runtime {
         self.clear_rejection();
         self.network_presence = NetworkPresence::Closed;
         self.away_network = None;
-        self.capture_intent = CaptureIntent::Off;
+        self.session.capture_intent = CaptureIntent::Off;
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
             status.pairing_error = Some(format!("network closed by {}", hex(&sender.0)));
@@ -6149,10 +5698,10 @@ impl Runtime {
             push_handoff_events(&mut self.handoff_buffer, events);
             return;
         }
-        if !self.session_enabled() {
+        if !self.session.session_enabled(self.network_presence) {
             return;
         }
-        if self.capture_intent != CaptureIntent::On {
+        if self.session.capture_intent != CaptureIntent::On {
             send_helper(
                 &self.helper,
                 HelperCommand::Apply(InputBatch {
@@ -6184,7 +5733,7 @@ impl Runtime {
                         *event,
                         now,
                         self.network_presence,
-                        self.platform_session,
+                        self.session.platform_session,
                         false,
                         lease_active,
                     ) == EmergencyOutcome::Reclaimed
@@ -6249,237 +5798,100 @@ impl Runtime {
 }
 
 #[cfg(test)]
-mod logind_policy_tests {
-    use super::{
-        LogindPolicy, lock_status_label, logind_confirms_unlock, logind_policy,
-        remote_lock_input_allowed, remote_unlock_gate_closed,
+mod session_gate_runtime_tests {
+    use limina_node::input_state::{
+        CaptureIntent, NetworkPresence, PlatformSession, RejectReason, UnlockContinuity,
+        capture_desired, inbound_allowed_with_continuity,
     };
-    use crate::session_types::LogindState;
+    use limina_node::session::SessionGate;
+    use limina_proto::PeerId;
 
-    const TARGET: u32 = 1000;
-
-    fn state(locked: Option<bool>, active_uid: Option<u32>) -> LogindState {
-        LogindState {
-            locked,
-            active: Some(true),
-            active_uid,
-        }
-    }
-
-    fn state_with_active(
-        active: Option<bool>,
-        locked: Option<bool>,
-        active_uid: Option<u32>,
-    ) -> LogindState {
-        LogindState {
-            locked,
-            active,
-            active_uid,
-        }
-    }
+    const SOURCE: PeerId = PeerId([0xaa; 16]);
 
     #[test]
-    fn locked_session_fails_closed() {
-        assert_eq!(
-            logind_policy(&state(Some(true), Some(TARGET)), TARGET),
-            LogindPolicy::Locked
-        );
-    }
-
-    #[test]
-    fn unlocked_target_user_allows_capture() {
-        assert_eq!(
-            logind_policy(&state(Some(false), Some(TARGET)), TARGET),
-            LogindPolicy::Allow
-        );
-    }
-
-    #[test]
-    fn unlocked_other_user_fails_closed() {
-        assert_eq!(
-            logind_policy(&state(Some(false), Some(2000)), TARGET),
-            LogindPolicy::UserMismatch { uid: 2000 }
-        );
-    }
-
-    #[test]
-    fn unknown_state_fails_closed() {
-        assert_eq!(
-            logind_policy(&state(None, None), TARGET),
-            LogindPolicy::Unknown
-        );
-        assert_eq!(
-            logind_policy(&state(None, Some(TARGET)), TARGET),
-            LogindPolicy::Unknown
-        );
-        assert_eq!(
-            logind_policy(&state(Some(false), None), TARGET),
-            LogindPolicy::Unknown
-        );
-    }
-
-    #[test]
-    fn closing_remote_unlock_gate_only_releases_on_true_to_false() {
-        assert!(remote_unlock_gate_closed(true, false));
-        assert!(!remote_unlock_gate_closed(false, true));
-        assert!(!remote_unlock_gate_closed(true, true));
-        assert!(!remote_unlock_gate_closed(false, false));
-    }
-
-    #[test]
-    fn remote_lock_input_requires_locked_active_target_user_and_opt_in() {
-        assert!(remote_lock_input_allowed(
-            &state(Some(true), Some(TARGET)),
-            TARGET,
-            true
-        ));
-        assert!(!remote_lock_input_allowed(
-            &state(Some(true), Some(TARGET)),
-            TARGET,
-            false
-        ));
-        assert!(!remote_lock_input_allowed(
-            &state(Some(false), Some(TARGET)),
-            TARGET,
-            true
-        ));
-        assert!(!remote_lock_input_allowed(
-            &state(Some(true), Some(2000)),
-            TARGET,
-            true
-        ));
-        assert!(!remote_lock_input_allowed(
-            &state_with_active(Some(false), Some(true), Some(TARGET)),
-            TARGET,
-            true
-        ));
-        assert!(!remote_lock_input_allowed(
-            &LogindState::default(),
-            TARGET,
-            true
-        ));
-    }
-
-    #[test]
-    fn inactive_session_fails_closed() {
-        assert_eq!(
-            logind_policy(
-                &state_with_active(Some(false), Some(false), Some(TARGET)),
-                TARGET
-            ),
-            LogindPolicy::Inactive
-        );
-    }
-
-    #[test]
-    fn other_user_fails_closed_even_when_lock_is_unknown() {
-        assert_eq!(
-            logind_policy(&state(None, Some(2000)), TARGET),
-            LogindPolicy::UserMismatch { uid: 2000 }
-        );
-    }
-
-    #[test]
-    fn only_a_confirmed_unlock_clears_a_lockdown() {
-        assert!(logind_confirms_unlock(
-            &state(Some(false), Some(TARGET)),
-            TARGET
-        ));
-        assert!(!logind_confirms_unlock(&state(None, Some(TARGET)), TARGET));
-        assert!(!logind_confirms_unlock(&state(Some(false), None), TARGET));
-        assert!(!logind_confirms_unlock(
-            &state(Some(false), Some(2000)),
-            TARGET
-        ));
-    }
-
-    #[test]
-    fn status_lock_labels_match_the_cli_contract() {
-        assert_eq!(lock_status_label(Some(true)), "Locked");
-        assert_eq!(lock_status_label(Some(false)), "Unlocked");
-        assert_eq!(lock_status_label(None), "Unknown");
-    }
-
-    #[test]
-    fn wake_restores_only_prior_enabled_state_with_allowed_logind() {
-        let allow = state(Some(false), Some(TARGET));
-        let locked = state(Some(true), Some(TARGET));
-        let inactive = state_with_active(Some(false), Some(false), Some(TARGET));
-        let unknown = LogindState::default();
-        let mismatch = state(Some(false), Some(2000));
-        let cases = [
-            (true, Some(&allow), true),
-            (true, Some(&locked), false),
-            (true, Some(&inactive), false),
-            (true, Some(&unknown), false),
-            (true, Some(&mismatch), false),
-            (true, None, false),
-            (false, Some(&allow), false),
-            (false, Some(&locked), false),
-            (false, Some(&inactive), false),
-            (false, Some(&unknown), false),
-            (false, Some(&mismatch), false),
-            (false, None, false),
+    fn gate_keeps_legacy_capture_and_inbound_decisions() {
+        let local = PeerId([0x11; 16]);
+        let focus = PeerId([0x22; 16]);
+        let presences = [
+            NetworkPresence::Active,
+            NetworkPresence::Away,
+            NetworkPresence::Left,
+            NetworkPresence::Closed,
         ];
-        for (restore_session, last_logind, expected) in cases {
-            assert_eq!(
-                super::sleep_wake_restores(restore_session, false, last_logind, TARGET),
-                expected,
-                "restore_session={restore_session} logind={last_logind:?}"
-            );
+        let sessions = [
+            PlatformSession::Allowed,
+            PlatformSession::Locked,
+            PlatformSession::Inactive,
+            PlatformSession::Unknown,
+            PlatformSession::Blocked,
+        ];
+        let continuities = [
+            UnlockContinuity::Normal,
+            UnlockContinuity::Grace {
+                source: SOURCE,
+                expires_at_ms: 500,
+            },
+            UnlockContinuity::Expired,
+        ];
+        for presence in presences {
+            for platform_session in sessions {
+                for remote_lock_allowed in [false, true] {
+                    for unlock_continuity in continuities {
+                        let gate = SessionGate {
+                            platform_session,
+                            remote_lock_allowed,
+                            unlock_continuity,
+                            ..SessionGate::default()
+                        };
+                        assert_eq!(
+                            gate.session_enabled(presence),
+                            presence == NetworkPresence::Active
+                                && platform_session == PlatformSession::Allowed
+                        );
+                        for intent in [CaptureIntent::Off, CaptureIntent::On] {
+                            let gate = SessionGate {
+                                capture_intent: intent,
+                                ..gate
+                            };
+                            assert_eq!(
+                                gate.capture_desired(focus, local),
+                                capture_desired(intent, focus, local)
+                            );
+                        }
+                        let expected = inbound_allowed_with_continuity(
+                            presence,
+                            platform_session,
+                            remote_lock_allowed,
+                            unlock_continuity,
+                            SOURCE,
+                            100,
+                        );
+                        assert_eq!(
+                            gate.inbound_allowed(presence, SOURCE, 100),
+                            expected.is_ok()
+                        );
+                        assert_eq!(
+                            gate.inbound_reject_reason(presence, SOURCE, 100),
+                            expected.err().unwrap_or(RejectReason::NotTarget)
+                        );
+                    }
+                }
+            }
         }
     }
 
     #[test]
-    fn wake_never_bypasses_a_logind_lockdown() {
-        let allow = state(Some(false), Some(TARGET));
-        assert!(!super::sleep_wake_restores(
-            true,
-            true,
-            Some(&allow),
-            TARGET
-        ));
-        assert!(!super::sleep_wake_restores(
-            false,
-            true,
-            Some(&allow),
-            TARGET
-        ));
-    }
-
-    #[test]
-    fn sleep_latch_invalidates_duplicate_restore() {
-        let mut latch = super::SleepLatch::default();
-        assert!(latch.enter(true, true));
-        // A duplicate PrepareForSleep(true) is a new release cycle but must
-        // not restore the stale pre-first-sleep state.
-        assert!(!latch.enter(true, true));
-        assert_eq!(latch.leave(), Some((false, false)));
-        // A duplicate wake without a new sleep must be a no-op.
-        assert_eq!(latch.leave(), None);
-    }
-
-    #[test]
-    fn sleep_latch_handles_a_disabled_session() {
-        let mut latch = super::SleepLatch::default();
-        assert!(latch.enter(false, false));
-        assert_eq!(latch.leave(), Some((false, false)));
-        assert!(latch.enter(true, false));
-        assert_eq!(latch.leave(), Some((true, false)));
-    }
-
-    #[test]
-    fn sleep_latch_preserves_an_explicit_capture_intent() {
-        let mut latch = super::SleepLatch::default();
-        assert!(latch.enter_with_intent(true, false, super::CaptureIntent::Off));
+    fn blocked_session_is_disabled_and_unavailable() {
+        let gate = SessionGate {
+            platform_session: PlatformSession::Blocked,
+            remote_lock_allowed: true,
+            ..SessionGate::default()
+        };
+        assert!(!gate.session_enabled(NetworkPresence::Active));
+        assert!(!gate.inbound_allowed(NetworkPresence::Active, SOURCE, 0));
         assert_eq!(
-            latch.leave_with_intent(),
-            Some((true, false, super::CaptureIntent::Off))
-        );
-        assert!(latch.enter_with_intent(true, true, super::CaptureIntent::On));
-        assert_eq!(
-            latch.leave_with_intent(),
-            Some((true, true, super::CaptureIntent::On))
+            gate.inbound_reject_reason(NetworkPresence::Active, SOURCE, 0),
+            RejectReason::SessionUnavailable
         );
     }
 }

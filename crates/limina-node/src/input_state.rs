@@ -31,6 +31,9 @@ pub enum PlatformSession {
     Locked,
     Inactive,
     Unknown,
+    /// The platform can no longer guarantee a trusted input path, for example
+    /// because UIPI blocks synthetic input. This state always fails closed.
+    Blocked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -957,7 +960,7 @@ pub fn inbound_allowed_with_continuity(
                 Err(RejectReason::Locked)
             }
         }
-        PlatformSession::Inactive | PlatformSession::Unknown => {
+        PlatformSession::Inactive | PlatformSession::Unknown | PlatformSession::Blocked => {
             Err(RejectReason::SessionUnavailable)
         }
     }
@@ -1060,7 +1063,7 @@ pub fn route_remote_input(
     match session {
         PlatformSession::Allowed => {}
         PlatformSession::Locked => return Err(RejectReason::Locked),
-        PlatformSession::Inactive | PlatformSession::Unknown => {
+        PlatformSession::Inactive | PlatformSession::Unknown | PlatformSession::Blocked => {
             return Err(RejectReason::SessionUnavailable);
         }
     }
@@ -1129,6 +1132,16 @@ mod tests {
             route_remote_input(
                 NetworkPresence::Active,
                 PlatformSession::Unknown,
+                &lease_state,
+                A,
+                110
+            ),
+            Err(RejectReason::SessionUnavailable)
+        );
+        assert_eq!(
+            route_remote_input(
+                NetworkPresence::Active,
+                PlatformSession::Blocked,
                 &lease_state,
                 A,
                 110
@@ -1405,6 +1418,15 @@ mod tests {
             PlatformSession::Locked,
             true
         ));
+        assert!(!inbound_allowed(
+            NetworkPresence::Active,
+            PlatformSession::Blocked,
+            false
+        ));
+        assert!(
+            !inbound_allowed(NetworkPresence::Active, PlatformSession::Blocked, true),
+            "a blocked platform session must fail closed even for remote unlock"
+        );
     }
 
     #[test]

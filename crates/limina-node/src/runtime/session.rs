@@ -1,0 +1,270 @@
+//! Session effect handlers: logind transitions, sleep, unlock grace expiry,
+//! and the fail-closed release path. Pure decisions live in
+//! `limina_node::session::SessionGate`; this module owns the side effects.
+
+use limina_node::session::{
+    LogindPolicy, LogindState, lock_status_label, logind_confirms_unlock, logind_policy,
+    remote_lock_input_allowed, remote_unlock_gate_closed, sleep_wake_restores,
+};
+
+use super::*;
+
+impl Runtime {
+    pub(super) async fn on_logind_state(&mut self, state: LogindState) {
+        self.session.last_logind = Some(state);
+        let label = lock_status_label(state.locked);
+        if let Ok(mut status) = self.shared_status.lock() {
+            if status.lock != label {
+                status.lock = label.to_owned();
+            }
+        }
+        let previous_session = self.session.platform_session;
+        let was_lockdown = self.session.logind_lockdown;
+        let previous_remote_lock_allowed = self.session.remote_lock_allowed;
+        self.session.remote_lock_allowed =
+            remote_lock_input_allowed(&state, self.target_uid, self.settings.remote_unlock);
+        if remote_unlock_gate_closed(
+            previous_remote_lock_allowed,
+            self.session.remote_lock_allowed,
+        ) {
+            self.shortcut_filter.reset();
+            send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+            self.deferred_pointer.clear();
+            self.warp_pending = false;
+        }
+        let policy = logind_policy(&state, self.target_uid);
+        self.session.platform_session = match policy {
+            LogindPolicy::Allow => PlatformSession::Allowed,
+            LogindPolicy::Locked => PlatformSession::Locked,
+            LogindPolicy::Inactive | LogindPolicy::UserMismatch { .. } => PlatformSession::Inactive,
+            LogindPolicy::Unknown => PlatformSession::Unknown,
+        };
+        match policy {
+            LogindPolicy::Allow => {
+                if previous_session == PlatformSession::Locked || was_lockdown {
+                    let source = self
+                        .session
+                        .remote_unlock_source
+                        .take()
+                        .filter(|_| self.settings.remote_unlock);
+                    if let Some(source) = source {
+                        let now = Self::now_ms();
+                        self.session.unlock_continuity.on_unlock(
+                            Some(source),
+                            now,
+                            self.settings.remote_unlock_grace_ms,
+                        );
+                        match self.session.unlock_continuity {
+                            UnlockContinuity::Grace { expires_at_ms, .. } => tracing::info!(
+                                source = hex(&source.0),
+                                grace_ms = self.settings.remote_unlock_grace_ms,
+                                expires_at_ms,
+                                "remote unlock ended; starting bounded input grace"
+                            ),
+                            UnlockContinuity::Expired => tracing::info!(
+                                source = hex(&source.0),
+                                "remote unlock ended; no grace configured, local recovery required"
+                            ),
+                            UnlockContinuity::Normal => {}
+                        }
+                    }
+                }
+                if self.session.logind_lockdown && logind_confirms_unlock(&state, self.target_uid) {
+                    tracing::info!(
+                        "logind session is available again; capture remains suspended until resumed"
+                    );
+                    self.session.logind_lockdown = false;
+                }
+            }
+            LogindPolicy::Locked => {
+                if previous_session != PlatformSession::Locked {
+                    self.session.unlock_continuity.on_lock();
+                    self.session.remote_unlock_source = None;
+                }
+                if !self.session.logind_lockdown {
+                    tracing::info!("logind session locked; releasing capture");
+                }
+                self.fail_closed_for_logind().await;
+            }
+            LogindPolicy::Inactive => {
+                self.session.unlock_continuity.on_lock();
+                self.session.remote_unlock_source = None;
+                if !self.session.logind_lockdown {
+                    tracing::info!("logind session inactive; releasing capture");
+                }
+                self.fail_closed_for_logind().await;
+            }
+            LogindPolicy::Unknown => {
+                // Keep a locked-to-unlocked source across a transient unknown
+                // snapshot so the bounded grace can begin once logind
+                // confirms the target session.
+                if !self.session.logind_lockdown {
+                    tracing::warn!("logind session state unknown; releasing capture");
+                }
+                self.fail_closed_for_logind().await;
+            }
+            LogindPolicy::UserMismatch { uid } => {
+                self.session.unlock_continuity.on_lock();
+                self.session.remote_unlock_source = None;
+                if !self.session.logind_lockdown {
+                    tracing::info!(
+                        active_uid = uid,
+                        target_uid = self.target_uid,
+                        "logind active user differs from the target user; releasing capture"
+                    );
+                }
+                self.fail_closed_for_logind().await;
+            }
+        }
+    }
+
+    /// Lock screen, logout, a user switch, or system sleep is a hard stop:
+    /// drop injected state and the local grab without waiting for a Suspend
+    /// command. Focus is deliberately left unchanged so peers are not
+    /// redirected into a locked or foreign session.
+    async fn release_for_stop(&mut self) {
+        self.abort_handoff("capture released", false).await;
+        // Release injected keys/buttons before the physical devices, matching
+        // the explicit Suspend ordering so a queued Apply cannot re-press.
+        self.shortcut_filter.reset();
+        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+        send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
+        self.local_capture = false;
+        self.reset_emergency_gesture();
+        self.pending.clear();
+        self.deferred_pointer.clear();
+        self.early_pointer.clear();
+        self.warp_pending = false;
+    }
+
+    async fn fail_closed_for_logind(&mut self) {
+        self.session.capture_intent = CaptureIntent::Off;
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.enabled = false;
+        }
+        if self.session.logind_lockdown {
+            return;
+        }
+        self.session.logind_lockdown = true;
+        self.release_for_stop().await;
+        // Do not reclaim or broadcast focus: moving focus would make peers
+        // capture and send input into this locked/foreign session.
+    }
+
+    /// systemd-logind broadcasts PrepareForSleep before suspending and after
+    /// waking. Sleep is a hard stop; a wake restores only what was explicitly
+    /// enabled before sleep, and only while the latest logind snapshot still
+    /// allows input. Repeated sleep notifications keep the first saved state.
+    pub(super) async fn on_prepare_for_sleep(&mut self, sleeping: bool) {
+        if sleeping {
+            let first = self
+                .session
+                .enter_sleep(self.network_presence, self.local_capture);
+            if first {
+                let (restore_session, restore_capture) = self.session.sleep_restore_state();
+                tracing::info!(
+                    restore_session,
+                    restore_capture,
+                    "systemd-logind is preparing for sleep; releasing capture"
+                );
+            }
+            // Even when a previous wake signal was lost, a new suspend must
+            // release the grab. The first latch keeps the pre-sleep restore
+            // state; Resume/Suspend invalidate a stale latch explicitly.
+            self.session.capture_intent = CaptureIntent::Off;
+            if let Ok(mut status) = self.shared_status.lock() {
+                status.enabled = false;
+            }
+            self.release_for_stop().await;
+            return;
+        }
+
+        let Some((restore_session, restore_capture, restore_intent)) = self.session.leave_sleep()
+        else {
+            return;
+        };
+        // Query logind after wake instead of trusting the last snapshot: the
+        // session may have locked while suspended, and a stale pre-sleep
+        // "Allow" must never re-enable capture. If the query fails, stay
+        // fail-closed and let logind's normal monitor/Resume path recover.
+        #[cfg(unix)]
+        let fresh = if restore_session {
+            super::read_logind_snapshot(&self.seat).await
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let fresh = None;
+        if let Some(state) = fresh {
+            self.on_logind_state(state).await;
+        }
+        if !sleep_wake_restores(
+            restore_session,
+            self.session.logind_lockdown,
+            fresh.as_ref(),
+            self.target_uid,
+        ) {
+            tracing::info!(
+                restore_session,
+                logind_lockdown = self.session.logind_lockdown,
+                logind_state = ?self.session.last_logind,
+                fresh_logind = fresh.is_none(),
+                "sleep ended; capture remains suspended"
+            );
+            // A control Resume could have raced the wake notification. Enforce
+            // the fail-closed state instead of trusting the pre-sleep latch.
+            self.session.capture_intent = CaptureIntent::Off;
+            if let Ok(mut status) = self.shared_status.lock() {
+                status.enabled = false;
+            }
+            self.release_for_stop().await;
+            return;
+        }
+        self.session.capture_intent = restore_intent;
+        self.reset_emergency_gesture();
+        let desired = restore_capture
+            && self.focus != self.local
+            && self.session.capture_intent == CaptureIntent::On;
+        self.apply_capture(desired).await;
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.enabled = self.session.capture_intent == CaptureIntent::On;
+        }
+        tracing::info!("sleep ended; capture restored");
+    }
+
+    pub(super) async fn expire_unlock_grace(&mut self) {
+        let source = match self.session.unlock_continuity {
+            UnlockContinuity::Grace { source, .. } => Some(source),
+            _ => None,
+        };
+        if !self.session.unlock_continuity.expire_if_due(Self::now_ms()) {
+            return;
+        }
+        let lease = self.leases.inbound();
+        if let Some(lease) = lease {
+            self.leases.clear_inbound();
+            self.clear_entry_edge();
+            self.reject_input(
+                lease.source,
+                lease.epoch as u32,
+                0,
+                RejectReason::UnlockGraceExpired,
+            )
+            .await;
+        } else if let Some(source) = source {
+            self.reject_input(
+                source,
+                self.generation as u32,
+                0,
+                RejectReason::UnlockGraceExpired,
+            )
+            .await;
+        }
+        self.shortcut_filter.reset();
+        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+        self.deferred_pointer.clear();
+        self.warp_pending = false;
+        self.session.remote_unlock_source = None;
+        tracing::info!("remote unlock grace expired; local recovery required");
+    }
+}

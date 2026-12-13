@@ -12,6 +12,7 @@ pub mod input_state;
 pub mod naming;
 pub mod network;
 pub mod release;
+pub mod session;
 pub mod watchdog;
 pub mod windows_session;
 
