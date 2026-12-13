@@ -323,7 +323,7 @@ async fn control(socket: &Path, command: &Command) -> Result<Reply, String> {
 }
 
 async fn control_inner(socket: &Path, command: &Command) -> Result<Reply, String> {
-    let mut client = limina_ipc::connect(socket)
+    let mut client = crate::platform::control::connect(socket)
         .await
         .map_err(|err| i18n::format(Key::ErrorDaemonUnavailable, &[("error", &err.to_string())]))?;
     let line = serde_json::to_string(command).map_err(|err| err.to_string())?;

@@ -1,3 +1,15 @@
+pub(crate) mod control {
+    use std::io;
+    use std::path::Path;
+
+    use limina_ipc::ControlClient;
+
+    /// Connect to the daemon control socket.
+    pub(crate) async fn connect(socket: &Path) -> io::Result<ControlClient> {
+        limina_ipc::connect(socket).await
+    }
+}
+
 pub(crate) mod paths {
     use std::env;
     use std::path::{Path, PathBuf};

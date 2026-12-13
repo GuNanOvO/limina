@@ -5,10 +5,12 @@
 //! On Unix the transport uses Tokio's [`UnixListener`]/[`UnixStream`]. On
 //! Windows it uses byte-mode named pipes. The daemon control listener applies
 //! a DACL that grants interactive logon SIDs client access and LocalSystem
-//! instance-creation access; per-session helper pipes use the helper user and
-//! LocalSystem. If the security descriptor cannot be built, binding fails
+//! instance-creation access; per-session helper pipes and per-user portable
+//! daemon pipes use the current user and LocalSystem. If the security
+//! descriptor cannot be built, binding fails
 //! instead of falling back to an accessible default descriptor. Windows
-//! clients reject a daemon server that is not LocalSystem.
+//! clients of the service control pipe reject a daemon server that is not
+//! LocalSystem; clients of a per-user pipe verify the server image instead.
 //! [`UnixListener`]: tokio::net::UnixListener
 //! [`UnixStream`]: tokio::net::UnixStream
 
@@ -41,8 +43,24 @@ pub use windows::{
 #[cfg(not(any(unix, windows)))]
 compile_error!("limina-ipc control transport supports only Unix and Windows");
 
-/// Default Windows named-pipe name for the daemon control endpoint.
+/// Default Windows named-pipe name for the LocalSystem service control
+/// endpoint.
 pub const WINDOWS_PIPE_PATH: &str = r"\\.\pipe\limina-control";
+
+/// Default Windows named-pipe name for a portable, per-user daemon control
+/// endpoint. It lives next to [`WINDOWS_PIPE_PATH`] so the service and a
+/// portable node can run at the same time without fighting over one name.
+pub const WINDOWS_USER_PIPE_PATH: &str = r"\\.\pipe\limina-control-user";
+
+/// Control pipe a Windows daemon uses for service mode (`true`) or portable
+/// mode (`false`).
+pub const fn windows_control_pipe_path(service: bool) -> &'static str {
+    if service {
+        WINDOWS_PIPE_PATH
+    } else {
+        WINDOWS_USER_PIPE_PATH
+    }
+}
 
 /// Timeout used by [`BlockingControlClient::connect`] when the caller does
 /// not pick one. Individual reads and writes are bounded by the same value.
@@ -92,8 +110,9 @@ pub async fn connect(path: &Path) -> io::Result<ControlClient> {
     Ok(ControlClient::new(stream))
 }
 
-/// Connect to a per-user helper pipe and verify its server executable. Unlike
-/// the daemon control pipe the helper is intentionally not LocalSystem.
+/// Connect to a per-user pipe (a session helper or portable node) and verify
+/// its server executable. Unlike the service control pipe the server is
+/// intentionally not LocalSystem.
 #[cfg(windows)]
 pub async fn connect_user(path: &Path, expected_exe: &Path) -> io::Result<ControlClient> {
     let stream = connect_user_stream(path, expected_exe).await?;
@@ -364,6 +383,13 @@ fn validate_timeout(timeout: Duration) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_control_pipe_path_selects_service_or_user() {
+        assert_eq!(windows_control_pipe_path(true), WINDOWS_PIPE_PATH);
+        assert_eq!(windows_control_pipe_path(false), WINDOWS_USER_PIPE_PATH);
+        assert_ne!(WINDOWS_PIPE_PATH, WINDOWS_USER_PIPE_PATH);
+    }
 
     #[cfg(unix)]
     fn socket_path(temp: &tempfile::TempDir) -> PathBuf {

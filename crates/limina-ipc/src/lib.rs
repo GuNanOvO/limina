@@ -13,7 +13,8 @@ mod transport;
 pub use capabilities::{CAPABILITY_MATRIX, CapabilityRow, Platform, Support, capability_matrix};
 pub use transport::{
     BlockingControlClient, ControlClient, ControlConnection, ControlListener, ControlReadHalf,
-    ControlWriteHalf, DEFAULT_BLOCKING_TIMEOUT, PeerIdentity, WINDOWS_PIPE_PATH, bind, connect,
+    ControlWriteHalf, DEFAULT_BLOCKING_TIMEOUT, PeerIdentity, WINDOWS_PIPE_PATH,
+    WINDOWS_USER_PIPE_PATH, bind, connect, windows_control_pipe_path,
 };
 #[cfg(windows)]
 pub use transport::{
@@ -27,7 +28,9 @@ pub use transport::{connect_user, verify_authenticode};
 /// everything. On Unix a root-owned system daemon uses
 /// `/run/limina/control.sock`; a per-user development daemon falls back to
 /// `$XDG_RUNTIME_DIR/limina/control.sock`. On Windows the endpoint is the
-/// `\\.\pipe\limina-control` named pipe (see [`WINDOWS_PIPE_PATH`]).
+/// `\\.\pipe\limina-control` service named pipe (see [`WINDOWS_PIPE_PATH`]);
+/// a portable node serves `\\.\pipe\limina-control-user` instead (see
+/// [`WINDOWS_USER_PIPE_PATH`]).
 pub fn default_control_socket() -> Option<PathBuf> {
     default_control_socket_with(
         std::env::var_os("LIMINA_CONTROL_SOCKET"),

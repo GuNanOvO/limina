@@ -1,3 +1,64 @@
+#[cfg(windows)]
+pub(crate) mod control {
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use limina_ipc::ControlClient;
+
+    const NODE_EXE: &str = "limina-node.exe";
+
+    /// Connect to whichever daemon is running: the LocalSystem service first,
+    /// then a portable per-user node. The service pipe keeps its LocalSystem
+    /// server check, and the portable pipe only accepts the node image that
+    /// ships beside this agent. There is no fallback to an unverified pipe.
+    pub(crate) async fn connect(socket: &Path) -> io::Result<ControlClient> {
+        match limina_ipc::connect(socket).await {
+            Ok(client) => Ok(client),
+            Err(service_error) => match connect_portable().await {
+                Ok(client) => Ok(client),
+                Err(portable_error) => Err(io::Error::new(
+                    service_error.kind(),
+                    format!(
+                        "service pipe {}: {service_error}; portable pipe {}: {portable_error}",
+                        socket.display(),
+                        limina_ipc::WINDOWS_USER_PIPE_PATH
+                    ),
+                )),
+            },
+        }
+    }
+
+    async fn connect_portable() -> io::Result<ControlClient> {
+        let node = node_exe_beside(&std::env::current_exe()?)?;
+        limina_ipc::connect_user(Path::new(limina_ipc::WINDOWS_USER_PIPE_PATH), &node).await
+    }
+
+    fn node_exe_beside(agent_exe: &Path) -> io::Result<PathBuf> {
+        let dir = agent_exe.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "agent executable has no parent directory",
+            )
+        })?;
+        Ok(dir.join(NODE_EXE))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::node_exe_beside;
+        use std::path::Path;
+
+        #[test]
+        fn node_executable_is_resolved_beside_the_agent() {
+            let agent = Path::new("bundle").join("limina-agent.exe");
+            assert_eq!(
+                node_exe_beside(&agent).expect("agent has a parent"),
+                Path::new("bundle").join("limina-node.exe")
+            );
+        }
+    }
+}
+
 pub(crate) mod paths {
     use std::env;
     use std::path::{Path, PathBuf};

@@ -36,7 +36,7 @@ use limina_proto::{
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::cli::Args;
-use crate::control::serve_control;
+use crate::control::{ControlMode, serve_control};
 use crate::helper_bridge::{
     HelperCommand, HelperHandle, helper_loop, inbound_input_allowed, output_rect, send_helper,
     set_local_capture, workspace_geometry,
@@ -1298,16 +1298,16 @@ async fn run_inner(
     let socket = args
         .control_socket
         .clone()
-        .unwrap_or_else(|| PathBuf::from(limina_ipc::WINDOWS_PIPE_PATH));
+        .unwrap_or_else(|| PathBuf::from(limina_ipc::windows_control_pipe_path(args.service)));
     #[cfg(windows)]
-    let require_signature = args.require_signature;
+    let mode = ControlMode::new(!args.service, args.require_signature);
     #[cfg(not(windows))]
-    let require_signature = false;
+    let mode = ControlMode::new(false, false);
     tokio::spawn(serve_control(
         socket,
+        mode,
         args.control_group.clone(),
         uid,
-        require_signature,
         status.clone(),
         layout.clone(),
         layout_path.clone(),

@@ -295,12 +295,47 @@ fn authorize_connection(
     authorize_windows_peer(peer, allowlist, require_signature).map(|()| false)
 }
 
+/// Control endpoint policy. The per-user flag selects the narrow pipe DACL
+/// used by a portable Windows node; the service keeps the service-control
+/// DACL. Unix applies socket permissions after binding instead.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ControlMode {
+    pub(crate) current_user: bool,
+    pub(crate) require_signature: bool,
+}
+
+impl ControlMode {
+    pub(crate) const fn new(current_user: bool, require_signature: bool) -> Self {
+        Self {
+            current_user,
+            require_signature,
+        }
+    }
+}
+
+/// Bind the control endpoint with the DACL that matches the daemon mode.
+/// A portable Windows node must not use the service-control policy, and a
+/// service node must not narrow its pipe to the current user.
+async fn bind_control_listener(
+    socket: &Path,
+    current_user_control: bool,
+) -> io::Result<limina_ipc::ControlListener> {
+    #[cfg(windows)]
+    if current_user_control {
+        return limina_ipc::bind_current_user(socket).await;
+    }
+    #[cfg(not(windows))]
+    let _ = current_user_control;
+    bind(socket).await
+}
+
+/// Serve control requests until the task is dropped.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_control(
     socket: PathBuf,
+    mode: ControlMode,
     control_group: Option<String>,
     allowed_uid: u32,
-    require_signature: bool,
     status: Arc<Mutex<Status>>,
     layout: Arc<Mutex<Layout>>,
     layout_path: PathBuf,
@@ -317,7 +352,7 @@ pub(crate) async fn serve_control(
         }
         let _ = fs::remove_file(&socket);
     }
-    let mut listener = match bind(&socket).await {
+    let mut listener = match bind_control_listener(&socket, mode.current_user).await {
         Ok(listener) => listener,
         Err(err) => {
             tracing::error!(%err, "control endpoint bind failed");
@@ -352,7 +387,7 @@ pub(crate) async fn serve_control(
             }
         };
         let peer = connection.peer_identity().clone();
-        match authorize_connection(&peer, allowed_uid, require_signature, &allowlist) {
+        match authorize_connection(&peer, allowed_uid, mode.require_signature, &allowlist) {
             Ok(fallback) => {
                 if fallback {
                     tracing::debug!(

@@ -4,10 +4,13 @@
 //! system SID, or the security descriptor cannot be obtained, binding fails
 //! closed; there is no fallback to a default (world-accessible) descriptor.
 //! The interactive user's ACE omits `FILE_CREATE_PIPE_INSTANCE`, so only the
-//! LocalSystem daemon can create additional instances. Before using a
-//! connection, clients verify that the server process token (or, when a
-//! medium-integrity client cannot query it, the pipe object's owner) is
-//! LocalSystem, so an unprivileged first-instance squatter is rejected too.
+//! LocalSystem daemon can create additional instances. Per-user endpoints,
+//! used by session helpers and a portable node, narrow the DACL further to the
+//! current user plus SYSTEM. Before using a service connection, clients verify
+//! that the server process token (or, when a medium-integrity client cannot
+//! query it, the pipe object's owner) is LocalSystem, so an unprivileged
+//! first-instance squatter is rejected too. Per-user endpoints verify the
+//! server image instead.
 
 #![allow(unsafe_code)]
 
@@ -120,9 +123,9 @@ impl ControlListener {
     }
 }
 
-/// Bind a helper pipe that only the current interactive user and SYSTEM may
-/// connect to. The service is LocalSystem; the helper runs in the user's
-/// session, so this is the narrowest DACL that still permits service control.
+/// Bind a per-user pipe that only the current user and SYSTEM may connect to.
+/// Session helpers and the portable node run in the user's session, so this is
+/// the narrowest DACL that still permits service control.
 pub async fn bind_current_user(path: &Path) -> io::Result<ControlListener> {
     let pending = create_pipe_instance(path, true, PipeAudience::CurrentUser)?;
     Ok(ControlListener {
@@ -342,7 +345,7 @@ enum PipeAudience {
     /// Service control: any interactive user may connect, but only SYSTEM may
     /// create pipe instances.
     Interactive,
-    /// Per-session helper: only the helper's own user and SYSTEM.
+    /// Per-user endpoint: only the server's own user and SYSTEM.
     CurrentUser,
 }
 
@@ -400,9 +403,10 @@ impl PipeSecurity {
             });
         }
         let mut entries = Vec::with_capacity(2);
-        // A development daemon, or a per-session helper running as the
-        // target user, shares its token with its clients. The pipe is
-        // reachable only by that user and SYSTEM. The service is SYSTEM.
+        // A development daemon, a portable node, or a per-session helper
+        // running as the target user shares its token with its clients. The
+        // pipe is reachable only by that user and SYSTEM. The service is
+        // SYSTEM.
         entries.push(explicit_access(own_user.sid(), SERVER_ACCESS));
         // SAFETY: both SIDs are valid and alive for this call.
         if unsafe { EqualSid(own_user.sid(), system_sid_ptr) } == 0 {
@@ -1122,6 +1126,39 @@ mod tests {
             error.to_string().contains("not LocalSystem"),
             "rejection came from the server identity check, got: {error}"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn current_user_pipe_accepts_verified_server_image() {
+        let path = unique_pipe();
+        let mut listener = bind_current_user(&path).await.expect("bind");
+        let exe = std::env::current_exe().expect("current exe");
+        let server = tokio::spawn(async move {
+            listener.accept().await.expect("accept");
+        });
+        let client = connect_user_stream(&path, &exe)
+            .await
+            .expect("verified per-user server");
+        drop(client);
+        server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn current_user_pipe_rejects_unexpected_server_image() {
+        let path = unique_pipe();
+        let mut listener = bind_current_user(&path).await.expect("bind");
+        let server = tokio::spawn(async move {
+            listener.accept().await.expect("accept");
+        });
+        let wrong = std::env::current_exe()
+            .expect("current exe")
+            .with_file_name("limina-node.exe");
+        let error = connect_user_stream(&path, &wrong)
+            .await
+            .err()
+            .expect("unexpected server image must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         server.abort();
     }
 
