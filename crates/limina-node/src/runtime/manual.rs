@@ -58,6 +58,13 @@ impl Runtime {
             ));
             return;
         }
+        if self.pending_edge.is_some() {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::CaptureSuspended,
+                "edge dwell is pending",
+            ));
+            return;
+        }
         if self.leases.inbound().is_some() {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,
@@ -128,6 +135,9 @@ impl Runtime {
     }
 
     pub(super) async fn on_release_target(&mut self, reply: oneshot::Sender<Reply>) {
+        // A manual release returns local and invalidates any edge dwell timer
+        // that could otherwise claim a target afterwards.
+        self.cancel_pending_edge();
         if self.pending_lease.is_some() {
             self.cancel_pending_lease("manual release").await;
             self.refresh_runtime_status();

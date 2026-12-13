@@ -6338,6 +6338,26 @@ mod runtime_event_tests {
         assert_eq!(reply.message, "capture is suspended");
 
         allow_session(runtime);
+        let (dwell_tx, mut dwell_rx) = oneshot::channel();
+        runtime.pending_edge = Some(PendingEdge {
+            token: 9,
+            output: 0,
+            side: Side::Right,
+            along: 500,
+            reply: dwell_tx,
+        });
+        let mut reply_rx = operate(runtime, target).await;
+        let reply = reply_rx.try_recv().expect("pending edge dwell is rejected");
+        assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
+        assert_eq!(reply.message, "edge dwell is pending");
+        assert!(
+            runtime.pending_edge.is_some(),
+            "operate must not cancel the edge dwell"
+        );
+        runtime.cancel_pending_edge();
+        let cancelled = dwell_rx.try_recv().expect("cancelled dwell reply");
+        assert_eq!(cancelled.code, Some(ReplyCode::EdgeDwellCancelled));
+
         runtime
             .leases
             .accept_claim(
@@ -6488,6 +6508,30 @@ mod runtime_event_tests {
         let reply = release_target(runtime).await;
         assert!(reply.ok);
         assert_eq!(reply.message, "already local");
+
+        let (dwell_tx, mut dwell_rx) = oneshot::channel();
+        runtime.pending_edge = Some(PendingEdge {
+            token: 12,
+            output: 0,
+            side: Side::Left,
+            along: 250,
+            reply: dwell_tx,
+        });
+        let reply = release_target(runtime).await;
+        assert!(reply.ok);
+        assert_eq!(reply.message, "already local");
+        assert!(
+            runtime.pending_edge.is_none(),
+            "release cancels the edge dwell"
+        );
+        let cancelled = dwell_rx.try_recv().expect("cancelled dwell reply");
+        assert_eq!(cancelled.code, Some(ReplyCode::EdgeDwellCancelled));
+        runtime.on_edge_dwell(12).await;
+        assert!(
+            runtime.pending_lease.is_none(),
+            "a cancelled timer cannot claim"
+        );
+        assert!(runtime.leases.outbound().is_none());
 
         let operate_rx = operate(runtime, target).await;
         let epoch = runtime.pending_lease.as_ref().expect("claim pending").epoch;
