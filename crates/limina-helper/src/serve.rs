@@ -8,9 +8,59 @@
 //! platform modules behind [`RequestReader`] and [`Session`].
 
 use std::io;
+#[cfg(any(windows, test))]
+use std::sync::Arc;
+#[cfg(any(windows, test))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use limina_helper::Request;
 use limina_helper::dispatch::{self, HelperBackend, Reply};
+
+/// Exclusive occupancy of the helper's single capture backend.
+///
+/// Windows accepts helper connections on multiple pipe instances, but the
+/// input hooks and Raw Input registration are process-global. Only the
+/// connection holding this slot may start `Capture`; a loser must never reach
+/// `Capture::start` (whose failure cleanup would call `RIDEV_REMOVE` and
+/// unregister the winner's mouse).
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+pub(crate) struct ClientSlot {
+    active: AtomicBool,
+}
+
+#[cfg(any(windows, test))]
+impl ClientSlot {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Claim the slot for one authenticated client, or `None` while another
+    /// client holds it.
+    pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<ActiveClient> {
+        self.active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| ActiveClient {
+                slot: Arc::clone(self),
+            })
+    }
+}
+
+/// RAII occupancy of [`ClientSlot`]; released on every exit path, including
+/// EOF, errors, and panics.
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+pub(crate) struct ActiveClient {
+    slot: Arc<ClientSlot>,
+}
+
+#[cfg(any(windows, test))]
+impl Drop for ActiveClient {
+    fn drop(&mut self) {
+        self.slot.active.store(false, Ordering::Release);
+    }
+}
 
 /// Whether the connection keeps serving after one step.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,22 +99,29 @@ pub(crate) trait Session: HelperBackend {
         false
     }
 
-    /// Best-effort capture, monitor, and injector teardown after the peer
-    /// leaves. Write errors return before this runs, matching the historical
-    /// per-platform disconnect paths.
+    /// Best-effort capture, monitor, and injector teardown before the
+    /// connection ends. Runs after every exit path, including read and write
+    /// errors; it must never be relied on to run from `Drop`.
     async fn finish(&mut self);
 }
 
 /// Serve one accepted helper connection until the peer or the platform stops
-/// it.
+/// it. `finish` runs even when a read or write error ends the loop, so hooks
+/// are released on every disconnect path.
 pub(crate) async fn serve<R: RequestReader, S: Session>(
     reader: &mut R,
     session: &mut S,
 ) -> io::Result<()> {
     let mut line = String::new();
-    while next_step(reader, &mut line, session).await? == Step::Continue {}
+    let result = loop {
+        match next_step(reader, &mut line, session).await {
+            Ok(Step::Continue) => {}
+            Ok(Step::Stop) => break Ok(()),
+            Err(err) => break Err(err),
+        }
+    };
     session.finish().await;
-    Ok(())
+    result
 }
 
 /// Unix keeps requests ahead of device events so a pending release or warp is
@@ -122,4 +179,25 @@ async fn route<S: Session>(line: &str, session: &mut S) -> io::Result<Step> {
     } else {
         Step::Continue
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ClientSlot;
+    use std::sync::Arc;
+
+    #[test]
+    fn client_slot_is_exclusive_and_releases_on_drop() {
+        let slot = Arc::new(ClientSlot::new());
+        let first = slot.try_acquire().expect("first client acquires the slot");
+        assert!(
+            slot.try_acquire().is_none(),
+            "a second concurrent client must not start a capture"
+        );
+        drop(first);
+        assert!(
+            slot.try_acquire().is_some(),
+            "the slot must be reusable after the client leaves"
+        );
+    }
 }

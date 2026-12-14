@@ -18,8 +18,8 @@ pub use transport::{
 };
 #[cfg(windows)]
 pub use transport::{
-    active_session_id, active_sessions, bind_current_user, current_session_id, process_alive,
-    session_locked, spawn_session_helper, terminate_process,
+    HelperJob, SessionHelper, active_session_id, active_sessions, bind_current_user,
+    current_session_id, process_alive, session_locked, spawn_session_helper, terminate_process,
 };
 #[cfg(windows)]
 pub use transport::{connect_user, verify_authenticode};

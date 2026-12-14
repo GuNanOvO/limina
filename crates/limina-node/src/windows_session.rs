@@ -12,8 +12,55 @@ pub enum SessionAction {
     Stop(u32),
 }
 
-pub fn reconcile_sessions(
-    current: &BTreeMap<u32, u32>,
+/// SCM session-change reasons that matter to helper supervision.
+///
+/// Kept independent of the `windows-service` types so the policy is pure and
+/// testable on every host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionChangeKind {
+    ConsoleConnect,
+    ConsoleDisconnect,
+    RemoteConnect,
+    RemoteDisconnect,
+    Logon,
+    Logoff,
+    Lock,
+    Unlock,
+    RemoteControl,
+    Create,
+    Terminate,
+}
+
+/// What a session change asks the helper supervisor to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionChangeAction {
+    /// Locking, unlocking, and remote-control changes keep every healthy
+    /// helper attached. Restarting on them would drop held keys and local
+    /// capture for no reason.
+    Ignore,
+    /// Rescan the active sessions and start/stop helpers as membership
+    /// changes. A helper for a still-active session is never replaced.
+    Reconcile,
+}
+
+impl SessionChangeKind {
+    pub fn action(self) -> SessionChangeAction {
+        match self {
+            Self::Lock | Self::Unlock | Self::RemoteControl => SessionChangeAction::Ignore,
+            Self::Logon
+            | Self::Logoff
+            | Self::Create
+            | Self::Terminate
+            | Self::ConsoleConnect
+            | Self::ConsoleDisconnect
+            | Self::RemoteConnect
+            | Self::RemoteDisconnect => SessionChangeAction::Reconcile,
+        }
+    }
+}
+
+pub fn reconcile_sessions<V>(
+    current: &BTreeMap<u32, V>,
     active: &[u32],
     force: bool,
 ) -> Vec<SessionAction> {
@@ -82,5 +129,44 @@ mod tests {
             reconcile_sessions(&current, &[], false),
             vec![SessionAction::Stop(1)]
         );
+    }
+
+    #[test]
+    fn lock_unlock_and_remote_control_never_touch_helpers() {
+        use super::{SessionChangeAction, SessionChangeKind};
+
+        for kind in [
+            SessionChangeKind::Lock,
+            SessionChangeKind::Unlock,
+            SessionChangeKind::RemoteControl,
+        ] {
+            assert_eq!(
+                kind.action(),
+                SessionChangeAction::Ignore,
+                "{kind:?} must not restart a healthy helper"
+            );
+        }
+    }
+
+    #[test]
+    fn membership_changes_reconcile_helpers() {
+        use super::{SessionChangeAction, SessionChangeKind};
+
+        for kind in [
+            SessionChangeKind::Logon,
+            SessionChangeKind::Logoff,
+            SessionChangeKind::Create,
+            SessionChangeKind::Terminate,
+            SessionChangeKind::ConsoleConnect,
+            SessionChangeKind::ConsoleDisconnect,
+            SessionChangeKind::RemoteConnect,
+            SessionChangeKind::RemoteDisconnect,
+        ] {
+            assert_eq!(
+                kind.action(),
+                SessionChangeAction::Reconcile,
+                "{kind:?} must rescan the active sessions"
+            );
+        }
     }
 }

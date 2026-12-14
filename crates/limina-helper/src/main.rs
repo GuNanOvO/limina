@@ -5,6 +5,7 @@
 //! The connection loop lives in `serve`; `unix` and `windows` are the platform
 //! backends and own their captures, monitors, timers, and teardown.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![deny(unsafe_code)]
 
 #[cfg(unix)]

@@ -867,6 +867,7 @@ impl Runtime {
                 .as_ref()
                 .is_some_and(|shutdown| shutdown.load(Ordering::Acquire))
             {
+                self.shutdown_for_service().await;
                 return Ok(());
             }
             let wake = tokio::select! {
@@ -1277,6 +1278,22 @@ impl Runtime {
             status.enabled = true;
         }
         let _ = reply.send(Reply::ok("capture resumed", None));
+    }
+
+    /// Service stop path: release every lease so peers can recover, ask the
+    /// helper to release devices and exit, and give it a bounded moment to do
+    /// so before the service terminates leftovers. Unlike an explicit
+    /// `Shutdown` control command there is no reply to send.
+    async fn shutdown_for_service(&mut self) {
+        self.release_all_leases(RejectReason::NotTarget).await;
+        self.clear_rejection();
+        self.session.capture_intent = CaptureIntent::Off;
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.enabled = false;
+        }
+        send_helper(&self.helper, HelperCommand::Shutdown).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        self.shutdown_requested = true;
     }
 
     async fn on_shutdown(&mut self, reply: oneshot::Sender<Reply>) {

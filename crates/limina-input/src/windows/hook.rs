@@ -311,6 +311,7 @@ struct HookSetup {
     module: HINSTANCE,
     class_name: Vec<u16>,
     class_registered: bool,
+    raw_input_registered: bool,
     claimed: bool,
 }
 
@@ -329,6 +330,7 @@ impl HookSetup {
             module,
             class_name: wide("LiminaInputHook"),
             class_registered: false,
+            raw_input_registered: false,
             claimed: false,
         };
         // SAFETY: only this thread's window, hooks, and class are touched.
@@ -420,6 +422,7 @@ unsafe fn install_parts(shared: &Arc<Shared>, setup: &mut HookSetup) -> io::Resu
     if registered == 0 {
         return Err(io::Error::last_os_error());
     }
+    setup.raw_input_registered = true;
 
     // SAFETY: the hook procedures have the HOOKPROC signature and stay valid
     // for the process lifetime.
@@ -460,7 +463,7 @@ unsafe fn release(setup: &HookSetup) {
     if setup.claimed {
         SHARED.store(null_mut(), Ordering::Release);
     }
-    if !setup.hwnd.is_null() {
+    if setup.raw_input_registered {
         let remove = RAWINPUTDEVICE {
             usUsagePage: 0x01,
             usUsage: 0x02,
@@ -471,6 +474,8 @@ unsafe fn release(setup: &HookSetup) {
         unsafe {
             RegisterRawInputDevices(&remove, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32)
         };
+    }
+    if !setup.hwnd.is_null() {
         // SAFETY: the window was created by this thread.
         unsafe { DestroyWindow(setup.hwnd) };
     }

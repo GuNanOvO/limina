@@ -54,13 +54,26 @@ fn init_tracing() {
         .init();
 }
 
+#[cfg(not(windows))]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     init_tracing();
     let args = cli::Args::parse();
-    #[cfg(target_os = "windows")]
+    runtime::run(args).await
+}
+
+/// On Windows the service entry builds its own Tokio runtime inside
+/// `windows_service::run`; a portable node builds one here for `runtime::run`.
+/// Building an unused runtime before `--service` dispatch was wasted work.
+#[cfg(windows)]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    init_tracing();
+    let args = cli::Args::parse();
     if args.service {
         return windows_service::run(args).map_err(Into::into);
     }
-    runtime::run(args).await
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(runtime::run(args))
 }

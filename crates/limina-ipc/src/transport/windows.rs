@@ -14,7 +14,7 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::{OsStr, OsString, c_void};
 use std::io;
 use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -50,7 +50,13 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
     SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
 };
+use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
+};
 use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
@@ -62,11 +68,13 @@ use windows_sys::Win32::System::RemoteDesktop::{
     WTSQueryUserToken, WTSSessionInfoEx,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateProcessAsUserW, GetCurrentProcess, OpenProcess, OpenProcessToken,
-    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW, ResetEvent, STARTUPINFOW, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessAsUserW,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResetEvent,
+    STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
+use super::command_line::append_arg;
 use super::sddl::SERVICE_CONTROL_SDDL;
 use super::{BoxStream, ControlConnection, PeerIdentity};
 
@@ -784,47 +792,153 @@ pub fn session_locked(session: u32) -> Option<bool> {
     result
 }
 
+/// Kill-on-close Job Object that owns every per-session helper process.
+/// Dropping this handle (service exit, including panic unwinding) makes the
+/// kernel terminate any helper still in the job, so a crashed service cannot
+/// leave orphaned hooks holding the interactive desktop.
+pub struct HelperJob {
+    job: OwnedHandle,
+}
+
+impl HelperJob {
+    pub fn new() -> io::Result<Self> {
+        // SAFETY: an unnamed job object with default security attributes.
+        let job = unsafe { CreateJobObjectW(null(), null()) };
+        let job = OwnedHandle::new(job)?;
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `limits` is a fully initialized extended limit structure
+        // for the requested information class.
+        let configured = unsafe {
+            SetInformationJobObject(
+                job.raw(),
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if configured == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { job })
+    }
+}
+
+/// A helper process started in an interactive session.
+/// The retained process handle means liveness checks, bounded waits, and
+/// termination cannot hit a recycled PID.
+pub struct SessionHelper {
+    pid: u32,
+    process: OwnedHandle,
+}
+
+impl SessionHelper {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Whether the process is still running.
+    pub fn is_alive(&self) -> bool {
+        // SAFETY: the retained handle refers to a live process object.
+        unsafe { WaitForSingleObject(self.process.raw(), 0) == WAIT_TIMEOUT }
+    }
+
+    /// Wait up to `timeout` for the process to exit. Returns `true` when it
+    /// has exited; `false` means the bounded wait elapsed.
+    pub fn wait_for_exit(&self, timeout: Duration) -> bool {
+        let millis = timeout.as_millis().min(u128::from(u32::MAX)) as u32;
+        // SAFETY: the retained handle refers to a live process object.
+        unsafe { WaitForSingleObject(self.process.raw(), millis) == WAIT_OBJECT_0 }
+    }
+
+    /// Terminate the process. Safe to call after it already exited.
+    pub fn terminate(&self) {
+        // SAFETY: CreateProcessAsUserW grants full process access on the
+        // retained handle.
+        let _ = unsafe { TerminateProcess(self.process.raw(), 1) };
+    }
+}
+
+/// Environment block returned by `CreateEnvironmentBlock`, freed exactly
+/// once on every exit path.
+struct EnvironmentBlock(*mut c_void);
+
+impl Drop for EnvironmentBlock {
+    fn drop(&mut self) {
+        // SAFETY: the pointer came from CreateEnvironmentBlock.
+        let _ = unsafe { DestroyEnvironmentBlock(self.0) };
+    }
+}
+
 /// Start the per-session helper with the active user's token. The service
 /// runs as LocalSystem in Session 0; this is the only process that must cross
-/// into an interactive session.
+/// into an interactive session. The helper is assigned to `job` before this
+/// returns, and a failed assignment terminates it instead of leaving an
+/// unmanaged process behind.
 pub fn spawn_session_helper(
+    job: &HelperJob,
     helper: &Path,
     pipe: &Path,
     session: u32,
     require_exe: Option<&Path>,
     require_pid: Option<u32>,
     require_signature: bool,
-) -> io::Result<u32> {
+) -> io::Result<SessionHelper> {
     let mut token = null_mut();
     // SAFETY: WTSQueryUserToken returns a new primary token for the session.
     if unsafe { WTSQueryUserToken(session, &mut token) } == 0 {
         return Err(io::Error::last_os_error());
     }
     let token = OwnedHandle::new(token)?;
-    let mut command = format!(
-        "\"{}\" --pipe \"{}\" --session {session}",
-        helper.display(),
-        pipe.display()
-    );
+
+    // A service starts with the LocalSystem environment. The helper must see
+    // the target user's profile and APPDATA instead.
+    let mut environment = null_mut();
+    // SAFETY: the token is a primary user token; the returned block is
+    // released by EnvironmentBlock.
+    if unsafe { CreateEnvironmentBlock(&mut environment, token.raw(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let environment = EnvironmentBlock(environment);
+
+    let mut arguments: Vec<OsString> = vec![
+        helper.as_os_str().to_owned(),
+        OsString::from("--pipe"),
+        pipe.as_os_str().to_owned(),
+        OsString::from("--session"),
+        OsString::from(session.to_string()),
+    ];
     if let Some(exe) = require_exe {
-        command.push_str(&format!(" --require-exe \"{}\"", exe.display()));
+        arguments.push(OsString::from("--require-exe"));
+        arguments.push(exe.as_os_str().to_owned());
     }
     if let Some(pid) = require_pid {
-        command.push_str(&format!(" --require-pid {pid}"));
+        arguments.push(OsString::from("--require-pid"));
+        arguments.push(OsString::from(pid.to_string()));
     }
     if require_signature {
-        command.push_str(" --require-signature");
+        arguments.push(OsString::from("--require-signature"));
     }
+    let mut command: Vec<u16> = Vec::new();
+    for (index, argument) in arguments.iter().enumerate() {
+        if index > 0 {
+            command.push(u16::from(b' '));
+        }
+        append_arg(&mut command, &wide_units(argument.as_os_str()));
+    }
+    command.push(0);
+
     let application = wide(helper.as_os_str());
-    let mut command: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
+    let desktop = wide(OsStr::new(r"winsta0\default"));
     let startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: desktop.as_ptr() as *mut u16,
         ..STARTUPINFOW::default()
     };
     let mut process = PROCESS_INFORMATION::default();
     // SAFETY: all buffers are NUL-terminated and live for the call; the
-    // returned process/thread handles are closed below.
-    let ok = unsafe {
+    // returned process/thread handles are owned or closed below.
+    let created = unsafe {
         CreateProcessAsUserW(
             token.raw(),
             application.as_ptr(),
@@ -832,25 +946,38 @@ pub fn spawn_session_helper(
             null(),
             null(),
             0,
-            0,
-            null(),
+            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            environment.0 as *const c_void,
             null(),
             &startup,
             &mut process,
         )
     };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
+    // Capture the error before DestroyEnvironmentBlock can overwrite it.
+    let create_error = io::Error::last_os_error();
+    drop(environment);
+    if created == 0 {
+        return Err(create_error);
     }
     if !process.hThread.is_null() {
         // SAFETY: CreateProcessAsUserW returned this thread handle.
         unsafe { CloseHandle(process.hThread) };
     }
-    if !process.hProcess.is_null() {
-        // SAFETY: CreateProcessAsUserW returned this process handle.
-        unsafe { CloseHandle(process.hProcess) };
+    let pid = process.dwProcessId;
+    let process = OwnedHandle::new(process.hProcess)?;
+    // SAFETY: the job and process handles are live; assigning while the
+    // process handle is open guarantees the helper cannot escape the job.
+    if unsafe { AssignProcessToJobObject(job.job.raw(), process.raw()) } == 0 {
+        let error = io::Error::last_os_error();
+        // SAFETY: the helper was just created by this process and must not
+        // outlive a failed assignment.
+        let _ = unsafe { TerminateProcess(process.raw(), 1) };
+        return Err(io::Error::new(
+            error.kind(),
+            format!("cannot assign the session helper to the service job object: {error}"),
+        ));
     }
-    Ok(process.dwProcessId)
+    Ok(SessionHelper { pid, process })
 }
 
 pub fn process_alive(pid: u32) -> bool {
@@ -900,6 +1027,11 @@ fn process_image(pid: u32) -> Option<PathBuf> {
 
 fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// UTF-16 code units without the terminator, for command-line quoting.
+fn wide_units(value: &OsStr) -> Vec<u16> {
+    value.encode_wide().collect()
 }
 
 /// Whether a read failed because the other end closed the pipe.

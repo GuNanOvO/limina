@@ -5,6 +5,7 @@
 //! different session.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -18,7 +19,7 @@ use limina_ipc::{ControlConnection, ControlReadHalf, ControlWriteHalf, bind_curr
 use limina_proto::{InputBatch, InputEvent};
 use tokio::sync::mpsc;
 
-use crate::serve::{self, RequestReader, Session, Step};
+use crate::serve::{self, ClientSlot, RequestReader, Session, Step};
 
 /// Pointer activity frames are coalesced to this interval. A 1000 Hz mouse
 /// otherwise emits thousands of high-priority local frames per second and can
@@ -77,8 +78,9 @@ async fn accept_clients(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut listener = bind_current_user(&args.pipe).await?;
     tracing::info!(pipe = %args.pipe.display(), "Windows session helper listening");
+    let client_slot = Arc::new(ClientSlot::new());
     loop {
-        let connection = listener.accept().await?;
+        let mut connection = listener.accept().await?;
         if !authorized_client(
             connection.peer_identity(),
             args.require_exe.as_deref(),
@@ -88,7 +90,21 @@ async fn accept_clients(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             tracing::warn!(peer = ?connection.peer_identity(), "helper client rejected");
             continue;
         }
+        // The hooks and Raw Input registration are process-global. The loser
+        // must never reach `Capture::start`, whose failure cleanup would
+        // unregister the winner's mouse.
+        let Some(slot) = client_slot.try_acquire() else {
+            tracing::warn!("helper client rejected: another capture is active");
+            let _ = connection
+                .write_json_line(&WireMessage::Reply {
+                    ok: false,
+                    message: "helper busy".to_owned(),
+                })
+                .await;
+            continue;
+        };
         tokio::spawn(async move {
+            let _slot = slot;
             if let Err(err) = handle_client(connection).await {
                 tracing::debug!(%err, "helper client disconnected");
             }
@@ -97,7 +113,7 @@ async fn accept_clients(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 struct WindowsState {
-    capture: Capture,
+    capture: Option<Capture>,
     local_events: mpsc::Receiver<WindowsMonitorEvent>,
     events: mpsc::Receiver<InputEvent>,
     injector: Option<Injector>,
@@ -226,15 +242,20 @@ impl HelperBackend for WindowsState {
     }
 
     async fn grab(&mut self) -> Reply {
-        match self.capture.resume().await {
+        let Some(capture) = self.capture.as_mut() else {
+            return Reply::error("capture stopped");
+        };
+        match capture.resume().await {
             Ok(()) => Reply::ok("grabbed"),
             Err(err) => Reply::error(err.to_string()),
         }
     }
 
     async fn release(&mut self) -> Reply {
-        if let Err(err) = self.capture.pause().await {
-            return Reply::error(err.to_string());
+        if let Some(capture) = self.capture.as_mut() {
+            if let Err(err) = capture.pause().await {
+                return Reply::error(err.to_string());
+            }
         }
         match self.injector.as_mut() {
             Some(injector) => match injector.release_all() {
@@ -307,7 +328,11 @@ impl Session for WindowsState {
     async fn next_event(&mut self) -> std::io::Result<Step> {
         tokio::select! {
             _ = self.display_tick.tick() => {
-                if self.capture.take_display_change() {
+                if self
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.take_display_change())
+                {
                     self.monitors = current_monitors();
                     self.last_edge = None;
                     send_outputs(&mut self.write, &self.monitors).await?;
@@ -367,7 +392,14 @@ impl Session for WindowsState {
     }
 
     async fn finish(&mut self) {
-        self.capture.stop_and_drain().await;
+        if let Some(mut capture) = self.capture.take() {
+            // Stopping joins the hook thread; never block the helper's
+            // runtime on it.
+            let _ = tokio::task::spawn_blocking(move || capture.stop()).await;
+            // Give the local activity forwarder a chance to observe the
+            // closed channel before the process or connection teardown.
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
         if let Some(injector) = self.injector.as_mut() {
             let _ = injector.release_all();
         }
@@ -435,7 +467,7 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
     let mut edge_tick = tokio::time::interval(Duration::from_millis(100));
     edge_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut state = WindowsState {
-        capture,
+        capture: Some(capture),
         local_events,
         events,
         injector: None,
@@ -452,7 +484,13 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
     };
     send_outputs(&mut state.write, &state.monitors).await?;
     state.update_security(true).await?;
-    serve::serve(&mut read, &mut state).await
+    let result = serve::serve(&mut read, &mut state).await;
+    if state.stopping() {
+        // A portable daemon asked this helper to terminate. `serve` already
+        // ran `finish`, so the hooks and injector are released.
+        std::process::exit(0);
+    }
+    result
 }
 
 #[cfg(test)]

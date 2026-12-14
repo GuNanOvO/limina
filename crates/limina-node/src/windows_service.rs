@@ -4,26 +4,41 @@
 //! low-level input backend. Session changes are delivered by the SCM and
 //! also guarded by a periodic session scan so a missed notification cannot
 //! leave a helper attached to the wrong desktop.
+//! Every helper is assigned to one kill-on-close Job Object owned by this
+//! service, so a crashed service cannot leave orphaned hooks behind.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use windows_service::service::{
-    ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
+    ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
+    ServiceType, SessionChangeReason,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::{define_windows_service, service_dispatcher};
 
 use crate::cli::Args;
+use limina_ipc::{HelperJob, SessionHelper};
+use limina_node::windows_session::{
+    SessionAction, SessionChangeAction, SessionChangeKind, reconcile_sessions,
+};
 
 const SERVICE_NAME: &str = "LiminaNode";
 const HELPER_PIPE_PREFIX: &str = r"\\.\pipe\limina-helper-";
 const HELPER_EXE: &str = "limina-helper.exe";
+const HELPER_SCAN_INTERVAL: Duration = Duration::from_millis(500);
+const HELPER_SLEEP_STEP: Duration = Duration::from_millis(50);
+/// How long helpers get to exit on their own after the runtime sent
+/// `ReleaseAll`/`Shutdown` before termination is the fallback.
+const HELPER_EXIT_GRACE: Duration = Duration::from_secs(3);
+/// Bound for waiting on a terminated helper, and for the old process in a
+/// restart, before moving on.
+const HELPER_KILL_WAIT: Duration = Duration::from_secs(1);
 
 /// The command line is parsed by `main` before the SCM dispatcher starts.
 /// `ServiceMain` does not receive the ImagePath arguments, so retain the parsed
@@ -44,6 +59,26 @@ fn service_main(arguments: Vec<OsString>) {
     let _ = run_service(initial_args, arguments);
 }
 
+/// Session changes that only lock, unlock, or remote-control the desktop must
+/// leave a healthy helper alone; restarting it would drop held keys and local
+/// capture for no reason. Membership changes only ask for a rescan.
+fn session_change_action(reason: SessionChangeReason) -> SessionChangeAction {
+    let kind = match reason {
+        SessionChangeReason::ConsoleConnect => SessionChangeKind::ConsoleConnect,
+        SessionChangeReason::ConsoleDisconnect => SessionChangeKind::ConsoleDisconnect,
+        SessionChangeReason::RemoteConnect => SessionChangeKind::RemoteConnect,
+        SessionChangeReason::RemoteDisconnect => SessionChangeKind::RemoteDisconnect,
+        SessionChangeReason::SessionLogon => SessionChangeKind::Logon,
+        SessionChangeReason::SessionLogoff => SessionChangeKind::Logoff,
+        SessionChangeReason::SessionLock => SessionChangeKind::Lock,
+        SessionChangeReason::SessionUnlock => SessionChangeKind::Unlock,
+        SessionChangeReason::SessionRemoteControl => SessionChangeKind::RemoteControl,
+        SessionChangeReason::SessionCreate => SessionChangeKind::Create,
+        SessionChangeReason::SessionTerminate => SessionChangeKind::Terminate,
+    };
+    kind.action()
+}
+
 fn run_service(
     initial_args: Option<Args>,
     arguments: Vec<OsString>,
@@ -59,8 +94,10 @@ fn run_service(
                 handler_stop.store(true, Ordering::Release);
                 ServiceControlHandlerResult::NoError
             }
-            ServiceControl::SessionChange(_) => {
-                handler_reconcile.store(true, Ordering::Release);
+            ServiceControl::SessionChange(change) => {
+                if session_change_action(change.reason) == SessionChangeAction::Reconcile {
+                    handler_reconcile.store(true, Ordering::Release);
+                }
                 ServiceControlHandlerResult::NoError
             }
             _ => ServiceControlHandlerResult::NotImplemented,
@@ -124,6 +161,24 @@ fn run_service(
         process_id: None,
     })?;
 
+    // The SCM handler cannot touch the status handle (it is registered with
+    // the handler), and the main thread is blocked in `block_on` while the
+    // runtime drains. Report StopPending from a tiny watcher so the SCM sees
+    // Pending during lease release and helper shutdown instead of Running.
+    let stop_watch = Arc::clone(&stop);
+    let stop_status = status_handle;
+    let stop_reporter = std::thread::Builder::new()
+        .name("limina-stop-status".to_owned())
+        .spawn(move || {
+            while !stop_watch.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let _ = stop_status.set_service_status(stop_pending_status());
+        })
+        .map_err(windows_service::Error::Winapi)?;
+
+    // The service owns exactly one Tokio runtime and builds it here; `main`
+    // must not create an unused `#[tokio::main]` runtime first.
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -131,6 +186,7 @@ fn run_service(
         Ok(runtime) => runtime,
         Err(err) => {
             stop.store(true, Ordering::Release);
+            let _ = stop_reporter.join();
             let _ = supervisor.join();
             tracing::error!(%err, "Windows service runtime failed");
             return finish(&status_handle, ServiceExitCode::ServiceSpecific(1));
@@ -138,12 +194,28 @@ fn run_service(
     };
     let result = runtime.block_on(crate::runtime::run_with_shutdown(args, Arc::clone(&stop)));
     stop.store(true, Ordering::Release);
+    // The runtime released leases and sent ReleaseAll/Shutdown before it
+    // returned. The supervisor now gives helpers a bounded chance to exit
+    // before terminating leftovers.
+    let _ = stop_reporter.join();
     let _ = supervisor.join();
     if let Err(err) = result {
         tracing::error!(%err, "Windows service runtime stopped with an error");
         return finish(&status_handle, ServiceExitCode::ServiceSpecific(1));
     }
     finish(&status_handle, ServiceExitCode::Win32(0))
+}
+
+fn stop_pending_status() -> ServiceStatus {
+    ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: ServiceState::StopPending,
+        controls_accepted: ServiceControlAccept::empty(),
+        exit_code: ServiceExitCode::Win32(0),
+        checkpoint: 2,
+        wait_hint: Duration::from_secs(10),
+        process_id: None,
+    }
 }
 
 fn finish(
@@ -178,30 +250,49 @@ fn supervise_helpers(
             .unwrap_or_else(|| Path::new("."))
             .join(HELPER_EXE)
     });
+    // Dropping this job (normal stop or panic unwinding) kills every helper
+    // still assigned to it.
+    let job = match HelperJob::new() {
+        Ok(job) => job,
+        Err(err) => {
+            tracing::error!(%err, "cannot create the helper job object; per-session helpers disabled");
+            return;
+        }
+    };
     let pipe_prefix = HELPER_PIPE_PREFIX;
-    let mut helpers: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut helpers: BTreeMap<u32, SessionHelper> = BTreeMap::new();
     loop {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let requested = reconcile.swap(false, Ordering::AcqRel);
-        helpers.retain(|_, pid| limina_ipc::process_alive(*pid));
+        // A session change only requests an immediate rescan; it never forces
+        // a healthy helper to restart.
+        reconcile.store(false, Ordering::Release);
+        helpers.retain(|_, helper| helper.is_alive());
         let active = limina_ipc::active_sessions();
-        let actions =
-            limina_node::windows_session::reconcile_sessions(&helpers, &active, requested);
+        let actions = reconcile_sessions(&helpers, &active, false);
         for action in actions {
             match action {
-                limina_node::windows_session::SessionAction::Stop(session) => {
-                    if let Some(pid) = helpers.remove(&session) {
-                        limina_ipc::terminate_process(pid);
-                        tracing::info!(session, pid, "stopped per-session Windows helper");
+                SessionAction::Stop(session) => {
+                    if let Some(helper) = helpers.remove(&session) {
+                        stop_helper(session, helper);
                     }
                 }
-                limina_node::windows_session::SessionAction::Restart(session) => {
-                    if let Some(pid) = helpers.remove(&session) {
-                        limina_ipc::terminate_process(pid);
+                SessionAction::Restart(session) => {
+                    if let Some(old) = helpers.remove(&session) {
+                        // Never overlap two helpers on the same desktop: wait
+                        // for the old process to exit before starting the new.
+                        old.terminate();
+                        let exited = old.wait_for_exit(HELPER_KILL_WAIT);
+                        tracing::info!(
+                            session,
+                            pid = old.pid(),
+                            exited,
+                            "restarting per-session Windows helper"
+                        );
                     }
                     start_helper(
+                        &job,
                         &helper_exe,
                         pipe_prefix,
                         session,
@@ -210,8 +301,9 @@ fn supervise_helpers(
                         &mut helpers,
                     );
                 }
-                limina_node::windows_session::SessionAction::Start(session) => {
+                SessionAction::Start(session) => {
                     start_helper(
+                        &job,
                         &helper_exe,
                         pipe_prefix,
                         session,
@@ -222,28 +314,68 @@ fn supervise_helpers(
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(500));
+        // Sleep in short slices so a stop or session change is handled
+        // promptly instead of after the whole scan interval.
+        let mut slept = Duration::ZERO;
+        while slept < HELPER_SCAN_INTERVAL
+            && !stop.load(Ordering::Acquire)
+            && !reconcile.load(Ordering::Acquire)
+        {
+            std::thread::sleep(HELPER_SLEEP_STEP);
+            slept += HELPER_SLEEP_STEP;
+        }
     }
-    for (session, pid) in helpers {
-        limina_ipc::terminate_process(pid);
-        tracing::info!(
+    stop_helpers(&mut helpers);
+}
+
+fn stop_helper(session: u32, helper: SessionHelper) {
+    helper.terminate();
+    let exited = helper.wait_for_exit(HELPER_KILL_WAIT);
+    tracing::info!(
+        session,
+        pid = helper.pid(),
+        exited,
+        "stopped per-session Windows helper"
+    );
+}
+
+/// Stop path: the runtime already asked helpers to release devices and exit,
+/// so wait a bounded time for them before terminating leftovers.
+fn stop_helpers(helpers: &mut BTreeMap<u32, SessionHelper>) {
+    let deadline = Instant::now() + HELPER_EXIT_GRACE;
+    for (session, helper) in std::mem::take(helpers) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if helper.wait_for_exit(remaining) {
+            tracing::info!(
+                session,
+                pid = helper.pid(),
+                "per-session Windows helper exited on service stop"
+            );
+            continue;
+        }
+        helper.terminate();
+        let exited = helper.wait_for_exit(HELPER_KILL_WAIT);
+        tracing::warn!(
             session,
-            pid,
-            "stopped per-session Windows helper on service stop"
+            pid = helper.pid(),
+            exited,
+            "terminated lingering per-session Windows helper on service stop"
         );
     }
 }
 
 fn start_helper(
+    job: &HelperJob,
     helper_exe: &Path,
     pipe_prefix: &str,
     session: u32,
     node_exe: &Path,
     require_signature: bool,
-    helpers: &mut BTreeMap<u32, u32>,
+    helpers: &mut BTreeMap<u32, SessionHelper>,
 ) {
     let pipe = PathBuf::from(format!("{pipe_prefix}{session}"));
     match limina_ipc::spawn_session_helper(
+        job,
         helper_exe,
         &pipe,
         session,
@@ -251,12 +383,13 @@ fn start_helper(
         Some(std::process::id()),
         require_signature,
     ) {
-        Ok(pid) => {
-            helpers.insert(session, pid);
+        Ok(helper) => {
+            let pid = helper.pid();
+            helpers.insert(session, helper);
             tracing::info!(session, pid, "started per-session Windows helper");
         }
         Err(err) => {
-            tracing::warn!(%err, session, "could not start Windows helper");
+            tracing::error!(%err, session, "could not start Windows helper");
         }
     }
 }
