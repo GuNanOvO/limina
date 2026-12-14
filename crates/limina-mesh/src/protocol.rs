@@ -257,3 +257,415 @@ impl From<limina_config::ConfigError> for MeshError {
         Self::Config(value)
     }
 }
+
+#[cfg(test)]
+mod wire_golden_tests {
+    use super::{MemberInfo, MeshMessage};
+    use limina_proto::{
+        InputEvent, OutputAnnounce, PeerId, Side, TopologyAnnounce, TopologyEdge, TopologyNode,
+    };
+
+    fn peer(byte: u8) -> String {
+        format!("{byte:02x}").repeat(16)
+    }
+
+    fn topology() -> TopologyAnnounce {
+        TopologyAnnounce {
+            revision: 3,
+            author: PeerId([4; 16]),
+            nodes: vec![TopologyNode {
+                peer: PeerId([4; 16]),
+                name: "desk".to_owned(),
+                x: 0,
+                y: 0,
+
+                presence: Default::default(),
+            }],
+            edges: vec![TopologyEdge {
+                from: PeerId([4; 16]),
+                side: Side::Right,
+                to: PeerId([5; 16]),
+
+                from_output: 0,
+                to_output: 0,
+            }],
+            aligned: true,
+        }
+    }
+
+    fn round_trip_json(message: &MeshMessage, golden: &str) {
+        let encoded = serde_json::to_string(message).expect("encode");
+        assert_eq!(encoded, golden, "serialized mesh JSON drifted");
+        let decoded: MeshMessage = serde_json::from_str(golden).expect("decode golden mesh JSON");
+        assert_eq!(
+            &decoded, message,
+            "golden mesh JSON decoded to another value"
+        );
+    }
+
+    #[test]
+    fn hello_json_matches_golden() {
+        round_trip_json(
+            &MeshMessage::Hello {
+                version: 7,
+                peer_id: peer(1),
+                name: "desk".to_owned(),
+                network_id: "home".to_owned(),
+                udp_port: 7381,
+            },
+            concat!(
+                r#"{"cmd":"hello","version":7,"peer_id":"01010101010101010101010101010101","#,
+                r#""name":"desk","network_id":"home","udp_port":7381}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn network_member_presence_json_matches_golden() {
+        round_trip_json(
+            &MeshMessage::NetworkMemberPresence {
+                network: "home".to_owned(),
+                epoch: 3,
+                peer: peer(1),
+                away: true,
+            },
+            concat!(
+                r#"{"cmd":"network_member_presence","network":"home","epoch":3,"#,
+                r#""peer":"01010101010101010101010101010101","away":true}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn lease_claim_json_matches_golden() {
+        round_trip_json(
+            &MeshMessage::LeaseClaim {
+                target: peer(3),
+                source: peer(2),
+                epoch: 7,
+                side: Some("right".to_owned()),
+                along: 500,
+                to_output: 0,
+                global_x: 960,
+                global_y: 540,
+                aligned: false,
+            },
+            concat!(
+                r#"{"cmd":"lease_claim","target":"03030303030303030303030303030303","#,
+                r#""source":"02020202020202020202020202020202","epoch":7,"side":"right","#,
+                r#""along":500,"to_output":0,"global_x":960,"global_y":540,"aligned":false}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn lease_handoff_json_matches_golden() {
+        round_trip_json(
+            &MeshMessage::LeaseHandoff {
+                owner: peer(2),
+                from: peer(3),
+                to: peer(4),
+                epoch: 7,
+                handoff_id: 11,
+                side: Some("right".to_owned()),
+                along: 500,
+                to_output: 1,
+                global_x: 1920,
+                global_y: 540,
+                aligned: true,
+            },
+            concat!(
+                r#"{"cmd":"lease_handoff","owner":"02020202020202020202020202020202","#,
+                r#""from":"03030303030303030303030303030303","#,
+                r#""to":"04040404040404040404040404040404","epoch":7,"handoff_id":11,"side":"right","#,
+                r#""along":500,"to_output":1,"global_x":1920,"global_y":540,"aligned":true}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn lease_handoff_defaults_optional_geometry() {
+        let message: MeshMessage = serde_json::from_str(concat!(
+            r#"{"cmd":"lease_handoff","owner":"02020202020202020202020202020202","#,
+            r#""from":"03030303030303030303030303030303","#,
+            r#""to":"04040404040404040404040404040404","epoch":7,"handoff_id":11}"#,
+        ))
+        .expect("lease handoff decode");
+        assert_eq!(
+            message,
+            MeshMessage::LeaseHandoff {
+                owner: peer(2),
+                from: peer(3),
+                to: peer(4),
+                epoch: 7,
+                handoff_id: 11,
+                side: None,
+                along: 0,
+                to_output: 0,
+                global_x: 0,
+                global_y: 0,
+                aligned: false,
+            }
+        );
+    }
+
+    #[test]
+    fn lease_handoff_reject_json_matches_golden() {
+        round_trip_json(
+            &MeshMessage::LeaseHandoffReject {
+                owner: peer(2),
+                from: peer(3),
+                to: peer(4),
+                epoch: 7,
+                handoff_id: 11,
+                reason: "not-current-target".to_owned(),
+            },
+            concat!(
+                r#"{"cmd":"lease_handoff_reject","owner":"02020202020202020202020202020202","#,
+                r#""from":"03030303030303030303030303030303","#,
+                r#""to":"04040404040404040404040404040404","epoch":7,"handoff_id":11,"#,
+                r#""reason":"not-current-target"}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn input_rejected_json_matches_golden() {
+        round_trip_json(
+            &MeshMessage::InputRejected {
+                source: peer(2),
+                epoch: 2,
+                seq: 7,
+                reason: "NoLease".to_owned(),
+            },
+            concat!(
+                r#"{"cmd":"input_rejected","source":"02020202020202020202020202020202","#,
+                r#""epoch":2,"seq":7,"reason":"NoLease"}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn input_json_matches_golden() {
+        round_trip_json(
+            &MeshMessage::Input {
+                source: peer(2),
+                epoch: 2,
+                seq: 7,
+                events: vec![
+                    InputEvent {
+                        kind: 1,
+                        code: 30,
+                        value: 1,
+                    },
+                    InputEvent {
+                        kind: 0,
+                        code: 0,
+                        value: 0,
+                    },
+                ],
+            },
+            concat!(
+                r#"{"cmd":"input","source":"02020202020202020202020202020202","epoch":2,"seq":7,"#,
+                r#""events":[{"kind":1,"code":30,"value":1},{"kind":0,"code":0,"value":0}]}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn focus_json_matches_golden() {
+        round_trip_json(
+            &MeshMessage::Focus {
+                owner: peer(3),
+                generation: 4,
+                side: Some("right".to_owned()),
+                along: 500,
+                to_output: 1,
+                global_x: 1920,
+                global_y: 540,
+                aligned: true,
+                takeover: true,
+            },
+            concat!(
+                r#"{"cmd":"focus","owner":"03030303030303030303030303030303","generation":4,"#,
+                r#""side":"right","along":500,"to_output":1,"global_x":1920,"global_y":540,"#,
+                r#""aligned":true,"takeover":true}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn topology_json_matches_golden() {
+        round_trip_json(
+            &MeshMessage::Topology {
+                network: "home".to_owned(),
+                topology: topology(),
+            },
+            concat!(
+                r#"{"cmd":"topology","network":"home","topology":{"revision":3,"#,
+                r#""author":[4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4],"#,
+                r#""nodes":[{"peer":[4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4],"name":"desk","x":0,"y":0}],"#,
+                r#""edges":[{"from":[4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4],"side":"Right","#,
+                r#""to":[5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5]}],"aligned":true}}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn network_snapshot_json_matches_golden() {
+        round_trip_json(
+            &MeshMessage::NetworkSnapshot {
+                network: "home".to_owned(),
+                epoch: 9,
+                members: vec![MemberInfo {
+                    peer_id: peer(1),
+                    name: "desk".to_owned(),
+                    address: Some("192.0.2.20:7381".to_owned()),
+                    cert: Some("abcd".to_owned()),
+                    session_port: 7382,
+                }],
+                topology: None,
+            },
+            concat!(
+                r#"{"cmd":"network_snapshot","network":"home","epoch":9,"members":["#,
+                r#"{"peer_id":"01010101010101010101010101010101","name":"desk","#,
+                r#""address":"192.0.2.20:7381","cert":"abcd","session_port":7382}]}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn outputs_json_matches_golden() {
+        round_trip_json(
+            &MeshMessage::Outputs {
+                peer: peer(1),
+                revision: 3,
+                outputs: vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_milli: 1000,
+                    seat: "seat0".to_owned(),
+                }],
+            },
+            concat!(
+                r#"{"cmd":"outputs","peer":"01010101010101010101010101010101","revision":3,"#,
+                r#""outputs":[{"id":0,"x":0,"y":0,"width":1920,"height":1080,"#,
+                r#""scale_milli":1000,"seat":"seat0"}]}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn legacy_hello_defaults_network_and_udp_port() {
+        let message: MeshMessage = serde_json::from_str(concat!(
+            r#"{"cmd":"hello","version":3,"peer_id":"01010101010101010101010101010101","#,
+            r#""name":"old"}"#,
+        ))
+        .expect("legacy hello decode");
+        assert_eq!(
+            message,
+            MeshMessage::Hello {
+                version: 3,
+                peer_id: peer(1),
+                name: "old".to_owned(),
+                network_id: String::new(),
+                udp_port: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn legacy_focus_defaults_optional_fields() {
+        let message: MeshMessage = serde_json::from_str(
+            r#"{"cmd":"focus","owner":"03030303030303030303030303030303","generation":4}"#,
+        )
+        .expect("legacy focus decode");
+        assert_eq!(
+            message,
+            MeshMessage::Focus {
+                owner: peer(3),
+                generation: 4,
+                side: None,
+                along: 0,
+                to_output: 0,
+                global_x: 0,
+                global_y: 0,
+                aligned: false,
+                takeover: false,
+            }
+        );
+    }
+
+    #[test]
+    fn legacy_topology_defaults_aligned_flag() {
+        let message: MeshMessage = serde_json::from_str(concat!(
+            r#"{"cmd":"topology","network":"legacy","topology":{"revision":1,"#,
+            r#""author":[4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4],"nodes":[],"edges":[]}}"#,
+        ))
+        .expect("legacy topology decode");
+        let MeshMessage::Topology { topology, .. } = message else {
+            panic!("legacy topology decoded to another variant");
+        };
+        assert_eq!(topology.revision, 1);
+        assert!(!topology.aligned);
+    }
+
+    #[test]
+    fn legacy_snapshot_defaults_member_fields_and_topology() {
+        let message: MeshMessage = serde_json::from_str(concat!(
+            r#"{"cmd":"network_snapshot","network":"legacy","epoch":7,"members":["#,
+            r#"{"peer_id":"01010101010101010101010101010101","name":"old"}]}"#,
+        ))
+        .expect("legacy snapshot decode");
+        assert_eq!(
+            message,
+            MeshMessage::NetworkSnapshot {
+                network: "legacy".to_owned(),
+                epoch: 7,
+                members: vec![MemberInfo {
+                    peer_id: peer(1),
+                    name: "old".to_owned(),
+                    address: None,
+                    cert: None,
+                    session_port: 0,
+                }],
+                topology: None,
+            }
+        );
+    }
+
+    #[test]
+    fn legacy_outputs_default_revision_and_outputs() {
+        let message: MeshMessage =
+            serde_json::from_str(r#"{"cmd":"outputs","peer":"01010101010101010101010101010101"}"#)
+                .expect("legacy outputs decode");
+        assert_eq!(
+            message,
+            MeshMessage::Outputs {
+                peer: peer(1),
+                revision: 0,
+                outputs: Vec::new(),
+            }
+        );
+    }
+    #[test]
+    fn topology_presence_and_outputs_round_trip() {
+        let mut announce = topology();
+        announce.nodes[0].presence = limina_proto::NodePresence::Away;
+        announce.edges[0].from_output = 2;
+        announce.edges[0].to_output = 7;
+        let message = MeshMessage::Topology {
+            network: "home".to_owned(),
+            topology: announce,
+        };
+        let encoded = serde_json::to_string(&message).expect("encode");
+        assert!(encoded.contains(r#""presence":"away""#));
+        assert!(encoded.contains(r#""from_output":2"#));
+        assert!(encoded.contains(r#""to_output":7"#));
+        let decoded: MeshMessage = serde_json::from_str(&encoded).expect("decode");
+        assert_eq!(decoded, message);
+    }
+}

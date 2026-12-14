@@ -1,11 +1,42 @@
-use super::*;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-pub(super) fn select_session(
-    local: PeerId,
-    peer: PeerId,
+use limina_config::{Identity, PeerStore};
+use limina_proto::{InputBatch, PeerId};
+use limina_tls::{
+    accept, client_config, client_peer_fingerprint, client_udp_key, connect, fingerprint,
+    server_config, server_peer_fingerprint, server_udp_key,
+};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::MESH_VERSION;
+use crate::handle::{Command, MeshHandle};
+use crate::protocol::{MeshError, MeshEvent, MeshMessage};
+use crate::stream::{
+    LINE_LIMIT, coalesce_pointer_events, encode_batch, hello, hex, normalize_network,
+    parse_peer_id, read_line, reliable_message, write_line,
+};
+use crate::udp;
+
+struct Session {
+    id: u64,
     outgoing: bool,
-    existing: Option<&Session>,
-) -> bool {
+    writer: mpsc::Sender<MeshMessage>,
+    control: mpsc::UnboundedSender<MeshMessage>,
+    bulk: mpsc::Sender<MeshMessage>,
+    udp_addr: Option<std::net::SocketAddr>,
+    udp_key: Option<[u8; 32]>,
+    udp_replay: udp::ReplayWindow,
+    stop: oneshot::Sender<()>,
+}
+
+type Sessions = Arc<Mutex<HashMap<PeerId, Session>>>;
+
+fn select_session(local: PeerId, peer: PeerId, outgoing: bool, existing: Option<&Session>) -> bool {
     let prefer_outgoing = local.0 < peer.0;
     match existing {
         None => true,
@@ -14,7 +45,7 @@ pub(super) fn select_session(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn install_session(
+async fn install_session(
     local: PeerId,
     peer: PeerId,
     name: String,
@@ -88,7 +119,7 @@ pub(super) async fn install_session(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_stream<S>(
+async fn handle_stream<S>(
     stream: S,
     local: PeerId,
     local_name: &Arc<Mutex<String>>,
@@ -335,7 +366,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn dial_peer(
+async fn dial_peer(
     target: PeerId,
     network: String,
     live_network: Arc<Mutex<String>>,
