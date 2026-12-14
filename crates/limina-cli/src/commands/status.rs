@@ -1,11 +1,29 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-use limina_ipc::{Command, Status};
+use limina_ipc::{Command, Reply, Status};
 
-use crate::support::{fail, fetch_status, print_reply, send, short_id, yes_no};
+use crate::support::{
+    fail, fetch_status, send, short_id, status_detail_lines, status_summary_lines, yes_no,
+};
 
-pub(crate) fn status_command(socket: &Path, json: bool) -> ExitCode {
+fn status_summary_reply_lines(reply: &Reply) -> Result<Vec<String>, String> {
+    let status = reply
+        .status
+        .as_ref()
+        .ok_or_else(|| "daemon returned no status".to_owned())?;
+    Ok(status_summary_lines(status))
+}
+
+fn status_verbose_reply_lines(reply: &Reply) -> Vec<String> {
+    let mut lines = vec![reply.message.clone()];
+    if let Some(status) = reply.status.as_ref() {
+        lines.extend(status_detail_lines(status));
+    }
+    lines
+}
+
+pub(crate) fn status_command(socket: &Path, json: bool, verbose: bool) -> ExitCode {
     let reply = match send(socket, &Command::Status) {
         Ok(reply) => reply,
         Err(err) => return fail(err),
@@ -25,8 +43,21 @@ pub(crate) fn status_command(socket: &Path, json: bool) -> ExitCode {
             Err(err) => fail(format!("status JSON: {err}")),
         };
     }
-    print_reply(&reply);
-    ExitCode::SUCCESS
+    if verbose {
+        for line in status_verbose_reply_lines(&reply) {
+            println!("{line}");
+        }
+        return ExitCode::SUCCESS;
+    }
+    match status_summary_reply_lines(&reply) {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => fail(err),
+    }
 }
 
 fn status_json(status: &Status) -> Result<String, serde_json::Error> {
@@ -81,9 +112,182 @@ fn peer_lines(status: &Status) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::support::hex;
+    use crate::support::{hex, short_id, status_summary_lines};
     use crate::test_support::peer;
-    use limina_ipc::PeerView;
+    use limina_ipc::{LeaseView, NetworkView, PeerView};
+
+    #[test]
+    fn status_summary_uses_device_names_and_omits_raw_detail() {
+        let local_id = hex(&peer(1).0);
+        let remote_id = hex(&peer(2).0);
+        let network_id = "0123456789abcdef0123456789abcdef".to_owned();
+        let status = Status {
+            role: "node".to_owned(),
+            local_peer_id: local_id.clone(),
+            local_name: Some("Studio".to_owned()),
+            active_network: Some(network_id.clone()),
+            networks: vec![NetworkView {
+                id: network_id.clone(),
+                name: "Home".to_owned(),
+                active: true,
+                closed: false,
+                membership_epoch: 1,
+                members: Vec::new(),
+                topology: None,
+            }],
+            presence: "active".to_owned(),
+            capture: "on".to_owned(),
+            capture_effective: true,
+            peer: Some(remote_id.clone()),
+            outbound: Some(LeaseView {
+                target: remote_id.clone(),
+                source: local_id.clone(),
+                epoch: 3,
+                remaining_ms: 1_000,
+                policy: "local_priority".to_owned(),
+                state: Some("active".to_owned()),
+            }),
+            peers: vec![
+                PeerView {
+                    peer_id: remote_id.clone(),
+                    name: "Desk".to_owned(),
+                    address: Some("192.0.2.20:7381".to_owned()),
+                    connected: true,
+                },
+                PeerView {
+                    peer_id: hex(&peer(3).0),
+                    name: "Tablet".to_owned(),
+                    address: None,
+                    connected: false,
+                },
+            ],
+            ..Status::default()
+        };
+        let text = status_summary_lines(&status).join("\n");
+        for expected in [
+            "device: Studio",
+            "network: Home",
+            "presence: active",
+            "capture: on",
+            "focus: Desk",
+            "target: Desk",
+            "connected: 1",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
+        assert!(!text.contains(&local_id));
+        assert!(!text.contains(&remote_id));
+        assert!(!text.contains(&status.peers[1].peer_id));
+        assert!(!text.contains(&network_id));
+        assert!(!text.contains("role:"));
+        assert!(!text.contains("capabilities:"));
+
+        let local_focus = Status {
+            peer: None,
+            outbound: None,
+            ..status.clone()
+        };
+        let text = status_summary_lines(&local_focus).join("\n");
+        assert!(text.contains("focus: Studio"));
+        assert!(text.contains("target: Studio"));
+
+        let inactive_capture = Status {
+            capture_effective: false,
+            ..status.clone()
+        };
+        assert!(
+            status_summary_lines(&inactive_capture)
+                .join("\n")
+                .contains("capture: on (not active)")
+        );
+
+        let unknown_id = hex(&peer(9).0);
+        let unknown = Status {
+            peer: Some(unknown_id.clone()),
+            outbound: None,
+            ..status
+        };
+        let text = status_summary_lines(&unknown).join("\n");
+        assert!(text.contains(short_id(&unknown_id)));
+        assert!(!text.contains(&unknown_id));
+    }
+
+    #[test]
+    fn status_reply_modes_render_summary_verbose_and_json() {
+        let local_id = hex(&peer(1).0);
+        let remote_id = hex(&peer(2).0);
+        let status = Status {
+            role: "node".to_owned(),
+            local_peer_id: local_id.clone(),
+            local_name: Some("Studio".to_owned()),
+            active_network: Some("0123456789abcdef0123456789abcdef".to_owned()),
+            networks: vec![NetworkView {
+                id: "0123456789abcdef0123456789abcdef".to_owned(),
+                name: "Home".to_owned(),
+                active: true,
+                closed: false,
+                membership_epoch: 1,
+                members: Vec::new(),
+                topology: None,
+            }],
+            presence: "active".to_owned(),
+            capture: "on".to_owned(),
+            capture_effective: true,
+            peer: Some(remote_id.clone()),
+            peers: vec![PeerView {
+                peer_id: remote_id.clone(),
+                name: "Desk".to_owned(),
+                address: None,
+                connected: true,
+            }],
+            ..Status::default()
+        };
+        let reply = Reply::ok("status", Some(status.clone()));
+        let summary = status_summary_reply_lines(&reply)
+            .expect("summary lines")
+            .join("\n");
+        assert!(summary.contains("device: Studio"));
+        assert!(summary.contains("network: Home"));
+        assert!(summary.contains("focus: Desk"));
+        assert!(!summary.contains("role:"));
+        assert!(!summary.contains("capabilities:"));
+        assert!(!summary.contains(&local_id));
+        assert!(!summary.contains(&remote_id));
+
+        let verbose = status_verbose_reply_lines(&reply).join("\n");
+        assert!(verbose.starts_with("status\n"));
+        assert!(verbose.contains("role:        node"));
+        assert!(verbose.contains(&local_id));
+        assert!(verbose.contains(&remote_id));
+        assert!(verbose.contains("capabilities:"));
+
+        let json = status_json(&status).expect("status json");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json value");
+        assert_eq!(value["role"], "node");
+        assert!(value.get("capabilities").is_some());
+    }
+
+    #[test]
+    fn status_detail_preserves_raw_fields_ids_and_capabilities() {
+        let local_id = hex(&peer(1).0);
+        let remote_id = hex(&peer(2).0);
+        let status = Status {
+            role: "node".to_owned(),
+            local_peer_id: local_id.clone(),
+            local_name: Some("Studio".to_owned()),
+            mode: "Focus: Desk".to_owned(),
+            peer: Some(remote_id.clone()),
+            watchdog_last_action: String::new(),
+            ..Status::default()
+        };
+        let text = crate::support::status_detail_lines(&status).join("\n");
+        assert!(text.contains("role:        node"));
+        assert!(text.contains(&local_id));
+        assert!(text.contains(&remote_id));
+        assert!(text.contains("capabilities:"));
+        assert!(text.contains("last action none"));
+        assert!(!text.contains("last action \"\""));
+    }
 
     #[test]
     fn status_json_is_the_status_object() {

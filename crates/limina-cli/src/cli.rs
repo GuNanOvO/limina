@@ -13,7 +13,8 @@ use limina_proto::Side;
     about = "The threshold between machines",
     after_help = "CORE SETUP & USE
   limina setup                 Run the one-time system setup
-  limina status [--json]        Show connection and input status
+  limina status [--json|--verbose]
+                                Show connection and input status
   limina peers                  List this device and known devices
   limina pair <COMMAND>         Add or connect to another device
   limina name set <NAME>        Rename this device
@@ -66,8 +67,11 @@ pub(crate) enum CommandLine {
     /// Print connection and input status.
     Status {
         /// Print the status as pretty JSON instead of the human summary.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "verbose")]
         json: bool,
+        /// Include detailed role, field, ID, and capability information.
+        #[arg(long)]
+        verbose: bool,
     },
     /// List this device's ID and known devices.
     Peers,
@@ -592,12 +596,26 @@ mod tests {
     fn parses_status_and_peers_commands() {
         assert!(matches!(
             parse_cli(&["limina", "status"]),
-            CommandLine::Status { json: false }
+            CommandLine::Status {
+                json: false,
+                verbose: false
+            }
         ));
         assert!(matches!(
             parse_cli(&["limina", "status", "--json"]),
-            CommandLine::Status { json: true }
+            CommandLine::Status {
+                json: true,
+                verbose: false
+            }
         ));
+        assert!(matches!(
+            parse_cli(&["limina", "status", "--verbose"]),
+            CommandLine::Status {
+                json: false,
+                verbose: true
+            }
+        ));
+        assert!(Cli::try_parse_from(["limina", "status", "--json", "--verbose"]).is_err());
         assert!(matches!(
             parse_cli(&["limina", "peers"]),
             CommandLine::Peers

@@ -5,7 +5,8 @@ use limina_ipc::{Command, Status};
 
 use crate::cli::NetworkCommand;
 use crate::support::{
-    fail, fetch_status, resolve_network, resolve_network_target, send_and_print, send_reply, yes_no,
+    fail, fetch_status, resolve_network, resolve_network_target, send_and_print, send_reply,
+    short_id, yes_no,
 };
 
 pub(crate) fn network_command(socket: &Path, action: NetworkCommand) -> ExitCode {
@@ -64,21 +65,24 @@ pub(crate) fn network_command(socket: &Path, action: NetworkCommand) -> ExitCode
 
 fn network_lines(status: &Status) -> Vec<String> {
     if status.networks.is_empty() {
-        return vec!["no networks".to_owned()];
+        return vec![
+            "no networks".to_owned(),
+            "next: create one with `limina network create`, or join another device with `limina pair join <host> <code>`".to_owned(),
+        ];
     }
     let mut lines = Vec::with_capacity(status.networks.len() + 1);
     lines.push(format!(
-        "{:<34} {:<16} {:<7} {:<7} MEMBERS",
-        "ID", "NAME", "ACTIVE", "CLOSED"
+        "{:<16} {:<7} {:<7} {:<8} SHORT ID",
+        "NAME", "ACTIVE", "CLOSED", "MEMBERS"
     ));
     for network in &status.networks {
         lines.push(format!(
-            "{:<34} {:<16} {:<7} {:<7} {}",
-            network.id,
+            "{:<16} {:<7} {:<7} {:<8} {}",
             network.name,
             yes_no(network.active),
             yes_no(network.closed),
-            network.member_count()
+            network.member_count(),
+            short_id(&network.id)
         ));
     }
     lines
@@ -177,11 +181,22 @@ mod tests {
         };
         let lines = network_lines(&status);
         assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("NAME"));
         assert!(lines[0].contains("MEMBERS"));
-        assert!(lines[1].contains("home"));
+        assert!(lines[0].ends_with("SHORT ID"));
+        assert!(lines[1].starts_with("home"));
         assert!(lines[1].contains("yes"));
         assert!(lines[1].contains("no"));
-        assert!(lines[1].ends_with('1'));
+        assert!(lines[1].ends_with("01234567"));
+        assert!(!lines[1].contains("0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn network_lines_empty_result_suggests_next_steps() {
+        let lines = network_lines(&Status::default());
+        assert_eq!(lines[0], "no networks");
+        assert!(lines[1].contains("limina network create"));
+        assert!(lines[1].contains("limina pair join"));
     }
 
     #[test]

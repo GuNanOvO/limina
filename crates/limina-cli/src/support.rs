@@ -306,63 +306,186 @@ pub(crate) fn fail(message: impl std::fmt::Display) -> ExitCode {
 pub(crate) fn print_reply(reply: &Reply) {
     println!("{}", reply.message);
     if let Some(status) = &reply.status {
-        print_status(status);
+        print_status_summary(status);
     }
 }
 
-pub(crate) fn print_status(status: &Status) {
-    println!("role:        {}", status.role);
-    println!(
-        "device:      {}",
-        status.local_name.as_deref().unwrap_or("Unnamed device")
-    );
-    println!("mode:        {}", status.mode);
-    println!("presence:    {}", status.presence);
-    println!(
-        "capture:     {} (effective {})",
-        status.capture, status.capture_effective
-    );
-    println!("session:     {}", status.session);
-    println!("lock:        {}", status.lock);
-    println!("peer:        {}", status.peer.as_deref().unwrap_or("none"));
-    println!("epoch:       {}", status.epoch);
-    println!("enabled:     {}", status.enabled);
-    println!("connected:   {}", status.connected);
-    println!(
-        "remote unlock: {} (grant: {})",
-        status.remote_unlock, status.remote_lock_allowed
-    );
+fn nonempty_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!name.is_empty()).then_some(name)
+}
+
+pub(crate) fn local_device_label(status: &Status) -> String {
+    status
+        .local_name
+        .as_deref()
+        .and_then(nonempty_name)
+        .unwrap_or("Unnamed device")
+        .to_owned()
+}
+
+pub(crate) fn device_label(status: &Status, peer_id: &str) -> String {
+    let peer_id = peer_id.trim();
+    if peer_id.is_empty() {
+        return local_device_label(status);
+    }
+    if status.local_peer_id.trim().eq_ignore_ascii_case(peer_id) {
+        return local_device_label(status);
+    }
+    if let Some(peer) = status
+        .peers
+        .iter()
+        .find(|peer| peer.peer_id.trim().eq_ignore_ascii_case(peer_id))
+    {
+        if let Some(name) = nonempty_name(&peer.name) {
+            return name.to_owned();
+        }
+    }
+    if let Some(topology) = status.topology.as_ref() {
+        if let Some(node) = topology
+            .nodes
+            .iter()
+            .find(|node| hex(&node.peer.0).eq_ignore_ascii_case(peer_id))
+        {
+            if let Some(name) = nonempty_name(&node.name) {
+                return name.to_owned();
+            }
+        }
+    }
+    for network in &status.networks {
+        if let Some(member) = network
+            .members
+            .iter()
+            .find(|member| member.peer_id.trim().eq_ignore_ascii_case(peer_id))
+        {
+            if let Some(name) = nonempty_name(&member.name) {
+                return name.to_owned();
+            }
+        }
+    }
+    short_id(peer_id).to_owned()
+}
+
+pub(crate) fn active_network_label(status: &Status) -> Option<String> {
+    let active_id = status
+        .active_network
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            status
+                .networks
+                .iter()
+                .find(|network| network.active && !network.closed)
+                .map(|network| network.id.trim())
+                .filter(|id| !id.is_empty())
+        })?;
+    let name = status
+        .networks
+        .iter()
+        .find(|network| network.id.eq_ignore_ascii_case(active_id))
+        .and_then(|network| nonempty_name(&network.name))
+        .map(ToOwned::to_owned);
+    Some(name.unwrap_or_else(|| short_id(active_id).to_owned()))
+}
+
+pub(crate) fn status_summary_lines(status: &Status) -> Vec<String> {
+    let local = local_device_label(status);
+    let network = active_network_label(status).unwrap_or_else(|| "none".to_owned());
+    let presence = nonempty_name(&status.presence).unwrap_or("unknown");
+    let capture = match nonempty_name(&status.capture) {
+        Some("on") if !status.capture_effective => "on (not active)",
+        Some(value) => value,
+        None => "unknown",
+    };
+    let focus = status
+        .peer
+        .as_deref()
+        .filter(|peer| !peer.trim().is_empty())
+        .map_or_else(|| local.clone(), |peer| device_label(status, peer));
+    let target = if let Some(outbound) = status.outbound.as_ref() {
+        device_label(status, &outbound.target)
+    } else if let Some(lease) = status.lease.as_ref() {
+        let local_id = status.local_peer_id.trim();
+        if !local_id.is_empty() && lease.target.trim().eq_ignore_ascii_case(local_id) {
+            local.clone()
+        } else {
+            device_label(status, &lease.target)
+        }
+    } else {
+        local.clone()
+    };
+    let connected = status.peers.iter().filter(|peer| peer.connected).count();
+    vec![
+        format!("device: {local}"),
+        format!("network: {network}"),
+        format!("presence: {presence}"),
+        format!("capture: {capture}"),
+        format!("focus: {focus}"),
+        format!("target: {target}"),
+        format!("connected: {connected}"),
+    ]
+}
+
+pub(crate) fn print_status_summary(status: &Status) {
+    for line in status_summary_lines(status) {
+        println!("{line}");
+    }
+}
+
+pub(crate) fn status_detail_lines(status: &Status) -> Vec<String> {
+    let mut lines = vec![
+        format!("role:        {}", status.role),
+        format!("device:      {}", local_device_label(status)),
+        format!("local id:    {}", status.local_peer_id),
+        format!("mode:        {}", status.mode),
+        format!("presence:    {}", status.presence),
+        format!(
+            "capture:     {} (effective {})",
+            status.capture, status.capture_effective
+        ),
+        format!("session:     {}", status.session),
+        format!("lock:        {}", status.lock),
+        format!("peer:        {}", status.peer.as_deref().unwrap_or("none")),
+        format!("epoch:       {}", status.epoch),
+        format!("enabled:     {}", status.enabled),
+        format!("connected:   {}", status.connected),
+        format!(
+            "remote unlock: {} (grant: {})",
+            status.remote_unlock, status.remote_lock_allowed
+        ),
+    ];
     match status.outbound.as_ref() {
-        Some(lease) => println!(
+        Some(lease) => lines.push(format!(
             "outbound:    {} epoch {} ({} ms{})",
             lease.target,
             lease.epoch,
             lease.remaining_ms,
             lease_state_suffix(lease)
-        ),
-        None => println!("outbound:    none"),
+        )),
+        None => lines.push("outbound:    none".to_owned()),
     }
     match status.inbound.as_ref() {
-        Some(lease) => println!(
+        Some(lease) => lines.push(format!(
             "inbound:     {} epoch {} ({} ms{})",
             lease.source,
             lease.epoch,
             lease.remaining_ms,
             lease_state_suffix(lease)
-        ),
-        None => println!("inbound:     none"),
+        )),
+        None => lines.push("inbound:     none".to_owned()),
     }
     for lease in &status.inbounds {
-        println!(
+        lines.push(format!(
             "inbounds:    {} epoch {} ({} ms{})",
             lease.source,
             lease.epoch,
             lease.remaining_ms,
             lease_state_suffix(lease)
-        );
+        ));
     }
     if let Some(lease) = status.lease.as_ref() {
-        println!(
+        lines.push(format!(
             "lease:       {} -> {} epoch {} ({} ms, {}{})",
             lease.source,
             lease.target,
@@ -370,21 +493,21 @@ pub(crate) fn print_status(status: &Status) {
             lease.remaining_ms,
             lease.policy,
             lease_state_suffix(lease)
-        );
+        ));
     } else {
-        println!("lease:       none");
+        lines.push("lease:       none".to_owned());
     }
     if let Some(reject) = status.reject.as_ref() {
-        println!(
+        lines.push(format!(
             "last reject: {} epoch {} ({})",
             reject.peer, reject.epoch, reject.reason
-        );
+        ));
     }
-    println!(
+    lines.push(format!(
         "conflict:    mode {}, cooldown {} ms, pointer preempts {}",
         status.conflict_mode, status.conflict_cooldown_ms, status.conflict_pointer_preempts
-    );
-    println!(
+    ));
+    lines.push(format!(
         "emergency:   {} (single key {}, mode {}, tap count {}, hold {} ms, double tap {} ms, inactive allowed {})",
         emergency_shortcut_label(status),
         status.emergency_single_key,
@@ -393,18 +516,22 @@ pub(crate) fn print_status(status: &Status) {
         status.emergency_hold_ms,
         status.emergency_double_tap_ms,
         status.emergency_allow_inactive
-    );
-    println!(
-        "watchdog:    enabled {}, timeout {} ms, threshold {}, last action {:?})",
-        status.watchdog_enabled,
-        status.watchdog_timeout_ms,
-        status.watchdog_threshold,
-        status.watchdog_last_action
-    );
+    ));
+    let last_action = status.watchdog_last_action.trim();
+    let last_action = if last_action.is_empty() {
+        "none"
+    } else {
+        last_action
+    };
+    lines.push(format!(
+        "watchdog:    enabled {}, timeout {} ms, threshold {}, last action {}",
+        status.watchdog_enabled, status.watchdog_timeout_ms, status.watchdog_threshold, last_action
+    ));
     if status.arm_required {
-        println!("armed:       {}", status.armed);
+        lines.push(format!("armed:       {}", status.armed));
     }
-    crate::commands::diag::print_capabilities();
+    lines.extend(crate::commands::diag::capability_lines());
+    lines
 }
 
 pub(crate) fn emergency_shortcut_label(status: &Status) -> &str {

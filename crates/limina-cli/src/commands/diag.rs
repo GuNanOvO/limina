@@ -22,11 +22,12 @@ pub(crate) fn diag_command(socket: Option<&Path>, json: bool) -> ExitCode {
         &bridge_state,
         &node_state,
     );
+    let exit = diag_exit_code(status.as_ref());
     if json {
         match serde_json::to_string_pretty(&report) {
             Ok(text) => {
                 println!("{text}");
-                ExitCode::SUCCESS
+                exit
             }
             Err(err) => fail(format!("diagnostics JSON: {err}")),
         }
@@ -71,7 +72,15 @@ pub(crate) fn diag_command(socket: Option<&Path>, json: bool) -> ExitCode {
                 );
             }
         }
+        exit
+    }
+}
+
+fn diag_exit_code(status: Option<&Status>) -> ExitCode {
+    if status.is_some() {
         ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -133,25 +142,33 @@ pub(crate) fn capability_json() -> serde_json::Value {
     )
 }
 
-pub(crate) fn print_capabilities() {
-    println!("capabilities:");
+pub(crate) fn capability_lines() -> Vec<String> {
+    let mut lines = vec!["capabilities:".to_owned()];
     for row in capability_matrix() {
         let platform = match row.platform {
             limina_ipc::Platform::Linux => "Linux",
             limina_ipc::Platform::Windows => "Windows",
             limina_ipc::Platform::MacOs => "macOS",
         };
-        println!(
+        lines.push(format!(
             "  {platform:<8} desktop={} lock-screen={} uac/secure-desktop={} hardware-verified={}",
             capability_value(row.ordinary_desktop),
             capability_value(row.lock_screen),
             capability_value(row.uac_secure_desktop),
             row.hardware_verified
-        );
+        ));
     }
-    println!(
+    lines.push(
         "  Windows normal desktop only; UAC, secure desktop, lock-screen input, and same-user isolation are unsupported."
+            .to_owned(),
     );
+    lines
+}
+
+pub(crate) fn print_capabilities() {
+    for line in capability_lines() {
+        println!("{line}");
+    }
 }
 
 fn diag_report(
@@ -298,6 +315,17 @@ mod tests {
         assert!(!text.contains("0123456789abcdef"));
         assert!(!text.contains("01234567"));
         assert!(text.contains("redaction"));
+    }
+
+    #[test]
+    fn diagnostics_exit_non_zero_when_service_is_offline() {
+        assert_eq!(diag_exit_code(Some(&Status::default())), ExitCode::SUCCESS);
+        assert_ne!(diag_exit_code(None), ExitCode::SUCCESS);
+        let socket =
+            std::env::temp_dir().join(format!("limina-diag-offline-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let exit = diag_command(Some(&socket), true);
+        assert_ne!(exit, ExitCode::SUCCESS);
     }
 
     #[test]

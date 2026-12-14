@@ -220,25 +220,44 @@ pub(crate) fn emergency_command(socket: &Path, action: EmergencyCommand) -> Exit
     }
 }
 
+fn watchdog_behavior(status: &limina_ipc::Status) -> &'static str {
+    if status.watchdog_enabled {
+        "active"
+    } else {
+        "disabled"
+    }
+}
+
+fn watchdog_json(status: &limina_ipc::Status) -> serde_json::Value {
+    serde_json::json!({
+        "enabled": status.watchdog_enabled,
+        "timeout_ms": status.watchdog_timeout_ms,
+        "threshold": status.watchdog_threshold,
+        "last_action": status.watchdog_last_action,
+        "behavior": watchdog_behavior(status),
+    })
+}
+
+fn watchdog_lines(status: &limina_ipc::Status) -> Vec<String> {
+    vec![
+        format!("enabled:    {}", status.watchdog_enabled),
+        format!("timeout_ms: {}", status.watchdog_timeout_ms),
+        format!("threshold:  {}", status.watchdog_threshold),
+        format!("last_action: {}", status.watchdog_last_action),
+        format!("behavior:   {}", watchdog_behavior(status)),
+    ]
+}
+
 pub(crate) fn watchdog_command(socket: &Path, action: WatchdogCommand) -> ExitCode {
     match action {
         WatchdogCommand::Get { json } => match fetch_status(socket) {
             Ok(status) => {
-                let value = serde_json::json!({
-                    "enabled": status.watchdog_enabled,
-                    "timeout_ms": status.watchdog_timeout_ms,
-                    "threshold": status.watchdog_threshold,
-                    "last_action": status.watchdog_last_action,
-                    "behavior": "active",
-                });
                 if json {
-                    json_or_fail(&value)
+                    json_or_fail(&watchdog_json(&status))
                 } else {
-                    println!("enabled:    {}", status.watchdog_enabled);
-                    println!("timeout_ms: {}", status.watchdog_timeout_ms);
-                    println!("threshold:  {}", status.watchdog_threshold);
-                    println!("last_action: {}", status.watchdog_last_action);
-                    println!("behavior:   active");
+                    for line in watchdog_lines(&status) {
+                        println!("{line}");
+                    }
                     ExitCode::SUCCESS
                 }
             }
@@ -285,5 +304,28 @@ mod tests {
         assert_eq!(value["mode"], "blend");
         assert_eq!(value["cooldown_ms"], 1500);
         assert_eq!(value["pointer_preempts"], true);
+    }
+
+    #[test]
+    fn watchdog_get_reports_truthful_behavior() {
+        let mut status = limina_ipc::Status {
+            watchdog_enabled: false,
+            watchdog_timeout_ms: 2000,
+            watchdog_threshold: 6,
+            watchdog_last_action: "focus ping-pong".to_owned(),
+            ..limina_ipc::Status::default()
+        };
+        assert_eq!(watchdog_json(&status)["behavior"], "disabled");
+        let lines = watchdog_lines(&status).join("\n");
+        assert!(lines.contains("behavior:   disabled"));
+        assert!(!lines.contains("behavior:   active"));
+
+        status.watchdog_enabled = true;
+        assert_eq!(watchdog_json(&status)["behavior"], "active");
+        assert!(
+            watchdog_lines(&status)
+                .join("\n")
+                .contains("behavior:   active")
+        );
     }
 }

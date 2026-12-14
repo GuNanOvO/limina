@@ -54,7 +54,7 @@ fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCod
         Err(err) => return fail(err),
     };
     match command {
-        CommandLine::Status { json } => status::status_command(&socket, json),
+        CommandLine::Status { json, verbose } => status::status_command(&socket, json, verbose),
         CommandLine::Peers => status::peers_command(&socket),
         CommandLine::Topology { action } => topology::topology_command(&socket, action),
         CommandLine::Network { action } => network::network_command(&socket, action),

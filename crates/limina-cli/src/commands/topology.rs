@@ -8,7 +8,9 @@ use limina_proto::{
 };
 
 use crate::cli::{SideArg, TopologyCommand};
-use crate::support::{fail, fetch_status, hex, parse_peer_id, print_reply, send, send_and_print};
+use crate::support::{
+    fail, fetch_status, hex, parse_peer_id, print_reply, send, send_and_print, short_id,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LayoutHint {
@@ -65,6 +67,13 @@ pub(crate) fn topology_command(socket: &Path, action: TopologyCommand) -> ExitCo
 }
 
 fn print_topology(status: &Status) -> Result<(), String> {
+    for line in topology_lines(status)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn topology_lines(status: &Status) -> Result<Vec<String>, String> {
     let network = status
         .active_network
         .as_deref()
@@ -72,45 +81,89 @@ fn print_topology(status: &Status) -> Result<(), String> {
     let name = status
         .networks
         .iter()
-        .find(|view| view.id == network)
-        .map(|view| view.name.as_str());
+        .find(|view| view.id.eq_ignore_ascii_case(network))
+        .map(|view| view.name.trim())
+        .filter(|name| !name.is_empty());
+    let mut lines = Vec::new();
     match name {
-        Some(name) if !name.is_empty() => println!("network: {network} ({name})"),
-        _ => println!("network: {network}"),
+        Some(name) => lines.push(format!("network: {name} [{}]", short_id(network))),
+        None => lines.push(format!("network: {}", short_id(network))),
     }
     let topology = status
         .topology
         .as_ref()
         .ok_or_else(|| "active network has no topology".to_owned())?;
-    println!("revision: {}", topology.revision);
+    lines.push(format!("revision: {}", topology.revision));
+    let local = parse_peer_id(&status.local_peer_id);
     if topology.nodes.is_empty() {
-        println!("nodes: none");
+        lines.push("nodes: none".to_owned());
     } else {
-        println!("nodes:");
+        lines.push("nodes:".to_owned());
         for node in &topology.nodes {
-            println!(
-                "  {:<16} {}  ({}, {})",
-                node.name,
-                hex(&node.peer.0),
+            let is_local = local == Some(node.peer);
+            let marker = if is_local { "*" } else { " " };
+            let name = if node.name.trim().is_empty() {
+                short_peer(node.peer)
+            } else {
+                node.name.trim().to_owned()
+            };
+            let this_device = if is_local { " (this device)" } else { "" };
+            let outputs = node_outputs_summary(status, node.peer);
+            lines.push(format!(
+                "  {marker} {name} [{}] ({}, {}){this_device} outputs: {outputs}",
+                short_peer(node.peer),
                 node.x,
                 node.y
-            );
+            ));
         }
     }
     if topology.edges.is_empty() {
-        println!("edges: none");
+        lines.push("edges: none".to_owned());
     } else {
-        println!("edges:");
+        lines.push("edges:".to_owned());
         for edge in &topology.edges {
-            println!(
+            lines.push(format!(
                 "  {} {:<6} -> {}",
                 short_node_label(topology, edge.from),
                 edge.side.as_str(),
                 short_node_label(topology, edge.to)
-            );
+            ));
         }
     }
-    Ok(())
+    Ok(lines)
+}
+
+fn node_outputs_summary(status: &Status, peer: PeerId) -> String {
+    let local = parse_peer_id(&status.local_peer_id);
+    let outputs = if local == Some(peer) {
+        status
+            .layout
+            .as_ref()
+            .map(|layout| layout.outputs.as_slice())
+            .or_else(|| peer_outputs_for(status, peer))
+    } else {
+        peer_outputs_for(status, peer)
+    };
+    let Some(outputs) = outputs else {
+        return "none".to_owned();
+    };
+    if outputs.is_empty() {
+        return "none".to_owned();
+    }
+    outputs
+        .iter()
+        .map(|output| format!("{} ({}x{})", output.id, output.width, output.height))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn peer_outputs_for(status: &Status, peer: PeerId) -> Option<&[OutputAnnounce]> {
+    let peer_id = hex(&peer.0);
+    status
+        .peer_outputs
+        .iter()
+        .find(|view| view.peer_id.eq_ignore_ascii_case(&peer_id))
+        .map(|view| view.outputs.as_slice())
 }
 
 fn edit_topology(
@@ -659,6 +712,84 @@ mod tests {
             };
             assert_eq!(side, expected);
         }
+    }
+
+    #[test]
+    fn topology_lines_mark_local_device_and_list_output_resolutions() {
+        let local = peer(1);
+        let target = peer(2);
+        let mut graph = topology_graph();
+        graph.edges = vec![
+            topology_edge(local, Side::Right, target, 0, 0),
+            topology_edge(target, Side::Left, local, 0, 0),
+        ];
+        let network_id = "0123456789abcdef0123456789abcdef".to_owned();
+        let output = |id, width, height| OutputAnnounce {
+            id,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        };
+        let status = Status {
+            local_peer_id: hex(&local.0),
+            active_network: Some(network_id.clone()),
+            networks: vec![limina_ipc::NetworkView {
+                id: network_id,
+                name: "Home".to_owned(),
+                active: true,
+                closed: false,
+                membership_epoch: 1,
+                members: Vec::new(),
+                topology: None,
+            }],
+            topology: Some(graph),
+            layout: Some(LayoutAnnounce {
+                revision: 1,
+                outputs: vec![output(0, 1920, 1080), output(1, 2560, 1440)],
+                edges: Vec::new(),
+            }),
+            peer_outputs: vec![PeerOutputs {
+                peer_id: hex(&target.0),
+                revision: 1,
+                outputs: vec![output(0, 1280, 720)],
+            }],
+            ..Status::default()
+        };
+        let lines = topology_lines(&status).expect("topology lines");
+        let text = lines.join("\n");
+        assert!(text.contains("network: Home"));
+        let local_line = lines
+            .iter()
+            .find(|line| line.contains("local") && line.contains("(0, 0)"))
+            .expect("local node line");
+        assert!(local_line.contains('*'));
+        assert!(local_line.contains("(this device)"));
+        assert!(local_line.contains("0 (1920x1080)"));
+        assert!(local_line.contains("1 (2560x1440)"));
+        let desk_line = lines
+            .iter()
+            .find(|line| line.contains("desk") && line.contains("(1920, 0)"))
+            .expect("desk node line");
+        assert!(!desk_line.contains('*'));
+        assert!(desk_line.contains("0 (1280x720)"));
+        let tablet_line = lines
+            .iter()
+            .find(|line| line.contains("tablet"))
+            .expect("tablet node line");
+        assert!(tablet_line.contains("outputs: none"));
+
+        let no_network = Status {
+            active_network: None,
+            ..status
+        };
+        assert!(
+            topology_lines(&no_network)
+                .expect_err("no active network")
+                .contains("no active network")
+        );
     }
 
     #[test]

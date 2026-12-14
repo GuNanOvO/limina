@@ -1,7 +1,25 @@
 use std::path::Path;
 use std::process::ExitCode;
 
+use limina_ipc::Status;
+
 use crate::support::{fail, fetch_status, json_or_fail};
+
+fn focus_lines(status: &Status) -> Vec<String> {
+    let focus = if status.peer.is_some() {
+        "remote"
+    } else {
+        "self"
+    };
+    vec![
+        format!("focus: {focus}"),
+        format!("peer: {}", status.peer.as_deref().unwrap_or("none")),
+        format!("mode: {}", status.mode),
+        format!("epoch: {}", status.epoch),
+        format!("presence: {}", status.presence),
+        format!("session: {}", status.session),
+    ]
+}
 
 pub(crate) fn focus_status(socket: &Path, json: bool) -> ExitCode {
     let status = match fetch_status(socket) {
@@ -19,11 +37,29 @@ pub(crate) fn focus_status(socket: &Path, json: bool) -> ExitCode {
             "session": status.session,
         }));
     }
-    println!("focus:   {focus}");
-    println!("peer:    {}", status.peer.as_deref().unwrap_or("none"));
-    println!("mode:    {}", status.mode);
-    println!("epoch:   {}", status.epoch);
-    println!("presence:{}", status.presence);
-    println!("session: {}", status.session);
+    for line in focus_lines(&status) {
+        println!("{line}");
+    }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_lines_use_consistent_spacing() {
+        let status = Status {
+            mode: "Focus: self".to_owned(),
+            presence: "active".to_owned(),
+            session: "allowed".to_owned(),
+            ..Status::default()
+        };
+        let lines = focus_lines(&status);
+        assert!(lines.iter().any(|line| line == "focus: self"));
+        assert!(lines.iter().any(|line| line == "peer: none"));
+        assert!(lines.iter().any(|line| line == "presence: active"));
+        assert!(lines.iter().any(|line| line == "session: allowed"));
+        assert!(lines.iter().all(|line| !line.contains(":  ")));
+    }
 }

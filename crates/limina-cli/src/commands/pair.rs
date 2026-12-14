@@ -1,3 +1,4 @@
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -271,6 +272,18 @@ fn wait_for_pairing(socket: &Path, json: bool) -> ExitCode {
 }
 
 fn pair_start_lines(reply: &Reply) -> Result<Vec<String>, String> {
+    let local_lan = reply
+        .status
+        .as_ref()
+        .and_then(|status| status.pairing.as_ref())
+        .and_then(|info| detect_local_lan_ip(&info.address));
+    pair_start_lines_with_lan(reply, local_lan)
+}
+
+fn pair_start_lines_with_lan(
+    reply: &Reply,
+    local_lan: Option<IpAddr>,
+) -> Result<Vec<String>, String> {
     let info = reply
         .status
         .as_ref()
@@ -279,8 +292,14 @@ fn pair_start_lines(reply: &Reply) -> Result<Vec<String>, String> {
     let mut lines = vec![
         format!("code:    {}", info.code),
         format!("address: {}", pairing_address(&info.address)),
-        "single use: yes".to_owned(),
     ];
+    if let Some((local_address, join_command)) =
+        pair_join_hint(&info.address, &info.code, local_lan)
+    {
+        lines.push(format!("local address: {local_address}"));
+        lines.push(format!("join:    {join_command}"));
+    }
+    lines.push("single use: yes".to_owned());
     if let Some(network) = info.network_name.as_deref() {
         lines.push(format!("network: {network}"));
     } else if let Some(network) = info.network_id.as_deref() {
@@ -299,6 +318,139 @@ fn pair_start_lines(reply: &Reply) -> Result<Vec<String>, String> {
         lines.push(format!("source:  {source}"));
     }
     Ok(lines)
+}
+
+fn pair_join_hint(
+    address: &str,
+    code: &str,
+    local_lan: Option<IpAddr>,
+) -> Option<(String, String)> {
+    let address: SocketAddr = address.parse().ok()?;
+    let ip = if address.ip().is_unspecified() {
+        let local = local_lan?;
+        if local.is_ipv4() != address.is_ipv4() {
+            return None;
+        }
+        local
+    } else {
+        address.ip()
+    };
+    let local_address = SocketAddr::new(ip, address.port()).to_string();
+    let host = match ip {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    let host = if address.port() == 7382 {
+        host
+    } else {
+        format!("{host}:{}", address.port())
+    };
+    Some((local_address, format!("limina pair join {host} {code}")))
+}
+
+fn detect_local_lan_ip(address: &str) -> Option<IpAddr> {
+    let listener: SocketAddr = address.parse().ok()?;
+    if !listener.ip().is_unspecified() {
+        return Some(listener.ip());
+    }
+    let ipv6 = listener.is_ipv6();
+    local_interface_addresses(ipv6)
+        .into_iter()
+        .next()
+        .or_else(|| route_local_ip(ipv6))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn local_interface_addresses(ipv6: bool) -> Vec<IpAddr> {
+    let family = if ipv6 { "-6" } else { "-4" };
+    let output = match std::process::Command::new("ip")
+        .args(["-o", family, "addr", "show"])
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return Vec::new(),
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let filter = limina_discovery::InterfaceFilter::from_env();
+    if ipv6 {
+        parse_ipv6_interface_addresses(&text, &filter)
+    } else {
+        limina_discovery::parse_ip_addr_output(&text)
+            .into_iter()
+            .filter(|interface| {
+                filter.allows_any(
+                    std::iter::once(interface.name.as_str())
+                        .chain(interface.aliases.iter().map(String::as_str)),
+                )
+            })
+            .map(|interface| IpAddr::V4(interface.address))
+            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+            .collect()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn local_interface_addresses(_ipv6: bool) -> Vec<IpAddr> {
+    Vec::new()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn parse_ipv6_interface_addresses(
+    output: &str,
+    filter: &limina_discovery::InterfaceFilter,
+) -> Vec<IpAddr> {
+    let mut addresses = Vec::new();
+    for line in output.lines() {
+        let mut fields = line.split_whitespace();
+        let _index = fields.next();
+        let Some(raw_name) = fields.next() else {
+            continue;
+        };
+        let name = raw_name
+            .trim_end_matches(':')
+            .split('@')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('\\');
+        if name.is_empty() || !filter.allows_any(std::iter::once(name)) {
+            continue;
+        }
+        let fields: Vec<&str> = fields.collect();
+        let Some(inet6) = fields.iter().position(|field| *field == "inet6") else {
+            continue;
+        };
+        let Some(token) = fields.get(inet6 + 1) else {
+            continue;
+        };
+        let Some((address, _prefix)) = token.split_once('/') else {
+            continue;
+        };
+        let Ok(address) = address.parse::<std::net::Ipv6Addr>() else {
+            continue;
+        };
+        if address.is_unspecified()
+            || address.is_loopback()
+            || (address.segments()[0] & 0xffc0) == 0xfe80
+        {
+            continue;
+        }
+        addresses.push(IpAddr::V6(address));
+    }
+    addresses
+}
+
+fn route_local_ip(ipv6: bool) -> Option<IpAddr> {
+    if ipv6 {
+        let socket = UdpSocket::bind("[::]:0").ok()?;
+        socket.connect("[2001:4860:4860::8888]:53").ok()?;
+        let ip = socket.local_addr().ok()?.ip();
+        (!ip.is_unspecified() && !ip.is_loopback() && ip.is_ipv6()).then_some(ip)
+    } else {
+        let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+        socket.connect("192.0.2.1:9").ok()?;
+        let ip = socket.local_addr().ok()?.ip();
+        (!ip.is_unspecified() && !ip.is_loopback() && ip.is_ipv4()).then_some(ip)
+    }
 }
 
 fn pairing_address(address: &str) -> String {
@@ -562,6 +714,11 @@ mod tests {
         let lines = pair_start_lines(&reply).expect("pairing lines");
         assert!(lines.iter().any(|line| line.contains("12345678")));
         assert!(lines.iter().any(|line| line.contains("127.0.0.1:7382")));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("limina pair join 127.0.0.1 12345678"))
+        );
         assert!(lines.iter().any(|line| line.contains("home")));
         assert!(lines.iter().any(|line| line.contains("single use")));
         let reply = Reply::ok("pairing", Some(Status::default()));
@@ -589,5 +746,83 @@ mod tests {
                 .any(|line| line.contains("enter this host's address"))
         );
         assert!(!lines.iter().any(|line| line.contains("0.0.0.0")));
+
+        let lan = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 50));
+        let lines = pair_start_lines_with_lan(&wildcard, Some(lan)).expect("wildcard LAN lines");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "local address: 192.0.2.50:7382")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("limina pair join 192.0.2.50 12345678"))
+        );
+
+        let without_lan = pair_start_lines_with_lan(&wildcard, None).expect("no LAN lines");
+        assert!(
+            !without_lan
+                .iter()
+                .any(|line| line.contains("limina pair join"))
+        );
+
+        let nondefault_port = Reply::ok(
+            "pairing",
+            Some(Status {
+                pairing: Some(PairingInfo {
+                    code: "12345678".to_owned(),
+                    address: "192.0.2.50:9000".to_owned(),
+                    network_id: None,
+                    network_name: None,
+                    expires_at_unix_ms: None,
+                    source: None,
+                    single_use: true,
+                }),
+                ..Status::default()
+            }),
+        );
+        let lines = pair_start_lines_with_lan(&nondefault_port, None).expect("nondefault port");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("limina pair join 192.0.2.50:9000 12345678"))
+        );
+
+        let ipv6_wildcard = Reply::ok(
+            "pairing",
+            Some(Status {
+                pairing: Some(PairingInfo {
+                    code: "12345678".to_owned(),
+                    address: "[::]:7382".to_owned(),
+                    network_id: None,
+                    network_name: None,
+                    expires_at_unix_ms: None,
+                    source: None,
+                    single_use: true,
+                }),
+                ..Status::default()
+            }),
+        );
+        let mismatched = pair_start_lines_with_lan(&ipv6_wildcard, Some(lan))
+            .expect("IPv4 LAN on IPv6 wildcard");
+        assert!(
+            !mismatched
+                .iter()
+                .any(|line| line.contains("limina pair join"))
+        );
+        let ipv6 = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        let ipv6_lines =
+            pair_start_lines_with_lan(&ipv6_wildcard, Some(ipv6)).expect("IPv6 wildcard LAN");
+        assert!(
+            ipv6_lines
+                .iter()
+                .any(|line| line == "local address: [2001:db8::1]:7382")
+        );
+        assert!(
+            ipv6_lines
+                .iter()
+                .any(|line| line.contains("limina pair join [2001:db8::1] 12345678"))
+        );
     }
 }
