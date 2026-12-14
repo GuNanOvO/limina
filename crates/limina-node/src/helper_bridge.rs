@@ -1301,6 +1301,17 @@ mod helper_loop_ordering_tests {
         ));
         assert!(matches!(
             next_node_event(&mut fixture.node_events).await,
+            Event::HelperCaptureBlocked {
+                reason,
+                generation: 9
+            } if reason == "secure desktop"
+        ));
+        assert!(matches!(
+            next_node_event(&mut fixture.node_events).await,
+            Event::HelperCaptureReady { generation: 9 }
+        ));
+        assert!(matches!(
+            next_node_event(&mut fixture.node_events).await,
             Event::LocalKey { event } if event == key
         ));
         assert!(matches!(

@@ -151,4 +151,29 @@ impl Runtime {
             let _ = reply.send(Reply::ok("already local", None));
         }
     }
+    pub(super) async fn on_take_focus(&mut self, reply: oneshot::Sender<Reply>) {
+        if self.session.logind_lockdown {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::CaptureSuspended,
+                "capture blocked: the session is locked, inactive, or another user is active",
+            ));
+            return;
+        }
+        if self
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .active()
+            .is_none()
+        {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::NoActiveNetwork,
+                "no active network",
+            ));
+            return;
+        }
+        self.session.recover_unlock_from_explicit_command();
+        self.reclaim_local_focus().await;
+        let _ = reply.send(Reply::ok("focus claimed", None));
+    }
 }

@@ -182,6 +182,8 @@ pub struct SessionGate {
     pub sleep_latch: SleepLatch,
     pub unlock_continuity: UnlockContinuity,
     pub remote_unlock_source: Option<PeerId>,
+    /// Last Windows integrity-boundary generation applied.
+    pub capture_block_generation: u32,
 }
 
 impl Default for SessionGate {
@@ -197,6 +199,7 @@ impl Default for SessionGate {
             sleep_latch: SleepLatch::default(),
             unlock_continuity: UnlockContinuity::Normal,
             remote_unlock_source: None,
+            capture_block_generation: 0,
         }
     }
 }
@@ -240,6 +243,43 @@ impl SessionGate {
     /// The fail-closed reason a `capture on` command must be refused before
     /// it changes capture intent or status. `Blocked` takes precedence over a
     /// stale logind lockdown.
+    /// Enter a Windows integrity-boundary block. Newer generations win;
+    /// stale or duplicate blocked reports are ignored.
+    pub fn block_capture(&mut self, generation: u32) -> bool {
+        if generation <= self.capture_block_generation {
+            return false;
+        }
+        self.capture_block_generation = generation;
+        self.platform_session = PlatformSession::Blocked;
+        true
+    }
+
+    /// Clear a matching integrity block once the helper reports ready again.
+    /// Re-derive the platform session from the last logind snapshot; without
+    /// one, stay Unknown (fail closed).
+    pub fn ready_capture(
+        &mut self,
+        generation: u32,
+        last_logind: Option<&LogindState>,
+        target_uid: u32,
+    ) -> bool {
+        if self.platform_session != PlatformSession::Blocked
+            || generation <= self.capture_block_generation
+        {
+            return false;
+        }
+        self.capture_block_generation = generation;
+        self.platform_session = match last_logind.map(|state| logind_policy(state, target_uid)) {
+            Some(LogindPolicy::Allow) => PlatformSession::Allowed,
+            Some(LogindPolicy::Locked) => PlatformSession::Locked,
+            Some(LogindPolicy::Inactive | LogindPolicy::UserMismatch { .. }) => {
+                PlatformSession::Inactive
+            }
+            Some(LogindPolicy::Unknown) | None => PlatformSession::Unknown,
+        };
+        true
+    }
+
     pub fn capture_on_refusal(&self) -> Option<CaptureRefusal> {
         if self.platform_session == PlatformSession::Blocked {
             Some(CaptureRefusal::PlatformBlocked)
@@ -588,6 +628,7 @@ mod tests {
                             sleep_latch: SleepLatch::default(),
                             unlock_continuity,
                             remote_unlock_source: None,
+                            capture_block_generation: 0,
                         };
                         assert_eq!(
                             gate.session_enabled(presence),
@@ -715,6 +756,28 @@ mod tests {
         assert_eq!(gate.platform_session, PlatformSession::Unknown);
         gate.apply_logind_policy(LogindPolicy::UserMismatch { uid: 2000 });
         assert_eq!(gate.platform_session, PlatformSession::Inactive);
+    }
+
+    #[test]
+    fn capture_block_generation_is_monotonic_and_ready_rederives_logind() {
+        let mut gate = SessionGate::default();
+        assert!(gate.block_capture(2));
+        assert_eq!(gate.platform_session, PlatformSession::Blocked);
+        assert!(!gate.block_capture(1));
+        assert!(!gate.ready_capture(2, None, 1000));
+        assert_eq!(gate.platform_session, PlatformSession::Blocked);
+
+        let unlocked = LogindState {
+            locked: Some(false),
+            active: Some(true),
+            active_uid: Some(1000),
+        };
+        assert!(gate.ready_capture(3, Some(&unlocked), 1000));
+        assert_eq!(gate.platform_session, PlatformSession::Allowed);
+
+        assert!(gate.block_capture(4));
+        assert!(gate.ready_capture(5, None, 1000));
+        assert_eq!(gate.platform_session, PlatformSession::Unknown);
     }
 
     #[test]

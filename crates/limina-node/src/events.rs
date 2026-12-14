@@ -40,6 +40,13 @@ pub(crate) enum Event {
         side: Side,
         along: u16,
     },
+    HelperCaptureBlocked {
+        reason: String,
+        generation: u32,
+    },
+    HelperCaptureReady {
+        generation: u32,
+    },
     OutputsReported {
         revision: u64,
         outputs: Vec<OutputAnnounce>,

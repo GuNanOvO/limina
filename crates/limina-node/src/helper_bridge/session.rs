@@ -487,9 +487,15 @@ impl HelperSession {
                     })
                     .await;
             }
-            // UIPI capture state events are currently unhandled.
-            event @ (HelperEvent::CaptureBlocked { .. } | HelperEvent::CaptureReady { .. }) => {
-                tracing::debug!(?event, "helper control event has no consumer yet");
+            HelperEvent::CaptureBlocked { reason, generation } => {
+                let _ = node_events
+                    .send(Event::HelperCaptureBlocked { reason, generation })
+                    .await;
+            }
+            HelperEvent::CaptureReady { generation } => {
+                let _ = node_events
+                    .send(Event::HelperCaptureReady { generation })
+                    .await;
             }
         }
         Flow::Continue

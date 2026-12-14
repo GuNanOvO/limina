@@ -12,6 +12,7 @@ use limina_helper::dispatch::{self, HelperBackend, Reply};
 use limina_helper::session::authorized_client;
 use limina_helper::{Request, WireMessage};
 use limina_input::windows::display::{self, DisplayMonitor};
+use limina_input::windows::security;
 use limina_input::windows::{Capture, Injector, WindowsMonitorEvent};
 use limina_ipc::{ControlConnection, ControlWriteHalf, bind_current_user};
 use limina_proto::{InputBatch, InputEvent};
@@ -88,9 +89,38 @@ struct WindowsState {
     stopping: bool,
     monitors: Vec<DisplayMonitor>,
     last_edge: Option<(u16, &'static str)>,
+    blocked: bool,
+    block_generation: u32,
 }
 
 impl WindowsState {
+    async fn update_security(&mut self) -> std::io::Result<()> {
+        let reason = security::capture_block_reason();
+        match (reason, self.blocked) {
+            (Some(reason), false) => {
+                self.blocked = true;
+                self.block_generation = self.block_generation.wrapping_add(1);
+                self.write
+                    .write_json_line(&WireMessage::CaptureBlocked {
+                        reason,
+                        generation: self.block_generation,
+                    })
+                    .await?;
+            }
+            (None, true) => {
+                self.blocked = false;
+                self.block_generation = self.block_generation.wrapping_add(1);
+                self.write
+                    .write_json_line(&WireMessage::CaptureReady {
+                        generation: self.block_generation,
+                    })
+                    .await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     async fn forward_input(&mut self, event: InputEvent) -> std::io::Result<()> {
         self.write
             .write_json_line(&WireMessage::Events {
@@ -280,8 +310,11 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
         stopping: false,
         monitors: current_monitors(),
         last_edge: None,
+        blocked: false,
+        block_generation: 0,
     };
     send_outputs(&mut state.write, &state.monitors).await?;
+    state.update_security().await?;
     // WM_DISPLAYCHANGE only sets a flag in the hook thread; this poll turns
     // it into a fresh monitor enumeration without blocking the hook callback.
     let mut display_tick = tokio::time::interval_at(
@@ -289,6 +322,8 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
         Duration::from_millis(500),
     );
     display_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut security_tick = tokio::time::interval(Duration::from_millis(250));
+    security_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut line = String::new();
     loop {
         tokio::select! {
@@ -322,6 +357,9 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
                     state.last_edge = None;
                     send_outputs(&mut state.write, &state.monitors).await?;
                 }
+            }
+            _ = security_tick.tick() => {
+                state.update_security().await?;
             }
             event = state.events.recv() => {
                 if let Some(event) = event {

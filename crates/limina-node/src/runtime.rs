@@ -1876,6 +1876,12 @@ impl Runtime {
                 self.on_edge_command_inner(output, side, along, reply, true)
                     .await;
             }
+            Event::HelperCaptureBlocked { reason, generation } => {
+                session::helper_capture_blocked(self, reason, generation).await;
+            }
+            Event::HelperCaptureReady { generation } => {
+                session::helper_capture_ready(self, generation).await;
+            }
             Event::EdgeHandoffProbe {
                 output,
                 side,
@@ -3064,32 +3070,6 @@ impl Runtime {
         let _ = reply.send(Reply::ok("limina stopped", None));
         tokio::time::sleep(Duration::from_millis(250)).await;
         self.shutdown_requested = true;
-    }
-
-    async fn on_take_focus(&mut self, reply: oneshot::Sender<Reply>) {
-        if self.session.logind_lockdown {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::CaptureSuspended,
-                "capture blocked: the session is locked, inactive, or another user is active",
-            ));
-            return;
-        }
-        if self
-            .network_state
-            .lock()
-            .expect("network state mutex")
-            .active()
-            .is_none()
-        {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::NoActiveNetwork,
-                "no active network",
-            ));
-            return;
-        }
-        self.session.recover_unlock_from_explicit_command();
-        self.reclaim_local_focus().await;
-        let _ = reply.send(Reply::ok("focus claimed", None));
     }
 
     async fn on_mesh_event(&mut self, event: MeshEvent) {
@@ -4986,6 +4966,51 @@ mod runtime_event_tests {
             .on_control_event(Event::ReleaseTarget { reply })
             .await;
         reply_rx.await.expect("release reply")
+    }
+
+    #[tokio::test]
+    async fn helper_capture_block_pauses_and_ready_restores_from_logind() {
+        use limina_node::session::LogindState;
+
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.session.last_logind = Some(LogindState {
+            locked: Some(false),
+            active: Some(true),
+            active_uid: Some(0),
+        });
+        runtime.target_uid = 0;
+
+        runtime
+            .on_control_event(Event::HelperCaptureBlocked {
+                reason: "higher integrity".to_owned(),
+                generation: 1,
+            })
+            .await;
+        assert_eq!(runtime.session.platform_session, PlatformSession::Blocked);
+        assert_eq!(runtime.session.capture_intent, CaptureIntent::On);
+        assert!(!runtime.session.session_enabled(NetworkPresence::Active));
+
+        // Duplicate and stale blocked/ready generations are ignored.
+        runtime
+            .on_control_event(Event::HelperCaptureBlocked {
+                reason: "duplicate".to_owned(),
+                generation: 1,
+            })
+            .await;
+        runtime
+            .on_control_event(Event::HelperCaptureReady { generation: 1 })
+            .await;
+        assert_eq!(runtime.session.platform_session, PlatformSession::Blocked);
+
+        runtime
+            .on_control_event(Event::HelperCaptureReady { generation: 2 })
+            .await;
+        assert_eq!(runtime.session.platform_session, PlatformSession::Allowed);
+        assert!(runtime.session.session_enabled(NetworkPresence::Active));
+        assert_eq!(runtime.session.capture_intent, CaptureIntent::On);
     }
 
     #[tokio::test]

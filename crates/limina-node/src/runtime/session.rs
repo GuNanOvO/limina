@@ -274,3 +274,57 @@ impl Runtime {
         tracing::info!("remote unlock grace expired; local recovery required");
     }
 }
+
+pub(super) async fn helper_capture_blocked(runtime: &mut Runtime, reason: String, generation: u32) {
+    if !runtime.session.block_capture(generation) {
+        return;
+    }
+    tracing::warn!(
+        reason,
+        generation,
+        "helper capture blocked at an integrity boundary"
+    );
+    runtime.abort_handoff("capture blocked", false).await;
+    runtime.cancel_pending_lease("capture blocked").await;
+    runtime.pending.clear();
+    runtime.deferred_pointer.clear();
+    runtime.early_pointer.clear();
+    runtime.warp_pending = false;
+    runtime.shortcut_filter.reset();
+    send_helper(&runtime.helper, HelperCommand::ReleaseAll).await;
+    if runtime.helper.is_some() {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        send_helper(&runtime.helper, HelperCommand::ReleaseLocalAck(ack_tx)).await;
+        let _ = tokio::time::timeout(Duration::from_millis(250), ack_rx).await;
+    } else {
+        send_helper(&runtime.helper, HelperCommand::ReleaseLocal).await;
+    }
+    runtime.local_capture = false;
+    runtime.pending_input_ack = None;
+    runtime.apply_capture(false).await;
+    if let Ok(mut status) = runtime.shared_status.lock() {
+        status.enabled = false;
+        status.capture_effective = false;
+    }
+}
+
+pub(super) async fn helper_capture_ready(runtime: &mut Runtime, generation: u32) {
+    let last_logind = runtime.session.last_logind;
+    if !runtime
+        .session
+        .ready_capture(generation, last_logind.as_ref(), runtime.target_uid)
+    {
+        return;
+    }
+    tracing::info!(
+        generation,
+        "helper capture ready after an integrity boundary"
+    );
+    let desired = runtime
+        .session
+        .capture_desired(runtime.focus, runtime.local);
+    runtime.apply_capture(desired).await;
+    if let Ok(mut status) = runtime.shared_status.lock() {
+        status.enabled = runtime.session.capture_intent == CaptureIntent::On;
+    }
+}
