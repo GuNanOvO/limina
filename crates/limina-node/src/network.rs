@@ -275,21 +275,6 @@ impl NetworkState {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub fn set_edge(
-        &mut self,
-        from: PeerId,
-        side: Side,
-        to: PeerId,
-    ) -> Result<Option<TopologyAnnounce>, Box<dyn std::error::Error>> {
-        let Some(topology) = self.topology.as_mut() else {
-            return Ok(None);
-        };
-        let announce = topology.set_edge(self.local, from, side, to)?;
-        self.persist_topology()?;
-        Ok(Some(announce))
-    }
-
     /// Attach a newly admitted node from geometry alone. It is placed flush
     /// with a free side of an existing node and only edges that overlap are
     /// committed. Existing manual edges are preserved; if no free
@@ -655,7 +640,11 @@ mod tests {
         let mut state = NetworkState::load(store, local).expect("state");
         let id = state.create_active("one").expect("network");
         state.add_member(other, "two").expect("member");
-        state.set_edge(local, Side::Right, other).expect("edge");
+        let mut topology = state.topology().expect("topology").clone();
+        let announce = topology
+            .set_edge(local, local, Side::Right, other)
+            .expect("edge");
+        state.replace_topology(announce).expect("persist edge");
         drop(state);
         let store = NetworkStore::load(&path).expect("reload");
         let state = NetworkState::load(store, local).expect("state");

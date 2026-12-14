@@ -7,6 +7,6 @@
     "impl_methods:Runtime": 94,
     "function_lines:helper_loop": 138,
     "allow_too_many_arguments": 20,
-    "allow_dead_code": 6
+    "allow_dead_code": 5
   }
 }
