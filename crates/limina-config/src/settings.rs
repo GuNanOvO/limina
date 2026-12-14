@@ -31,7 +31,7 @@ pub struct LocalSettings {
     #[serde(default)]
     pub emergency_allow_inactive: bool,
     /// Watchdog configuration.
-    #[serde(default)]
+    #[serde(default = "default_watchdog_enabled")]
     pub watchdog_enabled: bool,
     #[serde(default = "default_watchdog_timeout_ms")]
     pub watchdog_timeout_ms: u64,
@@ -71,12 +71,16 @@ fn default_emergency_double_tap_ms() -> u64 {
     350
 }
 
+fn default_watchdog_enabled() -> bool {
+    true
+}
+
 fn default_watchdog_timeout_ms() -> u64 {
-    3000
+    2000
 }
 
 fn default_watchdog_threshold() -> u32 {
-    3
+    6
 }
 
 impl Default for LocalSettings {
@@ -95,7 +99,7 @@ impl Default for LocalSettings {
             emergency_hold_ms: default_emergency_hold_ms(),
             emergency_double_tap_ms: default_emergency_double_tap_ms(),
             emergency_allow_inactive: false,
-            watchdog_enabled: false,
+            watchdog_enabled: default_watchdog_enabled(),
             watchdog_timeout_ms: default_watchdog_timeout_ms(),
             watchdog_threshold: default_watchdog_threshold(),
             conflict_cooldown_ms: 1500,

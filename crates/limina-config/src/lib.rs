@@ -383,9 +383,9 @@ mod tests {
         assert_eq!(defaults.emergency_hold_ms, 1200);
         assert_eq!(defaults.emergency_double_tap_ms, 350);
         assert!(!defaults.emergency_allow_inactive);
-        assert!(!defaults.watchdog_enabled);
-        assert_eq!(defaults.watchdog_timeout_ms, 3000);
-        assert_eq!(defaults.watchdog_threshold, 3);
+        assert!(defaults.watchdog_enabled);
+        assert_eq!(defaults.watchdog_timeout_ms, 2000);
+        assert_eq!(defaults.watchdog_threshold, 6);
         assert_eq!(defaults.conflict_cooldown_ms, 1500);
         assert!(!defaults.conflict_pointer_preempts);
     }
@@ -397,6 +397,32 @@ mod tests {
         std::fs::write(&path, "remote_unlock = true\n").expect("write");
         let settings = LocalSettings::load(&path).expect("load");
         assert_eq!(settings.remote_unlock_grace_ms, 60_000);
+    }
+
+    #[test]
+    fn legacy_settings_without_watchdog_fields_enable_new_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "remote_unlock = true\n").expect("write");
+        let settings = LocalSettings::load(&path).expect("load");
+        assert!(settings.watchdog_enabled);
+        assert_eq!(settings.watchdog_timeout_ms, 2000);
+        assert_eq!(settings.watchdog_threshold, 6);
+    }
+
+    #[test]
+    fn explicit_watchdog_disable_round_trips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        let settings = LocalSettings {
+            watchdog_enabled: false,
+            ..LocalSettings::default()
+        };
+        settings.save(&path).expect("save");
+        let loaded = LocalSettings::load(&path).expect("load");
+        assert!(!loaded.watchdog_enabled);
+        assert_eq!(loaded.watchdog_timeout_ms, 2000);
+        assert_eq!(loaded.watchdog_threshold, 6);
     }
 
     #[test]
