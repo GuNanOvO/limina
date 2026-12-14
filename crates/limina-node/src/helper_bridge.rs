@@ -1251,19 +1251,21 @@ mod helper_loop_ordering_tests {
             Event::LocalActivity { key: false }
         ));
 
-        // The reserved 2.5/2.6/2.7 variants are accepted by the control arm
-        // and dropped; a trailing LocalKey proves they were consumed without
-        // surfacing node events or helper commands.
+        // Outputs is consumed into a local revision; the still-reserved
+        // 2.6/2.7 Edge/CaptureBlocked/CaptureReady frames are dropped. A
+        // trailing LocalKey proves all control frames were consumed without
+        // helper commands.
+        let outputs = vec![OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        }];
         fixture.script(WireMessage::Outputs {
-            outputs: vec![OutputAnnounce {
-                id: 0,
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-                scale_milli: 1000,
-                seat: "seat0".to_owned(),
-            }],
+            outputs: outputs.clone(),
         });
         fixture.script(WireMessage::Edge {
             output: 0,
@@ -1279,6 +1281,16 @@ mod helper_loop_ordering_tests {
         });
         fixture.script(WireMessage::CaptureReady { generation: 9 });
         fixture.script(WireMessage::LocalKey { event: key });
+        match next_node_event(&mut fixture.node_events).await {
+            Event::OutputsReported {
+                revision,
+                outputs: reported,
+            } => {
+                assert!(revision > 0);
+                assert_eq!(reported, outputs);
+            }
+            _ => panic!("unexpected outputs event"),
+        }
         assert!(matches!(
             next_node_event(&mut fixture.node_events).await,
             Event::LocalKey { event } if event == key

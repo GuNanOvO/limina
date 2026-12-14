@@ -43,8 +43,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetTimer, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_CLOSE,
-    WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_TOOLWINDOW, XBUTTON1, XBUTTON2,
+    WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_TOOLWINDOW, XBUTTON1, XBUTTON2,
 };
 
 use crate::windows_convert::{
@@ -84,6 +84,7 @@ struct Shared {
     stop: AtomicBool,
     thread_id: AtomicU32,
     hwnd: AtomicIsize,
+    display_changed: AtomicBool,
 }
 
 impl Shared {
@@ -95,6 +96,7 @@ impl Shared {
             stop: AtomicBool::new(false),
             thread_id: AtomicU32::new(0),
             hwnd: AtomicIsize::new(0),
+            display_changed: AtomicBool::new(false),
         }
     }
 }
@@ -202,6 +204,12 @@ unsafe extern "system" fn raw_window_proc(
     match message {
         WM_INPUT => {
             handle_raw_input(lparam);
+            0
+        }
+        WM_DISPLAYCHANGE => {
+            if let Some(shared) = hook_shared() {
+                shared.display_changed.store(true, Ordering::Release);
+            }
             0
         }
         WM_CLOSE => {
@@ -562,6 +570,12 @@ impl Capture {
         &mut self,
     ) -> Option<tokio::sync::mpsc::Receiver<WindowsMonitorEvent>> {
         self.local_events.take()
+    }
+
+    /// Consume a WM_DISPLAYCHANGE notification. The helper re-enumerates
+    /// monitors and republishes outputs when this returns true.
+    pub fn take_display_change(&self) -> bool {
+        self.shared.display_changed.swap(false, Ordering::AcqRel)
     }
 
     pub fn is_paused(&self) -> bool {

@@ -4,6 +4,7 @@
 //! conversion, and absolute coordinate normalization without a Windows host.
 
 use crate::windows_convert::{VirtualDesktop, absolute_normalized as normalize_absolute};
+use limina_proto::OutputAnnounce;
 
 /// One logical monitor rectangle as reported by Win32 plus its effective DPI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +31,26 @@ pub struct DisplayEdge {
 /// Sort monitors into the stable output-id order used by the Windows backend.
 pub fn sort_monitors(monitors: &mut [DisplayMonitor]) {
     monitors.sort_by(|a, b| (a.x, a.y, &a.name).cmp(&(b.x, b.y, &b.name)));
+}
+
+/// Convert sorted monitors to the wire output list. The index is the stable
+/// output id; invalid or oversized rectangles are skipped rather than sent.
+pub fn output_announces(monitors: &[DisplayMonitor]) -> Vec<OutputAnnounce> {
+    monitors
+        .iter()
+        .enumerate()
+        .filter_map(|(index, monitor)| {
+            Some(OutputAnnounce {
+                id: u16::try_from(index).ok()?,
+                x: monitor.x,
+                y: monitor.y,
+                width: u16::try_from(monitor.width).ok()?,
+                height: u16::try_from(monitor.height).ok()?,
+                scale_milli: monitor.scale_milli,
+                seat: "seat0".to_owned(),
+            })
+        })
+        .collect()
 }
 
 impl DisplayMonitor {
@@ -370,6 +391,22 @@ mod tests {
         assert!(edge_at(&monitors, 1919, 500, 1).is_none());
         assert!(edge_at(&monitors, 1920, 500, 1).is_none());
         assert!(edge_at(&monitors, 500, 500, 1).is_none());
+    }
+
+    #[test]
+    fn monitors_become_stable_output_announces() {
+        let mut monitors = vec![
+            monitor("R", 1920, 0, 1920, 1080),
+            monitor("L", -1920, 0, 1920, 1080),
+        ];
+        sort_monitors(&mut monitors);
+        let outputs = output_announces(&monitors);
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[0].id, 0);
+        assert_eq!(outputs[0].x, -1920);
+        assert_eq!(outputs[1].id, 1);
+        assert_eq!(outputs[1].x, 1920);
+        assert!(outputs.iter().all(|output| output.width == 1920));
     }
 
     #[test]

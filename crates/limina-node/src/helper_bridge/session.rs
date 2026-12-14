@@ -12,6 +12,7 @@ use limina_proto::{InputBatch, InputEvent};
 use tokio::sync::mpsc;
 
 use crate::events::Event;
+use crate::runtime::valid_outputs;
 
 use super::{
     CAPTURE_RELEASE_GRACE, HelperCommand, capture_update_applies, coalesce_pointer_events,
@@ -433,11 +434,25 @@ impl HelperSession {
                         .await;
                 }
             }
-            // Tasks 2.5 (outputs), 2.6 (edge), and 2.7 (UIPI capture state)
-            // own these events. The wire and channel contract exists, but the
-            // helper does not produce them yet.
-            event @ (HelperEvent::Outputs(_)
-            | HelperEvent::Edge { .. }
+            HelperEvent::Outputs(outputs) => {
+                if !valid_outputs(&outputs) {
+                    tracing::warn!(
+                        count = outputs.len(),
+                        "helper reported invalid output geometry; ignoring"
+                    );
+                    return Flow::Continue;
+                }
+                let revision = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+                    .unwrap_or(0);
+                let _ = node_events
+                    .send(Event::OutputsReported { revision, outputs })
+                    .await;
+            }
+            // Tasks 2.6 (edge) and 2.7 (UIPI capture state) own these events.
+            event @ (HelperEvent::Edge { .. }
             | HelperEvent::CaptureBlocked { .. }
             | HelperEvent::CaptureReady { .. }) => {
                 tracing::debug!(?event, "helper control event has no consumer yet");

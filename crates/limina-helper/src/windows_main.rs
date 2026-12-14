@@ -5,14 +5,16 @@
 //! different session.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Parser;
 use limina_helper::dispatch::{self, HelperBackend, Reply};
 use limina_helper::session::authorized_client;
 use limina_helper::{Request, WireMessage};
+use limina_input::windows::display;
 use limina_input::windows::{Capture, Injector, WindowsMonitorEvent};
 use limina_ipc::{ControlConnection, ControlWriteHalf, bind_current_user};
-use limina_proto::{InputBatch, InputEvent};
+use limina_proto::{InputBatch, InputEvent, OutputAnnounce};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Parser)]
@@ -177,6 +179,20 @@ impl HelperBackend for WindowsState {
     }
 }
 
+fn current_outputs() -> Vec<OutputAnnounce> {
+    let mut monitors = display::monitors();
+    display::sort_monitors(&mut monitors);
+    display::output_announces(&monitors)
+}
+
+async fn send_outputs(write: &mut ControlWriteHalf) -> std::io::Result<()> {
+    write
+        .write_json_line(&WireMessage::Outputs {
+            outputs: current_outputs(),
+        })
+        .await
+}
+
 async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
     let (mut read, write) = connection.into_split();
     let mut capture = Capture::start()?;
@@ -203,6 +219,14 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
         write,
         stopping: false,
     };
+    send_outputs(&mut state.write).await?;
+    // WM_DISPLAYCHANGE only sets a flag in the hook thread; this poll turns
+    // it into a fresh monitor enumeration without blocking the hook callback.
+    let mut display_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(500),
+        Duration::from_millis(500),
+    );
+    display_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut line = String::new();
     loop {
         tokio::select! {
@@ -228,6 +252,11 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
                 }
                 if state.stopping {
                     break;
+                }
+            }
+            _ = display_tick.tick() => {
+                if state.capture.take_display_change() {
+                    send_outputs(&mut state.write).await?;
                 }
             }
             event = state.events.recv() => {
