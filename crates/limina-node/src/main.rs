@@ -4,7 +4,9 @@
 //! node currently holding the logical focus. The focus node injects that input
 //! and is the only node whose cursor moves.
 
-#![forbid(unsafe_code)]
+// The only unsafe code is Windows socket hardening for the pairing listener;
+// every other target keeps the daemon unsafe-free.
+#![cfg_attr(not(target_os = "windows"), forbid(unsafe_code))]
 
 mod cli;
 mod consts;

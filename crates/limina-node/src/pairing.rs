@@ -164,7 +164,7 @@ impl PairingService {
                 .with_param("address", listen.unwrap_or(self.default_listen.as_str()));
             }
         };
-        let listener = match TcpListener::bind(address).await {
+        let listener = match bind_tcp_listener(address).await {
             Ok(listener) => listener,
             Err(err) => {
                 return Reply::coded(
@@ -585,6 +585,59 @@ impl PairingService {
     }
 }
 
+/// Bind the pairing listener. Windows reserves the port exclusively so another
+/// local process cannot hijack it with `SO_REUSEADDR`.
+async fn bind_tcp_listener(address: std::net::SocketAddr) -> std::io::Result<TcpListener> {
+    #[cfg(target_os = "windows")]
+    {
+        winsock::bind_tcp_listener(address)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        TcpListener::bind(address).await
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod winsock {
+    use std::io;
+    use std::mem::size_of;
+    use std::net::SocketAddr;
+    use std::os::windows::io::AsRawSocket;
+
+    use tokio::net::TcpListener;
+    use windows_sys::Win32::Networking::WinSock::{
+        SO_EXCLUSIVEADDRUSE, SOCKET_ERROR, SOL_SOCKET, setsockopt,
+    };
+
+    pub(super) fn bind_tcp_listener(address: SocketAddr) -> io::Result<TcpListener> {
+        let domain = if address.is_ipv4() {
+            socket2::Domain::IPV4
+        } else {
+            socket2::Domain::IPV6
+        };
+        let socket = socket2::Socket::new(domain, socket2::Type::STREAM, None)?;
+        let enabled: u32 = 1;
+        // SAFETY: `socket` owns a live WinSock handle; `enabled` is four bytes
+        // and `setsockopt` copies it synchronously.
+        let result = unsafe {
+            setsockopt(
+                socket.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&enabled as *const u32).cast(),
+                size_of::<u32>() as i32,
+            )
+        };
+        if result == SOCKET_ERROR {
+            return Err(io::Error::last_os_error());
+        }
+        socket.set_nonblocking(true)?;
+        socket.bind(&address.into())?;
+        TcpListener::from_std(socket.into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,6 +661,15 @@ mod tests {
         assert!(text.contains("Desk"));
         let fingerprint = limina_node::hex(&fingerprint(&[7; 32]));
         assert!(text.contains(&fingerprint));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn pairing_listener_binds_on_windows() {
+        let listener = bind_tcp_listener("127.0.0.1:0".parse().expect("address"))
+            .await
+            .expect("listener");
+        assert_ne!(listener.local_addr().expect("local addr").port(), 0);
     }
 }
 

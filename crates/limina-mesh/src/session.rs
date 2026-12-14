@@ -453,8 +453,8 @@ pub async fn start(
 ) -> Result<MeshHandle, MeshError> {
     let local = identity.peer_id();
     let network = Arc::new(Mutex::new(normalize_network(&active_network).to_owned()));
-    let listener = TcpListener::bind(listen).await?;
-    let udp_socket = match tokio::net::UdpSocket::bind((listen.ip(), udp_port)).await {
+    let listener = bind_tcp_listener(listen).await?;
+    let udp_socket = match bind_udp_socket(std::net::SocketAddr::new(listen.ip(), udp_port)).await {
         Ok(socket) => Some(Arc::new(socket)),
         Err(err) => {
             tracing::warn!(%err, "mesh UDP bind failed; pointer fast path disabled");
@@ -870,4 +870,127 @@ pub async fn start(
     });
 
     Ok(handle)
+}
+
+/// Bind the mesh listener. Windows reserves the port exclusively so another
+/// local process cannot hijack it with `SO_REUSEADDR`.
+async fn bind_tcp_listener(address: std::net::SocketAddr) -> std::io::Result<TcpListener> {
+    #[cfg(target_os = "windows")]
+    {
+        winsock::bind_tcp_listener(address)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        TcpListener::bind(address).await
+    }
+}
+
+/// Bind the pointer fast-path socket. Windows additionally turns off
+/// `WSAECONNRESET` reporting for ICMP port-unreachable replies.
+async fn bind_udp_socket(address: std::net::SocketAddr) -> std::io::Result<tokio::net::UdpSocket> {
+    #[cfg(target_os = "windows")]
+    {
+        winsock::bind_udp_socket(address)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        tokio::net::UdpSocket::bind(address).await
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod winsock {
+    use std::io;
+    use std::mem::size_of;
+    use std::net::SocketAddr;
+    use std::os::windows::io::AsRawSocket;
+    use std::ptr;
+
+    use tokio::net::{TcpListener, UdpSocket};
+    use windows_sys::Win32::Networking::WinSock::{
+        SIO_UDP_CONNRESET, SO_EXCLUSIVEADDRUSE, SOCKET_ERROR, SOL_SOCKET, WSAIoctl, setsockopt,
+    };
+
+    pub(super) fn bind_tcp_listener(address: SocketAddr) -> io::Result<TcpListener> {
+        let socket = socket2::Socket::new(domain(address), socket2::Type::STREAM, None)?;
+        set_exclusive_address_use(&socket)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&address.into())?;
+        TcpListener::from_std(socket.into())
+    }
+
+    pub(super) fn bind_udp_socket(address: SocketAddr) -> io::Result<UdpSocket> {
+        let socket = socket2::Socket::new(domain(address), socket2::Type::DGRAM, None)?;
+        set_exclusive_address_use(&socket)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&address.into())?;
+        let socket = UdpSocket::from_std(socket.into())?;
+        disable_udp_connreset(&socket);
+        Ok(socket)
+    }
+
+    fn domain(address: SocketAddr) -> socket2::Domain {
+        if address.is_ipv4() {
+            socket2::Domain::IPV4
+        } else {
+            socket2::Domain::IPV6
+        }
+    }
+
+    fn set_exclusive_address_use(socket: &socket2::Socket) -> io::Result<()> {
+        let enabled: u32 = 1;
+        // SAFETY: `socket` owns a live WinSock handle; `enabled` is four bytes
+        // and `setsockopt` copies it synchronously.
+        let result = unsafe {
+            setsockopt(
+                socket.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&enabled as *const u32).cast(),
+                size_of::<u32>() as i32,
+            )
+        };
+        if result == SOCKET_ERROR {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Best effort: the receive loop already continues on any socket error.
+    fn disable_udp_connreset(socket: &UdpSocket) {
+        let disabled: u32 = 0;
+        let mut returned: u32 = 0;
+        // SAFETY: `socket` owns a live WinSock handle; the ioctl reads four
+        // bytes from `disabled` and writes the unused count to `returned`.
+        let _ = unsafe {
+            WSAIoctl(
+                socket.as_raw_socket() as usize,
+                SIO_UDP_CONNRESET,
+                (&disabled as *const u32).cast(),
+                size_of::<u32>() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+                None,
+            )
+        };
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hardened_binds_return_usable_local_addresses() {
+        let tcp = bind_tcp_listener("127.0.0.1:0".parse().expect("address"))
+            .await
+            .expect("tcp listener");
+        assert_ne!(tcp.local_addr().expect("local addr").port(), 0);
+        let udp = bind_udp_socket("127.0.0.1:0".parse().expect("address"))
+            .await
+            .expect("udp socket");
+        assert_ne!(udp.local_addr().expect("local addr").port(), 0);
+    }
 }

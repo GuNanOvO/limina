@@ -4,7 +4,7 @@
 //! the lower peer id wins, so both ends keep the same socket. The transport
 //! only carries JSON messages; input/focus policy lives in liminad.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(target_os = "windows"), forbid(unsafe_code))]
 
 mod handle;
 mod protocol;

@@ -1788,7 +1788,9 @@ dependencies = [
  "limina-proto",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1849,8 +1851,10 @@ dependencies = [
  "limina-tls",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1872,11 +1876,13 @@ dependencies = [
  "limina-tls",
  "sd-notify",
  "serde_json",
+ "socket2",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "windows-service",
+ "windows-sys 0.61.2",
  "zbus",
 ]
 

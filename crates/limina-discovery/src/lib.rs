@@ -2,9 +2,10 @@
 //! Discovery only lists candidates. It never grants trust or focus; pairing
 //! still requires the one-time code and pinned Ed25519 proof.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(target_os = "windows"), forbid(unsafe_code))]
 
 use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(not(target_os = "windows"))]
 use std::process::Command;
 use std::time::Duration;
 
@@ -127,24 +128,41 @@ impl InterfaceFilter {
 
     /// Whether broadcast discovery should use `interface`.
     pub fn allows(&self, interface: &str) -> bool {
-        let name = interface.trim().to_ascii_lowercase();
-        if self
-            .exclude
-            .iter()
-            .any(|pattern| pattern_matches(pattern, &name))
-        {
+        self.allows_any([interface])
+    }
+
+    /// Whether broadcast discovery should use an interface known by several
+    /// names. Windows adapters expose a friendly name, a GUID, and a
+    /// description; an alias can satisfy an include while a default-excluded
+    /// name (for example `vEthernet (WSL)`) still keeps the adapter out.
+    pub fn allows_any<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> bool {
+        let names: Vec<String> = names
+            .into_iter()
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect();
+        if names.is_empty() {
             return false;
         }
-        if name == "lo" {
-            return self
-                .include
+        if names.iter().any(|name| {
+            self.exclude
                 .iter()
-                .any(|pattern| !is_match_all(pattern) && pattern_matches(pattern, &name));
+                .any(|pattern| pattern_matches(pattern, name))
+        }) {
+            return false;
         }
-        self.include
-            .iter()
-            .any(|pattern| pattern_matches(pattern, &name))
-            || !is_default_excluded(&name)
+        if names.iter().any(|name| name == "lo") {
+            return names.iter().any(|name| {
+                self.include
+                    .iter()
+                    .any(|pattern| !is_match_all(pattern) && pattern_matches(pattern, name))
+            });
+        }
+        names.iter().any(|name| {
+            self.include
+                .iter()
+                .any(|pattern| pattern_matches(pattern, name))
+        }) || names.iter().all(|name| !is_default_excluded(name))
     }
 }
 
@@ -189,9 +207,18 @@ fn is_default_excluded(name: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterfaceAddress {
     pub name: String,
+    /// Additional names the adapter answers to (for example the Windows GUID
+    /// and description). Filters match any of them.
+    pub aliases: Vec<String>,
     pub address: Ipv4Addr,
     pub prefix_len: u8,
     pub broadcast: Option<Ipv4Addr>,
+}
+
+impl InterfaceAddress {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.name.as_str()).chain(self.aliases.iter().map(String::as_str))
+    }
 }
 
 /// Parse `ip -o -4 addr show` output into interface addresses.
@@ -231,6 +258,7 @@ pub fn parse_ip_addr_output(output: &str) -> Vec<InterfaceAddress> {
         let broadcast = explicit_broadcast.or_else(|| subnet_broadcast(address, prefix_len));
         interfaces.push(InterfaceAddress {
             name: name.to_owned(),
+            aliases: Vec::new(),
             address,
             prefix_len,
             broadcast,
@@ -271,7 +299,7 @@ pub fn broadcast_targets_for(
 ) -> Vec<SocketAddr> {
     let mut targets: Vec<SocketAddr> = interfaces
         .iter()
-        .filter(|interface| filter.allows(&interface.name))
+        .filter(|interface| filter.allows_any(interface.names()))
         .filter_map(|interface| interface.broadcast)
         .map(|broadcast| SocketAddr::from((broadcast, DISCOVERY_PORT)))
         .collect();
@@ -283,6 +311,7 @@ pub fn broadcast_targets_for(
     targets
 }
 
+#[cfg(not(target_os = "windows"))]
 fn broadcast_targets(filter: &InterfaceFilter) -> Vec<SocketAddr> {
     let interfaces = Command::new("ip")
         .args(["-o", "-4", "addr", "show"])
@@ -291,6 +320,15 @@ fn broadcast_targets(filter: &InterfaceFilter) -> Vec<SocketAddr> {
         .filter(|output| output.status.success())
         .map(|output| parse_ip_addr_output(&String::from_utf8_lossy(&output.stdout)))
         .unwrap_or_default();
+    broadcast_targets_for(&interfaces, filter)
+}
+
+/// Windows has no `ip` command in PATH under Session 0, and `ip` from a WSL2 or
+/// Docker install would report the wrong adapters. Enumerate Win32 adapters
+/// directly instead.
+#[cfg(target_os = "windows")]
+fn broadcast_targets(filter: &InterfaceFilter) -> Vec<SocketAddr> {
+    let interfaces = windows::interface_addresses(&windows::adapters());
     broadcast_targets_for(&interfaces, filter)
 }
 
@@ -311,14 +349,40 @@ pub struct DiscoverOptions {
 
 /// Bind the discovery responder. One daemon per host owns this port.
 pub async fn bind(port: u16) -> std::io::Result<UdpSocket> {
-    UdpSocket::bind(("0.0.0.0", port)).await
+    bind_udp(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))).await
+}
+
+async fn bind_udp(address: SocketAddr) -> std::io::Result<UdpSocket> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::bind_udp(address)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        UdpSocket::bind(address).await
+    }
+}
+
+/// Whether a receive error is a transient ICMP artefact rather than a dead
+/// socket. Windows surfaces an ICMP port-unreachable for an earlier datagram
+/// as `WSAECONNRESET` (10054) on the next receive; that must never end a
+/// long-lived listener.
+fn is_transient_recv_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::Interrupted
+    )
 }
 
 /// Reply to discovery queries until the socket is closed.
 pub async fn serve(socket: UdpSocket, announcement: Announcement) -> std::io::Result<()> {
     let mut buffer = [0u8; 256];
     loop {
-        let (len, source) = socket.recv_from(&mut buffer).await?;
+        let (len, source) = match socket.recv_from(&mut buffer).await {
+            Ok(received) => received,
+            Err(err) if is_transient_recv_error(&err) => continue,
+            Err(err) => return Err(err),
+        };
         if &buffer[..len] != QUERY {
             continue;
         }
@@ -360,7 +424,7 @@ fn validate_discovery_target(target: Option<SocketAddr>) -> std::io::Result<Opti
 /// Run one discovery attempt with explicit options.
 pub async fn discover_with(options: DiscoverOptions) -> std::io::Result<Vec<Discovered>> {
     let target = validate_discovery_target(options.target.or_else(target_from_env))?;
-    let socket = UdpSocket::bind(("0.0.0.0", 0)).await?;
+    let socket = bind_udp(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await?;
     socket.set_broadcast(true)?;
     let targets = match target {
         Some(target) => vec![target],
@@ -378,8 +442,10 @@ pub async fn discover_with(options: DiscoverOptions) -> std::io::Result<Vec<Disc
             break;
         }
         let received = tokio::time::timeout(remaining, socket.recv_from(&mut buffer)).await;
-        let Ok(Ok((len, source))) = received else {
-            break;
+        let (len, source) = match received {
+            Ok(Ok(received)) => received,
+            Ok(Err(err)) if is_transient_recv_error(&err) => continue,
+            Ok(Err(_)) | Err(_) => break,
         };
         if let Ok(announcement) = serde_json::from_slice::<Announcement>(&buffer[..len]) {
             if announcement.valid()
@@ -395,6 +461,228 @@ pub async fn discover_with(options: DiscoverOptions) -> std::io::Result<Vec<Disc
         }
     }
     Ok(peers)
+}
+
+#[cfg(target_os = "windows")]
+mod windows {
+    use std::io;
+    use std::mem::size_of;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::os::windows::io::AsRawSocket;
+    use std::ptr;
+
+    use tokio::net::UdpSocket;
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
+        IP_ADAPTER_UNICAST_ADDRESS_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, SIO_UDP_CONNRESET, SO_EXCLUSIVEADDRUSE, SOCKADDR_IN, SOCKET_ERROR, SOL_SOCKET,
+        WSAIoctl, setsockopt,
+    };
+
+    use super::{InterfaceAddress, subnet_broadcast};
+
+    /// One IPv4 address of an up, non-loopback adapter.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct Adapter {
+        /// Friendly name first, then the GUID and description aliases.
+        pub names: Vec<String>,
+        pub address: Ipv4Addr,
+        pub prefix_len: u8,
+    }
+
+    /// Adapter addresses for every up, non-loopback IPv4 interface.
+    pub(super) fn adapters() -> Vec<Adapter> {
+        let mut size: u32 = 15 * 1024;
+        for _ in 0..8 {
+            let mut storage = vec![0u64; (size as usize).div_ceil(size_of::<u64>())];
+            // SAFETY: `storage` is writable and 8-byte aligned, and `size`
+            // states its capacity in bytes; the API only writes the adapter
+            // list and updates the required size.
+            let result = unsafe {
+                GetAdaptersAddresses(
+                    u32::from(AF_INET),
+                    GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                    ptr::null(),
+                    storage.as_mut_ptr().cast(),
+                    &mut size,
+                )
+            };
+            if result == ERROR_BUFFER_OVERFLOW {
+                continue;
+            }
+            if result != NO_ERROR {
+                return Vec::new();
+            }
+            // SAFETY: a successful call wrote a well-formed adapter list into
+            // `storage`, which stays borrowed for the whole traversal.
+            return unsafe { collect_adapters(storage.as_ptr().cast()) };
+        }
+        Vec::new()
+    }
+
+    pub(super) fn interface_addresses(adapters: &[Adapter]) -> Vec<InterfaceAddress> {
+        adapters
+            .iter()
+            .map(|adapter| {
+                let mut names = adapter.names.iter();
+                InterfaceAddress {
+                    name: names.next().cloned().unwrap_or_default(),
+                    aliases: names.cloned().collect(),
+                    address: adapter.address,
+                    prefix_len: adapter.prefix_len,
+                    broadcast: subnet_broadcast(adapter.address, adapter.prefix_len),
+                }
+            })
+            .collect()
+    }
+
+    /// # Safety
+    /// `first` must point at an adapter list produced by `GetAdaptersAddresses`
+    /// that stays valid for the duration of the call.
+    unsafe fn collect_adapters(mut first: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Adapter> {
+        let mut adapters = Vec::new();
+        // SAFETY: the caller guarantees the pointer chain is valid.
+        while let Some(adapter) = unsafe { first.as_ref() } {
+            first = adapter.Next;
+            if adapter.OperStatus != IfOperStatusUp || adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
+                continue;
+            }
+            let mut names = Vec::new();
+            let friendly = wide_string(adapter.FriendlyName);
+            if !friendly.is_empty() {
+                names.push(friendly);
+            }
+            let guid = narrow_string(adapter.AdapterName);
+            if !guid.is_empty() {
+                names.push(guid);
+            }
+            let description = wide_string(adapter.Description);
+            if !description.is_empty() {
+                names.push(description);
+            }
+            let mut unicast = adapter.FirstUnicastAddress;
+            // SAFETY: `FirstUnicastAddress` heads a valid list owned by the
+            // adapter list while it is alive.
+            while let Some(unicast_address) = unsafe { unicast.as_ref() } {
+                unicast = unicast_address.Next;
+                let Some((address, prefix_len)) = ipv4_unicast(unicast_address) else {
+                    continue;
+                };
+                if address.is_loopback() || address.is_unspecified() {
+                    continue;
+                }
+                adapters.push(Adapter {
+                    names: names.clone(),
+                    address,
+                    prefix_len,
+                });
+            }
+        }
+        adapters
+    }
+
+    fn ipv4_unicast(address: &IP_ADAPTER_UNICAST_ADDRESS_LH) -> Option<(Ipv4Addr, u8)> {
+        let sockaddr = address.Address.lpSockaddr;
+        if sockaddr.is_null() || address.Address.iSockaddrLength < size_of::<SOCKADDR_IN>() as i32 {
+            return None;
+        }
+        // SAFETY: the length check above proves `sockaddr` covers a
+        // `SOCKADDR_IN`; only its family is read before the cast is trusted.
+        let sockaddr = unsafe { &*sockaddr.cast::<SOCKADDR_IN>() };
+        if sockaddr.sin_family != AF_INET {
+            return None;
+        }
+        // SAFETY: `S_addr` is the union member holding the same four bytes.
+        let ip = Ipv4Addr::from(unsafe { sockaddr.sin_addr.S_un.S_addr }.to_ne_bytes());
+        Some((ip, address.OnLinkPrefixLength))
+    }
+
+    fn wide_string(value: windows_sys::core::PWSTR) -> String {
+        if value.is_null() {
+            return String::new();
+        }
+        let mut len = 0;
+        // SAFETY: adapter strings are null terminated, so the loop stops at
+        // the terminator before reading past the allocation.
+        while unsafe { *value.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: the first `len` units of `value` are initialized and stay
+        // alive while they are borrowed.
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(value, len) })
+    }
+
+    fn narrow_string(value: windows_sys::core::PSTR) -> String {
+        if value.is_null() {
+            return String::new();
+        }
+        let mut len = 0;
+        // SAFETY: adapter names are null terminated, so the loop stops at the
+        // terminator before reading past the allocation.
+        while unsafe { *value.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: the first `len` bytes of `value` are initialized and stay
+        // alive while they are borrowed.
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(value, len) }).into_owned()
+    }
+
+    pub(super) fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
+        set_exclusive_address_use(&socket)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&address.into())?;
+        let socket = UdpSocket::from_std(socket.into())?;
+        disable_udp_connreset(&socket);
+        Ok(socket)
+    }
+
+    fn set_exclusive_address_use(socket: &socket2::Socket) -> io::Result<()> {
+        let enabled: u32 = 1;
+        // SAFETY: `socket` owns a live WinSock handle; `enabled` is four bytes
+        // and `setsockopt` copies it synchronously.
+        let result = unsafe {
+            setsockopt(
+                socket.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&enabled as *const u32).cast(),
+                size_of::<u32>() as i32,
+            )
+        };
+        if result == SOCKET_ERROR {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Windows reports an ICMP port-unreachable for an earlier datagram as
+    /// `WSAECONNRESET` on the next receive unless this ioctl turns that off.
+    /// Best effort: the receive loops also tolerate the error.
+    fn disable_udp_connreset(socket: &UdpSocket) {
+        let disabled: u32 = 0;
+        let mut returned: u32 = 0;
+        // SAFETY: `socket` owns a live WinSock handle; the ioctl reads four
+        // bytes from `disabled` and writes the unused count to `returned`.
+        let _ = unsafe {
+            WSAIoctl(
+                socket.as_raw_socket() as usize,
+                SIO_UDP_CONNRESET,
+                (&disabled as *const u32).cast(),
+                size_of::<u32>() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+                None,
+            )
+        };
+    }
 }
 
 #[cfg(test)]
@@ -418,6 +706,7 @@ mod tests {
         let address: Ipv4Addr = address.parse().expect("address");
         InterfaceAddress {
             name: name.to_owned(),
+            aliases: Vec::new(),
             address,
             prefix_len,
             broadcast: subnet_broadcast(address, prefix_len),
@@ -585,5 +874,100 @@ mod tests {
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].announcement, announcement);
         task.abort();
+    }
+
+    #[test]
+    fn aliases_participate_in_interface_filtering() {
+        let interfaces = vec![InterfaceAddress {
+            name: "Ethernet".to_owned(),
+            aliases: vec!["{2a3b4c5d-0000-0000-0000-000000000000}".to_owned()],
+            address: Ipv4Addr::new(192, 0, 2, 20),
+            prefix_len: 24,
+            broadcast: Some(Ipv4Addr::new(192, 0, 2, 255)),
+        }];
+        let expected = vec![SocketAddr::from(([192, 0, 2, 255], DISCOVERY_PORT))];
+        assert_eq!(
+            broadcast_targets_for(&interfaces, &InterfaceFilter::default()),
+            expected
+        );
+        assert_eq!(
+            broadcast_targets_for(&interfaces, &filter(&["{2A3B*"], &[])),
+            expected
+        );
+    }
+
+    #[test]
+    fn default_excluded_primary_name_wins_over_alias() {
+        let interfaces = vec![InterfaceAddress {
+            name: "vEthernet (WSL)".to_owned(),
+            aliases: vec!["{11111111-1111-1111-1111-111111111111}".to_owned()],
+            address: Ipv4Addr::new(192, 0, 2, 1),
+            prefix_len: 20,
+            broadcast: Some(Ipv4Addr::new(192, 0, 2, 255)),
+        }];
+        // The friendly name matches `veth*`, so the default filter skips the
+        // adapter even though its GUID alias does not; only the global
+        // fallback remains.
+        assert_eq!(
+            broadcast_targets_for(&interfaces, &InterfaceFilter::default()),
+            vec![SocketAddr::from(([255, 255, 255, 255], DISCOVERY_PORT))]
+        );
+        // Explicitly including the alias overrides the default exclusion.
+        assert_eq!(
+            broadcast_targets_for(&interfaces, &filter(&["{1111*"], &[])),
+            vec![SocketAddr::from(([192, 0, 2, 255], DISCOVERY_PORT))]
+        );
+    }
+
+    #[test]
+    fn reset_and_interrupt_are_transient_receive_errors() {
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::Interrupted,
+        ] {
+            assert!(is_transient_recv_error(&std::io::Error::from(kind)));
+        }
+        for kind in [
+            std::io::ErrorKind::ConnectionRefused,
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::BrokenPipe,
+        ] {
+            assert!(!is_transient_recv_error(&std::io::Error::from(kind)));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_adapter_aliases_select_broadcast_targets() {
+        let adapters = [super::windows::Adapter {
+            names: vec![
+                "Ethernet".to_owned(),
+                "{aabbccdd-0000-0000-0000-000000000000}".to_owned(),
+            ],
+            address: Ipv4Addr::new(192, 0, 2, 20),
+            prefix_len: 24,
+        }];
+        let interfaces = super::windows::interface_addresses(&adapters);
+        let expected = vec![SocketAddr::from(([192, 0, 2, 255], DISCOVERY_PORT))];
+        assert_eq!(
+            broadcast_targets_for(&interfaces, &InterfaceFilter::default()),
+            expected
+        );
+        assert_eq!(
+            broadcast_targets_for(&interfaces, &filter(&["{aabbccdd*"], &[])),
+            expected
+        );
+        assert!(broadcast_targets_for(&interfaces, &filter(&[], &["ethernet"])).is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_adapter_enumeration_skips_loopback_addresses() {
+        for adapter in super::windows::adapters() {
+            assert!(!adapter.address.is_loopback());
+            assert!(!adapter.address.is_unspecified());
+            assert!(adapter.prefix_len <= 32);
+            assert!(!adapter.names.is_empty());
+        }
     }
 }
