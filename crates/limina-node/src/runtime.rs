@@ -1208,6 +1208,7 @@ impl Runtime {
             let remaining = self.leases.has_active_inbound(now_ms);
             if !remaining {
                 self.inbound_held.clear();
+                self.shortcut_filter.reset();
                 self.clear_entry_edge();
                 send_helper(&self.helper, HelperCommand::ReleaseAll).await;
             }
@@ -4555,6 +4556,79 @@ mod runtime_event_tests {
             panic!("early pointer must flush when the new source lease is accepted");
         };
         assert_eq!(batch.events, vec![rel_event(0, 3)]);
+    }
+
+    #[tokio::test]
+    async fn last_source_expiry_resets_shortcut_filter_state() {
+        let FakeHelper {
+            handle, mut apply, ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime
+            .leases
+            .set_conflict_mode(limina_config::ConflictMode::BlendConcurrent);
+        runtime
+            .shortcut_filter
+            .set_rules(vec![parse_shortcut("Super+L").expect("rule")]);
+        let local = runtime.local;
+        let peer = PeerId([0xab; 16]);
+        let source = hex(&peer.0);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .accept_claim_with_mode(
+                local,
+                peer,
+                10,
+                now,
+                LEASE_TTL_MS,
+                limina_config::ConflictMode::BlendConcurrent,
+            )
+            .expect("initial claim");
+        let key = |code, value| InputEvent {
+            kind: 1,
+            code,
+            value,
+        };
+        runtime
+            .on_input_message(peer, source.clone(), 10, 1, vec![key(125, 1)])
+            .await;
+        assert!(apply.try_recv().is_ok());
+        runtime
+            .leases
+            .accept_claim_with_mode(
+                local,
+                peer,
+                11,
+                Runtime::now_ms(),
+                5,
+                limina_config::ConflictMode::BlendConcurrent,
+            )
+            .expect("short lease");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        runtime.on_focus_tick().await;
+        assert!(runtime.leases.inbound_for(peer).is_none());
+        runtime
+            .leases
+            .accept_claim_with_mode(
+                local,
+                peer,
+                12,
+                Runtime::now_ms(),
+                LEASE_TTL_MS,
+                limina_config::ConflictMode::BlendConcurrent,
+            )
+            .expect("reclaim");
+        runtime
+            .on_input_message(peer, source, 12, 1, vec![key(38, 1)])
+            .await;
+        let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
+            panic!("stale Super state must not block L after last-source expiry");
+        };
+        assert_eq!(batch.events, vec![key(38, 1)]);
     }
 
     #[tokio::test]

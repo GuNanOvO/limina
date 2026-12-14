@@ -53,6 +53,7 @@ impl Runtime {
         let inbounds = self.leases.clear_inbounds();
         self.leases.clear_leases();
         self.inbound_held.clear();
+        self.shortcut_filter.reset();
         self.reject_inbound_leases(inbounds, reason).await;
     }
 
