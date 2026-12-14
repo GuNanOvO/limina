@@ -51,6 +51,7 @@ function Protect-LiminaDirectory([string]$Path) {
     Assert-NotReparsePoint $Path
     New-Item -ItemType Directory -Force -Path $Path | Out-Null
     $icacls = Join-Path $env:SystemRoot "System32\icacls.exe"
+    $takeown = Join-Path $env:SystemRoot "System32\takeown.exe"
     # Take ownership first: a standard user can pre-create the ProgramData
     # tree and retain access through ownership even after /inheritance:r.
     & $icacls $Path /setowner "*S-1-5-18" | Out-Null
@@ -74,7 +75,12 @@ function Protect-LiminaDirectory([string]$Path) {
     # directory ACE alone would leave their old DACLs in place.
     foreach ($file in @(Get-ChildItem -LiteralPath $Path -Force -File -ErrorAction SilentlyContinue)) {
         Assert-NotReparsePoint $file.FullName
-        & $icacls $file.FullName /setowner "*S-1-5-18" | Out-Null
+        # Private files are SYSTEM-only after the service hardens them, so an
+        # Administrator cannot open their DACL. takeown /a transfers ownership
+        # to Administrators (a trusted SID) without weakening the file to
+        # Users; the DACL reset below then grants only SYSTEM and
+        # Administrators. The running service re-hardens data files.
+        & $takeown /f $file.FullName /a | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "could not take ownership of $($file.FullName)" }
         $fileAcl = New-Object System.Security.AccessControl.FileSecurity
         $fileAcl.SetAccessRuleProtection($true, $false)
