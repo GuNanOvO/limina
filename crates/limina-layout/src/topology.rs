@@ -1,0 +1,785 @@
+//! Topology graph, validation, and edge-spec parsing.
+
+use std::fmt;
+
+use limina_proto::{
+    LayoutAnnounce, LayoutEdge, NodePresence, OutputAnnounce, PeerId, Side, TopologyAnnounce,
+    TopologyEdge, TopologyNode,
+};
+
+use crate::edge::edge_overlap;
+
+const MAX_TOPOLOGY_NODES: usize = 64;
+const MAX_TOPOLOGY_NAME: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutError {
+    StaleRevision,
+    DuplicateOutput(u16),
+    UnknownOutput(u16),
+    DuplicateEdge { from_output: u16, side: Side },
+    RevisionOverflow,
+    TooManyNodes,
+    EmptyNodeName,
+    NodeNameTooLong,
+    DuplicateNode(PeerId),
+    UnknownNode(PeerId),
+    SelfEdge(PeerId),
+    DuplicateSide(PeerId, Side),
+    MissingReciprocal(PeerId, Side),
+    DuplicateNeighbour(PeerId, PeerId),
+    TopologyRevisionOverflow,
+}
+
+impl fmt::Display for LayoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for LayoutError {}
+
+/// Parse `FROM:SIDE:PEER_HEX:TO` edge specs used by the CLI and agent.
+pub fn parse_edge_specs(raw: &[String]) -> Result<Vec<LayoutEdge>, String> {
+    let mut edges = Vec::with_capacity(raw.len());
+    for spec in raw {
+        let mut fields = spec.split(':');
+        let from_output = fields
+            .next()
+            .ok_or("edge missing from-output")?
+            .parse::<u16>()
+            .map_err(|_| "invalid from-output")?;
+        let side = match fields.next().ok_or("edge missing side")? {
+            "left" | "Left" => Side::Left,
+            "right" | "Right" => Side::Right,
+            "top" | "Top" => Side::Top,
+            "bottom" | "Bottom" => Side::Bottom,
+            other => return Err(format!("invalid side: {other}")),
+        };
+        let peer_hex = fields.next().ok_or("edge missing peer")?;
+        if peer_hex.len() != 32 {
+            return Err("peer id must be 32 hex characters".to_owned());
+        }
+        let mut peer = [0u8; 16];
+        for (index, slot) in peer.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&peer_hex[index * 2..index * 2 + 2], 16)
+                .map_err(|_| "invalid peer id")?;
+        }
+        let to_output = fields
+            .next()
+            .ok_or("edge missing to-output")?
+            .parse::<u16>()
+            .map_err(|_| "invalid to-output")?;
+        if fields.next().is_some() {
+            return Err("too many edge fields".to_owned());
+        }
+        edges.push(LayoutEdge {
+            from_output,
+            side,
+            to_peer: PeerId(peer),
+            to_output,
+        });
+    }
+    Ok(edges)
+}
+
+/// Network-wide physical arrangement. Each edge is stored twice (once per
+/// endpoint) and validation rejects half-edges, duplicate sides, and multiple
+/// links between the same pair of machines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Topology {
+    announce: TopologyAnnounce,
+}
+
+impl Topology {
+    pub fn empty(local: PeerId, name: impl Into<String>) -> Self {
+        Self {
+            announce: TopologyAnnounce {
+                revision: 1,
+                author: local,
+                nodes: vec![TopologyNode {
+                    peer: local,
+                    name: sanitize_name(name.into()),
+                    x: 0,
+                    y: 0,
+                    presence: NodePresence::Active,
+                }],
+                edges: Vec::new(),
+                aligned: false,
+            },
+        }
+    }
+
+    pub fn from_announcement(announce: TopologyAnnounce) -> Result<Self, LayoutError> {
+        validate_topology(&announce)?;
+        Ok(Self { announce })
+    }
+
+    pub fn announcement(&self) -> TopologyAnnounce {
+        self.announce.clone()
+    }
+
+    pub fn set_author(&mut self, author: PeerId) {
+        self.announce.author = author;
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.announce.revision
+    }
+
+    pub fn nodes(&self) -> &[TopologyNode] {
+        &self.announce.nodes
+    }
+
+    pub fn edges(&self) -> &[TopologyEdge] {
+        &self.announce.edges
+    }
+
+    pub fn contains(&self, peer: PeerId) -> bool {
+        self.announce.nodes.iter().any(|node| node.peer == peer)
+    }
+
+    pub fn node_name(&self, peer: PeerId) -> Option<&str> {
+        self.announce
+            .nodes
+            .iter()
+            .find(|node| node.peer == peer)
+            .map(|node| node.name.as_str())
+    }
+
+    /// Accept a newer snapshot. Ties on the Lamport revision are broken by
+    /// author id, so two concurrent edits cannot oscillate forever.
+    pub fn apply(&mut self, announce: TopologyAnnounce) -> Result<(), LayoutError> {
+        if announce.revision < self.announce.revision
+            || (announce.revision == self.announce.revision
+                && announce.author.0 <= self.announce.author.0)
+        {
+            return Err(LayoutError::StaleRevision);
+        }
+        validate_topology(&announce)?;
+        self.announce = announce;
+        Ok(())
+    }
+
+    /// Add or update a member. New nodes start unplaced. Returns a new
+    /// announcement when the membership actually changed.
+    pub fn upsert_node(
+        &mut self,
+        peer: PeerId,
+        name: impl Into<String>,
+    ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        let name = sanitize_name(name.into());
+        if let Some(node) = self
+            .announce
+            .nodes
+            .iter_mut()
+            .find(|node| node.peer == peer)
+        {
+            if node.name == name {
+                return Ok(None);
+            }
+            node.name = name;
+        } else {
+            if self.announce.nodes.len() >= MAX_TOPOLOGY_NODES {
+                return Err(LayoutError::TooManyNodes);
+            }
+            self.announce.nodes.push(TopologyNode {
+                peer,
+                name,
+                x: 0,
+                y: 0,
+                presence: NodePresence::Active,
+            });
+            self.announce.nodes.sort_by_key(|node| node.peer.0);
+        }
+        self.bump();
+        Ok(Some(self.announcement()))
+    }
+
+    pub fn aligned(&self) -> bool {
+        self.announce.aligned
+    }
+
+    /// Recompute reciprocal adjacency edges from the canvas rectangles.
+    /// Each side chooses at most one neighbour, preferring the smallest gap
+    /// and then the largest perpendicular overlap. Only pairs that choose each
+    /// other are committed, so the result always satisfies the topology
+    /// invariants. Sizes are `(peer, width, height)` in canvas units.
+    pub fn sync_edges_from_positions(
+        &mut self,
+        local: PeerId,
+        sizes: &[(PeerId, i32, i32)],
+    ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        if self
+            .announce
+            .edges
+            .iter()
+            .any(|edge| edge.from_output != 0 || edge.to_output != 0)
+        {
+            // The canvas is a machine-level editor. It cannot infer which
+            // real output owns a side, so never flatten a per-output graph
+            // just because a node was dragged.
+            return Ok(None);
+        }
+        use std::collections::HashMap;
+        let mut rectangles: HashMap<PeerId, (i32, i32, i32, i32)> = HashMap::new();
+        for node in &self.announce.nodes {
+            let (width, height) = sizes
+                .iter()
+                .find(|(peer, _, _)| *peer == node.peer)
+                .map(|(_, width, height)| (*width, *height))
+                .unwrap_or((1920, 1080));
+            rectangles.insert(node.peer, (node.x, node.y, width.max(1), height.max(1)));
+        }
+
+        let mut chosen: HashMap<(PeerId, Side), (PeerId, i64, i64)> = HashMap::new();
+        for &from in &self
+            .announce
+            .nodes
+            .iter()
+            .map(|node| node.peer)
+            .collect::<Vec<_>>()
+        {
+            let Some(&(ax, ay, aw, ah)) = rectangles.get(&from) else {
+                continue;
+            };
+            for &to in &self
+                .announce
+                .nodes
+                .iter()
+                .map(|node| node.peer)
+                .collect::<Vec<_>>()
+            {
+                if from == to {
+                    continue;
+                }
+                let Some(&(bx, by, bw, bh)) = rectangles.get(&to) else {
+                    continue;
+                };
+                let horizontal_overlap = (ay + ah).min(by + bh) - ay.max(by);
+                let vertical_overlap = (ax + aw).min(bx + bw) - ax.max(bx);
+                let candidates = [
+                    (Side::Right, bx - (ax + aw), i64::from(horizontal_overlap)),
+                    (Side::Left, ax - (bx + bw), i64::from(horizontal_overlap)),
+                    (Side::Bottom, by - (ay + ah), i64::from(vertical_overlap)),
+                    (Side::Top, ay - (by + bh), i64::from(vertical_overlap)),
+                ];
+                for (side, gap, overlap) in candidates {
+                    if overlap <= 0 || gap < 0 {
+                        continue;
+                    }
+                    let gap = i64::from(gap);
+                    let entry = chosen.entry((from, side)).or_insert((to, gap, overlap));
+                    if (gap, -overlap, to.0) < (entry.1, -entry.2, entry.0.0) {
+                        *entry = (to, gap, overlap);
+                    }
+                }
+            }
+        }
+
+        let previous: HashMap<(PeerId, PeerId), (u16, u16)> = self
+            .announce
+            .edges
+            .iter()
+            .filter(|edge| edge.from == local || edge.to == local)
+            .map(|edge| ((edge.from, edge.to), (edge.from_output, edge.to_output)))
+            .collect();
+        let mut edges = Vec::new();
+        for ((from, side), (to, _, _)) in &chosen {
+            if chosen
+                .get(&(*to, side.opposite()))
+                .is_some_and(|(back, _, _)| back == from)
+            {
+                let (from_output, to_output) =
+                    previous.get(&(*from, *to)).copied().unwrap_or((0, 0));
+                edges.push(TopologyEdge {
+                    from: *from,
+                    side: *side,
+                    to: *to,
+                    from_output,
+                    to_output,
+                });
+            }
+        }
+        edges.sort_by_key(|edge| (edge.from.0, edge.from_output, edge.side as u8));
+        if self.announce.edges == edges {
+            return Ok(None);
+        }
+        self.announce.edges = edges;
+        self.announce.author = local;
+        self.bump();
+        Ok(Some(self.announcement()))
+    }
+
+    /// Preview the geometric edge set without mutating or persisting it.
+    /// Confirmation is an explicit second step (the caller applies the
+    /// returned announcement); cancellation is simply dropping it.
+    pub fn preview_geometric(
+        &self,
+        local: PeerId,
+        sizes: &[(PeerId, i32, i32)],
+    ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        let mut preview = self.clone();
+        preview.sync_edges_from_positions(local, sizes)
+    }
+
+    pub fn set_aligned(
+        &mut self,
+        local: PeerId,
+        aligned: bool,
+    ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        if self.announce.aligned == aligned {
+            return Ok(None);
+        }
+        self.announce.aligned = aligned;
+        self.announce.author = local;
+        self.bump();
+        Ok(Some(self.announcement()))
+    }
+
+    /// Move a node in the shared 2D canvas. Positions are advisory display
+    /// coordinates until the compositor reports real output geometry.
+    pub fn set_position(
+        &mut self,
+        local: PeerId,
+        peer: PeerId,
+        x: i32,
+        y: i32,
+    ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        let Some(node) = self
+            .announce
+            .nodes
+            .iter_mut()
+            .find(|node| node.peer == peer)
+        else {
+            return Err(LayoutError::UnknownNode(peer));
+        };
+        if node.x == x && node.y == y {
+            return Ok(None);
+        }
+        node.x = x;
+        node.y = y;
+        self.announce.author = local;
+        self.bump();
+        Ok(Some(self.announcement()))
+    }
+
+    /// Remove a node and contract its incident edges when the two surviving
+    /// neighbours are physically adjacent. Diagonal or unknown geometry leaves
+    /// a hole instead of inventing a detour.
+    pub fn remove_node(&mut self, peer: PeerId) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        if !self.contains(peer) {
+            return Ok(None);
+        }
+        let previous = self.announce.clone();
+        let mut bridges = Vec::new();
+        for edge in self.announce.edges.iter().filter(|edge| edge.to == peer) {
+            let Some(continuation) = self.announce.edges.iter().find(|candidate| {
+                candidate.from == peer
+                    && candidate.from_output == edge.to_output
+                    && candidate.side == edge.side
+                    && candidate.to != edge.from
+            }) else {
+                continue;
+            };
+            if continuation.to != peer && edge.from != continuation.to {
+                bridges.push((
+                    edge.from,
+                    edge.from_output,
+                    edge.side,
+                    continuation.to,
+                    continuation.to_output,
+                ));
+            }
+        }
+        self.announce.nodes.retain(|node| node.peer != peer);
+        self.announce
+            .edges
+            .retain(|edge| edge.from != peer && edge.to != peer);
+        if self.announce.nodes.is_empty() {
+            return Err(LayoutError::UnknownNode(peer));
+        }
+        let geometry_known = self
+            .announce
+            .nodes
+            .iter()
+            .any(|node| node.x != 0 || node.y != 0);
+        for (from, from_output, side, to, to_output) in bridges {
+            if from == to || !self.contains(from) || !self.contains(to) {
+                continue;
+            }
+            if self.announce.edges.iter().any(|edge| {
+                (edge.from == from && edge.to == to) || (edge.from == to && edge.to == from)
+            }) {
+                continue;
+            }
+            if self.announce.edges.iter().any(|edge| {
+                edge.from == from && edge.from_output == from_output && edge.side == side
+            }) || self.announce.edges.iter().any(|edge| {
+                edge.from == to && edge.from_output == to_output && edge.side == side.opposite()
+            }) {
+                continue;
+            }
+            let from_node = self
+                .announce
+                .nodes
+                .iter()
+                .find(|node| node.peer == from)
+                .cloned();
+            let to_node = self
+                .announce
+                .nodes
+                .iter()
+                .find(|node| node.peer == to)
+                .cloned();
+            let (Some(from_node), Some(to_node)) = (from_node, to_node) else {
+                continue;
+            };
+            if !geometry_known {
+                // 0,0 is a legitimate canvas coordinate, not proof that the
+                // surviving neighbours touch. Without explicit placement
+                // geometry, leave a hole instead of inventing a detour.
+                continue;
+            }
+            if edge_overlap(&node_output(&from_node), side, &node_output(&to_node)).is_none() {
+                continue;
+            }
+            self.announce.edges.push(TopologyEdge {
+                from,
+                side,
+                to,
+                from_output,
+                to_output,
+            });
+            self.announce.edges.push(TopologyEdge {
+                from: to,
+                side: side.opposite(),
+                to: from,
+                from_output: to_output,
+                to_output: from_output,
+            });
+        }
+        self.announce
+            .edges
+            .sort_by_key(|edge| (edge.from.0, edge.from_output, edge.side as u8));
+        self.bump();
+        if let Err(err) = validate_topology(&self.announce) {
+            // A bridge can be rejected by a concurrent/shape invariant. The
+            // member still left: fall back to removing the node and its edges
+            // without stitching rather than resurrecting the departed node.
+            let mut fallback = previous;
+            fallback.nodes.retain(|node| node.peer != peer);
+            fallback
+                .edges
+                .retain(|edge| edge.from != peer && edge.to != peer);
+            fallback.revision = fallback.revision.saturating_add(1);
+            if fallback.revision == u64::MAX {
+                return Err(err);
+            }
+            validate_topology(&fallback)?;
+            self.announce = fallback;
+        }
+        Ok(Some(self.announcement()))
+    }
+
+    /// Update a member's presence without deleting its home topology node.
+    pub fn set_presence(
+        &mut self,
+        peer: PeerId,
+        presence: NodePresence,
+    ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        let Some(node) = self
+            .announce
+            .nodes
+            .iter_mut()
+            .find(|node| node.peer == peer)
+        else {
+            return Err(LayoutError::UnknownNode(peer));
+        };
+        if node.presence == presence {
+            return Ok(None);
+        }
+        node.presence = presence;
+        self.bump();
+        Ok(Some(self.announcement()))
+    }
+
+    pub fn presence(&self, peer: PeerId) -> Option<NodePresence> {
+        self.announce
+            .nodes
+            .iter()
+            .find(|node| node.peer == peer)
+            .map(|node| node.presence)
+    }
+
+    /// Assign one side of `from` to `to` on the primary output. The reciprocal
+    /// side and any previous assignment involving either slot are replaced
+    /// atomically.
+    pub fn set_edge(
+        &mut self,
+        local: PeerId,
+        from: PeerId,
+        side: Side,
+        to: PeerId,
+    ) -> Result<TopologyAnnounce, LayoutError> {
+        self.set_edge_outputs(local, from, 0, side, to, 0)
+    }
+
+    /// Assign one output side of `from` to one output of `to`. Output ids are
+    /// the compositor's real output ids; 0 is the legacy/primary output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_edge_outputs(
+        &mut self,
+        local: PeerId,
+        from: PeerId,
+        from_output: u16,
+        side: Side,
+        to: PeerId,
+        to_output: u16,
+    ) -> Result<TopologyAnnounce, LayoutError> {
+        if from == to {
+            return Err(LayoutError::SelfEdge(from));
+        }
+        if !self.contains(from) || !self.contains(to) {
+            return Err(LayoutError::UnknownNode(if self.contains(from) {
+                to
+            } else {
+                from
+            }));
+        }
+        let reciprocal = side.opposite();
+        let previous = self.announce.clone();
+        self.remove_slot(from, from_output, side);
+        self.remove_slot(to, to_output, reciprocal);
+        self.announce.edges.retain(|edge| {
+            !((edge.from == from && edge.to == to) || (edge.from == to && edge.to == from))
+        });
+        self.announce.edges.push(TopologyEdge {
+            from,
+            side,
+            to,
+            from_output,
+            to_output,
+        });
+        self.announce.edges.push(TopologyEdge {
+            from: to,
+            side: reciprocal,
+            to: from,
+            from_output: to_output,
+            to_output: from_output,
+        });
+        self.announce
+            .edges
+            .sort_by_key(|edge| (edge.from.0, edge.from_output, edge.side as u8));
+        self.announce.author = local;
+        self.bump();
+        if let Err(err) = validate_topology(&self.announce) {
+            self.announce = previous;
+            return Err(err);
+        }
+        Ok(self.announcement())
+    }
+
+    /// Drop every edge occupying one output side, including its reciprocal.
+    /// A new link replaces a conflicting neighbour instead of leaving two
+    /// addresses on the same physical edge.
+    fn remove_slot(&mut self, from: PeerId, from_output: u16, side: Side) {
+        while let Some(edge) = self
+            .announce
+            .edges
+            .iter()
+            .find(|edge| edge.from == from && edge.from_output == from_output && edge.side == side)
+            .copied()
+        {
+            self.announce.edges.retain(|candidate| *candidate != edge);
+            self.announce.edges.retain(|candidate| {
+                !(candidate.from == edge.to
+                    && candidate.to_output == edge.from_output
+                    && candidate.side == side.opposite()
+                    && candidate.to == from)
+            });
+        }
+    }
+
+    /// Remove the primary-output assignment on one side (and its reciprocal).
+    pub fn clear_edge(
+        &mut self,
+        local: PeerId,
+        from: PeerId,
+        side: Side,
+    ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        self.clear_edge_output(local, from, 0, side)
+    }
+
+    pub fn clear_edge_output(
+        &mut self,
+        local: PeerId,
+        from: PeerId,
+        from_output: u16,
+        side: Side,
+    ) -> Result<Option<TopologyAnnounce>, LayoutError> {
+        let Some(edge) = self
+            .announce
+            .edges
+            .iter()
+            .find(|edge| edge.from == from && edge.from_output == from_output && edge.side == side)
+            .copied()
+        else {
+            return Ok(None);
+        };
+        self.announce.edges.retain(|candidate| *candidate != edge);
+        self.announce.edges.retain(|candidate| {
+            !(candidate.from == edge.to
+                && candidate.to_output == edge.from_output
+                && candidate.side == side.opposite()
+                && candidate.to == from)
+        });
+        self.announce.author = local;
+        self.bump();
+        Ok(Some(self.announcement()))
+    }
+
+    /// Project the global graph into this node's local edge map using the
+    /// real local output geometry when available.
+    pub fn local_layout(&self, local: PeerId) -> LayoutAnnounce {
+        self.local_layout_with_outputs(
+            local,
+            &[OutputAnnounce {
+                id: 0,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+                seat: "seat0".to_owned(),
+            }],
+        )
+    }
+
+    pub fn local_layout_with_outputs(
+        &self,
+        local: PeerId,
+        outputs: &[OutputAnnounce],
+    ) -> LayoutAnnounce {
+        if outputs.is_empty() {
+            return self.local_layout(local);
+        }
+        let output_ids: std::collections::HashSet<u16> =
+            outputs.iter().map(|output| output.id).collect();
+        let mut edges: Vec<LayoutEdge> = self
+            .announce
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.from == local
+                    && output_ids.contains(&edge.from_output)
+                    && self.presence(edge.to) == Some(NodePresence::Active)
+            })
+            .map(|edge| LayoutEdge {
+                from_output: edge.from_output,
+                side: edge.side,
+                to_peer: edge.to,
+                to_output: edge.to_output,
+            })
+            .collect();
+        edges.sort_by_key(|edge| (edge.from_output, edge.side as u8));
+        LayoutAnnounce {
+            revision: self.announce.revision.max(1),
+            outputs: outputs.to_vec(),
+            edges,
+        }
+    }
+
+    fn bump(&mut self) {
+        self.announce.revision = self.announce.revision.saturating_add(1);
+        if self.announce.revision == u64::MAX {
+            self.announce.revision = u64::MAX - 1;
+        }
+    }
+}
+
+fn node_output(node: &TopologyNode) -> OutputAnnounce {
+    OutputAnnounce {
+        id: 0,
+        x: node.x,
+        y: node.y,
+        width: 1920,
+        height: 1080,
+        scale_milli: 1000,
+        seat: String::new(),
+    }
+}
+
+fn sanitize_name(name: String) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return "node".to_owned();
+    }
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        if out.len() + ch.len_utf8() > MAX_TOPOLOGY_NAME {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        "node".to_owned()
+    } else {
+        out
+    }
+}
+
+fn validate_topology(announce: &TopologyAnnounce) -> Result<(), LayoutError> {
+    if announce.revision == u64::MAX {
+        return Err(LayoutError::TopologyRevisionOverflow);
+    }
+    if announce.nodes.is_empty() || announce.nodes.len() > MAX_TOPOLOGY_NODES {
+        return Err(LayoutError::TooManyNodes);
+    }
+    let mut nodes = std::collections::HashSet::new();
+    for node in &announce.nodes {
+        if node.name.is_empty() {
+            return Err(LayoutError::EmptyNodeName);
+        }
+        if node.name.len() > MAX_TOPOLOGY_NAME {
+            return Err(LayoutError::NodeNameTooLong);
+        }
+        if !nodes.insert(node.peer) {
+            return Err(LayoutError::DuplicateNode(node.peer));
+        }
+    }
+    let mut sides = std::collections::HashSet::new();
+    let mut neighbours: std::collections::HashMap<PeerId, std::collections::HashSet<PeerId>> =
+        std::collections::HashMap::new();
+    for edge in &announce.edges {
+        if !nodes.contains(&edge.from) {
+            return Err(LayoutError::UnknownNode(edge.from));
+        }
+        if !nodes.contains(&edge.to) {
+            return Err(LayoutError::UnknownNode(edge.to));
+        }
+        if edge.from == edge.to {
+            return Err(LayoutError::SelfEdge(edge.from));
+        }
+        if !sides.insert((edge.from, edge.from_output, edge.side)) {
+            return Err(LayoutError::DuplicateSide(edge.from, edge.side));
+        }
+        if !neighbours.entry(edge.from).or_default().insert(edge.to) {
+            return Err(LayoutError::DuplicateNeighbour(edge.from, edge.to));
+        }
+        let reciprocal = announce.edges.iter().any(|candidate| {
+            candidate.from == edge.to
+                && candidate.from_output == edge.to_output
+                && candidate.side == edge.side.opposite()
+                && candidate.to == edge.from
+                && candidate.to_output == edge.from_output
+        });
+        if !reciprocal {
+            return Err(LayoutError::MissingReciprocal(
+                edge.to,
+                edge.side.opposite(),
+            ));
+        }
+    }
+    Ok(())
+}
