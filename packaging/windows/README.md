@@ -17,8 +17,8 @@ supplied by the release pipeline.
   build scripts and `limina.wxs` stay in the source tree; they cannot resolve
   the repository root from a flattened ZIP.
 - `build-msi.ps1` requires a numeric `Major.Minor.Build` ProductVersion, WiX
-  v4/v5 (`wix.exe`) with the Firewall and Util extensions, and all four staged
-  binaries. It validates `app.manifest` (PerMonitorV2) and
+  v4/v5 (`wix.exe`) with the Firewall, Util, and UI extensions, and all four
+  staged binaries. It validates `app.manifest` (PerMonitorV2) and
   `assets/limina.ico`, then passes the icon to the MSI.
 - `limina.wxs` is WiX v4/v5 schema. It uses `<MediaTemplate EmbedCab="yes" />`
   (single-file MSI), explicitly installs the four executables, and registers
@@ -27,9 +27,15 @@ supplied by the release pipeline.
   --runtime-dir "[CommonAppDataFolder]Limina\runtime"`. Also included:
   automatic restart on the first two failures, `LIMINA_LOG_FILE` in the
   service key, inbound firewall rules for TCP 7381/7382 and UDP 7383/7384 on
-  Domain + Private only (Public is never opened), a Start Menu shortcut, and a
-  non-elevated post-install launch of `limina-agent.exe`.
-- Autostart is an optional MSI feature (`ADDLOCAL=Autostart`). It writes an
+  Domain + Private only (Public is never opened), an optional Start Menu
+  shortcut, an optional desktop shortcut, and a non-elevated post-install
+  launch of `limina-agent.exe`.
+- The MSI uses the standard `WixUI_Advanced` feature-tree UI. `APPLICATIONFOLDER`
+  is the public install-directory property, so an interactive user can browse,
+  or automation can pass `APPLICATIONFOLDER=D:\Apps\Limina`. Start Menu and
+  desktop shortcuts are Level-2 features:
+  `ADDLOCAL=FeatureStartMenu,FeatureDesktop`. The `Autostart` feature is also
+  optional (`ADDLOCAL=Autostart`). It writes an
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry for
   `limina-agent.exe --minimized` for the account that runs the installer; the
   agent tray toggle remains the reliable per-user path.
@@ -43,8 +49,11 @@ supplied by the release pipeline.
   restart, creates the same Domain + Private firewall rules, and protects
   `%ProgramData%\Limina`, `config`, and `runtime` with an explicit
   SYSTEM + Administrators DACL using well-known SIDs. `-Upgrade` stops the
-  existing service, waits for `Stopped` and for the service key to disappear,
-  then recreates it.
+  existing service, waits for `Stopped`, takes ownership of data files that
+  the running service hardened to SYSTEM-only (`takeown /a`), resets their
+  DACLs, waits for the service key to disappear, then recreates it. Keep the
+  four executables outside `-DataRoot`: the service intentionally makes data
+  files SYSTEM-only, so co-locating the CLI/agent there would lock them out.
 - `uninstall-service.ps1` waits for `Stopped` before deleting the service,
   waits for the service to disappear, and removes all firewall rules in the
   `Limina` group.

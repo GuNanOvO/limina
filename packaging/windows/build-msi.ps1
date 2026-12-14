@@ -91,6 +91,7 @@ $wixArgs = @(
     "-arch", "x64",
     "-ext", "WixToolset.Firewall.wixext",
     "-ext", "WixToolset.Util.wixext",
+    "-ext", "WixToolset.UI.wixext",
     "-d", "Version=$Version",
     "-d", "StageDir=$StageDir",
     "-d", "IconPath=$IconPath",

@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util"
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
   <!--
@@ -18,14 +19,25 @@
 
     <Icon Id="AppIcon" SourceFile="$(var.IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+    <Property Id="ApplicationFolderName" Value="Limina" />
+    <Property Id="WixAppFolder" Value="WixPerMachineFolder" />
 
-    <!-- VersionNT is 603 on Windows 10/11 (compatibility shim); WindowsBuild
-         carries the real build number (10240+ = Windows 10). -->
-    <Launch Condition="VersionNT64 AND WindowsBuild &gt;= 10240"
+    <!-- Standard feature-tree UI: install directory, optional shortcuts,
+         license, progress, and maintenance mode. -->
+    <ui:WixUI Id="WixUI_Advanced" />
+
+    <!-- VersionNT and WindowsBuild are both compatibility-shimmed (603/9600)
+         on Windows 10/11, so read the real major version from the registry. -->
+    <Property Id="WINDOWSBUILD">
+      <RegistrySearch Id="WindowsBuildNumber" Root="HKLM"
+                      Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                      Name="CurrentBuildNumber" Type="raw" />
+    </Property>
+    <Launch Condition="VersionNT64 AND WINDOWSBUILD &gt;= 10240"
             Message="Limina requires 64-bit Windows 10 or later." />
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="Limina" />
+      <Directory Id="APPLICATIONFOLDER" Name="Limina" />
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder">
       <Directory Id="LiminaMenuFolder" Name="Limina" />
@@ -44,7 +56,21 @@
       <ComponentRef Id="DataFolder" />
       <ComponentRef Id="ConfigFolder" />
       <ComponentRef Id="RuntimeFolder" />
+    </Feature>
+
+    <!-- Both shortcuts are optional (Level 2): select them in the MSI UI or
+         pass ADDLOCAL=FeatureStartMenu,FeatureDesktop. -->
+    <Feature Id="FeatureStartMenu"
+             Title="Start Menu shortcut"
+             Description="Adds Limina to the Start Menu."
+             Level="2">
       <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+    <Feature Id="FeatureDesktop"
+             Title="Desktop shortcut"
+             Description="Adds a Limina shortcut to the desktop."
+             Level="2">
+      <ComponentRef Id="DesktopShortcut" />
     </Feature>
 
     <!--
@@ -59,16 +85,15 @@
     </Feature>
 
     <!-- Interactive installs launch the tray after files are in place. -->
-    <CustomAction Id="LaunchAgent" FileRef="AgentExe" Impersonate="yes" Return="asyncNoWait" />
+    <CustomAction Id="LaunchAgent" FileRef="AgentExe" ExeCommand="" Impersonate="yes" Return="asyncNoWait" />
     <InstallExecuteSequence>
-      <Custom Action="LaunchAgent" After="InstallFinalize">
-        <![CDATA[NOT Installed AND NOT REMOVE AND UILevel >= 4]]>
-      </Custom>
+      <Custom Action="LaunchAgent" After="InstallFinalize"
+              Condition="NOT Installed AND NOT REMOVE AND UILevel &gt;= 4" />
     </InstallExecuteSequence>
   </Package>
 
   <Fragment>
-    <ComponentGroup Id="Binaries" Directory="INSTALLFOLDER">
+    <ComponentGroup Id="Binaries" Directory="APPLICATIONFOLDER">
       <Component Id="HelperComponent" Guid="D40A3A93-1E43-4C9A-A922-30FAA3684743">
         <File Id="HelperExe" Source="$(var.StageDir)\limina-helper.exe" KeyPath="yes" />
       </Component>
@@ -80,7 +105,7 @@
       </Component>
     </ComponentGroup>
 
-    <Component Id="NodeService" Directory="INSTALLFOLDER" Guid="$(var.ServiceComponentGuid)">
+    <Component Id="NodeService" Directory="APPLICATIONFOLDER" Guid="$(var.ServiceComponentGuid)">
       <File Id="NodeExe" Source="$(var.StageDir)\limina-node.exe" KeyPath="yes" />
       <ServiceInstall Id="LiminaNodeService"
                       Name="LiminaNode"
@@ -114,7 +139,7 @@
     </Component>
 
     <!-- Inbound only, Domain and Private profiles only: Public is never allowed. -->
-    <Component Id="FirewallRules" Directory="INSTALLFOLDER" Guid="20EB13ED-059B-4A37-98C3-03B7261BBEF1">
+    <Component Id="FirewallRules" Directory="APPLICATIONFOLDER" Guid="20EB13ED-059B-4A37-98C3-03B7261BBEF1">
       <RegistryValue Root="HKLM" Key="Software\Limina" Name="FirewallRules" Type="integer" Value="1" KeyPath="yes" />
       <fw:FirewallException Id="FwTcpMeshDomain" Name="Limina mesh (TCP 7381, domain)" Protocol="tcp" Port="7381" Profile="domain" Scope="any" />
       <fw:FirewallException Id="FwTcpMeshPrivate" Name="Limina mesh (TCP 7381, private)" Protocol="tcp" Port="7381" Profile="private" Scope="any" />
@@ -148,19 +173,29 @@
       <Shortcut Id="LiminaStartMenuShortcut"
                 Name="Limina"
                 Description="Limina input sharing"
-                Target="[INSTALLFOLDER]limina-agent.exe"
-                WorkingDirectory="INSTALLFOLDER"
+                Target="[APPLICATIONFOLDER]limina-agent.exe"
+                WorkingDirectory="APPLICATIONFOLDER"
                 Icon="AppIcon" />
       <RemoveFolder Id="RemoveLiminaMenuFolder" Directory="LiminaMenuFolder" On="uninstall" />
       <RegistryValue Root="HKLM" Key="Software\Limina" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
     </Component>
 
-    <Component Id="AgentAutostart" Directory="INSTALLFOLDER" Guid="979FB441-29DE-4D13-B117-3032BBF8E286">
+    <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="3C7F0C70-1C71-4BFF-9B6A-0A2A6E2A01D4">
+      <Shortcut Id="LiminaDesktopShortcut"
+                Name="Limina"
+                Description="Limina input sharing"
+                Target="[APPLICATIONFOLDER]limina-agent.exe"
+                WorkingDirectory="APPLICATIONFOLDER"
+                Icon="AppIcon" />
+      <RegistryValue Root="HKLM" Key="Software\Limina" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Component Id="AgentAutostart" Directory="APPLICATIONFOLDER" Guid="979FB441-29DE-4D13-B117-3032BBF8E286">
       <RegistryValue Root="HKCU"
                      Key="Software\Microsoft\Windows\CurrentVersion\Run"
                      Name="Limina"
                      Type="string"
-                     Value="&quot;[INSTALLFOLDER]limina-agent.exe&quot; --minimized"
+                     Value="&quot;[APPLICATIONFOLDER]limina-agent.exe&quot; --minimized"
                      KeyPath="yes" />
     </Component>
   </Fragment>
