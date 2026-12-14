@@ -10,6 +10,7 @@ use std::thread;
 
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::Request;
 use crate::model::Action;
 
 pub(crate) enum Instance {
@@ -40,12 +41,13 @@ fn socket_path() -> Option<PathBuf> {
     Some(PathBuf::from(runtime).join(format!("limina-agent-{tag}.sock")))
 }
 
-pub(crate) fn claim() -> Instance {
+pub(crate) fn claim(request: Request) -> Instance {
     let Some(path) = socket_path() else {
         return Instance::Unavailable;
     };
     if let Ok(mut stream) = UnixStream::connect(&path) {
-        let _ = stream.write_all(b"show\n");
+        let _ = stream.write_all(request.as_str().as_bytes());
+        let _ = stream.write_all(b"\n");
         return Instance::Secondary;
     }
     // A crashed agent leaves a stale socket; a live one accepted above.
@@ -62,10 +64,10 @@ pub(crate) fn serve(listener: UnixListener, actions: UnboundedSender<Action>) {
             let Ok(stream) = stream else {
                 continue;
             };
-            let mut request = String::new();
-            let _ = stream.take(64).read_to_string(&mut request);
-            if request.trim() == "show" {
-                let _ = actions.send(Action::Show);
+            let mut bytes = Vec::new();
+            let _ = stream.take(64).read_to_end(&mut bytes);
+            if let Some(request) = Request::from_bytes(&bytes) {
+                let _ = actions.send(request.action());
             }
         }
     });

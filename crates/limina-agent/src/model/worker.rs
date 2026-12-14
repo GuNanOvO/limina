@@ -22,9 +22,16 @@ pub async fn worker(
                             model.view = View::Status;
                             model.error = None;
                         }
+                        wake(&repaint, true);
                         refresh(&socket, &model).await;
                     }
                     Action::Minimize => {
+                        // Windows minimizes to the taskbar; hiding to the tray
+                        // is the close button's job. Other platforms keep the
+                        // existing hide/minimize transition.
+                        #[cfg(windows)]
+                        minimize(&repaint);
+                        #[cfg(not(windows))]
                         set_visible(&model, false);
                     }
                     Action::Hide => {
@@ -159,13 +166,18 @@ pub async fn worker(
                         }
                         refresh(&socket, &model).await;
                     }
-                    Action::Pair => show_pair(&socket, &model).await,
+                    Action::Pair => {
+                        show_pair(&model);
+                        wake(&repaint, true);
+                        refresh(&socket, &model).await;
+                    }
                     Action::PairingBack => {
                         if let Ok(mut model) = model.lock() {
                             model.view = model.pairing_return;
                             model.visible = true;
                             model.error = None;
                         }
+                        wake(&repaint, true);
                         refresh(&socket, &model).await;
                     }
                     Action::LanguageChanged => {
@@ -175,12 +187,15 @@ pub async fn worker(
                     }
                     Action::StartPairing => start_pairing(&socket, &model).await,
                     Action::ShowSettings => {
-                        refresh(&socket, &model).await;
                         if let Ok(mut model) = model.lock() {
                             model.visible = true;
                             model.view = View::Settings;
                             model.error = None;
                             model.shortcut_capture = None;
+                        }
+                        wake(&repaint, true);
+                        refresh(&socket, &model).await;
+                        if let Ok(mut model) = model.lock() {
                             if !model.status.role.is_empty() {
                                 model.receiver = ReceiverSettings::from_status(&model.status);
                             }
@@ -202,12 +217,13 @@ pub async fn worker(
                         update_settings(&socket, &model, patch).await;
                     }
                     Action::ShowLayout => {
-                        refresh(&socket, &model).await;
                         if let Ok(mut model) = model.lock() {
                             model.visible = true;
                             model.view = View::Layout;
                             model.error = None;
                         }
+                        wake(&repaint, true);
+                        refresh(&socket, &model).await;
                     }
                     Action::SetTopology(topology) => {
                         let result = control(&socket, &Command::SetTopology { topology }).await;
@@ -407,7 +423,9 @@ pub async fn worker(
                 if let Some(tray) = tray.as_ref() {
                     tray.update().await;
                 }
-                wake(&repaint, model.lock().map(|model| model.visible).unwrap_or(false));
+                // Background work only repaints; explicit reveal actions
+                // already sent their focus request above.
+                wake(&repaint, false);
             }
             _ = tick.tick() => {
                 refresh(&socket, &model).await;

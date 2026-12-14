@@ -11,6 +11,59 @@ pub(crate) const ACCENT: egui::Color32 = egui::Color32::from_rgb(199, 90, 107);
 pub(crate) const ACCENT_DARK: egui::Color32 = egui::Color32::from_rgb(166, 66, 82);
 pub(crate) const ERROR: egui::Color32 = egui::Color32::from_rgb(157, 38, 44);
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Border drawn around the frameless window on Windows, where the desktop
+/// otherwise shows no window edge or shadow against a light background.
+#[cfg(windows)]
+pub(crate) const WINDOW_BORDER: egui::Color32 = egui::Color32::from_rgb(201, 197, 194);
+
+/// Font files that carry the CJK glyphs the Chinese interface needs. The
+/// first readable file is appended to every family so Latin text keeps using
+/// Inter.
+fn cjk_candidates() -> Vec<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        windows_cjk_candidates(
+            std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .as_deref(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        ]
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .collect()
+    }
+}
+
+/// Windows does not ship Noto CJK; Microsoft YaHei and the traditional
+/// fallbacks live in the system font directory. `%SystemRoot%` is
+/// authoritative, with the default location for stripped environments.
+#[cfg(any(windows, test))]
+fn windows_cjk_candidates(root: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    const FILES: [&str; 6] = [
+        "msyh.ttc",
+        "msyhbd.ttc",
+        "simhei.ttf",
+        "simsun.ttc",
+        "YuGothR.ttc",
+        "msjh.ttc",
+    ];
+    let fonts = match root {
+        Some(root) => root.join("Fonts"),
+        // Keep the default location in path form so it stays platform
+        // agnostic for the pure test below.
+        None => std::path::PathBuf::from(r"C:\Windows").join("Fonts"),
+    };
+    FILES.iter().map(|name| fonts.join(name)).collect()
+}
 
 pub(crate) fn semibold_family() -> egui::FontFamily {
     egui::FontFamily::Name(std::sync::Arc::from("inter-semibold"))
@@ -67,14 +120,9 @@ impl AgentApp {
                 "../../assets/Inter-Bold.ttf"
             ))),
         );
-        let cjk_paths = [
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-        ];
-        let cjk = cjk_paths.iter().find_map(|path| std::fs::read(path).ok());
+        let cjk = cjk_candidates()
+            .into_iter()
+            .find_map(|path| std::fs::read(path).ok());
         if let Some(bytes) = cjk {
             fonts.font_data.insert(
                 "cjk".to_owned(),
@@ -183,5 +231,31 @@ impl AgentApp {
         visuals.widgets.open.bg_stroke = egui::Stroke::new(1.5_f32, INK);
         visuals.widgets.open.fg_stroke = egui::Stroke::new(1.5_f32, CANVAS);
         visuals
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windows_cjk_candidates;
+    use std::path::Path;
+
+    #[test]
+    fn windows_cjk_fonts_prefer_microsoft_yahei() {
+        let root = Path::new("C:\\Windows");
+        let paths = windows_cjk_candidates(Some(root));
+        assert_eq!(paths[0], root.join("Fonts").join("msyh.ttc"));
+        assert_eq!(paths[0].file_name().unwrap(), "msyh.ttc");
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.file_name().unwrap() == "simhei.ttf")
+        );
+    }
+
+    #[test]
+    fn windows_cjk_fonts_fall_back_to_the_default_font_directory() {
+        let paths = windows_cjk_candidates(None);
+        assert_eq!(paths[0].file_name().unwrap(), "msyh.ttc");
+        assert_eq!(paths[0].parent().unwrap().file_name().unwrap(), "Fonts");
     }
 }

@@ -14,6 +14,8 @@ use crate::i18n::{Key, t};
 use crate::model::{Action, Model, View};
 use crate::settings::Settings;
 
+#[cfg(windows)]
+use theme::WINDOW_BORDER;
 use theme::{CANVAS, INK, semibold};
 
 pub struct AgentApp {
@@ -100,36 +102,37 @@ impl eframe::App for AgentApp {
         if !model.visible {
             return;
         }
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(CANVAS)
-                    .inner_margin(egui::Margin::same(28)),
-            )
-            .show(ctx, |ui| {
-                Self::title_bar(ui, ctx, &model, &self.actions, self.native_wayland);
-                if matches!(model.view, View::Status | View::Layout | View::Settings) {
-                    Self::nav_bar(ui, &model, &self.actions);
-                }
-                egui::ScrollArea::vertical()
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        match model.view {
-                            View::Pairing => Self::pairing_view(ui, &mut model, &self.actions),
-                            View::Layout => {
-                                views::layout::layout_view(ui, &mut model, &self.actions)
-                            }
-                            View::Settings => Self::settings_view(
-                                ui,
-                                &mut model,
-                                &mut self.settings,
-                                &self.actions,
-                            ),
-                            View::Status => Self::status_view(ui, &mut model, &self.actions),
+        // A frameless Windows window has no desktop-drawn edge or shadow;
+        // a hairline outline keeps the white canvas distinct from the
+        // background.
+        #[cfg(windows)]
+        let panel = egui::Frame::NONE
+            .fill(CANVAS)
+            .stroke(egui::Stroke::new(1.0_f32, WINDOW_BORDER))
+            .inner_margin(egui::Margin::same(28));
+        #[cfg(not(windows))]
+        let panel = egui::Frame::NONE
+            .fill(CANVAS)
+            .inner_margin(egui::Margin::same(28));
+        egui::CentralPanel::default().frame(panel).show(ctx, |ui| {
+            Self::title_bar(ui, ctx, &model, &self.actions, self.native_wayland);
+            if matches!(model.view, View::Status | View::Layout | View::Settings) {
+                Self::nav_bar(ui, &model, &self.actions);
+            }
+            egui::ScrollArea::vertical()
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    match model.view {
+                        View::Pairing => Self::pairing_view(ui, &mut model, &self.actions),
+                        View::Layout => views::layout::layout_view(ui, &mut model, &self.actions),
+                        View::Settings => {
+                            Self::settings_view(ui, &mut model, &mut self.settings, &self.actions)
                         }
-                    });
-            });
+                        View::Status => Self::status_view(ui, &mut model, &self.actions),
+                    }
+                });
+        });
         modals::network_confirm_dialog(ctx, &mut model, &self.actions);
         modals::diagnostics_dialog(&self.log_path, &mut self.diagnostics_error, ctx, &mut model);
         if self.quitting {

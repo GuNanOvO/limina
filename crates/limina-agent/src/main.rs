@@ -41,6 +41,10 @@ struct Args {
     /// Use the GPU OpenGL context instead of the software fallback.
     #[arg(long)]
     hardware_gl: bool,
+    /// Start hidden in the tray. Used by the login autostart entry; a plain
+    /// launch opens the window on Windows.
+    #[arg(long, alias = "autostart")]
+    minimized: bool,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -124,7 +128,17 @@ fn main() -> eframe::Result<()> {
         tracing::error!("XDG_RUNTIME_DIR is not set");
         return Ok(());
     };
-    let instance = instance::claim();
+    let request = if args.pair {
+        instance::Request::Pair
+    } else {
+        match args.view {
+            Some(StartView::Pair) => instance::Request::Pair,
+            Some(StartView::Layout) => instance::Request::Layout,
+            Some(StartView::Settings) => instance::Request::Settings,
+            Some(StartView::Status) | None => instance::Request::Show,
+        }
+    };
+    let instance = instance::claim(request);
     if matches!(instance, instance::Instance::Secondary) {
         return Ok(());
     }
@@ -139,8 +153,12 @@ fn main() -> eframe::Result<()> {
         Some(StartView::Layout) => View::Layout,
         Some(StartView::Settings) => View::Settings,
     };
+    // A plain launch (double-click) opens the window on Windows; the login
+    // autostart entry passes --minimized. Linux keeps its tray-first launch.
+    let wants_window =
+        args.show || args.pair || args.view.is_some() || (cfg!(windows) && !args.minimized);
     let model = Arc::new(Mutex::new(Model {
-        visible: args.show || args.pair || args.view.is_some(),
+        visible: wants_window,
         view: start_view,
         ..Model::default()
     }));
@@ -219,6 +237,13 @@ fn main() -> eframe::Result<()> {
         native,
         Box::new(move |cc| {
             AgentApp::install_style(&cc.egui_ctx);
+            // Publish the context before the first update: a hidden start
+            // never gets a frame, so tray and second-launch wake requests
+            // must be able to reach egui from the worker thread.
+            if let Ok(mut slot) = repaint_for_app.lock() {
+                *slot = Some(cc.egui_ctx.clone());
+            }
+            cc.egui_ctx.request_repaint();
             Ok(Box::new(AgentApp::new(
                 model_for_app,
                 actions_for_app,
@@ -231,7 +256,6 @@ fn main() -> eframe::Result<()> {
         }),
     );
     if let Err(err) = &result {
-        tracing::error!(%err, "limina-agent exited with an error");
         tracing::error!(%err, "limina-agent exited with an error");
     }
     result

@@ -147,7 +147,9 @@ pub(super) async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
     }
 }
 
-pub(super) async fn show_pair(socket: &Path, model: &Arc<Mutex<Model>>) {
+/// Reveal the pairing window without waiting for a status round-trip; the
+/// caller refreshes afterwards.
+pub(super) fn show_pair(model: &Arc<Mutex<Model>>) {
     if let Ok(mut model) = model.lock() {
         model.visible = true;
         if model.view != View::Pairing {
@@ -156,7 +158,6 @@ pub(super) async fn show_pair(socket: &Path, model: &Arc<Mutex<Model>>) {
         model.view = View::Pairing;
         model.error = None;
     }
-    refresh(socket, model).await;
 }
 
 pub(super) async fn start_pairing(socket: &Path, model: &Arc<Mutex<Model>>) {
@@ -227,13 +228,31 @@ pub(super) async fn update_settings(
     }
 }
 
-pub(super) fn wake(repaint: &Arc<Mutex<Option<eframe::egui::Context>>>, visible: bool) {
+/// Wake the window. `activate` is true only for an explicit reveal (tray
+/// click, second launch, navigation); background refreshes merely repaint so
+/// they never steal the user's focus.
+pub(super) fn wake(repaint: &Arc<Mutex<Option<eframe::egui::Context>>>, activate: bool) {
     if let Ok(ctx) = repaint.lock() {
         if let Some(ctx) = ctx.as_ref() {
-            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(visible));
-            if visible {
+            if activate {
+                // A Windows window minimized with the title-bar button keeps
+                // `model.visible == true`, so this is the only unminimize.
+                #[cfg(windows)]
+                ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
             }
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// Real minimize on Windows; hiding to the tray stays with `Action::Hide`.
+#[cfg(windows)]
+pub(super) fn minimize(repaint: &Arc<Mutex<Option<eframe::egui::Context>>>) {
+    if let Ok(ctx) = repaint.lock() {
+        if let Some(ctx) = ctx.as_ref() {
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(true));
             ctx.request_repaint();
         }
     }

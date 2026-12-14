@@ -16,3 +16,79 @@ pub(crate) use windows::{Instance, claim, serve};
 
 #[cfg(not(any(unix, windows)))]
 compile_error!("limina-agent single-instance support requires Unix or Windows");
+
+use crate::model::Action;
+
+/// Window a second invocation asks the running agent to reveal. The payload
+/// travels as a short ASCII token, so both single-instance backends share it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Request {
+    Show,
+    Pair,
+    Layout,
+    Settings,
+}
+
+impl Request {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Show => "show",
+            Self::Pair => "pair",
+            Self::Layout => "layout",
+            Self::Settings => "settings",
+        }
+    }
+
+    /// Decode a request; any non-empty unknown token degrades to `Show`.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(bytes).ok()?.trim();
+        if text.is_empty() {
+            return None;
+        }
+        Some(match text {
+            "pair" => Self::Pair,
+            "layout" => Self::Layout,
+            "settings" => Self::Settings,
+            _ => Self::Show,
+        })
+    }
+
+    pub(crate) fn action(self) -> Action {
+        match self {
+            Self::Show => Action::Show,
+            Self::Pair => Action::Pair,
+            Self::Layout => Action::ShowLayout,
+            Self::Settings => Action::ShowSettings,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Request;
+    use crate::model::Action;
+
+    #[test]
+    fn request_tokens_round_trip_to_actions() {
+        for request in [
+            Request::Show,
+            Request::Pair,
+            Request::Layout,
+            Request::Settings,
+        ] {
+            assert_eq!(
+                Request::from_bytes(request.as_str().as_bytes()),
+                Some(request)
+            );
+            let mut line = request.as_str().as_bytes().to_vec();
+            line.push(b'\n');
+            assert_eq!(Request::from_bytes(&line), Some(request));
+        }
+        assert_eq!(Request::from_bytes(b"pair\n"), Some(Request::Pair));
+        assert_eq!(Request::from_bytes(b"unknown"), Some(Request::Show));
+        assert_eq!(Request::from_bytes(b"  \n"), None);
+        assert_eq!(Request::from_bytes(b""), None);
+        assert!(matches!(Request::Pair.action(), Action::Pair));
+        assert!(matches!(Request::Layout.action(), Action::ShowLayout));
+    }
+}
