@@ -1,0 +1,254 @@
+use super::*;
+
+pub(super) fn command_timeout(command: &Command) -> Duration {
+    match command {
+        Command::Status | Command::Shutdown => Duration::from_secs(2),
+        _ => Duration::from_secs(40),
+    }
+}
+
+pub(super) async fn control(socket: &Path, command: &Command) -> Result<Reply, String> {
+    tokio::time::timeout(command_timeout(command), control_inner(socket, command))
+        .await
+        .map_err(|_| t(Key::ErrorDaemonTimeout).to_owned())?
+}
+
+pub(super) async fn control_inner(socket: &Path, command: &Command) -> Result<Reply, String> {
+    let mut client = crate::platform::control::connect(socket)
+        .await
+        .map_err(|err| i18n::format(Key::ErrorDaemonUnavailable, &[("error", &err.to_string())]))?;
+    let line = serde_json::to_string(command).map_err(|err| err.to_string())?;
+    client
+        .write_line(&line)
+        .await
+        .map_err(|err| i18n::format(Key::ErrorControlWrite, &[("error", &err.to_string())]))?;
+    let mut reply = String::new();
+    client
+        .read_line(&mut reply)
+        .await
+        .map_err(|err| i18n::format(Key::ErrorControlRead, &[("error", &err.to_string())]))?;
+    serde_json::from_str(reply.trim())
+        .map_err(|err| i18n::format(Key::ErrorInvalidReply, &[("error", &err.to_string())]))
+}
+
+pub(super) fn reply_error_text(reply: &Reply) -> String {
+    match reply.code {
+        Some(code) => i18n::error_text(code, &reply.params),
+        None => reply.message.clone(),
+    }
+}
+
+pub(super) fn setup_error_text(error: SetupError) -> String {
+    match error {
+        SetupError::SudoFailed(error) => i18n::format(Key::SetupSudoFailed, &[("error", &error)]),
+        SetupError::PkexecFailed(error) => {
+            i18n::format(Key::SetupPkexecFailed, &[("error", &error)])
+        }
+        SetupError::HelperMissing => t(Key::SetupHelperMissing).to_owned(),
+        SetupError::Unsupported => t(Key::SetupFailed).to_owned(),
+        SetupError::Multiple(errors) => errors
+            .into_iter()
+            .map(setup_error_text)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+pub(super) fn apply_reply(model: &Arc<Mutex<Model>>, reply: Reply) {
+    let error_text = (!reply.ok).then(|| reply_error_text(&reply));
+    if let Ok(mut model) = model.lock() {
+        if let Some(status) = reply.status {
+            model.status = status;
+        }
+        model.busy = false;
+        if reply.ok {
+            model.error = None;
+        } else {
+            model.error = error_text;
+        }
+    }
+}
+
+pub(super) fn set_error(model: &Arc<Mutex<Model>>, error: String) {
+    if let Ok(mut model) = model.lock() {
+        model.busy = false;
+        model.error = Some(error);
+    }
+}
+
+pub(super) fn set_visible(model: &Arc<Mutex<Model>>, visible: bool) {
+    if let Ok(mut model) = model.lock() {
+        model.visible = visible;
+    }
+}
+
+pub(super) async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
+    match control(socket, &Command::Status).await {
+        Ok(reply) => {
+            if let Ok(mut model) = model.lock() {
+                if let Some(status) = reply.status {
+                    let was_offline = model.status.role.is_empty();
+                    if model.view != View::Settings || was_offline {
+                        model.receiver = ReceiverSettings::from_status(&status);
+                    }
+                    model.status = status;
+                }
+                model.link_error = None;
+                let pairing = model.status.pairing.clone();
+                if let Some(error) = model.status.pairing_error.clone() {
+                    model.error = Some(error);
+                    model.busy = false;
+                    model.pairing = None;
+                } else if let Some(result) = model.status.pairing_result.clone() {
+                    if model.last_pairing_result.as_deref() != Some(result.as_str()) {
+                        model.notice = Some(
+                            match (
+                                model.status.pairing_peer_name.as_deref(),
+                                model.status.pairing_peer_fingerprint.as_deref(),
+                                model.status.local_name.as_deref(),
+                            ) {
+                                (Some(peer), Some(fingerprint), Some(local)) => i18n::format(
+                                    Key::NoticePairingCompletedDetail,
+                                    &[
+                                        ("peer", i18n::display_device_name(peer)),
+                                        ("fingerprint", fingerprint),
+                                        ("local", i18n::display_device_name(local)),
+                                    ],
+                                ),
+                                _ => result.clone(),
+                            },
+                        );
+                        if model.view == View::Pairing {
+                            model.view = model.pairing_return;
+                        }
+                        model.last_pairing_result = Some(result);
+                    }
+                    model.pairing = pairing;
+                } else if model.status.pairing_active {
+                    if pairing.is_some() {
+                        model.pairing = pairing;
+                    }
+                } else {
+                    if pairing.is_none() && model.pairing.is_some() {
+                        model.notice = Some(t(Key::PairingEnded).to_owned());
+                    }
+                    model.pairing = pairing;
+                }
+            }
+        }
+        Err(err) => {
+            if let Ok(mut model) = model.lock() {
+                model.link_error = Some(err);
+                model.busy = false;
+                model.pairing = None;
+                model.status.connected = false;
+            }
+        }
+    }
+}
+
+pub(super) async fn show_pair(socket: &Path, model: &Arc<Mutex<Model>>) {
+    if let Ok(mut model) = model.lock() {
+        model.visible = true;
+        if model.view != View::Pairing {
+            model.pairing_return = model.view;
+        }
+        model.view = View::Pairing;
+        model.error = None;
+    }
+    refresh(socket, model).await;
+}
+
+pub(super) async fn start_pairing(socket: &Path, model: &Arc<Mutex<Model>>) {
+    if let Ok(mut model) = model.lock() {
+        model.busy = true;
+        model.error = None;
+    }
+    let reply = control(socket, &Command::PairStart { listen: None }).await;
+    match reply {
+        Ok(reply) => {
+            let pairing = reply
+                .status
+                .as_ref()
+                .and_then(|status| status.pairing.clone());
+            apply_reply(model, reply);
+            if let Ok(mut model) = model.lock() {
+                if let Some(pairing) = pairing {
+                    model.pairing = Some(pairing);
+                }
+                model.notice = None;
+            }
+        }
+        Err(err) => {
+            if let Ok(mut model) = model.lock() {
+                model.busy = false;
+                model.error = Some(err);
+            }
+        }
+    }
+}
+
+pub(super) async fn cancel(socket: &Path, model: &Arc<Mutex<Model>>) {
+    let result = control(socket, &Command::PairCancel).await;
+    if let Ok(mut model) = model.lock() {
+        model.busy = false;
+        if result.is_ok() {
+            model.pairing = None;
+            model.notice = Some(t(Key::NoticePairingCancelled).to_owned());
+        } else if let Err(err) = result {
+            model.error = Some(err);
+        }
+    }
+}
+
+pub(super) async fn update_settings(
+    socket: &Path,
+    model: &Arc<Mutex<Model>>,
+    patch: SettingsPatch,
+) {
+    let shortcuts_changed = patch.blocked_shortcuts.is_some();
+    let result = control(socket, &Command::UpdateSettings { patch }).await;
+    let ok = matches!(&result, Ok(reply) if reply.ok);
+    match result {
+        Ok(reply) if reply.ok => apply_reply(model, reply),
+        Ok(reply) => set_error(model, reply_error_text(&reply)),
+        Err(err) => set_error(model, err),
+    }
+    refresh(socket, model).await;
+    if ok {
+        if let Ok(mut model) = model.lock() {
+            let pending_shortcuts = model.receiver.blocked_shortcuts.clone();
+            model.receiver = ReceiverSettings::from_status(&model.status);
+            if !shortcuts_changed {
+                model.receiver.blocked_shortcuts = pending_shortcuts;
+            }
+            model.notice = Some(t(Key::SettingsSaved).to_owned());
+        }
+    }
+}
+
+pub(super) fn wake(repaint: &Arc<Mutex<Option<eframe::egui::Context>>>, visible: bool) {
+    if let Ok(ctx) = repaint.lock() {
+        if let Some(ctx) = ctx.as_ref() {
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(visible));
+            if visible {
+                ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
+pub(super) async fn attempt_resume(socket: &Path, model: &Arc<Mutex<Model>>) {
+    let result = control(socket, &Command::Capture { enabled: true }).await;
+    if let Ok(mut model) = model.lock() {
+        match result {
+            Ok(reply) if reply.ok => {
+                model.error = None;
+                model.auto_resume_pending = false;
+            }
+            Ok(reply) => model.error = Some(reply_error_text(&reply)),
+            Err(err) => model.error = Some(err),
+        }
+    }
+}
