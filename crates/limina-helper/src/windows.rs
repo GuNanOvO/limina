@@ -131,9 +131,13 @@ impl WindowsState {
                 events: vec![event],
             })
             .await?;
-        if event.kind != 0 {
-            return Ok(());
+        if event.kind == 0 {
+            self.report_cursor_edge().await?;
         }
+        Ok(())
+    }
+
+    async fn report_cursor_edge(&mut self) -> std::io::Result<()> {
         let Some((x, y)) = display::cursor_position() else {
             return Ok(());
         };
@@ -296,6 +300,9 @@ impl Session for WindowsState {
                     }
                     Some(WindowsMonitorEvent::Pointer) => {
                         self.write.write_json_line(&WireMessage::LocalActivity { key: false }).await?;
+                        // Local pointer events are available even while capture is
+                        // paused; this is the state that originates a handoff.
+                        self.report_cursor_edge().await?;
                     }
                     None => return Ok(Step::Stop),
                 }

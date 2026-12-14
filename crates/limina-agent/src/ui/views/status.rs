@@ -58,6 +58,7 @@ fn session_label(value: &str) -> &'static str {
         "allowed" => t(Key::StatusSessionAllowed),
         "locked" => t(Key::StatusSessionLocked),
         "inactive" => t(Key::StatusSessionInactive),
+        "blocked" => t(Key::StatusSessionBlocked),
         _ => t(Key::StatusSessionUnknown),
     }
 }
@@ -581,6 +582,15 @@ impl AgentApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::{Lang, set_lang};
+
+    #[test]
+    fn blocked_session_is_labeled_like_the_daemon_state() {
+        set_lang(Lang::En);
+        assert_eq!(session_label("blocked"), "blocked");
+        set_lang(Lang::Zh);
+        assert_eq!(session_label("blocked"), "已阻止");
+    }
 
     #[test]
     fn focus_title_tracks_capture_and_remote_focus() {
