@@ -334,6 +334,10 @@ pub struct NetworkRecord {
     pub membership_epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<TopologyAnnounce>,
+    /// Members removed from this network, used to prevent stale same-epoch
+    /// snapshots from resurrecting a departed member.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_members: Vec<PeerId>,
 }
 
 impl NetworkRecord {
@@ -357,6 +361,7 @@ impl NetworkRecord {
             closed: false,
             membership_epoch: 1,
             topology: None,
+            removed_members: Vec::new(),
         })
     }
 }

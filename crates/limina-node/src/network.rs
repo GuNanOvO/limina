@@ -15,6 +15,7 @@ pub struct NetworkState {
     local: PeerId,
     local_name: String,
     topology: Option<Topology>,
+    removed_members: std::collections::HashSet<PeerId>,
 }
 
 impl NetworkState {
@@ -26,11 +27,16 @@ impl NetworkState {
                 .and_then(|announce| Topology::from_announcement(announce).ok()),
             None => None,
         };
+        let removed_members = store
+            .active_record()
+            .map(|record| record.removed_members.iter().copied().collect())
+            .unwrap_or_default();
         Ok(Self {
             store,
             local,
             local_name: "node".to_owned(),
             topology,
+            removed_members,
         })
     }
 
@@ -46,6 +52,35 @@ impl NetworkState {
         self.topology.as_ref()
     }
 
+    pub fn removed_members(&self) -> std::collections::HashSet<PeerId> {
+        self.removed_members.clone()
+    }
+
+    pub fn remember_removed_member(&mut self, peer: PeerId) {
+        self.removed_members.insert(peer);
+    }
+
+    pub fn clear_removed_member(&mut self, peer: PeerId) -> Result<(), Box<dyn std::error::Error>> {
+        if self.removed_members.remove(&peer) {
+            self.persist_removed_members()?;
+        }
+        Ok(())
+    }
+
+    fn persist_removed_members(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(id) = self.store.active().map(ToOwned::to_owned) else {
+            return Ok(());
+        };
+        let Some(mut record) = self.store.get(&id).cloned() else {
+            return Ok(());
+        };
+        let mut removed: Vec<PeerId> = self.removed_members.iter().copied().collect();
+        removed.sort_by_key(|peer| peer.0);
+        record.removed_members = removed;
+        self.store.upsert(record)?;
+        Ok(())
+    }
+
     pub fn create(&mut self, name: &str) -> Result<(String, bool), Box<dyn std::error::Error>> {
         let id = random_network_id()?;
         let topology = Topology::empty(self.local, &self.local_name);
@@ -56,6 +91,7 @@ impl NetworkState {
         if active {
             self.store.set_active(Some(id.clone()))?;
             self.topology = Some(topology);
+            self.removed_members.clear();
         }
         Ok((id, active))
     }
@@ -71,6 +107,11 @@ impl NetworkState {
                 .unwrap_or_else(|| Topology::empty(self.local, &self.local_name));
             self.store.set_active(Some(id.clone()))?;
             self.topology = Some(topology);
+            self.removed_members = self
+                .store
+                .get(&id)
+                .map(|record| record.removed_members.iter().copied().collect())
+                .unwrap_or_default();
             self.persist_topology()?;
         }
         Ok(id)
@@ -108,6 +149,11 @@ impl NetworkState {
             .unwrap_or_else(|| Topology::empty(self.local, &self.local_name));
         self.store.set_active(Some(id.to_owned()))?;
         self.topology = Some(topology);
+        self.removed_members = self
+            .store
+            .get(id)
+            .map(|record| record.removed_members.iter().copied().collect())
+            .unwrap_or_default();
         self.persist_topology()?;
         Ok(())
     }
@@ -130,6 +176,7 @@ impl NetworkState {
         if self.store.active().is_none() {
             self.store.set_active(Some(id.to_owned()))?;
             self.topology = Some(Topology::from_announcement(topology)?);
+            self.removed_members.clear();
             return Ok(true);
         }
         Ok(false)
@@ -146,6 +193,7 @@ impl NetworkState {
         }
         if self.store.active() == Some(id) {
             self.topology = None;
+            self.removed_members.clear();
         }
         Ok(self.store.remove(id)?)
     }
@@ -165,6 +213,7 @@ impl NetworkState {
         }
         if self.store.active() == Some(id) {
             self.topology = None;
+            self.removed_members.clear();
         }
         self.store.mark_closed(id, epoch)?;
         Ok(true)
@@ -176,6 +225,7 @@ impl NetworkState {
             return Ok(None);
         };
         self.topology = None;
+        self.removed_members.clear();
         self.store.remove(&id)?;
         Ok(Some(id))
     }
@@ -188,6 +238,7 @@ impl NetworkState {
             return Ok(None);
         };
         self.topology = None;
+        self.removed_members.clear();
         self.store.mark_closed(&id, epoch)?;
         Ok(Some(id))
     }
@@ -197,6 +248,7 @@ impl NetworkState {
         self.store.mark_closed(id, epoch)?;
         if was_active {
             self.topology = None;
+            self.removed_members.clear();
         }
         Ok(())
     }
@@ -305,8 +357,11 @@ impl NetworkState {
         announcement: TopologyAnnounce,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let topology = Topology::from_announcement(announcement)?;
-        self.topology = Some(topology);
-        self.persist_topology()?;
+        let previous = self.topology.replace(topology);
+        if let Err(err) = self.persist_topology() {
+            self.topology = previous;
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -418,6 +473,7 @@ impl NetworkState {
         peer: PeerId,
         name: &str,
     ) -> Result<Option<TopologyAnnounce>, Box<dyn std::error::Error>> {
+        let was_removed = self.removed_members.remove(&peer);
         let local = self.local;
         let changed = {
             let Some(topology) = self.topology.as_mut() else {
@@ -432,8 +488,11 @@ impl NetworkState {
             }
         };
         if changed.is_some() {
+            self.persist_removed_members()?;
             self.bump_membership()?;
             self.persist_topology()?;
+        } else if was_removed {
+            self.persist_removed_members()?;
         }
         Ok(changed)
     }
@@ -455,7 +514,11 @@ impl NetworkState {
                 None
             }
         };
-        if changed.is_some() {
+        if let Some(announcement) = changed.as_ref() {
+            if !announcement.nodes.iter().any(|node| node.peer == peer) {
+                self.removed_members.insert(peer);
+            }
+            self.persist_removed_members()?;
             self.bump_membership()?;
             self.persist_topology()?;
         }

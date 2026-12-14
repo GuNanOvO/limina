@@ -2729,6 +2729,548 @@ mod runtime_event_tests {
         assert!(store.get_in(&dormant, dormant_peer).is_none());
     }
 
+    fn add_snapshot_peer(
+        runtime: &mut Runtime,
+        network: &str,
+        peer: PeerId,
+        name: &str,
+    ) -> PeerRecord {
+        let record = PeerRecord::new_with_cert(peer, name, None, Some(vec![peer.0[0]]))
+            .expect("peer record")
+            .with_network(network.to_owned())
+            .expect("network membership");
+        runtime
+            .peer_store
+            .lock()
+            .expect("peer store mutex")
+            .insert_if_absent(record.clone())
+            .expect("store peer");
+        record
+    }
+
+    #[tokio::test]
+    async fn same_epoch_snapshot_merges_membership_and_topology_then_stays_stable() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let local = runtime.local;
+        let b = PeerId([0xf1; 16]);
+        let c = PeerId([0xf2; 16]);
+        let d = PeerId([0xf3; 16]);
+        let b_record = add_snapshot_peer(runtime, &home, b, "peer-b");
+        let _c_record = add_snapshot_peer(runtime, &home, c, "peer-c");
+        let d_record = add_snapshot_peer(runtime, &home, d, "peer-d");
+        {
+            let mut state = runtime.network_state.lock().expect("network state mutex");
+            let mut local_topology = limina_layout::Topology::empty(local, "test-node");
+            local_topology.upsert_node(b, "peer-b").expect("b node");
+            local_topology.upsert_node(c, "peer-c").expect("c node");
+            let mut announcement = local_topology
+                .set_edge(local, local, Side::Right, b)
+                .expect("local edge");
+            announcement.revision = 2;
+            state
+                .replace_topology(announcement)
+                .expect("local topology");
+        }
+        let mut incoming_topology = limina_layout::Topology::empty(b, "peer-b");
+        incoming_topology
+            .upsert_node(local, "test-node")
+            .expect("local node");
+        incoming_topology.upsert_node(d, "peer-d").expect("d node");
+        let mut incoming_announcement = incoming_topology
+            .set_edge(b, b, Side::Right, d)
+            .expect("incoming edge");
+        incoming_announcement.revision = 2;
+        let incoming_members = vec![member_info(&b_record), member_info(&d_record)];
+
+        runtime
+            .on_network_snapshot(
+                b,
+                home.clone(),
+                1,
+                incoming_members.clone(),
+                Some(incoming_announcement.clone()),
+            )
+            .await;
+
+        let merged = {
+            let state = runtime.network_state.lock().expect("network state mutex");
+            assert_eq!(
+                state
+                    .store()
+                    .get(&home)
+                    .map(|record| record.membership_epoch),
+                Some(2)
+            );
+            state.topology().expect("merged topology").announcement()
+        };
+        let nodes: std::collections::HashSet<PeerId> =
+            merged.nodes.iter().map(|node| node.peer).collect();
+        assert_eq!(nodes, [local, b, c, d].into_iter().collect());
+        assert!(
+            merged
+                .edges
+                .iter()
+                .any(|edge| edge.from == local && edge.side == Side::Right && edge.to == b)
+        );
+        assert!(
+            merged
+                .edges
+                .iter()
+                .any(|edge| edge.from == b && edge.side == Side::Right && edge.to == d)
+        );
+        {
+            let store = runtime.peer_store.lock().expect("peer store mutex");
+            assert!(store.contains_in(&home, b));
+            assert!(store.contains_in(&home, c));
+            assert!(store.contains_in(&home, d));
+        }
+
+        let snapshot = build_snapshot(
+            &runtime.network_state,
+            &runtime.peer_store,
+            runtime.local,
+            &runtime.name,
+            runtime.identity.tls().cert_der(),
+        )
+        .expect("merged snapshot");
+        let MeshMessage::NetworkSnapshot {
+            epoch,
+            members,
+            topology,
+            ..
+        } = snapshot
+        else {
+            panic!("snapshot message");
+        };
+        runtime
+            .on_network_snapshot(b, home.clone(), epoch, members, topology)
+            .await;
+        assert_eq!(
+            runtime
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .store()
+                .get(&home)
+                .map(|record| record.membership_epoch),
+            Some(2),
+            "repeated merged snapshots must not bump the epoch"
+        );
+
+        let before_stale = runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .topology()
+            .expect("topology")
+            .announcement();
+        runtime
+            .on_network_snapshot(
+                b,
+                home.clone(),
+                1,
+                incoming_members,
+                Some(incoming_announcement),
+            )
+            .await;
+        let after_stale = runtime.network_state.lock().expect("network state mutex");
+        assert_eq!(
+            after_stale.topology().expect("topology").announcement(),
+            before_stale
+        );
+        assert_eq!(
+            after_stale
+                .store()
+                .get(&home)
+                .map(|record| record.membership_epoch),
+            Some(2)
+        );
+    }
+
+    fn snapshot_parts(runtime: &Runtime) -> (u64, Vec<MemberInfo>, Option<TopologyAnnounce>) {
+        match build_snapshot(
+            &runtime.network_state,
+            &runtime.peer_store,
+            runtime.local,
+            &runtime.name,
+            runtime.identity.tls().cert_der(),
+        )
+        .expect("snapshot")
+        {
+            MeshMessage::NetworkSnapshot {
+                epoch,
+                members,
+                topology,
+                ..
+            } => (epoch, members, topology),
+            other => panic!("unexpected snapshot message: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn two_nodes_exchange_concurrent_joins_and_converge() {
+        let mut a_node = test_node(None).await;
+        let mut b_node = test_node(None).await;
+        allow_session(&mut a_node.runtime);
+        allow_session(&mut b_node.runtime);
+        let network = join_network(&mut a_node.runtime, "home");
+        assert_eq!(network, join_network(&mut b_node.runtime, "home"));
+        let a = a_node.runtime.local;
+        let b = b_node.runtime.local;
+        a_node.runtime.name = "node-a".to_owned();
+        b_node.runtime.name = "node-b".to_owned();
+        let c = PeerId([0xf7; 16]);
+        let d = PeerId([0xf8; 16]);
+        add_snapshot_peer(&mut a_node.runtime, &network, b, "node-b");
+        add_snapshot_peer(&mut a_node.runtime, &network, c, "node-c");
+        add_snapshot_peer(&mut b_node.runtime, &network, a, "node-a");
+        add_snapshot_peer(&mut b_node.runtime, &network, d, "node-d");
+        {
+            let mut state = a_node
+                .runtime
+                .network_state
+                .lock()
+                .expect("network state mutex");
+            let mut topology = limina_layout::Topology::empty(a, "node-a");
+            topology.upsert_node(b, "node-b").expect("b node");
+            topology.upsert_node(c, "node-c").expect("c node");
+            let mut announcement = topology.set_edge(a, a, Side::Right, b).expect("a edge");
+            announcement.revision = 2;
+            state.replace_topology(announcement).expect("a topology");
+        }
+        {
+            let mut state = b_node
+                .runtime
+                .network_state
+                .lock()
+                .expect("network state mutex");
+            let mut topology = limina_layout::Topology::empty(b, "node-b");
+            topology.upsert_node(a, "node-a").expect("a node");
+            topology.upsert_node(d, "node-d").expect("d node");
+            let mut announcement = topology.set_edge(b, b, Side::Right, d).expect("b edge");
+            announcement.revision = 2;
+            state.replace_topology(announcement).expect("b topology");
+        }
+
+        let (epoch_b, members_b, topology_b) = snapshot_parts(&b_node.runtime);
+        a_node
+            .runtime
+            .on_network_snapshot(b, network.clone(), epoch_b, members_b, topology_b)
+            .await;
+        let (epoch_a, members_a, topology_a) = snapshot_parts(&a_node.runtime);
+        assert_eq!(epoch_a, 2);
+        b_node
+            .runtime
+            .on_network_snapshot(a, network.clone(), epoch_a, members_a, topology_a)
+            .await;
+        let merged_a = a_node
+            .runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .topology()
+            .expect("a topology")
+            .announcement();
+        let (merged_b, epoch_b2, nodes_b) = {
+            let state = b_node
+                .runtime
+                .network_state
+                .lock()
+                .expect("network state mutex");
+            (
+                state.topology().expect("b topology").announcement(),
+                state.membership_epoch(),
+                state
+                    .topology()
+                    .expect("b topology")
+                    .nodes()
+                    .iter()
+                    .map(|node| node.peer)
+                    .collect::<std::collections::HashSet<_>>(),
+            )
+        };
+        assert_eq!(epoch_b2, 2);
+        assert_eq!(
+            merged_a, merged_b,
+            "both nodes must adopt the same merged topology"
+        );
+        assert_eq!(nodes_b, [a, b, c, d].into_iter().collect());
+
+        let (epoch_back, members_back, topology_back) = snapshot_parts(&b_node.runtime);
+        a_node
+            .runtime
+            .on_network_snapshot(b, network.clone(), epoch_back, members_back, topology_back)
+            .await;
+        let state = a_node
+            .runtime
+            .network_state
+            .lock()
+            .expect("network state mutex");
+        assert_eq!(state.membership_epoch(), 2);
+        assert_eq!(
+            state.topology().expect("a topology").announcement(),
+            merged_a,
+            "a repeated merged snapshot must not oscillate"
+        );
+        drop(state);
+        assert!(
+            b_node
+                .runtime
+                .peer_store
+                .lock()
+                .expect("peer store mutex")
+                .contains_in(&network, c)
+        );
+        assert!(
+            a_node
+                .runtime
+                .peer_store
+                .lock()
+                .expect("peer store mutex")
+                .contains_in(&network, d)
+        );
+    }
+
+    #[tokio::test]
+    async fn same_epoch_snapshot_does_not_resurrect_a_departed_member() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let local = runtime.local;
+        let b = PeerId([0xf9; 16]);
+        let departed = PeerId([0xfa; 16]);
+        let joined = PeerId([0xfb; 16]);
+        let b_record = add_snapshot_peer(runtime, &home, b, "peer-b");
+        let departed_record = add_snapshot_peer(runtime, &home, departed, "peer-left");
+        let joined_record = add_snapshot_peer(runtime, &home, joined, "peer-joined");
+        {
+            let mut state = runtime.network_state.lock().expect("network state mutex");
+            let mut topology = limina_layout::Topology::empty(local, "test-node");
+            topology.upsert_node(b, "peer-b").expect("b node");
+            topology
+                .upsert_node(departed, "peer-left")
+                .expect("departed node");
+            state
+                .replace_topology(topology.announcement())
+                .expect("topology");
+        }
+        runtime
+            .on_member_left(departed, home.clone(), 1, hex(&departed.0))
+            .await;
+        assert!(
+            runtime
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .removed_members()
+                .contains(&departed)
+        );
+        let current_epoch = runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .membership_epoch();
+        {
+            let path = runtime
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .store()
+                .path()
+                .to_path_buf();
+            let reloaded = NetworkState::load(
+                NetworkStore::load(path).expect("reload network store"),
+                runtime.local,
+            )
+            .expect("reload network state");
+            assert!(
+                reloaded.removed_members().contains(&departed),
+                "removed-member tombstones must survive restart"
+            );
+        }
+        let mut incoming_topology = limina_layout::Topology::empty(b, "peer-b");
+        incoming_topology
+            .upsert_node(local, "test-node")
+            .expect("local");
+        incoming_topology
+            .upsert_node(departed, "peer-left")
+            .expect("departed");
+        incoming_topology
+            .upsert_node(joined, "peer-joined")
+            .expect("joined");
+        incoming_topology
+            .set_edge(b, b, Side::Right, joined)
+            .expect("joined edge");
+        let incoming_members = vec![
+            member_info(&b_record),
+            MemberInfo {
+                peer_id: hex(&departed.0),
+                name: "peer-left".to_owned(),
+                address: None,
+                cert: Some("00".to_owned()),
+                session_port: 1,
+            },
+            member_info(&joined_record),
+        ];
+
+        runtime
+            .on_network_snapshot(
+                b,
+                home.clone(),
+                current_epoch,
+                incoming_members,
+                Some(incoming_topology.announcement()),
+            )
+            .await;
+
+        {
+            let state = runtime.network_state.lock().expect("network state mutex");
+            let nodes: std::collections::HashSet<PeerId> = state
+                .topology()
+                .expect("topology")
+                .nodes()
+                .iter()
+                .map(|node| node.peer)
+                .collect();
+            assert!(!nodes.contains(&departed));
+            assert!(nodes.contains(&joined));
+            assert!(
+                state
+                    .store()
+                    .get(&home)
+                    .is_some_and(|record| record.membership_epoch > current_epoch)
+            );
+        }
+        {
+            let store = runtime.peer_store.lock().expect("peer store mutex");
+            assert!(!store.contains_in(&home, departed));
+            assert!(store.contains_in(&home, joined));
+        }
+
+        // A genuinely newer epoch may re-admit the former member.
+        let next_epoch = runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .membership_epoch()
+            .saturating_add(1);
+        let mut readmit_topology = limina_layout::Topology::empty(local, "test-node");
+        readmit_topology.upsert_node(b, "peer-b").expect("b");
+        readmit_topology
+            .upsert_node(joined, "peer-joined")
+            .expect("joined");
+        readmit_topology
+            .upsert_node(departed, "peer-left")
+            .expect("readmitted");
+        runtime
+            .on_network_snapshot(
+                b,
+                home.clone(),
+                next_epoch,
+                vec![
+                    member_info(&b_record),
+                    member_info(&departed_record),
+                    member_info(&joined_record),
+                ],
+                Some(readmit_topology.announcement()),
+            )
+            .await;
+        let state = runtime.network_state.lock().expect("network state mutex");
+        assert!(
+            state
+                .topology()
+                .expect("topology")
+                .nodes()
+                .iter()
+                .any(|node| node.peer == departed)
+        );
+        assert!(!state.removed_members().contains(&departed));
+        assert_eq!(
+            state
+                .store()
+                .get(&home)
+                .map(|record| record.membership_epoch),
+            Some(next_epoch)
+        );
+        drop(state);
+        assert!(
+            runtime
+                .peer_store
+                .lock()
+                .expect("peer store mutex")
+                .contains_in(&home, departed)
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_or_non_member_snapshots_do_not_mutate_local_state() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let local = runtime.local;
+        let b = PeerId([0xf4; 16]);
+        let stranger = PeerId([0xf5; 16]);
+        let b_record = add_snapshot_peer(runtime, &home, b, "peer-b");
+        {
+            let mut state = runtime.network_state.lock().expect("network state mutex");
+            let mut topology = limina_layout::Topology::empty(local, "test-node");
+            topology.upsert_node(b, "peer-b").expect("b node");
+            state
+                .replace_topology(topology.announcement())
+                .expect("topology");
+        }
+        let epoch_before = runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .membership_epoch();
+        let topology_before = runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .topology()
+            .expect("topology")
+            .announcement();
+
+        runtime
+            .on_network_snapshot(
+                stranger,
+                home.clone(),
+                epoch_before + 1,
+                vec![member_info(&b_record)],
+                None,
+            )
+            .await;
+        let malformed = MemberInfo {
+            peer_id: hex(&PeerId([0xf6; 16]).0),
+            name: "bad".to_owned(),
+            address: None,
+            cert: Some("not-hex".to_owned()),
+            session_port: 1,
+        };
+        runtime
+            .on_network_snapshot(b, home.clone(), epoch_before + 1, vec![malformed], None)
+            .await;
+        let state = runtime.network_state.lock().expect("network state mutex");
+        assert_eq!(state.membership_epoch(), epoch_before);
+        assert_eq!(
+            state.topology().expect("topology").announcement(),
+            topology_before
+        );
+        assert!(
+            !runtime
+                .peer_store
+                .lock()
+                .expect("peer store mutex")
+                .contains_in(&home, PeerId([0xf6; 16]))
+        );
+    }
+
     #[tokio::test]
     async fn reconnect_delivers_local_presence_and_topology_per_peer() {
         let mut node = test_node(None).await;
