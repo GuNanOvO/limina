@@ -1292,6 +1292,10 @@ impl Runtime {
                 .active()
                 .map(ToOwned::to_owned);
             if active.as_deref() == Some(network.as_str()) {
+                if self.network_presence == NetworkPresence::Left {
+                    self.network_presence = NetworkPresence::Active;
+                    self.refresh_runtime_status();
+                }
                 if self.mesh.network() != network {
                     self.mesh.set_network(network.clone());
                     self.mesh.reconnect();
@@ -1314,9 +1318,15 @@ impl Runtime {
                 .expect("network state mutex")
                 .active()
                 .map(ToOwned::to_owned);
-            if active.as_deref() == Some(network.as_str()) && self.mesh.network() != network {
-                self.mesh.set_network(network.clone());
-                self.mesh.reconnect();
+            if active.as_deref() == Some(network.as_str()) {
+                if self.network_presence == NetworkPresence::Left {
+                    self.network_presence = NetworkPresence::Active;
+                    self.refresh_runtime_status();
+                }
+                if self.mesh.network() != network {
+                    self.mesh.set_network(network.clone());
+                    self.mesh.reconnect();
+                }
             }
         }
         refresh_network_status(
@@ -1373,7 +1383,7 @@ impl Runtime {
     }
 
     pub(super) async fn on_resume_network(&mut self, reply: oneshot::Sender<Reply>) {
-        if self.network_presence != NetworkPresence::Away {
+        if self.network_presence == NetworkPresence::Active {
             let _ = reply.send(Reply::ok("network already active", None));
             return;
         }

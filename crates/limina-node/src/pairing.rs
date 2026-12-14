@@ -659,6 +659,9 @@ mod winsock {
         }
         socket.set_nonblocking(true)?;
         socket.bind(&address.into())?;
+        // `bind` alone leaves the Windows socket in the Bound state; without
+        // `listen` the advertised mesh/pairing port refuses every connection.
+        socket.listen(128)?;
         TcpListener::from_std(socket.into())
     }
 }
