@@ -17,7 +17,7 @@ use crossbeam_queue::ArrayQueue;
 use limina_proto::InputEvent as WireEvent;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    ERROR_CLASS_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
@@ -112,30 +112,55 @@ fn enqueue_local(shared: &Shared, event: WindowsMonitorEvent) {
     let _ = shared.local.push(event);
 }
 
+/// Where one physical key event must be delivered. A captured key travels
+/// only on the input queue, where the node's input path observes it once for
+/// the emergency gesture; a paused key travels only on the local activity
+/// stream. Sending both duplicates the gesture and can inject a stray key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyDestination {
+    /// Injected or unmapped keys are left alone for the local session.
+    PassThrough,
+    /// Capture is paused: report activity so local focus can preempt a lease.
+    LocalOnly,
+    /// Capture is active: consume the key and forward it on the input queue.
+    Capture,
+}
+
+fn key_destination(injected: bool, paused: bool, mapped: bool) -> KeyDestination {
+    if injected || !mapped {
+        KeyDestination::PassThrough
+    } else if paused {
+        KeyDestination::LocalOnly
+    } else {
+        KeyDestination::Capture
+    }
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         if let Some(shared) = hook_shared() {
             // SAFETY: for nCode >= 0 Windows passes a valid KBDLLHOOKSTRUCT.
             let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
             let injected = info.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0;
-            if !injected {
-                let message = wparam as u32;
-                let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
-                let up = matches!(message, WM_KEYUP | WM_SYSKEYUP);
-                if down || up {
-                    let extended = info.flags & LLKHF_EXTENDED != 0;
-                    if let Some(event) =
-                        key_event(info.scanCode as u8, extended, info.vkCode as u16, down)
-                    {
+            let message = wparam as u32;
+            let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let up = matches!(message, WM_KEYUP | WM_SYSKEYUP);
+            if down || up {
+                let extended = info.flags & LLKHF_EXTENDED != 0;
+                let event = key_event(info.scanCode as u8, extended, info.vkCode as u16, down);
+                let paused = shared.paused.load(Ordering::Relaxed);
+                match (key_destination(injected, paused, event.is_some()), event) {
+                    (KeyDestination::LocalOnly, Some(event)) => {
                         enqueue_local(shared, WindowsMonitorEvent::Key(event));
-                        if !shared.paused.load(Ordering::Relaxed) {
-                            enqueue(shared, event);
-                            finish_frame(shared);
-                            // Capturing consumes the local key. Returning
-                            // non-zero is the entire hot-path decision.
-                            return 1;
-                        }
                     }
+                    (KeyDestination::Capture, Some(event)) => {
+                        enqueue(shared, event);
+                        finish_frame(shared);
+                        // Capturing consumes the local key. Returning non-zero
+                        // is the entire hot-path decision.
+                        return 1;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -190,7 +215,10 @@ unsafe extern "system" fn raw_window_proc(
     match message {
         WM_INPUT => {
             handle_raw_input(lparam);
-            0
+            // MSDN requires DefWindowProcW for WM_INPUT so the system can
+            // release the raw-input handle.
+            // SAFETY: default handling for the documented window message.
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         WM_DISPLAYCHANGE => {
             if let Some(shared) = hook_shared() {
@@ -208,14 +236,18 @@ unsafe extern "system" fn raw_window_proc(
     }
 }
 
+/// A raw mouse report is physical only when it carries a device handle and
+/// was not synthesized by Limina's own `SendInput`. Windows delivers injected
+/// input to `RIDEV_INPUTSINK` windows as `WM_INPUT` with a null `hDevice`, so
+/// accepting it would feed remote motion back into local activity and edges.
+fn raw_input_is_physical(device: HANDLE, extra_information: usize) -> bool {
+    !device.is_null() && extra_information != INJECT_TAG
+}
+
 fn handle_raw_input(lparam: LPARAM) {
     let Some(shared) = hook_shared() else {
         return;
     };
-    enqueue_local(shared, WindowsMonitorEvent::Pointer);
-    if shared.paused.load(Ordering::Relaxed) {
-        return;
-    }
     let mut raw = RAWINPUT::default();
     let mut size = std::mem::size_of::<RAWINPUT>() as u32;
     // SAFETY: `raw` is a writable RAWINPUT and `lparam` is the HRAWINPUT
@@ -234,6 +266,14 @@ fn handle_raw_input(lparam: LPARAM) {
     }
     // SAFETY: dwType == RIM_TYPEMOUSE makes the mouse arm of the union active.
     let mouse = unsafe { raw.data.mouse };
+    // Filter before touching either queue: closing this path is what keeps
+    // `SendInput` from being observed as local activity.
+    if !raw_input_is_physical(raw.header.hDevice, mouse.ulExtraInformation as usize) {
+        return;
+    }
+    if shared.paused.load(Ordering::Relaxed) {
+        return;
+    }
     let mut any = false;
     for event in raw_mouse_motion(mouse.usFlags, mouse.lLastX, mouse.lLastY)
         .into_iter()
@@ -531,5 +571,44 @@ impl InputBackend for Backend {
 
     fn injector(&self) -> io::Result<Self::Injector> {
         Injector::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{INJECT_TAG, KeyDestination, key_destination, raw_input_is_physical};
+
+    fn physical_handle() -> windows_sys::Win32::Foundation::HANDLE {
+        1usize as windows_sys::Win32::Foundation::HANDLE
+    }
+
+    #[test]
+    fn synthetic_raw_input_is_not_physical() {
+        let handle = physical_handle();
+        assert!(!raw_input_is_physical(std::ptr::null_mut(), 0));
+        assert!(!raw_input_is_physical(handle, INJECT_TAG));
+        assert!(raw_input_is_physical(handle, 0));
+        assert!(raw_input_is_physical(handle, 0x1234));
+    }
+
+    #[test]
+    fn a_key_is_delivered_to_exactly_one_stream() {
+        assert_eq!(key_destination(false, false, true), KeyDestination::Capture);
+        assert_eq!(
+            key_destination(false, true, true),
+            KeyDestination::LocalOnly
+        );
+        assert_eq!(
+            key_destination(true, false, true),
+            KeyDestination::PassThrough
+        );
+        assert_eq!(
+            key_destination(true, true, true),
+            KeyDestination::PassThrough
+        );
+        assert_eq!(
+            key_destination(false, false, false),
+            KeyDestination::PassThrough
+        );
     }
 }

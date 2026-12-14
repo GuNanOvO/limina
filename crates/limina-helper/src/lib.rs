@@ -101,6 +101,14 @@ pub enum WireMessage {
     EdgeCancel,
 }
 
+/// Control events share one bounded channel so their wire order survives. The
+/// channel is sized to absorb a burst, and pointer `LocalActivity` frames may
+/// only use capacity above [`CONTROL_LOCAL_ACTIVITY_RESERVE`]; a mouse flood
+/// therefore drops only itself and can never displace edges, capture state, or
+/// local keys.
+const CONTROL_CHANNEL_CAPACITY: usize = 256;
+const CONTROL_LOCAL_ACTIVITY_RESERVE: usize = 32;
+
 /// Control-plane event from the helper. The reader preserves wire order on a
 /// single bounded channel; input events keep their separate data-plane
 /// channel because a slow consumer may drop them without losing control.
@@ -178,7 +186,7 @@ impl HelperClient {
         let (mut read, write) = return Err(io::Error::other("unsupported platform"));
         let (reply_tx, replies) = mpsc::channel(64);
         let (event_tx, events) = mpsc::channel(1024);
-        let (control_tx, control) = mpsc::channel(64);
+        let (control_tx, control) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
         let reader = tokio::spawn(async move {
             let mut line = String::new();
             loop {
@@ -209,7 +217,12 @@ impl HelperClient {
                         // wire order survives; a full queue drops the frame
                         // rather than stalling replies or input.
                         Ok(WireMessage::LocalActivity { key }) => {
-                            let _ = control_tx.try_send(HelperEvent::LocalActivity { key });
+                            // Pointer activity is the only droppable control
+                            // frame: keep the reserve free for edges, capture
+                            // state, and keys.
+                            if key || control_tx.capacity() > CONTROL_LOCAL_ACTIVITY_RESERVE {
+                                let _ = control_tx.try_send(HelperEvent::LocalActivity { key });
+                            }
                         }
                         Ok(WireMessage::LocalKey { event }) => {
                             let _ = control_tx.try_send(HelperEvent::LocalKey { event });
@@ -611,6 +624,67 @@ mod client_lifecycle_tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(client.is_closed(), "closed helper reader was not detected");
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod control_reserve_tests {
+    use super::{HelperClient, HelperEvent};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn pointer_activity_flood_never_displaces_edges() {
+        let flood = 400;
+        let path = std::env::temp_dir().join(format!(
+            "limina-helper-control-reserve-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind test socket");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept test client");
+            let mut request = String::new();
+            {
+                let mut reader = tokio::io::BufReader::new(&mut stream);
+                reader.read_line(&mut request).await.expect("read request");
+            }
+            assert!(request.contains("\"cmd\":\"ping\""), "{request}");
+            let mut lines = String::new();
+            for _ in 0..flood {
+                lines.push_str("{\"type\":\"local_activity\",\"key\":false}\n");
+            }
+            lines.push_str("{\"type\":\"edge_cancel\"}\n");
+            lines.push_str("{\"type\":\"reply\",\"ok\":true,\"message\":\"pong\"}\n");
+            stream
+                .write_all(lines.as_bytes())
+                .await
+                .expect("write control flood");
+            stream.flush().await.expect("flush replies");
+        });
+        let mut client = HelperClient::connect(&path)
+            .await
+            .expect("connect test client");
+        let mut control = client.take_control_events().expect("control event channel");
+        client.ping().await.expect("ping");
+
+        let mut saw_edge = false;
+        for _ in 0..=flood + 1 {
+            let event = tokio::time::timeout(Duration::from_secs(1), control.recv())
+                .await
+                .expect("control event timeout")
+                .expect("control event");
+            if event == HelperEvent::EdgeCancel {
+                saw_edge = true;
+                break;
+            }
+        }
+        assert!(
+            saw_edge,
+            "pointer activity flood displaced the edge control event"
+        );
+        server.await.expect("server task");
         let _ = std::fs::remove_file(path);
     }
 }

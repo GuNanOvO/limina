@@ -5,7 +5,7 @@
 //! different session.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use limina_helper::WireMessage;
@@ -19,6 +19,20 @@ use limina_proto::{InputBatch, InputEvent};
 use tokio::sync::mpsc;
 
 use crate::serve::{self, RequestReader, Session, Step};
+
+/// Pointer activity frames are coalesced to this interval. A 1000 Hz mouse
+/// otherwise emits thousands of high-priority local frames per second and can
+/// crowd edge/state updates out of the bounded control channel.
+const LOCAL_POINTER_ACTIVITY_INTERVAL: Duration = Duration::from_millis(40);
+
+fn local_pointer_activity_due(last: Option<Instant>, now: Instant) -> bool {
+    match last {
+        None => true,
+        Some(last) => now
+            .checked_duration_since(last)
+            .is_none_or(|elapsed| elapsed >= LOCAL_POINTER_ACTIVITY_INTERVAL),
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -91,6 +105,7 @@ struct WindowsState {
     stopping: bool,
     monitors: Vec<DisplayMonitor>,
     last_edge: Option<(u16, &'static str)>,
+    last_local_pointer_activity: Option<Instant>,
     blocked: bool,
     block_generation: u32,
     display_tick: tokio::time::Interval,
@@ -310,9 +325,13 @@ impl Session for WindowsState {
                         self.write.write_json_line(&WireMessage::LocalKey { event }).await?;
                     }
                     Some(WindowsMonitorEvent::Pointer) => {
-                        self.write.write_json_line(&WireMessage::LocalActivity { key: false }).await?;
-                        // Local pointer events are available even while capture is
-                        // paused; this is the state that originates a handoff.
+                        let now = Instant::now();
+                        if local_pointer_activity_due(self.last_local_pointer_activity, now) {
+                            self.last_local_pointer_activity = Some(now);
+                            self.write.write_json_line(&WireMessage::LocalActivity { key: false }).await?;
+                        }
+                        // Edge detection still runs on every physical sample so
+                        // a handoff is never delayed by the activity throttle.
                         self.report_cursor_edge().await?;
                     }
                     None => return Ok(Step::Stop),
@@ -416,6 +435,7 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
         stopping: false,
         monitors: current_monitors(),
         last_edge: None,
+        last_local_pointer_activity: None,
         blocked: false,
         block_generation: 0,
         display_tick,
@@ -425,4 +445,29 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
     send_outputs(&mut state.write, &state.monitors).await?;
     state.update_security().await?;
     serve::serve(&mut read, &mut state).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LOCAL_POINTER_ACTIVITY_INTERVAL, local_pointer_activity_due};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn first_pointer_activity_is_always_reported() {
+        assert!(local_pointer_activity_due(None, Instant::now()));
+    }
+
+    #[test]
+    fn pointer_activity_is_coalesced_within_the_window() {
+        let now = Instant::now();
+        let just_before = now - (LOCAL_POINTER_ACTIVITY_INTERVAL - Duration::from_millis(1));
+        let at_window = now - LOCAL_POINTER_ACTIVITY_INTERVAL;
+        assert!(!local_pointer_activity_due(Some(just_before), now));
+        assert!(local_pointer_activity_due(Some(at_window), now));
+        // A backwards clock must never panic; it reports activity.
+        assert!(local_pointer_activity_due(
+            Some(now + Duration::from_millis(1)),
+            now
+        ));
+    }
 }
