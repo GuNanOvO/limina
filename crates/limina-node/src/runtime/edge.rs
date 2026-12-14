@@ -169,7 +169,7 @@ impl Runtime {
         if self.settings.focus_lock {
             let _ = reply.send(Reply::coded(
                 ReplyCode::FocusLocked,
-                "this machine is blocked from edge handoff",
+                "edge handoff blocked by focus lock",
             ));
             return;
         }

@@ -258,6 +258,8 @@ impl Runtime {
     }
 
     pub(super) async fn on_edge_prepare(&mut self) {
+        // focus_lock only blocks local edge auto-handoff preparation; manual
+        // Operate/TakeFocus and remote relay handoff remain available.
         if self.settings.focus_lock
             || self.warp_pending
             || self

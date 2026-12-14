@@ -272,8 +272,6 @@ pub enum Action {
     StartPairing,
     ShowLayout,
     ShowSettings,
-    #[cfg(unix)]
-    SetFocusLock(bool),
     UpdateSettings(SettingsPatch),
     SetTopology(limina_proto::TopologyAnnounce),
     NetworkCreate,

@@ -40,13 +40,6 @@ impl Runtime {
             ));
             return;
         }
-        if self.settings.focus_lock {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::FocusLocked,
-                "this machine is blocked from edge handoff",
-            ));
-            return;
-        }
         if self.session.capture_intent == CaptureIntent::Off {
             let _ = reply.send(Reply::coded(ReplyCode::CaptureSuspended, "capture is off"));
             return;

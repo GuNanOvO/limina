@@ -261,13 +261,6 @@ impl Runtime {
         side: Side,
         along: u16,
     ) {
-        if self.settings.focus_lock {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::FocusLocked,
-                "this machine is blocked from edge handoff",
-            ));
-            return;
-        }
         if !self.session.session_enabled(self.network_presence) {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,

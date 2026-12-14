@@ -25,16 +25,6 @@ pub(super) fn section(
             ui.label(label(t(Key::SettingsReceiver)));
             ui.add_space(6.0);
             ui.add_enabled_ui(online, |ui| {
-                let mut focus_lock = model.receiver.focus_lock;
-                if AgentApp::checkbox(ui, &mut focus_lock, t(Key::SettingsFocusLock)).changed() {
-                    model.receiver.focus_lock = focus_lock;
-                    let _ = actions.send(Action::UpdateSettings(SettingsPatch {
-                        focus_lock: Some(focus_lock),
-                        ..Default::default()
-                    }));
-                }
-                ui.label(muted(t(Key::SettingsFocusLockHint), 10.0));
-                ui.add_space(10.0);
                 let mut remote_unlock = model.receiver.remote_unlock;
                 if AgentApp::checkbox(ui, &mut remote_unlock, t(Key::SettingsRemoteUnlock))
                     .changed()

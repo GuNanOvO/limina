@@ -214,18 +214,6 @@ pub async fn worker(
                             }
                         }
                     }
-                    #[cfg(unix)]
-                    Action::SetFocusLock(enabled) => {
-                        update_settings(
-                            &socket,
-                            &model,
-                            SettingsPatch {
-                                focus_lock: Some(enabled),
-                                ..Default::default()
-                            },
-                        )
-                        .await;
-                    }
                     Action::UpdateSettings(patch) => {
                         update_settings(&socket, &model, patch).await;
                     }

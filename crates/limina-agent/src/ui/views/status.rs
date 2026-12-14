@@ -624,6 +624,14 @@ mod tests {
     }
 
     #[test]
+    fn focus_lock_reject_label_refers_to_edge_handoff() {
+        set_lang(Lang::En);
+        assert_eq!(reject_reason_label("FocusLock"), "edge handoff blocked");
+        set_lang(Lang::Zh);
+        assert_eq!(reject_reason_label("FocusLock"), "边缘切出已阻止");
+    }
+
+    #[test]
     fn focus_title_tracks_capture_and_remote_focus() {
         let mut model = Model::default();
         assert_eq!(focus_title(&model), Key::StatusTitleCaptureOff);

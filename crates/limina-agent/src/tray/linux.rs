@@ -31,7 +31,7 @@ impl Tray for AgentTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let (mode, peer, capture_enabled, focus_lock, ready) = self
+        let (mode, peer, capture_enabled) = self
             .model
             .lock()
             .map(|model| {
@@ -39,8 +39,6 @@ impl Tray for AgentTray {
                     model.mode_line(),
                     peer_short(model.status.peer.as_deref()),
                     model.status.capture == "on",
-                    model.status.focus_lock,
-                    model.link_error.is_none() && !model.status.role.is_empty(),
                 )
             })
             .unwrap_or_else(|_| {
@@ -48,13 +46,10 @@ impl Tray for AgentTray {
                     t(Key::TrayUnavailable).to_owned(),
                     t(Key::CommonNone).to_owned(),
                     false,
-                    false,
-                    false,
                 )
             });
         let pair = self.actions.clone();
         let capture = self.actions.clone();
-        let focus = self.actions.clone();
         let layout = self.actions.clone();
         let reconnect = self.actions.clone();
         let discover = self.actions.clone();
@@ -91,25 +86,6 @@ impl Tray for AgentTray {
                     } else {
                         Action::Resume
                     });
-                }),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: t(if focus_lock {
-                    Key::TrayFocusUnlock
-                } else {
-                    Key::TrayFocusLock
-                })
-                .to_owned(),
-                icon_name: if focus_lock {
-                    "changes-allow".to_owned()
-                } else {
-                    "changes-prevent".to_owned()
-                },
-                enabled: ready,
-                activate: Box::new(move |_| {
-                    let _ = focus.send(Action::SetFocusLock(!focus_lock));
                 }),
                 ..Default::default()
             }

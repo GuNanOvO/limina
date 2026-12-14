@@ -2272,10 +2272,25 @@ mod runtime_event_tests {
         assert_eq!(reply.code, Some(ReplyCode::EdgePeerDisconnected));
 
         runtime.connected.insert(target);
+        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.session.platform_session = PlatformSession::Allowed;
+        runtime.network_presence = NetworkPresence::Active;
         runtime.settings.focus_lock = true;
         let mut reply_rx = operate(runtime, target).await;
-        let reply = reply_rx.try_recv().expect("focus lock is rejected");
-        assert_eq!(reply.code, Some(ReplyCode::FocusLocked));
+        assert!(
+            runtime.pending_lease.is_some(),
+            "focus_lock must not block manual Operate"
+        );
+        assert!(matches!(
+            reply_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let _ = release_target(runtime).await;
+        let reply = reply_rx.try_recv().expect("manual release reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.message, "manual release");
+        runtime.session.platform_session = PlatformSession::Unknown;
+        runtime.network_presence = NetworkPresence::Left;
         runtime.settings.focus_lock = false;
 
         runtime.session.capture_intent = CaptureIntent::Off;
@@ -2372,11 +2387,123 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn focus_lock_blocks_local_edge_claim_and_prepare() {
+        let FakeHelper {
+            handle,
+            mut critical,
+            ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.session.capture_intent = CaptureIntent::On;
+        runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .create_active("manual-network")
+            .expect("active manual network");
+        let target = PeerId([0xc1; 16]);
+        runtime.connected.insert(target);
+        runtime
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 1000,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+                vec![limina_proto::LayoutEdge {
+                    from_output: 0,
+                    side: Side::Right,
+                    to_peer: target,
+                    to_output: 0,
+                }],
+            )
+            .expect("layout");
+        runtime.settings.focus_lock = true;
+
+        runtime.on_edge_prepare().await;
+        assert!(
+            critical.try_recv().is_err(),
+            "focus_lock blocks local edge capture preparation"
+        );
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_control_event(Event::Edge {
+                output: 0,
+                side: Side::Right,
+                along: 500,
+                reply: reply_tx,
+            })
+            .await;
+        let reply = reply_rx.await.expect("edge reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ReplyCode::FocusLocked));
+        assert_eq!(reply.message, "edge handoff blocked by focus lock");
+        assert!(runtime.pending_lease.is_none());
+
+        runtime.settings.focus_lock = false;
+        runtime.on_edge_prepare().await;
+        assert!(matches!(
+            critical.try_recv(),
+            Ok(HelperCommand::PrepareLocal)
+        ));
+    }
+
+    #[tokio::test]
+    async fn focus_lock_does_not_block_take_focus_or_remote_relay_handoff() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .create_active("manual-network")
+            .expect("active manual network");
+        runtime.settings.focus_lock = true;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime.on_take_focus(reply_tx).await;
+        let reply = reply_rx.await.expect("take focus reply");
+        assert!(reply.ok);
+
+        let source = PeerId([0xa1; 16]);
+        let target = PeerId([0xb2; 16]);
+        let lease = InboundLease {
+            source,
+            epoch: 7,
+            expires_at_ms: Runtime::now_ms() + LEASE_TTL_MS,
+        };
+        runtime.local_monitor_available = true;
+        runtime.last_remote_pointer_at = Some(Instant::now());
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        runtime
+            .request_target_handoff(reply_tx, lease, target, 0, 0, Side::Right, 500)
+            .await;
+        assert!(runtime.handoff.target.pending().is_some());
+        assert_eq!(runtime.pending_handoff_source, Some(source));
+        assert!(matches!(
+            reply_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        runtime.handoff.target.reject("test cleanup");
+        runtime.pending_handoff_source = None;
+    }
+
+    #[tokio::test]
     async fn manual_operate_ack_activates_outbound_and_replies_once() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         let target = PeerId([0xcc; 16]);
         manual_ready(runtime, target);
+        runtime.settings.focus_lock = true;
 
         let reply_rx = operate(runtime, target).await;
         let pending = runtime.pending_lease.as_ref().expect("claim pending");
