@@ -1,30 +1,72 @@
 # Windows packaging templates
 
-These files are templates, not a signed release. Fill the version, publisher,
-binary hashes, and download URLs in the release pipeline.
+These files are templates, not a signed release. Nothing here claims that a
+signed or released package exists: an unsigned build is explicitly named
+`-unsigned`, and signing only happens when `-Sign` and a real certificate are
+supplied by the release pipeline.
 
-- `build.ps1` stages only the Windows-capable `limina-node.exe`,
-  `limina-helper.exe`, and `limina.exe`. It produces a clearly named
-  `-unsigned` development zip unless `-Sign` and a certificate are supplied.
-  `limina-agent.exe` and `limina-bridge.exe` are Linux-only in this release and
-  are not falsely shipped in the Windows package.
-- `install-service.ps1` installs the LocalSystem service once from an elevated
-  PowerShell. It validates the node/helper binaries, registers the service with
-  automatic restart, and starts it. `-RequireSignature` defaults to true and
-  requires valid Authenticode signatures on the node/helper/CLI binaries; use
-  `-RequireSignature:$false` only for local unsigned development builds.
-- `uninstall-service.ps1` stops and deletes the service.
-- `install-service.ps1 -Upgrade` performs a controlled stop/delete/recreate for
-  script-based upgrades; the WiX MSI uses `MajorUpgrade`. Rollback is provided
-  by the previous signed installer/MSI, not by silently mixing versions.
-- `service-status.ps1` prints the service state and pipe names.
-- `limina.wxs` is a WiX v4 MSI template with a service entry for the privileged
-  node and helper/CLI files. `build-msi.ps1` requires WiX v4, explicit stable
-  UpgradeCode/component GUIDs, and staged binaries; signed MSI builds require
-  `-Sign` and a certificate.
-- `limina.json` is a Scoop manifest template for per-user installs; Scoop does
-  not install a Windows Service.
-- `limina.yaml` is a winget manifest template.
+## Build
+
+- `build.ps1` builds all four Windows binaries from one Cargo invocation:
+  `limina-node.exe` (service), `limina-helper.exe` (per-session input helper),
+  `limina-agent.exe` (tray UI), and `limina.exe` (CLI). It fails if any binary
+  is missing, has no `FileVersion` resource, or reports a different version
+  from the others. The ZIP contains the binaries, the root `README.md`,
+  `LICENSE` when the repository has one, and a `scripts/` directory with the
+  packaging scripts and WiX source.
+- `build-msi.ps1` requires a numeric `Major.Minor.Build` ProductVersion, WiX
+  v4/v5 (`wix.exe`) with the Firewall and Util extensions, and all four staged
+  binaries. It validates `app.manifest` (PerMonitorV2) and
+  `assets/limina.ico`, then passes the icon to the MSI.
+- `limina.wxs` is WiX v4/v5 schema. It uses `<MediaTemplate EmbedCab="yes" />`
+  (single-file MSI), explicitly installs the four executables, and registers
+  the node as an auto-start LocalSystem service with
+  `--service --discovery --config-dir "[CommonAppDataFolder]Limina\config"
+  --runtime-dir "[CommonAppDataFolder]Limina\runtime"`. Also included:
+  automatic restart on the first two failures, `LIMINA_LOG_FILE` in the
+  service key, inbound firewall rules for TCP 7381/7382 and UDP 7383/7384 on
+  Domain + Private only (Public is never opened), a Start Menu shortcut, and a
+  non-elevated post-install launch of `limina-agent.exe`.
+- Autostart is an optional MSI feature (`ADDLOCAL=Autostart`). It writes an
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry for
+  `limina-agent.exe --minimized` for the account that runs the installer; the
+  agent tray toggle remains the reliable per-user path.
+
+## Service scripts
+
+- `install-service.ps1` must run elevated. It validates all four binaries
+  (existence, non-empty and equal FileVersion, optional Authenticode), writes a
+  fully quoted `ImagePath` directly into the service key, stores
+  `LIMINA_LOG_FILE` in the service `Environment` value, configures automatic
+  restart, creates the same Domain + Private firewall rules, and protects
+  `%ProgramData%\Limina`, `config`, and `runtime` with an explicit
+  SYSTEM + Administrators DACL using well-known SIDs. `-Upgrade` stops the
+  existing service, waits for `Stopped` and for the service key to disappear,
+  then recreates it.
+- `uninstall-service.ps1` waits for `Stopped` before deleting the service,
+  waits for the service to disappear, and removes all firewall rules in the
+  `Limina` group.
+- `service-status.ps1` lists the control and helper named pipes, attempts a
+  short connection to the control pipe, and reports `limina-helper` processes
+  with PID, session, start time, and path.
+
+## Paths and private files
+
+Portable mode prefers `%APPDATA%\limina` for configuration and
+`%LOCALAPPDATA%\Temp\limina` for runtime state, falling back to
+`%USERPROFILE%`, then `TEMP`/`TMP`. `HOME` is never required, and it is not
+preferred over `APPDATA`, so Git Bash and PowerShell resolve the same identity.
+Service mode always uses the explicit `%ProgramData%\Limina` paths above.
+
+Identity and TLS private keys are written through a `name.tmp.<pid>` file,
+closed before the atomic rename, and renamed with a short retry for transient
+Windows sharing violations. On Windows an `icacls` DACL then replaces
+inherited access with the current user (or `OWNER RIGHTS` when the lookup
+fails) plus SYSTEM; directories also keep Administrators. Windows Installer
+can only add ACEs to the `%ProgramData%` directories, so the service applies
+the protected DACL itself when it first loads its identity.
+
+## Scope
 
 The node runs as LocalSystem and owns the mesh, focus policy, and named-pipe
 control endpoint. It never installs low-level hooks or calls `SendInput`.
@@ -35,8 +77,8 @@ helper per active WTS session on an independent per-session pipe and replaces
 helpers on session changes.
 
 Ordinary interactive desktops are implemented; hardware verification is still
-pending. UAC prompts, the secure desktop,
-lock-screen injection, and isolation from other same-user programs are
-explicitly outside the Windows support claim. No template contains a
-workstation path, username, private key, or real pairing code. Replace
-`__VERSION__` and hashes in CI; repository URLs point at GuNanOvO/limina.
+pending. UAC prompts, the secure desktop, lock-screen injection, and isolation
+from other same-user programs are explicitly outside the Windows support claim.
+No template contains a workstation path, username, private key, or real pairing
+code. Replace `__VERSION__`, `UpgradeCode`, `ServiceComponentGuid`, and hashes
+in CI; repository URLs point at GuNanOvO/limina.

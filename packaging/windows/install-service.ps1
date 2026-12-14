@@ -2,94 +2,169 @@ param(
     [Parameter(Mandatory = $true)][string]$Binary,
     [string]$ServiceName = "LiminaNode",
     [string]$Helper = "",
+    [string]$Agent = "",
+    [string]$Cli = "",
+    [string]$DataRoot = "",
     [bool]$RequireSignature = $true,
     [switch]$Upgrade
 )
 
 $ErrorActionPreference = "Stop"
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = [Security.Principal.WindowsPrincipal]::new($identity)
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw "Run this script from an elevated PowerShell (one UAC prompt is required to install the service)."
-}
 
-$resolved = (Resolve-Path $Binary).Path
-if (-not (Test-Path $resolved -PathType Leaf)) {
-    throw "binary not found: $Binary"
-}
-if ($Helper -eq "") {
-    $Helper = Join-Path (Split-Path $resolved) "limina-helper.exe"
-}
-$resolvedHelper = (Resolve-Path $Helper).Path
-if (-not (Test-Path $resolvedHelper -PathType Leaf)) {
-    throw "helper binary not found: $Helper"
-}
-$nodeVersion = (Get-Item $resolved).VersionInfo.FileVersion
-$helperVersion = (Get-Item $resolvedHelper).VersionInfo.FileVersion
-if ($nodeVersion -and $helperVersion -and ($nodeVersion -ne $helperVersion)) {
-    throw "node/helper version mismatch: node=$nodeVersion helper=$helperVersion"
-}
-if ($RequireSignature) {
-    foreach ($candidate in @($resolved, $resolvedHelper)) {
-        $signature = Get-AuthenticodeSignature -FilePath $candidate
-        if ($signature.Status -ne "Valid") {
-            throw "Authenticode signature is not valid for $candidate ($($signature.Status)); use -RequireSignature:`$false only for local development"
-        }
+function Assert-Administrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw "Run this script from an elevated PowerShell (one UAC prompt is required to install the service)."
     }
 }
+
+function Resolve-Binary([string]$Path, [string]$Label) {
+    if (-not (Test-Path $Path -PathType Leaf)) {
+        throw "$Label binary not found: $Path"
+    }
+    return (Resolve-Path $Path).Path
+}
+
+function Wait-ServiceState([string]$Name, [string]$Desired, [int]$Seconds) {
+    for ($i = 0; $i -lt ($Seconds * 2); $i++) {
+        $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
+        if ($Desired -eq "Absent") {
+            if (-not $service) { return $true }
+        } elseif ($service -and $service.Status -eq $Desired) {
+            return $true
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
+function Protect-LiminaDirectory([string]$Path) {
+    New-Item -ItemType Directory -Force -Path $Path | Out-Null
+    $icacls = Join-Path $env:SystemRoot "System32\icacls.exe"
+    & $icacls $Path /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "could not protect $Path with an explicit SYSTEM/Administrators ACL"
+    }
+}
+
+function Set-LiminaFirewallRules {
+    Get-NetFirewallRule -Group "Limina" -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    Get-NetFirewallRule -DisplayName "Limina *" -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    $rules = @(
+        @{ Description = "Limina mesh"; Protocol = "TCP"; Port = 7381 },
+        @{ Description = "Limina pairing"; Protocol = "TCP"; Port = 7382 },
+        @{ Description = "Limina pointer fast path"; Protocol = "UDP"; Port = 7383 },
+        @{ Description = "Limina discovery"; Protocol = "UDP"; Port = 7384 }
+    )
+    foreach ($rule in $rules) {
+        # Domain and Private only: the Public profile is never opened.
+        New-NetFirewallRule -DisplayName "$($rule.Description) ($($rule.Protocol) $($rule.Port))" `
+            -Group "Limina" -Direction Inbound -Action Allow -Protocol $rule.Protocol `
+            -LocalPort $rule.Port -Profile Domain,Private -Enabled True | Out-Null
+    }
+}
+
+Assert-Administrator
+
+$resolved = Resolve-Binary $Binary "node"
+if ($Helper -eq "") { $Helper = Join-Path (Split-Path $resolved) "limina-helper.exe" }
+if ($Agent -eq "") { $Agent = Join-Path (Split-Path $resolved) "limina-agent.exe" }
+if ($Cli -eq "") { $Cli = Join-Path (Split-Path $resolved) "limina.exe" }
+$resolvedHelper = Resolve-Binary $Helper "helper"
+$resolvedAgent = Resolve-Binary $Agent "agent"
+$resolvedCli = Resolve-Binary $Cli "cli"
+
+# All four binaries come from one build; mismatched versions would put the
+# service and its per-session helper out of protocol sync.
+$binaries = @{
+    "limina-node.exe" = $resolved
+    "limina-helper.exe" = $resolvedHelper
+    "limina-agent.exe" = $resolvedAgent
+    "limina.exe" = $resolvedCli
+}
+$versions = @()
+foreach ($entry in $binaries.GetEnumerator()) {
+    $version = (Get-Item $entry.Value).VersionInfo.FileVersion
+    if (-not $version) { throw "$($entry.Key) has no FileVersion resource: $($entry.Value)" }
+    $versions += $version
+}
+$distinct = @($versions | Sort-Object -Unique)
+if ($distinct.Count -ne 1) {
+    $detail = ($binaries.GetEnumerator() | ForEach-Object { "$($_.Key)=$((Get-Item $_.Value).VersionInfo.FileVersion)" }) -join ", "
+    throw "binary version mismatch: $detail"
+}
+
+if ($RequireSignature) {
+    foreach ($entry in $binaries.GetEnumerator()) {
+        $signature = Get-AuthenticodeSignature -FilePath $entry.Value
+        if ($signature.Status -ne "Valid") {
+            throw "Authenticode signature is not valid for $($entry.Value) ($($signature.Status)); use -RequireSignature:`$false only for local development"
+        }
+    }
+} else {
+    Write-Warning "Signature verification is disabled; do not deploy this service outside local development."
+}
+
 if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
     if (-not $Upgrade) {
         throw "service already exists: $ServiceName; use -Upgrade for a controlled reinstall"
     }
     & sc.exe stop $ServiceName | Out-Null
-    for ($i = 0; $i -lt 60; $i++) {
-        $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-        if (-not $existing -or $existing.Status -eq "Stopped") { break }
-        Start-Sleep -Milliseconds 500
-    }
-    if ($existing -and $existing.Status -ne "Stopped") {
+    if (-not (Wait-ServiceState $ServiceName "Stopped" 30)) {
         throw "service did not stop before upgrade: $ServiceName"
     }
     & sc.exe delete $ServiceName | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "could not remove the existing service for upgrade" }
-    for ($i = 0; $i -lt 60; $i++) {
-        if (-not (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) { break }
-        Start-Sleep -Milliseconds 500
-    }
-    if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+    if (-not (Wait-ServiceState $ServiceName "Absent" 30)) {
         throw "service is still marked for deletion: $ServiceName"
     }
 }
 
-$dataRoot = Join-Path (Split-Path $resolved) "data"
-$configDir = Join-Path $dataRoot "config"
-$runtimeDir = Join-Path $dataRoot "runtime"
-New-Item -ItemType Directory -Force -Path $configDir, $runtimeDir | Out-Null
-$binPath = "`"$resolved`" --service --config-dir `"$configDir`" --runtime-dir `"$runtimeDir`""
-if ($resolvedHelper -ne (Join-Path (Split-Path $resolved) "limina-helper.exe")) {
-    $binPath += " --helper-exe `"$resolvedHelper`""
+if ($DataRoot -eq "") { $DataRoot = Join-Path $env:ProgramData "Limina" }
+$configDir = Join-Path $DataRoot "config"
+$runtimeDir = Join-Path $DataRoot "runtime"
+Protect-LiminaDirectory $DataRoot
+Protect-LiminaDirectory $configDir
+Protect-LiminaDirectory $runtimeDir
+
+# Quote every path explicitly and write ImagePath directly. Passing this
+# through sc.exe or letting New-Service build the command line is where spaces
+# and escaped backslashes go wrong.
+$imagePath = '"{0}" --service --discovery --config-dir "{1}" --runtime-dir "{2}"' -f `
+    $resolved, $configDir, $runtimeDir
+$defaultHelper = Join-Path (Split-Path $resolved) "limina-helper.exe"
+if ($resolvedHelper -ne $defaultHelper) {
+    $imagePath += (' --helper-exe "{0}"' -f $resolvedHelper)
 }
 if ($RequireSignature) {
-    $binPath += " --require-signature"
+    $imagePath += " --require-signature"
 }
-& sc.exe create $ServiceName binPath= $binPath start= auto obj= LocalSystem
-if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed" }
-& sc.exe description $ServiceName "Limina privileged input service (ordinary interactive desktop only)"
-if ($LASTEXITCODE -ne 0) { throw "sc.exe description failed" }
-$logFile = Join-Path $dataRoot "node.log"
-try {
-    Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" `
-        -Name Environment -Value @("LIMINA_LOG_FILE=$logFile") -Type MultiString -ErrorAction Stop
-} catch {
-    Write-Warning "could not set service log file: $($_.Exception.Message)"
+
+New-Service -Name $ServiceName -BinaryPathName $imagePath -DisplayName "Limina Node" `
+    -StartupType Automatic | Out-Null
+$serviceKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
+New-ItemProperty -Path $serviceKey -Name ImagePath -PropertyType ExpandString -Value $imagePath -Force | Out-Null
+$logFile = Join-Path $DataRoot "node.log"
+New-ItemProperty -Path $serviceKey -Name Environment -PropertyType MultiString `
+    -Value @("LIMINA_LOG_FILE=$logFile") -Force | Out-Null
+
+& sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/none/0 | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "could not configure the service restart policy" }
+& sc.exe description $ServiceName "Limina privileged input service (ordinary interactive desktop only)" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "could not set the service description" }
+
+Set-LiminaFirewallRules
+
+Start-Service -Name $ServiceName
+if (-not (Wait-ServiceState $ServiceName "Running" 30)) {
+    throw "service $ServiceName did not reach Running; inspect: sc.exe queryex $ServiceName"
 }
-& sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/none/0
-if ($LASTEXITCODE -ne 0) { throw "sc.exe failure policy failed" }
-& sc.exe start $ServiceName
-if ($LASTEXITCODE -ne 0) { throw "sc.exe start failed" }
+
 Write-Output "installed and started service $ServiceName"
-Write-Output "config: $configDir"
+Write-Output "image:   $imagePath"
+Write-Output "config:  $configDir"
 Write-Output "runtime: $runtimeDir"
-Write-Output "log: $logFile"
-Write-Output "helper: $resolvedHelper"
+Write-Output "log:     $logFile"
+Write-Output "firewall: inbound TCP 7381/7382 and UDP 7383/7384 on Domain + Private only"
 Write-Output "UAC, secure desktop, and lock-screen injection are intentionally not supported."

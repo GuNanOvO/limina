@@ -14,21 +14,24 @@ if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$') {
 }
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $target = "x86_64-pc-windows-msvc"
-$stage = Join-Path $root $Output
+if ([System.IO.Path]::IsPathRooted($Output)) {
+    $stage = $Output
+} else {
+    $stage = Join-Path $root $Output
+}
 $bin = Join-Path $root "target/$target/$Configuration"
-$names = @("limina-node.exe", "limina-helper.exe", "limina.exe")
+
+# The Windows package ships all four binaries: service, per-session helper,
+# tray agent, and CLI.
+$names = @("limina-node.exe", "limina-helper.exe", "limina-agent.exe", "limina.exe")
+$packages = @("limina-node", "limina-helper", "limina-agent", "limina-cli")
 $cargoArgs = @("build", "--target", $target)
 if ($Configuration -eq "release") {
     $cargoArgs += "--release"
 } elseif ($Configuration -ne "debug") {
     throw "Configuration must be release or debug"
 }
-foreach ($name in $names) {
-    $package = switch ($name) {
-        "limina-node.exe" { "limina-node" }
-        "limina-helper.exe" { "limina-helper" }
-        "limina.exe" { "limina-cli" }
-    }
+foreach ($package in $packages) {
     $cargoArgs += @("-p", $package)
 }
 
@@ -45,11 +48,53 @@ Push-Location $root
 try {
     & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
-    New-Item -ItemType Directory -Force -Path $stage | Out-Null
-    Get-ChildItem -Path $stage -File -ErrorAction SilentlyContinue | Remove-Item -Force
+
+    $staged = @()
     foreach ($name in $names) {
-        Copy-Item (Join-Path $bin $name) (Join-Path $stage $name) -Force
+        $path = Join-Path $bin $name
+        if (-not (Test-Path $path -PathType Leaf)) {
+            throw "build output missing: $path"
+        }
+        $version = (Get-Item $path).VersionInfo.FileVersion
+        if (-not $version) {
+            throw "build output has no FileVersion resource: $path"
+        }
+        $staged += [pscustomobject]@{ Name = $name; Path = $path; Version = $version }
     }
+    $versions = @($staged | ForEach-Object { $_.Version } | Sort-Object -Unique)
+    if ($versions.Count -ne 1) {
+        $detail = ($staged | ForEach-Object { "$($_.Name)=$($_.Version)" }) -join ", "
+        throw "staged binaries report inconsistent FileVersion: $detail"
+    }
+
+    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    Get-ChildItem -Path $stage -Force | Remove-Item -Recurse -Force
+
+    foreach ($item in $staged) {
+        Copy-Item $item.Path (Join-Path $stage $item.Name) -Force
+    }
+
+    $readme = Join-Path $root "README.md"
+    if (-not (Test-Path $readme -PathType Leaf)) { throw "README.md is missing" }
+    Copy-Item $readme (Join-Path $stage "README.md") -Force
+    $license = Get-ChildItem -Path $root -File -Filter "LICENSE*" -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($license) {
+        Copy-Item $license.FullName (Join-Path $stage "LICENSE") -Force
+    } else {
+        Write-Warning "No LICENSE file exists in the repository root; the archive will not contain one."
+    }
+
+    $scriptDir = Join-Path $stage "scripts"
+    New-Item -ItemType Directory -Force -Path $scriptDir | Out-Null
+    $scripts = @(
+        "build.ps1", "build-msi.ps1", "install-service.ps1", "uninstall-service.ps1",
+        "service-status.ps1", "limina.wxs", "app.manifest", "limina.json", "limina.yaml"
+    )
+    foreach ($script in $scripts) {
+        Copy-Item (Join-Path $PSScriptRoot $script) (Join-Path $scriptDir $script) -Force
+    }
+
     if ($Sign) {
         foreach ($name in $names) {
             $path = Join-Path $stage $name
@@ -64,7 +109,10 @@ try {
         Write-Warning "Building an UNSIGNED development package; do not label it as a released/signed build."
         $zip = Join-Path $stage "limina-$Version-windows-x86_64-unsigned.zip"
     }
-    Compress-Archive -Path (Join-Path $stage "*.exe") -DestinationPath $zip -Force
+
+    $zipName = Split-Path -Leaf $zip
+    $items = @(Get-ChildItem -Path $stage -Force | Where-Object { $_.Name -ne $zipName })
+    Compress-Archive -Path $items.FullName -DestinationPath $zip -Force
     Get-FileHash $zip -Algorithm SHA256 | Format-List
     Write-Output "package: $zip"
     Write-Output "signed: $([bool]$Sign)"

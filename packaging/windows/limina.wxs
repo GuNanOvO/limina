@@ -1,32 +1,169 @@
 <?xml version="1.0" encoding="utf-8"?>
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="Limina" Manufacturer="Limina" Version="$(var.Version)" UpgradeCode="$(var.UpgradeCode)">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Limina is already installed." />
-    <Feature Id="Main" Title="Limina" Level="1">
-      <ComponentGroupRef Id="Binaries" />
-      <ComponentRef Id="NodeService" />
-    </Feature>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util"
+     xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
+  <!--
+    WiX v4/v5 MSI for Limina. Build with build-msi.ps1, which supplies
+    Version, StageDir, IconPath, UpgradeCode and ServiceComponentGuid.
+  -->
+  <Package Name="Limina"
+           Manufacturer="Limina"
+           Version="$(var.Version)"
+           UpgradeCode="$(var.UpgradeCode)"
+           Scope="perMachine"
+           Language="1033">
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Limina is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+
+    <Launch Condition="VersionNT64 AND VersionNT &gt;= 1000"
+            Message="Limina requires 64-bit Windows 10 or later." />
+
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Limina" />
     </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="LiminaMenuFolder" Name="Limina" />
+    </StandardDirectory>
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="LiminaDataFolder" Name="Limina">
+        <Directory Id="ConfigDir" Name="config" />
+        <Directory Id="RuntimeDir" Name="runtime" />
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Limina" Level="1">
+      <ComponentGroupRef Id="Binaries" />
+      <ComponentRef Id="NodeService" />
+      <ComponentRef Id="FirewallRules" />
+      <ComponentRef Id="DataFolder" />
+      <ComponentRef Id="ConfigFolder" />
+      <ComponentRef Id="RuntimeFolder" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+
+    <!--
+      Opt-in per-user autostart. It writes HKCU for the account that runs the
+      installer; use ADDLOCAL=Autostart or the agent tray toggle to enable it.
+    -->
+    <Feature Id="Autostart"
+             Title="Start Limina when the installing user signs in"
+             Description="Adds an HKCU Run entry for limina-agent.exe --minimized."
+             Level="0">
+      <ComponentRef Id="AgentAutostart" />
+    </Feature>
+
+    <!-- Runs as the original interactive user, not as the elevated installer. -->
+    <CustomAction Id="LaunchAgent" FileRef="AgentExe" Impersonate="yes" Return="asyncNoWait" />
+    <InstallExecuteSequence>
+      <Custom Action="LaunchAgent" After="InstallFinalize">
+        <![CDATA[NOT Installed AND NOT REMOVE]]>
+      </Custom>
+    </InstallExecuteSequence>
   </Package>
+
   <Fragment>
     <ComponentGroup Id="Binaries" Directory="INSTALLFOLDER">
-      <Files Include="$(var.StageDir)\*.exe">
-        <Exclude Files="$(var.StageDir)\limina-node.exe" />
-      </Files>
+      <Component Id="HelperComponent" Guid="D40A3A93-1E43-4C9A-A922-30FAA3684743">
+        <File Id="HelperExe" Source="$(var.StageDir)\limina-helper.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="AgentComponent" Guid="0C802551-CB31-4FDA-AE69-E06F467BAA90">
+        <File Id="AgentExe" Source="$(var.StageDir)\limina-agent.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="CliComponent" Guid="BC771196-00D2-49DB-B6EA-0E6419D65794">
+        <File Id="CliExe" Source="$(var.StageDir)\limina.exe" KeyPath="yes" />
+      </Component>
     </ComponentGroup>
+
     <Component Id="NodeService" Directory="INSTALLFOLDER" Guid="$(var.ServiceComponentGuid)">
       <File Id="NodeExe" Source="$(var.StageDir)\limina-node.exe" KeyPath="yes" />
       <ServiceInstall Id="LiminaNodeService"
                       Name="LiminaNode"
                       DisplayName="Limina Node"
-                      Description="Limina privileged input service"
-                      Arguments="$(var.ServiceArguments)"
-                      Start="auto"
+                      Description="Limina privileged input service (ordinary interactive desktop only)"
                       Type="ownProcess"
-                      ErrorControl="normal" />
-      <ServiceControl Id="LiminaNodeControl" Name="LiminaNode" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+                      Start="auto"
+                      ErrorControl="normal"
+                      Arguments="--service --discovery --config-dir &quot;[CommonAppDataFolder]Limina\config&quot; --runtime-dir &quot;[CommonAppDataFolder]Limina\runtime&quot; $(var.ServiceExtraArguments)" />
+      <util:ServiceConfig ServiceName="LiminaNode"
+                          FirstFailureActionType="restart"
+                          SecondFailureActionType="restart"
+                          ThirdFailureActionType="none"
+                          RestartServiceDelayInSeconds="5"
+                          ResetPeriodInDays="1" />
+      <ServiceControl Id="LiminaNodeControl"
+                      Name="LiminaNode"
+                      Start="install"
+                      Stop="both"
+                      Remove="uninstall"
+                      Wait="yes" />
+      <!-- The SCM passes this environment to the service process. -->
+      <RegistryValue Id="NodeServiceEnvironment"
+                     Root="HKLM"
+                     Key="SYSTEM\CurrentControlSet\Services\LiminaNode"
+                     Name="Environment"
+                     Type="multiString"
+                     Value="LIMINA_LOG_FILE=[CommonAppDataFolder]Limina\node.log"
+                     KeyPath="no" />
+    </Component>
+
+    <!-- Inbound only, Domain and Private profiles only: Public is never allowed. -->
+    <Component Id="FirewallRules" Directory="INSTALLFOLDER" Guid="20EB13ED-059B-4A37-98C3-03B7261BBEF1">
+      <RegistryValue Root="HKLM" Key="Software\Limina" Name="FirewallRules" Type="integer" Value="1" KeyPath="yes" />
+      <fw:FirewallException Id="FwTcpMeshDomain" Name="Limina mesh (TCP 7381, domain)" Protocol="tcp" Port="7381" Profile="domain" Scope="any" />
+      <fw:FirewallException Id="FwTcpMeshPrivate" Name="Limina mesh (TCP 7381, private)" Protocol="tcp" Port="7381" Profile="private" Scope="any" />
+      <fw:FirewallException Id="FwTcpPairDomain" Name="Limina pairing (TCP 7382, domain)" Protocol="tcp" Port="7382" Profile="domain" Scope="any" />
+      <fw:FirewallException Id="FwTcpPairPrivate" Name="Limina pairing (TCP 7382, private)" Protocol="tcp" Port="7382" Profile="private" Scope="any" />
+      <fw:FirewallException Id="FwUdpPointerDomain" Name="Limina pointer fast path (UDP 7383, domain)" Protocol="udp" Port="7383" Profile="domain" Scope="any" />
+      <fw:FirewallException Id="FwUdpPointerPrivate" Name="Limina pointer fast path (UDP 7383, private)" Protocol="udp" Port="7383" Profile="private" Scope="any" />
+      <fw:FirewallException Id="FwUdpDiscoveryDomain" Name="Limina discovery (UDP 7384, domain)" Protocol="udp" Port="7384" Profile="domain" Scope="any" />
+      <fw:FirewallException Id="FwUdpDiscoveryPrivate" Name="Limina discovery (UDP 7384, private)" Protocol="udp" Port="7384" Profile="private" Scope="any" />
+    </Component>
+
+    <!--
+      Windows Installer can only add ACEs here; the node replaces the DACL with
+      a protected owner+SYSTEM+Administrators ACL when it first starts.
+    -->
+    <Component Id="DataFolder" Directory="LiminaDataFolder" Guid="EB96933F-28D7-4396-9E64-D6F067DB6267">
+      <CreateFolder>
+        <util:PermissionEx User="SYSTEM" GenericAll="yes" />
+      </CreateFolder>
+      <RegistryValue Root="HKLM" Key="Software\Limina" Name="DataFolder" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+    <Component Id="ConfigFolder" Directory="ConfigDir" Guid="E474DD68-9FFB-44D6-8A61-059AD2A9ED8F">
+      <CreateFolder>
+        <util:PermissionEx User="SYSTEM" GenericAll="yes" />
+      </CreateFolder>
+      <RegistryValue Root="HKLM" Key="Software\Limina" Name="ConfigFolder" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+    <Component Id="RuntimeFolder" Directory="RuntimeDir" Guid="E8BC9F7C-A4FE-4E2A-8195-D126AB9FB37F">
+      <CreateFolder>
+        <util:PermissionEx User="SYSTEM" GenericAll="yes" />
+      </CreateFolder>
+      <RegistryValue Root="HKLM" Key="Software\Limina" Name="RuntimeFolder" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Component Id="StartMenuShortcut" Directory="LiminaMenuFolder" Guid="AF99F1EC-60F9-437C-8FD5-D1BFA9DB8E10">
+      <Shortcut Id="LiminaStartMenuShortcut"
+                Name="Limina"
+                Description="Limina input sharing"
+                Target="[INSTALLFOLDER]limina-agent.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="AppIcon" />
+      <RemoveFolder Id="RemoveLiminaMenuFolder" Directory="LiminaMenuFolder" On="uninstall" />
+      <RegistryValue Root="HKLM" Key="Software\Limina" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Component Id="AgentAutostart" Directory="INSTALLFOLDER" Guid="979FB441-29DE-4D13-B117-3032BBF8E286">
+      <RegistryValue Root="HKCU"
+                     Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                     Name="Limina"
+                     Type="string"
+                     Value="&quot;[INSTALLFOLDER]limina-agent.exe&quot; --minimized"
+                     KeyPath="yes" />
     </Component>
   </Fragment>
 </Wix>

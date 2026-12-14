@@ -4,6 +4,8 @@ param(
     [string]$Output = "dist/windows/limina.msi",
     [string]$UpgradeCode = "",
     [string]$ServiceComponentGuid = "",
+    [string]$IconPath = "",
+    [string]$ManifestPath = "",
     [switch]$Sign,
     [string]$CertificatePath = "",
     [string]$CertificatePassword = "",
@@ -11,48 +13,98 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$') {
-    throw "invalid version: $Version"
+
+# MSI ProductVersion is numeric Major.Minor.Build, with the first field <= 255
+# and the remaining fields <= 65535. Reject semver suffixes here.
+if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+    throw "MSI ProductVersion must be numeric Major.Minor.Build: $Version"
 }
-if ($UpgradeCode -notmatch '^[0-9A-Fa-f-]{36}$' -or $ServiceComponentGuid -notmatch '^[0-9A-Fa-f-]{36}$') {
-    throw "UpgradeCode and ServiceComponentGuid must be GUIDs"
+$parts = $Version.Split(".")
+if (([int]$parts[0] -gt 255) -or ([int]$parts[1] -gt 65535) -or ([int]$parts[2] -gt 65535)) {
+    throw "MSI ProductVersion field out of range (major <= 255, minor/build <= 65535): $Version"
 }
+
+if ($UpgradeCode -eq "") { throw "-UpgradeCode is required and must be stable across releases" }
+if ($ServiceComponentGuid -eq "") { throw "-ServiceComponentGuid is required and must be stable across releases" }
+try { $null = [guid]$UpgradeCode } catch { throw "UpgradeCode is not a GUID: $UpgradeCode" }
+try { $null = [guid]$ServiceComponentGuid } catch { throw "ServiceComponentGuid is not a GUID: $ServiceComponentGuid" }
+
 if (-not (Get-Command wix.exe -ErrorAction SilentlyContinue)) {
-    throw "WiX v4 (wix.exe) is required to build the MSI"
+    throw "WiX v4/v5 (wix.exe) is required to build the MSI"
 }
-if ($StageDir -eq "") {
-    $StageDir = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) "dist/windows"
+
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+if ([System.IO.Path]::IsPathRooted($Output)) {
+    $msiPath = $Output
+} else {
+    $msiPath = Join-Path $root $Output
 }
-foreach ($name in @("limina-node.exe", "limina-helper.exe", "limina.exe")) {
-    if (-not (Test-Path (Join-Path $StageDir $name) -PathType Leaf)) {
-        throw "staged binary missing: $name"
+if ($StageDir -eq "") { $StageDir = Join-Path $root "dist/windows" }
+if ($IconPath -eq "") { $IconPath = Join-Path $root "assets/limina.ico" }
+if ($ManifestPath -eq "") { $ManifestPath = Join-Path $root "packaging/windows/app.manifest" }
+
+$binaryVersions = @()
+foreach ($name in @("limina-node.exe", "limina-helper.exe", "limina-agent.exe", "limina.exe")) {
+    $path = Join-Path $StageDir $name
+    if (-not (Test-Path $path -PathType Leaf)) {
+        throw "staged binary missing: $path (run build.ps1 first)"
     }
+    $fileVersion = (Get-Item $path).VersionInfo.FileVersion
+    if (-not $fileVersion) {
+        throw "staged binary has no FileVersion resource: $path"
+    }
+    $binaryVersions += $fileVersion
 }
-$outDir = Split-Path -Parent $Output
+if (@($binaryVersions | Sort-Object -Unique).Count -ne 1) {
+    throw "staged binaries report inconsistent FileVersion: $($binaryVersions -join ', ')"
+}
+if (-not (Test-Path $IconPath -PathType Leaf)) {
+    throw "installer icon not found: $IconPath"
+}
+if (-not (Test-Path $ManifestPath -PathType Leaf)) {
+    throw "application manifest not found: $ManifestPath"
+}
+$manifest = Get-Content -Raw -Path $ManifestPath
+if ($manifest -notmatch 'PerMonitorV2') {
+    throw "app.manifest does not declare PerMonitorV2 DPI awareness: $ManifestPath"
+}
+
+$outDir = Split-Path -Parent $msiPath
 if ($outDir) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
-$serviceArguments = if ($Sign) { "--service --require-signature" } else { "--service" }
-& wix.exe build `
-    -arch x64 `
-    -d Version=$Version `
-    -d StageDir=$StageDir `
-    -d UpgradeCode=$UpgradeCode `
-    -d ServiceComponentGuid=$ServiceComponentGuid `
-    -d "ServiceArguments=$serviceArguments" `
-    -o $Output `
+
+$serviceExtraArguments = if ($Sign) { "--require-signature" } else { "" }
+$wixArgs = @(
+    "build",
+    "-arch", "x64",
+    "-ext", "WixToolset.Firewall.wixext",
+    "-ext", "WixToolset.Util.wixext",
+    "-d", "Version=$Version",
+    "-d", "StageDir=$StageDir",
+    "-d", "IconPath=$IconPath",
+    "-d", "UpgradeCode=$UpgradeCode",
+    "-d", "ServiceComponentGuid=$ServiceComponentGuid",
+    "-d", "ServiceExtraArguments=$serviceExtraArguments",
+    "-o", $msiPath,
     (Join-Path $PSScriptRoot "limina.wxs")
+)
+& wix.exe @wixArgs
 if ($LASTEXITCODE -ne 0) { throw "WiX build failed" }
+
 if ($Sign) {
+    if (-not (Get-Command signtool.exe -ErrorAction SilentlyContinue)) {
+        throw "signtool.exe was not found; install the Windows SDK"
+    }
     if ($CertificatePath -eq "" -or -not (Test-Path $CertificatePath -PathType Leaf)) {
         throw "-Sign requires a valid -CertificatePath"
     }
     & signtool.exe sign /fd SHA256 /f $CertificatePath /p $CertificatePassword `
-        /tr $TimestampUrl /td SHA256 $Output
+        /tr $TimestampUrl /td SHA256 $msiPath
     if ($LASTEXITCODE -ne 0) { throw "MSI signing failed" }
-    if ((Get-AuthenticodeSignature -FilePath $Output).Status -ne "Valid") {
+    if ((Get-AuthenticodeSignature -FilePath $msiPath).Status -ne "Valid") {
         throw "MSI Authenticode signature is invalid"
     }
 } else {
     Write-Warning "Building an UNSIGNED development MSI; do not label it as a released/signed package."
 }
-Write-Output "msi: $Output"
+Write-Output "msi: $msiPath"
 Write-Output "signed: $([bool]$Sign)"

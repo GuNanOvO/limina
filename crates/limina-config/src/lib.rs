@@ -59,8 +59,12 @@ impl fmt::Display for ConfigError {
             Self::InvalidHex => f.write_str("invalid hexadecimal data"),
             Self::InvalidKey => f.write_str("identity key must be 32 bytes"),
             Self::InvalidPeerName => f.write_str("peer name must be 1..=128 bytes"),
-            Self::MissingHome => f.write_str("HOME is not set"),
-            Self::MissingRuntime => f.write_str("XDG_RUNTIME_DIR is not set"),
+            Self::MissingHome => {
+                f.write_str("no configuration directory is set (XDG_CONFIG_HOME, HOME, APPDATA, or USERPROFILE)")
+            }
+            Self::MissingRuntime => {
+                f.write_str("no runtime directory is set (XDG_RUNTIME_DIR, LOCALAPPDATA, TEMP, or TMP)")
+            }
             Self::MissingBootId => f.write_str("boot id is empty"),
             Self::InvalidPermit => f.write_str("invalid enable permit"),
             Self::InvalidCertificate => f.write_str("invalid pinned certificate"),

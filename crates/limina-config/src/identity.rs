@@ -157,13 +157,19 @@ pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), ConfigError> {
 }
 
 pub(crate) fn write_private(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
+    write_private_for_process(path, contents, std::process::id())
+}
+
+/// Writes through `name.tmp.<pid>` so two processes never share a temporary
+/// path. The PID is part of the wire-visible name on purpose: a second
+/// process writing the same store must not delete or rename our temporary.
+fn write_private_for_process(path: &Path, contents: &[u8], pid: u32) -> Result<(), ConfigError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             ensure_private_dir(parent)?;
         }
     }
-    let temp = path.with_extension("tmp");
-    let _ = fs::remove_file(&temp);
+    let temp = temp_path(path, pid);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -171,12 +177,86 @@ pub(crate) fn write_private(path: &Path, contents: &[u8]) -> Result<(), ConfigEr
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&temp)?;
-    file.write_all(contents)?;
-    file.sync_all()?;
-    fs::rename(&temp, path)?;
+    let mut file = open_temp(&temp, &options)?;
+    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(err.into());
+    }
+    if let Err(err) = rename_with_retry(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(err.into());
+    }
     set_private_mode(path, 0o600)?;
     Ok(())
+}
+
+fn temp_path(path: &Path, pid: u32) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| "limina".into());
+    name.push(format!(".tmp.{pid}"));
+    path.with_file_name(name)
+}
+
+/// A second writer in this process can hold the same `<pid>` temporary for a
+/// few milliseconds. Wait for it to rename before treating the file as the
+/// leftover of a process that crashed with a recycled PID.
+fn open_temp(temp: &Path, options: &OpenOptions) -> Result<File, ConfigError> {
+    const ATTEMPTS: u32 = 20;
+    let mut attempt = 0;
+    loop {
+        match options.open(temp) {
+            Ok(file) => return Ok(file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                attempt += 1;
+                if attempt < ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                fs::remove_file(temp)?;
+                return options.open(temp).map_err(ConfigError::Io);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    const ATTEMPTS: u32 = 10;
+    #[cfg(not(windows))]
+    const ATTEMPTS: u32 = 1;
+    let mut attempt = 1;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < ATTEMPTS && is_retryable_rename_error(&err) => {
+                // Windows antivirus/indexers can briefly hold the destination
+                // open; the rename reports a sharing violation that clears.
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn is_retryable_rename_error(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(
+            err.kind(),
+            io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
 }
 
 pub(crate) fn set_private_mode(path: &Path, mode: u32) -> io::Result<()> {
@@ -185,11 +265,80 @@ pub(crate) fn set_private_mode(path: &Path, mode: u32) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = mode;
+        set_windows_private_acl(path)?;
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (path, mode);
     }
     Ok(())
+}
+
+/// Replaces the DACL with owner (or current user), SYSTEM, and — for
+/// directories — Administrators. `%ProgramData%\Limina\config` is therefore
+/// still readable by the service and by local administrators, while ordinary
+/// users lose the inherited `ProgramData` read access.
+#[cfg(windows)]
+fn set_windows_private_acl(path: &Path) -> io::Result<()> {
+    let is_dir = fs::metadata(path)?.is_dir();
+    let inherit = if is_dir { "(OI)(CI)(F)" } else { "(F)" };
+    let owner = current_user_sid().unwrap_or("S-1-3-4");
+    let mut grants = vec![
+        format!("*{owner}:{inherit}"),
+        format!("*S-1-5-18:{inherit}"),
+    ];
+    if is_dir {
+        grants.push(format!("*S-1-5-32-544:{inherit}"));
+    }
+    run_icacls(path, &grants)
+}
+
+/// Resolves the process token user once. `S-1-3-4` (OWNER RIGHTS) is the
+/// fallback grant, so a failed lookup still restricts access to the owner.
+#[cfg(windows)]
+fn current_user_sid() -> Option<&'static str> {
+    use std::sync::LazyLock;
+    static SID: LazyLock<Option<String>> = LazyLock::new(|| {
+        let system_root = std::env::var_os("SystemRoot")?;
+        let whoami = Path::new(&system_root).join("System32").join("whoami.exe");
+        let output = std::process::Command::new(whoami)
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        let sid = text.rsplit('"').nth(1)?.trim();
+        sid.starts_with("S-1-").then(|| sid.to_owned())
+    });
+    SID.as_deref()
+}
+
+#[cfg(windows)]
+fn run_icacls(path: &Path, grants: &[String]) -> io::Result<()> {
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let icacls = system_root.join("System32").join("icacls.exe");
+    let mut command = std::process::Command::new(icacls);
+    command.arg(path).arg("/inheritance:r");
+    for grant in grants {
+        command.arg("/grant:r").arg(grant);
+    }
+    let output = command.output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr);
+    Err(io::Error::other(format!(
+        "icacls could not protect {}: {}",
+        path.display(),
+        detail.trim()
+    )))
 }
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
@@ -224,5 +373,47 @@ pub(crate) fn hex_nibble(byte: u8) -> Result<u8, ConfigError> {
         b'a'..=b'f' => Ok(byte - b'a' + 10),
         b'A'..=b'F' => Ok(byte - b'A' + 10),
         _ => Err(ConfigError::InvalidHex),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_path_is_unique_per_process_and_target() {
+        let first = temp_path(Path::new("/cfg/identity.key"), 42);
+        let second = temp_path(Path::new("/cfg/identity.key"), 43);
+        let other = temp_path(Path::new("/cfg/peers.toml"), 42);
+        assert_ne!(first, second);
+        assert_ne!(first, other);
+        assert_eq!(first, temp_path(Path::new("/cfg/identity.key"), 42));
+        assert_eq!(
+            first.file_name().and_then(|name| name.to_str()),
+            Some("identity.key.tmp.42")
+        );
+        assert_eq!(first.parent(), Some(Path::new("/cfg")));
+    }
+
+    #[test]
+    fn write_private_reclaims_a_stale_temp_for_the_same_pid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("identity.key");
+        let stale = temp_path(&target, std::process::id());
+        fs::write(&stale, b"stale").expect("stale temp");
+        write_private(&target, b"fresh").expect("write");
+        assert_eq!(fs::read(&target).expect("target"), b"fresh");
+        assert!(!stale.exists());
+    }
+
+    #[test]
+    fn writes_from_different_pids_leave_no_temporaries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("identity.key");
+        write_private_for_process(&target, b"one", 1001).expect("first write");
+        write_private_for_process(&target, b"two", 1002).expect("second write");
+        assert_eq!(fs::read(&target).expect("target"), b"two");
+        assert!(!temp_path(&target, 1001).exists());
+        assert!(!temp_path(&target, 1002).exists());
     }
 }
