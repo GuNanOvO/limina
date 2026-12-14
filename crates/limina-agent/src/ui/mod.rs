@@ -320,6 +320,22 @@ mod tests {
     }
 
     #[test]
+    fn wayland_quit_detail_does_not_promise_tray_hide() {
+        let en = crate::i18n::text(
+            crate::i18n::Lang::En,
+            crate::i18n::Key::DialogQuitDetailWayland,
+        );
+        let zh = crate::i18n::text(
+            crate::i18n::Lang::Zh,
+            crate::i18n::Key::DialogQuitDetailWayland,
+        );
+        assert!(!en.contains("Stay in tray"));
+        assert!(en.contains("Cancel keeps Limina running"));
+        assert!(!zh.contains("留在托盘或取消"));
+        assert!(zh.contains("取消则保持 Limina 运行"));
+    }
+
+    #[test]
     fn narrow_scaled_status_and_settings_render() {
         let ctx = egui::Context::default();
         AgentApp::install_style(&ctx);

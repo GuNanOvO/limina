@@ -5,8 +5,8 @@ use ksni::TrayMethods;
 use ksni::menu::{MenuItem, StandardItem};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::i18n::{self, Key, t};
-use crate::model::{Action, Model, peer_label, tray_title_label};
+use crate::i18n::{Key, t};
+use crate::model::{Action, Model, TrayAction, service_online, tray_status_text};
 
 pub struct AgentTray {
     pub model: Arc<Mutex<Model>>,
@@ -21,7 +21,7 @@ impl Tray for AgentTray {
     fn title(&self) -> String {
         self.model
             .lock()
-            .map(|model| tray_title_label(&model.status))
+            .map(|model| tray_status_text(&model))
             .unwrap_or_else(|_| "Limina".to_owned())
     }
 
@@ -34,112 +34,65 @@ impl Tray for AgentTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let (mode, peer, capture_enabled) = self
+        let (summary, capture_enabled, online) = self
             .model
             .lock()
             .map(|model| {
                 (
-                    model.mode_line(),
-                    peer_label(&model.status, model.status.peer.as_deref()),
+                    tray_status_text(&model),
                     model.status.capture == "on",
+                    service_online(&model),
                 )
             })
-            .unwrap_or_else(|_| {
-                (
-                    t(Key::TrayUnavailable).to_owned(),
-                    t(Key::CommonNone).to_owned(),
-                    false,
-                )
-            });
-        let pair = self.actions.clone();
-        let capture = self.actions.clone();
-        let layout = self.actions.clone();
-        let reconnect = self.actions.clone();
-        let discover = self.actions.clone();
+            .unwrap_or_else(|_| (t(Key::TrayUnavailable).to_owned(), false, false));
+        let mut items = Vec::with_capacity(12);
+        items.push(
+            StandardItem {
+                label: summary,
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(MenuItem::Separator);
+        for action in [
+            TrayAction::Show,
+            TrayAction::ToggleCapture,
+            TrayAction::AddDevice,
+            TrayAction::Discover,
+            TrayAction::Reconnect,
+            TrayAction::Layout,
+        ] {
+            let sender = self.actions.clone();
+            let target = action.action(capture_enabled);
+            items.push(
+                StandardItem {
+                    label: action.label(capture_enabled).to_owned(),
+                    enabled: action.enabled(online),
+                    icon_name: action.icon_name(capture_enabled).to_owned(),
+                    activate: Box::new(move |_| {
+                        let _ = sender.send(target.clone());
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items.push(MenuItem::Separator);
         let quit = self.actions.clone();
-        vec![
+        items.push(
             StandardItem {
-                label: i18n::format(Key::TrayMode, &[("mode", &mode)]),
-                enabled: false,
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: i18n::format(Key::TrayPeer, &[("peer", &peer)]),
-                enabled: false,
-                ..Default::default()
-            }
-            .into(),
-            MenuItem::Separator,
-            StandardItem {
-                label: t(if capture_enabled {
-                    Key::TrayStopCapture
-                } else {
-                    Key::TrayResumeCapture
-                })
-                .to_owned(),
-                icon_name: if capture_enabled {
-                    "media-playback-pause".to_owned()
-                } else {
-                    "media-playback-start".to_owned()
-                },
+                label: TrayAction::Quit.label(capture_enabled).to_owned(),
+                enabled: true,
+                icon_name: TrayAction::Quit.icon_name(capture_enabled).to_owned(),
                 activate: Box::new(move |_| {
-                    let _ = capture.send(if capture_enabled {
-                        Action::Suspend
-                    } else {
-                        Action::Resume
-                    });
+                    let _ = quit.send(TrayAction::Quit.action(capture_enabled));
                 }),
                 ..Default::default()
             }
             .into(),
-            StandardItem {
-                label: t(Key::TrayPairDevice).to_owned(),
-                icon_name: "network-connect".to_owned(),
-                activate: Box::new(move |_| {
-                    let _ = pair.send(Action::Pair);
-                }),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: t(Key::TrayReconnectMesh).to_owned(),
-                icon_name: "view-refresh".to_owned(),
-                activate: Box::new(move |_| {
-                    let _ = reconnect.send(Action::Reconnect);
-                }),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: t(Key::TrayScreenLayout).to_owned(),
-                icon_name: "preferences-desktop-display".to_owned(),
-                activate: Box::new(move |_| {
-                    let _ = layout.send(Action::ShowLayout);
-                }),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: t(Key::TrayDiscoverPeers).to_owned(),
-                icon_name: "network-wired".to_owned(),
-                activate: Box::new(move |_| {
-                    let _ = discover.send(Action::Discover);
-                }),
-                ..Default::default()
-            }
-            .into(),
-            MenuItem::Separator,
-            StandardItem {
-                label: t(Key::TrayQuitAgent).to_owned(),
-                icon_name: "application-exit".to_owned(),
-                activate: Box::new(move |_| {
-                    let _ = quit.send(Action::Quit);
-                }),
-                ..Default::default()
-            }
-            .into(),
-        ]
+        );
+        items
     }
 }
 
@@ -158,4 +111,132 @@ pub(crate) async fn spawn(
 ) -> Option<TrayHandle> {
     let tray = AgentTray { model, actions };
     tray.spawn().await.ok().map(TrayHandle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tray(model: Model) -> (AgentTray, tokio::sync::mpsc::UnboundedReceiver<Action>) {
+        let (actions, receiver) = tokio::sync::mpsc::unbounded_channel();
+        (
+            AgentTray {
+                model: Arc::new(Mutex::new(model)),
+                actions,
+            },
+            receiver,
+        )
+    }
+
+    fn item_enabled(items: &[MenuItem<AgentTray>], label: &str) -> Option<bool> {
+        items.iter().find_map(|item| match item {
+            MenuItem::Standard(standard) if standard.label == label => Some(standard.enabled),
+            _ => None,
+        })
+    }
+
+    fn activate(tray: &mut AgentTray, items: &mut [MenuItem<AgentTray>], label: &str) {
+        let item = items
+            .iter_mut()
+            .find_map(|item| match item {
+                MenuItem::Standard(standard) if standard.label == label => Some(standard),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing tray item {label}"));
+        assert!(item.enabled, "tray item {label} is disabled");
+        (item.activate)(tray);
+    }
+
+    fn online_model(capture: &str) -> Model {
+        Model {
+            status: limina_ipc::Status {
+                role: "local".to_owned(),
+                capture: capture.to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn menu_maps_actions_and_quit_requests_confirmation() {
+        let (mut tray, mut receiver) = tray(online_model("off"));
+        let mut items = Tray::menu(&tray);
+
+        activate(&mut tray, &mut items, TrayAction::Show.label(false));
+        assert!(matches!(receiver.try_recv(), Ok(Action::Show)));
+
+        activate(&mut tray, &mut items, TrayAction::Discover.label(false));
+        assert!(matches!(receiver.try_recv(), Ok(Action::Discover)));
+
+        activate(&mut tray, &mut items, TrayAction::Layout.label(false));
+        assert!(matches!(receiver.try_recv(), Ok(Action::ShowLayout)));
+
+        activate(&mut tray, &mut items, TrayAction::AddDevice.label(false));
+        assert!(matches!(receiver.try_recv(), Ok(Action::Pair)));
+
+        activate(&mut tray, &mut items, TrayAction::Reconnect.label(false));
+        assert!(matches!(receiver.try_recv(), Ok(Action::Reconnect)));
+
+        activate(
+            &mut tray,
+            &mut items,
+            TrayAction::ToggleCapture.label(false),
+        );
+        assert!(matches!(receiver.try_recv(), Ok(Action::Resume)));
+
+        activate(&mut tray, &mut items, TrayAction::Quit.label(false));
+        assert!(matches!(receiver.try_recv(), Ok(Action::RequestQuit)));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn menu_uses_pause_action_when_capture_is_on() {
+        let (mut tray, mut receiver) = tray(online_model("on"));
+        let mut items = Tray::menu(&tray);
+        activate(&mut tray, &mut items, TrayAction::ToggleCapture.label(true));
+        assert!(matches!(receiver.try_recv(), Ok(Action::Suspend)));
+    }
+
+    #[test]
+    fn offline_menu_disables_service_dependent_actions() {
+        let (tray, _receiver) = tray(Model::default());
+        let items = Tray::menu(&tray);
+        for action in [
+            TrayAction::Show,
+            TrayAction::Discover,
+            TrayAction::Layout,
+            TrayAction::Quit,
+        ] {
+            assert_eq!(
+                item_enabled(&items, action.label(false)),
+                Some(true),
+                "{action:?} should stay enabled offline"
+            );
+        }
+        for action in [
+            TrayAction::ToggleCapture,
+            TrayAction::AddDevice,
+            TrayAction::Reconnect,
+        ] {
+            assert_eq!(
+                item_enabled(&items, action.label(false)),
+                Some(false),
+                "{action:?} should be disabled offline"
+            );
+        }
+    }
+
+    #[test]
+    fn menu_summary_matches_localized_status() {
+        let model = online_model("on");
+        let expected = tray_status_text(&model);
+        let (tray, _receiver) = tray(model);
+        let items = Tray::menu(&tray);
+        let summary = items.iter().find_map(|item| match item {
+            MenuItem::Standard(standard) if !standard.enabled => Some(standard.label.as_str()),
+            _ => None,
+        });
+        assert_eq!(summary, Some(expected.as_str()));
+    }
 }

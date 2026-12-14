@@ -23,14 +23,14 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE,
-    LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
+    LoadIconW, LoadImageW, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 
 use crate::i18n::{Key, t};
-use crate::model::{Action, Model, tray_title_label};
+use crate::model::{Action, Model, TrayAction, service_online, tray_status_text};
 
 /// Callback message sent by the shell to the hidden window.
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
@@ -48,6 +48,8 @@ const CAPTURE_ID: usize = 2;
 const PAIR_ID: usize = 3;
 const LAYOUT_ID: usize = 4;
 const QUIT_ID: usize = 5;
+const DISCOVER_ID: usize = 6;
+const RECONNECT_ID: usize = 7;
 
 /// Platform-neutral handle used by the model worker to refresh the menu.
 pub(crate) struct TrayHandle {
@@ -203,16 +205,16 @@ fn send_action(action: Action) {
     }
 }
 
-fn capture_enabled() -> bool {
+fn tray_state() -> (bool, bool) {
     current_context()
         .and_then(|context| {
             context
                 .model
                 .lock()
                 .ok()
-                .map(|model| model.status.capture == "on")
+                .map(|model| (model.status.capture == "on", service_online(&model)))
         })
-        .unwrap_or(false)
+        .unwrap_or((false, false))
 }
 
 /// Create the hidden window and install the notification icon.
@@ -382,7 +384,10 @@ unsafe extern "system" fn window_proc(
         }
         WM_COMMAND => {
             if let Some(command) = command_for_id(wparam & 0xffff) {
-                dispatch_command(window, command, capture_enabled());
+                let (capture_enabled, online) = tray_state();
+                if command_enabled(command, online) {
+                    dispatch_command(command, capture_enabled);
+                }
             }
             0
         }
@@ -415,6 +420,8 @@ enum MenuCommand {
     Show,
     ToggleCapture,
     Pair,
+    Discover,
+    Reconnect,
     ShowLayout,
     Quit,
 }
@@ -424,10 +431,28 @@ fn command_for_id(id: usize) -> Option<MenuCommand> {
         SHOW_ID => Some(MenuCommand::Show),
         CAPTURE_ID => Some(MenuCommand::ToggleCapture),
         PAIR_ID => Some(MenuCommand::Pair),
+        DISCOVER_ID => Some(MenuCommand::Discover),
+        RECONNECT_ID => Some(MenuCommand::Reconnect),
         LAYOUT_ID => Some(MenuCommand::ShowLayout),
         QUIT_ID => Some(MenuCommand::Quit),
         _ => None,
     }
+}
+
+fn command_tray_action(command: MenuCommand) -> TrayAction {
+    match command {
+        MenuCommand::Show => TrayAction::Show,
+        MenuCommand::ToggleCapture => TrayAction::ToggleCapture,
+        MenuCommand::Pair => TrayAction::AddDevice,
+        MenuCommand::Discover => TrayAction::Discover,
+        MenuCommand::Reconnect => TrayAction::Reconnect,
+        MenuCommand::ShowLayout => TrayAction::Layout,
+        MenuCommand::Quit => TrayAction::Quit,
+    }
+}
+
+fn command_enabled(command: MenuCommand, online: bool) -> bool {
+    command_tray_action(command).enabled(online)
 }
 
 fn capture_label(capture_enabled: bool) -> Key {
@@ -439,27 +464,10 @@ fn capture_label(capture_enabled: bool) -> Key {
 }
 
 fn action_for(command: MenuCommand, capture_enabled: bool) -> Action {
-    match command {
-        MenuCommand::Show => Action::Show,
-        MenuCommand::ToggleCapture => {
-            if capture_enabled {
-                Action::Suspend
-            } else {
-                Action::Resume
-            }
-        }
-        MenuCommand::Pair => Action::Pair,
-        MenuCommand::ShowLayout => Action::ShowLayout,
-        MenuCommand::Quit => Action::Quit,
-    }
+    command_tray_action(command).action(capture_enabled)
 }
 
-fn dispatch_command(window: HWND, command: MenuCommand, capture_enabled: bool) {
-    if command == MenuCommand::Quit {
-        // The worker handles Quit with process::exit, which bypasses TrayHandle
-        // drop; remove the icon now so it never outlives this process.
-        remove_icon(window);
-    }
+fn dispatch_command(command: MenuCommand, capture_enabled: bool) {
     send_action(action_for(command, capture_enabled));
 }
 
@@ -468,25 +476,47 @@ fn show_menu(window: HWND) {
     let Some(context) = current_context() else {
         return;
     };
-    let capture_enabled = context
+    let (summary, capture_enabled, online) = context
         .model
         .lock()
-        .map(|model| model.status.capture == "on")
-        .unwrap_or(false);
+        .map(|model| {
+            (
+                tray_status_text(&model),
+                model.status.capture == "on",
+                service_online(&model),
+            )
+        })
+        .unwrap_or_else(|_| (t(Key::TrayUnavailable).to_owned(), false, false));
     // SAFETY: creating an empty popup menu has no preconditions.
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
         return;
     }
-    append_item(menu, SHOW_ID, t(Key::TrayShow));
-    append_item(menu, CAPTURE_ID, t(capture_label(capture_enabled)));
-    append_item(menu, PAIR_ID, t(Key::TrayPairDevice));
-    append_item(menu, LAYOUT_ID, t(Key::TrayScreenLayout));
+    append_item_state(menu, 0, &summary, false);
     // SAFETY: `menu` is live and a separator takes no text.
     unsafe {
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
     }
-    append_item(menu, QUIT_ID, t(Key::TrayQuitAgent));
+    for (id, action) in [
+        (SHOW_ID, TrayAction::Show),
+        (CAPTURE_ID, TrayAction::ToggleCapture),
+        (PAIR_ID, TrayAction::AddDevice),
+        (DISCOVER_ID, TrayAction::Discover),
+        (RECONNECT_ID, TrayAction::Reconnect),
+        (LAYOUT_ID, TrayAction::Layout),
+    ] {
+        let label = if action == TrayAction::ToggleCapture {
+            t(capture_label(capture_enabled))
+        } else {
+            action.label(capture_enabled)
+        };
+        append_item_state(menu, id, label, action.enabled(online));
+    }
+    // SAFETY: `menu` is live and a separator takes no text.
+    unsafe {
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    }
+    append_item_state(menu, QUIT_ID, TrayAction::Quit.label(capture_enabled), true);
 
     let mut point = POINT { x: 0, y: 0 };
     // SAFETY: `point` is writable for the duration of the call.
@@ -519,17 +549,29 @@ fn show_menu(window: HWND) {
         DestroyMenu(menu);
     }
     if let Some(command) = command_for_id(selected as usize) {
-        dispatch_command(window, command, capture_enabled);
+        if command_enabled(command, online) {
+            dispatch_command(command, capture_enabled);
+        }
     }
 }
 
 /// Append one localized string item; the menu copies the text immediately.
-fn append_item(menu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU, id: usize, label: &str) {
+fn append_item_state(
+    menu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
+    id: usize,
+    label: &str,
+    enabled: bool,
+) {
     let text = wide(label);
+    let flags = if enabled {
+        MF_STRING
+    } else {
+        MF_STRING | MF_GRAYED | MF_DISABLED
+    };
     // SAFETY: `menu` is live, `text` is NUL-terminated for the call, and
     // AppendMenuW copies the string into the menu.
     unsafe {
-        AppendMenuW(menu, MF_STRING, id, text.as_ptr());
+        AppendMenuW(menu, flags, id, text.as_ptr());
     }
 }
 
@@ -539,7 +581,7 @@ fn wide(value: &str) -> Vec<u16> {
 }
 
 fn tray_tooltip(model: &Model) -> String {
-    let tooltip = tray_title_label(&model.status);
+    let tooltip = tray_status_text(model);
     if tooltip.trim().is_empty() {
         TOOLTIP.to_owned()
     } else {
@@ -580,6 +622,8 @@ mod tests {
         assert_eq!(command_for_id(SHOW_ID), Some(MenuCommand::Show));
         assert_eq!(command_for_id(CAPTURE_ID), Some(MenuCommand::ToggleCapture));
         assert_eq!(command_for_id(PAIR_ID), Some(MenuCommand::Pair));
+        assert_eq!(command_for_id(DISCOVER_ID), Some(MenuCommand::Discover));
+        assert_eq!(command_for_id(RECONNECT_ID), Some(MenuCommand::Reconnect));
         assert_eq!(command_for_id(LAYOUT_ID), Some(MenuCommand::ShowLayout));
         assert_eq!(command_for_id(QUIT_ID), Some(MenuCommand::Quit));
         assert_eq!(command_for_id(0), None);
@@ -596,15 +640,63 @@ mod tests {
         ));
         assert!(matches!(action_for(MenuCommand::Pair, false), Action::Pair));
         assert!(matches!(
+            action_for(MenuCommand::Discover, false),
+            Action::Discover
+        ));
+        assert!(matches!(
+            action_for(MenuCommand::Reconnect, false),
+            Action::Reconnect
+        ));
+        assert!(matches!(
             action_for(MenuCommand::ShowLayout, false),
             Action::ShowLayout
         ));
-        assert!(matches!(action_for(MenuCommand::Quit, false), Action::Quit));
+        assert!(matches!(
+            action_for(MenuCommand::Quit, false),
+            Action::RequestQuit
+        ));
+    }
+
+    #[test]
+    fn command_enabled_gates_service_actions_while_offline() {
+        for command in [
+            MenuCommand::ToggleCapture,
+            MenuCommand::Pair,
+            MenuCommand::Reconnect,
+        ] {
+            assert!(!command_enabled(command, false), "{command:?} offline");
+            assert!(command_enabled(command, true), "{command:?} online");
+        }
+        for command in [
+            MenuCommand::Show,
+            MenuCommand::Discover,
+            MenuCommand::ShowLayout,
+            MenuCommand::Quit,
+        ] {
+            assert!(command_enabled(command, false), "{command:?} offline");
+            assert!(command_enabled(command, true), "{command:?} online");
+        }
     }
 
     #[test]
     fn capture_label_follows_worker_status() {
         assert_eq!(capture_label(true), Key::TrayStopCapture);
         assert_eq!(capture_label(false), Key::TrayResumeCapture);
+    }
+
+    #[test]
+    fn tooltip_uses_localized_status_summary() {
+        let model = Model {
+            status: limina_ipc::Status {
+                role: "local".to_owned(),
+                local_name: Some("Studio".to_owned()),
+                capture: "on".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tooltip = tray_tooltip(&model);
+        assert!(tooltip.contains("Studio"));
+        assert_eq!(tooltip, tray_status_text(&model));
     }
 }

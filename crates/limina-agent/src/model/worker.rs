@@ -29,6 +29,14 @@ pub async fn worker(
                         wake(&repaint, true);
                         refresh(&socket, &model).await;
                     }
+                    Action::RequestQuit => {
+                        if let Ok(mut model) = model.lock() {
+                            model.visible = true;
+                            model.close_request = true;
+                            model.error = None;
+                        }
+                        wake(&repaint, true);
+                    }
                     Action::Minimize => {
                         // Windows minimizes to the taskbar; hiding to the tray
                         // is the close button's job. Other platforms keep the
@@ -312,6 +320,8 @@ pub async fn worker(
                         refresh(&socket, &model).await;
                     }
                     Action::Discover => {
+                        show_pair(&model);
+                        wake(&repaint, true);
                         if let Ok(mut model) = model.lock() {
                             model.discovery_busy = true;
                             model.error = None;

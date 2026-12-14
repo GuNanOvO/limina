@@ -715,20 +715,6 @@ impl Default for Model {
     }
 }
 
-impl Model {
-    #[cfg(unix)]
-    pub fn mode_line(&self) -> String {
-        if self.status.role.is_empty() {
-            t(Key::StatusWaitingForDaemon).to_owned()
-        } else {
-            i18n::format(
-                Key::StatusModeLine,
-                &[("role", &self.status.role), ("mode", &self.status.mode)],
-            )
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub enum Action {
     Show,
@@ -770,6 +756,7 @@ pub enum Action {
         result: Box<Result<Reply, String>>,
     },
     Quit,
+    RequestQuit,
 }
 
 pub fn grouped_code(code: &str) -> String {
@@ -929,17 +916,6 @@ fn short_suffix(peer_id: &str) -> String {
     peer_id.chars().skip(len.saturating_sub(4)).collect()
 }
 
-pub fn device_label(status: &Status, peer_id: &str) -> String {
-    DeviceDirectory::from_status(status).label(peer_id)
-}
-
-pub fn peer_label(status: &Status, peer: Option<&str>) -> String {
-    match peer {
-        Some(peer) => device_label(status, peer),
-        None => t(Key::CommonNone).to_owned(),
-    }
-}
-
 pub fn local_device_label(status: &Status) -> String {
     let directory = DeviceDirectory::from_status(status);
     if !status.local_peer_id.trim().is_empty() && directory.has_name(&status.local_peer_id) {
@@ -958,14 +934,95 @@ pub fn editable_local_device_name(status: &Status) -> String {
         .unwrap_or_default()
 }
 
-pub fn tray_title_label(status: &Status) -> String {
-    let local = local_device_label(status);
-    let mut title = i18n::format(Key::TrayMode, &[("mode", &local)]);
-    if let Some(peer) = status.peer.as_deref() {
-        title.push_str(" · ");
-        title.push_str(&peer_label(status, Some(peer)));
+pub fn service_online(model: &Model) -> bool {
+    model.link_error.is_none() && !model.status.role.is_empty()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    Show,
+    ToggleCapture,
+    AddDevice,
+    Discover,
+    Reconnect,
+    Layout,
+    Quit,
+}
+
+impl TrayAction {
+    pub fn enabled(self, online: bool) -> bool {
+        match self {
+            Self::ToggleCapture | Self::AddDevice | Self::Reconnect => online,
+            Self::Show | Self::Discover | Self::Layout | Self::Quit => true,
+        }
     }
-    title
+
+    pub fn label(self, capture_enabled: bool) -> &'static str {
+        match self {
+            Self::Show => t(Key::TrayShow),
+            Self::ToggleCapture => t(if capture_enabled {
+                Key::TrayStopCapture
+            } else {
+                Key::TrayResumeCapture
+            }),
+            Self::AddDevice => t(Key::TrayPairDevice),
+            Self::Discover => t(Key::TrayDiscoverPeers),
+            Self::Reconnect => t(Key::TrayReconnectMesh),
+            Self::Layout => t(Key::TrayScreenLayout),
+            Self::Quit => t(Key::TrayQuitAgent),
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn icon_name(self, capture_enabled: bool) -> &'static str {
+        match self {
+            Self::Show => "window-restore",
+            Self::ToggleCapture if capture_enabled => "media-playback-pause",
+            Self::ToggleCapture => "media-playback-start",
+            Self::AddDevice => "network-connect",
+            Self::Discover => "network-wired",
+            Self::Reconnect => "view-refresh",
+            Self::Layout => "preferences-desktop-display",
+            Self::Quit => "application-exit",
+        }
+    }
+
+    pub fn action(self, capture_enabled: bool) -> Action {
+        match self {
+            Self::Show => Action::Show,
+            Self::ToggleCapture if capture_enabled => Action::Suspend,
+            Self::ToggleCapture => Action::Resume,
+            Self::AddDevice => Action::Pair,
+            Self::Discover => Action::Discover,
+            Self::Reconnect => Action::Reconnect,
+            Self::Layout => Action::ShowLayout,
+            Self::Quit => Action::RequestQuit,
+        }
+    }
+}
+
+pub fn tray_status_label(status: &Status) -> String {
+    if status.role.is_empty() {
+        return t(Key::TrayStatusOffline).to_owned();
+    }
+    let device = local_device_label(status);
+    let state = if status.capture == "on" {
+        t(Key::TrayStatusActive)
+    } else {
+        t(Key::TrayStatusPaused)
+    };
+    i18n::format(
+        Key::TrayStatusSummary,
+        &[("device", &device), ("state", state)],
+    )
+}
+
+pub fn tray_status_text(model: &Model) -> String {
+    if service_online(model) {
+        tray_status_label(&model.status)
+    } else {
+        t(Key::TrayStatusOffline).to_owned()
+    }
 }
 
 pub fn device_name_error(raw: &str) -> Option<String> {
@@ -1189,6 +1246,107 @@ mod tests {
         assert!(model.device_name_draft.is_none());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_request_quit_opens_confirmation_without_shutdown() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let server_commands = commands.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut line = String::new();
+                if BufReader::new(&mut stream)
+                    .read_line(&mut line)
+                    .await
+                    .unwrap_or(0)
+                    == 0
+                {
+                    continue;
+                }
+                server_commands.lock().expect("commands mutex").push(line);
+                let _ = stream
+                    .write_all(b"{\"ok\":true,\"message\":\"ok\"}\n")
+                    .await;
+            }
+        });
+        let model = Arc::new(Mutex::new(Model::default()));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker(
+            socket,
+            model.clone(),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        actions_tx
+            .send(Action::RequestQuit)
+            .expect("queue quit request");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ready = model
+                    .lock()
+                    .map(|model| model.close_request && model.visible)
+                    .unwrap_or(false);
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker opens quit confirmation");
+        worker_handle.abort();
+        let _ = worker_handle.await;
+        server.abort();
+        let commands = commands.lock().expect("commands mutex");
+        assert!(
+            !commands
+                .iter()
+                .any(|line| line.contains("\"cmd\":\"shutdown\"")),
+            "tray quit request must not send shutdown: {commands:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_discover_opens_pairing_view() {
+        let model = Arc::new(Mutex::new(Model::default()));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker(
+            PathBuf::from("/nonexistent/limina-agent-discover-test.sock"),
+            model.clone(),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        actions_tx.send(Action::Discover).expect("queue discover");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ready = model
+                    .lock()
+                    .map(|model| {
+                        model.visible && model.view == View::Pairing && model.discovery_busy
+                    })
+                    .unwrap_or(false);
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker opens pairing discovery view");
+        worker_handle.abort();
+        let _ = worker_handle.await;
+    }
+
     #[test]
     fn code_is_grouped_for_display() {
         assert_eq!(grouped_code("12345678"), "1234 5678");
@@ -1252,12 +1410,10 @@ mod tests {
         assert_eq!(names.label(&unnamed), peer_short(Some(&unnamed)));
         assert_eq!(local_device_label(&status), "Studio (0101)");
 
-        let mut focused = status.clone();
-        focused.peer = Some(laptop.clone());
-        assert_eq!(
-            tray_title_label(&focused),
-            "Limina · Studio (0101) · Laptop"
-        );
+        let mut active = status.clone();
+        active.role = "local".to_owned();
+        active.capture = "on".to_owned();
+        assert_eq!(tray_status_label(&active), "Studio (0101) · Sharing input");
 
         let mut topology = limina_layout::Topology::empty(PeerId([1; 16]), "Studio");
         topology
@@ -1290,7 +1446,6 @@ mod tests {
         assert_eq!(names.label(&remote), peer_short(Some(&remote)));
         assert_eq!(names.label(""), "Unnamed device");
         assert_eq!(local_device_label(&status), "Unnamed device");
-        assert_eq!(peer_label(&status, None), "none");
     }
 
     #[test]
@@ -1709,6 +1864,102 @@ mod tests {
         assert_eq!(model.receiver.conflict_cooldown_ms, 7777);
         assert_eq!(model.receiver.watchdog_threshold, 9);
         assert_eq!(model.receiver.watchdog_timeout_ms, 2000);
+    }
+
+    #[test]
+    fn tray_actions_route_safely_and_gate_offline() {
+        let online = Model {
+            status: Status {
+                role: "local".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let offline = Model::default();
+        let disconnected = Model {
+            status: online.status.clone(),
+            link_error: Some("offline".to_owned()),
+            ..Default::default()
+        };
+        assert!(service_online(&online));
+        assert!(!service_online(&offline));
+        assert!(!service_online(&disconnected));
+
+        for action in [
+            TrayAction::Show,
+            TrayAction::Discover,
+            TrayAction::Layout,
+            TrayAction::Quit,
+        ] {
+            assert!(action.enabled(false), "{action:?} should work offline");
+        }
+        for action in [
+            TrayAction::ToggleCapture,
+            TrayAction::AddDevice,
+            TrayAction::Reconnect,
+        ] {
+            assert!(
+                !action.enabled(false),
+                "{action:?} should be disabled offline"
+            );
+            assert!(action.enabled(true), "{action:?} should be enabled online");
+        }
+
+        assert!(matches!(TrayAction::Show.action(false), Action::Show));
+        assert!(matches!(
+            TrayAction::Discover.action(false),
+            Action::Discover
+        ));
+        assert!(matches!(
+            TrayAction::Layout.action(false),
+            Action::ShowLayout
+        ));
+        assert!(matches!(
+            TrayAction::Reconnect.action(false),
+            Action::Reconnect
+        ));
+        assert!(matches!(TrayAction::AddDevice.action(false), Action::Pair));
+        assert!(matches!(
+            TrayAction::ToggleCapture.action(false),
+            Action::Resume
+        ));
+        assert!(matches!(
+            TrayAction::ToggleCapture.action(true),
+            Action::Suspend
+        ));
+        assert!(matches!(
+            TrayAction::Quit.action(false),
+            Action::RequestQuit
+        ));
+    }
+
+    #[test]
+    fn tray_status_summary_is_localized_and_concise() {
+        set_lang(Lang::En);
+        let active = Status {
+            role: "local".to_owned(),
+            local_name: Some("Studio".to_owned()),
+            capture: "on".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(tray_status_label(&active), "Studio · Sharing input");
+        let paused = Status {
+            capture: "off".to_owned(),
+            ..active.clone()
+        };
+        assert_eq!(tray_status_label(&paused), "Studio · Capture paused");
+        assert_eq!(tray_status_label(&Status::default()), "Limina offline");
+        let model = Model {
+            status: active,
+            ..Default::default()
+        };
+        assert_eq!(tray_status_text(&model), "Studio · Sharing input");
+        let disconnected = Model {
+            status: paused,
+            link_error: Some("offline".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(tray_status_text(&disconnected), "Limina offline");
     }
 
     #[test]

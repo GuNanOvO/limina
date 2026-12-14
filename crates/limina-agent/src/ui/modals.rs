@@ -6,7 +6,38 @@ use crate::model::{Action, DeviceDirectory, Model};
 use crate::platform;
 
 use super::AgentApp;
-use super::theme::{CANVAS, ERROR, INK, MUTED, VERSION, display, label, muted, semibold};
+use super::theme::{
+    CANVAS, ERROR, INK, MUTED, VERSION, display, label, muted, semibold, semibold_family,
+};
+
+fn danger_button(ui: &mut egui::Ui, text: impl Into<String>, min_width: f32) -> egui::Response {
+    ui.scope(|ui| {
+        let mut visuals = ui.visuals().clone();
+        visuals.widgets.inactive.bg_fill = CANVAS;
+        visuals.widgets.inactive.weak_bg_fill = CANVAS;
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.5_f32, ERROR);
+        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.5_f32, ERROR);
+        visuals.widgets.hovered.bg_fill = ERROR;
+        visuals.widgets.hovered.weak_bg_fill = ERROR;
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, ERROR);
+        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.5_f32, CANVAS);
+        visuals.widgets.active.bg_fill = ERROR;
+        visuals.widgets.active.weak_bg_fill = ERROR;
+        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5_f32, ERROR);
+        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, CANVAS);
+        ui.style_mut().visuals = visuals;
+        ui.add(
+            egui::Button::new(
+                egui::RichText::new(text)
+                    .family(semibold_family())
+                    .size(13.0),
+            )
+            .corner_radius(0)
+            .min_size(egui::vec2(min_width, 40.0)),
+        )
+    })
+    .inner
+}
 
 impl AgentApp {
     pub(crate) fn close_dialog(&mut self, ctx: &egui::Context) {
@@ -29,14 +60,14 @@ impl AgentApp {
                 ui.set_width(360.0);
                 ui.label(display(t(Key::DialogCloseTitle), 24.0));
                 ui.add_space(6.0);
-                ui.label(muted(
-                    t(if tray_available {
-                        Key::DialogQuitDetail
-                    } else {
-                        Key::DialogQuitDetailNoTray
-                    }),
-                    12.0,
-                ));
+                let detail_key = if can_hide {
+                    Key::DialogQuitDetail
+                } else if tray_available {
+                    Key::DialogQuitDetailWayland
+                } else {
+                    Key::DialogQuitDetailNoTray
+                };
+                ui.label(muted(t(detail_key), 12.0));
                 if can_hide {
                     ui.add_space(4.0);
                     ui.label(muted(t(Key::DialogTrayDetail), 11.0));
@@ -46,15 +77,22 @@ impl AgentApp {
                 }
                 ui.add_space(16.0);
                 ui.vertical(|ui| {
-                    if AgentApp::primary_button(ui, t(Key::DialogQuit), 360.0).clicked() {
+                    if can_hide {
+                        if AgentApp::primary_button(ui, t(Key::DialogKeepInTray), 360.0).clicked() {
+                            choice = Some(false);
+                        }
+                    } else if AgentApp::primary_button(ui, t(Key::CommonCancel), 360.0).clicked()
+                        || escape
+                    {
+                        self.close_prompt = false;
+                    }
+                    ui.add_space(4.0);
+                    if danger_button(ui, t(Key::DialogQuit), 360.0).clicked() {
                         choice = Some(true);
                     }
                     if can_hide
-                        && Self::secondary_button(ui, t(Key::DialogKeepInTray), 360.0).clicked()
+                        && (Self::ghost_button(ui, t(Key::CommonCancel)).clicked() || escape)
                     {
-                        choice = Some(false);
-                    }
-                    if Self::ghost_button(ui, t(Key::CommonCancel)).clicked() || escape {
                         self.close_prompt = false;
                     }
                 });
