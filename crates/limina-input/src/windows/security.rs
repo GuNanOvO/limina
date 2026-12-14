@@ -4,17 +4,75 @@
 
 /// Token integrity levels relevant to UIPI. Ordering is policy, not SID
 /// numeric order: higher levels can block injection from lower ones.
+/// `MediumPlus` is a Medium token carrying `TokenUIAccess`, which can still
+/// receive input a plain Medium process cannot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Integrity {
     Low,
     Medium,
+    MediumPlus,
     High,
     System,
 }
 
+// Windows SDK integrity boundaries. The Windows target uses the canonical
+// `windows_sys` constants; the platform-neutral test build mirrors them so the
+// pure decision table is exercisable on Linux without a Win32 dependency.
+#[cfg(target_os = "windows")]
+mod rid {
+    /// `SECURITY_MANDATORY_LOW_RID`.
+    pub const LOW: u32 =
+        windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_LOW_RID as u32;
+    /// `SECURITY_MANDATORY_MEDIUM_RID`.
+    pub const MEDIUM: u32 =
+        windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID as u32;
+    /// `SECURITY_MANDATORY_HIGH_RID`.
+    pub const HIGH: u32 =
+        windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_HIGH_RID as u32;
+    /// `SECURITY_MANDATORY_SYSTEM_RID`.
+    pub const SYSTEM: u32 =
+        windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_SYSTEM_RID as u32;
+}
+
+#[cfg(not(target_os = "windows"))]
+mod rid {
+    // Mirrors of the Windows SDK values above, used only by the pure tests.
+    pub const LOW: u32 = 0x1000;
+    pub const MEDIUM: u32 = 0x2000;
+    pub const HIGH: u32 = 0x3000;
+    pub const SYSTEM: u32 = 0x4000;
+}
+
+use rid::{HIGH, LOW, MEDIUM, SYSTEM};
+
+/// Map a token integrity RID onto the policy level.
+///
+/// Untrusted RIDs below `SECURITY_MANDATORY_LOW_RID` fold into `Low`; a Medium
+/// token with `TokenUIAccess` is `MediumPlus`. This is pure so the boundary
+/// table stays covered on every platform.
+pub fn integrity_from_rid(rid: u32, ui_access: bool) -> Integrity {
+    if rid < LOW {
+        // Untrusted folds into Low.
+        Integrity::Low
+    } else if rid < MEDIUM {
+        // Low integrity range [LOW, MEDIUM).
+        Integrity::Low
+    } else if rid < HIGH {
+        if ui_access {
+            Integrity::MediumPlus
+        } else {
+            Integrity::Medium
+        }
+    } else if rid < SYSTEM {
+        Integrity::High
+    } else {
+        Integrity::System
+    }
+}
+
 /// A higher foreground integrity blocks lower-integrity injection. Unknown
-/// data is fail-open here; the caller can still fail closed on the desktop
-/// query or another signal.
+/// levels do not decide here; `block_reason` converts unknown Win32 query
+/// outcomes into a fail-closed reason.
 pub fn blocks_capture(own: Option<Integrity>, foreground: Option<Integrity>) -> bool {
     match (own, foreground) {
         (Some(own), Some(foreground)) => foreground > own,
@@ -26,6 +84,65 @@ pub fn blocks_capture(own: Option<Integrity>, foreground: Option<Integrity>) -> 
 /// are not. An empty name is treated as unknown, not as secure.
 pub fn secure_desktop(name: &str) -> bool {
     !name.is_empty() && !name.eq_ignore_ascii_case("Default")
+}
+
+/// Result of querying the input desktop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopQuery {
+    /// The desktop name was read successfully.
+    Named(String),
+    /// `OpenInputDesktop` failed with `ERROR_ACCESS_DENIED`.
+    AccessDenied,
+    /// Any other failure: the desktop cannot be named, so the state is unknown.
+    Unavailable,
+}
+
+/// Result of querying the foreground window's integrity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForegroundQuery {
+    /// No foreground window exists; this is a normal desktop state.
+    NoWindow,
+    /// The foreground process integrity was read.
+    Known(Integrity),
+    /// `OpenProcess`/`OpenProcessToken` failed with `ERROR_ACCESS_DENIED`.
+    AccessDenied,
+    /// Any other query failure: the foreground integrity is unknown.
+    Unavailable,
+}
+
+/// Fail-closed capture policy. A secure or unreadable input desktop, an
+/// unknown own integrity, or any unreadable foreground-process query blocks
+/// capture. A missing foreground window is allowed because it is a normal
+/// desktop state, not a failed query.
+pub fn block_reason(
+    desktop: DesktopQuery,
+    own: Option<Integrity>,
+    foreground: ForegroundQuery,
+) -> Option<String> {
+    match desktop {
+        DesktopQuery::Named(name) if secure_desktop(&name) => {
+            return Some(format!("secure desktop: {name}"));
+        }
+        DesktopQuery::AccessDenied => {
+            return Some("secure desktop (access denied)".to_owned());
+        }
+        DesktopQuery::Unavailable => {
+            return Some("input desktop unavailable".to_owned());
+        }
+        DesktopQuery::Named(_) => {}
+    }
+    let Some(own) = own else {
+        return Some("helper token integrity unavailable".to_owned());
+    };
+    match foreground {
+        ForegroundQuery::NoWindow => None,
+        ForegroundQuery::AccessDenied => {
+            Some("foreground window has higher integrity or protected process".to_owned())
+        }
+        ForegroundQuery::Unavailable => Some("foreground window integrity unavailable".to_owned()),
+        ForegroundQuery::Known(foreground) => blocks_capture(Some(own), Some(foreground))
+            .then(|| "foreground window has higher integrity".to_owned()),
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -41,10 +158,10 @@ mod win32 {
     use std::io;
     use std::ptr::null_mut;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND};
     use windows_sys::Win32::Security::{
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
-        TOKEN_QUERY, TokenIntegrityLevel,
+        TOKEN_QUERY, TokenIntegrityLevel, TokenUIAccess,
     };
     use windows_sys::Win32::System::StationsAndDesktops::{
         CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, HDESK, OpenInputDesktop,
@@ -57,7 +174,13 @@ mod win32 {
         GetForegroundWindow, GetWindowThreadProcessId,
     };
 
-    use super::{Integrity, blocks_capture, secure_desktop};
+    use super::{
+        DesktopQuery, ForegroundQuery, Integrity, block_reason, integrity_from_rid, secure_desktop,
+    };
+
+    fn access_denied(err: &io::Error) -> bool {
+        err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+    }
 
     fn close(handle: HANDLE) {
         if !handle.is_null() {
@@ -67,12 +190,34 @@ mod win32 {
         }
     }
 
-    fn integrity_from_token(token: HANDLE) -> Option<Integrity> {
+    fn token_ui_access(token: HANDLE) -> Result<bool, bool> {
+        let mut value = 0u32;
+        let mut length = 0u32;
+        // SAFETY: `token` is live and `value` is a writable u32; Win32 writes
+        // one DWORD BOOL for TokenUIAccess.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUIAccess,
+                (&mut value as *mut u32).cast(),
+                std::mem::size_of_val(&value) as u32,
+                &mut length,
+            )
+        };
+        if ok == 0 {
+            Err(access_denied(&io::Error::last_os_error()))
+        } else {
+            Ok(value != 0)
+        }
+    }
+
+    /// `Err(true)` means access denied; `Err(false)` means any other failure.
+    fn integrity_from_token(token: HANDLE) -> Result<Integrity, bool> {
         let mut length = 0u32;
         // SAFETY: first call only queries the required buffer length.
         unsafe { GetTokenInformation(token, TokenIntegrityLevel, null_mut(), 0, &mut length) };
         if length == 0 {
-            return None;
+            return Err(access_denied(&io::Error::last_os_error()));
         }
         let mut buffer = vec![0usize; (length as usize).div_ceil(std::mem::size_of::<usize>())];
         // SAFETY: the buffer is at least `length` bytes and word aligned;
@@ -87,7 +232,7 @@ mod win32 {
             )
         };
         if ok == 0 {
-            return None;
+            return Err(access_denied(&io::Error::last_os_error()));
         }
         // SAFETY: the successful call wrote a TOKEN_MANDATORY_LABEL at the
         // start of the buffer, whose Label.Sid is valid while `buffer` lives.
@@ -95,29 +240,27 @@ mod win32 {
         // SAFETY: the SID came from the token query above.
         let count = unsafe { *GetSidSubAuthorityCount(label.Label.Sid) };
         if count == 0 {
-            return None;
+            return Err(false);
         }
         // SAFETY: the integrity level is the last subauthority of the SID.
         let level = unsafe { *GetSidSubAuthority(label.Label.Sid, u32::from(count - 1)) };
-        Some(match level {
-            0x0000..=0x0fff => Integrity::Low,
-            0x1000..=0x1fff => Integrity::Medium,
-            0x2000..=0x2fff => Integrity::High,
-            _ => Integrity::System,
-        })
+        // Only a Medium token's UIAccess bit changes the policy level; querying
+        // it for other levels would add a failure mode for no decision gain.
+        let ui_access = if (super::MEDIUM..super::HIGH).contains(&level) {
+            token_ui_access(token)?
+        } else {
+            false
+        };
+        Ok(integrity_from_rid(level, ui_access))
     }
 
-    fn token_integrity(token: HANDLE) -> Option<Integrity> {
-        integrity_from_token(token)
-    }
-
-    fn process_integrity(process: HANDLE) -> Option<Integrity> {
+    fn process_integrity(process: HANDLE) -> Result<Integrity, bool> {
         let mut token = null_mut();
         // SAFETY: `process` is a valid process handle and `token` is writable.
         if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
-            return None;
+            return Err(access_denied(&io::Error::last_os_error()));
         }
-        let integrity = token_integrity(token);
+        let integrity = integrity_from_token(token);
         close(token);
         integrity
     }
@@ -125,31 +268,39 @@ mod win32 {
     fn current_integrity() -> Option<Integrity> {
         // SAFETY: GetCurrentProcess returns a valid pseudo-handle.
         let process = unsafe { GetCurrentProcess() };
-        process_integrity(process)
+        process_integrity(process).ok()
     }
 
-    fn foreground_integrity() -> Option<Integrity> {
+    fn foreground_query() -> ForegroundQuery {
         // SAFETY: GetForegroundWindow has no preconditions; a null result has
         // no owning process.
         let window: HWND = unsafe { GetForegroundWindow() };
         if window.is_null() {
-            return None;
+            return ForegroundQuery::NoWindow;
         }
         let mut pid = 0u32;
         // SAFETY: `pid` is writable and the window handle is valid.
         unsafe { GetWindowThreadProcessId(window, &mut pid) };
         if pid == 0 {
-            return None;
+            return ForegroundQuery::Unavailable;
         }
         // SAFETY: OpenProcess with query-limited access does not require
         // injection rights; the returned handle is closed below.
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if process.is_null() {
-            return None;
+            return if access_denied(&io::Error::last_os_error()) {
+                ForegroundQuery::AccessDenied
+            } else {
+                ForegroundQuery::Unavailable
+            };
         }
         let integrity = process_integrity(process);
         close(process);
-        integrity
+        match integrity {
+            Ok(integrity) => ForegroundQuery::Known(integrity),
+            Err(true) => ForegroundQuery::AccessDenied,
+            Err(false) => ForegroundQuery::Unavailable,
+        }
     }
 
     fn input_desktop_name() -> io::Result<String> {
@@ -192,21 +343,33 @@ mod win32 {
         Ok(String::from_utf16_lossy(&buffer[..length]))
     }
 
+    fn input_desktop_query() -> DesktopQuery {
+        match input_desktop_name() {
+            Ok(name) => DesktopQuery::Named(name),
+            Err(err) if access_denied(&err) => DesktopQuery::AccessDenied,
+            Err(_) => DesktopQuery::Unavailable,
+        }
+    }
+
     pub fn capture_block_reason() -> Option<String> {
-        if let Ok(name) = input_desktop_name() {
-            if secure_desktop(&name) {
-                return Some(format!("secure desktop: {name}"));
+        let desktop = input_desktop_query();
+        // A secure desktop is already decisive; skip token queries that would
+        // only fail on the Winlogon desktop.
+        if let DesktopQuery::Named(name) = &desktop {
+            if secure_desktop(name) {
+                return block_reason(desktop, None, ForegroundQuery::NoWindow);
             }
         }
-        let own = current_integrity();
-        let foreground = foreground_integrity();
-        blocks_capture(own, foreground).then(|| "foreground window has higher integrity".to_owned())
+        block_reason(desktop, current_integrity(), foreground_query())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Integrity, blocks_capture, secure_desktop};
+    use super::{
+        DesktopQuery, ForegroundQuery, Integrity, block_reason, blocks_capture, integrity_from_rid,
+        secure_desktop,
+    };
 
     #[test]
     fn higher_foreground_integrity_blocks_capture() {
@@ -226,8 +389,115 @@ mod tests {
             Some(Integrity::Medium),
             Some(Integrity::Medium)
         ));
+        assert!(blocks_capture(
+            Some(Integrity::Medium),
+            Some(Integrity::MediumPlus)
+        ));
+        assert!(blocks_capture(
+            Some(Integrity::MediumPlus),
+            Some(Integrity::High)
+        ));
+        assert!(!blocks_capture(
+            Some(Integrity::MediumPlus),
+            Some(Integrity::Medium)
+        ));
         assert!(!blocks_capture(None, Some(Integrity::High)));
         assert!(!blocks_capture(Some(Integrity::Low), None));
+    }
+
+    #[test]
+    fn integrity_rid_boundaries_follow_the_sdk_levels() {
+        for (rid, ui_access, expected) in [
+            (0x0000, false, Integrity::Low),
+            (0x0fff, false, Integrity::Low),
+            (0x1000, false, Integrity::Low),
+            (0x1fff, false, Integrity::Low),
+            (0x2000, false, Integrity::Medium),
+            (0x2100, false, Integrity::Medium),
+            (0x2100, true, Integrity::MediumPlus),
+            (0x2fff, true, Integrity::MediumPlus),
+            (0x3000, false, Integrity::High),
+            (0x3fff, false, Integrity::High),
+            (0x4000, false, Integrity::System),
+            (0x5000, false, Integrity::System),
+        ] {
+            assert_eq!(
+                integrity_from_rid(rid, ui_access),
+                expected,
+                "rid={rid:#x} ui_access={ui_access}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_queries_fail_closed() {
+        let default = || DesktopQuery::Named("Default".to_owned());
+        assert_eq!(
+            block_reason(
+                DesktopQuery::AccessDenied,
+                Some(Integrity::Medium),
+                ForegroundQuery::NoWindow
+            ),
+            Some("secure desktop (access denied)".to_owned())
+        );
+        assert!(
+            block_reason(
+                DesktopQuery::Unavailable,
+                Some(Integrity::Medium),
+                ForegroundQuery::NoWindow
+            )
+            .is_some()
+        );
+        assert!(block_reason(default(), None, ForegroundQuery::NoWindow).is_some());
+        assert!(
+            block_reason(
+                default(),
+                Some(Integrity::Medium),
+                ForegroundQuery::AccessDenied
+            )
+            .is_some()
+        );
+        assert!(
+            block_reason(
+                default(),
+                Some(Integrity::Medium),
+                ForegroundQuery::Unavailable
+            )
+            .is_some()
+        );
+        // A missing foreground window and equal/lower integrity stay allowed.
+        assert_eq!(
+            block_reason(
+                default(),
+                Some(Integrity::Medium),
+                ForegroundQuery::NoWindow
+            ),
+            None
+        );
+        assert_eq!(
+            block_reason(
+                default(),
+                Some(Integrity::High),
+                ForegroundQuery::Known(Integrity::Medium)
+            ),
+            None
+        );
+        assert!(
+            block_reason(
+                default(),
+                Some(Integrity::Medium),
+                ForegroundQuery::Known(Integrity::High)
+            )
+            .is_some()
+        );
+        assert!(
+            block_reason(
+                default(),
+                Some(Integrity::Medium),
+                ForegroundQuery::Known(Integrity::MediumPlus)
+            )
+            .is_some()
+        );
     }
 
     #[test]

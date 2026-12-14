@@ -114,12 +114,23 @@ struct WindowsState {
 }
 
 impl WindowsState {
-    async fn update_security(&mut self) -> std::io::Result<()> {
+    /// Report the current integrity state. `initial` starts a new connection
+    /// at generation 1 and always writes a frame, even when capture is ready;
+    /// the daemon must learn the state immediately instead of waiting for the
+    /// 250 ms security tick or inferring it from silence.
+    async fn update_security(&mut self, initial: bool) -> std::io::Result<()> {
         let reason = security::capture_block_reason();
-        match (reason, self.blocked) {
-            (Some(reason), false) => {
-                self.blocked = true;
-                self.block_generation = self.block_generation.wrapping_add(1);
+        if !initial && reason.is_some() == self.blocked {
+            return Ok(());
+        }
+        self.blocked = reason.is_some();
+        self.block_generation = if initial {
+            1
+        } else {
+            self.block_generation.wrapping_add(1)
+        };
+        match reason {
+            Some(reason) => {
                 self.write
                     .write_json_line(&WireMessage::CaptureBlocked {
                         reason,
@@ -127,16 +138,13 @@ impl WindowsState {
                     })
                     .await?;
             }
-            (None, true) => {
-                self.blocked = false;
-                self.block_generation = self.block_generation.wrapping_add(1);
+            None => {
                 self.write
                     .write_json_line(&WireMessage::CaptureReady {
                         generation: self.block_generation,
                     })
                     .await?;
             }
-            _ => {}
         }
         Ok(())
     }
@@ -306,7 +314,7 @@ impl Session for WindowsState {
                 }
             }
             _ = self.security_tick.tick() => {
-                self.update_security().await?;
+                self.update_security(false).await?;
             }
             _ = self.edge_tick.tick() => {
                 // Injected target-side motion never reaches the local monitor,
@@ -443,7 +451,7 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
         edge_tick,
     };
     send_outputs(&mut state.write, &state.monitors).await?;
-    state.update_security().await?;
+    state.update_security(true).await?;
     serve::serve(&mut read, &mut state).await
 }
 

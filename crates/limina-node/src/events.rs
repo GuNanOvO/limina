@@ -40,6 +40,12 @@ pub(crate) enum Event {
         side: Side,
         along: u16,
     },
+    /// A helper process finished its handshake. Block generations restart at
+    /// 1, so the runtime drops the previous connection's high-water mark.
+    HelperConnected,
+    /// The helper connection ended. The next connection starts generations
+    /// at 1 and a residual integrity block is no longer authoritative.
+    HelperDisconnected,
     HelperCaptureBlocked {
         reason: String,
         generation: u32,

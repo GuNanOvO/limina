@@ -693,6 +693,8 @@ struct Runtime {
     network_presence: NetworkPresence,
     away_network: Option<String>,
     session: SessionGate,
+    /// Why the Windows helper paused capture at an integrity boundary.
+    capture_block_reason: Option<String>,
     leases: LeaseBook,
     last_input_reject: Option<(PeerId, u32, String)>,
     local_capture: bool,
@@ -1074,6 +1076,24 @@ impl Runtime {
                 let (reply, _drop) = oneshot::channel();
                 self.on_edge_command_inner(output, side, along, reply, true)
                     .await;
+            }
+            Event::HelperConnected => {
+                // A new helper restarts block generations at 1; never treat
+                // its first frame as stale from the previous connection.
+                self.session.on_helper_connected();
+            }
+            Event::HelperDisconnected => {
+                // The old helper can no longer report ready for a blocked
+                // generation. Drop the high-water mark and re-derive the
+                // session instead of staying blocked forever.
+                let was_blocked = self.session.on_helper_disconnected(self.target_uid);
+                self.capture_block_reason = None;
+                if was_blocked {
+                    self.local_capture = false;
+                    self.pending_input_ack = None;
+                    self.pending.clear();
+                    self.deferred_pointer.clear();
+                }
             }
             Event::HelperCaptureBlocked { reason, generation } => {
                 session::helper_capture_blocked(self, reason, generation).await;
@@ -1685,6 +1705,7 @@ mod runtime_event_tests {
             network_presence: NetworkPresence::Left,
             away_network: None,
             session: SessionGate::default(),
+            capture_block_reason: None,
             leases: LeaseBook::new(),
             last_input_reject: None,
             local_capture: false,
@@ -1796,6 +1817,93 @@ mod runtime_event_tests {
         assert_eq!(runtime.session.platform_session, PlatformSession::Allowed);
         assert!(runtime.session.session_enabled(NetworkPresence::Active));
         assert_eq!(runtime.session.capture_intent, CaptureIntent::On);
+    }
+
+    #[tokio::test]
+    async fn helper_capture_block_releases_active_leases_and_reports_reason() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.session.capture_intent = CaptureIntent::On;
+        let local = runtime.local;
+        let target = PeerId([0xcc; 16]);
+        let source = PeerId([0xdd; 16]);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .begin_outbound(target, 4, now, LEASE_TTL_MS)
+            .expect("outbound lease");
+        runtime
+            .leases
+            .activate_outbound(target, 4, now, LEASE_TTL_MS)
+            .expect("active outbound lease");
+
+        runtime
+            .on_control_event(Event::HelperCaptureBlocked {
+                reason: "secure desktop".to_owned(),
+                generation: 1,
+            })
+            .await;
+
+        assert!(
+            runtime.leases.outbound().is_none(),
+            "a blocked capture must stop the outbound session"
+        );
+        assert_eq!(
+            runtime.capture_block_reason.as_deref(),
+            Some("secure desktop")
+        );
+
+        // The inbound direction is released by the next block generation.
+        runtime
+            .leases
+            .accept_claim(local, source, 3, now, LEASE_TTL_MS)
+            .expect("inbound lease");
+        runtime
+            .on_control_event(Event::HelperCaptureBlocked {
+                reason: "secure desktop".to_owned(),
+                generation: 2,
+            })
+            .await;
+        assert!(
+            runtime.leases.inbound().is_none(),
+            "a blocked capture must release the inbound lease"
+        );
+        runtime.refresh_runtime_status();
+        let status = runtime.shared_status.lock().expect("status mutex");
+        assert_eq!(status.session, "blocked");
+        assert_eq!(
+            status.capture_block_reason.as_deref(),
+            Some("secure desktop")
+        );
+    }
+
+    #[tokio::test]
+    async fn helper_reconnect_restarts_block_generations() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime
+            .on_control_event(Event::HelperCaptureBlocked {
+                reason: "secure desktop".to_owned(),
+                generation: 1,
+            })
+            .await;
+        assert_eq!(runtime.session.platform_session, PlatformSession::Blocked);
+
+        runtime.on_control_event(Event::HelperDisconnected).await;
+        assert_eq!(runtime.session.capture_block_generation, 0);
+        assert_ne!(runtime.session.platform_session, PlatformSession::Blocked);
+        assert_eq!(runtime.capture_block_reason, None);
+
+        runtime.on_control_event(Event::HelperConnected).await;
+        runtime
+            .on_control_event(Event::HelperCaptureBlocked {
+                reason: "secure desktop".to_owned(),
+                generation: 1,
+            })
+            .await;
+        assert_eq!(runtime.session.platform_session, PlatformSession::Blocked);
     }
 
     #[tokio::test]

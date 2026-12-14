@@ -67,6 +67,7 @@ impl Runtime {
             .to_owned();
             status.capture_effective = self.local_capture;
             status.session = session.to_owned();
+            status.capture_block_reason = self.capture_block_reason.clone();
             status.lease = lease;
             status.outbound = outbound;
             status.inbound = inbound;

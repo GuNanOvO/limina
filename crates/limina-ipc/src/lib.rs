@@ -480,6 +480,9 @@ pub struct Status {
     pub capture_effective: bool,
     #[serde(default)]
     pub session: String,
+    /// Why capture is blocked at a Windows integrity boundary, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_block_reason: Option<String>,
     /// Compatibility projection of the active lease; prefer `outbound`/`inbound`.
     #[serde(default)]
     pub lease: Option<LeaseView>,
@@ -857,6 +860,7 @@ mod tests {
                 capture: "off".to_owned(),
                 capture_effective: false,
                 session: "unknown".to_owned(),
+                capture_block_reason: None,
                 lease: None,
                 outbound: None,
                 inbound: None,

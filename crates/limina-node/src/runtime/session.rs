@@ -279,6 +279,7 @@ pub(super) async fn helper_capture_blocked(runtime: &mut Runtime, reason: String
     if !runtime.session.block_capture(generation) {
         return;
     }
+    runtime.capture_block_reason = Some(reason.clone());
     tracing::warn!(
         reason,
         generation,
@@ -286,6 +287,21 @@ pub(super) async fn helper_capture_blocked(runtime: &mut Runtime, reason: String
     );
     runtime.abort_handoff("capture blocked", false).await;
     runtime.cancel_pending_lease("capture blocked").await;
+    // A blocked capture must not leave a remote claim alive: the target would
+    // keep a dead lease and could take input again the moment the secure
+    // desktop closes.
+    runtime.stop_outbound().await;
+    if let Some(lease) = runtime.leases.clear_inbound() {
+        runtime.clear_entry_edge();
+        runtime
+            .reject_input(
+                lease.source,
+                lease.epoch as u32,
+                0,
+                RejectReason::SessionUnavailable,
+            )
+            .await;
+    }
     runtime.pending.clear();
     runtime.deferred_pointer.clear();
     runtime.early_pointer.clear();
@@ -305,6 +321,7 @@ pub(super) async fn helper_capture_blocked(runtime: &mut Runtime, reason: String
     if let Ok(mut status) = runtime.shared_status.lock() {
         status.enabled = false;
         status.capture_effective = false;
+        status.capture_block_reason = Some(reason);
     }
 }
 
@@ -320,11 +337,13 @@ pub(super) async fn helper_capture_ready(runtime: &mut Runtime, generation: u32)
         generation,
         "helper capture ready after an integrity boundary"
     );
+    runtime.capture_block_reason = None;
     let desired = runtime
         .session
         .capture_desired(runtime.focus, runtime.local);
     runtime.apply_capture(desired).await;
     if let Ok(mut status) = runtime.shared_status.lock() {
         status.enabled = runtime.session.capture_intent == CaptureIntent::On;
+        status.capture_block_reason = None;
     }
 }

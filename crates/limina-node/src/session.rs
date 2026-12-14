@@ -254,6 +254,23 @@ impl SessionGate {
         true
     }
 
+    /// Re-derive the platform session from the last logind snapshot; without
+    /// one, stay Unknown (fail closed).
+    fn rederive_session(&mut self, target_uid: u32) {
+        self.platform_session = match self
+            .last_logind
+            .as_ref()
+            .map(|state| logind_policy(state, target_uid))
+        {
+            Some(LogindPolicy::Allow) => PlatformSession::Allowed,
+            Some(LogindPolicy::Locked) => PlatformSession::Locked,
+            Some(LogindPolicy::Inactive | LogindPolicy::UserMismatch { .. }) => {
+                PlatformSession::Inactive
+            }
+            Some(LogindPolicy::Unknown) | None => PlatformSession::Unknown,
+        };
+    }
+
     /// Clear a matching integrity block once the helper reports ready again.
     /// Re-derive the platform session from the last logind snapshot; without
     /// one, stay Unknown (fail closed).
@@ -278,6 +295,26 @@ impl SessionGate {
             Some(LogindPolicy::Unknown) | None => PlatformSession::Unknown,
         };
         true
+    }
+
+    /// A new helper connection starts its block generations at 1. Forget the
+    /// previous connection's high-water mark so that first frame is never
+    /// rejected as stale.
+    pub fn on_helper_connected(&mut self) {
+        self.capture_block_generation = 0;
+    }
+
+    /// The helper connection ended: forget its block high-water mark and
+    /// leave a residual `Blocked` state, since no helper can report ready for
+    /// that generation anymore. Re-derive from the last logind snapshot, or
+    /// fail closed as Unknown. Returns whether a residual block was cleared.
+    pub fn on_helper_disconnected(&mut self, target_uid: u32) -> bool {
+        let was_blocked = self.platform_session == PlatformSession::Blocked;
+        self.capture_block_generation = 0;
+        if was_blocked {
+            self.rederive_session(target_uid);
+        }
+        was_blocked
     }
 
     pub fn capture_on_refusal(&self) -> Option<CaptureRefusal> {
@@ -778,6 +815,54 @@ mod tests {
         assert!(gate.block_capture(4));
         assert!(gate.ready_capture(5, None, 1000));
         assert_eq!(gate.platform_session, PlatformSession::Unknown);
+    }
+
+    #[test]
+    fn helper_reconnect_accepts_generation_one_again() {
+        let unlocked = LogindState {
+            locked: Some(false),
+            active: Some(true),
+            active_uid: Some(1000),
+        };
+        let mut gate = SessionGate {
+            last_logind: Some(unlocked),
+            logind_lockdown: false,
+            ..SessionGate::default()
+        };
+        // Blocked on the old helper connection.
+        assert!(gate.block_capture(1));
+        assert_eq!(gate.platform_session, PlatformSession::Blocked);
+
+        // Reconnect: the high-water mark restarts at 1 and the stale block is
+        // re-derived from logind.
+        assert!(gate.on_helper_disconnected(1000));
+        assert_eq!(gate.capture_block_generation, 0);
+        assert_eq!(gate.platform_session, PlatformSession::Allowed);
+        gate.on_helper_connected();
+
+        // The new helper's first frame is generation 1; it must not be
+        // rejected as stale after the previous connection used generation 1.
+        assert!(gate.block_capture(1));
+        assert_eq!(gate.platform_session, PlatformSession::Blocked);
+        assert!(!gate.block_capture(1), "duplicate generation 1 is stale");
+
+        // Same connection recovers normally at generation 2.
+        assert!(gate.ready_capture(2, Some(&unlocked), 1000));
+        assert_eq!(gate.platform_session, PlatformSession::Allowed);
+    }
+
+    #[test]
+    fn helper_reconnect_can_block_again_at_generation_one() {
+        let mut gate = SessionGate::default();
+        assert!(gate.block_capture(1));
+        assert!(gate.on_helper_disconnected(1000));
+        assert_eq!(gate.platform_session, PlatformSession::Unknown);
+        assert_eq!(gate.capture_block_generation, 0);
+
+        gate.on_helper_connected();
+        // Secure desktop is still in front when the new helper connects.
+        assert!(gate.block_capture(1));
+        assert_eq!(gate.platform_session, PlatformSession::Blocked);
     }
 
     #[test]

@@ -8,7 +8,9 @@ use super::super::AgentApp;
 use super::super::theme::*;
 
 fn focus_title(model: &Model) -> Key {
-    if model.status.capture != "on" {
+    if model.status.session == "blocked" {
+        Key::StatusTitleBlocked
+    } else if model.status.capture != "on" {
         Key::StatusTitleCaptureOff
     } else if model.status.peer.is_some() {
         Key::StatusTitleRemote
@@ -18,7 +20,9 @@ fn focus_title(model: &Model) -> Key {
 }
 
 fn focus_detail(model: &Model) -> Key {
-    if model.status.capture != "on" {
+    if model.status.session == "blocked" {
+        Key::StatusBlockedDetail
+    } else if model.status.capture != "on" {
         Key::StatusDetailCaptureOff
     } else if model.status.peer.is_some() {
         Key::StatusDetailRemote
@@ -363,6 +367,15 @@ impl AgentApp {
         });
         ui.add_space(6.0);
         ui.label(muted(t(focus_detail(model)), 13.0));
+        if model.status.session == "blocked" {
+            if let Some(reason) = model.status.capture_block_reason.as_deref() {
+                ui.add_space(4.0);
+                ui.label(muted(
+                    i18n::format(Key::StatusBlockedReason, &[("reason", reason)]),
+                    12.0,
+                ));
+            }
+        }
         ui.add_space(12.0);
         Self::focus_map(ui, model);
         ui.add_space(14.0);
@@ -590,6 +603,24 @@ mod tests {
         assert_eq!(session_label("blocked"), "blocked");
         set_lang(Lang::Zh);
         assert_eq!(session_label("blocked"), "已阻止");
+    }
+
+    #[test]
+    fn blocked_session_overrides_the_hero_and_surfaces_the_reason() {
+        set_lang(Lang::En);
+        let mut model = Model::default();
+        model.status.session = "blocked".to_owned();
+        model.status.capture_block_reason =
+            Some("foreground window has higher integrity".to_owned());
+        assert_eq!(focus_title(&model), Key::StatusTitleBlocked);
+        assert_eq!(focus_detail(&model), Key::StatusBlockedDetail);
+        assert_eq!(
+            i18n::format(
+                Key::StatusBlockedReason,
+                &[("reason", "foreground window has higher integrity")]
+            ),
+            "Reason: foreground window has higher integrity"
+        );
     }
 
     #[test]

@@ -147,6 +147,12 @@ pub(crate) async fn helper_loop(
             }
             Err(StartFailure::Fatal) => return,
         }
+        // The helper reports its first capture block/ready generation
+        // immediately after connecting. Drop the previous connection's
+        // high-water mark before that frame can arrive.
+        if node_events.send(Event::HelperConnected).await.is_err() {
+            return;
+        }
         // A helper can disappear while this loop is idle (device removal,
         // service restart). Detect the dead reader and reconnect even when no
         // command is queued. Otherwise the daemon keeps a stale helper handle
@@ -235,10 +241,16 @@ pub(crate) async fn helper_loop(
             match flow {
                 Flow::Continue => {}
                 Flow::Reconnect => break,
-                Flow::Exit => return,
+                Flow::Exit => {
+                    let _ = node_events.send(Event::HelperDisconnected).await;
+                    return;
+                }
             }
         }
         tracing::warn!("helper connection lost; reconnecting");
+        if node_events.send(Event::HelperDisconnected).await.is_err() {
+            return;
+        }
         // A reconnect has to re-establish the monitor before remote edge
         // attribution becomes trustworthy again.
         capture_requested = session.capture_requested;
@@ -941,6 +953,15 @@ mod helper_loop_ordering_tests {
         assert!(matches!(
             fixture.node_events.try_recv(),
             Ok(Event::LocalMonitor { available: true })
+        ));
+        // A fresh connection resets block generations before any control
+        // frame is processed.
+        assert!(matches!(
+            tokio::time::timeout(WAIT, fixture.node_events.recv())
+                .await
+                .expect("helper connected event timed out")
+                .expect("event channel closed"),
+            Event::HelperConnected
         ));
         fixture
     }
