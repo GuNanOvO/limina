@@ -78,6 +78,7 @@ impl Runtime {
             status.unlock_grace_expires_in_ms = unlock_grace_expires_in_ms;
             status.conflict_cooldown_ms = self.conflict_cooldown_ms;
             status.conflict_pointer_preempts = self.conflict_pointer_preempts;
+            status.conflict_mode = self.conflict_mode.as_str().to_owned();
             status.emergency_shortcut = self.settings.emergency_shortcut.clone();
             status.emergency_single_key = self.settings.emergency_single_key;
             status.emergency_hold_ms = self.settings.emergency_hold_ms;

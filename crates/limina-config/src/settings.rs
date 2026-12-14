@@ -29,6 +29,41 @@ impl EmergencyTriggerMode {
     }
 }
 
+/// How local physical input resolves against an inbound remote lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ConflictMode {
+    #[default]
+    #[serde(
+        rename = "exclusive",
+        alias = "local_exclusive",
+        alias = "local-exclusive"
+    )]
+    LocalExclusive,
+    #[serde(
+        rename = "blend",
+        alias = "blend_concurrent",
+        alias = "blend-concurrent"
+    )]
+    BlendConcurrent,
+}
+
+impl ConflictMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalExclusive => "exclusive",
+            Self::BlendConcurrent => "blend",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "exclusive" | "local_exclusive" => Some(Self::LocalExclusive),
+            "blend" | "blend_concurrent" => Some(Self::BlendConcurrent),
+            _ => None,
+        }
+    }
+}
+
 /// Receiver-local preferences. This file is never synchronized to peers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -74,6 +109,9 @@ pub struct LocalSettings {
     pub watchdog_threshold: u32,
     pub conflict_cooldown_ms: u64,
     pub conflict_pointer_preempts: bool,
+    /// Local/remote coexistence policy for an inbound remote lease.
+    #[serde(default)]
+    pub conflict_mode: ConflictMode,
 }
 
 pub(crate) const SETTINGS_FILE: &str = "settings.toml";
@@ -177,6 +215,7 @@ impl Default for LocalSettings {
             watchdog_threshold: default_watchdog_threshold(),
             conflict_cooldown_ms: 1500,
             conflict_pointer_preempts: false,
+            conflict_mode: ConflictMode::LocalExclusive,
         }
     }
 }

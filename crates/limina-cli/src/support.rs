@@ -152,8 +152,8 @@ pub(crate) fn print_status(status: &Status) {
         );
     }
     println!(
-        "conflict:    cooldown {} ms, pointer preempts {}",
-        status.conflict_cooldown_ms, status.conflict_pointer_preempts
+        "conflict:    mode {}, cooldown {} ms, pointer preempts {}",
+        status.conflict_mode, status.conflict_cooldown_ms, status.conflict_pointer_preempts
     );
     println!(
         "emergency:   {} (single key {}, mode {}, tap count {}, hold {} ms, double tap {} ms, inactive allowed {})",

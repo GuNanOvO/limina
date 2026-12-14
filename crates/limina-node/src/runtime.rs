@@ -712,6 +712,7 @@ struct Runtime {
     seat: String,
     conflict_cooldown_ms: u64,
     conflict_pointer_preempts: bool,
+    conflict_mode: limina_config::ConflictMode,
     clipboard_enabled: bool,
     clipboard_tx: broadcast::Sender<ClipboardMessage>,
     clipboard_dedupe: ClipboardDedupe,
@@ -1701,6 +1702,7 @@ mod local_settings_tests {
             watchdog_threshold: Some(3),
             conflict_cooldown_ms: Some(2200),
             conflict_pointer_preempts: Some(true),
+            conflict_mode: Some("blend".to_owned()),
         };
         let (settings, rules) =
             apply_settings_patch(LocalSettings::default(), &patch).expect("valid settings patch");
@@ -1710,6 +1712,10 @@ mod local_settings_tests {
         assert_eq!(settings.pointer_scale, 1.5);
         assert_eq!(settings.conflict_cooldown_ms, 2200);
         assert!(settings.conflict_pointer_preempts);
+        assert_eq!(
+            settings.conflict_mode,
+            limina_config::ConflictMode::BlendConcurrent
+        );
         assert!(settings.focus_lock);
         assert!(settings.remote_unlock);
         assert_eq!(settings.remote_unlock_grace_ms, 60_000);
@@ -1744,6 +1750,11 @@ mod local_settings_tests {
             ..SettingsPatch::default()
         };
         assert!(apply_settings_patch(LocalSettings::default(), &invalid_tap_count).is_err());
+        let invalid_conflict_mode = SettingsPatch {
+            conflict_mode: Some("invalid".to_owned()),
+            ..SettingsPatch::default()
+        };
+        assert!(apply_settings_patch(LocalSettings::default(), &invalid_conflict_mode).is_err());
     }
 }
 
@@ -1893,6 +1904,7 @@ mod runtime_event_tests {
             seat: "seat-test".to_owned(),
             conflict_cooldown_ms: settings.conflict_cooldown_ms,
             conflict_pointer_preempts: settings.conflict_pointer_preempts,
+            conflict_mode: settings.conflict_mode,
             clipboard_enabled: false,
             clipboard_tx,
             clipboard_dedupe: ClipboardDedupe::default(),
@@ -3669,6 +3681,118 @@ mod runtime_event_tests {
             "capture-off stops outbound forwarding but never releases inbound"
         );
         assert!(runtime.released_outbounds.is_empty());
+    }
+
+    #[tokio::test]
+    async fn blend_conflict_mode_keeps_inbound_lease_during_local_key_and_pointer_activity() {
+        let FakeHelper {
+            handle,
+            mut apply,
+            mut critical,
+            ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime.settings.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime.conflict_cooldown_ms = 50;
+        runtime.conflict_pointer_preempts = true;
+        let local = runtime.local;
+        let source = PeerId([0xce; 16]);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .accept_claim(local, source, 5, now, LEASE_TTL_MS)
+            .expect("inbound lease");
+
+        runtime.on_local_activity(true).await;
+        runtime.on_local_activity(false).await;
+
+        assert_eq!(
+            runtime.leases.inbound().map(|lease| lease.source),
+            Some(source),
+            "blend mode must not revoke an inbound lease on local activity"
+        );
+        assert_eq!(runtime.leases.cooldown_until_ms(), None);
+        assert!(runtime.last_input_reject.is_none());
+        assert!(runtime.last_local_pointer_at.is_some());
+        assert!(
+            runtime
+                .leases
+                .inbound_allows(source, 5, Runtime::now_ms())
+                .is_ok()
+        );
+        assert!(critical.try_recv().is_err());
+        runtime
+            .on_input_message(source, hex(&source.0), 5, 1, vec![rel_event(0, 3)])
+            .await;
+        let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
+            panic!("remote injection must continue after local activity in blend mode");
+        };
+        assert_eq!(batch.events, vec![rel_event(0, 3)]);
+        runtime.refresh_runtime_status();
+        let status = runtime.shared_status.lock().expect("status mutex");
+        assert_eq!(status.conflict_mode, "blend");
+    }
+
+    #[tokio::test]
+    async fn exclusive_conflict_mode_preserves_local_preemption_and_cooldown() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.conflict_mode = limina_config::ConflictMode::LocalExclusive;
+        runtime.conflict_cooldown_ms = 50;
+        runtime.conflict_pointer_preempts = false;
+        let local = runtime.local;
+        let source = PeerId([0xcf; 16]);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .accept_claim(local, source, 6, now, LEASE_TTL_MS)
+            .expect("inbound lease");
+
+        runtime.on_local_activity(false).await;
+        assert_eq!(
+            runtime.leases.inbound().map(|lease| lease.source),
+            Some(source),
+            "pointer activity does not preempt unless configured"
+        );
+
+        runtime.on_local_activity(true).await;
+        assert!(runtime.leases.inbound().is_none());
+        assert!(runtime.leases.cooldown_until_ms().is_some());
+        assert_eq!(
+            runtime
+                .last_input_reject
+                .as_ref()
+                .map(|(peer, epoch, reason)| { (*peer, *epoch, reason.as_str()) }),
+            Some((source, 6, "LocalInput"))
+        );
+
+        runtime.leases.reset();
+        runtime.conflict_pointer_preempts = true;
+        let pointer_source = PeerId([0xd0; 16]);
+        runtime
+            .leases
+            .accept_claim(
+                runtime.local,
+                pointer_source,
+                7,
+                Runtime::now_ms(),
+                LEASE_TTL_MS,
+            )
+            .expect("inbound lease");
+        runtime.on_local_activity(false).await;
+        assert!(runtime.leases.inbound().is_none());
+        assert!(runtime.leases.cooldown_until_ms().is_some());
+        assert_eq!(
+            runtime
+                .last_input_reject
+                .as_ref()
+                .map(|(peer, epoch, reason)| { (*peer, *epoch, reason.as_str()) }),
+            Some((pointer_source, 7, "LocalInput"))
+        );
     }
 
     #[tokio::test]

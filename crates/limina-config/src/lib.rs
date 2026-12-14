@@ -388,6 +388,7 @@ mod tests {
         assert_eq!(defaults.watchdog_threshold, 6);
         assert_eq!(defaults.conflict_cooldown_ms, 1500);
         assert!(!defaults.conflict_pointer_preempts);
+        assert_eq!(defaults.conflict_mode, ConflictMode::LocalExclusive);
     }
 
     #[test]
@@ -408,6 +409,7 @@ mod tests {
         assert!(settings.watchdog_enabled);
         assert_eq!(settings.watchdog_timeout_ms, 2000);
         assert_eq!(settings.watchdog_threshold, 6);
+        assert_eq!(settings.conflict_mode, ConflictMode::LocalExclusive);
     }
 
     #[test]
@@ -437,6 +439,39 @@ mod tests {
             EmergencyTriggerMode::parse("multi-tap"),
             Some(EmergencyTriggerMode::MultiTap)
         );
+    }
+
+    #[test]
+    fn conflict_mode_legacy_defaults_and_explicit_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "conflict_cooldown_ms = 1500\n").expect("write");
+        let legacy = LocalSettings::load(&path).expect("load legacy");
+        assert_eq!(legacy.conflict_mode, ConflictMode::LocalExclusive);
+
+        std::fs::write(&path, "conflict_mode = \"blend_concurrent\"\n").expect("write");
+        let full_name = LocalSettings::load(&path).expect("load full name");
+        assert_eq!(full_name.conflict_mode, ConflictMode::BlendConcurrent);
+
+        std::fs::write(&path, "conflict_mode = \"invalid\"\n").expect("write");
+        assert!(LocalSettings::load(&path).is_err());
+
+        let settings = LocalSettings {
+            conflict_mode: ConflictMode::BlendConcurrent,
+            ..LocalSettings::default()
+        };
+        settings.save(&path).expect("save mixed case");
+        let loaded = LocalSettings::load(&path).expect("load saved");
+        assert_eq!(loaded.conflict_mode, ConflictMode::BlendConcurrent);
+        assert_eq!(
+            ConflictMode::parse("exclusive"),
+            Some(ConflictMode::LocalExclusive)
+        );
+        assert_eq!(
+            ConflictMode::parse("blend"),
+            Some(ConflictMode::BlendConcurrent)
+        );
+        assert_eq!(ConflictMode::parse("invalid"), None);
     }
 
     #[test]
@@ -479,6 +514,7 @@ mod tests {
             watchdog_threshold: 3,
             conflict_cooldown_ms: 1500,
             conflict_pointer_preempts: false,
+            conflict_mode: ConflictMode::BlendConcurrent,
         };
         settings.save(&path).expect("save settings");
         assert_eq!(LocalSettings::load(&path).expect("load settings"), settings);

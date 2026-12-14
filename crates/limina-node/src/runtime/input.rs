@@ -331,16 +331,14 @@ impl Runtime {
         // instead of retargeting the source to a screen the user did not aim
         // at. Normal local pointer behavior is unchanged outside this window.
         let pointer_cancels_handoff = !key && self.handoff.target.is_pending();
-        if !key && !self.conflict_pointer_preempts && !pointer_cancels_handoff {
-            return;
-        }
-        if self.leases.inbound().is_none() {
-            return;
-        }
-        let Some(lease) = self
-            .leases
-            .revoke_inbound_for_local_input(Self::now_ms(), self.conflict_cooldown_ms)
-        else {
+        let Some(lease) = self.leases.revoke_inbound_for_local_activity(
+            self.conflict_mode,
+            key,
+            self.conflict_pointer_preempts,
+            pointer_cancels_handoff,
+            Self::now_ms(),
+            self.conflict_cooldown_ms,
+        ) else {
             return;
         };
         self.clear_entry_edge();

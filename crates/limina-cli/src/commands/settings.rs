@@ -103,17 +103,23 @@ pub(crate) fn name_command(socket: &Path, action: NameCommand) -> ExitCode {
     }
 }
 
+fn conflict_json(status: &limina_ipc::Status) -> serde_json::Value {
+    serde_json::json!({
+        "mode": status.conflict_mode,
+        "cooldown_ms": status.conflict_cooldown_ms,
+        "pointer_preempts": status.conflict_pointer_preempts,
+    })
+}
+
 pub(crate) fn conflict_command(socket: &Path, action: ConflictCommand) -> ExitCode {
     match action {
         ConflictCommand::Get { json } => match fetch_status(socket) {
             Ok(status) => {
-                let value = serde_json::json!({
-                    "cooldown_ms": status.conflict_cooldown_ms,
-                    "pointer_preempts": status.conflict_pointer_preempts,
-                });
+                let value = conflict_json(&status);
                 if json {
                     json_or_fail(&value)
                 } else {
+                    println!("mode:              {}", status.conflict_mode);
                     println!("cooldown_ms:       {}", status.conflict_cooldown_ms);
                     println!("pointer_preempts:  {}", status.conflict_pointer_preempts);
                     ExitCode::SUCCESS
@@ -122,17 +128,19 @@ pub(crate) fn conflict_command(socket: &Path, action: ConflictCommand) -> ExitCo
             Err(err) => fail(err),
         },
         ConflictCommand::Set {
+            mode,
             cooldown_ms,
             pointer_preempts,
             json,
         } => {
-            if cooldown_ms.is_none() && pointer_preempts.is_none() {
-                return fail("conflict set requires --cooldown-ms or --pointer-preempts");
+            if mode.is_none() && cooldown_ms.is_none() && pointer_preempts.is_none() {
+                return fail("conflict set requires --mode, --cooldown-ms, or --pointer-preempts");
             }
             let command = Command::UpdateSettings {
                 patch: SettingsPatch {
                     conflict_cooldown_ms: cooldown_ms,
                     conflict_pointer_preempts: pointer_preempts,
+                    conflict_mode: mode,
                     ..SettingsPatch::default()
                 },
             };
@@ -258,5 +266,24 @@ pub(crate) fn watchdog_command(socket: &Path, action: WatchdogCommand) -> ExitCo
                 json,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_get_reports_mode_and_existing_fields() {
+        let status = limina_ipc::Status {
+            conflict_mode: "blend".to_owned(),
+            conflict_cooldown_ms: 1500,
+            conflict_pointer_preempts: true,
+            ..limina_ipc::Status::default()
+        };
+        let value = conflict_json(&status);
+        assert_eq!(value["mode"], "blend");
+        assert_eq!(value["cooldown_ms"], 1500);
+        assert_eq!(value["pointer_preempts"], true);
     }
 }

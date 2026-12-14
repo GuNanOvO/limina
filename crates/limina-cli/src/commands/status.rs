@@ -122,6 +122,7 @@ mod tests {
             "unlock_grace_expires_in_ms",
             "conflict_cooldown_ms",
             "conflict_pointer_preempts",
+            "conflict_mode",
             "emergency_shortcut",
             "emergency_single_key",
             "emergency_hold_ms",

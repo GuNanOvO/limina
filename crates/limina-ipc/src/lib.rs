@@ -240,6 +240,8 @@ pub struct SettingsPatch {
     pub conflict_cooldown_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict_pointer_preempts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_mode: Option<String>,
 }
 
 impl Command {
@@ -511,6 +513,8 @@ pub struct Status {
     pub conflict_cooldown_ms: u64,
     #[serde(default)]
     pub conflict_pointer_preempts: bool,
+    #[serde(default)]
+    pub conflict_mode: String,
     #[serde(default)]
     pub emergency_shortcut: String,
     #[serde(default)]
@@ -879,6 +883,7 @@ mod tests {
                 unlock_grace_expires_in_ms: None,
                 conflict_cooldown_ms: 0,
                 conflict_pointer_preempts: false,
+                conflict_mode: String::new(),
                 emergency_shortcut: String::new(),
                 emergency_single_key: false,
                 emergency_hold_ms: 0,
@@ -1020,7 +1025,7 @@ mod tests {
                 r#""outbound":null,"inbound":null,"reject":null,"#,
                 r#""remote_lock_allowed":false,"lock_grant":false,"unlock_grace":"","#,
                 r#""unlock_grace_expires_in_ms":null,"#,
-                r#""conflict_cooldown_ms":0,"conflict_pointer_preempts":false,"#,
+                r#""conflict_cooldown_ms":0,"conflict_pointer_preempts":false,"conflict_mode":"","#,
                 r#""emergency_shortcut":"","emergency_single_key":false,"emergency_hold_ms":0,"#,
                 r#""emergency_double_tap_ms":0,"emergency_allow_inactive":false,"#,
                 r#""emergency_trigger_mode":"","emergency_tap_count":0,"#,
@@ -1053,11 +1058,12 @@ mod tests {
                 watchdog_threshold: Some(3),
                 conflict_cooldown_ms: Some(1500),
                 conflict_pointer_preempts: Some(false),
+                conflict_mode: Some("blend".to_owned()),
             },
         };
         round_trip_json(
             &command,
-            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"pointer_scale_milli":1250,"focus_lock":true,"remote_unlock":true,"remote_unlock_grace_ms":60000,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false}}"#,
+            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"pointer_scale_milli":1250,"focus_lock":true,"remote_unlock":true,"remote_unlock_grace_ms":60000,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false,"conflict_mode":"blend"}}"#,
         );
         let minimal: Command = serde_json::from_str(r#"{"cmd":"update_settings","patch":{}}"#)
             .expect("empty settings patch");

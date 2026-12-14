@@ -80,6 +80,10 @@ pub(super) fn apply_settings_patch(
     if let Some(pointer) = patch.conflict_pointer_preempts {
         settings.conflict_pointer_preempts = pointer;
     }
+    if let Some(mode) = patch.conflict_mode.as_deref() {
+        settings.conflict_mode = limina_config::ConflictMode::parse(mode)
+            .ok_or_else(|| "conflict mode must be exclusive or blend".to_owned())?;
+    }
     settings.validate().map_err(|err| err.to_string())?;
     let strict_shortcuts = patch.blocked_shortcuts.is_some();
     let mut rules = Vec::with_capacity(settings.blocked_shortcuts.len());
@@ -187,9 +191,11 @@ impl Runtime {
             status.watchdog_timeout_ms = settings.watchdog_timeout_ms;
             status.watchdog_threshold = settings.watchdog_threshold;
             status.watchdog_last_action.clear();
+            status.conflict_mode = settings.conflict_mode.as_str().to_owned();
         }
         self.conflict_cooldown_ms = settings.conflict_cooldown_ms;
         self.conflict_pointer_preempts = settings.conflict_pointer_preempts;
+        self.conflict_mode = settings.conflict_mode;
         self.session.remote_lock_allowed = self.session.last_logind.is_some_and(|state| {
             remote_lock_input_allowed(&state, self.target_uid, settings.remote_unlock)
         });

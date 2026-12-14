@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use limina_config::ConflictMode;
 use limina_ipc::{Reply, ReplyCode};
 use limina_proto::{InputEvent, PeerId, Side};
 use tokio::sync::oneshot;
@@ -551,6 +552,21 @@ pub struct ClaimAccepted {
     pub cancelled_outbound: Option<OutboundLease>,
 }
 
+/// Whether real local physical activity should revoke the current inbound
+/// lease. Blend mode lets local and remote input coexist; exclusive mode
+/// preserves keyboard preemption and the pointer/handoff policy.
+pub fn local_input_preempts_inbound(
+    mode: ConflictMode,
+    key: bool,
+    pointer_preempts: bool,
+    pointer_cancels_handoff: bool,
+) -> bool {
+    match mode {
+        ConflictMode::LocalExclusive => key || pointer_preempts || pointer_cancels_handoff,
+        ConflictMode::BlendConcurrent => false,
+    }
+}
+
 /// Per-node lease book: at most one outbound and one inbound lease, plus the
 /// last rejection and a bounded cooldown after local input preempts a lease.
 /// Both directions are independent; only a direct reciprocal pair is refused.
@@ -835,6 +851,23 @@ impl LeaseBook {
             self.cooldown_until_ms = Some(now_ms.saturating_add(cooldown_ms));
         }
         Some(lease)
+    }
+
+    /// Apply the configured local/remote conflict policy. `BlendConcurrent`
+    /// leaves the inbound lease and cooldown untouched.
+    pub fn revoke_inbound_for_local_activity(
+        &mut self,
+        mode: ConflictMode,
+        key: bool,
+        pointer_preempts: bool,
+        pointer_cancels_handoff: bool,
+        now_ms: u64,
+        cooldown_ms: u64,
+    ) -> Option<InboundLease> {
+        if !local_input_preempts_inbound(mode, key, pointer_preempts, pointer_cancels_handoff) {
+            return None;
+        }
+        self.revoke_inbound_for_local_input(now_ms, cooldown_ms)
     }
 
     pub fn record_rejection(&mut self, peer: PeerId, epoch: u64, reason: impl Into<String>) {
@@ -1922,6 +1955,77 @@ mod tests {
             Err(RejectReason::Cooldown)
         );
         assert!(book.accept_claim(B, A, 5, 170, 100).is_ok());
+    }
+
+    #[test]
+    fn blend_mode_keeps_inbound_lease_and_cooldown_on_local_activity() {
+        let mut book = LeaseBook::new();
+        book.accept_claim(B, A, 4, 100, 100).expect("claim");
+        for (key, pointer_preempts, pointer_cancels_handoff) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert_eq!(
+                book.revoke_inbound_for_local_activity(
+                    ConflictMode::BlendConcurrent,
+                    key,
+                    pointer_preempts,
+                    pointer_cancels_handoff,
+                    120,
+                    50
+                ),
+                None
+            );
+            assert!(book.inbound_allows(A, 4, 121).is_ok());
+            assert_eq!(book.cooldown_until_ms(), None);
+        }
+        assert!(
+            book.revoke_inbound_for_local_activity(
+                ConflictMode::LocalExclusive,
+                true,
+                false,
+                false,
+                130,
+                50
+            )
+            .is_some()
+        );
+        assert_eq!(book.cooldown_until_ms(), Some(180));
+    }
+
+    #[test]
+    fn exclusive_pointer_policy_still_honors_preempts_and_handoff_cancel() {
+        assert!(!local_input_preempts_inbound(
+            ConflictMode::LocalExclusive,
+            false,
+            false,
+            false
+        ));
+        assert!(local_input_preempts_inbound(
+            ConflictMode::LocalExclusive,
+            false,
+            true,
+            false
+        ));
+        assert!(local_input_preempts_inbound(
+            ConflictMode::LocalExclusive,
+            false,
+            false,
+            true
+        ));
+        assert!(local_input_preempts_inbound(
+            ConflictMode::LocalExclusive,
+            true,
+            false,
+            false
+        ));
+        assert!(!local_input_preempts_inbound(
+            ConflictMode::BlendConcurrent,
+            true,
+            true,
+            true
+        ));
     }
 
     #[test]

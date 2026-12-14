@@ -211,6 +211,8 @@ pub(crate) enum ConflictCommand {
     },
     /// Update conflict policy; omitted fields are unchanged.
     Set {
+        #[arg(long, value_name = "exclusive|blend", value_parser = ["exclusive", "blend"])]
+        mode: Option<String>,
         #[arg(long)]
         cooldown_ms: Option<u64>,
         #[arg(
@@ -559,6 +561,7 @@ mod tests {
             parse_cli(&["limina", "conflict", "set", "--cooldown-ms", "2500"]),
             CommandLine::Conflict {
                 action: ConflictCommand::Set {
+                    mode: None,
                     cooldown_ms: Some(2500),
                     pointer_preempts: None,
                     json: false
@@ -574,6 +577,27 @@ mod tests {
                 }
             }
         ));
+        assert!(matches!(
+            parse_cli(&["limina", "conflict", "set", "--mode", "blend"]),
+            CommandLine::Conflict {
+                action: ConflictCommand::Set {
+                    mode: Some(mode),
+                    cooldown_ms: None,
+                    pointer_preempts: None,
+                    json: false
+                }
+            } if mode == "blend"
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "conflict", "set", "--mode", "exclusive"]),
+            CommandLine::Conflict {
+                action: ConflictCommand::Set {
+                    mode: Some(mode),
+                    ..
+                }
+            } if mode == "exclusive"
+        ));
+        assert!(Cli::try_parse_from(["limina", "conflict", "set", "--mode", "invalid"]).is_err());
         assert!(matches!(
             parse_cli(&["limina", "emergency", "get", "--json"]),
             CommandLine::Emergency {
