@@ -183,11 +183,16 @@ pub fn wheel_events_accumulated(
     if delta == 0 {
         return [None, None];
     }
-    let total = remainder.fetch_add(delta, Ordering::Relaxed) + delta;
-    let notches = total / WHEEL_DELTA;
-    if notches != 0 {
-        remainder.fetch_sub(notches * WHEEL_DELTA, Ordering::Relaxed);
-    }
+    let mut current = remainder.load(Ordering::Relaxed);
+    let notches = loop {
+        let total = i64::from(current) + i64::from(delta);
+        let notches = total / i64::from(WHEEL_DELTA);
+        let next = (total % i64::from(WHEEL_DELTA)) as i32;
+        match remainder.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break notches as i32,
+            Err(actual) => current = actual,
+        }
+    };
     let (hi_res, legacy) = if horizontal {
         (REL_HWHEEL_HI_RES, REL_HWHEEL)
     } else {
