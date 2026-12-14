@@ -1,5 +1,9 @@
 use super::*;
 
+fn pairing_is_active(model: &Model) -> bool {
+    model.busy || model.pairing.is_some()
+}
+
 pub async fn worker(
     socket: PathBuf,
     model: Arc<Mutex<Model>>,
@@ -173,6 +177,14 @@ pub async fn worker(
                         refresh(&socket, &model).await;
                     }
                     Action::PairingBack => {
+                        let pairing_active = model
+                            .lock()
+                            .map(|model| pairing_is_active(&model))
+                            .unwrap_or(false);
+                        if pairing_active {
+                            pairing_token = pairing_token.wrapping_add(1);
+                            cancel(&socket, &model).await;
+                        }
                         if let Ok(mut model) = model.lock() {
                             model.view = model.pairing_return;
                             model.visible = true;
@@ -347,7 +359,11 @@ pub async fn worker(
                         }
                     }
                     Action::Cancel => {
-                        if model.lock().map(|model| model.busy).unwrap_or(false) {
+                        if model
+                            .lock()
+                            .map(|model| pairing_is_active(&model))
+                            .unwrap_or(false)
+                        {
                             pairing_token = pairing_token.wrapping_add(1);
                             cancel(&socket, &model).await;
                         }
@@ -453,5 +469,30 @@ pub async fn worker(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use limina_ipc::PairingInfo;
+
+    #[test]
+    fn pairing_is_active_covers_displayed_pairing_after_start_reply() {
+        let mut model = Model::default();
+        assert!(!pairing_is_active(&model));
+        model.pairing = Some(PairingInfo {
+            code: "12345678".to_owned(),
+            address: "127.0.0.1:7382".to_owned(),
+            network_id: None,
+            network_name: None,
+            expires_at_unix_ms: None,
+            source: None,
+            single_use: true,
+        });
+        assert!(pairing_is_active(&model));
+        model.pairing = None;
+        model.busy = true;
+        assert!(pairing_is_active(&model));
     }
 }
