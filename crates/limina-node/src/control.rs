@@ -8,18 +8,19 @@ use limina_ipc::{
     ClipboardEvent, Command, ControlConnection, PeerIdentity, Reply, ReplyCode, Status, bind,
 };
 use limina_layout::Layout;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc};
 
 use crate::events::Event;
-use crate::layout_store::persist_layout;
 use crate::pairing::PairingService;
 #[cfg(unix)]
 use crate::platform::gid_for_name;
 
 mod auth;
+mod commands;
 mod subscription;
 
 pub(crate) use auth::*;
+use commands::{CommandContext, Outcome};
 use subscription::clipboard_subscription;
 
 /// Overrides the executable allowlist for development and integration tests.
@@ -182,6 +183,13 @@ pub(crate) async fn handle_control(
     events: mpsc::Sender<Event>,
     clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
 ) -> io::Result<()> {
+    let context = CommandContext {
+        status,
+        layout,
+        layout_path,
+        pairing,
+        events,
+    };
     // Keep the control connection alive. The desktop bridge deliberately uses
     // one long-lived socket for Approach/Edge; closing after one request made
     // every edge hint pay a reconnect.
@@ -214,337 +222,16 @@ pub(crate) async fn handle_control(
                 return Ok(());
             }
         };
-        let reply = match command {
-            Command::Status => Reply::ok("status", status.lock().ok().map(|status| status.clone())),
-            Command::PairStart { listen } => pairing.start(listen.as_deref()).await,
-            Command::PairConnect {
-                connect,
-                code,
-                name,
-            } => pairing.connect(&connect, &code, name.as_deref()).await,
-            Command::PairCancel => {
-                pairing.cancel().await;
-                Reply::ok("pairing cancelled", pairing.snapshot())
+        match commands::execute(command, &context).await {
+            Outcome::Reply(reply) => connection.write_json_line(&reply).await?,
+            Outcome::Close(reply) => {
+                connection.write_json_line(&reply).await?;
+                return Ok(());
             }
-            Command::ReportOutputs { outputs } => {
-                let mut graph = layout.lock().expect("layout mutex");
-                if graph.outputs() == outputs.as_slice() {
-                    // KWin can re-report identical geometry on cursor movement.
-                    // Do not bump the revision or synchronously rewrite disk.
-                    Reply::ok("outputs unchanged", None)
-                } else {
-                    let output_ids: std::collections::HashSet<u16> =
-                        outputs.iter().map(|output| output.id).collect();
-                    let edges = graph
-                        .edges()
-                        .iter()
-                        .filter(|edge| output_ids.contains(&edge.from_output))
-                        .cloned()
-                        .collect();
-                    match graph.set(outputs, edges) {
-                        Ok(()) => {
-                            let announcement = graph.announcement();
-                            let _ = persist_layout(&layout_path, &announcement);
-                            if let Ok(mut status) = status.lock() {
-                                status.layout_revision = Some(announcement.revision);
-                                status.layout = Some(announcement.clone());
-                            }
-                            let _ = events.try_send(Event::OutputsReported {
-                                revision: announcement.revision,
-                                outputs: announcement.outputs,
-                            });
-                            Reply::ok("outputs updated", None)
-                        }
-                        Err(err) => Reply::coded(
-                            ReplyCode::OutputsRejected,
-                            format!("outputs rejected: {err:?}"),
-                        ),
-                    }
-                }
-            }
-            Command::Layout { announce } => {
-                let mut graph = layout.lock().expect("layout mutex");
-                match graph.set(announce.outputs, announce.edges) {
-                    Ok(()) => {
-                        let announcement = graph.announcement();
-                        if let Err(err) = persist_layout(&layout_path, &announcement) {
-                            Reply::coded(
-                                ReplyCode::LayoutNotPersisted,
-                                format!("layout not persisted: {err}"),
-                            )
-                        } else {
-                            if let Ok(mut status) = status.lock() {
-                                status.layout_revision = Some(announcement.revision);
-                                status.layout = Some(announcement);
-                            }
-                            Reply::ok(format!("layout revision {}", graph.revision()), None)
-                        }
-                    }
-                    Err(err) => Reply::coded(
-                        ReplyCode::LayoutRejected,
-                        format!("layout rejected: {err:?}"),
-                    ),
-                }
-            }
-            Command::NetworkCreate { name } => {
-                let (tx, rx) = oneshot::channel();
-                if events
-                    .send(Event::NetworkCreate { name, reply: tx })
-                    .await
-                    .is_err()
-                {
-                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                } else {
-                    rx.await.unwrap_or_else(|_| {
-                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                    })
-                }
-            }
-            Command::NetworkActivate { id } => {
-                let (tx, rx) = oneshot::channel();
-                if events
-                    .send(Event::NetworkActivate { id, reply: tx })
-                    .await
-                    .is_err()
-                {
-                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                } else {
-                    rx.await.unwrap_or_else(|_| {
-                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                    })
-                }
-            }
-            Command::NetworkLeave { network } => {
-                let (tx, rx) = oneshot::channel();
-                if events
-                    .send(Event::NetworkLeave { network, reply: tx })
-                    .await
-                    .is_err()
-                {
-                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                } else {
-                    rx.await.unwrap_or_else(|_| {
-                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                    })
-                }
-            }
-            Command::NetworkClose { network } => {
-                let (tx, rx) = oneshot::channel();
-                if events
-                    .send(Event::NetworkClose { network, reply: tx })
-                    .await
-                    .is_err()
-                {
-                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                } else {
-                    rx.await.unwrap_or_else(|_| {
-                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                    })
-                }
-            }
-            Command::SetTopology { topology } => {
-                let (tx, rx) = oneshot::channel();
-                if events
-                    .send(Event::SetTopology {
-                        topology,
-                        reply: tx,
-                    })
-                    .await
-                    .is_err()
-                {
-                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                } else {
-                    rx.await.unwrap_or_else(|_| {
-                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                    })
-                }
-            }
-            Command::SetDeviceName { name } => {
-                let (tx, rx) = oneshot::channel();
-                if events
-                    .send(Event::SetDeviceName { name, reply: tx })
-                    .await
-                    .is_err()
-                {
-                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                } else {
-                    rx.await.unwrap_or_else(|_| {
-                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                    })
-                }
-            }
-            Command::FeatureUnavailable { feature } => Reply::coded(
-                ReplyCode::NotImplemented,
-                format!("{feature} is not implemented yet"),
-            )
-            .with_param("feature", feature),
-            Command::Away => {
-                let (tx, rx) = oneshot::channel();
-                if events.send(Event::Away { reply: tx }).await.is_err() {
-                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                } else {
-                    rx.await.unwrap_or_else(|_| {
-                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                    })
-                }
-            }
-            Command::ResumeNetwork => {
-                let (tx, rx) = oneshot::channel();
-                if events
-                    .send(Event::ResumeNetwork { reply: tx })
-                    .await
-                    .is_err()
-                {
-                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                } else {
-                    rx.await.unwrap_or_else(|_| {
-                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                    })
-                }
-            }
-            Command::TakeFocus => {
-                let (tx, rx) = oneshot::channel();
-                if events.send(Event::TakeFocus { reply: tx }).await.is_err() {
-                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                } else {
-                    rx.await.unwrap_or_else(|_| {
-                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                    })
-                }
-            }
-            Command::Operate { target } => {
-                let (tx, rx) = oneshot::channel();
-                if events
-                    .send(Event::Operate { target, reply: tx })
-                    .await
-                    .is_err()
-                {
-                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                } else {
-                    rx.await.unwrap_or_else(|_| {
-                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                    })
-                }
-            }
-            Command::ReleaseTarget => {
-                let (tx, rx) = oneshot::channel();
-                if events
-                    .send(Event::ReleaseTarget { reply: tx })
-                    .await
-                    .is_err()
-                {
-                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                } else {
-                    rx.await.unwrap_or_else(|_| {
-                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                    })
-                }
-            }
-            Command::UpdateSettings { patch } => {
-                let (tx, rx) = oneshot::channel();
-                if events
-                    .send(Event::UpdateSettings { patch, reply: tx })
-                    .await
-                    .is_err()
-                {
-                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                } else {
-                    rx.await.unwrap_or_else(|_| {
-                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                    })
-                }
-            }
-            Command::Reconnect => {
-                let (tx, rx) = oneshot::channel();
-                if events.send(Event::Reconnect { reply: tx }).await.is_err() {
-                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                } else {
-                    rx.await.unwrap_or_else(|_| {
-                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                    })
-                }
-            }
-            Command::Capture { enabled } => {
-                let (tx, rx) = oneshot::channel();
-                if events
-                    .send(Event::Capture { enabled, reply: tx })
-                    .await
-                    .is_err()
-                {
-                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                } else {
-                    rx.await.unwrap_or_else(|_| {
-                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                    })
-                }
-            }
-            Command::Shutdown => {
-                let (tx, rx) = oneshot::channel();
-                if events.send(Event::Shutdown { reply: tx }).await.is_err() {
-                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                } else {
-                    rx.await.unwrap_or_else(|_| {
-                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                    })
-                }
-            }
-            Command::ClipboardSubscribe => {
+            Outcome::ClipboardSubscription => {
                 return clipboard_subscription(connection, clipboard_tx).await;
             }
-            Command::ClipboardLocal { message } => {
-                if !message.validate() {
-                    Reply::coded(ReplyCode::InvalidCommand, "invalid clipboard payload")
-                } else if events
-                    .send(Event::ClipboardLocal { message })
-                    .await
-                    .is_err()
-                {
-                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                } else {
-                    Reply::ok("clipboard queued", None)
-                }
-            }
-            Command::EdgePrepare => {
-                let _ = events.send(Event::EdgePrepare).await;
-                Reply::ok("edge approach acknowledged", None)
-            }
-            Command::EdgeCancel => {
-                let _ = events.send(Event::EdgeCancel).await;
-                Reply::ok("edge cancel acknowledged", None)
-            }
-            command @ Command::Edge { .. } => {
-                let (side, along) = match (command.side(), command.along()) {
-                    (Some(side), Some(along)) => (side, along),
-                    _ => {
-                        connection
-                            .write_json_line(&Reply::coded(
-                                ReplyCode::InvalidEdgeHint,
-                                "invalid edge hint",
-                            ))
-                            .await?;
-                        return Ok(());
-                    }
-                };
-                let (tx, rx) = oneshot::channel();
-                if events
-                    .send(Event::Edge {
-                        output: command.output(),
-                        side,
-                        along,
-                        reply: tx,
-                    })
-                    .await
-                    .is_err()
-                {
-                    Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                } else {
-                    rx.await.unwrap_or_else(|_| {
-                        Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
-                    })
-                }
-            }
-        };
-        connection.write_json_line(&reply).await?;
+        }
     }
 }
 
