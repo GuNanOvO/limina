@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use limina_config::{Identity, LocalSettings, NetworkStore, Paths, PeerRecord, PeerStore};
+use limina_input::HeldInput;
 use limina_input::pointer::PointerScaler;
 use limina_input::shortcuts::{Shortcut, ShortcutFilter, parse_shortcut};
 use limina_ipc::{LeaseView, RejectView, Reply, ReplyCode, SettingsPatch, Status};
@@ -691,6 +692,11 @@ struct Runtime {
     edge_suppressed_until: Option<Instant>,
     entry_edge: Option<Side>,
     entry_edge_armed: bool,
+    entry_edge_source: Option<PeerId>,
+    entry_edges: HashMap<PeerId, (Side, bool)>,
+    last_remote_pointer_source: Option<PeerId>,
+    pending_handoff_source: Option<PeerId>,
+    inbound_held: HashMap<PeerId, HeldInput>,
     last_warp: Option<(Instant, String)>,
     warp_pending: bool,
     deferred_pointer: Vec<InputEvent>,
@@ -828,15 +834,20 @@ impl Runtime {
     /// Keep `focus`/`generation` as a pure projection of the outbound lease.
     /// The inbound lease never changes local ownership.
     fn sync_focus_projection(&mut self) {
+        let now = Self::now_ms();
+        let inbound = self
+            .leases
+            .inbounds()
+            .iter()
+            .copied()
+            .find(|lease| !lease.is_expired(now));
         let projection = project_focus(
             self.local,
             self.generation,
             self.leases
                 .outbound()
-                .filter(|lease| !lease.is_expired(Self::now_ms())),
-            self.leases
-                .inbound()
-                .filter(|lease| !lease.is_expired(Self::now_ms())),
+                .filter(|lease| !lease.is_expired(now)),
+            inbound,
         );
         if self.focus == projection.owner && self.generation == projection.epoch {
             return;
@@ -917,9 +928,43 @@ impl Runtime {
         self.last_input_reject = None;
     }
 
+    fn entry_edge_for(&self, source: PeerId) -> (Option<Side>, bool) {
+        if let Some((edge, armed)) = self.entry_edges.get(&source) {
+            return (Some(*edge), *armed);
+        }
+        if self.entry_edge_source.is_none() || self.entry_edge_source == Some(source) {
+            (self.entry_edge, self.entry_edge_armed)
+        } else {
+            (None, false)
+        }
+    }
+
+    fn clear_entry_edge_for(&mut self, source: PeerId) {
+        self.entry_edges.remove(&source);
+        if self.entry_edge_source == Some(source) {
+            self.entry_edge = None;
+            self.entry_edge_armed = false;
+            self.entry_edge_source = None;
+        }
+    }
+
+    fn reject_target_handoff(&mut self, reason: &str) -> bool {
+        if let Some(source) = self.pending_handoff_source.take() {
+            self.clear_entry_edge_for(source);
+        } else {
+            self.entry_edge = None;
+            self.entry_edge_armed = false;
+            self.entry_edge_source = None;
+        }
+        self.handoff.target.reject(reason)
+    }
+
     fn clear_entry_edge(&mut self) {
         self.entry_edge = None;
         self.entry_edge_armed = false;
+        self.entry_edge_source = None;
+        self.entry_edges.clear();
+        self.pending_handoff_source = None;
         // Any lease/release/handoff change invalidates a pending retarget
         // request on the target side. The held bridge reply must be answered
         // non-ok; dropping it would leave KWin latched on an accepted edge.
@@ -1023,7 +1068,7 @@ impl Runtime {
         let now = Instant::now();
         let now_ms = Self::now_ms();
         let focus_local = self.focus == self.local;
-        let lease_active = self.leases.inbound().is_some();
+        let lease_active = self.leases.has_active_inbound(now_ms);
         let emergency_outcome = self.emergency.as_mut().map(|router| {
             router.check(
                 now,
@@ -1096,6 +1141,7 @@ impl Runtime {
             .pending()
             .is_some_and(|handoff| handoff.is_expired(now_ms))
         {
+            self.pending_handoff_source = None;
             self.handoff
                 .target
                 .reject("source did not resolve the handoff request in time");
@@ -1103,15 +1149,31 @@ impl Runtime {
                 "source did not resolve the edge handoff request; keeping the inbound lease"
             );
         }
-        if self
-            .leases
-            .inbound()
-            .is_some_and(|lease| lease.is_expired(now_ms))
-        {
-            self.leases.clear_inbound();
-            self.clear_entry_edge();
-            send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-            self.note_focus_transition();
+        let expired_inbounds = self.leases.take_expired_inbounds(now_ms);
+        if !expired_inbounds.is_empty() {
+            let remaining = self.leases.has_active_inbound(now_ms);
+            if !remaining {
+                self.inbound_held.clear();
+                self.clear_entry_edge();
+                send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+            }
+            for lease in &expired_inbounds {
+                self.clear_entry_edge_for(lease.source);
+                if remaining {
+                    self.release_inbound_source_input(lease.source).await;
+                }
+                self.reject_input(
+                    lease.source,
+                    lease.epoch as u32,
+                    0,
+                    RejectReason::LeaseExpired,
+                )
+                .await;
+            }
+            self.sync_focus_projection();
+            if !remaining {
+                self.note_focus_transition();
+            }
             if let Some(reason) = self.focus_watchdog.note_lease_expired(now) {
                 self.note_watchdog_action(reason);
             }
@@ -1364,6 +1426,7 @@ impl Runtime {
             self.pending_input_ack = None;
             self.entry_edge_armed = false;
             self.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
+            self.pending_handoff_source = None;
             self.handoff.target.reject("capture suspended");
             self.sync_focus_projection();
             #[cfg(test)]
@@ -1885,6 +1948,11 @@ mod runtime_event_tests {
             edge_suppressed_until: None,
             entry_edge: None,
             entry_edge_armed: false,
+            entry_edge_source: None,
+            entry_edges: HashMap::new(),
+            last_remote_pointer_source: None,
+            pending_handoff_source: None,
+            inbound_held: HashMap::new(),
             last_warp: None,
             warp_pending: false,
             deferred_pointer: Vec::new(),
@@ -1897,7 +1965,7 @@ mod runtime_event_tests {
             away_network: None,
             session: SessionGate::default(),
             capture_block_reason: None,
-            leases: LeaseBook::new(),
+            leases: LeaseBook::with_conflict_mode(settings.conflict_mode),
             last_input_reject: None,
             local_capture: false,
             target_uid: 0,
@@ -3779,6 +3847,381 @@ mod runtime_event_tests {
         );
         assert_eq!(runtime.leases.cooldown_until_ms(), None);
         assert!(runtime.last_input_reject.is_none());
+    }
+
+    #[tokio::test]
+    async fn blend_conflict_mode_accepts_and_isolates_two_inbound_sources() {
+        let FakeHelper {
+            handle, mut apply, ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime.settings.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime
+            .leases
+            .set_conflict_mode(limina_config::ConflictMode::BlendConcurrent);
+        let local = hex(&runtime.local.0);
+        let peer_a = PeerId([0xa7; 16]);
+        let peer_b = PeerId([0xb8; 16]);
+        let source_a = hex(&peer_a.0);
+        let source_b = hex(&peer_b.0);
+
+        runtime
+            .on_lease_claim(
+                peer_a,
+                local.clone(),
+                source_a.clone(),
+                10,
+                None,
+                0,
+                0,
+                0,
+                0,
+                false,
+            )
+            .await;
+        runtime
+            .on_lease_claim(
+                peer_b,
+                local.clone(),
+                source_b.clone(),
+                20,
+                None,
+                0,
+                0,
+                0,
+                0,
+                false,
+            )
+            .await;
+        assert_eq!(runtime.leases.inbounds().len(), 2);
+        assert!(
+            runtime
+                .leases
+                .inbound_allows(peer_a, 10, Runtime::now_ms())
+                .is_ok()
+        );
+        assert!(
+            runtime
+                .leases
+                .inbound_allows(peer_b, 20, Runtime::now_ms())
+                .is_ok()
+        );
+        assert_eq!(runtime.focus, runtime.local);
+
+        runtime.on_local_activity(true).await;
+        runtime.on_local_activity(false).await;
+        assert_eq!(runtime.leases.inbounds().len(), 2);
+        assert_eq!(runtime.leases.cooldown_until_ms(), None);
+        runtime.refresh_runtime_status();
+        {
+            let status = runtime.shared_status.lock().expect("status mutex");
+            assert_eq!(status.inbounds.len(), 2);
+            assert_eq!(status.inbound.as_ref().map(|lease| lease.epoch), Some(10));
+        }
+
+        runtime
+            .on_input_message(peer_a, source_a.clone(), 10, 1, vec![rel_event(0, 1)])
+            .await;
+        let Some(HelperCommand::Apply(first)) = apply.try_recv().ok() else {
+            panic!("source A input must be accepted");
+        };
+        assert_eq!(first.events, vec![rel_event(0, 1)]);
+        runtime
+            .on_input_message(peer_b, source_b.clone(), 20, 1, vec![rel_event(1, 2)])
+            .await;
+        let Some(HelperCommand::Apply(second)) = apply.try_recv().ok() else {
+            panic!("source B input must be accepted");
+        };
+        assert_eq!(second.events, vec![rel_event(1, 2)]);
+        assert_eq!(
+            runtime
+                .on_input_message(peer_a, source_a.clone(), 11, 2, vec![rel_event(0, 3)])
+                .await,
+            ()
+        );
+        assert!(runtime.last_input_reject.is_some());
+
+        runtime
+            .on_lease_release(peer_a, local.clone(), source_a, 10)
+            .await;
+        assert!(runtime.leases.inbound_for(peer_a).is_none());
+        assert!(runtime.leases.inbound_for(peer_b).is_some());
+        assert_eq!(runtime.leases.inbounds().len(), 1);
+        runtime.refresh_runtime_status();
+        let status = runtime.shared_status.lock().expect("status mutex");
+        assert_eq!(status.inbounds.len(), 1);
+        assert_eq!(status.inbound.as_ref().map(|lease| lease.epoch), Some(20));
+    }
+
+    #[tokio::test]
+    async fn blend_conflict_mode_expiry_and_release_all_isolate_sources() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        let local = runtime.local;
+        let peer_a = PeerId([0xa9; 16]);
+        let peer_b = PeerId([0xba; 16]);
+        let now_ms = Runtime::now_ms();
+        runtime
+            .leases
+            .accept_claim_with_mode(
+                local,
+                peer_a,
+                11,
+                now_ms,
+                5,
+                limina_config::ConflictMode::BlendConcurrent,
+            )
+            .expect("expired-later lease A");
+        runtime
+            .leases
+            .accept_claim_with_mode(
+                local,
+                peer_b,
+                22,
+                now_ms,
+                LEASE_TTL_MS,
+                limina_config::ConflictMode::BlendConcurrent,
+            )
+            .expect("active lease B");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        runtime.on_focus_tick().await;
+        assert!(runtime.leases.inbound_for(peer_a).is_none());
+        assert!(runtime.leases.inbound_for(peer_b).is_some());
+        assert_eq!(
+            runtime
+                .last_input_reject
+                .as_ref()
+                .map(|(peer, epoch, reason)| { (*peer, *epoch, reason.as_str()) }),
+            Some((peer_a, 11, "LeaseExpired"))
+        );
+
+        runtime
+            .leases
+            .accept_claim_with_mode(
+                local,
+                peer_a,
+                12,
+                Runtime::now_ms(),
+                LEASE_TTL_MS,
+                limina_config::ConflictMode::BlendConcurrent,
+            )
+            .expect("lease A renewed");
+        assert_eq!(runtime.leases.inbounds().len(), 2);
+        runtime.release_all_leases(RejectReason::LocalInput).await;
+        assert!(runtime.leases.inbounds().is_empty());
+        assert!(runtime.leases.outbound().is_none());
+        assert_eq!(runtime.leases.cooldown_until_ms(), None);
+    }
+
+    #[tokio::test]
+    async fn blend_conflict_mode_releases_only_departed_source_held_keys() {
+        let FakeHelper {
+            handle,
+            mut apply,
+            mut critical,
+            ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime
+            .leases
+            .set_conflict_mode(limina_config::ConflictMode::BlendConcurrent);
+        let local = hex(&runtime.local.0);
+        let peer_a = PeerId([0xab; 16]);
+        let peer_b = PeerId([0xbc; 16]);
+        let source_a = hex(&peer_a.0);
+        let source_b = hex(&peer_b.0);
+        runtime
+            .on_lease_claim(
+                peer_a,
+                local.clone(),
+                source_a.clone(),
+                10,
+                None,
+                0,
+                0,
+                0,
+                0,
+                false,
+            )
+            .await;
+        runtime
+            .on_lease_claim(
+                peer_b,
+                local.clone(),
+                source_b.clone(),
+                20,
+                None,
+                0,
+                0,
+                0,
+                0,
+                false,
+            )
+            .await;
+        let key = |code, value| InputEvent {
+            kind: 1,
+            code,
+            value,
+        };
+        runtime
+            .on_input_message(peer_a, source_a.clone(), 10, 1, vec![key(30, 1)])
+            .await;
+        assert!(apply.try_recv().is_ok());
+        runtime
+            .on_input_message(peer_b, source_b, 20, 1, vec![key(31, 1)])
+            .await;
+        assert!(apply.try_recv().is_ok());
+
+        runtime
+            .on_lease_release(peer_a, local.clone(), source_a, 10)
+            .await;
+        let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
+            panic!("departed source's held key must be released");
+        };
+        assert_eq!(
+            batch.events,
+            vec![
+                key(30, 0),
+                InputEvent {
+                    kind: 0,
+                    code: 0,
+                    value: 0,
+                }
+            ]
+        );
+        assert!(apply.try_recv().is_err());
+        assert!(critical.try_recv().is_err());
+        assert!(runtime.leases.inbound_for(peer_b).is_some());
+        assert_eq!(runtime.inbound_held.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn blend_conflict_mode_return_selects_matching_source_lease() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime
+            .leases
+            .set_conflict_mode(limina_config::ConflictMode::BlendConcurrent);
+        let local = runtime.local;
+        let peer_b = PeerId([0xbc; 16]);
+        let peer_a = PeerId([0xab; 16]);
+        runtime
+            .leases
+            .accept_claim_with_mode(
+                local,
+                peer_b,
+                20,
+                Runtime::now_ms(),
+                LEASE_TTL_MS,
+                limina_config::ConflictMode::BlendConcurrent,
+            )
+            .expect("B claim");
+        runtime
+            .leases
+            .accept_claim_with_mode(
+                local,
+                peer_a,
+                10,
+                Runtime::now_ms(),
+                LEASE_TTL_MS,
+                limina_config::ConflictMode::BlendConcurrent,
+            )
+            .expect("A claim");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .return_to_source(peer_a, Side::Right, reply_tx)
+            .await;
+        let reply = reply_rx.await.expect("return reply");
+        assert!(reply.ok);
+        assert!(runtime.leases.inbound_for(peer_a).is_none());
+        assert!(runtime.leases.inbound_for(peer_b).is_some());
+    }
+
+    #[tokio::test]
+    async fn capture_block_clears_all_blend_inbound_sources() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        let local = runtime.local;
+        let peer_a = PeerId([0xa7; 16]);
+        let peer_b = PeerId([0xb8; 16]);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .accept_claim_with_mode(
+                local,
+                peer_a,
+                10,
+                now,
+                LEASE_TTL_MS,
+                limina_config::ConflictMode::BlendConcurrent,
+            )
+            .expect("A claim");
+        runtime
+            .leases
+            .accept_claim_with_mode(
+                local,
+                peer_b,
+                20,
+                now,
+                LEASE_TTL_MS,
+                limina_config::ConflictMode::BlendConcurrent,
+            )
+            .expect("B claim");
+        session::helper_capture_blocked(runtime, "secure desktop".to_owned(), 1).await;
+        assert!(runtime.leases.inbounds().is_empty());
+        let (_, _, reason) = runtime.last_input_reject.as_ref().expect("rejection");
+        assert_eq!(reason, "SessionUnavailable");
+    }
+
+    #[tokio::test]
+    async fn exclusive_conflict_mode_rejects_second_inbound_source() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.conflict_mode = limina_config::ConflictMode::LocalExclusive;
+        let local = hex(&runtime.local.0);
+        let first = PeerId([0xa7; 16]);
+        let second = PeerId([0xb8; 16]);
+        runtime
+            .on_lease_claim(
+                first,
+                local.clone(),
+                hex(&first.0),
+                10,
+                None,
+                0,
+                0,
+                0,
+                0,
+                false,
+            )
+            .await;
+        runtime
+            .on_lease_claim(second, local, hex(&second.0), 20, None, 0, 0, 0, 0, false)
+            .await;
+        assert_eq!(runtime.leases.inbounds().len(), 1);
+        assert!(runtime.leases.inbound_for(first).is_some());
+        assert!(runtime.leases.inbound_for(second).is_none());
+        assert_eq!(
+            runtime
+                .last_input_reject
+                .as_ref()
+                .map(|(peer, epoch, reason)| { (*peer, *epoch, reason.as_str()) }),
+            Some((second, 20, "LeaseBusy"))
+        );
     }
 
     #[tokio::test]

@@ -495,9 +495,12 @@ pub struct Status {
     /// Lease this node holds on a remote target.
     #[serde(default)]
     pub outbound: Option<LeaseView>,
-    /// Lease a remote source holds on this node.
+    /// Compatibility projection of the first active inbound lease.
     #[serde(default)]
     pub inbound: Option<LeaseView>,
+    /// Every active inbound lease, including multiple sources in blend mode.
+    #[serde(default)]
+    pub inbounds: Vec<LeaseView>,
     #[serde(default)]
     pub reject: Option<RejectView>,
     #[serde(default)]
@@ -876,6 +879,7 @@ mod tests {
                 lease: None,
                 outbound: None,
                 inbound: None,
+                inbounds: Vec::new(),
                 reject: None,
                 remote_lock_allowed: false,
                 lock_grant: false,
@@ -1022,7 +1026,7 @@ mod tests {
                 r#""pairing_active":false,"blocked_shortcuts":[],"corner_deadzone_px":0,"#,
                 r#""edge_dwell_ms":0,"pointer_scale_milli":1000,"focus_lock":false,"#,
                 r#""presence":"","capture":"","capture_effective":false,"session":"","lease":null,"#,
-                r#""outbound":null,"inbound":null,"reject":null,"#,
+                r#""outbound":null,"inbound":null,"inbounds":[],"reject":null,"#,
                 r#""remote_lock_allowed":false,"lock_grant":false,"unlock_grace":"","#,
                 r#""unlock_grace_expires_in_ms":null,"#,
                 r#""conflict_cooldown_ms":0,"conflict_pointer_preempts":false,"conflict_mode":"","#,

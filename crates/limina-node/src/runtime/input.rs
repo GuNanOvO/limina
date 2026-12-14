@@ -34,8 +34,15 @@ impl Runtime {
         global_y: i32,
         aligned: bool,
     ) {
-        self.entry_edge = claim_entry_edge(side);
+        let entry = claim_entry_edge(side);
+        self.entry_edge = entry;
         self.entry_edge_armed = false;
+        self.entry_edge_source = entry.map(|_| source);
+        if let Some(edge) = entry {
+            self.entry_edges.insert(source, (edge, false));
+        } else {
+            self.entry_edges.remove(&source);
+        }
         let Some(side) = side else {
             return;
         };
@@ -196,28 +203,23 @@ impl Runtime {
             return;
         }
         let now_ms = Self::now_ms();
-        let Some(lease) = self.leases.inbound() else {
+        let Some(lease) = self.leases.inbound_for(source) else {
             let _ = reply.send(Reply::coded(
                 ReplyCode::EntryEdgeSuppressed,
                 "the inbound session changed during the attribution hold",
             ));
             return;
         };
-        if lease.source != source || lease.epoch != epoch {
+        if lease.epoch != epoch || lease.is_expired(now_ms) {
             let _ = reply.send(Reply::coded(
                 ReplyCode::EntryEdgeSuppressed,
                 "the inbound session changed during the attribution hold",
             ));
             return;
         }
-        if lease.is_expired(now_ms)
-            || target_edge_decision(
-                self.entry_edge,
-                self.entry_edge_armed,
-                side,
-                lease.source,
-                target,
-            ) != EdgeDecision::RequestHandoff
+        let (entry_edge, entry_armed) = self.entry_edge_for(lease.source);
+        if target_edge_decision(entry_edge, entry_armed, side, lease.source, target)
+            != EdgeDecision::RequestHandoff
         {
             let _ = reply.send(Reply::coded(
                 ReplyCode::EntryEdgeSuppressed,
@@ -248,7 +250,9 @@ impl Runtime {
         // compositor may report the perpendicular edge first, so suppressing
         // only the side opposite the source is not enough. The entry-edge
         // arming rule then decides when a real return is allowed.
-        if self.entry_edge.is_some() && warp_generation == self.generation as u32 {
+        if (self.entry_edge.is_some() || !self.entry_edges.is_empty())
+            && warp_generation == self.generation as u32
+        {
             self.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
         }
     }
@@ -336,21 +340,23 @@ impl Runtime {
                 // A local pointer frame makes a pending retarget ambiguous.
                 // Cancel the held bridge reply without revoking the inbound
                 // lease, rejecting input as LocalInput, or arming cooldown.
-                self.clear_entry_edge();
+                self.reject_target_handoff("local pointer activity");
             }
             return;
         }
-        let Some(lease) = self.leases.revoke_inbound_for_local_activity(
+        let leases = self.leases.revoke_inbounds_for_local_activity(
             self.conflict_mode,
             key,
             self.conflict_pointer_preempts,
             pointer_cancels_handoff,
             Self::now_ms(),
             self.conflict_cooldown_ms,
-        ) else {
+        );
+        if leases.is_empty() {
             return;
-        };
+        }
         self.clear_entry_edge();
+        self.inbound_held.clear();
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         self.sync_focus_projection();
@@ -358,15 +364,17 @@ impl Runtime {
         let desired = self.session.capture_desired(self.focus, self.local);
         self.apply_capture(desired).await;
         self.clear_rejection();
-        self.reject_input(
-            lease.source,
-            lease.epoch as u32,
-            0,
-            RejectReason::LocalInput,
-        )
-        .await;
+        for lease in &leases {
+            self.reject_input(
+                lease.source,
+                lease.epoch as u32,
+                0,
+                RejectReason::LocalInput,
+            )
+            .await;
+        }
         tracing::info!(target: "limina_node::runtime",
-            source = %hex(&lease.source.0),
+            sources = leases.len(),
             cooldown_ms = self.conflict_cooldown_ms,
             pointer = !key,
             "local input preempted the remote lease"
@@ -405,7 +413,7 @@ impl Runtime {
         self.session.recover_unlock_from_physical_input();
         let now = Instant::now();
         let focus_local = self.focus == self.local;
-        let lease_active = self.leases.inbound().is_some();
+        let lease_active = self.leases.has_active_inbound(Self::now_ms());
         let outcome = self.emergency.as_mut().map(|router| {
             router.observe(
                 event,
@@ -469,16 +477,15 @@ impl Runtime {
             return;
         }
         let now = Self::now_ms();
-        let Some(lease) = self.leases.inbound() else {
-            self.reject_input(peer, epoch, input_seq, RejectReason::NoLease)
-                .await;
+        let Some(lease) = self.leases.inbound_for(source) else {
+            let reason = if self.leases.inbounds().is_empty() {
+                RejectReason::NoLease
+            } else {
+                RejectReason::SourceMismatch
+            };
+            self.reject_input(peer, epoch, input_seq, reason).await;
             return;
         };
-        if lease.source != source {
-            self.reject_input(peer, epoch, input_seq, RejectReason::SourceMismatch)
-                .await;
-            return;
-        }
         if lease.is_expired(now) {
             self.reject_input(peer, epoch, input_seq, RejectReason::LeaseExpired)
                 .await;
@@ -491,8 +498,9 @@ impl Runtime {
         }
         if events.iter().any(is_pointer_motion) {
             self.last_remote_pointer_at = Some(Instant::now());
+            self.last_remote_pointer_source = Some(source);
         }
-        self.observe_inbound_motion(&events);
+        self.observe_inbound_motion(source, &events);
         self.leases
             .refresh_inbound(source, lease.epoch, now, LEASE_TTL_MS);
         self.session.note_remote_unlock_source(source);
@@ -524,6 +532,7 @@ impl Runtime {
             return;
         }
         *last = (epoch, input_seq);
+        self.observe_inbound_held(source, &events);
         send_helper(
             &self.helper,
             HelperCommand::Apply(InputBatch {
@@ -582,7 +591,7 @@ impl Runtime {
         }
         if let Some(lease) = outbound {
             let now = Instant::now();
-            let lease_active = self.leases.inbound().is_some();
+            let lease_active = self.leases.has_active_inbound(Self::now_ms());
             let mut consumed = false;
             let mut reclaimed = false;
             if let Some(router) = self.emergency.as_mut() {
@@ -697,7 +706,64 @@ impl Runtime {
     /// Injected pointer motion away from the entry edge arms the return edge.
     /// Without this, the warp itself or a stationary cursor would bounce the
     /// lease back on the first compositor edge report.
-    pub(super) fn observe_inbound_motion(&mut self, events: &[InputEvent]) {
+    pub(super) fn observe_inbound_held(&mut self, source: PeerId, events: &[InputEvent]) {
+        let held = self.inbound_held.entry(source).or_default();
+        for event in events {
+            held.observe(event);
+        }
+    }
+
+    pub(super) async fn release_inbound_source_input(&mut self, source: PeerId) {
+        let Some(held) = self.inbound_held.remove(&source) else {
+            return;
+        };
+        let other_codes: std::collections::BTreeSet<u16> = self
+            .inbound_held
+            .values()
+            .flat_map(|other| other.keys().chain(other.buttons()))
+            .collect();
+        let mut events: Vec<InputEvent> = held
+            .keys()
+            .chain(held.buttons())
+            .filter(|code| !other_codes.contains(code))
+            .map(|code| InputEvent {
+                kind: 1,
+                code,
+                value: 0,
+            })
+            .collect();
+        if events.is_empty() {
+            return;
+        }
+        events.push(InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        });
+        send_helper(
+            &self.helper,
+            HelperCommand::Apply(InputBatch {
+                epoch: self.generation as u32,
+                seq: 0,
+                events,
+            }),
+        )
+        .await;
+    }
+
+    pub(super) fn observe_inbound_motion(&mut self, source: PeerId, events: &[InputEvent]) {
+        if let Some((edge, armed)) = self.entry_edges.get_mut(&source) {
+            if *armed {
+                return;
+            }
+            if entry_motion_arms(*edge, events) {
+                *armed = true;
+                if self.entry_edge_source == Some(source) {
+                    self.entry_edge_armed = true;
+                }
+            }
+            return;
+        }
         if self.entry_edge_armed {
             return;
         }
@@ -747,20 +813,20 @@ impl Runtime {
             return;
         }
         let now = Self::now_ms();
-        let Some(lease) = self.leases.inbound() else {
-            self.buffer_early_pointer(peer, epoch, events);
+        let Some(lease) = self.leases.inbound_for(peer) else {
+            if self.leases.inbounds().is_empty() {
+                self.buffer_early_pointer(peer, epoch, events);
+            } else {
+                self.reject_input(
+                    peer,
+                    epoch,
+                    pointer_seq as u32,
+                    RejectReason::SourceMismatch,
+                )
+                .await;
+            }
             return;
         };
-        if lease.source != peer {
-            self.reject_input(
-                peer,
-                epoch,
-                pointer_seq as u32,
-                RejectReason::SourceMismatch,
-            )
-            .await;
-            return;
-        }
         if lease.is_expired(now) {
             self.reject_input(peer, epoch, pointer_seq as u32, RejectReason::LeaseExpired)
                 .await;
@@ -774,9 +840,10 @@ impl Runtime {
             return;
         }
         self.last_remote_pointer_at = Some(Instant::now());
+        self.last_remote_pointer_source = Some(peer);
         let mut events = events;
         self.pointer_scaler.apply(&mut events);
-        self.observe_inbound_motion(&events);
+        self.observe_inbound_motion(peer, &events);
         self.leases
             .refresh_inbound(peer, lease.epoch, now, LEASE_TTL_MS);
         self.session.note_remote_unlock_source(peer);
@@ -801,6 +868,7 @@ impl Runtime {
             self.deferred_pointer.extend(events.into_iter().take(room));
             return;
         }
+        self.observe_inbound_held(peer, &events);
         send_helper(
             &self.helper,
             HelperCommand::Apply(InputBatch {

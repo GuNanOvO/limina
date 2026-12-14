@@ -65,7 +65,7 @@ impl Runtime {
             ));
             return;
         }
-        if self.leases.inbound().is_some() {
+        if self.leases.has_active_inbound(Self::now_ms()) {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,
                 "this node is receiving input from another target",

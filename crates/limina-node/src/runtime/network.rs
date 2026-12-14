@@ -28,7 +28,9 @@ impl Runtime {
                 if active {
                     self.network_presence = NetworkPresence::Active;
                     self.session.capture_intent = CaptureIntent::Off;
-                    self.leases.clear_leases();
+                    self.clear_leases_and_reject_inbounds(RejectReason::Unreachable)
+                        .await;
+                    self.pending_handoff_source = None;
                     self.handoff.target.reject("network session changed");
                     self.clear_rejection();
                     self.clear_entry_edge();
@@ -308,7 +310,9 @@ impl Runtime {
             .await;
         self.network_presence = NetworkPresence::Left;
         self.session.capture_intent = CaptureIntent::Off;
-        self.leases.clear_leases();
+        self.clear_leases_and_reject_inbounds(RejectReason::Unreachable)
+            .await;
+        self.pending_handoff_source = None;
         self.handoff.target.reject("network session changed");
         self.clear_rejection();
         if let Ok(mut status) = self.shared_status.lock() {
@@ -452,17 +456,22 @@ impl Runtime {
             );
             self.stop_outbound().await;
         }
-        if self
-            .leases
-            .inbound()
-            .is_some_and(|lease| lease.source == peer)
-        {
-            self.leases.clear_inbound();
-            self.clear_entry_edge();
-            self.shortcut_filter.reset();
-            send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+        if let Some(lease) = self.leases.inbound_for(peer) {
+            self.leases.clear_inbound_if(peer, lease.epoch);
+            self.clear_entry_edge_for(peer);
+            if self.last_remote_pointer_source == Some(peer) {
+                self.last_remote_pointer_source = None;
+            }
+            if self.leases.inbounds().is_empty() {
+                self.inbound_held.clear();
+                self.clear_entry_edge();
+                self.shortcut_filter.reset();
+                send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+                self.note_focus_transition();
+            } else {
+                self.release_inbound_source_input(peer).await;
+            }
             self.sync_focus_projection();
-            self.note_focus_transition();
             tracing::info!(target: "limina_node::runtime",
                 source = %hex(&peer.0),
                 "inbound source disconnected; releasing injected state"
@@ -542,7 +551,9 @@ impl Runtime {
 
         self.network_presence = NetworkPresence::Active;
         self.session.capture_intent = CaptureIntent::Off;
-        self.leases.clear_leases();
+        self.clear_leases_and_reject_inbounds(RejectReason::Unreachable)
+            .await;
+        self.pending_handoff_source = None;
         self.handoff.target.reject("network session changed");
         self.clear_rejection();
         if let Ok(mut status) = self.shared_status.lock() {
@@ -658,17 +669,22 @@ impl Runtime {
             {
                 self.stop_outbound().await;
             }
-            if self
-                .leases
-                .inbound()
-                .is_some_and(|lease| lease.source == target)
-            {
-                self.leases.clear_inbound();
-                self.clear_entry_edge();
-                self.shortcut_filter.reset();
-                send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+            if let Some(lease) = self.leases.inbound_for(target) {
+                self.leases.clear_inbound_if(target, lease.epoch);
+                self.clear_entry_edge_for(target);
+                if self.last_remote_pointer_source == Some(target) {
+                    self.last_remote_pointer_source = None;
+                }
+                if self.leases.inbounds().is_empty() {
+                    self.inbound_held.clear();
+                    self.clear_entry_edge();
+                    self.shortcut_filter.reset();
+                    send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+                    self.note_focus_transition();
+                } else {
+                    self.release_inbound_source_input(target).await;
+                }
                 self.sync_focus_projection();
-                self.note_focus_transition();
             }
         }
         let changed = {
@@ -818,7 +834,9 @@ impl Runtime {
         self.network_presence = NetworkPresence::Closed;
         self.away_network = None;
         self.session.capture_intent = CaptureIntent::Off;
-        self.leases.clear_leases();
+        self.clear_leases_and_reject_inbounds(RejectReason::Unreachable)
+            .await;
+        self.pending_handoff_source = None;
         self.handoff.target.reject("network session changed");
         self.clear_rejection();
         if let Ok(mut status) = self.shared_status.lock() {
@@ -2015,15 +2033,20 @@ impl Runtime {
         {
             self.stop_outbound().await;
         }
-        if self
-            .leases
-            .inbound()
-            .is_some_and(|lease| lease.source == left)
-        {
-            self.leases.clear_inbound();
-            self.clear_entry_edge();
+        if let Some(lease) = self.leases.inbound_for(left) {
+            self.leases.clear_inbound_if(left, lease.epoch);
+            self.clear_entry_edge_for(left);
+            if self.last_remote_pointer_source == Some(left) {
+                self.last_remote_pointer_source = None;
+            }
+            if self.leases.inbounds().is_empty() {
+                self.clear_entry_edge();
+                self.note_focus_transition();
+            }
+            self.release_inbound_source_input(left).await;
+            self.reject_input(left, lease.epoch as u32, 0, RejectReason::Unreachable)
+                .await;
             self.sync_focus_projection();
-            self.note_focus_transition();
         }
         {
             let mut store = self.peer_store.lock().expect("peer store mutex");

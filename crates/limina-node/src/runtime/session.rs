@@ -128,8 +128,17 @@ impl Runtime {
     /// drop injected state and the local grab without waiting for a Suspend
     /// command. Focus is deliberately left unchanged so peers are not
     /// redirected into a locked or foreign session.
-    async fn release_for_stop(&mut self) {
+    async fn release_for_stop(&mut self, reason: RejectReason) {
         self.abort_handoff("capture released", false).await;
+        let inbounds = self.leases.clear_inbounds();
+        self.inbound_held.clear();
+        if !inbounds.is_empty() {
+            self.clear_entry_edge();
+            for lease in inbounds {
+                self.reject_input(lease.source, lease.epoch as u32, 0, reason)
+                    .await;
+            }
+        }
         // Release injected keys/buttons before the physical devices, matching
         // the explicit Suspend ordering so a queued Apply cannot re-press.
         self.shortcut_filter.reset();
@@ -152,7 +161,7 @@ impl Runtime {
             return;
         }
         self.session.logind_lockdown = true;
-        self.release_for_stop().await;
+        self.release_for_stop(RejectReason::Locked).await;
         // Do not reclaim or broadcast focus: moving focus would make peers
         // capture and send input into this locked/foreign session.
     }
@@ -181,7 +190,8 @@ impl Runtime {
             if let Ok(mut status) = self.shared_status.lock() {
                 status.enabled = false;
             }
-            self.release_for_stop().await;
+            self.release_for_stop(RejectReason::SessionUnavailable)
+                .await;
             return;
         }
 
@@ -223,7 +233,8 @@ impl Runtime {
             if let Ok(mut status) = self.shared_status.lock() {
                 status.enabled = false;
             }
-            self.release_for_stop().await;
+            self.release_for_stop(RejectReason::SessionUnavailable)
+                .await;
             return;
         }
         self.session.capture_intent = restore_intent;
@@ -246,18 +257,20 @@ impl Runtime {
         if !self.session.unlock_continuity.expire_if_due(Self::now_ms()) {
             return;
         }
-        let lease = self.leases.inbound();
-        if let Some(lease) = lease {
-            self.leases.clear_inbound();
+        let inbounds = self.leases.clear_inbounds();
+        self.inbound_held.clear();
+        if !inbounds.is_empty() {
             self.clear_entry_edge();
             self.note_focus_transition();
-            self.reject_input(
-                lease.source,
-                lease.epoch as u32,
-                0,
-                RejectReason::UnlockGraceExpired,
-            )
-            .await;
+            for lease in inbounds {
+                self.reject_input(
+                    lease.source,
+                    lease.epoch as u32,
+                    0,
+                    RejectReason::UnlockGraceExpired,
+                )
+                .await;
+            }
         } else if let Some(source) = source {
             self.reject_input(
                 source,
@@ -292,17 +305,21 @@ pub(super) async fn helper_capture_blocked(runtime: &mut Runtime, reason: String
     // keep a dead lease and could take input again the moment the secure
     // desktop closes.
     runtime.stop_outbound().await;
-    if let Some(lease) = runtime.leases.clear_inbound() {
+    let inbounds = runtime.leases.clear_inbounds();
+    runtime.inbound_held.clear();
+    if !inbounds.is_empty() {
         runtime.clear_entry_edge();
         runtime.note_focus_transition();
-        runtime
-            .reject_input(
-                lease.source,
-                lease.epoch as u32,
-                0,
-                RejectReason::SessionUnavailable,
-            )
-            .await;
+        for lease in inbounds {
+            runtime
+                .reject_input(
+                    lease.source,
+                    lease.epoch as u32,
+                    0,
+                    RejectReason::SessionUnavailable,
+                )
+                .await;
+        }
     }
     runtime.pending.clear();
     runtime.deferred_pointer.clear();

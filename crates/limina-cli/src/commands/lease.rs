@@ -12,6 +12,7 @@ pub(crate) fn lease_status(socket: &Path, json: bool) -> ExitCode {
         return json_or_fail(&serde_json::json!({
             "outbound": status.outbound,
             "inbound": status.inbound,
+            "inbounds": status.inbounds,
             "lease": status.lease,
             "reject": status.reject,
             "presence": status.presence,
@@ -39,6 +40,16 @@ pub(crate) fn lease_status(socket: &Path, json: bool) -> ExitCode {
             lease_state_suffix(lease)
         ),
         None => println!("inbound:  none"),
+    }
+    for lease in &status.inbounds {
+        println!(
+            "inbounds: {} epoch {} ({} ms, {}{})",
+            lease.source,
+            lease.epoch,
+            lease.remaining_ms,
+            lease.policy,
+            lease_state_suffix(lease)
+        );
     }
     match status.lease.as_ref() {
         Some(lease) => {

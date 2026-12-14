@@ -115,6 +115,7 @@ mod tests {
             "lease",
             "outbound",
             "inbound",
+            "inbounds",
             "reject",
             "remote_lock_allowed",
             "lock_grant",

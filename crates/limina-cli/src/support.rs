@@ -132,6 +132,15 @@ pub(crate) fn print_status(status: &Status) {
         ),
         None => println!("inbound:     none"),
     }
+    for lease in &status.inbounds {
+        println!(
+            "inbounds:    {} epoch {} ({} ms{})",
+            lease.source,
+            lease.epoch,
+            lease.remaining_ms,
+            lease_state_suffix(lease)
+        );
+    }
     if let Some(lease) = status.lease.as_ref() {
         println!(
             "lease:       {} -> {} epoch {} ({} ms, {}{})",

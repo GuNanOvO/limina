@@ -63,56 +63,91 @@ impl Runtime {
         // A node with an active inbound session never opens its own outbound.
         // It can only return to the session source or ask the source to move
         // the session to the neighbouring node on this edge.
-        if let Some(lease) = self.leases.inbound() {
-            if lease.is_expired(now) {
-                self.leases.clear_inbound();
+        let expired = self.leases.take_expired_inbounds(now);
+        if !expired.is_empty() {
+            let remaining = self.leases.has_active_inbound(now);
+            if !remaining {
+                self.inbound_held.clear();
                 self.clear_entry_edge();
                 self.shortcut_filter.reset();
                 send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-                self.sync_focus_projection();
                 self.note_focus_transition();
-            } else {
-                match target_edge_decision(
-                    self.entry_edge,
-                    self.entry_edge_armed,
-                    side,
-                    lease.source,
-                    target,
-                ) {
-                    EdgeDecision::Suppressed => {
-                        let _ = reply.send(Reply::coded(
-                            ReplyCode::EntryEdgeSuppressed,
-                            "entry edge is suppressed until the pointer leaves it",
-                        ));
-                    }
-                    EdgeDecision::ReturnToSource => {
-                        self.return_to_source(target, side, reply).await;
-                    }
-                    EdgeDecision::RequestHandoff => {
-                        // Hold the reply while the same physical motion's
-                        // LocalActivity reaches the daemon, then re-check the
-                        // attribution, session, target, and connectivity.
-                        // Replying accepted now would disarm KWin even if the
-                        // crossing then turns out to be local.
-                        let (source, epoch) = (lease.source, lease.epoch);
-                        let tx = self.events_tx.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(EDGE_ATTRIBUTION_HOLD).await;
-                            let _ = tx
-                                .send(Event::EdgeHandoffProbe {
-                                    output,
-                                    side,
-                                    along,
-                                    source,
-                                    epoch,
-                                    reply,
-                                })
-                                .await;
-                        });
-                    }
-                }
-                return;
             }
+            for lease in &expired {
+                self.clear_entry_edge_for(lease.source);
+                if remaining {
+                    self.release_inbound_source_input(lease.source).await;
+                }
+                self.reject_input(
+                    lease.source,
+                    lease.epoch as u32,
+                    0,
+                    RejectReason::LeaseExpired,
+                )
+                .await;
+            }
+            self.sync_focus_projection();
+        }
+        let active_leases: Vec<_> = self
+            .leases
+            .inbounds()
+            .iter()
+            .copied()
+            .filter(|lease| !lease.is_expired(now))
+            .collect();
+        if !active_leases.is_empty() {
+            let lease = self
+                .last_remote_pointer_source
+                .and_then(|source| {
+                    active_leases
+                        .iter()
+                        .copied()
+                        .find(|lease| lease.source == source)
+                })
+                .or_else(|| {
+                    self.entry_edge_source.and_then(|source| {
+                        active_leases
+                            .iter()
+                            .copied()
+                            .find(|lease| lease.source == source)
+                    })
+                })
+                .unwrap_or(active_leases[0]);
+            let (entry_edge, entry_armed) = self.entry_edge_for(lease.source);
+            match target_edge_decision(entry_edge, entry_armed, side, lease.source, target) {
+                EdgeDecision::Suppressed => {
+                    let _ = reply.send(Reply::coded(
+                        ReplyCode::EntryEdgeSuppressed,
+                        "entry edge is suppressed until the pointer leaves it",
+                    ));
+                }
+                EdgeDecision::ReturnToSource => {
+                    self.return_to_source(target, side, reply).await;
+                }
+                EdgeDecision::RequestHandoff => {
+                    // Hold the reply while the same physical motion's
+                    // LocalActivity reaches the daemon, then re-check the
+                    // attribution, session, target, and connectivity.
+                    // Replying accepted now would disarm KWin even if the
+                    // crossing then turns out to be local.
+                    let (source, epoch) = (lease.source, lease.epoch);
+                    let tx = self.events_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(EDGE_ATTRIBUTION_HOLD).await;
+                        let _ = tx
+                            .send(Event::EdgeHandoffProbe {
+                                output,
+                                side,
+                                along,
+                                source,
+                                epoch,
+                                reply,
+                            })
+                            .await;
+                    });
+                }
+            }
+            return;
         }
         // Everything below is a local physical edge crossing. A released
         // target has no inbound lease any more, so its local edge must claim

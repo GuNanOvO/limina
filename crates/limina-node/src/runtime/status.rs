@@ -32,14 +32,22 @@ impl Runtime {
             remaining_ms: lease.expires_at_ms.saturating_sub(now),
             policy: "local_priority".to_owned(),
         });
-        let inbound = self.leases.inbound().map(|lease| LeaseView {
-            target: hex(&self.local.0),
-            source: hex(&lease.source.0),
-            epoch: lease.epoch,
-            state: Some("active".to_owned()),
-            remaining_ms: lease.expires_at_ms.saturating_sub(now),
-            policy: "local_priority".to_owned(),
-        });
+        let inbounds: Vec<LeaseView> = self
+            .leases
+            .inbounds()
+            .iter()
+            .copied()
+            .filter(|lease| !lease.is_expired(now))
+            .map(|lease| LeaseView {
+                target: hex(&self.local.0),
+                source: hex(&lease.source.0),
+                epoch: lease.epoch,
+                state: Some("active".to_owned()),
+                remaining_ms: lease.expires_at_ms.saturating_sub(now),
+                policy: "local_priority".to_owned(),
+            })
+            .collect();
+        let inbound = inbounds.first().cloned();
         // Compatibility projection: the single lease older readers expect.
         let lease = outbound.clone().or_else(|| inbound.clone());
         let reject = self
@@ -71,6 +79,7 @@ impl Runtime {
             status.lease = lease;
             status.outbound = outbound;
             status.inbound = inbound;
+            status.inbounds = inbounds;
             status.reject = reject;
             status.remote_lock_allowed = self.session.remote_lock_allowed;
             status.lock_grant = self.session.remote_lock_allowed;

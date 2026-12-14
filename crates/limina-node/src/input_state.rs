@@ -567,15 +567,18 @@ pub fn local_input_preempts_inbound(
     }
 }
 
-/// Per-node lease book: at most one outbound and one inbound lease, plus the
-/// last rejection and a bounded cooldown after local input preempts a lease.
-/// Both directions are independent; only a direct reciprocal pair is refused.
+/// Per-node lease book: at most one outbound lease and either one inbound
+/// lease (exclusive mode) or one per distinct remote source (blend mode),
+/// plus the last rejection and a bounded cooldown after local input preempts
+/// a lease. Both directions are independent; only a direct reciprocal pair is
+/// refused.
 #[derive(Debug, Default)]
 pub struct LeaseBook {
     outbound: Option<OutboundLease>,
-    inbound: Option<InboundLease>,
+    inbounds: Vec<InboundLease>,
     rejection: Option<(PeerId, u64, String)>,
     cooldown_until_ms: Option<u64>,
+    conflict_mode: ConflictMode,
 }
 
 impl LeaseBook {
@@ -583,12 +586,57 @@ impl LeaseBook {
         Self::default()
     }
 
+    pub fn with_conflict_mode(mode: ConflictMode) -> Self {
+        Self {
+            conflict_mode: mode,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_conflict_mode(&mut self, mode: ConflictMode) {
+        self.conflict_mode = mode;
+    }
+
+    pub fn conflict_mode(&self) -> ConflictMode {
+        self.conflict_mode
+    }
+
     pub fn outbound(&self) -> Option<OutboundLease> {
         self.outbound
     }
 
+    /// Compatibility accessor for older single-inbound callers. Multi-source
+    /// callers should use `inbounds` or `inbound_for`.
     pub fn inbound(&self) -> Option<InboundLease> {
-        self.inbound
+        self.inbounds.first().copied()
+    }
+
+    pub fn inbounds(&self) -> &[InboundLease] {
+        &self.inbounds
+    }
+
+    pub fn inbound_for(&self, source: PeerId) -> Option<InboundLease> {
+        self.inbounds
+            .iter()
+            .copied()
+            .find(|lease| lease.source == source)
+    }
+
+    pub fn has_active_inbound(&self, now_ms: u64) -> bool {
+        self.inbounds.iter().any(|lease| !lease.is_expired(now_ms))
+    }
+
+    pub fn take_expired_inbounds(&mut self, now_ms: u64) -> Vec<InboundLease> {
+        let mut expired = Vec::new();
+        self.inbounds.retain(|lease| {
+            if lease.is_expired(now_ms) {
+                expired.push(*lease);
+                false
+            } else {
+                true
+            }
+        });
+        expired
     }
 
     pub fn rejection(&self) -> Option<(PeerId, u64, &str)> {
@@ -603,7 +651,7 @@ impl LeaseBook {
 
     pub fn clear_leases(&mut self) {
         self.outbound = None;
-        self.inbound = None;
+        self.inbounds.clear();
         self.cooldown_until_ms = None;
     }
 
@@ -623,11 +671,9 @@ impl LeaseBook {
         now_ms: u64,
         ttl_ms: u64,
     ) -> Result<OutboundLease, RejectReason> {
-        if let Some(current) = self.inbound {
-            if !current.is_expired(now_ms) {
-                return Err(RejectReason::LeaseBusy);
-            }
-            self.inbound = None;
+        self.inbounds.retain(|lease| !lease.is_expired(now_ms));
+        if !self.inbounds.is_empty() {
+            return Err(RejectReason::LeaseBusy);
         }
         if let Some(current) = self.outbound {
             if !current.is_expired(now_ms) {
@@ -726,11 +772,10 @@ impl LeaseBook {
         None
     }
 
-    /// Target-side claim arbitration. A source may refresh its own inbound
-    /// lease, but a second source is refused. A reciprocal pair is resolved by
-    /// peer id: the smaller node is the source, so this target keeps its
-    /// outbound and rejects the other claim, or accepts and cancels its own
-    /// outbound when the incoming source is smaller.
+    /// Target-side claim arbitration. `LocalExclusive` allows one inbound
+    /// source and refuses a second with `LeaseBusy`; `BlendConcurrent` keeps
+    /// one independent lease per distinct source. A reciprocal outbound pair
+    /// is resolved by peer id as before.
     pub fn accept_claim(
         &mut self,
         local: PeerId,
@@ -738,6 +783,19 @@ impl LeaseBook {
         epoch: u64,
         now_ms: u64,
         ttl_ms: u64,
+    ) -> Result<ClaimAccepted, RejectReason> {
+        let mode = self.conflict_mode;
+        self.accept_claim_with_mode(local, source, epoch, now_ms, ttl_ms, mode)
+    }
+
+    pub fn accept_claim_with_mode(
+        &mut self,
+        local: PeerId,
+        source: PeerId,
+        epoch: u64,
+        now_ms: u64,
+        ttl_ms: u64,
+        mode: ConflictMode,
     ) -> Result<ClaimAccepted, RejectReason> {
         if source == local {
             return Err(RejectReason::NotTarget);
@@ -748,14 +806,31 @@ impl LeaseBook {
             }
             self.cooldown_until_ms = None;
         }
-        if let Some(current) = self.inbound {
-            if current.is_expired(now_ms) {
-                self.inbound = None;
-            } else if current.source != source {
-                return Err(RejectReason::LeaseBusy);
-            } else if epoch < current.epoch {
+        let existing = self
+            .inbounds
+            .iter()
+            .position(|lease| lease.source == source);
+        if let Some(index) = existing {
+            if self.inbounds[index].is_expired(now_ms) {
+                self.inbounds.remove(index);
+            }
+        }
+        let existing = self
+            .inbounds
+            .iter()
+            .position(|lease| lease.source == source);
+        if let Some(index) = existing {
+            if epoch < self.inbounds[index].epoch {
                 return Err(RejectReason::StaleEpoch);
             }
+        }
+        if mode == ConflictMode::LocalExclusive
+            && self
+                .inbounds
+                .iter()
+                .any(|lease| lease.source != source && !lease.is_expired(now_ms))
+        {
+            return Err(RejectReason::LeaseBusy);
         }
         let mut cancelled_outbound = None;
         if let Some(outbound) = self.outbound {
@@ -778,7 +853,11 @@ impl LeaseBook {
             epoch,
             expires_at_ms: now_ms.saturating_add(ttl_ms),
         };
-        self.inbound = Some(inbound);
+        if let Some(index) = existing {
+            self.inbounds[index] = inbound;
+        } else {
+            self.inbounds.push(inbound);
+        }
         Ok(ClaimAccepted {
             inbound,
             cancelled_outbound,
@@ -792,15 +871,15 @@ impl LeaseBook {
         now_ms: u64,
         ttl_ms: u64,
     ) -> Option<InboundLease> {
-        let current = self.inbound?;
-        if current.source != source || current.epoch != epoch {
-            return None;
-        }
+        let index = self
+            .inbounds
+            .iter()
+            .position(|lease| lease.source == source && lease.epoch == epoch)?;
         let lease = InboundLease {
             expires_at_ms: now_ms.saturating_add(ttl_ms),
-            ..current
+            ..self.inbounds[index]
         };
-        self.inbound = Some(lease);
+        self.inbounds[index] = lease;
         Some(lease)
     }
 
@@ -810,51 +889,74 @@ impl LeaseBook {
         epoch: u64,
         now_ms: u64,
     ) -> Result<InboundLease, RejectReason> {
-        let Some(lease) = self.inbound else {
+        if self.inbounds.is_empty() {
             return Err(RejectReason::NoLease);
+        }
+        let Some(lease) = self.inbounds.iter().find(|lease| lease.source == source) else {
+            return Err(RejectReason::SourceMismatch);
         };
         if lease.is_expired(now_ms) {
             return Err(RejectReason::LeaseExpired);
         }
-        if lease.source != source {
-            return Err(RejectReason::SourceMismatch);
-        }
         if lease.epoch != epoch {
             return Err(RejectReason::NoLease);
         }
-        Ok(lease)
+        Ok(*lease)
     }
 
+    /// Clear every inbound lease. Returns the first for compatibility with
+    /// single-lease callers; use `clear_inbounds` to notify all sources.
     pub fn clear_inbound(&mut self) -> Option<InboundLease> {
-        self.inbound.take()
+        let mut leases = self.clear_inbounds();
+        if leases.is_empty() {
+            None
+        } else {
+            Some(leases.remove(0))
+        }
+    }
+
+    pub fn clear_inbounds(&mut self) -> Vec<InboundLease> {
+        std::mem::take(&mut self.inbounds)
     }
 
     pub fn clear_inbound_if(&mut self, source: PeerId, epoch: u64) -> Option<InboundLease> {
-        if self
-            .inbound
-            .is_some_and(|lease| lease.source == source && lease.epoch == epoch)
-        {
-            return self.inbound.take();
-        }
-        None
+        let index = self
+            .inbounds
+            .iter()
+            .position(|lease| lease.source == source && lease.epoch == epoch)?;
+        Some(self.inbounds.remove(index))
     }
 
-    /// Local physical input always wins on a target. The source is told why
-    /// through `InputRejected`; the target keeps local focus.
+    /// Local physical input always wins on a target in exclusive mode. The
+    /// source is told why through `InputRejected`; the target keeps local
+    /// focus.
     pub fn revoke_inbound_for_local_input(
         &mut self,
         now_ms: u64,
         cooldown_ms: u64,
     ) -> Option<InboundLease> {
-        let lease = self.inbound.take()?;
-        if cooldown_ms > 0 {
+        let mut leases = self.revoke_inbounds_for_local_input(now_ms, cooldown_ms);
+        if leases.is_empty() {
+            None
+        } else {
+            Some(leases.remove(0))
+        }
+    }
+
+    pub fn revoke_inbounds_for_local_input(
+        &mut self,
+        now_ms: u64,
+        cooldown_ms: u64,
+    ) -> Vec<InboundLease> {
+        let leases = std::mem::take(&mut self.inbounds);
+        if !leases.is_empty() && cooldown_ms > 0 {
             self.cooldown_until_ms = Some(now_ms.saturating_add(cooldown_ms));
         }
-        Some(lease)
+        leases
     }
 
     /// Apply the configured local/remote conflict policy. `BlendConcurrent`
-    /// leaves the inbound lease and cooldown untouched.
+    /// leaves every inbound lease and cooldown untouched.
     pub fn revoke_inbound_for_local_activity(
         &mut self,
         mode: ConflictMode,
@@ -864,10 +966,34 @@ impl LeaseBook {
         now_ms: u64,
         cooldown_ms: u64,
     ) -> Option<InboundLease> {
-        if !local_input_preempts_inbound(mode, key, pointer_preempts, pointer_cancels_handoff) {
-            return None;
+        let mut leases = self.revoke_inbounds_for_local_activity(
+            mode,
+            key,
+            pointer_preempts,
+            pointer_cancels_handoff,
+            now_ms,
+            cooldown_ms,
+        );
+        if leases.is_empty() {
+            None
+        } else {
+            Some(leases.remove(0))
         }
-        self.revoke_inbound_for_local_input(now_ms, cooldown_ms)
+    }
+
+    pub fn revoke_inbounds_for_local_activity(
+        &mut self,
+        mode: ConflictMode,
+        key: bool,
+        pointer_preempts: bool,
+        pointer_cancels_handoff: bool,
+        now_ms: u64,
+        cooldown_ms: u64,
+    ) -> Vec<InboundLease> {
+        if !local_input_preempts_inbound(mode, key, pointer_preempts, pointer_cancels_handoff) {
+            return Vec::new();
+        }
+        self.revoke_inbounds_for_local_input(now_ms, cooldown_ms)
     }
 
     pub fn record_rejection(&mut self, peer: PeerId, epoch: u64, reason: impl Into<String>) {
@@ -1992,6 +2118,82 @@ mod tests {
             .is_some()
         );
         assert_eq!(book.cooldown_until_ms(), Some(180));
+    }
+
+    #[test]
+    fn blend_mode_allows_concurrent_sources_and_isolates_refresh_and_expiry() {
+        let mut book = LeaseBook::with_conflict_mode(ConflictMode::BlendConcurrent);
+        book.accept_claim(B, A, 4, 100, 100).expect("A claim");
+        book.accept_claim(B, C, 5, 100, 100).expect("C claim");
+        assert_eq!(book.inbounds().len(), 2);
+        assert_eq!(
+            book.inbound_allows(A, 4, 110),
+            Ok(book.inbound_for(A).unwrap())
+        );
+        assert_eq!(
+            book.inbound_allows(C, 5, 110),
+            Ok(book.inbound_for(C).unwrap())
+        );
+
+        let refreshed = book.refresh_inbound(A, 4, 150, 200).expect("A refresh");
+        assert_eq!(refreshed.expires_at_ms, 350);
+        assert_eq!(
+            book.inbound_for(C).map(|lease| lease.expires_at_ms),
+            Some(200)
+        );
+        assert!(book.inbound_allows(A, 4, 210).is_ok());
+        assert_eq!(
+            book.inbound_allows(C, 5, 210),
+            Err(RejectReason::LeaseExpired)
+        );
+        let expired = book.take_expired_inbounds(210);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].source, C);
+        assert!(book.inbound_allows(A, 4, 210).is_ok());
+
+        assert_eq!(
+            book.clear_inbound_if(A, 3),
+            None,
+            "stale epoch does not clear another lease"
+        );
+        assert!(book.clear_inbound_if(A, 4).is_some());
+        assert!(book.inbounds().is_empty());
+    }
+
+    #[test]
+    fn exclusive_mode_refuses_a_second_distinct_inbound_source() {
+        let mut book = LeaseBook::new();
+        book.accept_claim(B, A, 4, 100, 100).expect("A claim");
+        assert_eq!(
+            book.accept_claim(B, C, 5, 110, 100),
+            Err(RejectReason::LeaseBusy)
+        );
+        assert_eq!(book.inbounds().len(), 1);
+        assert_eq!(book.inbound().map(|lease| lease.source), Some(A));
+        assert!(book.inbound_for(C).is_none());
+    }
+
+    #[test]
+    fn blend_local_activity_leaves_all_inbound_leases_and_clear_all_works() {
+        let mut book = LeaseBook::with_conflict_mode(ConflictMode::BlendConcurrent);
+        book.accept_claim(B, A, 4, 100, 100).expect("A claim");
+        book.accept_claim(B, C, 5, 100, 100).expect("C claim");
+        assert!(
+            book.revoke_inbounds_for_local_activity(
+                ConflictMode::BlendConcurrent,
+                true,
+                true,
+                true,
+                120,
+                50,
+            )
+            .is_empty()
+        );
+        assert_eq!(book.inbounds().len(), 2);
+        assert_eq!(book.cooldown_until_ms(), None);
+        let cleared = book.clear_inbounds();
+        assert_eq!(cleared.len(), 2);
+        assert!(book.inbounds().is_empty());
     }
 
     #[test]
