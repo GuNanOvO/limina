@@ -7,7 +7,7 @@ use limina_proto::{
     TopologyEdge, TopologyNode,
 };
 
-use crate::edge::edge_overlap;
+use crate::edge::perpendicular_overlap;
 
 const MAX_TOPOLOGY_NODES: usize = 64;
 const MAX_TOPOLOGY_NAME: usize = 128;
@@ -364,14 +364,22 @@ impl Topology {
         Ok(Some(self.announcement()))
     }
 
-    /// Remove a node and contract its incident edges when the two surviving
-    /// neighbours are physically adjacent. Diagonal or unknown geometry leaves
-    /// a hole instead of inventing a detour.
+    /// Remove a node and bridge its surviving neighbours when their
+    /// perpendicular projections overlap. The gap left by the removed node
+    /// is closed by contracting the trailing side, so formerly non-adjacent
+    /// survivors become neighbours. Diagonal or unknown geometry leaves a
+    /// hole instead of inventing a detour.
     pub fn remove_node(&mut self, peer: PeerId) -> Result<Option<TopologyAnnounce>, LayoutError> {
         if !self.contains(peer) {
             return Ok(None);
         }
         let previous = self.announce.clone();
+        let removed_geometry = self
+            .announce
+            .nodes
+            .iter()
+            .find(|node| node.peer == peer)
+            .map(node_output);
         let mut bridges = Vec::new();
         for edge in self.announce.edges.iter().filter(|edge| edge.to == peer) {
             let Some(continuation) = self.announce.edges.iter().find(|candidate| {
@@ -404,6 +412,16 @@ impl Topology {
             .nodes
             .iter()
             .any(|node| node.x != 0 || node.y != 0);
+        // Decide bridges against pre-contraction positions so shifting one
+        // trailing chain cannot change another bridge's projection test.
+        let positions: std::collections::HashMap<PeerId, TopologyNode> = self
+            .announce
+            .nodes
+            .iter()
+            .map(|node| (node.peer, node.clone()))
+            .collect();
+        let mut shifted: std::collections::HashSet<(PeerId, Side)> =
+            std::collections::HashSet::new();
         for (from, from_output, side, to, to_output) in bridges {
             if from == to || !self.contains(from) || !self.contains(to) {
                 continue;
@@ -420,19 +438,8 @@ impl Topology {
             }) {
                 continue;
             }
-            let from_node = self
-                .announce
-                .nodes
-                .iter()
-                .find(|node| node.peer == from)
-                .cloned();
-            let to_node = self
-                .announce
-                .nodes
-                .iter()
-                .find(|node| node.peer == to)
-                .cloned();
-            let (Some(from_node), Some(to_node)) = (from_node, to_node) else {
+            let (Some(from_node), Some(to_node)) = (positions.get(&from), positions.get(&to))
+            else {
                 continue;
             };
             if !geometry_known {
@@ -441,7 +448,8 @@ impl Topology {
                 // geometry, leave a hole instead of inventing a detour.
                 continue;
             }
-            if edge_overlap(&node_output(&from_node), side, &node_output(&to_node)).is_none() {
+            if perpendicular_overlap(&node_output(from_node), side, &node_output(to_node)).is_none()
+            {
                 continue;
             }
             self.announce.edges.push(TopologyEdge {
@@ -458,6 +466,17 @@ impl Topology {
                 from_output: to_output,
                 to_output: from_output,
             });
+            if let Some(removed) = &removed_geometry {
+                self.contract_trailing(
+                    from,
+                    peer,
+                    side,
+                    to,
+                    i32::from(removed.width),
+                    i32::from(removed.height),
+                    &mut shifted,
+                );
+            }
         }
         self.announce
             .edges
@@ -480,6 +499,61 @@ impl Topology {
             self.announce = fallback;
         }
         Ok(Some(self.announcement()))
+    }
+
+    /// Shift `to` and every node reachable from it by same-side edges toward
+    /// `bridge_from` by the removed node's extent, closing the gap. Each
+    /// node moves at most once per side within one removal.
+    #[allow(clippy::too_many_arguments)]
+    fn contract_trailing(
+        &mut self,
+        bridge_from: PeerId,
+        removed: PeerId,
+        side: Side,
+        to: PeerId,
+        removed_width: i32,
+        removed_height: i32,
+        shifted: &mut std::collections::HashSet<(PeerId, Side)>,
+    ) {
+        let (dx, dy) = match side {
+            Side::Right => (-removed_width, 0),
+            Side::Left => (removed_width, 0),
+            Side::Bottom => (0, -removed_height),
+            Side::Top => (0, removed_height),
+        };
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(bridge_from);
+        visited.insert(removed);
+        let mut pending = vec![to];
+        while let Some(current) = pending.pop() {
+            if !visited.insert(current) {
+                continue;
+            }
+            if shifted.insert((current, side)) {
+                if let Some(node) = self
+                    .announce
+                    .nodes
+                    .iter_mut()
+                    .find(|node| node.peer == current)
+                {
+                    node.x += dx;
+                    node.y += dy;
+                }
+            }
+            for edge in self
+                .announce
+                .edges
+                .iter()
+                .filter(|edge| edge.from == current && edge.side == side)
+                .map(|edge| edge.to)
+                .collect::<Vec<_>>()
+            {
+                pending.push(edge);
+            }
+        }
     }
 
     /// Update a member's presence without deleting its home topology node.
@@ -666,27 +740,84 @@ impl Topology {
         }
         let output_ids: std::collections::HashSet<u16> =
             outputs.iter().map(|output| output.id).collect();
-        let mut edges: Vec<LayoutEdge> = self
+        let mut edges: Vec<LayoutEdge> = Vec::new();
+        let local_edges: Vec<TopologyEdge> = self
             .announce
             .edges
             .iter()
-            .filter(|edge| {
-                edge.from == local
-                    && output_ids.contains(&edge.from_output)
-                    && self.presence(edge.to) == Some(NodePresence::Active)
-            })
-            .map(|edge| LayoutEdge {
-                from_output: edge.from_output,
-                side: edge.side,
-                to_peer: edge.to,
-                to_output: edge.to_output,
-            })
+            .filter(|edge| edge.from == local && output_ids.contains(&edge.from_output))
+            .copied()
             .collect();
+        for edge in local_edges {
+            if self.presence(edge.to) == Some(NodePresence::Active) {
+                edges.push(LayoutEdge {
+                    from_output: edge.from_output,
+                    side: edge.side,
+                    to_peer: edge.to,
+                    to_output: edge.to_output,
+                });
+                continue;
+            }
+            let Some((candidate, candidate_output)) = self.failover_target(&edge) else {
+                continue;
+            };
+            let Some(local_output) = outputs.iter().find(|output| output.id == edge.from_output)
+            else {
+                continue;
+            };
+            let Some(candidate_node) = self
+                .announce
+                .nodes
+                .iter()
+                .find(|node| node.peer == candidate)
+            else {
+                continue;
+            };
+            // The gap left by skipped nodes is irrelevant; only the
+            // perpendicular projection decides whether the cursor can
+            // cross straight into the candidate.
+            if perpendicular_overlap(local_output, edge.side, &node_output(candidate_node))
+                .is_some()
+            {
+                edges.push(LayoutEdge {
+                    from_output: edge.from_output,
+                    side: edge.side,
+                    to_peer: candidate,
+                    to_output: candidate_output,
+                });
+            }
+        }
         edges.sort_by_key(|edge| (edge.from_output, edge.side as u8));
         LayoutAnnounce {
             revision: self.announce.revision.max(1),
             outputs: outputs.to_vec(),
             edges,
+        }
+    }
+
+    /// Follow same-side, same-output continuations through non-active
+    /// nodes to the first active node. Returns None on a dead end or cycle.
+    /// The stored topology is never mutated, so a node that becomes active
+    /// again is routed to directly on the next projection.
+    fn failover_target(&self, edge: &TopologyEdge) -> Option<(PeerId, u16)> {
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(edge.from);
+        let mut current = edge.to;
+        let mut incoming_output = edge.to_output;
+        loop {
+            if !visited.insert(current) {
+                return None;
+            }
+            if self.presence(current) == Some(NodePresence::Active) {
+                return Some((current, incoming_output));
+            }
+            let continuation = self.announce.edges.iter().find(|candidate| {
+                candidate.from == current
+                    && candidate.from_output == incoming_output
+                    && candidate.side == edge.side
+            })?;
+            current = continuation.to;
+            incoming_output = continuation.to_output;
         }
     }
 

@@ -434,7 +434,7 @@ mod position_edges_tests {
     }
 
     #[test]
-    fn leaving_node_contracts_adjacent_neighbours_but_not_diagonals() {
+    fn leaving_node_bridges_non_adjacent_neighbours_but_not_diagonals() {
         let a = peer(1);
         let b = peer(2);
         let c = peer(3);
@@ -442,8 +442,8 @@ mod position_edges_tests {
         topology.upsert_node(b, "b").expect("b");
         topology.upsert_node(c, "c").expect("c");
         topology.set_position(a, a, 0, 0).expect("a");
-        topology.set_position(a, b, 900, 0).expect("b");
-        topology.set_position(a, c, 1920, 0).expect("c");
+        topology.set_position(a, b, 1920, 0).expect("b");
+        topology.set_position(a, c, 3840, 0).expect("c");
         topology.set_edge(a, a, Side::Right, b).expect("a-b");
         topology.set_edge(a, b, Side::Right, c).expect("b-c");
         topology.remove_node(b).expect("remove");
@@ -455,19 +455,37 @@ mod position_edges_tests {
                 .collect::<Vec<_>>(),
             vec![(a, Side::Right, c), (c, Side::Left, a)]
         );
+        assert_eq!(
+            topology
+                .nodes()
+                .iter()
+                .find(|node| node.peer == c)
+                .map(|node| (node.x, node.y)),
+            Some((1920, 0)),
+            "trailing neighbour contracts by the removed node's width"
+        );
 
         let mut diagonal = Topology::empty(a, "a");
         diagonal.upsert_node(b, "b").expect("b");
         diagonal.upsert_node(c, "c").expect("c");
         diagonal.set_position(a, a, 0, 0).expect("a");
-        diagonal.set_position(a, b, 900, 0).expect("b");
-        diagonal.set_position(a, c, 1920, 1080).expect("c");
+        diagonal.set_position(a, b, 1920, 0).expect("b");
+        diagonal.set_position(a, c, 3840, 1080).expect("c");
         diagonal.set_edge(a, a, Side::Right, b).expect("a-b");
         diagonal.set_edge(a, b, Side::Right, c).expect("b-c");
         diagonal.remove_node(b).expect("remove");
         assert!(
             diagonal.edges().is_empty(),
             "a diagonal detour must stay a hole"
+        );
+        assert_eq!(
+            diagonal
+                .nodes()
+                .iter()
+                .find(|node| node.peer == c)
+                .map(|node| (node.x, node.y)),
+            Some((3840, 1080)),
+            "a hole leaves trailing geometry in place"
         );
     }
 
@@ -590,5 +608,311 @@ mod position_edges_tests {
             topology.edges().is_empty(),
             "unknown geometry must not become a detour"
         );
+        assert_eq!(topology.nodes().len(), 2);
+        assert!(
+            topology
+                .nodes()
+                .iter()
+                .all(|node| node.x == 0 && node.y == 0),
+            "an unplaced hole must not contract trailing geometry"
+        );
+    }
+}
+
+#[cfg(test)]
+mod failover_tests {
+    use super::*;
+
+    fn peer(value: u8) -> PeerId {
+        PeerId([value; 16])
+    }
+
+    fn local_outputs(x: i32, y: i32) -> Vec<OutputAnnounce> {
+        vec![OutputAnnounce {
+            id: 0,
+            x,
+            y,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        }]
+    }
+
+    fn chain(peers: &[PeerId], positions: &[(i32, i32)], side: Side) -> Topology {
+        assert_eq!(peers.len(), positions.len());
+        let author = peers[0];
+        let mut topology = Topology::empty(author, "n0");
+        for (index, peer) in peers.iter().enumerate().skip(1) {
+            topology
+                .upsert_node(*peer, format!("n{index}"))
+                .expect("add node");
+        }
+        for (peer, (x, y)) in peers.iter().zip(positions) {
+            topology
+                .set_position(author, *peer, *x, *y)
+                .expect("position");
+        }
+        for pair in peers.windows(2) {
+            topology
+                .set_edge(author, pair[0], side, pair[1])
+                .expect("chain edge");
+        }
+        topology
+    }
+
+    fn position(topology: &Topology, peer: PeerId) -> (i32, i32) {
+        topology
+            .nodes()
+            .iter()
+            .find(|node| node.peer == peer)
+            .map(|node| (node.x, node.y))
+            .expect("node present")
+    }
+
+    #[test]
+    fn failover_skips_away_and_unreachable_then_restores_active() {
+        let (a, b, c) = (peer(1), peer(2), peer(3));
+        let mut topology = chain(&[a, b, c], &[(0, 0), (1920, 0), (3840, 0)], Side::Right);
+        let stored_edges = topology.edges().to_vec();
+        let outputs = local_outputs(0, 0);
+        for presence in [NodePresence::Away, NodePresence::Unreachable] {
+            topology
+                .set_presence(b, presence)
+                .expect("presence")
+                .expect("changed");
+            let layout = topology.local_layout_with_outputs(a, &outputs);
+            assert_eq!(
+                layout.edges,
+                vec![LayoutEdge {
+                    from_output: 0,
+                    side: Side::Right,
+                    to_peer: c,
+                    to_output: 0,
+                }],
+                "{presence:?} intermediate must fail over to the next active node"
+            );
+            assert_eq!(
+                topology.edges(),
+                stored_edges.as_slice(),
+                "failover must not mutate stored edges"
+            );
+        }
+        topology
+            .set_presence(b, NodePresence::Active)
+            .expect("presence")
+            .expect("changed");
+        let layout = topology.local_layout_with_outputs(a, &outputs);
+        assert_eq!(
+            layout.edges,
+            vec![LayoutEdge {
+                from_output: 0,
+                side: Side::Right,
+                to_peer: b,
+                to_output: 0,
+            }],
+            "a restored node must be routed to directly again"
+        );
+        assert_eq!(topology.edges(), stored_edges.as_slice());
+    }
+
+    #[test]
+    fn failover_skips_two_consecutive_inactive_nodes() {
+        let (a, b, c, d) = (peer(1), peer(2), peer(3), peer(4));
+        let mut topology = chain(
+            &[a, b, c, d],
+            &[(0, 0), (1920, 0), (3840, 0), (5760, 0)],
+            Side::Right,
+        );
+        topology
+            .set_presence(b, NodePresence::Away)
+            .expect("b away");
+        topology
+            .set_presence(c, NodePresence::Unreachable)
+            .expect("c unreachable");
+        let layout = topology.local_layout_with_outputs(a, &local_outputs(0, 0));
+        assert_eq!(
+            layout.edges,
+            vec![LayoutEdge {
+                from_output: 0,
+                side: Side::Right,
+                to_peer: d,
+                to_output: 0,
+            }]
+        );
+
+        let mut diagonal = chain(
+            &[a, b, c, d],
+            &[(0, 0), (1920, 0), (3840, 0), (5760, 1080)],
+            Side::Right,
+        );
+        diagonal
+            .set_presence(b, NodePresence::Away)
+            .expect("b away");
+        diagonal
+            .set_presence(c, NodePresence::Unreachable)
+            .expect("c unreachable");
+        let layout = diagonal.local_layout_with_outputs(a, &local_outputs(0, 0));
+        assert!(
+            layout.edges.is_empty(),
+            "a candidate with no perpendicular overlap must not be reached"
+        );
+    }
+
+    #[test]
+    fn failover_covers_all_four_directions() {
+        let cases = [
+            (Side::Right, [(0, 0), (1920, 0), (3840, 0)], (0, 0)),
+            (Side::Left, [(3840, 0), (1920, 0), (0, 0)], (3840, 0)),
+            (Side::Bottom, [(0, 0), (0, 1080), (0, 2160)], (0, 0)),
+            (Side::Top, [(0, 2160), (0, 1080), (0, 0)], (0, 2160)),
+        ];
+        for (side, positions, (ox, oy)) in cases {
+            let (a, b, c) = (peer(1), peer(2), peer(3));
+            let mut topology = chain(&[a, b, c], &positions, side);
+            topology.set_presence(b, NodePresence::Away).expect("away");
+            let layout = topology.local_layout_with_outputs(a, &local_outputs(ox, oy));
+            assert_eq!(
+                layout.edges,
+                vec![LayoutEdge {
+                    from_output: 0,
+                    side,
+                    to_peer: c,
+                    to_output: 0,
+                }],
+                "side {side:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cyclic_inactive_chain_terminates_without_an_edge() {
+        let (a, b, c) = (peer(1), peer(2), peer(3));
+        let announce = TopologyAnnounce {
+            revision: 1,
+            author: a,
+            nodes: vec![
+                TopologyNode {
+                    peer: a,
+                    name: "a".into(),
+                    x: 0,
+                    y: 0,
+                    presence: NodePresence::Active,
+                },
+                TopologyNode {
+                    peer: b,
+                    name: "b".into(),
+                    x: 1920,
+                    y: 0,
+                    presence: NodePresence::Away,
+                },
+                TopologyNode {
+                    peer: c,
+                    name: "c".into(),
+                    x: 3840,
+                    y: 0,
+                    presence: NodePresence::Unreachable,
+                },
+            ],
+            edges: vec![
+                TopologyEdge {
+                    from: a,
+                    side: Side::Right,
+                    to: b,
+                    from_output: 0,
+                    to_output: 0,
+                },
+                TopologyEdge {
+                    from: b,
+                    side: Side::Left,
+                    to: a,
+                    from_output: 0,
+                    to_output: 0,
+                },
+                TopologyEdge {
+                    from: b,
+                    side: Side::Right,
+                    to: c,
+                    from_output: 0,
+                    to_output: 0,
+                },
+                TopologyEdge {
+                    from: c,
+                    side: Side::Left,
+                    to: b,
+                    from_output: 0,
+                    to_output: 0,
+                },
+                TopologyEdge {
+                    from: c,
+                    side: Side::Right,
+                    to: a,
+                    from_output: 0,
+                    to_output: 0,
+                },
+                TopologyEdge {
+                    from: a,
+                    side: Side::Left,
+                    to: c,
+                    from_output: 0,
+                    to_output: 0,
+                },
+            ],
+            aligned: false,
+        };
+        let topology = Topology::from_announcement(announce).expect("cyclic graph");
+        let layout = topology.local_layout_with_outputs(a, &local_outputs(0, 0));
+        assert!(layout.edges.is_empty(), "a cycle must emit no edge");
+    }
+
+    #[test]
+    fn removal_bridges_and_contracts_trailing_chain_in_all_directions() {
+        let cases = [
+            (
+                Side::Right,
+                [(0, 0), (1920, 0), (3840, 0), (5760, 0)],
+                (1920, 0),
+                (3840, 0),
+            ),
+            (
+                Side::Left,
+                [(5760, 0), (3840, 0), (1920, 0), (0, 0)],
+                (3840, 0),
+                (1920, 0),
+            ),
+            (
+                Side::Bottom,
+                [(0, 0), (0, 1080), (0, 2160), (0, 3240)],
+                (0, 1080),
+                (0, 2160),
+            ),
+            (
+                Side::Top,
+                [(0, 3240), (0, 2160), (0, 1080), (0, 0)],
+                (0, 2160),
+                (0, 1080),
+            ),
+        ];
+        for (side, positions, expected_c, expected_d) in cases {
+            let (a, b, c, d) = (peer(1), peer(2), peer(3), peer(4));
+            let mut topology = chain(&[a, b, c, d], &positions, side);
+            topology.remove_node(b).expect("remove");
+            let bridged = topology
+                .edges()
+                .iter()
+                .map(|edge| (edge.from, edge.side, edge.to))
+                .collect::<Vec<_>>();
+            assert!(
+                bridged.contains(&(a, side, c)) && bridged.contains(&(c, side.opposite(), a)),
+                "side {side:?} must bridge a-c, got {bridged:?}"
+            );
+            assert!(
+                bridged.contains(&(c, side, d)) && bridged.contains(&(d, side.opposite(), c)),
+                "side {side:?} must keep c-d, got {bridged:?}"
+            );
+            assert_eq!(position(&topology, a), positions[0], "side {side:?}");
+            assert_eq!(position(&topology, c), expected_c, "side {side:?}");
+            assert_eq!(position(&topology, d), expected_d, "side {side:?}");
+        }
     }
 }
