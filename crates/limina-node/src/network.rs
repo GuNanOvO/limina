@@ -135,6 +135,41 @@ impl NetworkState {
         Ok(false)
     }
 
+    /// Remove any known non-closed network. Dormant networks do not touch the
+    /// active topology; the active network clears the materialized topology.
+    pub fn leave_network(&mut self, id: &str) -> Result<bool, Box<dyn std::error::Error>> {
+        let Some(record) = self.store.get(id) else {
+            return Ok(false);
+        };
+        if record.closed {
+            return Ok(false);
+        }
+        if self.store.active() == Some(id) {
+            self.topology = None;
+        }
+        Ok(self.store.remove(id)?)
+    }
+
+    /// Close any known non-closed network with a closed tombstone. Dormant
+    /// closure leaves the active topology intact.
+    pub fn close_network(
+        &mut self,
+        id: &str,
+        epoch: u64,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let Some(record) = self.store.get(id) else {
+            return Ok(false);
+        };
+        if record.closed {
+            return Ok(false);
+        }
+        if self.store.active() == Some(id) {
+            self.topology = None;
+        }
+        self.store.mark_closed(id, epoch)?;
+        Ok(true)
+    }
+
     /// Remove the active network from this node. Other networks stay dormant.
     pub fn leave_active(&mut self) -> Result<Option<String>, Box<dyn std::error::Error>> {
         let Some(id) = self.store.active().map(ToOwned::to_owned) else {

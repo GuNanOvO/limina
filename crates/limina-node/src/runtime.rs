@@ -2545,6 +2545,190 @@ mod runtime_event_tests {
         assert_eq!(runtime.away_network, None);
     }
 
+    fn add_test_peer(runtime: &mut Runtime, network: &str, peer: PeerId, name: &str) {
+        runtime
+            .peer_store
+            .lock()
+            .expect("peer store mutex")
+            .insert_if_absent(
+                PeerRecord::new(peer, name, None)
+                    .expect("peer record")
+                    .with_network(network.to_owned())
+                    .expect("network membership"),
+            )
+            .expect("store peer");
+    }
+
+    #[tokio::test]
+    async fn dormant_network_leave_removes_membership_without_touching_active_state() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let active = create_active_network(runtime, "home");
+        let dormant = join_network(runtime, "office");
+        let active_peer = PeerId([0xe1; 16]);
+        let dormant_peer = PeerId([0xe2; 16]);
+        add_test_peer(runtime, &active, active_peer, "active-peer");
+        add_test_peer(runtime, &dormant, dormant_peer, "dormant-peer");
+        runtime.connected.insert(active_peer);
+        runtime.mesh.set_network(active.clone());
+        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.local_capture = true;
+        runtime.focus = active_peer;
+        runtime.away_network = Some(dormant.clone());
+        runtime
+            .leases
+            .begin_outbound(active_peer, 4, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("outbound");
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime.on_network_leave(dormant.clone(), reply_tx).await;
+        assert!(reply_rx.await.expect("leave reply").ok);
+
+        let state = runtime.network_state.lock().expect("network state mutex");
+        assert_eq!(state.active(), Some(active.as_str()));
+        assert!(state.store().get(&active).is_some());
+        assert!(state.store().get(&dormant).is_none());
+        drop(state);
+        assert_eq!(runtime.network_presence, NetworkPresence::Active);
+        assert_eq!(runtime.session.capture_intent, CaptureIntent::On);
+        assert!(runtime.local_capture);
+        assert_eq!(runtime.focus, active_peer);
+        assert!(runtime.leases.outbound().is_some());
+        assert_eq!(runtime.mesh.network(), active);
+        assert!(runtime.connected.contains(&active_peer));
+        assert_eq!(runtime.away_network, None);
+        let store = runtime.peer_store.lock().expect("peer store mutex");
+        assert!(store.get_in(&active, active_peer).is_some());
+        assert!(store.get_in(&dormant, dormant_peer).is_none());
+    }
+
+    #[tokio::test]
+    async fn dormant_network_close_records_tombstone_without_touching_active_state() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let active = create_active_network(runtime, "home");
+        let dormant = join_network(runtime, "office");
+        let active_peer = PeerId([0xe3; 16]);
+        let dormant_peer = PeerId([0xe4; 16]);
+        add_test_peer(runtime, &active, active_peer, "active-peer");
+        add_test_peer(runtime, &dormant, dormant_peer, "dormant-peer");
+        runtime.connected.insert(active_peer);
+        runtime.mesh.set_network(active.clone());
+        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.local_capture = true;
+        runtime.focus = active_peer;
+        runtime.away_network = Some(dormant.clone());
+        runtime
+            .leases
+            .begin_outbound(active_peer, 5, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("outbound");
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime.on_network_close(dormant.clone(), reply_tx).await;
+        assert!(reply_rx.await.expect("close reply").ok);
+
+        let state = runtime.network_state.lock().expect("network state mutex");
+        assert_eq!(state.active(), Some(active.as_str()));
+        assert!(
+            state
+                .store()
+                .get(&dormant)
+                .is_some_and(|record| record.closed)
+        );
+        assert_eq!(
+            state
+                .store()
+                .get(&dormant)
+                .map(|record| record.membership_epoch),
+            Some(2)
+        );
+        drop(state);
+        assert_eq!(runtime.network_presence, NetworkPresence::Active);
+        assert_eq!(runtime.session.capture_intent, CaptureIntent::On);
+        assert!(runtime.local_capture);
+        assert_eq!(runtime.focus, active_peer);
+        assert!(runtime.leases.outbound().is_some());
+        assert_eq!(runtime.mesh.network(), active);
+        assert!(runtime.connected.contains(&active_peer));
+        assert_eq!(runtime.away_network, None);
+        let store = runtime.peer_store.lock().expect("peer store mutex");
+        assert!(store.get_in(&active, active_peer).is_some());
+        assert!(store.get_in(&dormant, dormant_peer).is_none());
+    }
+
+    #[tokio::test]
+    async fn remote_closure_of_a_dormant_network_requires_member_and_epoch() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let active = create_active_network(runtime, "home");
+        let dormant = join_network(runtime, "office");
+        {
+            let mut state = runtime.network_state.lock().expect("network state mutex");
+            state.activate(&dormant).expect("activate dormant setup");
+            state
+                .raise_membership_epoch(2)
+                .expect("raise dormant epoch");
+            state.activate(&active).expect("restore active setup");
+        }
+        let active_peer = PeerId([0xe5; 16]);
+        let dormant_peer = PeerId([0xe6; 16]);
+        let stranger = PeerId([0xe7; 16]);
+        add_test_peer(runtime, &active, active_peer, "active-peer");
+        add_test_peer(runtime, &dormant, dormant_peer, "dormant-peer");
+        runtime.connected.insert(active_peer);
+        runtime.mesh.set_network(active.clone());
+        runtime.network_presence = NetworkPresence::Active;
+        runtime.away_network = Some(dormant.clone());
+
+        // Non-member and stale closures are ignored. A member closure whose
+        // epoch equals the locally advanced epoch is still valid.
+        runtime
+            .on_remote_network_closed(stranger, dormant.clone(), 3, hex(&stranger.0))
+            .await;
+        runtime
+            .on_remote_network_closed(dormant_peer, dormant.clone(), 1, hex(&dormant_peer.0))
+            .await;
+        assert!(
+            runtime
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .store()
+                .get(&dormant)
+                .is_some_and(|record| !record.closed)
+        );
+
+        runtime
+            .on_remote_network_closed(dormant_peer, dormant.clone(), 2, hex(&dormant_peer.0))
+            .await;
+        let state = runtime.network_state.lock().expect("network state mutex");
+        assert_eq!(state.active(), Some(active.as_str()));
+        assert!(
+            state
+                .store()
+                .get(&dormant)
+                .is_some_and(|record| record.closed)
+        );
+        assert_eq!(
+            state
+                .store()
+                .get(&dormant)
+                .map(|record| record.membership_epoch),
+            Some(3)
+        );
+        drop(state);
+        assert_eq!(runtime.network_presence, NetworkPresence::Active);
+        assert_eq!(runtime.mesh.network(), active);
+        assert!(runtime.connected.contains(&active_peer));
+        assert_eq!(runtime.away_network, None);
+        let store = runtime.peer_store.lock().expect("peer store mutex");
+        assert!(store.get_in(&active, active_peer).is_some());
+        assert!(store.get_in(&dormant, dormant_peer).is_none());
+    }
+
     #[tokio::test]
     async fn reconnect_delivers_local_presence_and_topology_per_peer() {
         let mut node = test_node(None).await;

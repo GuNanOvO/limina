@@ -87,13 +87,48 @@ impl Runtime {
         if !is_member {
             return;
         }
-        let active = self
-            .network_state
-            .lock()
-            .expect("network state mutex")
-            .active()
-            .map(ToOwned::to_owned);
-        if active.as_deref() != Some(network.as_str()) {
+        let (known, active, current_epoch, closed) = {
+            let state = self.network_state.lock().expect("network state mutex");
+            match state.store().get(&network) {
+                Some(record) => (
+                    true,
+                    state.active() == Some(network.as_str()),
+                    record.membership_epoch,
+                    record.closed,
+                ),
+                None => (false, false, 0, false),
+            }
+        };
+        if !known || closed {
+            return;
+        }
+        if !active {
+            if epoch < current_epoch {
+                return;
+            }
+            let tombstone_epoch = epoch.max(current_epoch.saturating_add(1));
+            let closed = self
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .close_network(&network, tombstone_epoch)
+                .unwrap_or(false);
+            if !closed {
+                return;
+            }
+            {
+                let mut store = self.peer_store.lock().expect("peer store mutex");
+                let _ = store.remove_network(&network);
+            }
+            if self.away_network.as_deref() == Some(network.as_str()) {
+                self.away_network = None;
+            }
+            refresh_network_status(
+                &self.shared_status,
+                &self.network_state,
+                &self.peer_store,
+                &self.connected,
+            );
             return;
         }
         self.release_all_leases(RejectReason::Unreachable).await;
@@ -209,20 +244,44 @@ impl Runtime {
         network: String,
         reply: oneshot::Sender<Reply>,
     ) {
-        let active = self
-            .network_state
-            .lock()
-            .expect("network state mutex")
-            .active()
-            .map(ToOwned::to_owned);
-        if active.as_deref() != Some(network.as_str()) {
+        let (known, active) = {
+            let state = self.network_state.lock().expect("network state mutex");
+            let known = state
+                .store()
+                .get(&network)
+                .is_some_and(|record| !record.closed);
+            (known, state.active() == Some(network.as_str()))
+        };
+        if !known {
             let _ = reply.send(
                 Reply::coded(
                     ReplyCode::NetworkNotActive,
-                    "requested network is no longer active",
+                    "requested network is unknown or closed",
                 )
                 .with_param("network", network),
             );
+            return;
+        }
+        if !active {
+            let _ = self
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .leave_network(&network);
+            {
+                let mut store = self.peer_store.lock().expect("peer store mutex");
+                let _ = store.remove_network(&network);
+            }
+            if self.away_network.as_deref() == Some(network.as_str()) {
+                self.away_network = None;
+            }
+            refresh_network_status(
+                &self.shared_status,
+                &self.network_state,
+                &self.peer_store,
+                &self.connected,
+            );
+            let _ = reply.send(Reply::ok(format!("left network {network}"), None));
             return;
         }
         self.release_all_leases(RejectReason::Unreachable).await;
@@ -675,20 +734,58 @@ impl Runtime {
         network: String,
         reply: oneshot::Sender<Reply>,
     ) {
-        let active = self
-            .network_state
-            .lock()
-            .expect("network state mutex")
-            .active()
-            .map(ToOwned::to_owned);
-        if active.as_deref() != Some(network.as_str()) {
+        let (known, active, epoch) = {
+            let state = self.network_state.lock().expect("network state mutex");
+            match state.store().get(&network) {
+                Some(record) => (
+                    !record.closed,
+                    state.active() == Some(network.as_str()),
+                    record.membership_epoch.saturating_add(1),
+                ),
+                None => (false, false, 2),
+            }
+        };
+        if !known {
             let _ = reply.send(
                 Reply::coded(
                     ReplyCode::NetworkNotActive,
-                    "requested network is no longer active",
+                    "requested network is unknown or closed",
                 )
                 .with_param("network", network),
             );
+            return;
+        }
+        if !active {
+            let closed = self
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .close_network(&network, epoch)
+                .unwrap_or(false);
+            if !closed {
+                let _ = reply.send(
+                    Reply::coded(
+                        ReplyCode::NetworkNotActive,
+                        "requested network is unknown or closed",
+                    )
+                    .with_param("network", network),
+                );
+                return;
+            }
+            {
+                let mut store = self.peer_store.lock().expect("peer store mutex");
+                let _ = store.remove_network(&network);
+            }
+            if self.away_network.as_deref() == Some(network.as_str()) {
+                self.away_network = None;
+            }
+            refresh_network_status(
+                &self.shared_status,
+                &self.network_state,
+                &self.peer_store,
+                &self.connected,
+            );
+            let _ = reply.send(Reply::ok(format!("network {network} closed"), None));
             return;
         }
         self.release_all_leases(RejectReason::Unreachable).await;
