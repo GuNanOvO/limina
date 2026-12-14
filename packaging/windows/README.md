@@ -13,7 +13,9 @@ supplied by the release pipeline.
   is missing, has no `FileVersion` resource, or reports a different version
   from the others. The ZIP contains the binaries, the root `README.md`,
   `LICENSE` when the repository has one, and a `scripts/` directory with the
-  packaging scripts and WiX source.
+  service install/uninstall/status scripts and package templates. Developer
+  build scripts and `limina.wxs` stay in the source tree; they cannot resolve
+  the repository root from a flattened ZIP.
 - `build-msi.ps1` requires a numeric `Major.Minor.Build` ProductVersion, WiX
   v4/v5 (`wix.exe`) with the Firewall and Util extensions, and all four staged
   binaries. It validates `app.manifest` (PerMonitorV2) and

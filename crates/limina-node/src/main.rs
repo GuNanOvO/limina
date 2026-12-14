@@ -24,7 +24,7 @@ mod windows_service;
 use clap::Parser;
 
 #[cfg(windows)]
-fn init_tracing() {
+pub(crate) fn init_tracing() {
     if let Some(path) = std::env::var_os("LIMINA_LOG_FILE") {
         match std::fs::OpenOptions::new()
             .create(true)
@@ -67,11 +67,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// Building an unused runtime before `--service` dispatch was wasted work.
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    init_tracing();
     let args = cli::Args::parse();
     if args.service {
         return windows_service::run(args).map_err(Into::into);
     }
+    init_tracing();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

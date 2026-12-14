@@ -66,6 +66,18 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// A session helper may only bind the pipe name belonging to its own
+/// session. Without this check another logged-on user could run the genuine
+/// helper in session B against session A's pipe name, receive A's remote
+/// input, and deny A's real helper the first pipe instance.
+fn pipe_matches_session(path: &std::path::Path, session: u32) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.rsplit_once('-'))
+        .and_then(|(_, suffix)| suffix.parse::<u32>().ok())
+        == Some(session)
+}
+
 async fn accept_clients(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let own_session = limina_ipc::current_session_id();
     if let (Some(expected), Some(own)) = (args.session, own_session) {
@@ -76,11 +88,29 @@ async fn accept_clients(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if own_session == Some(0) {
         return Err("the interactive helper must not run in Session 0".into());
     }
+    if let Some(session) = args.session {
+        if !pipe_matches_session(&args.pipe, session) {
+            return Err(format!(
+                "helper pipe {} does not belong to session {session}",
+                args.pipe.display()
+            )
+            .into());
+        }
+    }
     let mut listener = bind_current_user(&args.pipe).await?;
     tracing::info!(pipe = %args.pipe.display(), "Windows session helper listening");
     let client_slot = Arc::new(ClientSlot::new());
     loop {
-        let mut connection = listener.accept().await?;
+        let mut connection = match listener.accept().await {
+            Ok(connection) => connection,
+            Err(err) => {
+                // A connect-then-abort can surface as an accept error; never
+                // tear down a healthy capture for one bad pipe instance.
+                tracing::warn!(%err, "helper accept failed; continuing");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
         if !authorized_client(
             connection.peer_identity(),
             args.require_exe.as_deref(),
@@ -495,8 +525,31 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LOCAL_POINTER_ACTIVITY_INTERVAL, local_pointer_activity_due};
+    use super::{
+        LOCAL_POINTER_ACTIVITY_INTERVAL, local_pointer_activity_due, pipe_matches_session,
+    };
+    use std::path::Path;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn helper_pipe_must_end_with_its_session() {
+        assert!(pipe_matches_session(
+            Path::new(r"\\.\pipe\limina-helper-1"),
+            1
+        ));
+        assert!(pipe_matches_session(
+            Path::new(r"\\.\pipe\limina-dev-12"),
+            12
+        ));
+        assert!(!pipe_matches_session(
+            Path::new(r"\\.\pipe\limina-helper-2"),
+            1
+        ));
+        assert!(!pipe_matches_session(
+            Path::new(r"\\.\pipe\limina-helper"),
+            1
+        ));
+    }
 
     #[test]
     fn first_pointer_activity_is_always_reported() {

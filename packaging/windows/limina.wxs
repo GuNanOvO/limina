@@ -52,15 +52,15 @@
     <Feature Id="Autostart"
              Title="Start Limina when the installing user signs in"
              Description="Adds an HKCU Run entry for limina-agent.exe --minimized."
-             Level="0">
+             Level="2">
       <ComponentRef Id="AgentAutostart" />
     </Feature>
 
-    <!-- Runs as the original interactive user, not as the elevated installer. -->
+    <!-- Interactive installs launch the tray after files are in place. -->
     <CustomAction Id="LaunchAgent" FileRef="AgentExe" Impersonate="yes" Return="asyncNoWait" />
     <InstallExecuteSequence>
       <Custom Action="LaunchAgent" After="InstallFinalize">
-        <![CDATA[NOT Installed AND NOT REMOVE]]>
+        <![CDATA[NOT Installed AND NOT REMOVE AND UILevel >= 4]]>
       </Custom>
     </InstallExecuteSequence>
   </Package>
@@ -87,13 +87,14 @@
                       Type="ownProcess"
                       Start="auto"
                       ErrorControl="normal"
-                      Arguments="--service --discovery --config-dir &quot;[CommonAppDataFolder]Limina\config&quot; --runtime-dir &quot;[CommonAppDataFolder]Limina\runtime&quot; $(var.ServiceExtraArguments)" />
-      <util:ServiceConfig ServiceName="LiminaNode"
-                          FirstFailureActionType="restart"
-                          SecondFailureActionType="restart"
-                          ThirdFailureActionType="none"
-                          RestartServiceDelayInSeconds="5"
-                          ResetPeriodInDays="1" />
+                      Arguments="--service --discovery --config-dir &quot;[CommonAppDataFolder]Limina\config&quot; --runtime-dir &quot;[CommonAppDataFolder]Limina\runtime&quot; $(var.ServiceExtraArguments)">
+        <util:ServiceConfig ServiceName="LiminaNode"
+                            FirstFailureActionType="restart"
+                            SecondFailureActionType="restart"
+                            ThirdFailureActionType="none"
+                            RestartServiceDelayInSeconds="5"
+                            ResetPeriodInDays="1" />
+      </ServiceInstall>
       <ServiceControl Id="LiminaNodeControl"
                       Name="LiminaNode"
                       Start="install"

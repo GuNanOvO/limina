@@ -627,6 +627,11 @@ pub async fn start(
                 let (tcp, peer_addr) = match listener.accept().await {
                     Ok((tcp, peer)) => {
                         let _ = tcp.set_nodelay(true);
+                        #[cfg(target_os = "windows")]
+                        {
+                            use std::os::windows::io::AsRawSocket;
+                            winsock::reset_on_close(tcp.as_raw_socket());
+                        }
                         (tcp, peer)
                     }
                     Err(err) => {
@@ -908,7 +913,8 @@ mod winsock {
 
     use tokio::net::{TcpListener, UdpSocket};
     use windows_sys::Win32::Networking::WinSock::{
-        SIO_UDP_CONNRESET, SO_EXCLUSIVEADDRUSE, SOCKET_ERROR, SOL_SOCKET, WSAIoctl, setsockopt,
+        LINGER, SIO_UDP_CONNRESET, SO_EXCLUSIVEADDRUSE, SO_LINGER, SOCKET_ERROR, SOL_SOCKET,
+        WSAIoctl, setsockopt,
     };
 
     pub(super) fn bind_tcp_listener(address: SocketAddr) -> io::Result<TcpListener> {
@@ -935,6 +941,28 @@ mod winsock {
         } else {
             socket2::Domain::IPV6
         }
+    }
+
+    /// Abortive close for accepted sockets. A listener bound with
+    /// `SO_EXCLUSIVEADDRUSE` cannot be rebound while an accepted connection
+    /// remains in `TIME_WAIT`; a zero linger makes the session teardown send
+    /// RST and releases the port for the restarted service.
+    pub(super) fn reset_on_close(socket: std::os::windows::io::RawSocket) {
+        let linger = LINGER {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: the socket belongs to the live accepted connection and the
+        // linger structure is copied synchronously.
+        let _ = unsafe {
+            setsockopt(
+                socket as usize,
+                SOL_SOCKET,
+                SO_LINGER,
+                (&linger as *const LINGER).cast(),
+                size_of::<LINGER>() as i32,
+            )
+        };
     }
 
     fn set_exclusive_address_use(socket: &socket2::Socket) -> io::Result<()> {

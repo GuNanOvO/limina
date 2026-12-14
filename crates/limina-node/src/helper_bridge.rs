@@ -124,10 +124,15 @@ pub(crate) async fn helper_loop(
 ) {
     let mut capture_requested = false;
     loop {
+        #[cfg(windows)]
+        let active_session = limina_ipc::active_session_id();
+        #[cfg(not(windows))]
+        let active_session = None;
         let active_path = helper_path(&path, pipe_prefix.as_deref());
         let helper = match HelperClient::connect_with_expected(
             &active_path,
             expected_exe.as_deref(),
+            active_session,
         )
         .await
         {
@@ -145,7 +150,10 @@ pub(crate) async fn helper_loop(
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
-            Err(StartFailure::Fatal) => return,
+            Err(StartFailure::Fatal) => {
+                let _ = node_events.send(Event::HelperDisconnected).await;
+                return;
+            }
         }
         // The helper reports its first capture block/ready generation
         // immediately after connecting. Drop the previous connection's

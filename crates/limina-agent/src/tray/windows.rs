@@ -21,11 +21,11 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, LoadIconW, MF_SEPARATOR,
-    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CANCELMODE,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-    WNDCLASSW, WS_EX_TOOLWINDOW,
+    DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE,
+    LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 
 use crate::i18n::{Key, t};
@@ -236,8 +236,18 @@ fn setup(model: Arc<Mutex<Model>>, actions: UnboundedSender<Action>) -> Result<H
     // A stripped or resource-less build falls back to the shared system icon
     // so the tray still works instead of failing.
     // SAFETY: the module handle is live and a small integer resource id is
-    // the documented MAKEINTRESOURCE encoding.
-    let mut icon = unsafe { LoadIconW(module, TRAY_ICON_RESOURCE as *const u16) };
+    // the documented MAKEINTRESOURCE encoding. LoadImage handles the ICO's
+    // PNG-compressed 256px entry and chooses the default tray size.
+    let mut icon = unsafe {
+        LoadImageW(
+            module,
+            TRAY_ICON_RESOURCE as *const u16,
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE,
+        )
+    };
     if icon.is_null() {
         // SAFETY: a null instance requests the shared system application icon.
         icon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };

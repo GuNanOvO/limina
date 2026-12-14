@@ -138,14 +138,42 @@ fn run_service(
         args.helper_pipe_prefix = Some(HELPER_PIPE_PREFIX.to_owned());
     }
 
+    // Secure the data root before the log file or identity is created. A
+    // pre-created, attacker-owned `%ProgramData%\Limina` must fail closed
+    // instead of letting the service load an attacker-supplied key.
+    for root in [args.config_dir.as_deref(), args.runtime_dir.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(Path::parent)
+    {
+        if let Err(err) = limina_config::secure_directory(root) {
+            eprintln!(
+                "cannot secure Limina data directory {}: {err}",
+                root.display()
+            );
+            return finish(&status_handle, ServiceExitCode::Win32(3));
+        }
+    }
+    crate::init_tracing();
+
     let helper_stop = Arc::clone(&stop);
     let helper_reconcile = Arc::clone(&reconcile);
     let helper_exe = args.helper_exe.clone();
+    let helper_pipe_prefix = args
+        .helper_pipe_prefix
+        .clone()
+        .unwrap_or_else(|| HELPER_PIPE_PREFIX.to_owned());
     let require_signature = args.require_signature;
     let supervisor = std::thread::Builder::new()
         .name("limina-session-helpers".to_owned())
         .spawn(move || {
-            supervise_helpers(helper_stop, helper_reconcile, helper_exe, require_signature)
+            supervise_helpers(
+                helper_stop,
+                helper_reconcile,
+                helper_exe,
+                helper_pipe_prefix,
+                require_signature,
+            )
         })
         .map_err(windows_service::Error::Winapi)?;
 
@@ -237,6 +265,7 @@ fn supervise_helpers(
     stop: Arc<AtomicBool>,
     reconcile: Arc<AtomicBool>,
     helper_exe: Option<PathBuf>,
+    helper_pipe_prefix: String,
     require_signature: bool,
 ) {
     let node_exe = std::env::current_exe().ok();
@@ -259,7 +288,7 @@ fn supervise_helpers(
             return;
         }
     };
-    let pipe_prefix = HELPER_PIPE_PREFIX;
+    let pipe_prefix = helper_pipe_prefix.as_str();
     let mut helpers: BTreeMap<u32, SessionHelper> = BTreeMap::new();
     loop {
         if stop.load(Ordering::Acquire) {
@@ -290,6 +319,9 @@ fn supervise_helpers(
                             exited,
                             "restarting per-session Windows helper"
                         );
+                        if !exited {
+                            continue;
+                        }
                     }
                     start_helper(
                         &job,

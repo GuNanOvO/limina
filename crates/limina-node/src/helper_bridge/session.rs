@@ -138,8 +138,11 @@ impl HelperSession {
                     tracing::info!("helper reconnect is prewarming capture");
                 }
                 GrabOutcome::Failed(err) => {
-                    tracing::warn!(%err, "helper reconnect grab failed");
-                    return Err(StartFailure::Fatal);
+                    // A lost or slow grab reply means this connection is no
+                    // longer trustworthy, not that the helper can never be
+                    // used. Reconnect instead of killing the bridge forever.
+                    tracing::warn!(%err, "helper reconnect grab failed; retrying");
+                    return Err(StartFailure::Retry);
                 }
             }
         } else if let Err(err) = self.client.release().await {

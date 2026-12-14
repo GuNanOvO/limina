@@ -58,6 +58,18 @@ foreach ($name in @("limina-node.exe", "limina-helper.exe", "limina-agent.exe", 
 if (@($binaryVersions | Sort-Object -Unique).Count -ne 1) {
     throw "staged binaries report inconsistent FileVersion: $($binaryVersions -join ', ')"
 }
+$fileVersion = [string]$binaryVersions[0]
+if (-not ($fileVersion -eq $Version -or $fileVersion.StartsWith("$Version."))) {
+    throw "MSI version $Version does not match staged binary FileVersion $fileVersion"
+}
+if ($Sign) {
+    foreach ($name in @("limina-node.exe", "limina-helper.exe", "limina-agent.exe", "limina.exe")) {
+        $path = Join-Path $StageDir $name
+        if ((Get-AuthenticodeSignature -FilePath $path).Status -ne "Valid") {
+            throw "-Sign would enable --require-signature but $name is not Authenticode-signed"
+        }
+    }
+}
 if (-not (Test-Path $IconPath -PathType Leaf)) {
     throw "installer icon not found: $IconPath"
 }

@@ -11,7 +11,7 @@ use std::io;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crossbeam_queue::ArrayQueue;
 use limina_proto::InputEvent as WireEvent;
@@ -63,6 +63,10 @@ pub enum WindowsMonitorEvent {
     Pointer,
 }
 
+/// Covers every Linux `KEY_*` code used by the wire protocol.
+const PRESSED_WORDS: usize = 16;
+const PRESSED_BITS: u16 = (PRESSED_WORDS * 64) as u16;
+
 pub(super) struct Shared {
     pub(super) queue: ArrayQueue<WireEvent>,
     pub(super) local: ArrayQueue<WindowsMonitorEvent>,
@@ -71,6 +75,11 @@ pub(super) struct Shared {
     pub(super) thread_id: AtomicU32,
     pub(super) hwnd: AtomicIsize,
     pub(super) display_changed: AtomicBool,
+    /// Physical keys currently held. Windows reports auto-repeat as another
+    /// key-down; the wire protocol uses `value = 2` for repeats so Linux
+    /// targets repeat the key and the emergency gesture does not mistake a
+    /// held key for a double tap.
+    pub(super) pressed: [AtomicU64; PRESSED_WORDS],
 }
 
 impl Shared {
@@ -83,7 +92,24 @@ impl Shared {
             thread_id: AtomicU32::new(0),
             hwnd: AtomicIsize::new(0),
             display_changed: AtomicBool::new(false),
+            pressed: std::array::from_fn(|_| AtomicU64::new(0)),
         }
+    }
+}
+
+/// Record a physical key transition and report whether a key-down is an
+/// auto-repeat. Key codes outside the table are treated as first presses.
+fn note_pressed(pressed: &[AtomicU64; PRESSED_WORDS], code: u16, down: bool) -> bool {
+    if code >= PRESSED_BITS {
+        return false;
+    }
+    let index = usize::from(code / 64);
+    let bit = 1u64 << (code % 64);
+    if down {
+        pressed[index].fetch_or(bit, Ordering::Relaxed) & bit != 0
+    } else {
+        pressed[index].fetch_and(!bit, Ordering::Relaxed);
+        false
     }
 }
 
@@ -147,7 +173,14 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             let up = matches!(message, WM_KEYUP | WM_SYSKEYUP);
             if down || up {
                 let extended = info.flags & LLKHF_EXTENDED != 0;
-                let event = key_event(info.scanCode as u8, extended, info.vkCode as u16, down);
+                let mut event = key_event(info.scanCode as u8, extended, info.vkCode as u16, down);
+                if !injected {
+                    if let Some(event) = event.as_mut() {
+                        if note_pressed(&shared.pressed, event.code, down) && down {
+                            event.value = 2;
+                        }
+                    }
+                }
                 let paused = shared.paused.load(Ordering::Relaxed);
                 match (key_destination(injected, paused, event.is_some()), event) {
                     (KeyDestination::LocalOnly, Some(event)) => {
@@ -593,7 +626,11 @@ impl InputBackend for Backend {
 
 #[cfg(test)]
 mod tests {
-    use super::{INJECT_TAG, KeyDestination, key_destination, raw_input_is_physical};
+    use super::{
+        INJECT_TAG, KeyDestination, PRESSED_WORDS, key_destination, note_pressed,
+        raw_input_is_physical,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn physical_handle() -> windows_sys::Win32::Foundation::HANDLE {
         1usize as windows_sys::Win32::Foundation::HANDLE
@@ -606,6 +643,16 @@ mod tests {
         assert!(!raw_input_is_physical(handle, INJECT_TAG));
         assert!(raw_input_is_physical(handle, 0));
         assert!(raw_input_is_physical(handle, 0x1234));
+    }
+
+    #[test]
+    fn held_key_down_is_reported_as_auto_repeat() {
+        let pressed: [AtomicU64; PRESSED_WORDS] = std::array::from_fn(|_| AtomicU64::new(0));
+        assert!(!note_pressed(&pressed, 30, true), "first press is value 1");
+        assert!(note_pressed(&pressed, 30, true), "repeat is value 2");
+        assert!(!note_pressed(&pressed, 30, false), "release clears the bit");
+        assert!(!note_pressed(&pressed, 30, true), "next press is value 1");
+        assert_eq!(pressed[0].load(Ordering::Relaxed), 1 << 30);
     }
 
     #[test]

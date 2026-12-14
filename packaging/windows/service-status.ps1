@@ -42,15 +42,16 @@ if (-not $service) {
 $control = @(Get-LiminaPipeName 'limina-control')
 $userControl = @(Get-LiminaPipeName 'limina-control-user')
 $helpers = @(Get-LiminaPipeName 'limina-helper-*')
-# Directory enumeration of \\.\pipe can fail on locked-down hosts even when
-# the pipe is usable. Probe the two stable control names directly in that case.
-if ($control.Count -eq 0) { $control = @('\\.\pipe\limina-control') }
-if ($userControl.Count -eq 0) { $userControl = @('\\.\pipe\limina-control-user') }
 Write-Output "control pipe:      $(if ($control.Count) { $control -join ', ' } else { 'absent' })"
 Write-Output "user control pipe: $(if ($userControl.Count) { $userControl -join ', ' } else { 'absent' })"
 Write-Output "helper pipes:      $(if ($helpers.Count) { $helpers -join ', ' } else { 'absent' })"
 
-foreach ($name in $control) {
+# Directory enumeration of \\.\pipe can fail on locked-down hosts even when
+# the pipe is usable. Probe the two stable control names directly as a
+# fallback, without pretending the enumeration found them.
+$probe = @($control)
+if ($probe.Count -eq 0) { $probe = @('\\.\pipe\limina-control') }
+foreach ($name in $probe) {
     $pipeName = [System.IO.Path]::GetFileName($name)
     $reachable = Test-ControlPipe $pipeName
     Write-Output "control connect:   $pipeName -> $(if ($reachable) { 'ok' } else { 'failed' })"
@@ -63,8 +64,10 @@ if ($processes.Count -eq 0) {
     Write-Output "helper processes:  $($processes.Count)"
     foreach ($process in $processes) {
         $path = ""
+        $started = ""
         try { $path = $process.Path } catch { $path = "<hidden>" }
+        try { $started = $process.StartTime } catch { $started = "<hidden>" }
         Write-Output ("  pid={0} session={1} started={2} path={3}" -f `
-            $process.Id, $process.SessionId, $process.StartTime, $path)
+            $process.Id, $process.SessionId, $started, $path)
     }
 }

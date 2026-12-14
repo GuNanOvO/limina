@@ -30,7 +30,12 @@ pub(crate) mod control {
 
     async fn connect_portable() -> io::Result<ControlClient> {
         let node = node_exe_beside(&std::env::current_exe()?)?;
-        limina_ipc::connect_user(Path::new(limina_ipc::WINDOWS_USER_PIPE_PATH), &node).await
+        limina_ipc::connect_user(
+            Path::new(limina_ipc::WINDOWS_USER_PIPE_PATH),
+            &node,
+            limina_ipc::current_session_id(),
+        )
+        .await
     }
 
     fn node_exe_beside(agent_exe: &Path) -> io::Result<PathBuf> {
@@ -115,54 +120,126 @@ pub(crate) mod paths {
 }
 
 pub(crate) mod autostart {
-    use std::env;
     use std::io;
-    use std::path::{Path, PathBuf};
 
-    #[cfg_attr(
-        all(windows, not(test)),
-        expect(dead_code, reason = "only tests resolve the Windows autostart path")
-    )]
-    pub(crate) fn path() -> Option<PathBuf> {
-        env::var_os("APPDATA").map(|base| path_from(Path::new(&base)))
-    }
+    #[cfg(windows)]
+    use std::path::Path;
+    #[cfg(windows)]
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    #[cfg(windows)]
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
+        RegOpenKeyExW, RegSetValueExW,
+    };
 
-    pub(crate) fn set(_enabled: bool) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            crate::i18n::t(crate::i18n::Key::CapabilitiesUnsupported),
-        ))
-    }
+    #[cfg(windows)]
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    #[cfg(windows)]
+    const VALUE_NAME: &str = "Limina";
 
-    #[cfg_attr(
-        all(windows, not(test)),
-        expect(dead_code, reason = "only tests resolve the Windows autostart path")
-    )]
-    fn path_from(base: &Path) -> PathBuf {
-        base.join("Microsoft/Windows/Start Menu/Programs/Startup/limina-agent.lnk")
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::{path, path_from, set};
-        use std::io::ErrorKind;
-        use std::path::PathBuf;
-
-        #[test]
-        fn autostart_path_is_below_the_startup_directory() {
-            let base = PathBuf::from("appdata");
-            assert_eq!(
-                path_from(&base),
-                base.join("Microsoft/Windows/Start Menu/Programs/Startup/limina-agent.lnk")
-            );
-            let _ = path();
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn set(enabled: bool) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            if enabled {
+                let exe = std::env::current_exe()?;
+                set_run_value(&run_value(&exe))
+            } else {
+                delete_run_value()
+            }
         }
+        #[cfg(not(windows))]
+        {
+            let _ = enabled;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                crate::i18n::t(crate::i18n::Key::CapabilitiesUnsupported),
+            ))
+        }
+    }
+
+    #[cfg(windows)]
+    fn run_value(exe: &Path) -> String {
+        format!("\"{}\" --minimized", exe.display())
+    }
+
+    #[cfg(windows)]
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    #[cfg(windows)]
+    fn open_run_key() -> io::Result<HKEY> {
+        let key_name = wide(RUN_KEY);
+        let mut key: HKEY = std::ptr::null_mut();
+        // SAFETY: the key name is NUL-terminated and `key` is writable.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                key_name.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut key,
+            )
+        };
+        if status == 0 {
+            Ok(key)
+        } else {
+            Err(io::Error::from_raw_os_error(status as i32))
+        }
+    }
+
+    #[cfg(windows)]
+    fn set_run_value(value: &str) -> io::Result<()> {
+        let key = open_run_key()?;
+        let name = wide(VALUE_NAME);
+        let data: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `key` is open for KEY_SET_VALUE, `name` is NUL-terminated,
+        // and `data` is a live UTF-16 string with its byte length supplied.
+        let status = unsafe {
+            RegSetValueExW(
+                key,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                data.as_ptr().cast(),
+                (data.len() * std::mem::size_of::<u16>()) as u32,
+            )
+        };
+        // SAFETY: `key` came from RegOpenKeyExW and is closed exactly once.
+        unsafe { RegCloseKey(key) };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(status as i32))
+        }
+    }
+
+    #[cfg(windows)]
+    fn delete_run_value() -> io::Result<()> {
+        let key = open_run_key()?;
+        let name = wide(VALUE_NAME);
+        // SAFETY: `key` is open for KEY_SET_VALUE and `name` is terminated.
+        let status = unsafe { RegDeleteValueW(key, name.as_ptr()) };
+        // SAFETY: `key` came from RegOpenKeyExW and is closed exactly once.
+        unsafe { RegCloseKey(key) };
+        if status == 0 || status == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(status as i32))
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    mod tests {
+        use super::run_value;
+        use std::path::Path;
 
         #[test]
-        fn autostart_is_unsupported() {
+        fn autostart_invokes_the_agent_minimized() {
             assert_eq!(
-                set(true).expect_err("autostart is unsupported").kind(),
-                ErrorKind::Unsupported
+                run_value(Path::new(r"C:\Program Files\Limina\limina-agent.exe")),
+                r#""C:\Program Files\Limina\limina-agent.exe" --minimized"#
             );
         }
     }

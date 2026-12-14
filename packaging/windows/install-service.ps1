@@ -42,9 +42,40 @@ function Wait-ServiceState([string]$Name, [string]$Desired, [int]$Seconds) {
 function Protect-LiminaDirectory([string]$Path) {
     New-Item -ItemType Directory -Force -Path $Path | Out-Null
     $icacls = Join-Path $env:SystemRoot "System32\icacls.exe"
-    & $icacls $Path /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" | Out-Null
+    # Take ownership first: a standard user can pre-create the ProgramData
+    # tree and retain access through ownership even after /inheritance:r.
+    & $icacls $Path /setowner "*S-1-5-18" | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        throw "could not protect $Path with an explicit SYSTEM/Administrators ACL"
+        throw "could not take ownership of $Path"
+    }
+    $system = [System.Security.Principal.SecurityIdentifier]::new("S-1-5-18")
+    $admins = [System.Security.Principal.SecurityIdentifier]::new("S-1-5-32-544")
+    $inherit = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit,ObjectInherit"
+    $propagate = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in @($system, $admins)) {
+        $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+            $sid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $propagate, $allow)
+        $acl.AddAccessRule($rule)
+    }
+    Set-Acl -Path $Path -AclObject $acl
+    # Existing pre-created files must be re-owned and reset too; adding a
+    # directory ACE alone would leave their old DACLs in place.
+    foreach ($file in @(Get-ChildItem -LiteralPath $Path -Force -File -ErrorAction SilentlyContinue)) {
+        & $icacls $file.FullName /setowner "*S-1-5-18" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "could not take ownership of $($file.FullName)" }
+        $fileAcl = New-Object System.Security.AccessControl.FileSecurity
+        $fileAcl.SetAccessRuleProtection($true, $false)
+        foreach ($sid in @($system, $admins)) {
+            $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+                $sid, [System.Security.AccessControl.FileSystemRights]::FullControl,
+                [System.Security.AccessControl.InheritanceFlags]::None,
+                [System.Security.AccessControl.PropagationFlags]::None, $allow)
+            $fileAcl.AddAccessRule($rule)
+        }
+        Set-Acl -Path $file.FullName -AclObject $fileAcl
     }
 }
 

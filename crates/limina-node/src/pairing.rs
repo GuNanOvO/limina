@@ -256,6 +256,11 @@ impl PairingService {
             let accepted = tokio::time::timeout(code_ttl, listener.accept()).await;
             let result: Result<(PeerId, String), String> = match accepted {
                 Ok(Ok((mut stream, peer))) => {
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::io::AsRawSocket;
+                        winsock::reset_on_close(stream.as_raw_socket());
+                    }
                     if let Ok(mut status) = status.lock() {
                         if let Some(info) = status.pairing.as_mut() {
                             info.source = Some(peer.ip().to_string());
@@ -607,8 +612,28 @@ mod winsock {
 
     use tokio::net::TcpListener;
     use windows_sys::Win32::Networking::WinSock::{
-        SO_EXCLUSIVEADDRUSE, SOCKET_ERROR, SOL_SOCKET, setsockopt,
+        LINGER, SO_EXCLUSIVEADDRUSE, SO_LINGER, SOCKET_ERROR, SOL_SOCKET, setsockopt,
     };
+
+    /// See `limina_mesh::session`: a zero linger avoids leaving an accepted
+    /// connection in `TIME_WAIT` while the exclusive pairing port is rebound.
+    pub(super) fn reset_on_close(socket: std::os::windows::io::RawSocket) {
+        let linger = LINGER {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: the socket belongs to the live accepted connection and the
+        // linger structure is copied synchronously.
+        let _ = unsafe {
+            setsockopt(
+                socket as usize,
+                SOL_SOCKET,
+                SO_LINGER,
+                (&linger as *const LINGER).cast(),
+                size_of::<LINGER>() as i32,
+            )
+        };
+    }
 
     pub(super) fn bind_tcp_listener(address: SocketAddr) -> io::Result<TcpListener> {
         let domain = if address.is_ipv4() {

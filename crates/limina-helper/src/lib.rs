@@ -159,12 +159,13 @@ pub struct HelperClient {
 
 impl HelperClient {
     pub async fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
-        Self::connect_with_expected(path, None).await
+        Self::connect_with_expected(path, None, None).await
     }
 
     pub async fn connect_with_expected(
         path: impl AsRef<Path>,
         _expected_exe: Option<&Path>,
+        expected_session: Option<u32>,
     ) -> io::Result<Self> {
         #[cfg(unix)]
         let (mut read, write) = connect(path.as_ref()).await?.into_split();
@@ -178,12 +179,14 @@ impl HelperClient {
                         .and_then(|exe| exe.parent().map(|dir| dir.join("limina-helper.exe")))
                 })
                 .ok_or_else(|| io::Error::other("cannot resolve helper executable"))?;
-            limina_ipc::connect_user(path.as_ref(), &exe)
+            limina_ipc::connect_user(path.as_ref(), &exe, expected_session)
                 .await?
                 .into_split()
         };
         #[cfg(not(any(unix, windows)))]
         let (mut read, write) = return Err(io::Error::other("unsupported platform"));
+        #[cfg(not(windows))]
+        let _ = expected_session;
         let (reply_tx, replies) = mpsc::channel(64);
         let (event_tx, events) = mpsc::channel(1024);
         let (control_tx, control) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
@@ -214,34 +217,58 @@ impl HelperClient {
                             }
                         }
                         // Control events share one bounded channel so their
-                        // wire order survives; a full queue drops the frame
-                        // rather than stalling replies or input.
+                        // wire order survives. Pointer activity is droppable;
+                        // keys, edges, and capture state are not, so those
+                        // apply backpressure to the pipe instead.
                         Ok(WireMessage::LocalActivity { key }) => {
-                            // Pointer activity is the only droppable control
-                            // frame: keep the reserve free for edges, capture
-                            // state, and keys.
-                            if key || control_tx.capacity() > CONTROL_LOCAL_ACTIVITY_RESERVE {
+                            if key {
+                                if control_tx
+                                    .send(HelperEvent::LocalActivity { key })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            } else if control_tx.capacity() > CONTROL_LOCAL_ACTIVITY_RESERVE {
                                 let _ = control_tx.try_send(HelperEvent::LocalActivity { key });
                             }
                         }
                         Ok(WireMessage::LocalKey { event }) => {
-                            let _ = control_tx.try_send(HelperEvent::LocalKey { event });
+                            if control_tx
+                                .send(HelperEvent::LocalKey { event })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                         Ok(WireMessage::MonitorLost) => {
-                            let _ = control_tx.try_send(HelperEvent::MonitorLost);
+                            if control_tx.send(HelperEvent::MonitorLost).await.is_err() {
+                                break;
+                            }
                         }
                         Ok(WireMessage::MonitorReady) => {
-                            let _ = control_tx.try_send(HelperEvent::MonitorReady);
+                            if control_tx.send(HelperEvent::MonitorReady).await.is_err() {
+                                break;
+                            }
                         }
                         Ok(WireMessage::Captured { ok, message }) => {
-                            let _ =
-                                control_tx.try_send(HelperEvent::CaptureUpdate(CaptureUpdate {
-                                    ok,
-                                    message,
-                                }));
+                            if control_tx
+                                .send(HelperEvent::CaptureUpdate(CaptureUpdate { ok, message }))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                         Ok(WireMessage::Outputs { outputs }) => {
-                            let _ = control_tx.try_send(HelperEvent::Outputs(outputs));
+                            if control_tx
+                                .send(HelperEvent::Outputs(outputs))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                         Ok(WireMessage::Edge {
                             output,
@@ -251,24 +278,43 @@ impl HelperClient {
                             width,
                             height,
                         }) => {
-                            let _ = control_tx.try_send(HelperEvent::Edge {
-                                output,
-                                side,
-                                x,
-                                y,
-                                width,
-                                height,
-                            });
+                            if control_tx
+                                .send(HelperEvent::Edge {
+                                    output,
+                                    side,
+                                    x,
+                                    y,
+                                    width,
+                                    height,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                         Ok(WireMessage::CaptureBlocked { reason, generation }) => {
-                            let _ = control_tx
-                                .try_send(HelperEvent::CaptureBlocked { reason, generation });
+                            if control_tx
+                                .send(HelperEvent::CaptureBlocked { reason, generation })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                         Ok(WireMessage::CaptureReady { generation }) => {
-                            let _ = control_tx.try_send(HelperEvent::CaptureReady { generation });
+                            if control_tx
+                                .send(HelperEvent::CaptureReady { generation })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                         Ok(WireMessage::EdgeCancel) => {
-                            let _ = control_tx.try_send(HelperEvent::EdgeCancel);
+                            if control_tx.send(HelperEvent::EdgeCancel).await.is_err() {
+                                break;
+                            }
                         }
                         Err(err) => {
                             eprintln!("limina-helper-client: bad line: {err}");

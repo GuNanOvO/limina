@@ -150,9 +150,24 @@ fn load_or_create_tls(config_dir: &Path) -> Result<TlsIdentity, ConfigError> {
     Ok(tls)
 }
 
+/// Secure a directory before any private state or logs are created in it.
+/// On Windows this also verifies that an existing tree is not attacker-owned.
+pub fn secure_directory(path: &Path) -> Result<(), ConfigError> {
+    ensure_private_dir(path)
+}
+
 pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), ConfigError> {
+    #[cfg(windows)]
+    {
+        reject_reparse_point(path)?;
+        if path.exists() {
+            ensure_windows_owner_trusted(path)?;
+        }
+    }
     fs::create_dir_all(path)?;
     set_private_mode(path, 0o700)?;
+    #[cfg(windows)]
+    harden_windows_children(path)?;
     Ok(())
 }
 
@@ -277,15 +292,20 @@ pub(crate) fn set_private_mode(path: &Path, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Replaces the DACL with owner (or current user), SYSTEM, and — for
-/// directories — Administrators. `%ProgramData%\Limina\config` is therefore
-/// still readable by the service and by local administrators, while ordinary
-/// users lose the inherited `ProgramData` read access.
+/// Replaces the DACL with owner (current user), SYSTEM, and — for
+/// directories — Administrators. The owner is changed first and `/reset`
+/// removes every pre-existing explicit ACE, so an attacker cannot retain
+/// access by owning a pre-created `%ProgramData%\Limina` directory.
 #[cfg(windows)]
 fn set_windows_private_acl(path: &Path) -> io::Result<()> {
     let is_dir = fs::metadata(path)?.is_dir();
     let inherit = if is_dir { "(OI)(CI)(F)" } else { "(F)" };
-    let owner = current_user_sid().unwrap_or("S-1-3-4");
+    let owner = current_user_sid().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot resolve the process user SID for a private ACL",
+        )
+    })?;
     let mut grants = vec![
         format!("*{owner}:{inherit}"),
         format!("*S-1-5-18:{inherit}"),
@@ -293,11 +313,137 @@ fn set_windows_private_acl(path: &Path) -> io::Result<()> {
     if is_dir {
         grants.push(format!("*S-1-5-32-544:{inherit}"));
     }
-    run_icacls(path, &grants)
+    run_icacls(path, owner, &grants)
 }
 
-/// Resolves the process token user once. `S-1-3-4` (OWNER RIGHTS) is the
-/// fallback grant, so a failed lookup still restricts access to the owner.
+#[cfg(windows)]
+fn reject_reparse_point(path: &Path) -> Result<(), ConfigError> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if metadata.file_type().is_symlink()
+                || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 =>
+        {
+            Err(ConfigError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing to secure a reparse point: {}", path.display()),
+            )))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// A private tree may be created by the MSI (owner Administrators), by the
+/// service (SYSTEM), or by the user in portable mode (current user). Anything
+/// else is an attacker-controlled pre-creation and must fail closed.
+#[cfg(windows)]
+fn ensure_windows_owner_trusted(path: &Path) -> Result<(), ConfigError> {
+    let owner = path_owner_sid(path)?;
+    let current = current_user_sid();
+    let trusted = current == Some(owner.as_str()) || owner == "S-1-5-18" || owner == "S-1-5-32-544";
+    if trusted {
+        Ok(())
+    } else {
+        Err(ConfigError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is owned by untrusted SID {owner}; refusing to load private state",
+                path.display()
+            ),
+        )))
+    }
+}
+
+#[cfg(windows)]
+fn harden_windows_children(path: &Path) -> Result<(), ConfigError> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let child = entry.path();
+        reject_reparse_point(&child)?;
+        ensure_windows_owner_trusted(&child)?;
+        let metadata = entry.metadata()?;
+        if metadata.is_dir() {
+            set_private_mode(&child, 0o700)?;
+            harden_windows_children(&child)?;
+        } else if metadata.is_file() {
+            set_private_mode(&child, 0o600)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reads the current owner SID from an object's security descriptor.
+#[cfg(windows)]
+fn path_owner_sid(path: &Path) -> io::Result<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+
+    let name: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut owner: PSID = null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `name` is NUL-terminated; the out pointers are writable and the
+    // returned descriptor is released with LocalFree below.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let mut string: *mut u16 = null_mut();
+    // SAFETY: `owner` points into the live descriptor and `string` is writable.
+    let converted = unsafe { ConvertSidToStringSidW(owner, &mut string) };
+    let result = if converted == 0 {
+        Err(io::Error::last_os_error())
+    } else if string.is_null() {
+        Err(io::Error::other("owner SID conversion returned no string"))
+    } else {
+        // SAFETY: ConvertSidToStringSidW returned a NUL-terminated allocation.
+        Ok(unsafe { wide_pointer_to_string(string) })
+    };
+    if !string.is_null() {
+        // SAFETY: ConvertSidToStringSidW allocated this string.
+        unsafe { LocalFree(string.cast()) };
+    }
+    if !descriptor.is_null() {
+        // SAFETY: GetNamedSecurityInfoW allocated this descriptor.
+        unsafe { LocalFree(descriptor.cast()) };
+    }
+    result
+}
+
+#[cfg(windows)]
+unsafe fn wide_pointer_to_string(value: *const u16) -> String {
+    let mut len = 0;
+    // SAFETY: the caller guarantees a NUL-terminated SID string.
+    while unsafe { *value.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: the first `len` units are initialized and live for this call.
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(value, len) })
+}
+
+/// Resolves the process token user once.
 #[cfg(windows)]
 fn current_user_sid() -> Option<&'static str> {
     use std::sync::LazyLock;
@@ -319,16 +465,36 @@ fn current_user_sid() -> Option<&'static str> {
 }
 
 #[cfg(windows)]
-fn run_icacls(path: &Path, grants: &[String]) -> io::Result<()> {
+fn run_icacls(path: &Path, owner: &str, grants: &[String]) -> io::Result<()> {
     let system_root = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let icacls = system_root.join("System32").join("icacls.exe");
-    let mut command = std::process::Command::new(icacls);
-    command.arg(path).arg("/inheritance:r");
+
+    let mut set_owner = std::process::Command::new(&icacls);
+    set_owner
+        .arg(path)
+        .arg("/setowner")
+        .arg(format!("*{owner}"));
+    run_icacls_command(set_owner, path)?;
+
+    // `/reset` replaces the DACL with inherited defaults and removes every
+    // pre-existing explicit ACE. The next command then drops those inherited
+    // ACEs and installs only the intended grants.
+    let mut reset = std::process::Command::new(&icacls);
+    reset.arg(path).arg("/reset");
+    run_icacls_command(reset, path)?;
+
+    let mut protect = std::process::Command::new(&icacls);
+    protect.arg(path).arg("/inheritance:r");
     for grant in grants {
-        command.arg("/grant:r").arg(grant);
+        protect.arg("/grant:r").arg(grant);
     }
+    run_icacls_command(protect, path)
+}
+
+#[cfg(windows)]
+fn run_icacls_command(mut command: std::process::Command, path: &Path) -> io::Result<()> {
     let output = command.output()?;
     if output.status.success() {
         return Ok(());

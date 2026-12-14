@@ -1,6 +1,6 @@
 //! Local identity, pinned peers, and the per-boot enable permit.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(target_os = "windows"), forbid(unsafe_code))]
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};

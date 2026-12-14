@@ -247,7 +247,11 @@ pub fn verify_authenticode(path: &Path) -> io::Result<()> {
     }
 }
 
-pub(super) async fn connect_user_stream(path: &Path, expected_exe: &Path) -> io::Result<BoxStream> {
+pub(super) async fn connect_user_stream(
+    path: &Path,
+    expected_exe: &Path,
+    expected_session: Option<u32>,
+) -> io::Result<BoxStream> {
     let name = wide(path.as_os_str());
     let deadline = Instant::now()
         .checked_add(CONNECT_BUSY_TIMEOUT)
@@ -269,7 +273,11 @@ pub(super) async fn connect_user_stream(path: &Path, expected_exe: &Path) -> io:
         if handle != INVALID_HANDLE_VALUE {
             // SAFETY: CreateFileW returned a fresh overlapped pipe handle.
             let client = unsafe { NamedPipeClient::from_raw_handle(handle as RawHandle) }?;
-            verify_server_image(client.as_raw_handle() as HANDLE, expected_exe)?;
+            verify_server_image(
+                client.as_raw_handle() as HANDLE,
+                expected_exe,
+                expected_session,
+            )?;
             return Ok(Box::new(client));
         }
         let err = io::Error::last_os_error();
@@ -281,11 +289,30 @@ pub(super) async fn connect_user_stream(path: &Path, expected_exe: &Path) -> io:
     }
 }
 
-fn verify_server_image(pipe: HANDLE, expected: &Path) -> io::Result<()> {
+fn verify_server_image(
+    pipe: HANDLE,
+    expected: &Path,
+    expected_session: Option<u32>,
+) -> io::Result<()> {
     let mut server_pid = 0u32;
     // SAFETY: `pipe` is a connected client handle and the out slot is valid.
     if unsafe { GetNamedPipeServerProcessId(pipe, &mut server_pid) } == 0 {
         return Err(io::Error::last_os_error());
+    }
+    if let Some(expected_session) = expected_session {
+        let mut server_session = 0u32;
+        // SAFETY: ProcessIdToSessionId writes one u32 into the provided slot.
+        if unsafe { ProcessIdToSessionId(server_pid, &mut server_session) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if server_session != expected_session {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "per-user pipe server is in session {server_session}, expected {expected_session}"
+                ),
+            ));
+        }
     }
     let Some(image) = process_image(server_pid) else {
         return Err(io::Error::new(
@@ -1289,7 +1316,7 @@ mod tests {
         let server = tokio::spawn(async move {
             listener.accept().await.expect("accept");
         });
-        let client = connect_user_stream(&path, &exe)
+        let client = connect_user_stream(&path, &exe, current_session_id())
             .await
             .expect("verified per-user server");
         drop(client);
@@ -1306,7 +1333,7 @@ mod tests {
         let wrong = std::env::current_exe()
             .expect("current exe")
             .with_file_name("limina-node.exe");
-        let error = connect_user_stream(&path, &wrong)
+        let error = connect_user_stream(&path, &wrong, current_session_id())
             .await
             .err()
             .expect("unexpected server image must be rejected");

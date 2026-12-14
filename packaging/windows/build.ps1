@@ -88,8 +88,8 @@ try {
     $scriptDir = Join-Path $stage "scripts"
     New-Item -ItemType Directory -Force -Path $scriptDir | Out-Null
     $scripts = @(
-        "build.ps1", "build-msi.ps1", "install-service.ps1", "uninstall-service.ps1",
-        "service-status.ps1", "limina.wxs", "app.manifest", "limina.json", "limina.yaml"
+        "install-service.ps1", "uninstall-service.ps1", "service-status.ps1",
+        "app.manifest", "limina.json", "limina.yaml"
     )
     foreach ($script in $scripts) {
         Copy-Item (Join-Path $PSScriptRoot $script) (Join-Path $scriptDir $script) -Force

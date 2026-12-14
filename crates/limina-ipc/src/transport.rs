@@ -116,11 +116,15 @@ pub async fn connect(path: &Path) -> io::Result<ControlClient> {
 }
 
 /// Connect to a per-user pipe (a session helper or portable node) and verify
-/// its server executable. Unlike the service control pipe the server is
-/// intentionally not LocalSystem.
+/// its server executable and, when supplied, its Windows session. Unlike the
+/// service control pipe the server is intentionally not LocalSystem.
 #[cfg(windows)]
-pub async fn connect_user(path: &Path, expected_exe: &Path) -> io::Result<ControlClient> {
-    let stream = connect_user_stream(path, expected_exe).await?;
+pub async fn connect_user(
+    path: &Path,
+    expected_exe: &Path,
+    expected_session: Option<u32>,
+) -> io::Result<ControlClient> {
+    let stream = connect_user_stream(path, expected_exe, expected_session).await?;
     Ok(ControlClient::new(stream))
 }
 

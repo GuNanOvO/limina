@@ -50,13 +50,15 @@ fn resource_script(
     description: &str,
     internal: &str,
 ) -> String {
-    let mut parts: Vec<&str> = version.split('.').take(4).collect();
+    let numeric_version = version.split(['-', '+']).next().unwrap_or(version);
+    let mut parts: Vec<&str> = numeric_version.split('.').take(4).collect();
     while parts.len() < 4 {
         parts.push("0");
     }
     let numeric = parts.join(",");
     let escape = |path: &Path| path.display().to_string().replace('\\', "\\\\");
     let mut rc = String::new();
+    rc.push_str("#pragma code_page(65001)\n");
     let _ = writeln!(rc, "1 ICON \"{}\"", escape(icon));
     // RT_MANIFEST is resource type 24; id 1 is CREATEPROCESS_MANIFEST_RESOURCE_ID.
     let _ = writeln!(rc, "1 24 \"{}\"", escape(manifest));
