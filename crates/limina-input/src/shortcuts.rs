@@ -177,6 +177,9 @@ impl Shortcut {
     }
 
     pub fn matches(&self, key: u16, is_held: impl Fn(u16) -> bool) -> bool {
+        if self.keys.len() == 1 && modifier_bit(self.key) != 0 {
+            return self.key == key;
+        }
         modifier_bit(key) == 0
             && self.keys.iter().all(|code| {
                 *code == key
@@ -485,6 +488,13 @@ mod tests {
         assert!(parse_shortcut("Ctrl+Shift").is_err());
         assert!(parse_shortcut("Ctrl+Nope").is_err());
         assert!(parse_shortcut("Ctrl++L").is_err());
+    }
+
+    #[test]
+    fn blocks_single_modifier_shortcuts() {
+        let mut filter = ShortcutFilter::new(vec![parse_shortcut("RShift").expect("rule")]);
+        let forwarded = filter.filter(&[key(54, 1), key(54, 0), key(42, 1), key(42, 0)]);
+        assert_eq!(codes(&forwarded), vec![(42, 1), (42, 0)]);
     }
 
     #[test]

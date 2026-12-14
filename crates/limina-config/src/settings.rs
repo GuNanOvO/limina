@@ -98,6 +98,38 @@ fn default_remote_unlock_grace_ms() -> u64 {
     60_000
 }
 
+fn emergency_shortcut_is_single_modifier(shortcut: &str) -> bool {
+    matches!(
+        shortcut.trim().to_ascii_lowercase().as_str(),
+        "ctrl"
+            | "control"
+            | "leftctrl"
+            | "leftcontrol"
+            | "rctrl"
+            | "rightctrl"
+            | "rightcontrol"
+            | "shift"
+            | "leftshift"
+            | "rshift"
+            | "rightshift"
+            | "alt"
+            | "option"
+            | "leftalt"
+            | "ralt"
+            | "rightalt"
+            | "super"
+            | "meta"
+            | "win"
+            | "command"
+            | "cmd"
+            | "leftmeta"
+            | "leftsuper"
+            | "rsuper"
+            | "rightmeta"
+            | "rightsuper"
+    )
+}
+
 fn default_emergency_hold_ms() -> u64 {
     1200
 }
@@ -151,12 +183,16 @@ impl Default for LocalSettings {
 
 impl LocalSettings {
     pub fn effective_emergency_trigger_mode(&self) -> EmergencyTriggerMode {
-        self.emergency_trigger_mode
-            .unwrap_or(if self.emergency_single_key {
-                EmergencyTriggerMode::Hold
-            } else {
-                EmergencyTriggerMode::Press
-            })
+        if let Some(mode) = self.emergency_trigger_mode {
+            return mode;
+        }
+        if self.emergency_single_key
+            || emergency_shortcut_is_single_modifier(&self.emergency_shortcut)
+        {
+            EmergencyTriggerMode::Hold
+        } else {
+            EmergencyTriggerMode::Press
+        }
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {

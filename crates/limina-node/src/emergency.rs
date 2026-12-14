@@ -97,8 +97,16 @@ impl EmergencyGesture {
         &self.config
     }
 
+    fn fires_on_press(&self) -> bool {
+        match self.config.trigger_mode {
+            Some(EmergencyTriggerMode::Press) => true,
+            Some(_) => false,
+            None => !self.config.uses_single_key(),
+        }
+    }
+
     pub fn consumes(&self, event: &InputEvent) -> bool {
-        if event.kind != EVENT_KEY || event.value == 0 {
+        if event.kind != EVENT_KEY || event.value == 0 || !self.fires_on_press() {
             return false;
         }
         if self.config.uses_single_key() {
@@ -166,7 +174,9 @@ impl EmergencyGesture {
         let pressed = event.value != 0;
         if !pressed {
             self.held.remove(&event.code);
-            if self.config.shortcut.keys.contains(&event.code) {
+            if self.config.shortcut.keys.contains(&event.code)
+                || (!self.config.uses_single_key() && !self.chord_matches())
+            {
                 self.chord_started = None;
                 self.chord_active = false;
             }
@@ -603,6 +613,51 @@ mod tests {
         assert!(!gesture.observe(key(54, 1), now));
         assert!(!gesture.observe(key(54, 0), now));
         assert!(!gesture.observe(key(54, 1), now + Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn delayed_modes_do_not_consume_unfired_presses() {
+        let mut local = settings("RShift");
+        local.emergency_trigger_mode = Some(EmergencyTriggerMode::Hold);
+        let gesture =
+            EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
+        assert!(!gesture.consumes(&key(54, 1)));
+        assert!(!gesture.consumes(&key(54, 0)));
+
+        let mut local = settings("RShift");
+        local.emergency_trigger_mode = Some(EmergencyTriggerMode::MultiTap);
+        let gesture =
+            EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
+        assert!(!gesture.consumes(&key(54, 1)));
+
+        let mut local = settings("RShift");
+        local.emergency_trigger_mode = Some(EmergencyTriggerMode::Press);
+        let gesture =
+            EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
+        assert!(gesture.consumes(&key(54, 1)));
+        assert!(!gesture.consumes(&key(54, 0)));
+
+        let mut local = settings("Ctrl+Alt+K");
+        local.emergency_trigger_mode = Some(EmergencyTriggerMode::Hold);
+        let gesture =
+            EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
+        assert!(!gesture.consumes(&key(37, 1)));
+    }
+
+    #[test]
+    fn hold_chord_cancels_when_either_side_modifier_is_released() {
+        let mut local = settings("RCtrl+Alt+K");
+        local.emergency_trigger_mode = Some(EmergencyTriggerMode::Hold);
+        local.emergency_hold_ms = 1000;
+        let mut gesture =
+            EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
+        let now = Instant::now();
+        assert!(!gesture.observe(key(97, 1), now));
+        assert!(!gesture.observe(key(56, 1), now));
+        assert!(!gesture.observe(key(37, 1), now));
+        assert!(!gesture.check(now + Duration::from_millis(500)));
+        assert!(!gesture.observe(key(97, 0), now + Duration::from_millis(600)));
+        assert!(!gesture.check(now + Duration::from_millis(1000)));
     }
 
     #[test]

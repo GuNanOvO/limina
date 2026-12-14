@@ -426,6 +426,13 @@ mod tests {
             settings.effective_emergency_trigger_mode(),
             EmergencyTriggerMode::Hold
         );
+        std::fs::write(&path, "emergency_shortcut = \"RShift\"\n").expect("write");
+        let settings = LocalSettings::load(&path).expect("load");
+        assert_eq!(settings.emergency_trigger_mode, None);
+        assert_eq!(
+            settings.effective_emergency_trigger_mode(),
+            EmergencyTriggerMode::Hold
+        );
         assert_eq!(
             EmergencyTriggerMode::parse("multi-tap"),
             Some(EmergencyTriggerMode::MultiTap)
