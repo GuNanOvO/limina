@@ -1,4 +1,3 @@
-mod capabilities;
 mod receiver;
 mod shortcuts;
 mod startup;
@@ -30,8 +29,6 @@ impl AgentApp {
             settings.apply_language();
             let _ = settings.save();
         }
-        ui.add_space(14.0);
-        capabilities::section(ui);
         ui.add_space(14.0);
         let online = model.link_error.is_none() && !model.status.role.is_empty();
         receiver::conflict_and_watchdog_section(ui, model, actions, online);

@@ -1200,7 +1200,7 @@ mod tests {
         set_lang(Lang::En);
         assert_eq!(
             bind_address("0.0.0.0:7382"),
-            "port 7382 (enter this host's address)"
+            "port 7382 (enter this device's address)"
         );
         assert_eq!(bind_address("127.0.0.1:7382"), "127.0.0.1:7382");
     }
@@ -1625,25 +1625,28 @@ mod tests {
             watchdog_last_action: "focus ping-pong".to_owned(),
             ..Status::default()
         };
-        assert_eq!(conflict_mode_label(&blend), "Blend");
+        assert_eq!(conflict_mode_label(&blend), "Share");
         assert_eq!(
             watchdog_summary_label(&blend),
-            "Watchdog on · last: focus ping-pong"
+            "Focus protection on · last: focus switched repeatedly"
         );
         assert_eq!(
             input_policy_summary_label(&blend),
-            "Blend · Watchdog on · last: focus ping-pong"
+            "Share · Focus protection on · last: focus switched repeatedly"
         );
         let off = Status {
             conflict_mode: "exclusive".to_owned(),
             watchdog_enabled: false,
             ..Status::default()
         };
-        assert_eq!(input_policy_summary_label(&off), "Exclusive · Watchdog off");
+        assert_eq!(
+            input_policy_summary_label(&off),
+            "Single device · Focus protection off"
+        );
         let default = Status::default();
         assert_eq!(
             input_policy_summary_label(&default),
-            "Exclusive · Watchdog off"
+            "Single device · Focus protection off"
         );
         let enabled = Status {
             watchdog_enabled: true,
@@ -1651,7 +1654,7 @@ mod tests {
         };
         assert_eq!(
             input_policy_summary_label(&enabled),
-            "Exclusive · Watchdog on"
+            "Single device · Focus protection on"
         );
     }
 
@@ -1715,20 +1718,17 @@ mod tests {
         set_lang(Lang::En);
         assert_eq!(
             setup_error_text(SetupError::SudoFailed("denied".to_owned())),
-            "sudo setup failed: denied"
+            "Could not enable Limina with administrator permission: denied"
         );
         assert_eq!(
             setup_error_text(SetupError::PkexecFailed("denied".to_owned())),
-            "pkexec setup failed: denied"
+            "Could not enable Limina with administrator permission: denied"
         );
         assert_eq!(
             setup_error_text(SetupError::HelperMissing),
-            "no sudo or pkexec authentication helper is available"
+            "Administrator permission is required to set up Limina."
         );
-        assert_eq!(
-            setup_error_text(SetupError::Unsupported),
-            "administrator setup failed"
-        );
+        assert_eq!(setup_error_text(SetupError::Unsupported), "Setup failed");
     }
 
     #[test]
@@ -1741,7 +1741,7 @@ mod tests {
                 SetupError::SudoFailed("denied".to_owned()),
                 SetupError::PkexecFailed("denied".to_owned()),
             ])),
-            "sudo setup failed: denied\npkexec setup failed: denied"
+            "Could not enable Limina with administrator permission: denied\nCould not enable Limina with administrator permission: denied"
         );
     }
 }

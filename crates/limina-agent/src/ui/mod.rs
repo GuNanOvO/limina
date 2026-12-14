@@ -192,6 +192,133 @@ mod tests {
         });
     }
 
+    fn strip_placeholders(text: &str) -> String {
+        let mut output = String::with_capacity(text.len());
+        let mut in_placeholder = false;
+        for ch in text.chars() {
+            match ch {
+                '{' => in_placeholder = true,
+                '}' => in_placeholder = false,
+                _ if !in_placeholder => output.push(ch),
+                _ => {}
+            }
+        }
+        output.to_lowercase()
+    }
+
+    fn primary_locale_tables(text: &str) -> toml::value::Table {
+        let value: toml::Value = toml::from_str(text).expect("parse locale");
+        let root = value.as_table().expect("locale root table");
+        [
+            "app",
+            "nav",
+            "title",
+            "tray",
+            "common",
+            "status",
+            "layout",
+            "pairing",
+            "settings",
+            "dialog",
+            "network",
+            "setup",
+            "notice",
+            "diagnostics",
+            "error",
+        ]
+        .iter()
+        .filter_map(|name| {
+            root.get(*name)
+                .cloned()
+                .map(|table| ((*name).to_owned(), table))
+        })
+        .collect()
+    }
+
+    #[test]
+    fn primary_locale_tables_avoid_internal_jargon_and_capability_copy() {
+        let en_text = include_str!("../../locales/en.toml");
+        let zh_text = include_str!("../../locales/zh-CN.toml");
+        let en_root: toml::Value = toml::from_str(en_text).expect("parse English locale");
+        let zh_root: toml::Value = toml::from_str(zh_text).expect("parse Chinese locale");
+        for root in [&en_root, &zh_root] {
+            if let Some(legacy) = root.get("capabilities").and_then(toml::Value::as_table) {
+                assert!(legacy.get("hardware_pending").is_none());
+                assert!(legacy.get("title").is_none());
+                assert!(legacy.get("note").is_none());
+            }
+        }
+        let en = primary_locale_tables(en_text);
+        let zh = primary_locale_tables(zh_text);
+        let forbidden_en = [
+            "daemon",
+            "helper",
+            "mesh",
+            "peer",
+            "node",
+            "lease",
+            "grace",
+            "sudo",
+            "pkexec",
+            "controller",
+            "receiver",
+            "capabilities",
+            "hardware pending",
+            "device verification pending",
+            "topology",
+        ];
+        let forbidden_zh = [
+            "后台服务",
+            "输入助手",
+            "助手",
+            "对端",
+            "节点",
+            "租约",
+            "宽限",
+            "拓扑",
+            "控制端",
+            "接收端",
+            "sudo",
+            "pkexec",
+            "平台能力",
+            "待实机验证",
+        ];
+        for (table_name, table) in &en {
+            let values = table.as_table().expect("locale table");
+            for (key, value) in values {
+                let visible = strip_placeholders(value.as_str().expect("locale string"));
+                for word in forbidden_en {
+                    assert!(
+                        !visible.contains(word),
+                        "English {table_name}.{key} contains `{word}`: {visible}"
+                    );
+                }
+            }
+        }
+        for (table_name, table) in &zh {
+            let values = table.as_table().expect("locale table");
+            for (key, value) in values {
+                let visible = strip_placeholders(value.as_str().expect("locale string"));
+                for word in forbidden_zh {
+                    assert!(
+                        !visible.contains(word),
+                        "Chinese {table_name}.{key} contains `{word}`: {visible}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn english_pairing_instruction_matches_chinese_direction() {
+        let en =
+            crate::i18n::text(crate::i18n::Lang::En, Key::PairingShowCode).to_ascii_lowercase();
+        let zh = crate::i18n::text(crate::i18n::Lang::Zh, Key::PairingShowCode);
+        assert!(en.contains("enter this code on the other device"));
+        assert!(!en.contains("show this code on the other"));
+        assert_eq!(zh, "在另一台设备上输入此配对码");
+    }
+
     #[test]
     fn narrow_scaled_status_and_settings_render() {
         let ctx = egui::Context::default();

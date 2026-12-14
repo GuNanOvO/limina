@@ -716,9 +716,9 @@ mod tests {
     #[test]
     fn focus_lock_reject_label_refers_to_edge_handoff() {
         set_lang(Lang::En);
-        assert_eq!(reject_reason_label("FocusLock"), "edge handoff blocked");
+        assert_eq!(reject_reason_label("FocusLock"), "edge switching blocked");
         set_lang(Lang::Zh);
-        assert_eq!(reject_reason_label("FocusLock"), "边缘切出已阻止");
+        assert_eq!(reject_reason_label("FocusLock"), "边缘切换已阻止");
     }
 
     #[test]

@@ -344,13 +344,6 @@ impl AgentApp {
 
     pub(crate) fn nav_bar(ui: &mut egui::Ui, model: &Model, actions: &UnboundedSender<Action>) {
         let nav = ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("LIMINA")
-                    .family(display_family())
-                    .size(12.0)
-                    .color(INK),
-            );
-            ui.add_space(18.0);
             let status = Self::nav_tab(ui, t(Key::NavStatus), model.view == View::Status, 78.0);
             if status.clicked() {
                 let _ = actions.send(Action::Show);
