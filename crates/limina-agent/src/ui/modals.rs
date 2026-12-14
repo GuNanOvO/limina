@@ -2,7 +2,7 @@ use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
-use crate::model::{Action, Model};
+use crate::model::{Action, DeviceDirectory, Model};
 use crate::platform;
 
 use super::AgentApp;
@@ -95,6 +95,78 @@ fn log_tail(text: &str, max_lines: usize) -> String {
     lines[start..].join("\n")
 }
 
+fn diagnostics_fields(
+    status: &limina_ipc::Status,
+    log_path: &std::path::Path,
+) -> Vec<(String, String)> {
+    let names = DeviceDirectory::from_status(status);
+    let capture = format!(
+        "{} ({})",
+        status.capture,
+        if status.capture_effective {
+            t(Key::StatusEffectiveOn)
+        } else {
+            t(Key::StatusEffectiveOff)
+        }
+    );
+    let lease = match status.lease.as_ref() {
+        Some(lease) => i18n::format(
+            Key::StatusLeaseValue,
+            &[
+                ("source", &names.label(&lease.source)),
+                ("target", &names.label(&lease.target)),
+                ("seconds", &(lease.remaining_ms / 1000).to_string()),
+            ],
+        ),
+        None => t(Key::StatusLeaseNone).to_owned(),
+    };
+    let lock_grant = if status.remote_lock_allowed {
+        t(Key::StatusGrantAllowed)
+    } else {
+        t(Key::StatusGrantDenied)
+    };
+    let network = status
+        .active_network
+        .as_deref()
+        .and_then(|id| status.networks.iter().find(|network| network.id == id))
+        .map(|network| i18n::display_network_name(&network.name).to_owned())
+        .unwrap_or_else(|| t(Key::CommonNone).to_owned());
+    vec![
+        (
+            t(Key::DiagnosticsVersion).to_owned(),
+            format!("Limina {VERSION}"),
+        ),
+        (t(Key::DiagnosticsRole).to_owned(), status.role.clone()),
+        (
+            t(Key::DiagnosticsPresence).to_owned(),
+            status.presence.clone(),
+        ),
+        (t(Key::DiagnosticsCapture).to_owned(), capture),
+        (
+            t(Key::DiagnosticsSession).to_owned(),
+            status.session.clone(),
+        ),
+        (t(Key::DiagnosticsLease).to_owned(), lease),
+        (
+            t(Key::DiagnosticsLockGrant).to_owned(),
+            lock_grant.to_owned(),
+        ),
+        (t(Key::DiagnosticsNetwork).to_owned(), network),
+        (
+            t(Key::DiagnosticsLog).to_owned(),
+            log_path.display().to_string(),
+        ),
+    ]
+}
+
+fn diagnostics_summary(fields: &[(String, String)]) -> String {
+    fields
+        .iter()
+        .map(|(label, value)| format!("{label}: {value}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub(crate) fn diagnostics_dialog(
     log_path: &std::path::Path,
     diagnostics_error: &mut Option<String>,
@@ -105,19 +177,8 @@ pub(crate) fn diagnostics_dialog(
         return;
     }
     let status = &model.status;
-    let summary = format!(
-        "Limina {} | role={} | presence={} | capture={} effective={} | session={} | lease={} | lock_grant={} | network={}\nlog={}",
-        VERSION,
-        status.role,
-        status.presence,
-        status.capture,
-        status.capture_effective,
-        status.session,
-        status.lease.is_some(),
-        status.remote_lock_allowed,
-        status.active_network.as_deref().unwrap_or("none"),
-        log_path.display()
-    );
+    let fields = diagnostics_fields(status, log_path);
+    let summary = diagnostics_summary(&fields);
     let tail = read_log_tail(log_path, 64 * 1024, 160)
         .unwrap_or_else(|| t(Key::DiagnosticsNoLog).to_owned());
     let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
@@ -134,7 +195,16 @@ pub(crate) fn diagnostics_dialog(
             ui.add_space(6.0);
             ui.label(muted(t(Key::DiagnosticsDescription), 12.0));
             ui.add_space(10.0);
-            ui.label(muted(&summary, 10.0));
+            egui::Grid::new("diagnostics-summary")
+                .num_columns(2)
+                .spacing(egui::vec2(10.0, 3.0))
+                .show(ui, |ui| {
+                    for (label_text, value) in &fields {
+                        ui.label(muted(label_text, 10.0));
+                        ui.label(semibold(value, 10.0));
+                        ui.end_row();
+                    }
+                });
             ui.add_space(12.0);
             ui.label(label(t(Key::DiagnosticsRecentLog)));
             ui.add_space(4.0);
@@ -285,7 +355,8 @@ pub(crate) fn network_confirm_dialog(
 
 #[cfg(test)]
 mod tests {
-    use super::log_tail;
+    use super::*;
+    use crate::i18n::{Lang, set_lang};
 
     #[test]
     fn diagnostics_tail_is_bounded_and_keeps_the_newest_lines() {
@@ -296,5 +367,57 @@ mod tests {
         let tail = log_tail(&text, 3);
         assert_eq!(tail, "line 197\nline 198\nline 199");
         assert_eq!(log_tail("only", 3), "only");
+    }
+
+    #[test]
+    fn diagnostics_summary_uses_labeled_fields() {
+        set_lang(Lang::En);
+        let local = "01".repeat(16);
+        let remote = "02".repeat(16);
+        let status = limina_ipc::Status {
+            role: "local".to_owned(),
+            presence: "active".to_owned(),
+            capture: "on".to_owned(),
+            capture_effective: true,
+            session: "allowed".to_owned(),
+            local_peer_id: local.clone(),
+            local_name: Some("Studio".to_owned()),
+            peer: Some(remote.clone()),
+            peers: vec![limina_ipc::PeerView {
+                peer_id: remote.clone(),
+                name: "Laptop".to_owned(),
+                address: None,
+                connected: true,
+            }],
+            lease: Some(limina_ipc::LeaseView {
+                target: remote,
+                source: local,
+                epoch: 1,
+                remaining_ms: 4_000,
+                policy: "local_priority".to_owned(),
+                state: Some("active".to_owned()),
+            }),
+            remote_lock_allowed: true,
+            active_network: Some("net-1".to_owned()),
+            networks: vec![limina_ipc::NetworkView {
+                id: "net-1".to_owned(),
+                name: "Home".to_owned(),
+                active: true,
+                closed: false,
+                membership_epoch: 1,
+                members: vec![],
+                topology: None,
+            }],
+            ..Default::default()
+        };
+        let fields = diagnostics_fields(&status, std::path::Path::new("/tmp/limina.log"));
+        let summary = diagnostics_summary(&fields);
+        assert!(summary.lines().any(|line| line.ends_with(": local")));
+        assert!(summary.lines().any(|line| line.ends_with(": active")));
+        assert!(summary.lines().any(|line| line.contains("Studio → Laptop")));
+        assert!(summary.lines().any(|line| line.ends_with(": Home")));
+        assert!(!summary.contains("role="));
+        assert!(!summary.contains("presence="));
+        assert!(!summary.contains("effective="));
     }
 }

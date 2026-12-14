@@ -202,6 +202,43 @@ pub(super) async fn cancel(socket: &Path, model: &Arc<Mutex<Model>>) {
     }
 }
 
+pub(super) async fn set_device_name(socket: &Path, model: &Arc<Mutex<Model>>, name: String) {
+    let name = match normalized_device_name(&name) {
+        Ok(name) => name,
+        Err(error) => {
+            set_error(model, error);
+            return;
+        }
+    };
+    if let Ok(mut model) = model.lock() {
+        model.busy = true;
+        model.error = None;
+    }
+    let result = control(socket, &Command::SetDeviceName { name: name.clone() }).await;
+    let had_status = matches!(&result, Ok(reply) if reply.ok && reply.status.is_some());
+    match result {
+        Ok(reply) if reply.ok => {
+            apply_reply(model, reply);
+            if let Ok(mut model) = model.lock() {
+                if !had_status {
+                    model.status.local_name = Some(name);
+                }
+                model.device_name_draft = None;
+                model.notice = Some(t(Key::NoticeDeviceNameUpdated).to_owned());
+            }
+        }
+        Ok(reply) => {
+            let error = if reply.code == Some(ReplyCode::InvalidSettings) {
+                t(Key::ErrorDeviceNameInvalid).to_owned()
+            } else {
+                reply_error_text(&reply)
+            };
+            set_error(model, error);
+        }
+        Err(err) => set_error(model, err),
+    }
+}
+
 pub(super) async fn update_settings(
     socket: &Path,
     model: &Arc<Mutex<Model>>,

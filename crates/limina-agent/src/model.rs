@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use limina_ipc::{Command, PairingInfo, Reply, ReplyCode, SettingsPatch, Status};
+use limina_proto::PeerId;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use limina_input::shortcuts::{Shortcut, is_modifier_key, parse_shortcut};
@@ -48,6 +49,7 @@ pub struct Model {
     pub close_request: bool,
     pub shortcut_capture: Option<ShortcutCapture>,
     pub emergency_capture: Option<ShortcutCapture>,
+    pub device_name_draft: Option<String>,
 }
 
 pub(crate) fn pretty_key(name: &str) -> String {
@@ -708,6 +710,7 @@ impl Default for Model {
             close_request: false,
             shortcut_capture: None,
             emergency_capture: None,
+            device_name_draft: None,
         }
     }
 }
@@ -748,6 +751,7 @@ pub enum Action {
     StartPairing,
     ShowLayout,
     ShowSettings,
+    SetDeviceName(String),
     UpdateSettings(SettingsPatch),
     SetTopology(limina_proto::TopologyAnnounce),
     NetworkCreate,
@@ -799,6 +803,190 @@ pub fn peer_short(peer: Option<&str>) -> String {
         Some(peer) if peer.len() > 8 => format!("{}…", &peer[..8]),
         Some(peer) => peer.to_owned(),
         None => t(Key::CommonNone).to_owned(),
+    }
+}
+
+pub fn peer_hex(peer: PeerId) -> String {
+    hex(&peer.0)
+}
+
+/// Resolves human-readable device names and disambiguates duplicate labels.
+#[derive(Debug, Clone, Default)]
+pub struct DeviceDirectory {
+    entries: Vec<(String, Option<String>)>,
+}
+
+impl DeviceDirectory {
+    pub fn from_status(status: &Status) -> Self {
+        let mut directory = Self::default();
+        if !status.local_peer_id.trim().is_empty() {
+            directory.insert(&status.local_peer_id, status.local_name.as_deref());
+        }
+        for peer in &status.peers {
+            directory.insert(&peer.peer_id, Some(&peer.name));
+        }
+        if let Some(topology) = &status.topology {
+            for node in &topology.nodes {
+                directory.insert(&peer_hex(node.peer), Some(&node.name));
+            }
+        }
+        for network in &status.networks {
+            for peer in &network.members {
+                directory.insert(&peer.peer_id, Some(&peer.name));
+            }
+        }
+        directory
+    }
+
+    pub fn from_topology(topology: &limina_layout::Topology) -> Self {
+        let mut directory = Self::default();
+        for node in topology.nodes() {
+            directory.insert(&peer_hex(node.peer), Some(&node.name));
+        }
+        directory
+    }
+
+    pub fn from_discovered(discovered: &[limina_discovery::Discovered]) -> Self {
+        let mut directory = Self::default();
+        for peer in discovered {
+            directory.insert(
+                &peer_hex(peer.announcement.peer_id),
+                Some(&peer.announcement.name),
+            );
+        }
+        directory
+    }
+
+    fn insert(&mut self, peer_id: &str, name: Option<&str>) {
+        let key = peer_id.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let cleaned = clean_device_name(name);
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(id, _)| *id == key) {
+            if existing.is_none() {
+                *existing = cleaned;
+            }
+            return;
+        }
+        self.entries.push((key, cleaned));
+    }
+
+    fn named_label(&self, peer_id: &str) -> Option<String> {
+        let key = peer_id.trim().to_ascii_lowercase();
+        let (_, name) = self
+            .entries
+            .iter()
+            .find(|(id, _)| *id == key)
+            .and_then(|entry| entry.1.as_ref().map(|name| (entry, name)))?;
+        let normalized = name.to_lowercase();
+        let duplicates = self
+            .entries
+            .iter()
+            .filter(|(_, other)| {
+                other
+                    .as_deref()
+                    .is_some_and(|other| other.to_lowercase() == normalized)
+            })
+            .count();
+        if duplicates > 1 {
+            Some(format!("{} ({})", name, short_suffix(&key)))
+        } else {
+            Some(name.clone())
+        }
+    }
+
+    pub fn label(&self, peer_id: &str) -> String {
+        self.named_label(peer_id).unwrap_or_else(|| {
+            if peer_id.trim().is_empty() {
+                t(Key::CommonUnnamedDevice).to_owned()
+            } else {
+                peer_short(Some(peer_id.trim()))
+            }
+        })
+    }
+
+    pub fn has_name(&self, peer_id: &str) -> bool {
+        self.named_label(peer_id).is_some()
+    }
+}
+
+fn clean_device_name(raw: Option<&str>) -> Option<String> {
+    let name = raw?.trim();
+    if name.is_empty()
+        || name.eq_ignore_ascii_case("Unnamed device")
+        || ["paired", "node", "limina"]
+            .iter()
+            .any(|placeholder| name.eq_ignore_ascii_case(placeholder))
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+fn short_suffix(peer_id: &str) -> String {
+    let len = peer_id.chars().count();
+    peer_id.chars().skip(len.saturating_sub(4)).collect()
+}
+
+pub fn device_label(status: &Status, peer_id: &str) -> String {
+    DeviceDirectory::from_status(status).label(peer_id)
+}
+
+pub fn peer_label(status: &Status, peer: Option<&str>) -> String {
+    match peer {
+        Some(peer) => device_label(status, peer),
+        None => t(Key::CommonNone).to_owned(),
+    }
+}
+
+pub fn local_device_label(status: &Status) -> String {
+    let directory = DeviceDirectory::from_status(status);
+    if !status.local_peer_id.trim().is_empty() && directory.has_name(&status.local_peer_id) {
+        return directory.label(&status.local_peer_id);
+    }
+    clean_device_name(status.local_name.as_deref())
+        .map(|name| i18n::display_device_name(&name).to_owned())
+        .unwrap_or_else(|| t(Key::CommonUnnamedDevice).to_owned())
+}
+
+pub fn editable_local_device_name(status: &Status) -> String {
+    status
+        .local_name
+        .as_deref()
+        .and_then(|name| clean_device_name(Some(name)))
+        .unwrap_or_default()
+}
+
+pub fn tray_title_label(status: &Status) -> String {
+    let local = local_device_label(status);
+    let mut title = i18n::format(Key::TrayMode, &[("mode", &local)]);
+    if let Some(peer) = status.peer.as_deref() {
+        title.push_str(" · ");
+        title.push_str(&peer_label(status, Some(peer)));
+    }
+    title
+}
+
+pub fn device_name_error(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.len() > 128
+        || name.chars().any(char::is_control)
+        || ["paired", "node", "limina"]
+            .iter()
+            .any(|placeholder| name.eq_ignore_ascii_case(placeholder))
+    {
+        Some(t(Key::ErrorDeviceNameInvalid).to_owned())
+    } else {
+        None
+    }
+}
+
+pub fn normalized_device_name(raw: &str) -> Result<String, String> {
+    match device_name_error(raw) {
+        Some(error) => Err(error),
+        None => Ok(raw.trim().to_owned()),
     }
 }
 
@@ -921,6 +1109,86 @@ mod tests {
         assert!(model.lock().expect("model mutex").error.is_none());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_dispatches_set_device_name_action() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept agent");
+                let mut line = String::new();
+                BufReader::new(&mut stream)
+                    .read_line(&mut line)
+                    .await
+                    .expect("read control request");
+                if line == "{\"cmd\":\"set_device_name\",\"name\":\"Studio\"}\n" {
+                    let status = Status {
+                        local_name: Some("Studio".to_owned()),
+                        ..Default::default()
+                    };
+                    let reply = serde_json::to_string(&Reply::ok("ok", Some(status)))
+                        .expect("serialize rename reply")
+                        + "\n";
+                    stream
+                        .write_all(reply.as_bytes())
+                        .await
+                        .expect("write rename reply");
+                    break;
+                }
+                assert_eq!(line, "{\"cmd\":\"status\"}\n");
+                stream
+                    .write_all(b"{\"ok\":true,\"message\":\"ok\"}\n")
+                    .await
+                    .expect("write status reply");
+            }
+        });
+        let model = Arc::new(Mutex::new(Model {
+            device_name_draft: Some("Studio".to_owned()),
+            ..Default::default()
+        }));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker(
+            socket,
+            model.clone(),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        actions_tx
+            .send(Action::SetDeviceName("Studio".to_owned()))
+            .expect("queue rename");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("control server completes")
+            .expect("control server");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let done = model
+                    .lock()
+                    .map(|model| {
+                        model.status.local_name.as_deref() == Some("Studio")
+                            && model.device_name_draft.is_none()
+                    })
+                    .unwrap_or(false);
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker handles rename reply");
+        worker_handle.abort();
+        let _ = worker_handle.await;
+        let model = model.lock().expect("model mutex");
+        assert_eq!(model.status.local_name.as_deref(), Some("Studio"));
+        assert!(model.device_name_draft.is_none());
+    }
+
     #[test]
     fn code_is_grouped_for_display() {
         assert_eq!(grouped_code("12345678"), "1234 5678");
@@ -942,6 +1210,169 @@ mod tests {
         set_lang(Lang::En);
         assert_eq!(peer_short(Some("0123456789abcdef")), "01234567…");
         assert_eq!(peer_short(None), "none");
+    }
+
+    #[test]
+    fn device_names_resolve_and_disambiguate_duplicates() {
+        set_lang(Lang::En);
+        let local = "01".repeat(16);
+        let studio = "02".repeat(16);
+        let laptop = "03".repeat(16);
+        let unnamed = "04".repeat(16);
+        let status = Status {
+            local_peer_id: local.clone(),
+            local_name: Some("Studio".to_owned()),
+            peers: vec![
+                limina_ipc::PeerView {
+                    peer_id: studio.clone(),
+                    name: "Studio".to_owned(),
+                    address: None,
+                    connected: true,
+                },
+                limina_ipc::PeerView {
+                    peer_id: laptop.clone(),
+                    name: "Laptop".to_owned(),
+                    address: None,
+                    connected: true,
+                },
+                limina_ipc::PeerView {
+                    peer_id: unnamed.clone(),
+                    name: "node".to_owned(),
+                    address: None,
+                    connected: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let names = DeviceDirectory::from_status(&status);
+        assert_eq!(names.label(&local), "Studio (0101)");
+        assert_eq!(names.label(&studio), "Studio (0202)");
+        assert_ne!(names.label(&local), names.label(&studio));
+        assert_eq!(names.label(&laptop), "Laptop");
+        assert_eq!(names.label(&unnamed), peer_short(Some(&unnamed)));
+        assert_eq!(local_device_label(&status), "Studio (0101)");
+
+        let mut focused = status.clone();
+        focused.peer = Some(laptop.clone());
+        assert_eq!(
+            tray_title_label(&focused),
+            "Limina · Studio (0101) · Laptop"
+        );
+
+        let mut topology = limina_layout::Topology::empty(PeerId([1; 16]), "Studio");
+        topology
+            .upsert_node(PeerId([2; 16]), "Studio")
+            .expect("remote node");
+        let topology_names = DeviceDirectory::from_topology(&topology);
+        let first = topology_names.label(&peer_hex(PeerId([1; 16])));
+        let second = topology_names.label(&peer_hex(PeerId([2; 16])));
+        assert_ne!(first, second);
+        assert!(first.starts_with("Studio ("));
+    }
+
+    #[test]
+    fn device_names_fall_back_when_unnamed() {
+        set_lang(Lang::En);
+        let local = "01".repeat(16);
+        let remote = "02".repeat(16);
+        let status = Status {
+            local_peer_id: local.clone(),
+            local_name: None,
+            peers: vec![limina_ipc::PeerView {
+                peer_id: remote.clone(),
+                name: String::new(),
+                address: None,
+                connected: true,
+            }],
+            ..Default::default()
+        };
+        let names = DeviceDirectory::from_status(&status);
+        assert_eq!(names.label(&remote), peer_short(Some(&remote)));
+        assert_eq!(names.label(""), "Unnamed device");
+        assert_eq!(local_device_label(&status), "Unnamed device");
+        assert_eq!(peer_label(&status, None), "none");
+    }
+
+    #[test]
+    fn device_name_validation_matches_daemon_rules() {
+        set_lang(Lang::En);
+        for invalid in ["", "   ", "node", "Paired", "limina", "bad\nname"] {
+            assert!(device_name_error(invalid).is_some(), "accepted {invalid:?}");
+        }
+        assert!(device_name_error(&"a".repeat(129)).is_some());
+        assert!(device_name_error(" Studio ").is_none());
+        assert_eq!(
+            normalized_device_name(" Studio ").expect("valid device name"),
+            "Studio"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn set_device_name_updates_status_and_clears_draft() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept agent");
+            let mut request = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut request)
+                .await
+                .expect("read control request");
+            assert_eq!(
+                request,
+                "{\"cmd\":\"set_device_name\",\"name\":\"Studio\"}\n"
+            );
+            let status = Status {
+                local_name: Some("Studio".to_owned()),
+                ..Default::default()
+            };
+            let reply = serde_json::to_string(&Reply::ok("ok", Some(status)))
+                .expect("serialize rename reply")
+                + "\n";
+            stream
+                .write_all(reply.as_bytes())
+                .await
+                .expect("write rename reply");
+        });
+        let model = Arc::new(Mutex::new(Model {
+            device_name_draft: Some("Studio".to_owned()),
+            error: Some("old error".to_owned()),
+            ..Default::default()
+        }));
+        set_device_name(&socket, &model, " Studio ".to_owned()).await;
+        server.await.expect("control server completes");
+        {
+            let model = model.lock().expect("model mutex");
+            assert_eq!(model.status.local_name.as_deref(), Some("Studio"));
+            assert!(model.device_name_draft.is_none());
+            assert_eq!(
+                model.notice.as_deref(),
+                Some(t(Key::NoticeDeviceNameUpdated))
+            );
+            assert!(model.error.is_none());
+            assert!(!model.busy);
+        }
+
+        let invalid = Arc::new(Mutex::new(Model {
+            device_name_draft: Some("node".to_owned()),
+            ..Default::default()
+        }));
+        set_device_name(
+            Path::new("/nonexistent/limina-agent-test.sock"),
+            &invalid,
+            "node".to_owned(),
+        )
+        .await;
+        let invalid = invalid.lock().expect("model mutex");
+        assert_eq!(
+            invalid.error.as_deref(),
+            Some(t(Key::ErrorDeviceNameInvalid))
+        );
+        assert_eq!(invalid.device_name_draft.as_deref(), Some("node"));
+        assert!(!invalid.busy);
     }
 
     #[test]

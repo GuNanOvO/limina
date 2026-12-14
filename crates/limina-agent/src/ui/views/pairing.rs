@@ -2,7 +2,7 @@ use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
-use crate::model::{Action, Model, bind_address, grouped_code};
+use crate::model::{Action, DeviceDirectory, Model, bind_address, grouped_code, peer_hex};
 
 use super::super::AgentApp;
 use super::super::theme::*;
@@ -185,17 +185,16 @@ impl AgentApp {
                 ui.spinner();
                 ui.label(muted(t(Key::PairingSearching), 11.0));
             }
+            let discovered_names = DeviceDirectory::from_discovered(&model.discovered);
             for peer in &model.discovered {
                 let address = format!("{}:{}", peer.address.ip(), peer.announcement.pair_port);
                 let selected = model.address == address;
+                let name = discovered_names.label(&peer_hex(peer.announcement.peer_id));
                 if AgentApp::list_button(
                     ui,
                     i18n::format(
                         Key::PairingDiscovered,
-                        &[
-                            ("name", i18n::display_device_name(&peer.announcement.name)),
-                            ("address", address.as_str()),
-                        ],
+                        &[("name", name.as_str()), ("address", address.as_str())],
                     ),
                     selected,
                 )

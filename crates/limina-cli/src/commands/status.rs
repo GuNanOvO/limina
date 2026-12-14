@@ -60,7 +60,7 @@ fn peer_lines(status: &Status) -> Vec<String> {
     ));
     lines.push(format!(
         "{:<16} {:<10} {:<34} {:<24} yes",
-        "local",
+        status.local_name.as_deref().unwrap_or("Unnamed device"),
         short_id(&status.local_peer_id),
         status.local_peer_id,
         "-"
@@ -149,6 +149,7 @@ mod tests {
         let remote_id = hex(&peer(2).0);
         let status = Status {
             local_peer_id: local_id.clone(),
+            local_name: Some("studio".to_owned()),
             peers: vec![PeerView {
                 peer_id: remote_id.clone(),
                 name: "desk".to_owned(),
@@ -159,11 +160,18 @@ mod tests {
         };
         let lines = peer_lines(&status);
         assert_eq!(lines.len(), 3);
-        assert!(lines[1].contains("local"));
+        assert!(lines[1].contains("studio"));
+        assert!(!lines[1].contains("local"));
         assert!(lines[1].contains(&local_id));
         assert!(lines[2].contains("desk"));
         assert!(lines[2].contains(&remote_id));
         assert!(lines[2].contains("192.0.2.20:7381"));
         assert!(lines[2].contains("yes"));
+
+        let unnamed = Status {
+            local_peer_id: local_id,
+            ..Status::default()
+        };
+        assert!(peer_lines(&unnamed)[1].contains("Unnamed device"));
     }
 }

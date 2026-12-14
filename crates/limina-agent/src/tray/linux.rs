@@ -6,7 +6,7 @@ use ksni::menu::{MenuItem, StandardItem};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
-use crate::model::{Action, Model, peer_short};
+use crate::model::{Action, Model, peer_label, tray_title_label};
 
 pub struct AgentTray {
     pub model: Arc<Mutex<Model>>,
@@ -19,7 +19,10 @@ impl Tray for AgentTray {
     }
 
     fn title(&self) -> String {
-        "Limina".to_owned()
+        self.model
+            .lock()
+            .map(|model| tray_title_label(&model.status))
+            .unwrap_or_else(|_| "Limina".to_owned())
     }
 
     fn icon_name(&self) -> String {
@@ -37,7 +40,7 @@ impl Tray for AgentTray {
             .map(|model| {
                 (
                     model.mode_line(),
-                    peer_short(model.status.peer.as_deref()),
+                    peer_label(&model.status, model.status.peer.as_deref()),
                     model.status.capture == "on",
                 )
             })

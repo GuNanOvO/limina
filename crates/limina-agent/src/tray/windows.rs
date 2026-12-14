@@ -17,7 +17,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -29,7 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::i18n::{Key, t};
-use crate::model::{Action, Model};
+use crate::model::{Action, Model, tray_title_label};
 
 /// Callback message sent by the shell to the hidden window.
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
@@ -51,16 +52,23 @@ const QUIT_ID: usize = 5;
 /// Platform-neutral handle used by the model worker to refresh the menu.
 pub(crate) struct TrayHandle {
     window: isize,
+    model: Arc<Mutex<Model>>,
     // Mutex keeps the handle Sync: the worker holds `&TrayHandle` across the
-    // no-op `update` await, while only Drop touches the receiver.
+    // `update` await, while only Drop touches the receiver.
     done: Mutex<mpsc::Receiver<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl TrayHandle {
-    /// The menu is rebuilt from the model on every right-click, so there is
-    /// nothing to push when the worker changes state.
-    pub(crate) async fn update(&self) {}
+    /// Refresh the notification-area tooltip without blocking the tray thread.
+    pub(crate) async fn update(&self) {
+        let tooltip = self
+            .model
+            .lock()
+            .map(|model| tray_tooltip(&model))
+            .unwrap_or_else(|_| TOOLTIP.to_owned());
+        update_tooltip(self.window as HWND, &tooltip);
+    }
 }
 
 impl Drop for TrayHandle {
@@ -108,6 +116,7 @@ pub(crate) async fn spawn(
 ) -> Option<TrayHandle> {
     let (ready_tx, ready_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
+    let handle_model = Arc::clone(&model);
     let thread = match thread::Builder::new()
         .name("limina-tray".to_owned())
         .spawn(move || run(model, actions, ready_tx, done_tx))
@@ -121,6 +130,7 @@ pub(crate) async fn spawn(
     match ready_rx.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok(window)) => Some(TrayHandle {
             window,
+            model: handle_model,
             done: Mutex::new(done_rx),
             thread: Some(thread),
         }),
@@ -283,6 +293,10 @@ fn setup(model: Arc<Mutex<Model>>, actions: UnboundedSender<Action>) -> Result<H
             std::io::Error::last_os_error()
         ));
     }
+    let tooltip = model
+        .lock()
+        .map(|model| tray_tooltip(&model))
+        .unwrap_or_else(|_| TOOLTIP.to_owned());
     CONTEXT.with(|slot| {
         *slot.borrow_mut() = Some(Arc::new(TrayContext { model, actions }));
     });
@@ -296,7 +310,7 @@ fn setup(model: Arc<Mutex<Model>>, actions: UnboundedSender<Action>) -> Result<H
         hIcon: icon,
         ..NOTIFYICONDATAW::default()
     };
-    copy_tooltip(&mut data.szTip);
+    copy_tooltip(&mut data.szTip, &tooltip);
     // SAFETY: `data` is a fully initialized NOTIFYICONDATAW for this window
     // and the shell only reads it during the call.
     let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
@@ -524,10 +538,35 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Copy `TOOLTIP` into the fixed-size notification tooltip, leaving a NUL
+fn tray_tooltip(model: &Model) -> String {
+    let tooltip = tray_title_label(&model.status);
+    if tooltip.trim().is_empty() {
+        TOOLTIP.to_owned()
+    } else {
+        tooltip
+    }
+}
+
+fn update_tooltip(window: HWND, tooltip: &str) {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_TIP,
+        ..NOTIFYICONDATAW::default()
+    };
+    copy_tooltip(&mut data.szTip, tooltip);
+    // SAFETY: `data` identifies the live tray icon and the shell reads it
+    // synchronously during the call.
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+}
+
+/// Copy text into the fixed-size notification tooltip, leaving a NUL
 /// terminator from the zero-initialized array.
-fn copy_tooltip(tip: &mut [u16; 128]) {
-    for (slot, unit) in tip.iter_mut().zip(TOOLTIP.encode_utf16()) {
+fn copy_tooltip(tip: &mut [u16; 128], tooltip: &str) {
+    for (slot, unit) in tip.iter_mut().take(127).zip(tooltip.encode_utf16()) {
         *slot = unit;
     }
 }

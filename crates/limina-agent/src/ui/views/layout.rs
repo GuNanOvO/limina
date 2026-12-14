@@ -2,21 +2,14 @@ use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
-use crate::model::{Action, Model, peer_short};
+use crate::model::{Action, DeviceDirectory, Model};
+
+pub(crate) use crate::model::peer_hex;
 
 use super::super::AgentApp;
 use super::super::canvas::{canvas_shapes, side_aligned_position, topology_canvas};
 use super::super::modals::network_switcher;
 use super::super::theme::*;
-
-pub(crate) fn peer_hex(peer: limina_proto::PeerId) -> String {
-    let mut out = String::with_capacity(32);
-    for byte in peer.0 {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
 
 fn parse_peer_id(text: &str) -> Option<limina_proto::PeerId> {
     if text.len() != 32 {
@@ -65,34 +58,12 @@ pub(crate) fn topology_name(
     topology: &limina_layout::Topology,
     peer: limina_proto::PeerId,
 ) -> String {
-    let raw = topology.node_name(peer).unwrap_or("node");
-    let name = if raw == "paired" || raw == "node" || raw.is_empty() {
-        t(Key::CommonUnnamedDevice)
-    } else {
-        i18n::display_device_name(raw)
-    };
-    let mut short: String = name.chars().take(24).collect();
-    if name.chars().count() > 24 {
+    let label = DeviceDirectory::from_topology(topology).label(&peer_hex(peer));
+    let mut short: String = label.chars().take(24).collect();
+    if label.chars().count() > 24 {
         short.push('…');
     }
     short
-}
-
-pub(crate) fn topology_label(
-    topology: &limina_layout::Topology,
-    peer: limina_proto::PeerId,
-) -> String {
-    let raw = topology.node_name(peer).unwrap_or("node");
-    let name = if raw == "paired" || raw == "node" || raw.is_empty() {
-        t(Key::CommonUnnamedDevice)
-    } else {
-        i18n::display_device_name(raw)
-    };
-    let short = peer_short(Some(&peer_hex(peer)));
-    i18n::format(
-        Key::LayoutNodeLabel,
-        &[("name", name), ("id", short.as_str())],
-    )
 }
 
 fn side_display(side: limina_proto::Side) -> Key {
@@ -196,6 +167,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     ui.add_space(6.0);
 
     let local = parse_peer_id(&model.status.local_peer_id);
+    let names = DeviceDirectory::from_status(&model.status);
     topology_canvas(
         ui,
         &topology,
@@ -210,7 +182,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     nodes.sort_by_key(|node| {
         (
             local != Some(node.peer),
-            i18n::display_device_name(&node.name).to_ascii_lowercase(),
+            names.label(&peer_hex(node.peer)).to_ascii_lowercase(),
             peer_hex(node.peer),
         )
     });
@@ -248,18 +220,14 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let name = if node.name.is_empty() {
-                        t(Key::LayoutNodeFallback)
-                    } else {
-                        i18n::display_device_name(&node.name)
-                    };
+                    let name = names.label(&full_id);
                     ui.label(semibold(name, 16.0));
                     let id = ui
                         .add(
-                            egui::Label::new(muted(peer_short(Some(&full_id)), 12.0))
+                            egui::Label::new(muted(t(Key::CommonCopyId), 12.0))
                                 .sense(egui::Sense::click()),
                         )
-                        .on_hover_text(format!("{} · {}", full_id, t(Key::CommonCopyId)));
+                        .on_hover_text(t(Key::CommonCopyId));
                     if id.clicked() {
                         copied_id = Some(full_id.clone());
                     }
@@ -288,7 +256,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                                 ui.label(label(t(side_display(side))));
                                 let current = topology_neighbour(&topology, node.peer, side);
                                 let current_label = current
-                                    .map(|peer| topology_label(&topology, peer))
+                                    .map(|peer| names.label(&peer_hex(peer)))
                                     .unwrap_or_else(|| t(Key::CommonUnassigned).to_owned());
                                 ui.scope(|ui| {
                                     AgentApp::style_combo(ui);
@@ -317,7 +285,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                                             if ui
                                                 .selectable_label(
                                                     current == Some(other.peer),
-                                                    topology_label(&topology, other.peer),
+                                                    names.label(&peer_hex(other.peer)),
                                                 )
                                                 .clicked()
                                             {
@@ -421,6 +389,19 @@ mod tests {
         let text = peer_hex(peer);
         assert_eq!(text.len(), 32);
         assert_eq!(parse_peer_id(&text), Some(peer));
+    }
+
+    #[test]
+    fn topology_names_disambiguate_duplicate_devices() {
+        let first = limina_proto::PeerId([1; 16]);
+        let second = limina_proto::PeerId([2; 16]);
+        let mut topology = limina_layout::Topology::empty(first, "Studio");
+        topology.upsert_node(second, "Studio").expect("remote node");
+        let first_label = topology_name(&topology, first);
+        let second_label = topology_name(&topology, second);
+        assert!(first_label.starts_with("Studio ("));
+        assert!(second_label.starts_with("Studio ("));
+        assert_ne!(first_label, second_label);
     }
 
     #[test]

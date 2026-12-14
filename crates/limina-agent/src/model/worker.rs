@@ -215,6 +215,9 @@ pub async fn worker(
                             }
                         }
                     }
+                    Action::SetDeviceName(name) => {
+                        set_device_name(&socket, &model, name).await;
+                    }
                     Action::UpdateSettings(patch) => {
                         update_settings(&socket, &model, patch).await;
                     }

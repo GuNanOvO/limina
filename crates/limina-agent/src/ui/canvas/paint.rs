@@ -4,10 +4,10 @@ use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};
-use crate::model::{Action, peer_short};
+use crate::model::Action;
 
 use super::super::theme::*;
-use super::super::views::layout::{peer_hex, topology_name};
+use super::super::views::layout::topology_name;
 use super::geometry::{CanvasViewport, DeviceShape};
 use super::state::{CanvasDrag, CanvasPending, CanvasUndo};
 
@@ -133,14 +133,15 @@ pub(super) fn paint_nodes(
             MUTED,
         );
         if card.height() > 52.0 {
+            let inside_label = if active {
+                t(Key::CommonThisNode).to_owned()
+            } else {
+                topology_name(topology, node.peer)
+            };
             painter.text(
                 card.left_top() + egui::vec2(6.0, 6.0),
                 egui::Align2::LEFT_TOP,
-                if active {
-                    t(Key::CommonThisNode).to_owned()
-                } else {
-                    peer_short(Some(&peer_hex(node.peer)))
-                },
+                inside_label,
                 egui::FontId::new(11.5, semibold_family()),
                 MUTED,
             );

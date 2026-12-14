@@ -3,7 +3,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
 use crate::model::{
-    Action, Model, emergency_summary_label, input_policy_summary_label, peer_short,
+    Action, DeviceDirectory, Model, editable_local_device_name, emergency_summary_label,
+    input_policy_summary_label, local_device_label, normalized_device_name,
 };
 
 use super::super::AgentApp;
@@ -77,47 +78,55 @@ fn lease_state_label(state: Option<&str>) -> &'static str {
     }
 }
 
-fn legacy_lease_label(lease: &limina_ipc::LeaseView) -> String {
+fn legacy_lease_label(lease: &limina_ipc::LeaseView, names: &DeviceDirectory) -> String {
     i18n::format(
         Key::StatusLeaseValue,
         &[
-            ("source", &peer_short(Some(&lease.source))),
-            ("target", &peer_short(Some(&lease.target))),
+            ("source", &names.label(&lease.source)),
+            ("target", &names.label(&lease.target)),
             ("seconds", &(lease.remaining_ms / 1000).to_string()),
         ],
     )
 }
 
-fn lease_peer_label(peer: &str, state: Option<&str>, remaining_ms: u64, key: Key) -> String {
+fn lease_peer_label(
+    peer: &str,
+    state: Option<&str>,
+    remaining_ms: u64,
+    key: Key,
+    names: &DeviceDirectory,
+) -> String {
     i18n::format(
         key,
         &[
-            ("peer", &peer_short(Some(peer))),
+            ("peer", &names.label(peer)),
             ("state", lease_state_label(state)),
             ("seconds", &(remaining_ms / 1000).to_string()),
         ],
     )
 }
 
-fn outbound_label(lease: Option<&limina_ipc::LeaseView>) -> String {
+fn outbound_label(lease: Option<&limina_ipc::LeaseView>, names: &DeviceDirectory) -> String {
     match lease {
         Some(lease) => lease_peer_label(
             &lease.target,
             lease.state.as_deref(),
             lease.remaining_ms,
             Key::StatusOutboundValue,
+            names,
         ),
         None => t(Key::StatusLeaseNone).to_owned(),
     }
 }
 
-fn inbound_label(lease: Option<&limina_ipc::LeaseView>) -> String {
+fn inbound_label(lease: Option<&limina_ipc::LeaseView>, names: &DeviceDirectory) -> String {
     match lease {
         Some(lease) => lease_peer_label(
             &lease.source,
             lease.state.as_deref(),
             lease.remaining_ms,
             Key::StatusInboundValue,
+            names,
         ),
         None => t(Key::StatusLeaseNone).to_owned(),
     }
@@ -145,14 +154,67 @@ fn reject_reason_label(reason: &str) -> String {
     t(key).to_owned()
 }
 
-fn reject_label(reject: &limina_ipc::RejectView) -> String {
+fn reject_label(reject: &limina_ipc::RejectView, names: &DeviceDirectory) -> String {
     i18n::format(
         Key::StatusRejectValue,
         &[
-            ("peer", &peer_short(Some(&reject.peer))),
+            ("peer", &names.label(&reject.peer)),
             ("reason", &reject_reason_label(&reject.reason)),
         ],
     )
+}
+
+fn device_name_control(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
+    if let Some(mut draft) = model.device_name_draft.clone() {
+        let mut submit = false;
+        let mut cancel = false;
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(muted(t(Key::StatusDevice), 10.0));
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut draft)
+                    .desired_width(180.0)
+                    .char_limit(128),
+            );
+            changed = response.changed();
+            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                submit = true;
+            }
+            if AgentApp::primary_button(ui, t(Key::CommonSave), 72.0).clicked() {
+                submit = true;
+            }
+            if AgentApp::ghost_button(ui, t(Key::CommonCancel)).clicked() {
+                cancel = true;
+            }
+        });
+        if changed {
+            model.device_name_draft = Some(draft.clone());
+        }
+        if submit {
+            match normalized_device_name(&draft) {
+                Ok(name) => {
+                    model.device_name_draft = Some(draft);
+                    let _ = actions.send(Action::SetDeviceName(name));
+                }
+                Err(error) => {
+                    model.device_name_draft = Some(draft);
+                    model.error = Some(error);
+                }
+            }
+        } else if cancel {
+            model.device_name_draft = None;
+            model.error = None;
+        }
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(muted(t(Key::StatusDevice), 10.0));
+            ui.label(semibold(local_device_label(&model.status), 13.0));
+            if AgentApp::secondary_button(ui, t(Key::CommonRename), 86.0).clicked() {
+                model.device_name_draft = Some(editable_local_device_name(&model.status));
+                model.error = None;
+            }
+        });
+    }
 }
 
 fn lock_grant_label(status: &limina_ipc::Status) -> String {
@@ -225,15 +287,17 @@ impl AgentApp {
             ));
         }
 
+        let local_label = local_device_label(&model.status);
         Self::map_node(
             &painter,
             local,
             !remote_focus,
             t(Key::StatusLocalNode),
-            t(Key::StatusThisScreen),
+            &local_label,
         );
+        let names = DeviceDirectory::from_status(&model.status);
         let remote_label = peer
-            .map(|id| peer_short(Some(id)))
+            .map(|id| names.label(id))
             .unwrap_or_else(|| t(Key::StatusNotPaired).to_owned());
         Self::map_node(
             &painter,
@@ -381,9 +445,12 @@ impl AgentApp {
         ui.add_space(12.0);
         Self::focus_map(ui, model);
         ui.add_space(14.0);
+        let names = DeviceDirectory::from_status(&model.status);
 
         Self::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
+            device_name_control(ui, model, actions);
+            ui.add_space(4.0);
             Self::status_row(
                 ui,
                 t(Key::StatusParticipation),
@@ -433,23 +500,43 @@ impl AgentApp {
                 Self::status_row(
                     ui,
                     t(Key::StatusOutbound),
-                    &outbound_label(model.status.outbound.as_ref()),
+                    &outbound_label(model.status.outbound.as_ref(), &names),
                     model.status.outbound.is_some(),
                 );
                 Self::status_row(
                     ui,
                     t(Key::StatusInbound),
-                    &inbound_label(model.status.inbound.as_ref()),
+                    &inbound_label(model.status.inbound.as_ref(), &names),
                     model.status.inbound.is_some(),
                 );
             } else if let Some(lease) = model.status.lease.as_ref() {
-                Self::status_row(ui, t(Key::StatusLease), &legacy_lease_label(lease), true);
+                Self::status_row(
+                    ui,
+                    t(Key::StatusLease),
+                    &legacy_lease_label(lease, &names),
+                    true,
+                );
             } else {
-                Self::status_row(ui, t(Key::StatusOutbound), &outbound_label(None), false);
-                Self::status_row(ui, t(Key::StatusInbound), &inbound_label(None), false);
+                Self::status_row(
+                    ui,
+                    t(Key::StatusOutbound),
+                    &outbound_label(None, &names),
+                    false,
+                );
+                Self::status_row(
+                    ui,
+                    t(Key::StatusInbound),
+                    &inbound_label(None, &names),
+                    false,
+                );
             }
             if let Some(reject) = model.status.reject.as_ref() {
-                Self::status_row(ui, t(Key::StatusReject), &reject_label(reject), true);
+                Self::status_row(
+                    ui,
+                    t(Key::StatusReject),
+                    &reject_label(reject, &names),
+                    true,
+                );
             }
             Self::status_row(
                 ui,
@@ -632,6 +719,45 @@ mod tests {
         assert_eq!(reject_reason_label("FocusLock"), "edge handoff blocked");
         set_lang(Lang::Zh);
         assert_eq!(reject_reason_label("FocusLock"), "边缘切出已阻止");
+    }
+
+    #[test]
+    fn status_rows_resolve_device_names() {
+        set_lang(Lang::En);
+        let local = "01".repeat(16);
+        let remote = "02".repeat(16);
+        let status = limina_ipc::Status {
+            local_peer_id: local.clone(),
+            local_name: Some("Studio".to_owned()),
+            peers: vec![limina_ipc::PeerView {
+                peer_id: remote.clone(),
+                name: "Laptop".to_owned(),
+                address: None,
+                connected: true,
+            }],
+            ..Default::default()
+        };
+        let names = DeviceDirectory::from_status(&status);
+        let reject = limina_ipc::RejectView {
+            peer: remote.clone(),
+            epoch: 1,
+            reason: "LeaseBusy".to_owned(),
+        };
+        let text = reject_label(&reject, &names);
+        assert!(text.contains("Laptop"));
+        assert!(!text.contains("02020202"));
+        let lease = limina_ipc::LeaseView {
+            source: local,
+            target: remote,
+            epoch: 1,
+            remaining_ms: 4_000,
+            policy: "local_priority".to_owned(),
+            state: Some("active".to_owned()),
+        };
+        let text = legacy_lease_label(&lease, &names);
+        assert!(text.contains("Studio"));
+        assert!(text.contains("Laptop"));
+        assert!(!text.contains("01010101"));
     }
 
     #[test]
