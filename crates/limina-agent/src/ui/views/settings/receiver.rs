@@ -53,6 +53,7 @@ pub(super) fn section(
                 ui.add_space(6.0);
                 let mut start_capture: Option<(usize, usize)> = None;
                 let mut remove_row: Option<usize> = None;
+                let mut remove_slot: Option<(usize, usize)> = None;
                 let errors = shortcut_row_errors(&model.receiver.blocked_shortcuts);
                 for (row_index, row) in model.receiver.blocked_shortcuts.iter_mut().enumerate() {
                     egui::Frame::new()
@@ -64,6 +65,9 @@ pub(super) fn section(
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(muted(format!("{}", row_index + 1), 10.0));
                                 for (slot_index, slot) in row.slots.iter().enumerate() {
+                                    if slot_index > 0 {
+                                        ui.label(semibold("+", 12.0));
+                                    }
                                     let text = if slot.trim().is_empty() {
                                         "…".to_owned()
                                     } else {
@@ -79,27 +83,35 @@ pub(super) fn section(
                                     {
                                         start_capture = Some((row_index, slot_index));
                                     }
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new(egui::RichText::new("+").size(14.0))
-                                            .frame(false)
-                                            .min_size(egui::vec2(24.0, 28.0)),
+                                    if AgentApp::borderless_button(
+                                        ui,
+                                        egui::RichText::new("×").size(11.0),
+                                        egui::vec2(18.0, 28.0),
                                     )
-                                    .on_hover_text(t(Key::SettingsShortcutCapture))
+                                    .on_hover_text(t(Key::SettingsShortcutRemove))
                                     .clicked()
+                                    {
+                                        remove_slot = Some((row_index, slot_index));
+                                    }
+                                }
+                                if AgentApp::borderless_button(
+                                    ui,
+                                    egui::RichText::new("+").size(14.0),
+                                    egui::vec2(24.0, 28.0),
+                                )
+                                .on_hover_text(t(Key::SettingsShortcutCapture))
+                                .clicked()
                                 {
                                     row.slots.push(String::new());
                                     start_capture = Some((row_index, row.slots.len() - 1));
                                 }
-                                if ui
-                                    .add(
-                                        egui::Button::new(egui::RichText::new("×").size(13.0))
-                                            .frame(false)
-                                            .min_size(egui::vec2(24.0, 28.0)),
-                                    )
-                                    .on_hover_text(t(Key::SettingsShortcutRemove))
-                                    .clicked()
+                                if AgentApp::borderless_button(
+                                    ui,
+                                    egui::RichText::new("×").size(13.0),
+                                    egui::vec2(24.0, 28.0),
+                                )
+                                .on_hover_text(t(Key::SettingsShortcutRemove))
+                                .clicked()
                                 {
                                     remove_row = Some(row_index);
                                 }
@@ -111,6 +123,24 @@ pub(super) fn section(
                             }
                         });
                     ui.add_space(4.0);
+                }
+                if let Some((row_index, slot_index)) = remove_slot {
+                    if let Some(row) = model.receiver.blocked_shortcuts.get_mut(row_index) {
+                        row.remove_slot(slot_index);
+                    }
+                    let mut clear_capture = false;
+                    if let Some(capture) = model.shortcut_capture.as_mut() {
+                        if capture.row == row_index {
+                            if capture.slot == slot_index {
+                                clear_capture = true;
+                            } else if capture.slot > slot_index {
+                                capture.slot -= 1;
+                            }
+                        }
+                    }
+                    if clear_capture {
+                        model.shortcut_capture = None;
+                    }
                 }
                 if let Some(index) = remove_row {
                     model.receiver.blocked_shortcuts.remove(index);

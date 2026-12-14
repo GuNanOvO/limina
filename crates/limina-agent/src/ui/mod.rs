@@ -232,5 +232,14 @@ mod tests {
         run_view(&ctx, |ui| {
             AgentApp::settings_view(ui, &mut model, &mut settings, &actions);
         });
+        model.shortcut_capture = Some(crate::model::ShortcutCapture {
+            row: 0,
+            slot: 0,
+            filter: "not-a-key".to_owned(),
+            captured: Vec::new(),
+        });
+        run_view(&ctx, |ui| {
+            AgentApp::settings_view(ui, &mut model, &mut settings, &actions);
+        });
     }
 }

@@ -100,21 +100,32 @@ impl ShortcutRow {
     }
 
     pub fn apply_capture(&mut self, slot: usize, keys: &[String]) {
-        let mut slots = self.slots.clone();
-        while slots.len() < slot {
-            slots.push(String::new());
+        if keys.is_empty() {
+            return;
         }
-        if keys.len() == 1 && slot < slots.len() {
-            slots[slot] = keys[0].clone();
-            if slot + 1 == slots.len() {
-                slots.push(String::new());
+        let original_len = self.slots.len();
+        while self.slots.len() < slot {
+            self.slots.push(String::new());
+        }
+        if slot >= self.slots.len() {
+            self.slots.extend(keys.iter().cloned());
+            self.slots.push(String::new());
+            return;
+        }
+        let was_last = slot + 1 == original_len;
+        self.slots.splice(slot..=slot, keys.iter().cloned());
+        if was_last {
+            self.slots.push(String::new());
+        }
+    }
+
+    pub fn remove_slot(&mut self, slot: usize) {
+        if slot < self.slots.len() {
+            self.slots.remove(slot);
+            if self.slots.is_empty() {
+                self.slots.push(String::new());
             }
-        } else {
-            slots.truncate(slot);
-            slots.extend(keys.iter().cloned());
-            slots.push(String::new());
         }
-        self.slots = slots;
     }
 }
 
@@ -475,6 +486,15 @@ mod tests {
         let mut middle = ShortcutRow::from_chord("Ctrl+Alt+a");
         middle.apply_capture(1, &["Shift".to_owned()]);
         assert_eq!(middle.chord(), "Ctrl+Shift+a");
+        let mut multi = ShortcutRow::from_chord("Ctrl+Alt+a");
+        multi.apply_capture(1, &["Shift".to_owned(), "b".to_owned()]);
+        assert_eq!(multi.chord(), "Ctrl+Shift+b+a");
+        assert_eq!(multi.slots, vec!["Ctrl", "Shift", "b", "a"]);
+        multi.remove_slot(1);
+        assert_eq!(multi.chord(), "Ctrl+b+a");
+        multi.remove_slot(0);
+        assert_eq!(multi.chord(), "b+a");
+        assert_eq!(multi.slots, vec!["b", "a"]);
 
         let mut rows = vec![ShortcutRow::from_chord("a+b+c")];
         assert_eq!(shortcut_row_errors(&rows), vec![None]);

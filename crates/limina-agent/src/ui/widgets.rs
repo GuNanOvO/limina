@@ -217,6 +217,28 @@ impl AgentApp {
         .inner
     }
 
+    pub(crate) fn borderless_button(
+        ui: &mut egui::Ui,
+        text: egui::RichText,
+        min_size: egui::Vec2,
+    ) -> egui::Response {
+        ui.scope(|ui| {
+            ui.style_mut().visuals = borderless_visuals(ui.visuals().clone());
+            ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
+            ui.add(
+                egui::Button::new(text)
+                    .frame_when_inactive(false)
+                    .corner_radius(0)
+                    .min_size(min_size),
+            )
+        })
+        .inner
+    }
+
+    pub(crate) fn style_combo(ui: &mut egui::Ui) {
+        ui.style_mut().visuals = combo_visuals(ui.visuals().clone());
+    }
+
     pub(crate) fn ghost_button(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
         ui.scope(|ui| {
             let mut visuals = ui.visuals().clone();
@@ -412,5 +434,58 @@ impl AgentApp {
             egui::Stroke::new(1.0_f32, INK),
         );
         ui.add_space(10.0);
+    }
+}
+
+fn borderless_visuals(mut visuals: egui::Visuals) -> egui::Visuals {
+    visuals.button_frame = true;
+    visuals.widgets.inactive.bg_fill = CANVAS;
+    visuals.widgets.inactive.weak_bg_fill = CANVAS;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, INK);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, INK);
+    visuals.widgets.hovered.bg_fill = INK;
+    visuals.widgets.hovered.weak_bg_fill = INK;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, INK);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.5_f32, CANVAS);
+    visuals.widgets.active.bg_fill = ACCENT_DARK;
+    visuals.widgets.active.weak_bg_fill = ACCENT_DARK;
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5_f32, ACCENT_DARK);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, CANVAS);
+    visuals.widgets.open.bg_fill = INK;
+    visuals.widgets.open.weak_bg_fill = INK;
+    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.5_f32, INK);
+    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.5_f32, CANVAS);
+    visuals
+}
+
+fn combo_visuals(mut visuals: egui::Visuals) -> egui::Visuals {
+    visuals = borderless_visuals(visuals);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, ACCENT_DARK);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(2.0_f32, CANVAS);
+    visuals.selection.bg_fill = ACCENT;
+    visuals.selection.stroke = egui::Stroke::new(1.5_f32, INK);
+    visuals
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borderless_and_combo_hover_visuals_stay_contrasting() {
+        for visuals in [
+            borderless_visuals(egui::Visuals::light()),
+            combo_visuals(egui::Visuals::light()),
+        ] {
+            for widget in [
+                &visuals.widgets.inactive,
+                &visuals.widgets.hovered,
+                &visuals.widgets.active,
+                &visuals.widgets.open,
+            ] {
+                assert_ne!(widget.weak_bg_fill, widget.fg_stroke.color);
+                assert_ne!(widget.bg_fill, widget.fg_stroke.color);
+            }
+        }
     }
 }

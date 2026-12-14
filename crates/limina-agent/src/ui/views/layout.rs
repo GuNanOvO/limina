@@ -290,37 +290,41 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                                 let current_label = current
                                     .map(|peer| topology_label(&topology, peer))
                                     .unwrap_or_else(|| t(Key::CommonUnassigned).to_owned());
-                                egui::ComboBox::from_id_salt((
-                                    "device-side",
-                                    node.peer.0,
-                                    side as u8,
-                                ))
-                                .selected_text(current_label.clone())
-                                .width(175.0)
-                                .show_ui(ui, |ui| {
-                                    if ui
-                                        .selectable_label(
-                                            current.is_none(),
-                                            t(Key::CommonUnassigned),
-                                        )
-                                        .clicked()
-                                    {
-                                        edit = Some((node.peer, side, None));
-                                    }
-                                    for other in &nodes {
-                                        if other.peer == node.peer {
-                                            continue;
-                                        }
+                                ui.scope(|ui| {
+                                    AgentApp::style_combo(ui);
+                                    egui::ComboBox::from_id_salt((
+                                        "device-side",
+                                        node.peer.0,
+                                        side as u8,
+                                    ))
+                                    .selected_text(current_label.clone())
+                                    .width(175.0)
+                                    .show_ui(ui, |ui| {
+                                        AgentApp::style_combo(ui);
                                         if ui
                                             .selectable_label(
-                                                current == Some(other.peer),
-                                                topology_label(&topology, other.peer),
+                                                current.is_none(),
+                                                t(Key::CommonUnassigned),
                                             )
                                             .clicked()
                                         {
-                                            edit = Some((node.peer, side, Some(other.peer)));
+                                            edit = Some((node.peer, side, None));
                                         }
-                                    }
+                                        for other in &nodes {
+                                            if other.peer == node.peer {
+                                                continue;
+                                            }
+                                            if ui
+                                                .selectable_label(
+                                                    current == Some(other.peer),
+                                                    topology_label(&topology, other.peer),
+                                                )
+                                                .clicked()
+                                            {
+                                                edit = Some((node.peer, side, Some(other.peer)));
+                                            }
+                                        }
+                                    });
                                 });
                             }
                             ui.end_row();
