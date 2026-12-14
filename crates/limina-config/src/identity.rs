@@ -199,6 +199,13 @@ fn write_private_for_process(path: &Path, contents: &[u8], pid: u32) -> Result<(
         let _ = fs::remove_file(&temp);
         return Err(err.into());
     }
+    // Protect the completed temp before it becomes visible under the final
+    // name; a failure must not leave a secret with inherited access.
+    #[cfg(windows)]
+    if let Err(err) = set_private_mode(&temp, 0o600) {
+        let _ = fs::remove_file(&temp);
+        return Err(err.into());
+    }
     if let Err(err) = rename_with_retry(&temp, path) {
         let _ = fs::remove_file(&temp);
         return Err(err.into());

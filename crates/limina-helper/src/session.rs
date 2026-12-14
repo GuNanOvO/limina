@@ -51,11 +51,12 @@ fn authorized_client_with(
             return verify_signature(exe);
         }
         // Image access was denied, which is expected for a LocalSystem
-        // service queried by an ordinary user. Verify the executable the
-        // service was launched from instead, and require the pipe client to
-        // be in Session 0; `ProcessIdToSessionId` reports that without
-        // `OpenProcess`.
-        let (Some(required), Some(0)) = (required_exe, peer.session_id) else {
+        // service queried by an ordinary user. The kernel supplied the
+        // client PID, and it already matches the service PID passed on the
+        // helper command line; verify the installed image the service was
+        // launched from. Do not depend on ProcessIdToSessionId here: it can
+        // require the same process access that just failed.
+        let Some(required) = required_exe else {
             return false;
         };
         return verify_signature(required);
@@ -162,12 +163,14 @@ mod tests {
     }
 
     #[test]
-    fn service_client_without_image_access_uses_install_and_session_zero() {
+    fn service_client_without_image_access_uses_pid_and_installed_image() {
         let installed = PathBuf::from(r"C:\Program Files\Limina\limina-node.exe");
         let verify = |path: &Path| path == installed.as_path();
 
         // An ordinary user cannot open the LocalSystem service image, so
-        // `peer.exe` is None; the installed image plus Session 0 identify it.
+        // `peer.exe` and `session_id` can both be unavailable. The kernel
+        // supplied PID matches the service PID passed at helper launch, and
+        // the installed image is signature-checked.
         assert!(authorized_client_with(
             &peer(None, Some(0)),
             Some(&installed),
@@ -175,16 +178,7 @@ mod tests {
             true,
             verify,
         ));
-        // The helper's own session is not the service.
-        assert!(!authorized_client_with(
-            &peer(None, Some(2)),
-            Some(&installed),
-            Some(42),
-            true,
-            verify,
-        ));
-        // An unknown session must not be assumed to be Session 0.
-        assert!(!authorized_client_with(
+        assert!(authorized_client_with(
             &peer(None, None),
             Some(&installed),
             Some(42),

@@ -67,7 +67,9 @@ pub(crate) fn serve(listener: UnixListener, actions: UnboundedSender<Action>) {
             let mut bytes = Vec::new();
             let _ = stream.take(64).read_to_end(&mut bytes);
             if let Some(request) = Request::from_bytes(&bytes) {
-                let _ = actions.send(request.action());
+                if let Some(action) = request.action() {
+                    let _ = actions.send(action);
+                }
             }
         }
     });

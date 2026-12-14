@@ -112,13 +112,11 @@ pub(crate) fn serve(primary: Primary, actions: UnboundedSender<Action>) {
                 match error {
                     // The client connected before the server accepted it.
                     ERROR_PIPE_CONNECTED => {}
-                    // The client vanished before the server accepted it; the
-                    // instance must be reset before it can accept again.
-                    ERROR_NO_DATA => {
-                        // SAFETY: `handle` is a live server instance.
-                        unsafe { DisconnectNamedPipe(handle) };
-                        continue;
-                    }
+                    // The client connected before `ConnectNamedPipe` and has
+                    // already closed. Its bytes may still be buffered, so
+                    // fall through to ReadFile instead of dropping the
+                    // request; the trailing disconnect handles the empty case.
+                    ERROR_NO_DATA => {}
                     _ => {
                         thread::sleep(Duration::from_secs(1));
                         continue;
@@ -139,7 +137,9 @@ pub(crate) fn serve(primary: Primary, actions: UnboundedSender<Action>) {
             };
             if ok != 0 && read > 0 {
                 if let Some(request) = Request::from_bytes(&buffer[..read as usize]) {
-                    let _ = actions.send(request.action());
+                    if let Some(action) = request.action() {
+                        let _ = actions.send(action);
+                    }
                 }
             }
             // SAFETY: `handle` is a live server instance.

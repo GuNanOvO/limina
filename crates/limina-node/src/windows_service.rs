@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -33,6 +34,9 @@ const HELPER_PIPE_PREFIX: &str = r"\\.\pipe\limina-helper-";
 const HELPER_EXE: &str = "limina-helper.exe";
 const HELPER_SCAN_INTERVAL: Duration = Duration::from_millis(500);
 const HELPER_SLEEP_STEP: Duration = Duration::from_millis(50);
+/// Bound for waiting on the runtime to finish releasing leases and sending
+/// `Shutdown` before the supervisor starts its helper-exit grace.
+const HELPER_DRAIN_WAIT: Duration = Duration::from_secs(2);
 /// How long helpers get to exit on their own after the runtime sent
 /// `ReleaseAll`/`Shutdown` before termination is the fallback.
 const HELPER_EXIT_GRACE: Duration = Duration::from_secs(3);
@@ -138,26 +142,33 @@ fn run_service(
         args.helper_pipe_prefix = Some(HELPER_PIPE_PREFIX.to_owned());
     }
 
-    // Secure the data root before the log file or identity is created. A
-    // pre-created, attacker-owned `%ProgramData%\Limina` must fail closed
-    // instead of letting the service load an attacker-supplied key.
-    for root in [args.config_dir.as_deref(), args.runtime_dir.as_deref()]
-        .into_iter()
-        .flatten()
-        .filter_map(Path::parent)
-    {
-        if let Err(err) = limina_config::secure_directory(root) {
-            eprintln!(
-                "cannot secure Limina data directory {}: {err}",
-                root.display()
-            );
-            return finish(&status_handle, ServiceExitCode::Win32(3));
-        }
+    // Secure the dedicated data root before the log file or identity is
+    // created. Never take ownership of an arbitrary `--config-dir` parent.
+    let (Some(config_dir), Some(runtime_dir)) =
+        (args.config_dir.as_deref(), args.runtime_dir.as_deref())
+    else {
+        report_startup_error("--config-dir and --runtime-dir are required in service mode");
+        return finish(&status_handle, ServiceExitCode::Win32(3));
+    };
+    let Some(root) = service_data_root(config_dir, runtime_dir) else {
+        report_startup_error(
+            "service data directories must share a dedicated `Limina` parent directory",
+        );
+        return finish(&status_handle, ServiceExitCode::Win32(3));
+    };
+    if let Err(err) = limina_config::secure_directory(&root) {
+        report_startup_error(&format!(
+            "cannot secure Limina data directory {}: {err}",
+            root.display()
+        ));
+        return finish(&status_handle, ServiceExitCode::Win32(3));
     }
     crate::init_tracing();
 
+    let drained = Arc::new(AtomicBool::new(false));
     let helper_stop = Arc::clone(&stop);
     let helper_reconcile = Arc::clone(&reconcile);
+    let helper_drained = Arc::clone(&drained);
     let helper_exe = args.helper_exe.clone();
     let helper_pipe_prefix = args
         .helper_pipe_prefix
@@ -172,6 +183,7 @@ fn run_service(
                 helper_reconcile,
                 helper_exe,
                 helper_pipe_prefix,
+                helper_drained,
                 require_signature,
             )
         })
@@ -220,11 +232,14 @@ fn run_service(
             return finish(&status_handle, ServiceExitCode::ServiceSpecific(1));
         }
     };
-    let result = runtime.block_on(crate::runtime::run_with_shutdown(args, Arc::clone(&stop)));
+    let result = runtime.block_on(crate::runtime::run_with_shutdown(
+        args,
+        Arc::clone(&stop),
+        Arc::clone(&drained),
+    ));
     stop.store(true, Ordering::Release);
-    // The runtime released leases and sent ReleaseAll/Shutdown before it
-    // returned. The supervisor now gives helpers a bounded chance to exit
-    // before terminating leftovers.
+    // The supervisor waits for this flag before starting its helper-exit
+    // grace, so lease release and `Shutdown` are not raced by termination.
     let _ = stop_reporter.join();
     let _ = supervisor.join();
     if let Err(err) = result {
@@ -243,6 +258,34 @@ fn stop_pending_status() -> ServiceStatus {
         checkpoint: 2,
         wait_hint: Duration::from_secs(10),
         process_id: None,
+    }
+}
+
+/// The service only hardens a dedicated `...\Limina\{config,runtime}` tree;
+/// an arbitrary `--config-dir` parent must never be taken over as SYSTEM.
+fn service_data_root(config_dir: &Path, runtime_dir: &Path) -> Option<PathBuf> {
+    let config_root = config_dir.parent()?;
+    let runtime_root = runtime_dir.parent()?;
+    if config_root != runtime_root {
+        return None;
+    }
+    let name = config_root.file_name()?.to_str()?;
+    name.eq_ignore_ascii_case("Limina")
+        .then(|| config_root.to_path_buf())
+}
+
+/// The service has no console and tracing is not initialised yet when the
+/// data-root check fails. Leave a best-effort diagnostic for the administrator
+/// alongside the SCM error instead of silently exiting.
+fn report_startup_error(message: &str) {
+    eprintln!("{message}");
+    let path = std::env::temp_dir().join("limina-service-startup-error.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(file, "{message}");
     }
 }
 
@@ -266,6 +309,7 @@ fn supervise_helpers(
     reconcile: Arc<AtomicBool>,
     helper_exe: Option<PathBuf>,
     helper_pipe_prefix: String,
+    drained: Arc<AtomicBool>,
     require_signature: bool,
 ) {
     let node_exe = std::env::current_exe().ok();
@@ -357,7 +401,7 @@ fn supervise_helpers(
             slept += HELPER_SLEEP_STEP;
         }
     }
-    stop_helpers(&mut helpers);
+    stop_helpers(&mut helpers, &drained);
 }
 
 fn stop_helper(session: u32, helper: SessionHelper) {
@@ -373,7 +417,13 @@ fn stop_helper(session: u32, helper: SessionHelper) {
 
 /// Stop path: the runtime already asked helpers to release devices and exit,
 /// so wait a bounded time for them before terminating leftovers.
-fn stop_helpers(helpers: &mut BTreeMap<u32, SessionHelper>) {
+fn stop_helpers(helpers: &mut BTreeMap<u32, SessionHelper>, drained: &AtomicBool) {
+    // Wait for the runtime's lease release and `Shutdown` commands before
+    // starting the helper-exit grace; both sides poll the same stop flag.
+    let drain_deadline = Instant::now() + HELPER_DRAIN_WAIT;
+    while !drained.load(Ordering::Acquire) && Instant::now() < drain_deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let deadline = Instant::now() + HELPER_EXIT_GRACE;
     for (session, helper) in std::mem::take(helpers) {
         let remaining = deadline.saturating_duration_since(Instant::now());

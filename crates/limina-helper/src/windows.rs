@@ -19,7 +19,7 @@ use limina_ipc::{ControlConnection, ControlReadHalf, ControlWriteHalf, bind_curr
 use limina_proto::{InputBatch, InputEvent};
 use tokio::sync::mpsc;
 
-use crate::serve::{self, ClientSlot, RequestReader, Session, Step};
+use crate::serve::{self, ClientSlot, LineReader, RequestReader, Session, Step};
 
 /// Pointer activity frames are coalesced to this interval. A 1000 Hz mouse
 /// otherwise emits thousands of high-priority local frames per second and can
@@ -52,13 +52,58 @@ struct Args {
     session: Option<u32>,
     #[arg(long)]
     require_signature: bool,
+    /// Diagnostic log; defaults to %LOCALAPPDATA%\limina\helper-<session>.log.
+    #[arg(long)]
+    log_file: Option<PathBuf>,
 }
 
-pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
+fn default_log_path(session: Option<u32>) -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA"))?;
+    Some(
+        PathBuf::from(base)
+            .join("limina")
+            .join(format!("helper-{}.log", session.unwrap_or(0))),
+    )
+}
+
+fn init_logging(path: Option<&std::path::Path>) {
+    const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+    if let Some(path) = path {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let truncate = std::fs::metadata(path)
+            .map(|metadata| metadata.len() > MAX_LOG_BYTES)
+            .unwrap_or(false);
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).write(true);
+        if truncate {
+            options.truncate(true);
+        } else {
+            options.append(true);
+        }
+        let file = options.open(path);
+        if let Ok(file) = file {
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .init();
+            return;
+        }
+    }
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .init();
+}
+
+pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    let log_file = args
+        .log_file
+        .clone()
+        .or_else(|| default_log_path(args.session));
+    init_logging(log_file.as_deref());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -71,11 +116,19 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
 /// helper in session B against session A's pipe name, receive A's remote
 /// input, and deny A's real helper the first pipe instance.
 fn pipe_matches_session(path: &std::path::Path, session: u32) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.rsplit_once('-'))
-        .and_then(|(_, suffix)| suffix.parse::<u32>().ok())
-        == Some(session)
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let suffix = session.to_string();
+    let Some(prefix) = name.strip_suffix(&suffix) else {
+        return false;
+    };
+    // Reject `limina11` for session 1: the character before the session
+    // digits must not itself be a digit.
+    prefix
+        .chars()
+        .last()
+        .is_none_or(|character| !character.is_ascii_digit())
 }
 
 async fn accept_clients(args: Args) -> Result<(), Box<dyn std::error::Error>> {
@@ -160,6 +213,12 @@ struct WindowsState {
 }
 
 impl WindowsState {
+    fn release_injected(&mut self) {
+        if let Some(injector) = self.injector.as_mut() {
+            let _ = injector.release_all();
+        }
+    }
+
     /// Report the current integrity state. `initial` starts a new connection
     /// at generation 1 and always writes a frame, even when capture is ready;
     /// the daemon must learn the state immediately instead of waiting for the
@@ -272,6 +331,9 @@ impl HelperBackend for WindowsState {
     }
 
     async fn grab(&mut self) -> Reply {
+        if self.blocked {
+            return Reply::error("capture blocked by the Windows integrity boundary");
+        }
         let Some(capture) = self.capture.as_mut() else {
             return Reply::error("capture stopped");
         };
@@ -315,6 +377,10 @@ impl HelperBackend for WindowsState {
     }
 
     async fn apply(&mut self, batch: &InputBatch) -> Reply {
+        if self.blocked {
+            self.release_injected();
+            return Reply::error("capture blocked by the Windows integrity boundary");
+        }
         if self.injector.is_none() {
             match Injector::new() {
                 Ok(value) => self.injector = Some(value),
@@ -333,6 +399,10 @@ impl HelperBackend for WindowsState {
     }
 
     async fn apply_fast(&mut self, batch: &InputBatch) -> Option<Reply> {
+        if self.blocked {
+            self.release_injected();
+            return None;
+        }
         if self.injector.is_none() {
             if let Ok(value) = Injector::new() {
                 self.injector = Some(value);
@@ -468,7 +538,8 @@ async fn send_outputs(
 }
 
 async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
-    let (mut read, write) = connection.into_split();
+    let (read, write) = connection.into_split();
+    let mut read = LineReader::spawn(read);
     let mut capture = Capture::start()?;
     capture.pause().await?;
     let local_events = capture
@@ -541,10 +612,12 @@ mod tests {
             Path::new(r"\\.\pipe\limina-dev-12"),
             12
         ));
+        assert!(pipe_matches_session(Path::new(r"\\.\pipe\limina1"), 1));
         assert!(!pipe_matches_session(
             Path::new(r"\\.\pipe\limina-helper-2"),
             1
         ));
+        assert!(!pipe_matches_session(Path::new(r"\\.\pipe\limina11"), 1));
         assert!(!pipe_matches_session(
             Path::new(r"\\.\pipe\limina-helper"),
             1

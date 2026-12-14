@@ -27,6 +27,8 @@ pub(crate) enum Request {
     Pair,
     Layout,
     Settings,
+    /// A second minimized/autostart launch must not reveal the primary.
+    Quiet,
 }
 
 impl Request {
@@ -36,6 +38,7 @@ impl Request {
             Self::Pair => "pair",
             Self::Layout => "layout",
             Self::Settings => "settings",
+            Self::Quiet => "quiet",
         }
     }
 
@@ -49,16 +52,18 @@ impl Request {
             "pair" => Self::Pair,
             "layout" => Self::Layout,
             "settings" => Self::Settings,
+            "quiet" => Self::Quiet,
             _ => Self::Show,
         })
     }
 
-    pub(crate) fn action(self) -> Action {
+    pub(crate) fn action(self) -> Option<Action> {
         match self {
-            Self::Show => Action::Show,
-            Self::Pair => Action::Pair,
-            Self::Layout => Action::ShowLayout,
-            Self::Settings => Action::ShowSettings,
+            Self::Show => Some(Action::Show),
+            Self::Pair => Some(Action::Pair),
+            Self::Layout => Some(Action::ShowLayout),
+            Self::Settings => Some(Action::ShowSettings),
+            Self::Quiet => None,
         }
     }
 }
@@ -75,6 +80,7 @@ mod tests {
             Request::Pair,
             Request::Layout,
             Request::Settings,
+            Request::Quiet,
         ] {
             assert_eq!(
                 Request::from_bytes(request.as_str().as_bytes()),
@@ -88,7 +94,8 @@ mod tests {
         assert_eq!(Request::from_bytes(b"unknown"), Some(Request::Show));
         assert_eq!(Request::from_bytes(b"  \n"), None);
         assert_eq!(Request::from_bytes(b""), None);
-        assert!(matches!(Request::Pair.action(), Action::Pair));
-        assert!(matches!(Request::Layout.action(), Action::ShowLayout));
+        assert!(matches!(Request::Pair.action(), Some(Action::Pair)));
+        assert!(matches!(Request::Layout.action(), Some(Action::ShowLayout)));
+        assert!(Request::Quiet.action().is_none());
     }
 }

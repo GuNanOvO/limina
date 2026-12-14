@@ -59,7 +59,8 @@ if (@($binaryVersions | Sort-Object -Unique).Count -ne 1) {
     throw "staged binaries report inconsistent FileVersion: $($binaryVersions -join ', ')"
 }
 $fileVersion = [string]$binaryVersions[0]
-if (-not ($fileVersion -eq $Version -or $fileVersion.StartsWith("$Version."))) {
+$numericFileVersion = ($fileVersion -split '[-+]')[0]
+if (-not ($numericFileVersion -eq $Version -or $numericFileVersion.StartsWith("$Version."))) {
     throw "MSI version $Version does not match staged binary FileVersion $fileVersion"
 }
 if ($Sign) {

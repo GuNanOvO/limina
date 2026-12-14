@@ -63,15 +63,16 @@ use windows_sys::Win32::System::Pipes::{
     WaitNamedPipeW,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTS_SESSION_INFOW, WTS_SESSIONSTATE_LOCK, WTSActive,
-    WTSEnumerateSessionsW, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
+    ProcessIdToSessionId, WTS_SESSION_INFOW, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
+    WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
     WTSQueryUserToken, WTSSessionInfoEx,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessAsUserW,
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResetEvent,
-    STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW,
+    CreateProcessAsUserW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, ResetEvent, ResumeThread, STARTUPINFOW, TerminateProcess,
+    WaitForSingleObject,
 };
 
 use super::command_line::append_arg;
@@ -783,6 +784,16 @@ pub fn active_session_id() -> Option<u32> {
     active_sessions().into_iter().next()
 }
 
+fn session_lock_state(flags: u32) -> Option<bool> {
+    match flags {
+        WTS_SESSIONSTATE_LOCK => Some(true),
+        WTS_SESSIONSTATE_UNLOCK => Some(false),
+        // UNKNOWN (0xFFFF_FFFF) or an unexpected value must fail closed;
+        // treating it as unlocked would open the lock gate.
+        _ => None,
+    }
+}
+
 /// Whether the session's input desktop is locked. `None` means the query is
 /// unavailable and callers must fail closed.
 pub fn session_locked(session: u32) -> Option<bool> {
@@ -806,8 +817,8 @@ pub fn session_locked(session: u32) -> Option<bool> {
         let info = unsafe { &*(buffer.cast::<WTSINFOEXW>()) };
         if info.Level == 1 {
             // SAFETY: Level 1 selects the level-1 arm of the union.
-            let flags = unsafe { info.Data.WTSInfoExLevel1.SessionFlags };
-            Some(flags == WTS_SESSIONSTATE_LOCK as i32)
+            let flags = unsafe { info.Data.WTSInfoExLevel1.SessionFlags } as u32;
+            session_lock_state(flags)
         } else {
             None
         }
@@ -962,7 +973,7 @@ pub fn spawn_session_helper(
         lpDesktop: desktop.as_ptr() as *mut u16,
         ..STARTUPINFOW::default()
     };
-    let mut process = PROCESS_INFORMATION::default();
+    let mut process_info = PROCESS_INFORMATION::default();
     // SAFETY: all buffers are NUL-terminated and live for the call; the
     // returned process/thread handles are owned or closed below.
     let created = unsafe {
@@ -973,11 +984,11 @@ pub fn spawn_session_helper(
             null(),
             null(),
             0,
-            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
             environment.0 as *const c_void,
             null(),
             &startup,
-            &mut process,
+            &mut process_info,
         )
     };
     // Capture the error before DestroyEnvironmentBlock can overwrite it.
@@ -986,23 +997,42 @@ pub fn spawn_session_helper(
     if created == 0 {
         return Err(create_error);
     }
-    if !process.hThread.is_null() {
-        // SAFETY: CreateProcessAsUserW returned this thread handle.
-        unsafe { CloseHandle(process.hThread) };
-    }
-    let pid = process.dwProcessId;
-    let process = OwnedHandle::new(process.hProcess)?;
-    // SAFETY: the job and process handles are live; assigning while the
-    // process handle is open guarantees the helper cannot escape the job.
+    let pid = process_info.dwProcessId;
+    let process = OwnedHandle::new(process_info.hProcess)?;
+    // Assign while the helper is still suspended, so it cannot spawn a child
+    // or observe the desktop before it is inside the kill-on-close job.
+    // SAFETY: the job and process handles are live.
     if unsafe { AssignProcessToJobObject(job.job.raw(), process.raw()) } == 0 {
         let error = io::Error::last_os_error();
-        // SAFETY: the helper was just created by this process and must not
-        // outlive a failed assignment.
+        // SAFETY: the helper is suspended and must not outlive a failed
+        // assignment.
         let _ = unsafe { TerminateProcess(process.raw(), 1) };
+        if !process_info.hThread.is_null() {
+            // SAFETY: CreateProcessAsUserW returned this thread handle.
+            unsafe { CloseHandle(process_info.hThread) };
+        }
         return Err(io::Error::new(
             error.kind(),
             format!("cannot assign the session helper to the service job object: {error}"),
         ));
+    }
+    if !process_info.hThread.is_null() {
+        // SAFETY: the thread belongs to the process just created; the process
+        // handle keeps it alive until here.
+        let resumed = unsafe { ResumeThread(process_info.hThread) };
+        // SAFETY: CreateProcessAsUserW returned this thread handle.
+        unsafe { CloseHandle(process_info.hThread) };
+        if resumed == u32::MAX {
+            let error = io::Error::last_os_error();
+            // SAFETY: the helper is still suspended and unusable.
+            let _ = unsafe { TerminateProcess(process.raw(), 1) };
+            return Err(error);
+        }
+    } else {
+        // A successful CreateProcessAsUserW always returns a thread handle.
+        // SAFETY: the helper is still suspended and unusable.
+        let _ = unsafe { TerminateProcess(process.raw(), 1) };
+        return Err(io::Error::other("helper process has no thread handle"));
     }
     Ok(SessionHelper { pid, process })
 }
@@ -1263,6 +1293,14 @@ mod tests {
         let user = TokenUserSid::from_token(token.raw()).expect("token user");
         assert!(!user.sid().is_null());
         local_system_sid().expect("LocalSystem SID");
+    }
+
+    #[test]
+    fn unknown_session_lock_state_fails_closed() {
+        assert_eq!(session_lock_state(WTS_SESSIONSTATE_LOCK), Some(true));
+        assert_eq!(session_lock_state(WTS_SESSIONSTATE_UNLOCK), Some(false));
+        assert_eq!(session_lock_state(u32::MAX), None);
+        assert_eq!(session_lock_state(7), None);
     }
 
     #[test]

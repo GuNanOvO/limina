@@ -5,6 +5,7 @@ use super::*;
 pub(super) async fn run_inner(
     args: Args,
     shutdown: Option<Arc<AtomicBool>>,
+    drained: Option<Arc<AtomicBool>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let paths = match (&args.config_dir, &args.runtime_dir) {
         (Some(config), Some(runtime)) => Paths::from_dirs(config, runtime),
@@ -385,6 +386,7 @@ pub(super) async fn run_inner(
         clipboard_active: HashMap::new(),
         shutdown_requested: false,
         shutdown,
+        drained,
         settings_path,
         settings,
         shortcut_filter: ShortcutFilter::new(shortcut_rules),

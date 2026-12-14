@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use limina_helper::Request;
 use limina_helper::dispatch::{self, HelperBackend, Reply};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use tokio::sync::mpsc;
 
 /// Exclusive occupancy of the helper's single capture backend.
 ///
@@ -79,6 +81,64 @@ pub(crate) trait RequestReader {
         &'a mut self,
         line: &'a mut String,
     ) -> io::Result<Option<&'a str>>;
+}
+
+/// Cancel-safe request reader.
+///
+/// `AsyncBufReadExt::read_line` is not cancel safe: `serve` polls it inside a
+/// `select!`, so a partially received frame would lose its prefix. A
+/// dedicated task owns the actual read and forwards complete lines over a
+/// channel; the `select!` branch only awaits the channel.
+pub(crate) struct LineReader {
+    lines: mpsc::Receiver<io::Result<Option<String>>>,
+}
+
+impl LineReader {
+    pub(crate) fn spawn<R>(mut reader: R) -> Self
+    where
+        R: AsyncBufRead + Unpin + Send + 'static,
+    {
+        let (tx, lines) = mpsc::channel(8);
+        tokio::spawn(async move {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(None)).await;
+                        return;
+                    }
+                    Ok(_) => {
+                        let text = line.trim_end_matches(['\r', '\n']).to_owned();
+                        if tx.send(Ok(Some(text))).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err)).await;
+                        return;
+                    }
+                }
+            }
+        });
+        Self { lines }
+    }
+}
+
+impl RequestReader for LineReader {
+    async fn read_request_line<'a>(
+        &'a mut self,
+        line: &'a mut String,
+    ) -> io::Result<Option<&'a str>> {
+        match self.lines.recv().await {
+            Some(Ok(Some(text))) => {
+                *line = text;
+                Ok(Some(line.as_str()))
+            }
+            Some(Ok(None)) | None => Ok(None),
+            Some(Err(err)) => Err(err),
+        }
+    }
 }
 
 /// Platform half of one helper connection.

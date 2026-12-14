@@ -20,7 +20,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
 use crate::auth::{ClientSlot, accept_client};
-use crate::serve::{self, RequestReader, Session, Step};
+use crate::serve::{self, LineReader, RequestReader, Session, Step};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -401,7 +401,7 @@ pub(crate) async fn handle_client(stream: UnixStream) -> io::Result<()> {
         monitor_tick,
         watchdog_tick,
     };
-    let mut reader = BufReader::new(read);
+    let mut reader = LineReader::spawn(BufReader::new(read));
     let result = serve::serve(&mut reader, &mut session).await;
     writer.abort();
     result

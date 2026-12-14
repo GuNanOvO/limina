@@ -282,7 +282,10 @@ mod win32 {
         // SAFETY: `pid` is writable and the window handle is valid.
         unsafe { GetWindowThreadProcessId(window, &mut pid) };
         if pid == 0 {
-            return ForegroundQuery::Unavailable;
+            // The window was destroyed between the two calls. This is a
+            // normal transient desktop state, not an unreadable integrity
+            // level; blocking here would tear down live leases for one tick.
+            return ForegroundQuery::NoWindow;
         }
         // SAFETY: OpenProcess with query-limited access does not require
         // injection rights; the returned handle is closed below.

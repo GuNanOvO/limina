@@ -42,6 +42,7 @@ pub async fn worker(
                             }
                         } else {
                             set_visible(&model, false);
+                            hide(&repaint);
                         }
                     }
                     Action::Refresh => refresh(&socket, &model).await,

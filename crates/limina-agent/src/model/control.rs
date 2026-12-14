@@ -247,6 +247,18 @@ pub(super) fn wake(repaint: &Arc<Mutex<Option<eframe::egui::Context>>>, activate
     }
 }
 
+/// Unmap the toplevel for a tray hide. Linux previously relied on `wake`
+/// sending `Visible(false)`; that path is now explicit so a Hide does not
+/// degrade to a taskbar minimize with an unpainted restored window.
+pub(super) fn hide(repaint: &Arc<Mutex<Option<eframe::egui::Context>>>) {
+    if let Ok(ctx) = repaint.lock() {
+        if let Some(ctx) = ctx.as_ref() {
+            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(false));
+            ctx.request_repaint();
+        }
+    }
+}
+
 /// Real minimize on Windows; hiding to the tray stays with `Action::Hide`.
 #[cfg(windows)]
 pub(super) fn minimize(repaint: &Arc<Mutex<Option<eframe::egui::Context>>>) {

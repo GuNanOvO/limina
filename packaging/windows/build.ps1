@@ -66,6 +66,10 @@ try {
         $detail = ($staged | ForEach-Object { "$($_.Name)=$($_.Version)" }) -join ", "
         throw "staged binaries report inconsistent FileVersion: $detail"
     }
+    $binaryVersion = [string]$versions[0]
+    if (($binaryVersion -split '[-+]')[0] -ne (($Version -split '[-+]')[0])) {
+        throw "package version $Version does not match binary FileVersion $binaryVersion"
+    }
 
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Get-ChildItem -Path $stage -Force | Remove-Item -Recurse -Force

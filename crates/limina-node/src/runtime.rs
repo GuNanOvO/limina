@@ -633,15 +633,16 @@ async fn windows_session_monitor(events: mpsc::Sender<Event>, target_uid: u32) {
 }
 
 pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    run_inner(args, None).await
+    run_inner(args, None, None).await
 }
 
 #[cfg(windows)]
 pub(crate) async fn run_with_shutdown(
     args: Args,
     shutdown: Arc<AtomicBool>,
+    drained: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    run_inner(args, Some(shutdown)).await
+    run_inner(args, Some(shutdown), Some(drained)).await
 }
 
 fn in_corner_deadzone(along: u16, extent: i32, deadzone_px: u16) -> bool {
@@ -709,6 +710,7 @@ struct Runtime {
     clipboard_active: HashMap<[u8; 16], PeerId>,
     shutdown_requested: bool,
     shutdown: Option<Arc<AtomicBool>>,
+    drained: Option<Arc<AtomicBool>>,
     settings_path: PathBuf,
     settings: LocalSettings,
     shortcut_filter: ShortcutFilter,
@@ -868,6 +870,9 @@ impl Runtime {
                 .is_some_and(|shutdown| shutdown.load(Ordering::Acquire))
             {
                 self.shutdown_for_service().await;
+                if let Some(drained) = self.drained.as_ref() {
+                    drained.store(true, Ordering::Release);
+                }
                 return Ok(());
             }
             let wake = tokio::select! {
@@ -1089,11 +1094,16 @@ impl Runtime {
                 // session instead of staying blocked forever.
                 let was_blocked = self.session.on_helper_disconnected(self.target_uid);
                 self.capture_block_reason = None;
+                self.local_capture = false;
+                self.pending_input_ack = None;
                 if was_blocked {
-                    self.local_capture = false;
-                    self.pending_input_ack = None;
                     self.pending.clear();
                     self.deferred_pointer.clear();
+                }
+                if let Ok(mut status) = self.shared_status.lock() {
+                    status.enabled = self.session.capture_intent == CaptureIntent::On;
+                    status.capture_effective = false;
+                    status.capture_block_reason = None;
                 }
             }
             Event::HelperCaptureBlocked { reason, generation } => {
@@ -1736,6 +1746,7 @@ mod runtime_event_tests {
             clipboard_active: HashMap::new(),
             shutdown_requested: false,
             shutdown: None,
+            drained: None,
             settings_path,
             settings,
             shortcut_filter: ShortcutFilter::new(Vec::new()),

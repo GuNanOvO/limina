@@ -39,7 +39,16 @@ function Wait-ServiceState([string]$Name, [string]$Desired, [int]$Seconds) {
     return $false
 }
 
+function Assert-NotReparsePoint([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $item = Get-Item -LiteralPath $Path -Force
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "refusing to change ownership/DACL through a reparse point: $Path"
+    }
+}
+
 function Protect-LiminaDirectory([string]$Path) {
+    Assert-NotReparsePoint $Path
     New-Item -ItemType Directory -Force -Path $Path | Out-Null
     $icacls = Join-Path $env:SystemRoot "System32\icacls.exe"
     # Take ownership first: a standard user can pre-create the ProgramData
@@ -64,6 +73,7 @@ function Protect-LiminaDirectory([string]$Path) {
     # Existing pre-created files must be re-owned and reset too; adding a
     # directory ACE alone would leave their old DACLs in place.
     foreach ($file in @(Get-ChildItem -LiteralPath $Path -Force -File -ErrorAction SilentlyContinue)) {
+        Assert-NotReparsePoint $file.FullName
         & $icacls $file.FullName /setowner "*S-1-5-18" | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "could not take ownership of $($file.FullName)" }
         $fileAcl = New-Object System.Security.AccessControl.FileSecurity
@@ -137,7 +147,8 @@ if ($RequireSignature) {
     Write-Warning "Signature verification is disabled; do not deploy this service outside local development."
 }
 
-if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+$serviceExisted = [bool](Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)
+if ($serviceExisted) {
     if (-not $Upgrade) {
         throw "service already exists: $ServiceName; use -Upgrade for a controlled reinstall"
     }
@@ -153,6 +164,19 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
 }
 
 if ($DataRoot -eq "") { $DataRoot = Join-Path $env:ProgramData "Limina" }
+if ((Split-Path -Leaf $DataRoot) -ne "Limina") {
+    throw "-DataRoot must end with a dedicated `Limina` directory: $DataRoot"
+}
+if (-not $serviceExisted -and (Test-Path -LiteralPath $DataRoot)) {
+    Assert-NotReparsePoint $DataRoot
+    $ownerSid = (Get-Acl -LiteralPath $DataRoot).GetOwner(
+        [System.Security.Principal.SecurityIdentifier]).Value
+    if ($ownerSid -notin @("S-1-5-18", "S-1-5-32-544")) {
+        # A fresh install must not adopt a standard user's pre-created tree;
+        # deleting it also removes any planted identity/TLS/peer files.
+        Remove-Item -LiteralPath $DataRoot -Recurse -Force
+    }
+}
 $configDir = Join-Path $DataRoot "config"
 $runtimeDir = Join-Path $DataRoot "runtime"
 Protect-LiminaDirectory $DataRoot

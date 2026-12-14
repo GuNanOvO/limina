@@ -19,7 +19,9 @@
     <Icon Id="AppIcon" SourceFile="$(var.IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
 
-    <Launch Condition="VersionNT64 AND VersionNT &gt;= 1000"
+    <!-- VersionNT is 603 on Windows 10/11 (compatibility shim); WindowsBuild
+         carries the real build number (10240+ = Windows 10). -->
+    <Launch Condition="VersionNT64 AND WindowsBuild &gt;= 10240"
             Message="Limina requires 64-bit Windows 10 or later." />
 
     <StandardDirectory Id="ProgramFiles64Folder">
@@ -125,25 +127,20 @@
     </Component>
 
     <!--
-      Windows Installer can only add ACEs here; the node replaces the DACL with
-      a protected owner+SYSTEM+Administrators ACL when it first starts.
+      Do not change ownership or DACLs here: MSI path operations would follow a
+      pre-created junction. The SYSTEM service verifies the tree is not a
+      reparse point and installs the protected ACL before opening its log.
     -->
     <Component Id="DataFolder" Directory="LiminaDataFolder" Guid="EB96933F-28D7-4396-9E64-D6F067DB6267">
-      <CreateFolder>
-        <util:PermissionEx User="SYSTEM" GenericAll="yes" />
-      </CreateFolder>
+      <CreateFolder />
       <RegistryValue Root="HKLM" Key="Software\Limina" Name="DataFolder" Type="integer" Value="1" KeyPath="yes" />
     </Component>
     <Component Id="ConfigFolder" Directory="ConfigDir" Guid="E474DD68-9FFB-44D6-8A61-059AD2A9ED8F">
-      <CreateFolder>
-        <util:PermissionEx User="SYSTEM" GenericAll="yes" />
-      </CreateFolder>
+      <CreateFolder />
       <RegistryValue Root="HKLM" Key="Software\Limina" Name="ConfigFolder" Type="integer" Value="1" KeyPath="yes" />
     </Component>
     <Component Id="RuntimeFolder" Directory="RuntimeDir" Guid="E8BC9F7C-A4FE-4E2A-8195-D126AB9FB37F">
-      <CreateFolder>
-        <util:PermissionEx User="SYSTEM" GenericAll="yes" />
-      </CreateFolder>
+      <CreateFolder />
       <RegistryValue Root="HKLM" Key="Software\Limina" Name="RuntimeFolder" Type="integer" Value="1" KeyPath="yes" />
     </Component>
 

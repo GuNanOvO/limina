@@ -132,7 +132,9 @@ fn main() -> eframe::Result<()> {
         tracing::error!("XDG_RUNTIME_DIR is not set");
         return Ok(());
     };
-    let request = if args.pair {
+    let request = if args.minimized && !args.pair && args.view.is_none() {
+        instance::Request::Quiet
+    } else if args.pair {
         instance::Request::Pair
     } else {
         match args.view {

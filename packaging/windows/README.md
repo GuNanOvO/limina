@@ -62,11 +62,14 @@ Service mode always uses the explicit `%ProgramData%\Limina` paths above.
 
 Identity and TLS private keys are written through a `name.tmp.<pid>` file,
 closed before the atomic rename, and renamed with a short retry for transient
-Windows sharing violations. On Windows an `icacls` DACL then replaces
-inherited access with the current user (or `OWNER RIGHTS` when the lookup
-fails) plus SYSTEM; directories also keep Administrators. Windows Installer
-can only add ACEs to the `%ProgramData%` directories, so the service applies
-the protected DACL itself when it first loads its identity.
+Windows sharing violations. On Windows the service takes ownership, resets
+the DACL to remove every explicit ACE, and grants only the process user,
+SYSTEM, and (for directories) Administrators. A failed SID lookup or an
+untrusted/reparse-point path fails closed. The MSI only creates the
+`%ProgramData%` directories; it deliberately performs no owner/DACL rewrite
+that could follow a pre-created junction. The service hardens the whole data
+root before it opens the log or loads its identity, and the script installer
+rejects reparse points before taking ownership.
 
 ## Scope
 

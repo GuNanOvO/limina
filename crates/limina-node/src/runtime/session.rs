@@ -331,6 +331,19 @@ pub(super) async fn helper_capture_ready(runtime: &mut Runtime, generation: u32)
         .session
         .ready_capture(generation, last_logind.as_ref(), runtime.target_uid)
     {
+        // A normal helper reconnect also starts at generation 1. The gate is
+        // not blocked, so there is nothing to clear, but the helper may have
+        // re-grabbed during `HelperSession::start`; re-apply the desired
+        // capture so `local_capture` and `Status.capture_effective` agree.
+        let desired = runtime
+            .session
+            .capture_desired(runtime.focus, runtime.local);
+        runtime.apply_capture(desired).await;
+        if let Ok(mut status) = runtime.shared_status.lock() {
+            status.enabled = runtime.session.capture_intent == CaptureIntent::On;
+            status.capture_effective = runtime.local_capture;
+            status.capture_block_reason = None;
+        }
         return;
     }
     tracing::info!(
