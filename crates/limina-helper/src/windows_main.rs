@@ -11,10 +11,10 @@ use clap::Parser;
 use limina_helper::dispatch::{self, HelperBackend, Reply};
 use limina_helper::session::authorized_client;
 use limina_helper::{Request, WireMessage};
-use limina_input::windows::display;
+use limina_input::windows::display::{self, DisplayMonitor};
 use limina_input::windows::{Capture, Injector, WindowsMonitorEvent};
 use limina_ipc::{ControlConnection, ControlWriteHalf, bind_current_user};
-use limina_proto::{InputBatch, InputEvent, OutputAnnounce};
+use limina_proto::{InputBatch, InputEvent};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Parser)]
@@ -86,6 +86,63 @@ struct WindowsState {
     injector: Option<Injector>,
     write: ControlWriteHalf,
     stopping: bool,
+    monitors: Vec<DisplayMonitor>,
+    last_edge: Option<(u16, &'static str)>,
+}
+
+impl WindowsState {
+    async fn forward_input(&mut self, event: InputEvent) -> std::io::Result<()> {
+        self.write
+            .write_json_line(&WireMessage::Events {
+                events: vec![event],
+            })
+            .await?;
+        if event.kind != 0 {
+            return Ok(());
+        }
+        let Some((x, y)) = display::cursor_position() else {
+            return Ok(());
+        };
+        let edge = display::edge_at(&self.monitors, x, y, 1);
+        let key = edge.as_ref().map(|edge| (edge.output, edge.side));
+        if key == self.last_edge {
+            return Ok(());
+        }
+        self.last_edge = key;
+        let Some(edge) = edge else {
+            return Ok(());
+        };
+        let extent = match edge.side {
+            "left" | "right" => edge.height,
+            _ => edge.width,
+        };
+        let position = match edge.side {
+            "left" | "right" => edge.y,
+            _ => edge.x,
+        };
+        let along = if extent > 0 {
+            (i64::from(position.max(0)) * 1000 / i64::from(extent)).clamp(0, 1000) as u16
+        } else {
+            0
+        };
+        self.write
+            .write_json_line(&WireMessage::Edge {
+                output: edge.output,
+                side: edge.side.to_owned(),
+                x: edge.x,
+                y: edge.y,
+                width: edge.width,
+                height: edge.height,
+            })
+            .await?;
+        tracing::debug!(
+            output = edge.output,
+            side = edge.side,
+            along,
+            "outer edge reached"
+        );
+        Ok(())
+    }
 }
 
 impl HelperBackend for WindowsState {
@@ -179,16 +236,19 @@ impl HelperBackend for WindowsState {
     }
 }
 
-fn current_outputs() -> Vec<OutputAnnounce> {
+fn current_monitors() -> Vec<DisplayMonitor> {
     let mut monitors = display::monitors();
     display::sort_monitors(&mut monitors);
-    display::output_announces(&monitors)
+    monitors
 }
 
-async fn send_outputs(write: &mut ControlWriteHalf) -> std::io::Result<()> {
+async fn send_outputs(
+    write: &mut ControlWriteHalf,
+    monitors: &[DisplayMonitor],
+) -> std::io::Result<()> {
     write
         .write_json_line(&WireMessage::Outputs {
-            outputs: current_outputs(),
+            outputs: display::output_announces(monitors),
         })
         .await
 }
@@ -218,8 +278,10 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
         injector: None,
         write,
         stopping: false,
+        monitors: current_monitors(),
+        last_edge: None,
     };
-    send_outputs(&mut state.write).await?;
+    send_outputs(&mut state.write, &state.monitors).await?;
     // WM_DISPLAYCHANGE only sets a flag in the hook thread; this poll turns
     // it into a fresh monitor enumeration without blocking the hook callback.
     let mut display_tick = tokio::time::interval_at(
@@ -256,12 +318,14 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
             }
             _ = display_tick.tick() => {
                 if state.capture.take_display_change() {
-                    send_outputs(&mut state.write).await?;
+                    state.monitors = current_monitors();
+                    state.last_edge = None;
+                    send_outputs(&mut state.write, &state.monitors).await?;
                 }
             }
             event = state.events.recv() => {
                 if let Some(event) = event {
-                    state.write.write_json_line(&WireMessage::Events { events: vec![event] }).await?;
+                    state.forward_input(event).await?;
                 }
             }
             local = state.local_events.recv() => {

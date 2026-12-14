@@ -34,6 +34,12 @@ pub(crate) enum Event {
         along: u16,
         reply: oneshot::Sender<Reply>,
     },
+    /// Windows helper physical outer-edge report. No bridge reply is held.
+    HelperEdge {
+        output: u16,
+        side: Side,
+        along: u16,
+    },
     OutputsReported {
         revision: u64,
         outputs: Vec<OutputAnnounce>,

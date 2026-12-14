@@ -47,6 +47,7 @@ use crate::status_view::{network_views, peer_views, publish_peer_outputs, refres
 use limina_node::emergency::{EmergencyConfig, EmergencyOutcome, EmergencyRouter};
 use limina_node::watchdog::FocusWatchdog;
 
+mod edge;
 mod lease;
 mod manual;
 mod session;
@@ -1866,6 +1867,15 @@ impl Runtime {
                 self.on_edge_command_inner(output, side, along, reply, true)
                     .await
             }
+            Event::HelperEdge {
+                output,
+                side,
+                along,
+            } => {
+                let (reply, _drop) = oneshot::channel();
+                self.on_edge_command_inner(output, side, along, reply, true)
+                    .await;
+            }
             Event::EdgeHandoffProbe {
                 output,
                 side,
@@ -2240,271 +2250,6 @@ impl Runtime {
         in_corner_deadzone(along, extent, self.settings.corner_deadzone_px)
     }
 
-    async fn on_edge_command_inner(
-        &mut self,
-        output: u16,
-        side: Side,
-        along: u16,
-        reply: oneshot::Sender<Reply>,
-        allow_dwell: bool,
-    ) {
-        if self.network_presence != NetworkPresence::Active {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::CaptureSuspended,
-                "capture is suspended",
-            ));
-            return;
-        }
-        if self
-            .edge_suppressed_until
-            .is_some_and(|until| Instant::now() < until)
-        {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::EntryEdgeSuppressed,
-                "entry edge suppressed",
-            ));
-            return;
-        }
-        if self.corner_deadzone_hit(output, side, along) {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::EdgeDeadzone,
-                "edge crossing is inside a corner deadzone",
-            ));
-            return;
-        }
-        let target = self
-            .layout
-            .lock()
-            .expect("layout mutex")
-            .resolve(output, side);
-        let Some((target, target_output)) = target else {
-            let _ = reply.send(
-                Reply::coded(ReplyCode::NoPeerOnEdge, "no peer on that edge")
-                    .with_param("output", output.to_string())
-                    .with_param("side", side.as_str()),
-            );
-            return;
-        };
-        if target == self.local || !self.connected.contains(&target) {
-            let _ = reply.send(
-                Reply::coded(
-                    ReplyCode::EdgePeerDisconnected,
-                    "edge peer is not connected",
-                )
-                .with_param("peer", hex(&target.0)),
-            );
-            return;
-        }
-        let now = Self::now_ms();
-        // A node with an active inbound session never opens its own outbound.
-        // It can only return to the session source or ask the source to move
-        // the session to the neighbouring node on this edge.
-        if let Some(lease) = self.leases.inbound() {
-            if lease.is_expired(now) {
-                self.leases.clear_inbound();
-                self.clear_entry_edge();
-                self.shortcut_filter.reset();
-                send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-                self.sync_focus_projection();
-            } else {
-                match target_edge_decision(
-                    self.entry_edge,
-                    self.entry_edge_armed,
-                    side,
-                    lease.source,
-                    target,
-                ) {
-                    EdgeDecision::Suppressed => {
-                        let _ = reply.send(Reply::coded(
-                            ReplyCode::EntryEdgeSuppressed,
-                            "entry edge is suppressed until the pointer leaves it",
-                        ));
-                    }
-                    EdgeDecision::ReturnToSource => {
-                        self.return_to_source(target, side, reply).await;
-                    }
-                    EdgeDecision::RequestHandoff => {
-                        // Hold the reply while the same physical motion's
-                        // LocalActivity reaches the daemon, then re-check the
-                        // attribution, session, target, and connectivity.
-                        // Replying accepted now would disarm KWin even if the
-                        // crossing then turns out to be local.
-                        let (source, epoch) = (lease.source, lease.epoch);
-                        let tx = self.events_tx.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(EDGE_ATTRIBUTION_HOLD).await;
-                            let _ = tx
-                                .send(Event::EdgeHandoffProbe {
-                                    output,
-                                    side,
-                                    along,
-                                    source,
-                                    epoch,
-                                    reply,
-                                })
-                                .await;
-                        });
-                    }
-                }
-                return;
-            }
-        }
-        // Everything below is a local physical edge crossing. A released
-        // target has no inbound lease any more, so its local edge must claim
-        // a new target normally even if injected motion was recent.
-        if limina_node::input_state::edge_allowed(
-            self.network_presence,
-            self.session.capture_intent,
-            InputOrigin::LocalPhysical,
-        )
-        .is_err()
-        {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::CaptureSuspended,
-                "capture is off for this edge origin",
-            ));
-            return;
-        }
-        if self.settings.focus_lock {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::FocusLocked,
-                "this machine is blocked from edge handoff",
-            ));
-            return;
-        }
-        if !self.session.session_enabled(self.network_presence) {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::CaptureSuspended,
-                "capture is suspended",
-            ));
-            return;
-        }
-        if let Some(lease) = self.leases.outbound() {
-            let _ = reply.send(
-                Reply::coded(
-                    ReplyCode::CaptureSuspended,
-                    "this node is already operating another target",
-                )
-                .with_param("peer", hex(&lease.target.0)),
-            );
-            return;
-        }
-        if allow_dwell && self.settings.edge_dwell_ms > 0 {
-            self.edge_token = self.edge_token.wrapping_add(1);
-            let token = self.edge_token;
-            // The desktop bridge uses a 500ms request timeout. A dwell must
-            // not hold that connection open, so acknowledge now and keep the
-            // actual switch on a receiver-less reply channel.
-            let _ = reply.send(Reply::ok("edge dwell pending", None));
-            let (dummy_reply, _) = oneshot::channel();
-            if let Some(previous) = self.pending_edge.replace(PendingEdge {
-                token,
-                output,
-                side,
-                along,
-                reply: dummy_reply,
-            }) {
-                let _ = previous.reply.send(Reply::coded(
-                    ReplyCode::EdgeDwellCancelled,
-                    "edge dwell superseded",
-                ));
-            }
-            let tx = self.events_tx.clone();
-            let delay = Duration::from_millis(self.settings.edge_dwell_ms);
-            tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                let _ = tx.send(Event::EdgeDwell { token }).await;
-            });
-            return;
-        }
-        if self.pending_lease.is_some() {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::CaptureSuspended,
-                "input lease is already pending",
-            ));
-            return;
-        }
-        // A new outgoing edge invalidates any warp still in
-        // flight for the old direction.
-        self.pending_edge = None;
-        self.warp_pending = false;
-        self.deferred_pointer.clear();
-        // Input already queued before the handoff belongs to
-        // the old local cursor. Forwarding it after warp makes
-        // the target overshoot and can immediately re-trigger
-        // the entry edge; drop the stale frames.
-        self.pending.clear();
-        while self.input_rx.try_recv().is_ok() {}
-        let (source_x, source_y, aligned) = {
-            let state = self.network_state.lock().expect("network state mutex");
-            state
-                .topology()
-                .and_then(|topology| {
-                    topology
-                        .nodes()
-                        .iter()
-                        .find(|node| node.peer == self.local)
-                        .map(|node| (node.x, node.y, topology.aligned()))
-                })
-                .unwrap_or((0, 0, false))
-        };
-        let source_output =
-            output_rect(&self.layout, output).unwrap_or_else(|| workspace_geometry(&self.layout));
-        let local_x = i32::from(along.min(1000)) * i32::from(source_output.2) / 1000;
-        let local_y = i32::from(along.min(1000)) * i32::from(source_output.3) / 1000;
-        let global_x = source_x + source_output.0 + local_x;
-        let global_y = source_y + source_output.1 + local_y;
-        let epoch = next_generation(self.generation);
-        if let Err(reason) = self
-            .leases
-            .begin_outbound(target, epoch, Self::now_ms(), LEASE_TTL_MS)
-        {
-            let _ = reply.send(
-                Reply::coded(
-                    ReplyCode::CaptureSuspended,
-                    format!("input lease unavailable: {reason:?}"),
-                )
-                .with_param("peer", hex(&target.0)),
-            );
-            return;
-        }
-        let pending = PendingLease {
-            target,
-            epoch,
-            side: Some(side),
-            deadline: Instant::now() + LEASE_ACK_TIMEOUT,
-            reply,
-        };
-        self.pending_lease = Some(pending);
-        self.mesh
-            .send(
-                target,
-                MeshMessage::LeaseClaim {
-                    target: hex(&target.0),
-                    source: hex(&self.local.0),
-                    epoch,
-                    side: Some(side.as_str().to_owned()),
-                    along,
-                    to_output: target_output,
-                    global_x,
-                    global_y,
-                    aligned,
-                },
-            )
-            .await;
-        tracing::info!(
-            peer = %hex(&target.0),
-            epoch,
-            side = side.as_str(),
-            "edge claim pending"
-        );
-    }
-
-    /// Second phase of a target-side edge crossing. The initial handler only
-    /// resolved the neighbour and scheduled this probe; nothing was accepted
-    /// yet, so a local activity frame that raced the injected motion can
-    /// still turn the crossing into a suppressed local edge.
-    #[allow(clippy::too_many_arguments)]
     async fn on_edge_handoff_probe(
         &mut self,
         output: u16,

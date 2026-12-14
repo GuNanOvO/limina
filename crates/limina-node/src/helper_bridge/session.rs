@@ -8,7 +8,7 @@ use std::io;
 use std::time::Instant;
 
 use limina_helper::{HelperClient, HelperEvent};
-use limina_proto::{InputBatch, InputEvent};
+use limina_proto::{InputBatch, InputEvent, Side};
 use tokio::sync::mpsc;
 
 use crate::events::Event;
@@ -451,10 +451,44 @@ impl HelperSession {
                     .send(Event::OutputsReported { revision, outputs })
                     .await;
             }
-            // Tasks 2.6 (edge) and 2.7 (UIPI capture state) own these events.
-            event @ (HelperEvent::Edge { .. }
-            | HelperEvent::CaptureBlocked { .. }
-            | HelperEvent::CaptureReady { .. }) => {
+            HelperEvent::Edge {
+                output,
+                side,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let side = match side.as_str() {
+                    "left" => Side::Left,
+                    "right" => Side::Right,
+                    "top" => Side::Top,
+                    "bottom" => Side::Bottom,
+                    _ => return Flow::Continue,
+                };
+                let extent = match side {
+                    Side::Left | Side::Right => height,
+                    Side::Top | Side::Bottom => width,
+                };
+                let position = match side {
+                    Side::Left | Side::Right => y,
+                    Side::Top | Side::Bottom => x,
+                };
+                let along = if extent > 0 {
+                    (i64::from(position.max(0)) * 1000 / i64::from(extent)).clamp(0, 1000) as u16
+                } else {
+                    0
+                };
+                let _ = node_events
+                    .send(Event::HelperEdge {
+                        output,
+                        side,
+                        along,
+                    })
+                    .await;
+            }
+            // UIPI capture state events are currently unhandled.
+            event @ (HelperEvent::CaptureBlocked { .. } | HelperEvent::CaptureReady { .. }) => {
                 tracing::debug!(?event, "helper control event has no consumer yet");
             }
         }

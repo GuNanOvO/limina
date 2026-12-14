@@ -743,7 +743,7 @@ mod helper_loop_ordering_tests {
     use std::time::Duration;
 
     use limina_helper::{Request, WireMessage, wire_version};
-    use limina_proto::{InputBatch, InputEvent, OutputAnnounce};
+    use limina_proto::{InputBatch, InputEvent, OutputAnnounce, Side};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
     use tokio::sync::mpsc;
@@ -1251,10 +1251,10 @@ mod helper_loop_ordering_tests {
             Event::LocalActivity { key: false }
         ));
 
-        // Outputs is consumed into a local revision; the still-reserved
-        // 2.6/2.7 Edge/CaptureBlocked/CaptureReady frames are dropped. A
-        // trailing LocalKey proves all control frames were consumed without
-        // helper commands.
+        // Outputs is consumed into a local revision and Edge becomes a
+        // reply-less HelperEdge; the still-reserved 2.7 CaptureBlocked/
+        // CaptureReady frames are dropped. A trailing LocalKey proves all
+        // control frames were consumed without helper commands.
         let outputs = vec![OutputAnnounce {
             id: 0,
             x: 0,
@@ -1291,6 +1291,14 @@ mod helper_loop_ordering_tests {
             }
             _ => panic!("unexpected outputs event"),
         }
+        assert!(matches!(
+            next_node_event(&mut fixture.node_events).await,
+            Event::HelperEdge {
+                output: 0,
+                side: Side::Left,
+                along: 0
+            }
+        ));
         assert!(matches!(
             next_node_event(&mut fixture.node_events).await,
             Event::LocalKey { event } if event == key
