@@ -1235,7 +1235,9 @@ impl Runtime {
 
     async fn on_capture_off(&mut self, reply: oneshot::Sender<Reply>) {
         self.session.forget_sleep();
-        self.abort_handoff("capture suspended", true).await;
+        // Capture-off is a teardown: never replay input that was buffered
+        // while a target handoff was waiting for its candidate ack.
+        self.abort_handoff("capture suspended", false).await;
         self.cancel_pending_lease("capture suspended").await;
         if let Some(lease) = self.leases.clear_outbound() {
             self.mesh
@@ -2320,6 +2322,63 @@ mod runtime_event_tests {
             "capture-off stops outbound forwarding but never releases inbound"
         );
         assert!(runtime.released_outbounds.is_empty());
+    }
+
+    #[tokio::test]
+    async fn capture_off_discards_handoff_buffer_instead_of_flushing_it_to_the_old_target() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.local_capture = true;
+        let from = PeerId([0xca; 16]);
+        let next = PeerId([0xcb; 16]);
+        runtime
+            .leases
+            .begin_outbound(from, 7, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("outbound");
+        runtime
+            .leases
+            .activate_outbound(from, 7, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("active outbound");
+        runtime.connected.insert(from);
+        runtime.handoff.pending = Some(PendingHandoff {
+            from,
+            from_epoch: 7,
+            next,
+            next_epoch: 8,
+            handoff_id: 9,
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+        runtime.handoff.buffer.push(InputEvent {
+            kind: 1,
+            code: 30,
+            value: 1,
+        });
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_control_event(Event::Capture {
+                enabled: false,
+                reply: reply_tx,
+            })
+            .await;
+        let reply = reply_rx.await.expect("capture off reply");
+        assert!(reply.ok);
+        assert!(runtime.handoff.pending.is_none());
+        assert!(
+            runtime.handoff.buffer.is_empty(),
+            "the buffered frame must be discarded"
+        );
+        assert!(
+            !runtime.last_input.contains_key(&from),
+            "no buffered input may be sent to the old target"
+        );
+        assert_eq!(
+            runtime.seq, 0,
+            "the unfixed flush would advance the outbound input sequence"
+        );
+        assert_eq!(runtime.released_outbounds, vec![(from, 7)]);
     }
 
     #[tokio::test]
