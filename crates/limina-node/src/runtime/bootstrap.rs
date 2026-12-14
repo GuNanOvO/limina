@@ -423,7 +423,7 @@ pub(super) async fn run_inner(
         drained,
         settings_path,
         settings,
-        shortcut_filter: ShortcutFilter::new(shortcut_rules),
+        shortcut_filter: InboundShortcutFilter::new(shortcut_rules),
         pointer_scaler,
         events_tx: events_tx.clone(),
         pending_edge: None,

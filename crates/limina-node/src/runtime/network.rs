@@ -458,6 +458,7 @@ impl Runtime {
         }
         if let Some(lease) = self.leases.inbound_for(peer) {
             self.leases.clear_inbound_if(peer, lease.epoch);
+            self.cancel_target_handoff_for_lease(peer, lease.epoch);
             self.clear_entry_edge_for(peer);
             if self.last_remote_pointer_source == Some(peer) {
                 self.last_remote_pointer_source = None;
@@ -671,6 +672,7 @@ impl Runtime {
             }
             if let Some(lease) = self.leases.inbound_for(target) {
                 self.leases.clear_inbound_if(target, lease.epoch);
+                self.cancel_target_handoff_for_lease(target, lease.epoch);
                 self.clear_entry_edge_for(target);
                 if self.last_remote_pointer_source == Some(target) {
                     self.last_remote_pointer_source = None;
@@ -2035,6 +2037,7 @@ impl Runtime {
         }
         if let Some(lease) = self.leases.inbound_for(left) {
             self.leases.clear_inbound_if(left, lease.epoch);
+            self.cancel_target_handoff_for_lease(left, lease.epoch);
             self.clear_entry_edge_for(left);
             if self.last_remote_pointer_source == Some(left) {
                 self.last_remote_pointer_source = None;

@@ -212,6 +212,7 @@ impl Runtime {
             return;
         };
         self.leases.clear_inbound_if(target, lease.epoch);
+        self.cancel_target_handoff_for_lease(target, lease.epoch);
         let remaining = !self.leases.inbounds().is_empty();
         if remaining {
             self.clear_entry_edge_for(target);
@@ -1043,7 +1044,7 @@ impl Runtime {
             // A release from the source is how a committed retarget reaches
             // this old target. Only now may the held edge reply be accepted;
             // every other inbound teardown answers it non-ok below.
-            if self.handoff.target.pending().is_some_and(|handoff| {
+            let resolved = if self.handoff.target.pending().is_some_and(|handoff| {
                 handoff.epoch == epoch
                     && self
                         .pending_handoff_source
@@ -1051,6 +1052,12 @@ impl Runtime {
             }) {
                 self.pending_handoff_source = None;
                 self.handoff.target.resolve_accepted();
+                true
+            } else {
+                false
+            };
+            if !resolved {
+                self.cancel_target_handoff_for_lease(source, epoch);
             }
             let remaining = !self.leases.inbounds().is_empty();
             if remaining {

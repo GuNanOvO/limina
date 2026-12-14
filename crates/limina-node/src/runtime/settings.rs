@@ -196,6 +196,33 @@ impl Runtime {
         self.conflict_cooldown_ms = settings.conflict_cooldown_ms;
         self.conflict_pointer_preempts = settings.conflict_pointer_preempts;
         self.conflict_mode = settings.conflict_mode;
+        self.leases.set_conflict_mode(settings.conflict_mode);
+        if settings.conflict_mode == limina_config::ConflictMode::LocalExclusive {
+            let now_ms = Self::now_ms();
+            let removed = self.leases.enforce_single_inbound(now_ms);
+            if !removed.is_empty() {
+                for lease in removed {
+                    let reason = if lease.is_expired(now_ms) {
+                        RejectReason::LeaseExpired
+                    } else {
+                        RejectReason::LeaseBusy
+                    };
+                    self.clear_entry_edge_for(lease.source);
+                    self.cancel_target_handoff_for_lease(lease.source, lease.epoch);
+                    self.release_inbound_source_input(lease.source).await;
+                    self.reject_input(lease.source, lease.epoch as u32, 0, reason)
+                        .await;
+                }
+                if self.leases.inbounds().is_empty() {
+                    self.inbound_held.clear();
+                    self.clear_entry_edge();
+                    self.shortcut_filter.reset();
+                    send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+                }
+                self.sync_focus_projection();
+                self.refresh_runtime_status();
+            }
+        }
         self.session.remote_lock_allowed = self.session.last_logind.is_some_and(|state| {
             remote_lock_input_allowed(&state, self.target_uid, settings.remote_unlock)
         });

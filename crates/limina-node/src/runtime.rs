@@ -660,6 +660,47 @@ fn in_corner_deadzone(along: u16, extent: i32, deadzone_px: u16) -> bool {
     along < threshold || along > 1000u16.saturating_sub(threshold)
 }
 
+#[derive(Debug)]
+struct InboundShortcutFilter {
+    rules: Vec<Shortcut>,
+    per_source: HashMap<PeerId, ShortcutFilter>,
+}
+
+impl InboundShortcutFilter {
+    fn new(rules: Vec<Shortcut>) -> Self {
+        Self {
+            rules,
+            per_source: HashMap::new(),
+        }
+    }
+
+    fn set_rules(&mut self, rules: Vec<Shortcut>) {
+        self.rules = rules.clone();
+        for filter in self.per_source.values_mut() {
+            filter.set_rules(rules.clone());
+        }
+    }
+
+    fn reset(&mut self) {
+        self.per_source.clear();
+    }
+
+    fn remove(&mut self, source: PeerId) {
+        self.per_source.remove(&source);
+    }
+
+    fn filter(&mut self, source: PeerId, events: &[InputEvent]) -> Vec<InputEvent> {
+        if !self.per_source.contains_key(&source) {
+            let filter = ShortcutFilter::new(self.rules.clone());
+            self.per_source.insert(source, filter);
+        }
+        self.per_source
+            .get_mut(&source)
+            .expect("inbound filter inserted")
+            .filter(events)
+    }
+}
+
 struct Runtime {
     peer_store: Arc<Mutex<PeerStore>>,
     layout: Arc<Mutex<Layout>>,
@@ -728,7 +769,7 @@ struct Runtime {
     drained: Option<Arc<AtomicBool>>,
     settings_path: PathBuf,
     settings: LocalSettings,
-    shortcut_filter: ShortcutFilter,
+    shortcut_filter: InboundShortcutFilter,
     pointer_scaler: PointerScaler,
     events_tx: mpsc::Sender<Event>,
     pending_edge: Option<PendingEdge>,
@@ -959,6 +1000,19 @@ impl Runtime {
         self.handoff.target.reject(reason)
     }
 
+    fn cancel_target_handoff_for_lease(&mut self, source: PeerId, epoch: u64) {
+        let Some(pending) = self.handoff.target.pending() else {
+            return;
+        };
+        let belongs = match self.pending_handoff_source {
+            Some(pending_source) => pending_source == source,
+            None => pending.epoch == epoch,
+        };
+        if belongs {
+            self.reject_target_handoff("inbound lease removed");
+        }
+    }
+
     fn clear_entry_edge(&mut self) {
         self.entry_edge = None;
         self.entry_edge_armed = false;
@@ -1158,6 +1212,7 @@ impl Runtime {
                 send_helper(&self.helper, HelperCommand::ReleaseAll).await;
             }
             for lease in &expired_inbounds {
+                self.cancel_target_handoff_for_lease(lease.source, lease.epoch);
                 self.clear_entry_edge_for(lease.source);
                 if remaining {
                     self.release_inbound_source_input(lease.source).await;
@@ -1982,7 +2037,7 @@ mod runtime_event_tests {
             drained: None,
             settings_path,
             settings,
-            shortcut_filter: ShortcutFilter::new(Vec::new()),
+            shortcut_filter: InboundShortcutFilter::new(Vec::new()),
             pointer_scaler: PointerScaler::default(),
             events_tx,
             pending_edge: None,
@@ -4184,6 +4239,322 @@ mod runtime_event_tests {
         assert!(runtime.leases.inbounds().is_empty());
         let (_, _, reason) = runtime.last_input_reject.as_ref().expect("rejection");
         assert_eq!(reason, "SessionUnavailable");
+    }
+
+    #[tokio::test]
+    async fn blend_source_expiry_cancels_its_pending_handoff() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime
+            .leases
+            .set_conflict_mode(limina_config::ConflictMode::BlendConcurrent);
+        let local = runtime.local;
+        let peer_a = PeerId([0xa9; 16]);
+        let peer_b = PeerId([0xba; 16]);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .accept_claim_with_mode(
+                local,
+                peer_a,
+                10,
+                now,
+                5,
+                limina_config::ConflictMode::BlendConcurrent,
+            )
+            .expect("A claim");
+        runtime
+            .leases
+            .accept_claim_with_mode(
+                local,
+                peer_b,
+                20,
+                now,
+                LEASE_TTL_MS,
+                limina_config::ConflictMode::BlendConcurrent,
+            )
+            .expect("B claim");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .handoff
+            .target
+            .begin(
+                TargetHandoff {
+                    next: PeerId([0x11; 16]),
+                    epoch: 10,
+                    handoff_id: 1,
+                    deadline_ms: now + 5_000,
+                },
+                reply_tx,
+            )
+            .expect("pending handoff");
+        runtime.pending_handoff_source = Some(peer_a);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        runtime.on_focus_tick().await;
+        let reply = reply_rx.await.expect("pending handoff reply");
+        assert!(!reply.ok);
+        assert!(runtime.handoff.target.pending().is_none());
+        assert!(runtime.pending_handoff_source.is_none());
+        assert!(runtime.leases.inbound_for(peer_a).is_none());
+        assert!(runtime.leases.inbound_for(peer_b).is_some());
+    }
+
+    #[tokio::test]
+    async fn blend_shared_key_release_waits_for_last_holder() {
+        let FakeHelper {
+            handle, mut apply, ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime
+            .leases
+            .set_conflict_mode(limina_config::ConflictMode::BlendConcurrent);
+        let local = hex(&runtime.local.0);
+        let peer_a = PeerId([0xab; 16]);
+        let peer_b = PeerId([0xbc; 16]);
+        let source_a = hex(&peer_a.0);
+        let source_b = hex(&peer_b.0);
+        runtime
+            .on_lease_claim(
+                peer_a,
+                local.clone(),
+                source_a.clone(),
+                10,
+                None,
+                0,
+                0,
+                0,
+                0,
+                false,
+            )
+            .await;
+        runtime
+            .on_lease_claim(peer_b, local.clone(), source_b, 20, None, 0, 0, 0, 0, false)
+            .await;
+        let key = |code, value| InputEvent {
+            kind: 1,
+            code,
+            value,
+        };
+        runtime
+            .on_input_message(peer_a, source_a.clone(), 10, 1, vec![key(30, 1)])
+            .await;
+        assert!(apply.try_recv().is_ok());
+        runtime
+            .on_input_message(peer_b, hex(&peer_b.0), 20, 1, vec![key(30, 1)])
+            .await;
+        assert!(apply.try_recv().is_ok());
+        runtime
+            .on_input_message(peer_a, source_a, 10, 2, vec![key(30, 0)])
+            .await;
+        assert!(
+            apply.try_recv().is_err(),
+            "first holder release must not release the key held by the other source"
+        );
+        runtime
+            .on_input_message(peer_b, hex(&peer_b.0), 20, 2, vec![key(30, 0)])
+            .await;
+        let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
+            panic!("last holder release must be forwarded");
+        };
+        assert_eq!(batch.events, vec![key(30, 0)]);
+    }
+
+    #[tokio::test]
+    async fn blend_departing_source_does_not_leak_shortcut_filter_state() {
+        let FakeHelper {
+            handle, mut apply, ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime
+            .leases
+            .set_conflict_mode(limina_config::ConflictMode::BlendConcurrent);
+        runtime
+            .shortcut_filter
+            .set_rules(vec![parse_shortcut("Super+L").expect("rule")]);
+        let local = hex(&runtime.local.0);
+        let peer_a = PeerId([0xab; 16]);
+        let peer_b = PeerId([0xbc; 16]);
+        let source_a = hex(&peer_a.0);
+        let source_b = hex(&peer_b.0);
+        runtime
+            .on_lease_claim(
+                peer_a,
+                local.clone(),
+                source_a.clone(),
+                10,
+                None,
+                0,
+                0,
+                0,
+                0,
+                false,
+            )
+            .await;
+        runtime
+            .on_lease_claim(
+                peer_b,
+                local.clone(),
+                source_b.clone(),
+                20,
+                None,
+                0,
+                0,
+                0,
+                0,
+                false,
+            )
+            .await;
+        let key = |code, value| InputEvent {
+            kind: 1,
+            code,
+            value,
+        };
+        runtime
+            .on_input_message(peer_a, source_a, 10, 1, vec![key(125, 1)])
+            .await;
+        assert!(apply.try_recv().is_ok());
+        runtime
+            .on_lease_release(peer_a, local, hex(&peer_a.0), 10)
+            .await;
+        while apply.try_recv().is_ok() {}
+        runtime
+            .on_input_message(peer_b, source_b, 20, 1, vec![key(38, 1)])
+            .await;
+        let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
+            panic!("departed source's Super must not filter the remaining source's L");
+        };
+        assert_eq!(batch.events, vec![key(38, 1)]);
+    }
+
+    #[tokio::test]
+    async fn blend_to_exclusive_settings_transition_keeps_one_inbound_source() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime.settings.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime
+            .leases
+            .set_conflict_mode(limina_config::ConflictMode::BlendConcurrent);
+        let local = hex(&runtime.local.0);
+        let peer_a = PeerId([0xab; 16]);
+        let peer_b = PeerId([0xbc; 16]);
+        runtime
+            .on_lease_claim(
+                peer_a,
+                local.clone(),
+                hex(&peer_a.0),
+                10,
+                None,
+                0,
+                0,
+                0,
+                0,
+                false,
+            )
+            .await;
+        runtime
+            .on_lease_claim(peer_b, local, hex(&peer_b.0), 20, None, 0, 0, 0, 0, false)
+            .await;
+        assert_eq!(runtime.leases.inbounds().len(), 2);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_update_settings(
+                SettingsPatch {
+                    conflict_mode: Some("exclusive".to_owned()),
+                    ..SettingsPatch::default()
+                },
+                reply_tx,
+            )
+            .await;
+        let reply = reply_rx.await.expect("settings reply");
+        assert!(reply.ok);
+        assert_eq!(
+            runtime.settings.conflict_mode,
+            limina_config::ConflictMode::LocalExclusive
+        );
+        assert_eq!(
+            runtime.leases.conflict_mode(),
+            limina_config::ConflictMode::LocalExclusive
+        );
+        assert_eq!(runtime.leases.inbounds().len(), 1);
+        assert!(runtime.leases.inbound_for(peer_a).is_some());
+        assert!(runtime.leases.inbound_for(peer_b).is_none());
+        assert_eq!(
+            runtime
+                .last_input_reject
+                .as_ref()
+                .map(|(peer, epoch, reason)| { (*peer, *epoch, reason.as_str()) }),
+            Some((peer_b, 20, "LeaseBusy"))
+        );
+    }
+
+    #[tokio::test]
+    async fn blend_early_pointer_for_new_source_is_buffered_and_flushed() {
+        let FakeHelper {
+            handle,
+            mut critical,
+            ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime
+            .leases
+            .set_conflict_mode(limina_config::ConflictMode::BlendConcurrent);
+        let network = runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .create_active("manual-network")
+            .expect("active network");
+        let local = runtime.local;
+        let peer_a = PeerId([0xab; 16]);
+        let peer_c = PeerId([0xcd; 16]);
+        runtime
+            .leases
+            .accept_claim_with_mode(
+                local,
+                peer_a,
+                10,
+                Runtime::now_ms(),
+                LEASE_TTL_MS,
+                limina_config::ConflictMode::BlendConcurrent,
+            )
+            .expect("A claim");
+        runtime.connected.insert(peer_c);
+        runtime
+            .on_pointer(peer_c, network, 7, 1, vec![rel_event(0, 3)])
+            .await;
+        assert!(runtime.last_input_reject.is_none());
+        assert_eq!(runtime.early_pointer.len(), 1);
+        runtime
+            .on_lease_claim(
+                peer_c,
+                hex(&local.0),
+                hex(&peer_c.0),
+                7,
+                None,
+                0,
+                0,
+                0,
+                0,
+                false,
+            )
+            .await;
+        let Some(HelperCommand::ApplyNow(batch)) = critical.try_recv().ok() else {
+            panic!("early pointer must flush when the new source lease is accepted");
+        };
+        assert_eq!(batch.events, vec![rel_event(0, 3)]);
     }
 
     #[tokio::test]

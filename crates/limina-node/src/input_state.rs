@@ -864,6 +864,26 @@ impl LeaseBook {
         })
     }
 
+    /// Reduce active inbound leases to one for strict exclusive mode. Expired
+    /// leases and all extra active sources are returned for notification.
+    pub fn enforce_single_inbound(&mut self, now_ms: u64) -> Vec<InboundLease> {
+        let mut kept = None;
+        let mut removed = Vec::new();
+        for lease in std::mem::take(&mut self.inbounds) {
+            if lease.is_expired(now_ms) {
+                removed.push(lease);
+            } else if kept.is_none() {
+                kept = Some(lease);
+            } else {
+                removed.push(lease);
+            }
+        }
+        if let Some(lease) = kept {
+            self.inbounds.push(lease);
+        }
+        removed
+    }
+
     pub fn refresh_inbound(
         &mut self,
         source: PeerId,

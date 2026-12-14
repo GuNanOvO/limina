@@ -516,7 +516,7 @@ impl Runtime {
                 },
             )
             .await;
-        let mut events = self.shortcut_filter.filter(&events);
+        let mut events = self.shortcut_filter.filter(source, &events);
         self.pointer_scaler.apply(&mut events);
         if self.warp_pending
             && events
@@ -533,6 +533,10 @@ impl Runtime {
         }
         *last = (epoch, input_seq);
         self.observe_inbound_held(source, &events);
+        let events = self.filter_shared_inbound_releases(source, Self::now_ms(), events);
+        if events.is_empty() {
+            return;
+        }
         send_helper(
             &self.helper,
             HelperCommand::Apply(InputBatch {
@@ -713,7 +717,45 @@ impl Runtime {
         }
     }
 
+    fn filter_shared_inbound_releases(
+        &self,
+        source: PeerId,
+        now_ms: u64,
+        events: Vec<InputEvent>,
+    ) -> Vec<InputEvent> {
+        let other_codes: std::collections::BTreeSet<u16> = self
+            .inbound_held
+            .iter()
+            .filter(|(peer, _)| {
+                **peer != source
+                    && self
+                        .leases
+                        .inbound_for(**peer)
+                        .is_some_and(|lease| !lease.is_expired(now_ms))
+            })
+            .flat_map(|(_, held)| held.keys().chain(held.buttons()))
+            .collect();
+        if other_codes.is_empty() {
+            return events;
+        }
+        let mut out = Vec::with_capacity(events.len());
+        let mut dropped = false;
+        for event in events {
+            if event.kind == 1 && event.value == 0 && other_codes.contains(&event.code) {
+                dropped = true;
+                continue;
+            }
+            out.push(event);
+        }
+        if dropped && out.iter().all(|event| event.kind == 0) {
+            Vec::new()
+        } else {
+            out
+        }
+    }
+
     pub(super) async fn release_inbound_source_input(&mut self, source: PeerId) {
+        self.shortcut_filter.remove(source);
         let Some(held) = self.inbound_held.remove(&source) else {
             return;
         };
@@ -814,7 +856,9 @@ impl Runtime {
         }
         let now = Self::now_ms();
         let Some(lease) = self.leases.inbound_for(peer) else {
-            if self.leases.inbounds().is_empty() {
+            if self.leases.inbounds().is_empty()
+                || self.conflict_mode == limina_config::ConflictMode::BlendConcurrent
+            {
                 self.buffer_early_pointer(peer, epoch, events);
             } else {
                 self.reject_input(
@@ -869,6 +913,10 @@ impl Runtime {
             return;
         }
         self.observe_inbound_held(peer, &events);
+        let events = self.filter_shared_inbound_releases(peer, now, events);
+        if events.is_empty() {
+            return;
+        }
         send_helper(
             &self.helper,
             HelperCommand::Apply(InputBatch {

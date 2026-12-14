@@ -74,6 +74,7 @@ impl Runtime {
                 self.note_focus_transition();
             }
             for lease in &expired {
+                self.cancel_target_handoff_for_lease(lease.source, lease.epoch);
                 self.clear_entry_edge_for(lease.source);
                 if remaining {
                     self.release_inbound_source_input(lease.source).await;
