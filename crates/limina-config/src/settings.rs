@@ -1,0 +1,201 @@
+use super::*;
+use crate::identity::write_private;
+
+/// Receiver-local preferences. This file is never synchronized to peers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalSettings {
+    pub blocked_shortcuts: Vec<String>,
+    pub corner_deadzone_px: u16,
+    pub edge_dwell_ms: u64,
+    pub pointer_scale: f64,
+    pub focus_lock: bool,
+    /// User-owned device display name. `None` derives from the host name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    /// Allow the current focus owner to inject input while this target user's
+    /// session is locked. Local-only and off by default.
+    pub remote_unlock: bool,
+    /// Bounded continuation for the current remote-unlock source after the
+    /// session becomes unlocked. Zero requires local recovery immediately.
+    #[serde(default = "default_remote_unlock_grace_ms")]
+    pub remote_unlock_grace_ms: u64,
+    #[serde(default)]
+    pub emergency_shortcut: String,
+    #[serde(default)]
+    pub emergency_single_key: bool,
+    #[serde(default = "default_emergency_hold_ms")]
+    pub emergency_hold_ms: u64,
+    #[serde(default = "default_emergency_double_tap_ms")]
+    pub emergency_double_tap_ms: u64,
+    #[serde(default)]
+    pub emergency_allow_inactive: bool,
+    /// Watchdog configuration.
+    #[serde(default)]
+    pub watchdog_enabled: bool,
+    #[serde(default = "default_watchdog_timeout_ms")]
+    pub watchdog_timeout_ms: u64,
+    #[serde(default = "default_watchdog_threshold")]
+    pub watchdog_threshold: u32,
+    pub conflict_cooldown_ms: u64,
+    pub conflict_pointer_preempts: bool,
+}
+
+pub(crate) const SETTINGS_FILE: &str = "settings.toml";
+const MAX_BLOCKED_SHORTCUTS: usize = 64;
+const MAX_SHORTCUT_LEN: usize = 64;
+
+pub use limina_proto::{NEW_NETWORK_NAME, UNNAMED_DEVICE_NAME};
+
+/// Names written by older pairing code. They are migration markers, not
+/// meaningful device names.
+pub fn is_legacy_placeholder_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("paired")
+        || name.eq_ignore_ascii_case("node")
+        || name.eq_ignore_ascii_case("limina")
+}
+
+fn default_pointer_scale() -> f64 {
+    1.0
+}
+
+fn default_remote_unlock_grace_ms() -> u64 {
+    60_000
+}
+
+fn default_emergency_hold_ms() -> u64 {
+    1200
+}
+
+fn default_emergency_double_tap_ms() -> u64 {
+    350
+}
+
+fn default_watchdog_timeout_ms() -> u64 {
+    3000
+}
+
+fn default_watchdog_threshold() -> u32 {
+    3
+}
+
+impl Default for LocalSettings {
+    fn default() -> Self {
+        Self {
+            blocked_shortcuts: Vec::new(),
+            corner_deadzone_px: 0,
+            edge_dwell_ms: 0,
+            pointer_scale: default_pointer_scale(),
+            focus_lock: false,
+            device_name: None,
+            remote_unlock: false,
+            remote_unlock_grace_ms: default_remote_unlock_grace_ms(),
+            emergency_shortcut: String::new(),
+            emergency_single_key: false,
+            emergency_hold_ms: default_emergency_hold_ms(),
+            emergency_double_tap_ms: default_emergency_double_tap_ms(),
+            emergency_allow_inactive: false,
+            watchdog_enabled: false,
+            watchdog_timeout_ms: default_watchdog_timeout_ms(),
+            watchdog_threshold: default_watchdog_threshold(),
+            conflict_cooldown_ms: 1500,
+            conflict_pointer_preempts: false,
+        }
+    }
+}
+
+impl LocalSettings {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(ConfigError::Io(err)),
+        };
+        let settings: Self = toml::from_str(&text)?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
+        self.validate()?;
+        let text = toml::to_string_pretty(self)?;
+        write_private(path.as_ref(), text.as_bytes())?;
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !self.pointer_scale.is_finite() || self.pointer_scale < 0.1 || self.pointer_scale > 4.0 {
+            return Err(ConfigError::InvalidSettings(
+                "pointer_scale must be between 0.1 and 4.0".to_owned(),
+            ));
+        }
+        if self.corner_deadzone_px > 512 {
+            return Err(ConfigError::InvalidSettings(
+                "corner_deadzone_px must be <= 512".to_owned(),
+            ));
+        }
+        if self.edge_dwell_ms > 5000 {
+            return Err(ConfigError::InvalidSettings(
+                "edge_dwell_ms must be <= 5000".to_owned(),
+            ));
+        }
+        if let Some(name) = self.device_name.as_ref() {
+            let name = name.trim();
+            if name.is_empty() || name.len() > MAX_PEER_NAME || name.chars().any(char::is_control) {
+                return Err(ConfigError::InvalidSettings(
+                    "device_name must be 1..=128 visible bytes".to_owned(),
+                ));
+            }
+        }
+        if self.remote_unlock_grace_ms > 300_000 {
+            return Err(ConfigError::InvalidSettings(
+                "remote_unlock_grace_ms must be <= 300000".to_owned(),
+            ));
+        }
+        let shortcut = self.emergency_shortcut.trim();
+        if shortcut.len() > 128 || shortcut.chars().any(char::is_control) {
+            return Err(ConfigError::InvalidSettings(
+                "emergency_shortcut must be <= 128 visible characters".to_owned(),
+            ));
+        }
+        if !(250..=5000).contains(&self.emergency_hold_ms) {
+            return Err(ConfigError::InvalidSettings(
+                "emergency_hold_ms must be 250..=5000".to_owned(),
+            ));
+        }
+        if !(100..=1000).contains(&self.emergency_double_tap_ms) {
+            return Err(ConfigError::InvalidSettings(
+                "emergency_double_tap_ms must be 100..=1000".to_owned(),
+            ));
+        }
+        if !(500..=60_000).contains(&self.watchdog_timeout_ms) {
+            return Err(ConfigError::InvalidSettings(
+                "watchdog_timeout_ms must be 500..=60000".to_owned(),
+            ));
+        }
+        if !(1..=100).contains(&self.watchdog_threshold) {
+            return Err(ConfigError::InvalidSettings(
+                "watchdog_threshold must be 1..=100".to_owned(),
+            ));
+        }
+        if self.conflict_cooldown_ms > 10_000 {
+            return Err(ConfigError::InvalidSettings(
+                "conflict_cooldown_ms must be <= 10000".to_owned(),
+            ));
+        }
+        if self.blocked_shortcuts.len() > MAX_BLOCKED_SHORTCUTS {
+            return Err(ConfigError::InvalidSettings(format!(
+                "at most {MAX_BLOCKED_SHORTCUTS} blocked shortcuts are allowed"
+            )));
+        }
+        for shortcut in &self.blocked_shortcuts {
+            if shortcut.is_empty() || shortcut.len() > MAX_SHORTCUT_LEN {
+                return Err(ConfigError::InvalidSettings(
+                    "blocked shortcut must be 1..=64 bytes".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
