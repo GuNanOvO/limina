@@ -67,6 +67,7 @@ use windows_sys::Win32::System::Threading::{
     QueryFullProcessImageNameW, ResetEvent, STARTUPINFOW, WaitForSingleObject,
 };
 
+use super::sddl::SERVICE_CONTROL_SDDL;
 use super::{BoxStream, ControlConnection, PeerIdentity};
 
 const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
@@ -376,9 +377,12 @@ impl PipeSecurity {
             // the interactive well-known group on some Windows builds with
             // ERROR_INVALID_PARAMETER, even with the group trustee type.
             // 0x12019B is CLIENT_ACCESS: generic read/write without
-            // FILE_CREATE_PIPE_INSTANCE. SYSTEM gets full control.
-            let sddl: Vec<u16> = "D:(A;;0x12019B;;;IU)(A;;GA;;;SY)\0"
+            // FILE_CREATE_PIPE_INSTANCE. SYSTEM gets full control, and O:SY
+            // pins the owner so clients denied access to the service process
+            // can still identify it through the pipe owner.
+            let sddl: Vec<u16> = SERVICE_CONTROL_SDDL
                 .encode_utf16()
+                .chain(std::iter::once(0))
                 .collect();
             let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
             // SAFETY: the SDDL is NUL-terminated and the out pointer is valid.
@@ -1106,6 +1110,22 @@ mod tests {
     fn client_access_cannot_create_pipe_instances() {
         assert_eq!(CLIENT_ACCESS & FILE_APPEND_DATA, 0);
         assert_ne!(SERVER_ACCESS & FILE_APPEND_DATA, 0);
+    }
+
+    #[tokio::test]
+    async fn service_control_pipe_object_is_owned_by_local_system() {
+        if !can_serve_system_pipe() {
+            // Only a LocalSystem test process builds the service descriptor.
+            return;
+        }
+        let path = unique_pipe();
+        let listener = ControlListener::bind(&path).await.expect("bind");
+        let pending = listener.pending.as_ref().expect("pending instance");
+        assert!(
+            pipe_owner_is_local_system(pending.as_raw_handle() as HANDLE)
+                .expect("pipe owner query"),
+            "service control pipe must be owned by LocalSystem"
+        );
     }
 
     #[tokio::test]

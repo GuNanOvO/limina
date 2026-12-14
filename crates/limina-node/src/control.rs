@@ -3,6 +3,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use limina_ipc::{
     ClipboardEvent, Command, ControlConnection, PeerIdentity, Reply, ReplyCode, Status, bind,
@@ -101,11 +102,21 @@ pub(crate) async fn serve_control(
         }
         let _ = fs::remove_file(&socket);
     }
-    let mut listener = match bind_control_listener(&socket, mode.current_user).await {
-        Ok(listener) => listener,
-        Err(err) => {
-            tracing::error!(%err, "control endpoint bind failed");
-            return;
+    let mut backoff = Duration::from_millis(100);
+    let mut listener = loop {
+        match bind_control_listener(&socket, mode.current_user).await {
+            Ok(listener) => break listener,
+            Err(err) => {
+                // A stale pipe or a squatter can take the name briefly. Keep
+                // retrying instead of leaving the daemon silently unreachable.
+                tracing::warn!(
+                    %err,
+                    retry_in_ms = backoff.as_millis() as u64,
+                    "control endpoint bind failed; retrying"
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(5));
+            }
         }
     };
     #[cfg(unix)]
@@ -126,7 +137,7 @@ pub(crate) async fn serve_control(
     }
     #[cfg(windows)]
     let _ = (&control_group, allowed_uid);
-    let allowlist = control_exe_allowlist();
+    let allowlist = Arc::new(control_exe_allowlist());
     loop {
         let connection = match listener.accept().await {
             Ok(value) => value,
@@ -136,17 +147,33 @@ pub(crate) async fn serve_control(
             }
         };
         let peer = connection.peer_identity().clone();
-        match authorize_connection(&peer, allowed_uid, mode.require_signature, &allowlist) {
+        let peer_pid = peer.pid;
+        // Authenticode verification (Windows) and the Unix cmdline fallback
+        // canonicalize paths; both block, so keep them off the accept loop.
+        let allowlist = allowlist.clone();
+        let require_signature = mode.require_signature;
+        let authorized = match tokio::task::spawn_blocking(move || {
+            authorize_connection(&peer, allowed_uid, require_signature, allowlist.as_slice())
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                tracing::warn!(%err, "control authorization task failed");
+                continue;
+            }
+        };
+        match authorized {
             Ok(fallback) => {
                 if fallback {
                     tracing::debug!(
-                        pid = ?peer.pid,
+                        pid = ?peer_pid,
                         "control peer exe is unreadable cross-uid; accepted via cmdline allowlist"
                     );
                 }
             }
             Err(reject) => {
-                tracing::warn!(pid = ?peer.pid, reason = %reject, "control peer rejected");
+                tracing::warn!(pid = ?peer_pid, reason = %reject, "control peer rejected");
                 continue;
             }
         }

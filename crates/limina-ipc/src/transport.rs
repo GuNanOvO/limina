@@ -30,6 +30,8 @@ pub use unix::ControlListener;
 #[cfg(unix)]
 use unix::{BlockingStream, connect_stream};
 
+#[cfg(any(windows, test))]
+mod sddl;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
