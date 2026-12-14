@@ -7,7 +7,15 @@ pub mod display;
 pub mod security;
 
 #[cfg(target_os = "windows")]
-mod legacy;
+mod capture;
+#[cfg(target_os = "windows")]
+mod hook;
+#[cfg(target_os = "windows")]
+mod inject;
 
 #[cfg(target_os = "windows")]
-pub use legacy::{Backend, Capture, Injector, WindowsBackend, WindowsMonitorEvent};
+pub use capture::Capture;
+#[cfg(target_os = "windows")]
+pub use hook::{Backend, WindowsBackend, WindowsMonitorEvent};
+#[cfg(target_os = "windows")]
+pub use inject::Injector;
