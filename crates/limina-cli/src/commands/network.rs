@@ -5,9 +5,36 @@ use limina_ipc::{Command, Status};
 
 use crate::cli::NetworkCommand;
 use crate::support::{
-    fail, fetch_status, resolve_network, resolve_network_target, send_and_print, send_reply,
-    short_id, yes_no,
+    fail, fetch_status, noninteractive_confirmation_error, require_confirmation, resolve_network,
+    resolve_network_target, send_and_print, send_reply, short_id, stdin_is_terminal, yes_no,
 };
+
+const LEAVE_CONSEQUENCE: &str =
+    "This removes this device from the network and deletes its local membership.";
+const CLOSE_CONSEQUENCE: &str = "This dissolves the network for every device and cannot be undone.";
+
+fn confirmation_target(id: Option<&str>) -> String {
+    id.map_or_else(
+        || "the active network".to_owned(),
+        |id| format!("network {id}"),
+    )
+}
+
+fn network_target_label(status: &Status, network_id: &str) -> String {
+    status
+        .networks
+        .iter()
+        .find(|network| network.id.eq_ignore_ascii_case(network_id))
+        .map(|network| {
+            let name = network.name.trim();
+            if name.is_empty() {
+                format!("network {}", short_id(network_id))
+            } else {
+                format!("network {name} ({})", short_id(network_id))
+            }
+        })
+        .unwrap_or_else(|| format!("network {}", short_id(network_id)))
+}
 
 pub(crate) fn network_command(socket: &Path, action: NetworkCommand) -> ExitCode {
     let command = match action {
@@ -33,25 +60,57 @@ pub(crate) fn network_command(socket: &Path, action: NetworkCommand) -> ExitCode
                 Err(err) => return fail(err),
             }
         }
-        NetworkCommand::Leave { id } => {
+        NetworkCommand::Leave { id, yes } => {
+            if !yes && !stdin_is_terminal() {
+                return fail(noninteractive_confirmation_error(
+                    "Leave",
+                    &confirmation_target(id.as_deref()),
+                    LEAVE_CONSEQUENCE,
+                ));
+            }
             let status = match fetch_status(socket) {
                 Ok(status) => status,
                 Err(err) => return fail(err),
             };
-            match resolve_network_target(&status, id.as_deref()) {
-                Ok(network) => Command::NetworkLeave { network },
+            let network = match resolve_network_target(&status, id.as_deref()) {
+                Ok(network) => network,
                 Err(err) => return fail(err),
+            };
+            if let Err(err) = require_confirmation(
+                "Leave",
+                &network_target_label(&status, &network),
+                LEAVE_CONSEQUENCE,
+                yes,
+            ) {
+                return fail(err);
             }
+            Command::NetworkLeave { network }
         }
-        NetworkCommand::Close { id } => {
+        NetworkCommand::Close { id, yes } => {
+            if !yes && !stdin_is_terminal() {
+                return fail(noninteractive_confirmation_error(
+                    "Close",
+                    &confirmation_target(id.as_deref()),
+                    CLOSE_CONSEQUENCE,
+                ));
+            }
             let status = match fetch_status(socket) {
                 Ok(status) => status,
                 Err(err) => return fail(err),
             };
-            match resolve_network_target(&status, id.as_deref()) {
-                Ok(network) => Command::NetworkClose { network },
+            let network = match resolve_network_target(&status, id.as_deref()) {
+                Ok(network) => network,
                 Err(err) => return fail(err),
+            };
+            if let Err(err) = require_confirmation(
+                "Close",
+                &network_target_label(&status, &network),
+                CLOSE_CONSEQUENCE,
+                yes,
+            ) {
+                return fail(err);
             }
+            Command::NetworkClose { network }
         }
         NetworkCommand::Pause { json } => {
             return send_reply(socket, &Command::Away, json);
@@ -125,25 +184,46 @@ mod tests {
         assert!(matches!(
             parse_cli(&["limina", "network", "leave", "beta"]),
             CommandLine::Network {
-                action: NetworkCommand::Leave { id }
+                action: NetworkCommand::Leave { id, yes: false }
             } if id.as_deref() == Some("beta")
         ));
         assert!(matches!(
             parse_cli(&["limina", "network", "close", "gamma"]),
             CommandLine::Network {
-                action: NetworkCommand::Close { id }
+                action: NetworkCommand::Close { id, yes: false }
             } if id.as_deref() == Some("gamma")
         ));
         assert!(matches!(
             parse_cli(&["limina", "network", "leave"]),
             CommandLine::Network {
-                action: NetworkCommand::Leave { id: None }
+                action: NetworkCommand::Leave {
+                    id: None,
+                    yes: false
+                }
             }
         ));
         assert!(matches!(
             parse_cli(&["limina", "network", "close"]),
             CommandLine::Network {
-                action: NetworkCommand::Close { id: None }
+                action: NetworkCommand::Close {
+                    id: None,
+                    yes: false
+                }
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "network", "leave", "beta", "--yes"]),
+            CommandLine::Network {
+                action: NetworkCommand::Leave { id, yes: true }
+            } if id.as_deref() == Some("beta")
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "network", "close", "-y"]),
+            CommandLine::Network {
+                action: NetworkCommand::Close {
+                    id: None,
+                    yes: true
+                }
             }
         ));
         assert!(matches!(
@@ -259,5 +339,35 @@ mod tests {
         );
         let err = resolve_network_target(&Status::default(), None).expect_err("no active");
         assert!(err.contains("no active network"));
+    }
+
+    #[test]
+    fn confirmation_targets_name_the_network_and_consequence() {
+        let status = Status {
+            networks: vec![NetworkView {
+                id: "0123456789abcdef0123456789abcdef".to_owned(),
+                name: "Home".to_owned(),
+                active: true,
+                closed: false,
+                membership_epoch: 1,
+                members: Vec::new(),
+                topology: None,
+            }],
+            ..Status::default()
+        };
+        assert_eq!(confirmation_target(Some("Home")), "network Home");
+        assert_eq!(confirmation_target(None), "the active network");
+        assert_eq!(
+            network_target_label(&status, "0123456789abcdef0123456789abcdef"),
+            "network Home (01234567)"
+        );
+        let message = noninteractive_confirmation_error(
+            "Close",
+            &confirmation_target(None),
+            CLOSE_CONSEQUENCE,
+        );
+        assert!(message.contains("Close the active network"));
+        assert!(message.contains("dissolves the network for every device"));
+        assert!(message.contains("--yes (-y)"));
     }
 }

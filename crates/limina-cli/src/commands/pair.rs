@@ -76,7 +76,10 @@ fn legacy_pair_command(
     name: Option<String>,
 ) -> Result<Command, String> {
     let Some(code) = code else {
-        return Err("pair requires --code or --code-stdin (or use `limina pair join`)".to_owned());
+        return Err(
+            "pair requires --code or --code-stdin (or use `limina pair start` to show a code, or `limina pair join <ADDRESS> <CODE>`)"
+                .to_owned(),
+        );
     };
     Ok(Command::PairConnect {
         connect: default_pair_address(&connect)?,
@@ -227,7 +230,10 @@ fn send_pair_start(socket: &Path, command: &Command, wait: bool, json: bool) -> 
         }
         Ok(reply) => {
             if json {
-                let _ = serde_json::to_string_pretty(&reply).map(|text| println!("{text}"));
+                match serde_json::to_string_pretty(&reply) {
+                    Ok(text) => eprintln!("{text}"),
+                    Err(err) => return fail(format!("json reply: {err}")),
+                }
             } else {
                 print_reply(&reply);
             }
@@ -691,7 +697,9 @@ mod tests {
     #[test]
     fn legacy_pair_requires_a_code() {
         let request = legacy_pair_command("127.0.0.1:7382".to_owned(), None, None);
-        assert!(request.is_err());
+        let err = request.expect_err("missing code").to_string();
+        assert!(err.contains("limina pair start"));
+        assert!(err.contains("limina pair join <ADDRESS> <CODE>"));
     }
 
     #[test]

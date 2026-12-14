@@ -1,13 +1,40 @@
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use limina_ipc::{BlockingControlClient, Command, LeaseView, Reply, Status};
 use limina_proto::PeerId;
 
+pub(crate) fn missing_control_socket_error() -> String {
+    "no control socket is configured (XDG_RUNTIME_DIR is not set and no system Limina socket was found). Start the Limina service or run `limina setup`, or pass `--control-socket <PATH>` / set `LIMINA_CONTROL_SOCKET` to the daemon's control socket, then check `limina diag`.".to_owned()
+}
+
+pub(crate) fn control_connection_error(socket: &Path, err: &io::Error) -> String {
+    let path = socket.display();
+    match err.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+            let reason = if err.kind() == io::ErrorKind::NotFound {
+                "socket not found"
+            } else {
+                "connection refused"
+            };
+            format!(
+                "cannot connect to the Limina control socket at {path}: {reason}. The Limina service may not be running.\n  Start the Limina service (or run `limina setup` on first use), then check `limina diag` for details."
+            )
+        }
+        io::ErrorKind::PermissionDenied => format!(
+            "cannot access the Limina control socket at {path}: permission denied.\n  Linux: add your user to the `limina` group and ensure the service is running (log out and back in after a group change). Windows: run the Limina service or a portable daemon under the same user. Run `limina diag` for details."
+        ),
+        _ => format!(
+            "cannot use the Limina control socket at {path}: {err}\n  Check that the Limina service is running and run `limina diag` for details."
+        ),
+    }
+}
+
 pub(crate) fn resolve_socket(socket: Option<PathBuf>) -> Result<PathBuf, String> {
     socket
         .or_else(limina_ipc::default_control_socket)
-        .ok_or_else(|| "no control socket configured".to_owned())
+        .ok_or_else(missing_control_socket_error)
 }
 
 pub(crate) fn send_to_socket(control_socket: Option<PathBuf>, command: &Command) -> ExitCode {
@@ -36,7 +63,13 @@ pub(crate) fn send_reply(socket: &Path, command: &Command, json: bool) -> ExitCo
         Ok(reply) => {
             if json {
                 match serde_json::to_string_pretty(&reply) {
-                    Ok(text) => println!("{text}"),
+                    Ok(text) => {
+                        if reply.ok {
+                            println!("{text}");
+                        } else {
+                            eprintln!("{text}");
+                        }
+                    }
                     Err(err) => return fail(format!("json reply: {err}")),
                 }
             } else {
@@ -59,6 +92,88 @@ pub(crate) fn json_or_fail(value: &serde_json::Value) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(err) => fail(format!("json output: {err}")),
+    }
+}
+
+pub(crate) fn confirmation_prompt(action: &str, target: &str, consequence: &str) -> String {
+    format!("{action} {target}? {consequence} Continue? [y/N] ")
+}
+
+pub(crate) fn noninteractive_confirmation_error(
+    action: &str,
+    target: &str,
+    consequence: &str,
+) -> String {
+    format!(
+        "confirmation required to {action} {target}: {consequence} Rerun with --yes (-y) to proceed."
+    )
+}
+
+pub(crate) fn confirmation_gate(
+    yes: bool,
+    interactive: bool,
+    read_answer: impl FnOnce() -> Result<String, String>,
+) -> Result<bool, String> {
+    if yes {
+        return Ok(true);
+    }
+    if !interactive {
+        return Err(
+            "confirmation required in non-interactive mode; rerun with --yes (-y) to proceed."
+                .to_owned(),
+        );
+    }
+    let answer = read_answer()?;
+    let answer = answer.trim();
+    Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
+}
+
+pub(crate) fn stdin_is_terminal() -> bool {
+    std::io::stdin().is_terminal()
+}
+
+pub(crate) fn confirm_destructive(
+    action: &str,
+    target: &str,
+    consequence: &str,
+    yes: bool,
+) -> Result<bool, String> {
+    if yes {
+        return Ok(true);
+    }
+    if !stdin_is_terminal() {
+        return Err(noninteractive_confirmation_error(
+            action,
+            target,
+            consequence,
+        ));
+    }
+    eprint!("{}", confirmation_prompt(action, target, consequence));
+    let _ = io::Write::flush(&mut io::stderr());
+    confirmation_gate(false, true, || {
+        let mut line = String::new();
+        let read = io::stdin()
+            .read_line(&mut line)
+            .map_err(|err| format!("cannot read confirmation: {err}"))?;
+        if read == 0 {
+            return Ok(String::new());
+        }
+        Ok(line)
+    })
+}
+
+pub(crate) fn require_confirmation(
+    action: &str,
+    target: &str,
+    consequence: &str,
+    yes: bool,
+) -> Result<(), String> {
+    if confirm_destructive(action, target, consequence, yes)? {
+        Ok(())
+    } else {
+        Err(format!(
+            "{action} {target} cancelled; no changes were made."
+        ))
     }
 }
 
@@ -283,7 +398,7 @@ pub(crate) fn operate_command(socket: &Path, target: Option<&str>, release: bool
 }
 
 pub(crate) fn fetch_status(socket: &Path) -> Result<Status, String> {
-    let reply = send(socket, &Command::Status).map_err(|err| err.to_string())?;
+    let reply = send(socket, &Command::Status)?;
     if !reply.ok {
         return Err(reply.message);
     }
@@ -292,10 +407,20 @@ pub(crate) fn fetch_status(socket: &Path) -> Result<Status, String> {
         .ok_or_else(|| "daemon returned no status".to_owned())
 }
 
-pub(crate) fn send(socket: &Path, command: &Command) -> Result<Reply, Box<dyn std::error::Error>> {
-    let mut client = BlockingControlClient::connect(socket)?;
-    let response = client.request(&serde_json::to_string(command)?)?;
-    Ok(serde_json::from_str(response.trim())?)
+pub(crate) fn send(socket: &Path, command: &Command) -> Result<Reply, String> {
+    let mut client = BlockingControlClient::connect(socket)
+        .map_err(|err| control_connection_error(socket, &err))?;
+    let request = serde_json::to_string(command)
+        .map_err(|err| format!("cannot encode Limina command: {err}"))?;
+    let response = client
+        .request(&request)
+        .map_err(|err| control_connection_error(socket, &err))?;
+    serde_json::from_str(response.trim()).map_err(|err| {
+        format!(
+            "invalid reply from Limina at {}: {err}; run `limina diag` for details.",
+            socket.display()
+        )
+    })
 }
 
 pub(crate) fn fail(message: impl std::fmt::Display) -> ExitCode {
@@ -304,9 +429,13 @@ pub(crate) fn fail(message: impl std::fmt::Display) -> ExitCode {
 }
 
 pub(crate) fn print_reply(reply: &Reply) {
-    println!("{}", reply.message);
-    if let Some(status) = &reply.status {
-        print_status_summary(status);
+    if reply.ok {
+        println!("{}", reply.message);
+        if let Some(status) = &reply.status {
+            print_status_summary(status);
+        }
+    } else {
+        eprintln!("limina: {}", reply.message);
     }
 }
 
@@ -675,5 +804,102 @@ mod tests {
         );
         assert!(operate_request(None, None, false).is_err());
         assert!(operate_request(Some(&status), Some("phone"), false).is_err());
+    }
+
+    #[test]
+    fn connection_errors_explain_next_steps() {
+        let path = Path::new("/tmp/limina-test-control.sock");
+        for (kind, reason) in [
+            (io::ErrorKind::NotFound, "socket not found"),
+            (io::ErrorKind::ConnectionRefused, "connection refused"),
+        ] {
+            let message = control_connection_error(path, &io::Error::new(kind, "raw error"));
+            assert!(message.contains(path.to_string_lossy().as_ref()));
+            assert!(message.contains(reason));
+            assert!(message.contains("Start the Limina service"));
+            assert!(message.contains("limina setup"));
+            assert!(message.contains("limina diag"));
+        }
+        let message = control_connection_error(
+            path,
+            &io::Error::new(io::ErrorKind::PermissionDenied, "raw error"),
+        );
+        for expected in [
+            "/tmp/limina-test-control.sock",
+            "permission denied",
+            "Linux",
+            "group",
+            "service",
+            "Windows",
+            "portable",
+            "limina diag",
+        ] {
+            assert!(
+                message.to_lowercase().contains(&expected.to_lowercase()),
+                "missing {expected:?} in:\n{message}"
+            );
+        }
+        let message =
+            control_connection_error(path, &io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+        assert!(message.contains(path.to_string_lossy().as_ref()));
+        assert!(message.contains("limina diag"));
+    }
+
+    #[test]
+    fn missing_control_socket_mentions_override_mechanisms() {
+        let message = missing_control_socket_error();
+        for expected in [
+            "XDG_RUNTIME_DIR",
+            "--control-socket",
+            "LIMINA_CONTROL_SOCKET",
+            "limina setup",
+            "limina diag",
+        ] {
+            assert!(
+                message.contains(expected),
+                "missing {expected:?} in:\n{message}"
+            );
+        }
+        let path =
+            std::env::temp_dir().join(format!("limina-cli-missing-{}.sock", std::process::id()));
+        let err = send(&path, &Command::Status).expect_err("missing socket");
+        assert!(err.contains(path.to_string_lossy().as_ref()));
+        assert!(err.contains("Start the Limina service"));
+        assert!(err.contains("limina diag"));
+    }
+
+    #[test]
+    fn confirmation_gate_covers_yes_terminal_nonterminal_and_refusal() {
+        assert!(confirmation_gate(true, false, || Ok("unused".to_owned())).expect("yes bypasses"));
+        let err = confirmation_gate(false, false, || {
+            panic!("noninteractive refusal must not read an answer")
+        })
+        .expect_err("noninteractive refusal");
+        assert!(err.contains("non-interactive"));
+        assert!(err.contains("--yes"));
+        assert!(confirmation_gate(false, true, || Ok("YES\n".to_owned())).expect("yes answer"));
+        assert!(confirmation_gate(false, true, || Ok("y\n".to_owned())).expect("y answer"));
+        assert!(!confirmation_gate(false, true, || Ok("n\n".to_owned())).expect("no answer"));
+        assert!(!confirmation_gate(false, true, || Ok(String::new())).expect("eof answer"));
+        assert!(confirmation_gate(false, true, || Err("read failed".to_owned())).is_err());
+    }
+
+    #[test]
+    fn confirmation_prompt_names_target_and_consequence() {
+        let prompt = confirmation_prompt(
+            "Close",
+            "network Home",
+            "This dissolves the network for every device.",
+        );
+        assert!(prompt.contains("Close network Home?"));
+        assert!(prompt.contains("dissolves the network for every device"));
+        assert!(prompt.contains("[y/N]"));
+        let message = noninteractive_confirmation_error(
+            "Leave",
+            "the active network",
+            "This removes this device from the network.",
+        );
+        assert!(message.contains("Leave the active network"));
+        assert!(message.contains("--yes (-y)"));
     }
 }

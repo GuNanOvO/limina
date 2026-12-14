@@ -42,7 +42,7 @@ DIAGNOSTICS & ADMIN
                                 Find Limina devices on the local network
   limina topology <COMMAND>     Show or edit the active network layout
   limina network <COMMAND>      Create, activate, pause, or remove networks
-  limina shutdown               Stop capture and exit Limina cleanly
+  limina shutdown [--yes]       Stop capture and exit Limina cleanly
 
 EXAMPLES
   limina status
@@ -201,7 +201,11 @@ pub(crate) enum CommandLine {
         json: bool,
     },
     /// Stop capture and exit Limina cleanly.
-    Shutdown,
+    Shutdown {
+        /// Confirm the shutdown without prompting.
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
+    },
     /// Report a synthetic outer-edge hint (normally sent by KWin).
     #[command(hide = true)]
     Edge {
@@ -221,6 +225,9 @@ pub(crate) enum CommandLine {
         /// Edge as FROM:SIDE:PEER_HEX:TO, repeatable.
         #[arg(long = "edge", value_name = "FROM:SIDE:PEER:TO")]
         edge: Vec<String>,
+        /// Confirm replacing the layout without prompting.
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
     },
     /// Find Limina devices on the local network.
     Discover {
@@ -417,11 +424,17 @@ pub(crate) enum NetworkCommand {
     Leave {
         /// Network name, full ID, or unique ID prefix; defaults to the active network.
         id: Option<String>,
+        /// Confirm leaving without prompting.
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
     },
     /// Dissolve a network for every device.
     Close {
         /// Network name, full ID, or unique ID prefix; defaults to the active network.
         id: Option<String>,
+        /// Confirm closing the network without prompting.
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
     },
     /// Temporarily pause the active network without leaving it.
     Pause {
@@ -656,7 +669,15 @@ mod tests {
         ));
         assert!(matches!(
             parse_cli(&["limina", "shutdown"]),
-            CommandLine::Shutdown
+            CommandLine::Shutdown { yes: false }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "shutdown", "--yes"]),
+            CommandLine::Shutdown { yes: true }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "shutdown", "-y"]),
+            CommandLine::Shutdown { yes: true }
         ));
         assert!(matches!(
             parse_cli(&["limina", "setup"]),

@@ -4,6 +4,11 @@ use limina_proto::{LayoutAnnounce, LayoutEdge, OutputAnnounce, Side};
 use crate::support::parse_peer_id;
 
 pub(crate) fn layout_command(revision: u64, raw_edges: &[String]) -> Result<Command, String> {
+    if raw_edges.is_empty() {
+        return Err(
+            "layout requires at least one --edge; refusing to clear all layout edges".to_owned(),
+        );
+    }
     let mut edges = Vec::with_capacity(raw_edges.len());
     for raw in raw_edges {
         let mut fields = raw.split(':');
@@ -71,6 +76,7 @@ mod tests {
         let CommandLine::Layout {
             revision,
             edge: edges,
+            yes: false,
         } = command
         else {
             panic!("legacy layout");
@@ -90,5 +96,24 @@ mod tests {
                 to_output: 1,
             }]
         );
+    }
+
+    #[test]
+    fn layout_without_edges_is_rejected_and_yes_is_parsed() {
+        let err = layout_command(1, &[]).expect_err("empty layout");
+        assert!(err.contains("--edge"));
+        assert!(err.contains("clear all layout edges"));
+        assert!(matches!(
+            parse_cli(&["limina", "layout", "--yes"]),
+            CommandLine::Layout {
+                revision: 1,
+                edge,
+                yes: true,
+            } if edge.is_empty()
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "layout", "-y"]),
+            CommandLine::Layout { yes: true, .. }
+        ));
     }
 }

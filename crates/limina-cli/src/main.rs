@@ -42,13 +42,39 @@ async fn main() -> ExitCode {
 }
 
 fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCode {
-    if let CommandLine::Layout { revision, edge } = command {
-        let command = match layout::layout_command(revision, &edge) {
-            Ok(command) => command,
-            Err(err) => return fail(err),
-        };
-        return send_to_socket(control_socket, &command);
-    }
+    let command = match command {
+        CommandLine::Layout {
+            revision,
+            edge,
+            yes,
+        } => {
+            let command = match layout::layout_command(revision, &edge) {
+                Ok(command) => command,
+                Err(err) => return fail(err),
+            };
+            if let Err(err) = support::require_confirmation(
+                "Replace",
+                "the active layout",
+                "This overwrites the current layout graph with the supplied edges.",
+                yes,
+            ) {
+                return fail(err);
+            }
+            return send_to_socket(control_socket, &command);
+        }
+        CommandLine::Shutdown { yes } => {
+            if let Err(err) = support::require_confirmation(
+                "Shut down Limina",
+                "on this device",
+                "This stops capture and exits the service.",
+                yes,
+            ) {
+                return fail(err);
+            }
+            return send_to_socket(control_socket, &Command::Shutdown);
+        }
+        command => command,
+    };
     let socket = match resolve_socket(control_socket) {
         Ok(socket) => socket,
         Err(err) => return fail(err),
@@ -103,9 +129,11 @@ fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCod
         CommandLine::Lock => settings::update_focus_lock(&socket, true),
         CommandLine::Unlock => settings::update_focus_lock(&socket, false),
         CommandLine::Diag { json } => diag::diag_command(Some(&socket), json),
-        CommandLine::Shutdown => send_and_print(&socket, &Command::Shutdown),
         CommandLine::Edge { side, along } => topology::edge_command(&socket, side, along),
-        CommandLine::Layout { .. } | CommandLine::Discover { .. } | CommandLine::Setup => {
+        CommandLine::Layout { .. }
+        | CommandLine::Shutdown { .. }
+        | CommandLine::Discover { .. }
+        | CommandLine::Setup => {
             unreachable!("commands without a control socket are handled before dispatch")
         }
     }
