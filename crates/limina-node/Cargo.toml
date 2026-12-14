@@ -37,6 +37,9 @@ windows-service = "0.7"
 socket2.workspace = true
 windows-sys.workspace = true
 
+[build-dependencies]
+embed-resource.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 

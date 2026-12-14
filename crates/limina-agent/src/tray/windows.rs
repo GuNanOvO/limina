@@ -35,6 +35,8 @@ use crate::model::{Action, Model};
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
 /// Shell notification icon id; the window only owns one icon.
 const TRAY_ICON_ID: u32 = 1;
+/// Resource id of the application icon embedded by build.rs.
+const TRAY_ICON_RESOURCE: usize = 1;
 /// Tooltip text shown when the pointer rests on the notification icon.
 const TOOLTIP: &str = "Limina";
 /// How long shutdown waits for the tray thread before detaching it.
@@ -230,8 +232,16 @@ fn setup(model: Arc<Mutex<Model>>, actions: UnboundedSender<Action>) -> Result<H
             std::io::Error::last_os_error()
         ));
     }
-    // SAFETY: a null instance requests the shared system application icon.
-    let icon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+    // Load the icon embedded by build.rs as resource id 1 (MAKEINTRESOURCE).
+    // A stripped or resource-less build falls back to the shared system icon
+    // so the tray still works instead of failing.
+    // SAFETY: the module handle is live and a small integer resource id is
+    // the documented MAKEINTRESOURCE encoding.
+    let mut icon = unsafe { LoadIconW(module, TRAY_ICON_RESOURCE as *const u16) };
+    if icon.is_null() {
+        // SAFETY: a null instance requests the shared system application icon.
+        icon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+    }
     if icon.is_null() {
         return Err(format!(
             "LoadIconW failed: {}",

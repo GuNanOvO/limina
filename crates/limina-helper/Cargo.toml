@@ -23,5 +23,11 @@ tracing-subscriber.workspace = true
 x11rb.workspace = true
 sd-notify.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_UI_HiDpi"] }
+
+[build-dependencies]
+embed-resource.workspace = true
+
 [lints]
 workspace = true

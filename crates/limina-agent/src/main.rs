@@ -86,6 +86,8 @@ fn init_logging() -> PathBuf {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    enable_per_monitor_v2();
     let log = init_logging();
     let args = Args::parse();
     let has_wayland = cfg!(unix) && std::env::var_os("WAYLAND_DISPLAY").is_some();
@@ -259,4 +261,29 @@ fn main() -> eframe::Result<()> {
         tracing::error!(%err, "limina-agent exited with an error");
     }
     result
+}
+
+/// Opt into Per-Monitor V2 DPI awareness before winit, egui, or the tray
+/// touch any window, display, or GDI object.
+///
+/// The embedded manifest requests the same mode, but manifests are skipped
+/// when the host loads the image differently, so the process asks Win32
+/// explicitly first. Systems without the context API fall back to plain
+/// per-monitor awareness.
+#[cfg(windows)]
+fn enable_per_monitor_v2() {
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, PROCESS_PER_MONITOR_DPI_AWARE,
+        SetProcessDpiAwareness, SetProcessDpiAwarenessContext,
+    };
+    // SAFETY: this runs before any window, display, or GDI object exists, so
+    // no window message can observe the awareness change. Both calls only
+    // affect this process and report failure through their return value.
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            // E_ACCESSDENIED means the process already has a fixed awareness
+            // (the manifest or the embedding host); ignoring it is correct.
+            let _ = SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
+        }
+    }
 }

@@ -18,5 +18,8 @@ limina-discovery = { path = "../limina-discovery" }
 serde_json.workspace = true
 tokio.workspace = true
 
+[build-dependencies]
+embed-resource.workspace = true
+
 [lints]
 workspace = true

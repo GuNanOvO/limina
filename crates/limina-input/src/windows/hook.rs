@@ -31,10 +31,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
     LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PostQuitMessage, RegisterClassW,
-    SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_CLOSE, WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
-    WS_EX_TOOLWINDOW,
+    SPI_SETWORKAREA, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETTINGCHANGE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 
 use super::capture::Capture;
@@ -220,9 +220,21 @@ unsafe extern "system" fn raw_window_proc(
             // SAFETY: default handling for the documented window message.
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
-        WM_DISPLAYCHANGE => {
+        // Display geometry, monitor DPI, and work areas can all change
+        // without the window resizing. Re-enumeration polls this flag.
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
             if let Some(shared) = hook_shared() {
                 shared.display_changed.store(true, Ordering::Release);
+            }
+            0
+        }
+        // WM_SETTINGCHANGE also reports fonts, themes, and locale; only a
+        // work-area change affects monitor geometry.
+        WM_SETTINGCHANGE => {
+            if wparam == SPI_SETWORKAREA as WPARAM {
+                if let Some(shared) = hook_shared() {
+                    shared.display_changed.store(true, Ordering::Release);
+                }
             }
             0
         }
