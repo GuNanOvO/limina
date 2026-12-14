@@ -1,0 +1,197 @@
+//! Settings validation and application.
+
+use super::*;
+
+pub(super) fn apply_settings_patch(
+    mut settings: LocalSettings,
+    patch: &SettingsPatch,
+) -> Result<(LocalSettings, Vec<Shortcut>), String> {
+    if let Some(shortcuts) = &patch.blocked_shortcuts {
+        let mut normalized = Vec::with_capacity(shortcuts.len());
+        for shortcut in shortcuts {
+            let shortcut = shortcut.trim();
+            if shortcut.is_empty() {
+                return Err("blocked shortcut must not be empty".to_owned());
+            }
+            if !normalized.iter().any(|existing| existing == shortcut) {
+                normalized.push(shortcut.to_owned());
+            }
+        }
+        settings.blocked_shortcuts = normalized;
+    }
+    if let Some(deadzone) = patch.corner_deadzone_px {
+        settings.corner_deadzone_px = deadzone;
+    }
+    if let Some(dwell) = patch.edge_dwell_ms {
+        settings.edge_dwell_ms = dwell;
+    }
+    if let Some(milli) = patch.pointer_scale_milli {
+        if milli == 0 {
+            return Err("pointer scale must be positive".to_owned());
+        }
+        settings.pointer_scale = f64::from(milli) / 1000.0;
+    }
+    if let Some(lock) = patch.focus_lock {
+        settings.focus_lock = lock;
+    }
+    if let Some(remote_unlock) = patch.remote_unlock {
+        settings.remote_unlock = remote_unlock;
+    }
+    if let Some(grace_ms) = patch.remote_unlock_grace_ms {
+        settings.remote_unlock_grace_ms = grace_ms;
+    }
+    if let Some(shortcut) = patch.emergency_shortcut.clone() {
+        settings.emergency_shortcut = shortcut;
+    }
+    if let Some(single_key) = patch.emergency_single_key {
+        settings.emergency_single_key = single_key;
+    }
+    if let Some(hold_ms) = patch.emergency_hold_ms {
+        settings.emergency_hold_ms = hold_ms;
+    }
+    if let Some(double_tap_ms) = patch.emergency_double_tap_ms {
+        settings.emergency_double_tap_ms = double_tap_ms;
+    }
+    if let Some(allow_inactive) = patch.emergency_allow_inactive {
+        settings.emergency_allow_inactive = allow_inactive;
+    }
+    if let Some(enabled) = patch.watchdog_enabled {
+        settings.watchdog_enabled = enabled;
+    }
+    if let Some(timeout_ms) = patch.watchdog_timeout_ms {
+        settings.watchdog_timeout_ms = timeout_ms;
+    }
+    if let Some(threshold) = patch.watchdog_threshold {
+        settings.watchdog_threshold = threshold;
+    }
+    if let Some(cooldown) = patch.conflict_cooldown_ms {
+        settings.conflict_cooldown_ms = cooldown;
+    }
+    if let Some(pointer) = patch.conflict_pointer_preempts {
+        settings.conflict_pointer_preempts = pointer;
+    }
+    settings.validate().map_err(|err| err.to_string())?;
+    let strict_shortcuts = patch.blocked_shortcuts.is_some();
+    let mut rules = Vec::with_capacity(settings.blocked_shortcuts.len());
+    for shortcut in &settings.blocked_shortcuts {
+        let rule = match parse_shortcut(shortcut) {
+            Ok(rule) => rule,
+            Err(err) => {
+                if strict_shortcuts {
+                    return Err(err.to_string());
+                }
+                tracing::warn!(target: "limina_node::runtime", %err, "ignoring invalid blocked shortcut");
+                continue;
+            }
+        };
+        if let Some(reason) = rule.reserved_reason() {
+            if strict_shortcuts {
+                return Err(format!("shortcut `{shortcut}` is reserved: {reason}"));
+            }
+            tracing::warn!(target: "limina_node::runtime", %shortcut, reason, "ignoring reserved blocked shortcut");
+            continue;
+        }
+        if rules
+            .iter()
+            .any(|existing: &Shortcut| existing.same_chord(&rule))
+        {
+            if strict_shortcuts {
+                return Err(format!("shortcut `{shortcut}` duplicates another shortcut"));
+            }
+            tracing::warn!(target: "limina_node::runtime", %shortcut, "ignoring duplicate blocked shortcut");
+            continue;
+        }
+        rules.push(rule);
+    }
+    Ok((settings, rules))
+}
+
+impl Runtime {
+    pub(super) async fn on_update_settings(
+        &mut self,
+        patch: SettingsPatch,
+        reply: oneshot::Sender<Reply>,
+    ) {
+        let (settings, rules) = match apply_settings_patch(self.settings.clone(), &patch) {
+            Ok(value) => value,
+            Err(err) => {
+                let _ = reply.send(Reply::coded(
+                    ReplyCode::InvalidSettings,
+                    format!("settings rejected: {err}"),
+                ));
+                return;
+            }
+        };
+        let emergency = match EmergencyConfig::from_settings(&settings) {
+            Ok(config) => EmergencyRouter::new(config),
+            Err(err) => {
+                let _ = reply.send(Reply::coded(
+                    ReplyCode::InvalidSettings,
+                    format!("emergency gesture rejected: {err}"),
+                ));
+                return;
+            }
+        };
+        if let Err(err) = settings.save(&self.settings_path) {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::SettingsRejected,
+                format!("settings not persisted: {err}"),
+            ));
+            return;
+        }
+        self.settings = settings.clone();
+        self.pending_input_ack = None;
+        self.emergency = Some(emergency);
+        self.focus_watchdog.configure(
+            settings.watchdog_enabled,
+            settings.watchdog_timeout_ms,
+            settings.watchdog_threshold,
+        );
+        self.shortcut_filter.set_rules(rules);
+        if let Some(milli) = patch.pointer_scale_milli {
+            if !self.pointer_scaler.set_scale(f64::from(milli) / 1000.0) {
+                let _ = reply.send(Reply::coded(
+                    ReplyCode::InvalidSettings,
+                    "pointer_scale_milli is out of range",
+                ));
+                return;
+            }
+        }
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.blocked_shortcuts = settings.blocked_shortcuts.clone();
+            status.corner_deadzone_px = settings.corner_deadzone_px;
+            status.edge_dwell_ms = settings.edge_dwell_ms;
+            status.pointer_scale_milli = (settings.pointer_scale * 1000.0).round() as u16;
+            status.focus_lock = settings.focus_lock;
+            status.emergency_shortcut = settings.emergency_shortcut.clone();
+            status.emergency_single_key = settings.emergency_single_key;
+            status.emergency_hold_ms = settings.emergency_hold_ms;
+            status.emergency_double_tap_ms = settings.emergency_double_tap_ms;
+            status.emergency_allow_inactive = settings.emergency_allow_inactive;
+            status.watchdog_enabled = settings.watchdog_enabled;
+            status.watchdog_timeout_ms = settings.watchdog_timeout_ms;
+            status.watchdog_threshold = settings.watchdog_threshold;
+            status.watchdog_last_action.clear();
+        }
+        self.conflict_cooldown_ms = settings.conflict_cooldown_ms;
+        self.conflict_pointer_preempts = settings.conflict_pointer_preempts;
+        self.session.remote_lock_allowed = self.session.last_logind.is_some_and(|state| {
+            remote_lock_input_allowed(&state, self.target_uid, settings.remote_unlock)
+        });
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.remote_unlock = settings.remote_unlock;
+        }
+        if !settings.remote_unlock {
+            self.session.recover_unlock_from_explicit_command();
+        }
+        if !self.session.remote_lock_allowed && self.session.logind_lockdown {
+            // Turning the opt-in off while locked must not leave synthetic
+            // keys held on the lock screen.
+            self.shortcut_filter.reset();
+            send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+            self.deferred_pointer.clear();
+            self.warp_pending = false;
+        }
+        let _ = reply.send(Reply::ok("settings updated", None));
+    }
+}

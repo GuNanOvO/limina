@@ -1,0 +1,402 @@
+//! Runtime bootstrap: configuration, stores, mesh, and the event loop start.
+
+use super::*;
+
+pub(super) async fn run_inner(
+    args: Args,
+    shutdown: Option<Arc<AtomicBool>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let paths = match (&args.config_dir, &args.runtime_dir) {
+        (Some(config), Some(runtime)) => Paths::from_dirs(config, runtime),
+        (None, None) => Paths::from_env()?,
+        _ => return Err("--config-dir and --runtime-dir must be used together".into()),
+    };
+    fs::create_dir_all(&paths.config_dir)?;
+    #[cfg(unix)]
+    let _ = fs::set_permissions(&paths.config_dir, fs::Permissions::from_mode(0o700));
+    fs::create_dir_all(&paths.runtime_dir)?;
+    let settings_path = paths.settings_path();
+    let settings = match LocalSettings::load(&settings_path) {
+        Ok(settings) => settings,
+        Err(err) => {
+            tracing::warn!(target: "limina_node::runtime", %err, "local settings invalid; using defaults");
+            LocalSettings::default()
+        }
+    };
+    let mut shortcut_rules: Vec<Shortcut> = Vec::with_capacity(settings.blocked_shortcuts.len());
+    for shortcut in &settings.blocked_shortcuts {
+        match parse_shortcut(shortcut) {
+            Ok(rule) => {
+                if let Some(reason) = rule.reserved_reason() {
+                    tracing::warn!(target: "limina_node::runtime", %shortcut, reason, "ignoring reserved blocked shortcut");
+                    continue;
+                }
+                if shortcut_rules
+                    .iter()
+                    .any(|existing| existing.same_chord(&rule))
+                {
+                    tracing::warn!(target: "limina_node::runtime", %shortcut, "ignoring duplicate blocked shortcut");
+                    continue;
+                }
+                shortcut_rules.push(rule);
+            }
+            Err(err) => {
+                tracing::warn!(target: "limina_node::runtime", %err, "ignoring invalid blocked shortcut")
+            }
+        }
+    }
+    let mut pointer_scaler = PointerScaler::default();
+    if !pointer_scaler.set_scale(settings.pointer_scale) {
+        tracing::warn!(target: "limina_node::runtime", "invalid pointer_scale in local settings; using 1.0");
+    }
+    let identity = Arc::new(Identity::load_or_create(&paths.config_dir)?);
+    let store = Arc::new(Mutex::new(PeerStore::load(paths.peers_path())?));
+    let layout_path = paths.layout_path();
+    let layout = Arc::new(Mutex::new(load_layout(&layout_path)));
+    let local = identity.peer_id();
+    let daemon_uid = libc_getuid();
+    let uid = args.target_uid.unwrap_or(daemon_uid);
+    let hostname = gethostname::gethostname()
+        .into_string()
+        .ok()
+        .and_then(|name| (!name.trim().is_empty()).then_some(name));
+    let name = limina_node::naming::resolve_device_name(
+        args.name.as_deref(),
+        settings.device_name.as_deref(),
+        hostname.as_deref(),
+    );
+    let mut network_state = NetworkState::load(NetworkStore::load(paths.networks_path())?, local)?;
+    {
+        let peers = store.lock().expect("peer store mutex");
+        if network_state.store().is_empty() && peers.iter().next().is_some() {
+            let legacy_layout = layout.lock().expect("layout mutex").announcement();
+            network_state.migrate_legacy(&peers, Some(&legacy_layout))?;
+        }
+    }
+    if let Some(topology) = network_state.topology() {
+        let announcement = topology.local_layout(local);
+        let _ = layout.lock().expect("layout mutex").apply(announcement);
+    }
+    if let Err(err) = network_state.migrate_names(&name) {
+        tracing::warn!(target: "limina_node::runtime", %err, "legacy network/member names not migrated");
+    }
+    network_state.set_local_name(&name);
+    let network_state = Arc::new(Mutex::new(network_state));
+    let initial_peers = peer_views(&store.lock().expect("peer store mutex"), &HashSet::new());
+    let initial_layout = layout.lock().expect("layout mutex").announcement();
+    let (initial_active, initial_networks, initial_topology) = {
+        let state = network_state.lock().expect("network state mutex");
+        let active = state.active().map(ToOwned::to_owned);
+        let networks = network_views(state.store(), &store, &HashSet::new(), active.as_deref());
+        let topology = state.topology().map(|topology| topology.announcement());
+        (active, networks, topology)
+    };
+    let initial_presence = if initial_active.is_some() {
+        NetworkPresence::Active
+    } else {
+        NetworkPresence::Left
+    };
+    let status = Arc::new(Mutex::new(Status {
+        role: "node".to_owned(),
+        local_peer_id: hex(&local.0),
+        mode: "Focus: self".to_owned(),
+        lock: "Unknown".to_owned(),
+        peer: None,
+        epoch: 0,
+        enabled: false,
+        connected: false,
+        armed: false,
+        arm_required: false,
+        layout_revision: Some(initial_layout.revision),
+        session_target: None,
+        auto_enable: true,
+        remote_unlock: settings.remote_unlock,
+        require_arm: false,
+        seat: args.seat.clone(),
+        emergency_allow_inactive: settings.emergency_allow_inactive,
+        watchdog_last_action: String::new(),
+        peers: initial_peers,
+        layout: Some(initial_layout),
+        active_network: initial_active,
+        networks: initial_networks,
+        topology: initial_topology,
+        peer_outputs: Vec::new(),
+        pairing_active: false,
+        pairing: None,
+        pairing_error: None,
+        pairing_result: None,
+        blocked_shortcuts: settings.blocked_shortcuts.clone(),
+        corner_deadzone_px: settings.corner_deadzone_px,
+        edge_dwell_ms: settings.edge_dwell_ms,
+        pointer_scale_milli: (settings.pointer_scale * 1000.0).round() as u16,
+        focus_lock: settings.focus_lock,
+        presence: match initial_presence {
+            NetworkPresence::Active => "active",
+            NetworkPresence::Away => "away",
+            NetworkPresence::Left => "left",
+            NetworkPresence::Closed => "closed",
+        }
+        .to_owned(),
+        capture: "off".to_owned(),
+        capture_effective: false,
+        session: "unknown".to_owned(),
+        lease: None,
+        outbound: None,
+        inbound: None,
+        reject: None,
+        remote_lock_allowed: false,
+        lock_grant: false,
+        unlock_grace: "none".to_owned(),
+        unlock_grace_expires_in_ms: None,
+        conflict_cooldown_ms: settings.conflict_cooldown_ms,
+        conflict_pointer_preempts: settings.conflict_pointer_preempts,
+        emergency_shortcut: settings.emergency_shortcut.clone(),
+        emergency_single_key: settings.emergency_single_key,
+        emergency_hold_ms: settings.emergency_hold_ms,
+        emergency_double_tap_ms: settings.emergency_double_tap_ms,
+        watchdog_enabled: settings.watchdog_enabled,
+        watchdog_timeout_ms: settings.watchdog_timeout_ms,
+        watchdog_threshold: settings.watchdog_threshold,
+        local_name: Some(name.clone()),
+        pairing_peer_name: None,
+        pairing_peer_fingerprint: None,
+    }));
+    let (events_tx, events_rx) = mpsc::channel::<Event>(CONTROL_CHANNEL);
+    let (clipboard_tx, _) = broadcast::channel::<ClipboardMessage>(1024);
+    let mut peer_outputs: HashMap<PeerId, (u64, Vec<OutputAnnounce>)> = HashMap::new();
+    {
+        let (revision, outputs) = local_outputs(&layout);
+        peer_outputs.insert(local, (revision, outputs));
+        publish_peer_outputs(&status, &peer_outputs);
+    }
+    let pairing = Arc::new(PairingService {
+        identity: identity.clone(),
+        store: store.clone(),
+        status: status.clone(),
+        local,
+        default_listen: args.pair_listen.clone(),
+        session_port: args
+            .listen
+            .parse::<std::net::SocketAddr>()
+            .map(|a| a.port())
+            .unwrap_or(SESSION_PORT),
+        task: Arc::new(Mutex::new(None)),
+        events: events_tx.clone(),
+        operation: Arc::new(tokio::sync::Mutex::new(())),
+        networks: network_state.clone(),
+        local_name: Arc::new(Mutex::new(name.clone())),
+        connect_cancel: Arc::new(Mutex::new(None)),
+        cooldown_until: Arc::new(Mutex::new(None)),
+        code_ttl: crate::pairing::PAIRING_CODE_TTL,
+    });
+    #[cfg(unix)]
+    let socket = args
+        .control_socket
+        .clone()
+        .unwrap_or_else(|| paths.runtime_dir.join("control.sock"));
+    #[cfg(windows)]
+    let socket = args
+        .control_socket
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(limina_ipc::windows_control_pipe_path(args.service)));
+    #[cfg(windows)]
+    let mode = ControlMode::new(!args.service, args.require_signature);
+    #[cfg(not(windows))]
+    let mode = ControlMode::new(false, false);
+    tokio::spawn(serve_control(
+        socket,
+        mode,
+        args.control_group.clone(),
+        uid,
+        status.clone(),
+        layout.clone(),
+        layout_path.clone(),
+        pairing.clone(),
+        events_tx.clone(),
+        clipboard_tx.clone(),
+    ));
+    #[cfg(unix)]
+    {
+        tokio::spawn(logind_monitor(args.seat.clone(), events_tx.clone()));
+        tokio::spawn(sleep_monitor(events_tx.clone()));
+    }
+    #[cfg(windows)]
+    tokio::spawn(windows_session_monitor(events_tx.clone(), uid));
+
+    let listen: std::net::SocketAddr = args.listen.parse()?;
+    if args.discovery {
+        let pair_port = args
+            .pair_listen
+            .parse::<std::net::SocketAddr>()
+            .map(|address| address.port())
+            .unwrap_or(7382);
+        let announcement = limina_discovery::Announcement::new(
+            identity.peer_id(),
+            Role::Controlled,
+            name.clone(),
+            listen.port(),
+        )
+        .with_pair_port(pair_port);
+        match limina_discovery::bind(limina_discovery::DISCOVERY_PORT).await {
+            Ok(socket) => {
+                tokio::spawn(async move {
+                    if let Err(err) = limina_discovery::serve(socket, announcement).await {
+                        tracing::warn!(target: "limina_node::runtime", %err, "discovery responder stopped");
+                    }
+                });
+            }
+            Err(err) => {
+                tracing::warn!(target: "limina_node::runtime", %err, "discovery port unavailable")
+            }
+        }
+    }
+    let active_network_for_mesh = network_state
+        .lock()
+        .expect("network state mutex")
+        .active()
+        .unwrap_or("__inactive__")
+        .to_owned();
+    let (mesh_tx, mesh_rx) = mpsc::channel::<MeshEvent>(1024);
+    let mesh: MeshHandle = start_mesh(
+        identity.clone(),
+        name.clone(),
+        active_network_for_mesh.clone(),
+        store.clone(),
+        listen,
+        args.udp_port,
+        args.udp_advertise_port,
+        mesh_tx,
+    )
+    .await?;
+
+    let (input_tx, input_rx) = mpsc::channel::<InputEvent>(1024);
+    let (helper_tx, helper_rx) = mpsc::channel::<HelperCommand>(1024);
+    let (helper_critical_tx, helper_critical_rx) = mpsc::unbounded_channel::<HelperCommand>();
+    let (helper_warp_tx, helper_warp_rx) = mpsc::channel::<HelperCommand>(4);
+    let helper = if args.dry_run_input {
+        None
+    } else if let Some(path) = args.helper_socket.clone() {
+        let input_tx = input_tx.clone();
+        #[cfg(windows)]
+        let helper_exe = args.helper_exe.clone();
+        #[cfg(not(windows))]
+        let helper_exe = None;
+        #[cfg(windows)]
+        let helper_pipe_prefix = args.helper_pipe_prefix.clone();
+        #[cfg(not(windows))]
+        let helper_pipe_prefix = None;
+        tokio::spawn(helper_loop(
+            path,
+            helper_exe,
+            helper_pipe_prefix,
+            input_tx,
+            helper_rx,
+            helper_critical_rx,
+            helper_warp_rx,
+            events_tx.clone(),
+        ));
+        Some(HelperHandle {
+            apply: helper_tx,
+            critical: helper_critical_tx,
+            warp: helper_warp_tx,
+        })
+    } else {
+        None
+    };
+
+    let focus_generation_path = paths.config_dir.join("focus.generation");
+    let generation = fs::read_to_string(&focus_generation_path)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0u64);
+    let watchdog = tokio::time::interval(Duration::from_secs(5));
+    let focus_announce = tokio::time::interval(Duration::from_millis(200));
+    let mut outputs_announce = tokio::time::interval(Duration::from_secs(5));
+    outputs_announce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let emergency = EmergencyConfig::from_settings(&settings)
+        .map(EmergencyRouter::new)
+        .map_err(|err| tracing::warn!(target: "limina_node::runtime", %err, "emergency gesture disabled"))
+        .ok();
+    let mut focus_watchdog = FocusWatchdog::default();
+    focus_watchdog.configure(
+        settings.watchdog_enabled,
+        settings.watchdog_timeout_ms,
+        settings.watchdog_threshold,
+    );
+    let mut runtime = Runtime {
+        peer_store: store,
+        layout,
+        layout_path,
+        local,
+        name,
+        network_state,
+        shared_status: status,
+        identity,
+        pairing: pairing.clone(),
+        peer_outputs,
+        mesh,
+        helper,
+        events_rx,
+        mesh_rx,
+        input_rx,
+        // Keep the input sender alive even with no helper; otherwise the
+        // receiver becomes permanently ready with None and can starve the
+        // focus timers.
+        _input_keepalive: input_tx,
+        focus: local,
+        generation,
+        focus_generation_path,
+        focus_initialized: false,
+        connected: HashSet::new(),
+        seq: 0,
+        pending: Vec::new(),
+        last_input: HashMap::new(),
+        watchdog,
+        focus_announce,
+        outputs_announce,
+        edge_suppressed_until: None,
+        entry_edge: None,
+        entry_edge_armed: false,
+        last_warp: None,
+        warp_pending: false,
+        deferred_pointer: Vec::new(),
+        early_pointer: Vec::new(),
+        emergency,
+        focus_watchdog,
+        watchdog_last_action: String::new(),
+        // Safe boot state: no capture and no forwarding until the user
+        // explicitly presses Resume. This prevents a headless/background
+        // daemon from stealing input before the GUI exists.
+        network_presence: initial_presence,
+        away_network: None,
+        session: SessionGate::default(),
+        leases: LeaseBook::new(),
+        last_input_reject: None,
+        local_capture: false,
+        target_uid: uid,
+        seat: args.seat.clone(),
+        conflict_cooldown_ms: settings.conflict_cooldown_ms,
+        conflict_pointer_preempts: settings.conflict_pointer_preempts,
+        clipboard_enabled: args.clipboard,
+        clipboard_tx,
+        clipboard_dedupe: ClipboardDedupe::default(),
+        clipboard_active: HashMap::new(),
+        shutdown_requested: false,
+        shutdown,
+        settings_path,
+        settings,
+        shortcut_filter: ShortcutFilter::new(shortcut_rules),
+        pointer_scaler,
+        events_tx: events_tx.clone(),
+        pending_edge: None,
+        pending_lease: None,
+        last_input_applied: None,
+        pending_input_ack: None,
+        handoff: HandoffState::default(),
+        last_remote_pointer_at: None,
+        last_local_pointer_at: None,
+        local_monitor_available: false,
+        edge_token: 0,
+    };
+    runtime.run_loop().await
+}
