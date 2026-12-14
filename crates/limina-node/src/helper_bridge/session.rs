@@ -497,6 +497,9 @@ impl HelperSession {
                     .send(Event::HelperCaptureReady { generation })
                     .await;
             }
+            HelperEvent::EdgeCancel => {
+                let _ = node_events.send(Event::EdgeCancel).await;
+            }
         }
         Flow::Continue
     }

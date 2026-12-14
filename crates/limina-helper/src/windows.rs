@@ -95,6 +95,7 @@ struct WindowsState {
     block_generation: u32,
     display_tick: tokio::time::Interval,
     security_tick: tokio::time::Interval,
+    edge_tick: tokio::time::Interval,
 }
 
 impl WindowsState {
@@ -146,7 +147,12 @@ impl WindowsState {
         if key == self.last_edge {
             return Ok(());
         }
+        let left_edge = self.last_edge.is_some() && key.is_none();
         self.last_edge = key;
+        if left_edge {
+            self.write.write_json_line(&WireMessage::EdgeCancel).await?;
+            return Ok(());
+        }
         let Some(edge) = edge else {
             return Ok(());
         };
@@ -287,6 +293,11 @@ impl Session for WindowsState {
             _ = self.security_tick.tick() => {
                 self.update_security().await?;
             }
+            _ = self.edge_tick.tick() => {
+                // Injected target-side motion never reaches the local monitor,
+                // so poll the cursor for the return edge as well.
+                self.report_cursor_edge().await?;
+            }
             event = self.events.recv() => {
                 if let Some(event) = event {
                     self.forward_input(event).await?;
@@ -394,6 +405,8 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
     display_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut security_tick = tokio::time::interval(Duration::from_millis(250));
     security_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut edge_tick = tokio::time::interval(Duration::from_millis(100));
+    edge_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut state = WindowsState {
         capture,
         local_events,
@@ -407,6 +420,7 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
         block_generation: 0,
         display_tick,
         security_tick,
+        edge_tick,
     };
     send_outputs(&mut state.write, &state.monitors).await?;
     state.update_security().await?;

@@ -1280,6 +1280,7 @@ mod helper_loop_ordering_tests {
             generation: 9,
         });
         fixture.script(WireMessage::CaptureReady { generation: 9 });
+        fixture.script(WireMessage::EdgeCancel);
         fixture.script(WireMessage::LocalKey { event: key });
         match next_node_event(&mut fixture.node_events).await {
             Event::OutputsReported {
@@ -1309,6 +1310,10 @@ mod helper_loop_ordering_tests {
         assert!(matches!(
             next_node_event(&mut fixture.node_events).await,
             Event::HelperCaptureReady { generation: 9 }
+        ));
+        assert!(matches!(
+            next_node_event(&mut fixture.node_events).await,
+            Event::EdgeCancel
         ));
         assert!(matches!(
             next_node_event(&mut fixture.node_events).await,

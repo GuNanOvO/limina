@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 
 /// Helper wire-protocol version. A daemon refuses a helper with a different
 /// value rather than interpreting an incompatible request stream.
-pub const PROTOCOL_VERSION: &str = "3";
+pub const PROTOCOL_VERSION: &str = "4";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn wire_version() -> String {
@@ -97,6 +97,8 @@ pub enum WireMessage {
     CaptureReady {
         generation: u32,
     },
+    /// The pointer left the outer edge before a dwell completed.
+    EdgeCancel,
 }
 
 /// Control-plane event from the helper. The reader preserves wire order on a
@@ -129,6 +131,7 @@ pub enum HelperEvent {
     CaptureReady {
         generation: u32,
     },
+    EdgeCancel,
 }
 
 /// Result of a grab that the helper completed after acknowledging it.
@@ -251,6 +254,9 @@ impl HelperClient {
                         Ok(WireMessage::CaptureReady { generation }) => {
                             let _ = control_tx.try_send(HelperEvent::CaptureReady { generation });
                         }
+                        Ok(WireMessage::EdgeCancel) => {
+                            let _ = control_tx.try_send(HelperEvent::EdgeCancel);
+                        }
                         Err(err) => {
                             eprintln!("limina-helper-client: bad line: {err}");
                             break;
@@ -363,7 +369,8 @@ impl HelperClient {
                 | Ok(Some(WireMessage::Outputs { .. }))
                 | Ok(Some(WireMessage::Edge { .. }))
                 | Ok(Some(WireMessage::CaptureBlocked { .. }))
-                | Ok(Some(WireMessage::CaptureReady { .. })) => continue,
+                | Ok(Some(WireMessage::CaptureReady { .. }))
+                | Ok(Some(WireMessage::EdgeCancel)) => continue,
                 Ok(None) => return Err(io::Error::other("helper closed the connection")),
                 Err(_) => {
                     return Err(io::Error::new(
@@ -390,14 +397,14 @@ mod protocol_version_tests {
     #[test]
     fn wire_version_carries_protocol_and_package_versions() {
         let version = wire_version();
-        assert_eq!(version, format!("protocol=3;package={PACKAGE_VERSION}"));
+        assert_eq!(version, format!("protocol=4;package={PACKAGE_VERSION}"));
         assert!(version.contains(&format!("package={PACKAGE_VERSION}")));
     }
 
     #[test]
     fn old_protocol_two_is_rejected_by_exact_comparison() {
-        let old = format!("protocol=2;package={PACKAGE_VERSION}");
-        assert_eq!(PROTOCOL_VERSION, "3");
+        let old = format!("protocol=3;package={PACKAGE_VERSION}");
+        assert_eq!(PROTOCOL_VERSION, "4");
         assert_ne!(wire_version(), old);
     }
 
@@ -446,6 +453,7 @@ mod protocol_version_tests {
                 "capture_blocked",
             ),
             (WireMessage::CaptureReady { generation: 7 }, "capture_ready"),
+            (WireMessage::EdgeCancel, "edge_cancel"),
         ];
         for (message, tag) in messages {
             let value = serde_json::to_value(&message).expect("encode wire message");
