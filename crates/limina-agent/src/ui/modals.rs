@@ -352,6 +352,29 @@ pub(crate) fn network_switcher(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NetworkConfirmCopy {
+    pub title: Key,
+    pub action: Key,
+    pub detail: Key,
+}
+
+pub(crate) fn network_confirm_copy(is_leave: bool) -> NetworkConfirmCopy {
+    if is_leave {
+        NetworkConfirmCopy {
+            title: Key::DialogLeaveTitle,
+            action: Key::CommonLeaveNetwork,
+            detail: Key::DialogLeaveDetail,
+        }
+    } else {
+        NetworkConfirmCopy {
+            title: Key::DialogDissolveTitle,
+            action: Key::DialogDissolveEverywhere,
+            detail: Key::DialogCloseDetail,
+        }
+    }
+}
+
 pub(crate) fn network_confirm_dialog(
     ctx: &egui::Context,
     model: &mut Model,
@@ -364,6 +387,7 @@ pub(crate) fn network_confirm_dialog(
         crate::model::ConfirmKind::LeaveNetwork { id, name } => (id.clone(), name.clone(), true),
         crate::model::ConfirmKind::CloseNetwork { id, name } => (id.clone(), name.clone(), false),
     };
+    let copy = network_confirm_copy(is_leave);
     let mut confirmed = false;
     let mut cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
     egui::Modal::new(egui::Id::new("network-confirm-modal"))
@@ -375,21 +399,14 @@ pub(crate) fn network_confirm_dialog(
         )
         .show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.label(display(t(Key::DialogConfirmNetwork), 24.0));
+            ui.label(display(t(copy.title), 24.0));
             ui.add_space(6.0);
             ui.label(semibold(&name, 15.0));
             ui.add_space(4.0);
-            ui.label(muted(
-                t(if is_leave {
-                    Key::DialogLeaveDetail
-                } else {
-                    Key::DialogCloseDetail
-                }),
-                12.0,
-            ));
+            ui.label(muted(t(copy.detail), 12.0));
             ui.add_space(16.0);
             ui.vertical(|ui| {
-                if AgentApp::primary_button(ui, t(Key::DialogConfirm), 380.0).clicked() {
+                if danger_button(ui, t(copy.action), 380.0).clicked() {
                     confirmed = true;
                 }
                 if AgentApp::ghost_button(ui, t(Key::CommonCancel)).clicked() {
@@ -423,6 +440,29 @@ mod tests {
         let tail = log_tail(&text, 3);
         assert_eq!(tail, "line 197\nline 198\nline 199");
         assert_eq!(log_tail("only", 3), "only");
+    }
+
+    #[test]
+    fn network_confirmation_copy_names_the_specific_action() {
+        let leave = network_confirm_copy(true);
+        assert_eq!(leave.title, Key::DialogLeaveTitle);
+        assert_eq!(leave.action, Key::CommonLeaveNetwork);
+        assert_eq!(leave.detail, Key::DialogLeaveDetail);
+        assert_eq!(crate::i18n::text(Lang::En, leave.action), "Leave network");
+        assert_eq!(crate::i18n::text(Lang::En, leave.title), "Leave network?");
+
+        let close = network_confirm_copy(false);
+        assert_eq!(close.title, Key::DialogDissolveTitle);
+        assert_eq!(close.action, Key::DialogDissolveEverywhere);
+        assert_eq!(close.detail, Key::DialogCloseDetail);
+        assert_eq!(
+            crate::i18n::text(Lang::En, close.title),
+            "Dissolve network?"
+        );
+        assert_eq!(
+            crate::i18n::text(Lang::En, close.action),
+            "Dissolve everywhere"
+        );
     }
 
     #[test]

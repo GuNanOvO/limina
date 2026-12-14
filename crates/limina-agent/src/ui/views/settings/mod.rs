@@ -38,10 +38,6 @@ impl AgentApp {
             ui.add_space(10.0);
             ui.label(muted(t(Key::SettingsSuspendedNote), 11.0));
         }
-        if let Some(notice) = model.notice.as_ref() {
-            ui.add_space(8.0);
-            ui.label(muted(notice, 11.0));
-        }
         ui.add_space(10.0);
         ui.label(muted(
             i18n::format(Key::SettingsVersion, &[("version", VERSION)]),

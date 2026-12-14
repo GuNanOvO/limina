@@ -525,9 +525,5 @@ pub(super) fn section(
                 ui.add_space(6.0);
                 ui.label(muted(t(Key::SettingsReceiverOffline), 10.0));
             }
-            if let Some(error) = model.error.as_ref() {
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new(error).size(10.0).color(ERROR));
-            }
         });
 }

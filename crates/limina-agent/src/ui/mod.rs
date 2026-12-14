@@ -11,12 +11,12 @@ use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};
-use crate::model::{Action, Model, View};
+use crate::model::{Action, FeedbackBanner, Model, View};
 use crate::settings::Settings;
 
 #[cfg(windows)]
 use theme::WINDOW_BORDER;
-use theme::{CANVAS, INK, semibold};
+use theme::{CANVAS, ERROR, INK, semibold};
 
 pub struct AgentApp {
     model: Arc<Mutex<Model>>,
@@ -53,6 +53,29 @@ impl AgentApp {
             was_visible: initially_visible,
             native_wayland,
         }
+    }
+}
+
+impl AgentApp {
+    fn feedback_banner(ui: &mut egui::Ui, model: &Model) {
+        let Some(banner) = crate::model::feedback_banner(model) else {
+            return;
+        };
+        let (text, color) = match banner {
+            FeedbackBanner::Error(text) => (text, ERROR),
+            FeedbackBanner::Notice(text) => (text, INK),
+        };
+        ui.add_space(8.0);
+        egui::Frame::new()
+            .fill(CANVAS)
+            .stroke(egui::Stroke::new(1.5_f32, color))
+            .corner_radius(0)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new(text).size(11.0).color(color));
+            });
+        ui.add_space(4.0);
     }
 }
 
@@ -119,6 +142,7 @@ impl eframe::App for AgentApp {
             if matches!(model.view, View::Status | View::Layout | View::Settings) {
                 Self::nav_bar(ui, &model, &self.actions);
             }
+            Self::feedback_banner(ui, &model);
             egui::ScrollArea::vertical()
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .show(ui, |ui| {

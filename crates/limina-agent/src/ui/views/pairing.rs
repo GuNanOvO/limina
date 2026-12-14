@@ -7,6 +7,66 @@ use crate::model::{Action, DeviceDirectory, Model, bind_address, grouped_code, p
 use super::super::AgentApp;
 use super::super::theme::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PairingRequirement {
+    Address,
+    Code,
+    Busy,
+}
+
+pub(crate) fn pairing_requirement(
+    address: &str,
+    code: &str,
+    busy: bool,
+) -> Option<PairingRequirement> {
+    if address.trim().is_empty() {
+        Some(PairingRequirement::Address)
+    } else {
+        let code = code.trim();
+        if code.len() != 8 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+            Some(PairingRequirement::Code)
+        } else if busy {
+            Some(PairingRequirement::Busy)
+        } else {
+            None
+        }
+    }
+}
+
+fn pairing_requirement_key(requirement: PairingRequirement) -> Key {
+    match requirement {
+        PairingRequirement::Address => Key::PairingNeedAddress,
+        PairingRequirement::Code => Key::PairingNeedCode,
+        PairingRequirement::Busy => Key::PairingBusy,
+    }
+}
+
+pub(crate) fn pairing_code_expired(expires_at_unix_ms: Option<u64>, now_ms: u64) -> bool {
+    expires_at_unix_ms.is_some_and(|expires| expires <= now_ms)
+}
+
+pub(crate) fn pairing_code_remaining_seconds(
+    expires_at_unix_ms: Option<u64>,
+    now_ms: u64,
+) -> Option<u64> {
+    expires_at_unix_ms.map(|expires| expires.saturating_sub(now_ms) / 1000)
+}
+
+pub(crate) fn pairing_discovery_empty(
+    discovery_busy: bool,
+    discovery_completed: bool,
+    discovered_count: usize,
+) -> bool {
+    !discovery_busy && discovery_completed && discovered_count == 0
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 impl AgentApp {
     pub(crate) fn pair_map(ui: &mut egui::Ui) {
         let width = ui.available_width();
@@ -62,6 +122,32 @@ impl AgentApp {
             egui::Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.5)),
         );
     }
+    fn pairing_expired_controls(
+        ui: &mut egui::Ui,
+        model: &Model,
+        actions: &UnboundedSender<Action>,
+    ) {
+        ui.label(
+            egui::RichText::new(t(Key::PairingCodeExpired))
+                .size(12.0)
+                .color(ERROR),
+        );
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if Self::primary_button_enabled(ui, t(Key::PairingRegenerate), 180.0, !model.busy)
+                .clicked()
+            {
+                let _ = actions.send(Action::StartPairing);
+            }
+            if Self::secondary_button(ui, t(Key::CommonCancel), 100.0).clicked() {
+                let _ = actions.send(Action::Cancel);
+            }
+            if model.busy {
+                ui.spinner();
+            }
+        });
+    }
+
     pub(crate) fn pairing_view(
         ui: &mut egui::Ui,
         model: &mut Model,
@@ -85,6 +171,9 @@ impl AgentApp {
         }
 
         if let Some(pairing) = model.pairing.clone() {
+            let now_ms = now_unix_ms();
+            let expired =
+                model.pairing_expired || pairing_code_expired(pairing.expires_at_unix_ms, now_ms);
             egui::Frame::new()
                 .fill(ACCENT)
                 .corner_radius(0)
@@ -135,20 +224,19 @@ impl AgentApp {
                             .color(INK),
                         );
                     }
-                    if let Some(expires_at) = pairing.expires_at_unix_ms {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|duration| duration.as_millis() as u64)
-                            .unwrap_or(0);
-                        let seconds = expires_at.saturating_sub(now) / 1000;
-                        ui.label(
-                            egui::RichText::new(i18n::format(
-                                Key::PairingCountdown,
-                                &[("seconds", &seconds.to_string())],
-                            ))
-                            .size(10.0)
-                            .color(INK),
-                        );
+                    if let Some(seconds) =
+                        pairing_code_remaining_seconds(pairing.expires_at_unix_ms, now_ms)
+                    {
+                        if !expired {
+                            ui.label(
+                                egui::RichText::new(i18n::format(
+                                    Key::PairingCountdown,
+                                    &[("seconds", &seconds.to_string())],
+                                ))
+                                .size(10.0)
+                                .color(INK),
+                            );
+                        }
                     }
                     if pairing.single_use {
                         ui.label(
@@ -161,13 +249,22 @@ impl AgentApp {
             ui.add_space(14.0);
             Self::pair_map(ui);
             ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                if Self::secondary_button(ui, t(Key::CommonCancel), 100.0).clicked() {
-                    let _ = actions.send(Action::Cancel);
-                }
-                ui.spinner();
-                ui.label(muted(t(Key::PairingWaiting), 11.0));
-            });
+            if expired {
+                Self::pairing_expired_controls(ui, model, actions);
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    if Self::secondary_button(ui, t(Key::CommonCancel), 100.0).clicked() {
+                        let _ = actions.send(Action::Cancel);
+                    }
+                    ui.spinner();
+                    ui.label(muted(t(Key::PairingWaiting), 11.0));
+                });
+            }
+        } else if model.pairing_expired {
+            ui.add_space(14.0);
+            Self::pair_map(ui);
+            ui.add_space(14.0);
+            Self::pairing_expired_controls(ui, model, actions);
         } else {
             if Self::primary_button(ui, t(Key::PairingShowCodeHere), 205.0).clicked() {
                 let _ = actions.send(Action::StartPairing);
@@ -178,12 +275,30 @@ impl AgentApp {
             ui.add_space(18.0);
             ui.label(semibold(t(Key::PairingConnectOther), 13.0));
             ui.add_space(8.0);
+            let mut scan_requested = false;
             if Self::secondary_button(ui, t(Key::PairingScanLan), 104.0).clicked() {
+                scan_requested = true;
                 let _ = actions.send(Action::Discover);
             }
             if model.discovery_busy {
                 ui.spinner();
                 ui.label(muted(t(Key::PairingSearching), 11.0));
+            } else if !scan_requested
+                && pairing_discovery_empty(
+                    model.discovery_busy,
+                    model.discovery_completed,
+                    model.discovered.len(),
+                )
+            {
+                ui.label(muted(t(Key::PairingDiscoveryEmpty), 11.0));
+                ui.add_space(6.0);
+                let address_focus_id = egui::Id::new("pairing-manual-address-focus");
+                if Self::secondary_button(ui, t(Key::PairingEnterManually), 180.0).clicked() {
+                    ui.memory_mut(|memory| {
+                        memory.data.insert_temp(address_focus_id, true);
+                    });
+                }
+                ui.add_space(8.0);
             }
             let discovered_names = DeviceDirectory::from_discovered(&model.discovered);
             for peer in &model.discovered {
@@ -212,12 +327,21 @@ impl AgentApp {
                 .corner_radius(0)
                 .inner_margin(egui::Margin::symmetric(10, 7))
                 .show(ui, |ui| {
-                    ui.add(
+                    let response = ui.add(
                         egui::TextEdit::singleline(&mut model.address)
+                            .id(egui::Id::new("pairing-manual-address"))
                             .hint_text(egui::RichText::new("host:7382").color(MUTED))
                             .frame(false)
                             .desired_width(f32::INFINITY),
                     );
+                    let focus_id = egui::Id::new("pairing-manual-address-focus");
+                    if ui.memory(|memory| memory.data.get_temp::<bool>(focus_id).unwrap_or(false)) {
+                        ui.memory_mut(|memory| {
+                            memory.data.remove::<bool>(focus_id);
+                        });
+                        response.request_focus();
+                        response.scroll_to_me(Some(egui::Align::Center));
+                    }
                 });
             ui.add_space(12.0);
             ui.label(label(t(Key::PairingCode)));
@@ -243,19 +367,17 @@ impl AgentApp {
                 });
             ui.add_space(14.0);
             ui.horizontal_wrapped(|ui| {
-                let ready = !model.address.trim().is_empty() && model.code.len() == 8;
-                if AgentApp::primary_button_enabled(
-                    ui,
-                    t(Key::PairingPair),
-                    92.0,
-                    ready && !model.busy,
-                )
-                .clicked()
+                let requirement = pairing_requirement(&model.address, &model.code, model.busy);
+                let ready = requirement.is_none();
+                if AgentApp::primary_button_enabled(ui, t(Key::PairingPair), 92.0, ready).clicked()
                 {
                     let _ = actions.send(Action::Submit {
                         address: model.address.trim().to_owned(),
                         code: model.code.clone(),
                     });
+                }
+                if let Some(requirement) = requirement {
+                    ui.label(muted(t(pairing_requirement_key(requirement)), 11.0));
                 }
                 if Self::ghost_button(ui, t(Key::CommonCancel)).clicked() {
                     let _ = actions.send(Action::Cancel);
@@ -265,14 +387,66 @@ impl AgentApp {
                 }
             });
         }
+    }
+}
 
-        if let Some(error) = model.error.as_ref() {
-            ui.add_space(14.0);
-            ui.label(egui::RichText::new(error).size(11.0).color(ERROR));
-        }
-        if let Some(notice) = model.notice.as_ref() {
-            ui.add_space(10.0);
-            ui.label(muted(notice, 11.0));
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_requirement_reports_the_missing_input() {
+        assert_eq!(
+            pairing_requirement("", "12345678", false),
+            Some(PairingRequirement::Address)
+        );
+        assert_eq!(
+            pairing_requirement("host:7382", "", false),
+            Some(PairingRequirement::Code)
+        );
+        assert_eq!(
+            pairing_requirement("host:7382", "1234", false),
+            Some(PairingRequirement::Code)
+        );
+        assert_eq!(
+            pairing_requirement("host:7382", "1234567a", false),
+            Some(PairingRequirement::Code)
+        );
+        assert_eq!(
+            pairing_requirement("host:7382", "12345678", true),
+            Some(PairingRequirement::Busy)
+        );
+        assert_eq!(pairing_requirement("host:7382", "12345678", false), None);
+        assert_eq!(
+            pairing_requirement_key(PairingRequirement::Address),
+            Key::PairingNeedAddress
+        );
+        assert_eq!(
+            pairing_requirement_key(PairingRequirement::Code),
+            Key::PairingNeedCode
+        );
+        assert_eq!(
+            pairing_requirement_key(PairingRequirement::Busy),
+            Key::PairingBusy
+        );
+    }
+
+    #[test]
+    fn pairing_expiry_helpers_cover_countdown_and_expired_code() {
+        assert!(!pairing_code_expired(None, 1_000));
+        assert!(!pairing_code_expired(Some(1_001), 1_000));
+        assert!(pairing_code_expired(Some(1_000), 1_000));
+        assert!(pairing_code_expired(Some(999), 1_000));
+        assert_eq!(pairing_code_remaining_seconds(None, 1_000), None);
+        assert_eq!(pairing_code_remaining_seconds(Some(3_500), 1_000), Some(2));
+        assert_eq!(pairing_code_remaining_seconds(Some(500), 1_000), Some(0));
+    }
+
+    #[test]
+    fn pairing_discovery_empty_only_after_finished_zero_result() {
+        assert!(!pairing_discovery_empty(false, false, 0));
+        assert!(!pairing_discovery_empty(true, true, 0));
+        assert!(!pairing_discovery_empty(false, true, 1));
+        assert!(pairing_discovery_empty(false, true, 0));
     }
 }

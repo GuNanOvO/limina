@@ -101,11 +101,37 @@ pub(super) async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                 model.link_error = None;
                 let pairing = model.status.pairing.clone();
                 if let Some(error) = model.status.pairing_error.clone() {
-                    model.error = Some(error);
-                    model.busy = false;
-                    model.pairing = None;
+                    if pairing_error_is_expired(&error) {
+                        // The daemon clears its pairing info and starts a
+                        // cooldown when a code expires. Keep the explicit
+                        // expired state so the regenerate action remains
+                        // available instead of replacing it with a raw
+                        // one-line daemon error.
+                        model.pairing_expired = true;
+                        if model.error.as_deref() == Some(error.as_str()) {
+                            model.error = None;
+                        }
+                        if !model.pairing_start_pending {
+                            model.busy = false;
+                        }
+                        if pairing.is_some() {
+                            model.pairing = pairing;
+                        }
+                    } else {
+                        model.error = Some(error);
+                        if !model.pairing_start_pending {
+                            model.busy = false;
+                        }
+                        model.pairing = None;
+                        model.pairing_expired = false;
+                    }
                 } else if let Some(result) = model.status.pairing_result.clone() {
                     if model.last_pairing_result.as_deref() != Some(result.as_str()) {
+                        if model.view == View::Pairing {
+                            let return_view = model.pairing_return;
+                            set_view(&mut model, return_view);
+                            reset_discovery(&mut model);
+                        }
                         model.notice = Some(
                             match (
                                 model.status.pairing_peer_name.as_deref(),
@@ -123,13 +149,12 @@ pub(super) async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                                 _ => result.clone(),
                             },
                         );
-                        if model.view == View::Pairing {
-                            model.view = model.pairing_return;
-                        }
                         model.last_pairing_result = Some(result);
                     }
                     model.pairing = pairing;
+                    model.pairing_expired = false;
                 } else if model.status.pairing_active {
+                    model.pairing_expired = false;
                     if pairing.is_some() {
                         model.pairing = pairing;
                     }
@@ -138,6 +163,7 @@ pub(super) async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                         model.notice = Some(t(Key::PairingEnded).to_owned());
                     }
                     model.pairing = pairing;
+                    model.pairing_expired = false;
                 }
             }
         }
@@ -160,27 +186,68 @@ pub(super) fn show_pair(model: &Arc<Mutex<Model>>) {
         if model.view != View::Pairing {
             model.pairing_return = model.view;
         }
-        model.view = View::Pairing;
+        set_view(&mut model, View::Pairing);
         model.error = None;
+        reset_discovery(&mut model);
     }
 }
 
-pub(super) async fn start_pairing(socket: &Path, model: &Arc<Mutex<Model>>) {
+pub(super) fn begin_pairing_start(model: &Arc<Mutex<Model>>) {
     if let Ok(mut model) = model.lock() {
         model.busy = true;
+        model.pairing_start_pending = true;
         model.error = None;
+        reset_discovery(&mut model);
     }
-    let reply = control(socket, &Command::PairStart { listen: None }).await;
-    match reply {
+}
+
+/// Run PairStart outside the worker loop. The daemon starts a short cooldown
+/// after an expired code; retry it here so regenerating works, while selecting
+/// on `cancel` keeps Cancel/Back responsive and aborts a pending retry.
+pub(super) async fn pair_start(
+    socket: &Path,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+) -> Option<Result<Reply, String>> {
+    let mut cooldown_retries = 0;
+    loop {
+        let next = tokio::select! {
+            _ = &mut cancel => return None,
+            next = control(socket, &Command::PairStart { listen: None }) => next,
+        };
+        let wait = match &next {
+            Ok(reply) => pairing_cooldown_wait_seconds(reply),
+            Err(_) => None,
+        };
+        if let Some(wait) = wait
+            && cooldown_retries < 2
+        {
+            cooldown_retries += 1;
+            tokio::select! {
+                _ = &mut cancel => return None,
+                _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+            }
+            continue;
+        }
+        return Some(next);
+    }
+}
+
+pub(super) fn apply_pair_start_result(model: &Arc<Mutex<Model>>, result: Result<Reply, String>) {
+    match result {
         Ok(reply) => {
             let pairing = reply
                 .status
                 .as_ref()
                 .and_then(|status| status.pairing.clone());
+            let ok = reply.ok;
             apply_reply(model, reply);
             if let Ok(mut model) = model.lock() {
+                model.pairing_start_pending = false;
                 if let Some(pairing) = pairing {
                     model.pairing = Some(pairing);
+                    model.pairing_expired = false;
+                } else if ok {
+                    model.pairing_expired = false;
                 }
                 model.notice = None;
             }
@@ -188,6 +255,7 @@ pub(super) async fn start_pairing(socket: &Path, model: &Arc<Mutex<Model>>) {
         Err(err) => {
             if let Ok(mut model) = model.lock() {
                 model.busy = false;
+                model.pairing_start_pending = false;
                 model.error = Some(err);
             }
         }
@@ -198,8 +266,11 @@ pub(super) async fn cancel(socket: &Path, model: &Arc<Mutex<Model>>) {
     let result = control(socket, &Command::PairCancel).await;
     if let Ok(mut model) = model.lock() {
         model.busy = false;
+        model.pairing_start_pending = false;
         if result.is_ok() {
             model.pairing = None;
+            model.pairing_expired = false;
+            reset_discovery(&mut model);
             model.notice = Some(t(Key::NoticePairingCancelled).to_owned());
         } else if let Err(err) = result {
             model.error = Some(err);

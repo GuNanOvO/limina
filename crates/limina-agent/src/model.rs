@@ -32,6 +32,8 @@ pub struct Model {
     pub view: View,
     pub status: Status,
     pub pairing: Option<PairingInfo>,
+    pub pairing_expired: bool,
+    pub pairing_start_pending: bool,
     pub busy: bool,
     pub error: Option<String>,
     pub notice: Option<String>,
@@ -41,6 +43,7 @@ pub struct Model {
     pub last_pairing_result: Option<String>,
     pub discovered: Vec<limina_discovery::Discovered>,
     pub discovery_busy: bool,
+    pub discovery_completed: bool,
     pub link_error: Option<String>,
     pub confirm: Option<ConfirmKind>,
     pub auto_resume_pending: bool,
@@ -693,6 +696,8 @@ impl Default for Model {
             view: View::Status,
             status: Status::default(),
             pairing: None,
+            pairing_expired: false,
+            pairing_start_pending: false,
             busy: false,
             error: None,
             notice: None,
@@ -702,6 +707,7 @@ impl Default for Model {
             last_pairing_result: None,
             discovered: Vec::new(),
             discovery_busy: false,
+            discovery_completed: false,
             link_error: None,
             confirm: None,
             auto_resume_pending: false,
@@ -736,6 +742,10 @@ pub enum Action {
     Pair,
     PairingBack,
     StartPairing,
+    PairStartResult {
+        token: u64,
+        result: Box<Result<Reply, String>>,
+    },
     ShowLayout,
     ShowSettings,
     SetDeviceName(String),
@@ -746,7 +756,10 @@ pub enum Action {
     NetworkLeave(String),
     NetworkClose(String),
     Discover,
-    Discovered(Result<Vec<limina_discovery::Discovered>, String>),
+    Discovered {
+        token: u64,
+        result: Result<Vec<limina_discovery::Discovered>, String>,
+    },
     Cancel,
     Submit {
         address: String,
@@ -937,6 +950,77 @@ pub fn editable_local_device_name(status: &Status) -> String {
 
 pub fn service_online(model: &Model) -> bool {
     model.link_error.is_none() && !model.status.role.is_empty()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedbackBanner {
+    Error(String),
+    Notice(String),
+}
+
+pub fn feedback_banner(model: &Model) -> Option<FeedbackBanner> {
+    if let Some(error) = model
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        return Some(FeedbackBanner::Error(error.to_owned()));
+    }
+    model
+        .notice
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|notice| FeedbackBanner::Notice(notice.to_owned()))
+}
+
+pub fn begin_action(model: &mut Model) {
+    model.notice = None;
+}
+
+/// Only user-initiated actions start a new interaction and clear transient
+/// notices. Async completion callbacks must not erase a notice produced by
+/// a later user action (for example a stale pairing-cancel completion).
+pub fn action_clears_notice(action: &Action) -> bool {
+    !matches!(
+        action,
+        Action::AutoResume
+            | Action::Initialized(_)
+            | Action::Discovered { .. }
+            | Action::PairStartResult { .. }
+            | Action::PairConnectResult { .. }
+    )
+}
+
+pub fn pairing_error_is_expired(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("pairing") && lower.contains("expired")
+}
+
+pub fn pairing_cooldown_wait_seconds(reply: &Reply) -> Option<u64> {
+    (reply.code == Some(ReplyCode::PairingCooldown)).then(|| {
+        reply
+            .params
+            .get("seconds")
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .unwrap_or(10)
+            .clamp(1, 30)
+            .saturating_add(1)
+    })
+}
+
+pub fn set_view(model: &mut Model, view: View) {
+    if model.view != view {
+        model.view = view;
+        model.notice = None;
+    }
+}
+
+pub fn reset_discovery(model: &mut Model) {
+    model.discovered.clear();
+    model.discovery_busy = false;
+    model.discovery_completed = false;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1623,6 +1707,99 @@ mod tests {
         let model = Model::default();
         assert!(!model.visible);
         assert_eq!(model.view, View::Status);
+    }
+
+    #[test]
+    fn feedback_banner_prefers_errors_and_ignores_empty_text() {
+        let mut model = Model::default();
+        assert_eq!(feedback_banner(&model), None);
+        model.notice = Some("Settings saved".to_owned());
+        assert_eq!(
+            feedback_banner(&model),
+            Some(FeedbackBanner::Notice("Settings saved".to_owned()))
+        );
+        model.error = Some("Could not connect".to_owned());
+        assert_eq!(
+            feedback_banner(&model),
+            Some(FeedbackBanner::Error("Could not connect".to_owned()))
+        );
+        model.error = Some("  ".to_owned());
+        assert_eq!(
+            feedback_banner(&model),
+            Some(FeedbackBanner::Notice("Settings saved".to_owned()))
+        );
+        model.notice = Some(String::new());
+        assert_eq!(feedback_banner(&model), None);
+    }
+
+    #[test]
+    fn set_view_and_begin_action_clear_transient_notices() {
+        let mut model = Model {
+            view: View::Layout,
+            notice: Some("Network updated".to_owned()),
+            error: Some("Old error".to_owned()),
+            ..Default::default()
+        };
+        set_view(&mut model, View::Layout);
+        assert_eq!(model.notice.as_deref(), Some("Network updated"));
+        set_view(&mut model, View::Settings);
+        assert_eq!(model.view, View::Settings);
+        assert!(model.notice.is_none());
+        assert_eq!(model.error.as_deref(), Some("Old error"));
+
+        model.notice = Some("Saved".to_owned());
+        begin_action(&mut model);
+        assert!(model.notice.is_none());
+        assert_eq!(model.error.as_deref(), Some("Old error"));
+
+        model.discovery_busy = true;
+        model.discovery_completed = true;
+        model.discovered = vec![limina_discovery::Discovered {
+            announcement: limina_discovery::Announcement::node(
+                limina_proto::PeerId([2; 16]),
+                "Laptop",
+                7381,
+            ),
+            address: "192.0.2.20:7381".parse().expect("address"),
+        }];
+        reset_discovery(&mut model);
+        assert!(!model.discovery_busy);
+        assert!(!model.discovery_completed);
+        assert!(model.discovered.is_empty());
+
+        assert!(action_clears_notice(&Action::Submit {
+            address: "host:7382".to_owned(),
+            code: "12345678".to_owned(),
+        }));
+        assert!(action_clears_notice(&Action::PairingBack));
+        assert!(!action_clears_notice(&Action::AutoResume));
+        assert!(!action_clears_notice(&Action::Initialized(Err(
+            "x".to_owned()
+        ))));
+        assert!(!action_clears_notice(&Action::Discovered {
+            token: 1,
+            result: Ok(Vec::new()),
+        }));
+        assert!(!action_clears_notice(&Action::PairStartResult {
+            token: 1,
+            result: Box::new(Err("stale".to_owned())),
+        }));
+        assert!(!action_clears_notice(&Action::PairConnectResult {
+            token: 1,
+            result: Box::new(Err("stale".to_owned())),
+        }));
+    }
+
+    #[test]
+    fn pairing_expiry_and_cooldown_helpers_cover_daemon_lifecycle() {
+        assert!(pairing_error_is_expired("pairing code expired"));
+        assert!(!pairing_error_is_expired("pairing handshake timed out"));
+        let cooldown = Reply::coded(ReplyCode::PairingCooldown, "wait").with_param("seconds", "7");
+        assert_eq!(pairing_cooldown_wait_seconds(&cooldown), Some(8));
+        let fallback = Reply::coded(ReplyCode::PairingCooldown, "wait");
+        assert_eq!(pairing_cooldown_wait_seconds(&fallback), Some(11));
+        let failed = Reply::coded(ReplyCode::PairingFailed, "failed");
+        assert_eq!(pairing_cooldown_wait_seconds(&failed), None);
     }
 
     #[test]

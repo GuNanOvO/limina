@@ -1,7 +1,19 @@
 use super::*;
 
 fn pairing_is_active(model: &Model) -> bool {
-    model.busy || model.pairing.is_some()
+    model.busy || model.pairing.is_some() || model.pairing_expired || model.pairing_start_pending
+}
+
+fn cancel_pair_start(
+    token: &mut u64,
+    pending: &mut Option<tokio::sync::oneshot::Sender<()>>,
+) -> bool {
+    if pending.take().is_some() {
+        *token = token.wrapping_add(1);
+        true
+    } else {
+        false
+    }
 }
 
 pub async fn worker(
@@ -15,16 +27,31 @@ pub async fn worker(
     let mut tick = tokio::time::interval(Duration::from_millis(900));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pairing_token = 0u64;
+    let mut discovery_token = 0u64;
+    let mut pairing_start_cancel: Option<tokio::sync::oneshot::Sender<()>> = None;
     loop {
         tokio::select! {
             action = actions.recv() => {
                 let Some(action) = action else { break; };
+                if action_clears_notice(&action) {
+                    if let Ok(mut model) = model.lock() {
+                        begin_action(&mut model);
+                    }
+                }
                 match action {
                     Action::Show => {
+                        let canceled_start =
+                            cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                        discovery_token = discovery_token.wrapping_add(1);
                         if let Ok(mut model) = model.lock() {
+                            if canceled_start {
+                                model.busy = false;
+                                model.pairing_start_pending = false;
+                            }
                             model.visible = true;
-                            model.view = View::Status;
+                            set_view(&mut model, View::Status);
                             model.error = None;
+                            reset_discovery(&mut model);
                         }
                         wake(&repaint, true);
                         refresh(&socket, &model).await;
@@ -156,9 +183,13 @@ pub async fn worker(
                         });
                     }
                     Action::Initialized(result) => {
+                        cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
                         if let Ok(mut model) = model.lock() {
+                            discovery_token = discovery_token.wrapping_add(1);
                             model.busy = false;
-                            model.view = View::Status;
+                            model.pairing_start_pending = false;
+                            set_view(&mut model, View::Status);
+                            reset_discovery(&mut model);
                             match result {
                                 Ok(message) => {
                                     model.error = None;
@@ -180,11 +211,23 @@ pub async fn worker(
                         refresh(&socket, &model).await;
                     }
                     Action::Pair => {
+                        let canceled_start =
+                            cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                        discovery_token = discovery_token.wrapping_add(1);
+                        if canceled_start {
+                            if let Ok(mut model) = model.lock() {
+                                model.busy = false;
+                                model.pairing_start_pending = false;
+                            }
+                        }
                         show_pair(&model);
                         wake(&repaint, true);
                         refresh(&socket, &model).await;
                     }
                     Action::PairingBack => {
+                        let canceled_start =
+                            cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                        discovery_token = discovery_token.wrapping_add(1);
                         let pairing_active = model
                             .lock()
                             .map(|model| pairing_is_active(&model))
@@ -194,9 +237,16 @@ pub async fn worker(
                             cancel(&socket, &model).await;
                         }
                         if let Ok(mut model) = model.lock() {
-                            model.view = model.pairing_return;
+                            if canceled_start {
+                                model.busy = false;
+                            }
+                            let return_view = model.pairing_return;
+                            set_view(&mut model, return_view);
                             model.visible = true;
                             model.error = None;
+                            model.pairing_expired = false;
+                            model.pairing_start_pending = false;
+                            reset_discovery(&mut model);
                         }
                         wake(&repaint, true);
                         refresh(&socket, &model).await;
@@ -206,12 +256,44 @@ pub async fn worker(
                             tray.update().await;
                         }
                     }
-                    Action::StartPairing => start_pairing(&socket, &model).await,
+                    Action::StartPairing => {
+                        cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                        discovery_token = discovery_token.wrapping_add(1);
+                        pairing_token = pairing_token.wrapping_add(1);
+                        let token = pairing_token;
+                        begin_pairing_start(&model);
+                        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                        pairing_start_cancel = Some(cancel_tx);
+                        let socket = socket.clone();
+                        let actions_tx = actions_tx.clone();
+                        tokio::spawn(async move {
+                            if let Some(result) = pair_start(&socket, cancel_rx).await {
+                                let _ = actions_tx.send(Action::PairStartResult {
+                                    token,
+                                    result: Box::new(result),
+                                });
+                            }
+                        });
+                    }
+                    Action::PairStartResult { token, result } => {
+                        if token == pairing_token {
+                            pairing_start_cancel = None;
+                            apply_pair_start_result(&model, *result);
+                        }
+                    }
                     Action::ShowSettings => {
+                        let canceled_start =
+                            cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                        discovery_token = discovery_token.wrapping_add(1);
                         if let Ok(mut model) = model.lock() {
+                            if canceled_start {
+                                model.busy = false;
+                                model.pairing_start_pending = false;
+                            }
                             model.visible = true;
-                            model.view = View::Settings;
+                            set_view(&mut model, View::Settings);
                             model.error = None;
+                            reset_discovery(&mut model);
                             model.shortcut_capture = None;
                             model.emergency_capture = None;
                         }
@@ -230,10 +312,18 @@ pub async fn worker(
                         update_settings(&socket, &model, patch).await;
                     }
                     Action::ShowLayout => {
+                        let canceled_start =
+                            cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                        discovery_token = discovery_token.wrapping_add(1);
                         if let Ok(mut model) = model.lock() {
+                            if canceled_start {
+                                model.busy = false;
+                                model.pairing_start_pending = false;
+                            }
                             model.visible = true;
-                            model.view = View::Layout;
+                            set_view(&mut model, View::Layout);
                             model.error = None;
+                            reset_discovery(&mut model);
                         }
                         wake(&repaint, true);
                         refresh(&socket, &model).await;
@@ -320,9 +410,12 @@ pub async fn worker(
                         refresh(&socket, &model).await;
                     }
                     Action::Discover => {
+                        discovery_token = discovery_token.wrapping_add(1);
+                        let token = discovery_token;
                         show_pair(&model);
                         wake(&repaint, true);
                         if let Ok(mut model) = model.lock() {
+                            reset_discovery(&mut model);
                             model.discovery_busy = true;
                             model.error = None;
                         }
@@ -339,11 +432,14 @@ pub async fn worker(
                                     &[("error", &err.to_string())],
                                 )
                             });
-                            let _ = actions_tx.send(Action::Discovered(result));
+                            let _ = actions_tx.send(Action::Discovered { token, result });
                         });
                     }
-                    Action::Discovered(result) => {
-                        if let Ok(mut model) = model.lock() {
+                    Action::Discovered { token, result } => {
+                        if token == discovery_token
+                            && let Ok(mut model) = model.lock()
+                            && model.view == View::Pairing
+                        {
                             model.discovery_busy = false;
                             match result {
                                 Ok(peers) => {
@@ -355,12 +451,19 @@ pub async fn worker(
                                                 || hex(&peer.announcement.peer_id.0) != local
                                         })
                                         .collect();
+                                    model.discovery_completed = true;
                                 }
-                                Err(err) => model.error = Some(err),
+                                Err(err) => {
+                                    model.discovery_completed = false;
+                                    model.error = Some(err);
+                                }
                             }
                         }
                     }
                     Action::Cancel => {
+                        let canceled_start =
+                            cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                        discovery_token = discovery_token.wrapping_add(1);
                         if model
                             .lock()
                             .map(|model| pairing_is_active(&model))
@@ -368,12 +471,22 @@ pub async fn worker(
                         {
                             pairing_token = pairing_token.wrapping_add(1);
                             cancel(&socket, &model).await;
+                        } else if let Ok(mut model) = model.lock() {
+                            if canceled_start {
+                                model.busy = false;
+                                model.pairing_start_pending = false;
+                            }
+                            reset_discovery(&mut model);
                         }
                     }
                     Action::Submit { address, code } => {
+                        cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                        discovery_token = discovery_token.wrapping_add(1);
                         if let Ok(mut model) = model.lock() {
                             model.busy = true;
+                            model.pairing_start_pending = false;
                             model.error = None;
+                            reset_discovery(&mut model);
                         }
                         pairing_token = pairing_token.wrapping_add(1);
                         let token = pairing_token;
@@ -410,10 +523,13 @@ pub async fn worker(
                                         apply_reply(&model, reply);
                                         if ok {
                                             if let Ok(mut model) = model.lock() {
-                                                model.view = model.pairing_return;
+                                                let return_view = model.pairing_return;
+                                                set_view(&mut model, return_view);
                                                 model.code.clear();
+                                                model.pairing_expired = false;
                                                 model.notice =
                                                     Some(t(Key::NoticePairingJoined).to_owned());
+                                                reset_discovery(&mut model);
                                             }
                                         }
                                     }
@@ -478,6 +594,62 @@ pub async fn worker(
 mod tests {
     use super::*;
     use limina_ipc::PairingInfo;
+
+    #[tokio::test]
+    async fn stale_discovery_completion_does_not_overwrite_current_scan() {
+        let initial = Model {
+            view: View::Pairing,
+            discovery_busy: true,
+            ..Default::default()
+        };
+        let model = Arc::new(Mutex::new(initial));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker(
+            PathBuf::from("/nonexistent/limina-agent-discover-stale.sock"),
+            model.clone(),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        let peer = limina_discovery::Discovered {
+            announcement: limina_discovery::Announcement::node(
+                limina_proto::PeerId([3; 16]),
+                "Stale peer",
+                7381,
+            ),
+            address: "192.0.2.30:7381".parse().expect("address"),
+        };
+        actions_tx
+            .send(Action::Discovered {
+                token: 99,
+                result: Ok(vec![peer]),
+            })
+            .expect("queue stale discovery result");
+        actions_tx
+            .send(Action::RequestQuit)
+            .expect("queue barrier action");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ready = model
+                    .lock()
+                    .map(|model| model.close_request)
+                    .unwrap_or(false);
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker processes stale discovery barrier");
+        worker_handle.abort();
+        let _ = worker_handle.await;
+        let model = model.lock().expect("model mutex");
+        assert!(model.discovery_busy);
+        assert!(!model.discovery_completed);
+        assert!(model.discovered.is_empty());
+    }
 
     #[test]
     fn pairing_is_active_covers_displayed_pairing_after_start_reply() {

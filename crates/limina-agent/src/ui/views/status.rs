@@ -340,17 +340,6 @@ fn status_header(ui: &mut egui::Ui, model: &mut Model, title: &str, detail: &str
     ui.label(muted(detail, 13.0));
 }
 
-fn status_feedback(ui: &mut egui::Ui, model: &Model) {
-    if let Some(error) = model.error.as_ref() {
-        ui.add_space(14.0);
-        ui.label(egui::RichText::new(error).size(11.0).color(ERROR));
-    }
-    if let Some(notice) = model.notice.as_ref() {
-        ui.add_space(10.0);
-        ui.label(muted(notice, 11.0));
-    }
-}
-
 fn inactive_network_list(ui: &mut egui::Ui, model: &Model, actions: &UnboundedSender<Action>) {
     let inactive: Vec<_> = model
         .status
@@ -504,7 +493,6 @@ fn offline_status_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unbounded
             }
         });
     });
-    status_feedback(ui, model);
 }
 
 fn welcome_status_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
@@ -520,7 +508,6 @@ fn welcome_status_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unbounded
         }
     });
     inactive_network_list(ui, model, actions);
-    status_feedback(ui, model);
 }
 
 fn single_device_status_view(
@@ -561,7 +548,6 @@ fn single_device_status_view(
     destructive_network_actions(ui, model, network.as_ref());
     inactive_network_list(ui, model, actions);
     emergency_footer(ui, model);
-    status_feedback(ui, model);
 }
 
 fn multi_device_status_view(
@@ -616,7 +602,6 @@ fn multi_device_status_view(
     destructive_network_actions(ui, model, network.as_ref());
     inactive_network_list(ui, model, actions);
     emergency_footer(ui, model);
-    status_feedback(ui, model);
 }
 
 impl AgentApp {

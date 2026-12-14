@@ -369,14 +369,6 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
 
     ui.add_space(6.0);
     network_switcher(ui, model, actions);
-    if let Some(error) = model.error.as_ref() {
-        ui.add_space(10.0);
-        ui.label(egui::RichText::new(error).size(11.0).color(ERROR));
-    }
-    if let Some(notice) = model.notice.as_ref() {
-        ui.add_space(8.0);
-        ui.label(muted(notice, 11.0));
-    }
 }
 
 #[cfg(test)]
