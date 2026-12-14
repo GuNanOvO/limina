@@ -646,14 +646,14 @@ mod tests {
 
     #[test]
     fn hold_chord_cancels_when_either_side_modifier_is_released() {
-        let mut local = settings("RCtrl+Alt+K");
+        let mut local = settings("Ctrl+Alt+K");
         local.emergency_trigger_mode = Some(EmergencyTriggerMode::Hold);
         local.emergency_hold_ms = 1000;
         let mut gesture =
             EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
         let now = Instant::now();
         assert!(!gesture.observe(key(97, 1), now));
-        assert!(!gesture.observe(key(56, 1), now));
+        assert!(!gesture.observe(key(100, 1), now));
         assert!(!gesture.observe(key(37, 1), now));
         assert!(!gesture.check(now + Duration::from_millis(500)));
         assert!(!gesture.observe(key(97, 0), now + Duration::from_millis(600)));
