@@ -43,7 +43,8 @@ use super::capture::Capture;
 use super::inject::Injector;
 
 use crate::windows_convert::{
-    key_event, mouse_button_event, raw_mouse_motion, wheel_events_accumulated,
+    is_synthetic_modifier, key_event, mouse_button_event, raw_mouse_motion,
+    wheel_events_accumulated,
 };
 use crate::{DeviceClass, DeviceInfo, InputBackend};
 
@@ -180,28 +181,35 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
             let up = matches!(message, WM_KEYUP | WM_SYSKEYUP);
             if down || up {
-                let extended = info.flags & LLKHF_EXTENDED != 0;
-                let mut event = key_event(info.scanCode as u8, extended, info.vkCode as u16, down);
-                if !injected {
-                    if let Some(event) = event.as_mut() {
-                        if note_pressed(&shared.pressed, event.code, down) && down {
-                            event.value = 2;
-                        }
-                    }
-                }
-                let paused = shared.paused.load(Ordering::Relaxed);
-                match (key_destination(injected, paused, event.is_some()), event) {
-                    (KeyDestination::LocalOnly, Some(event)) => {
-                        enqueue_local(shared, WindowsMonitorEvent::Key(event));
-                    }
-                    (KeyDestination::Capture, Some(event)) => {
-                        enqueue(shared, event);
-                        finish_frame(shared);
-                        // Capturing consumes the local key. Returning non-zero
-                        // is the entire hot-path decision.
+                if !injected && is_synthetic_modifier(info.scanCode, info.vkCode as u16) {
+                    if !shared.paused.load(Ordering::Relaxed) {
                         return 1;
                     }
-                    _ => {}
+                } else {
+                    let extended = info.flags & LLKHF_EXTENDED != 0;
+                    let mut event =
+                        key_event(info.scanCode as u8, extended, info.vkCode as u16, down);
+                    if !injected {
+                        if let Some(event) = event.as_mut() {
+                            if note_pressed(&shared.pressed, event.code, down) && down {
+                                event.value = 2;
+                            }
+                        }
+                    }
+                    let paused = shared.paused.load(Ordering::Relaxed);
+                    match (key_destination(injected, paused, event.is_some()), event) {
+                        (KeyDestination::LocalOnly, Some(event)) => {
+                            enqueue_local(shared, WindowsMonitorEvent::Key(event));
+                        }
+                        (KeyDestination::Capture, Some(event)) => {
+                            enqueue(shared, event);
+                            finish_frame(shared);
+                            // Capturing consumes the local key. Returning non-zero
+                            // is the entire hot-path decision.
+                            return 1;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }

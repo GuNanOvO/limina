@@ -93,6 +93,18 @@ pub fn key_code(scan: u8, extended: bool, vk: u16) -> Option<u16> {
     scan_to_evdev(scan).or_else(|| vk_to_evdev(vk))
 }
 
+const VK_LSHIFT: u16 = 0xA0;
+const VK_RSHIFT: u16 = 0xA1;
+const VK_LCONTROL: u16 = 0xA2;
+
+/// Windows synthesizes a left Ctrl for AltGr and a Shift for keypad input.
+/// Forwarding those synthetic modifiers makes remote AltGr press Ctrl and
+/// leaves a phantom Shift latched, so the hook filters the raw records.
+pub fn is_synthetic_modifier(scan: u32, vk: u16) -> bool {
+    (vk == VK_LCONTROL && scan == 0x021D)
+        || (matches!(vk, VK_LSHIFT | VK_RSHIFT) && matches!(scan, 0x02A | 0x036))
+}
+
 /// Translate a low-level keyboard hook record to a canonical key event.
 pub fn key_event(scan: u8, extended: bool, vk: u16, down: bool) -> Option<WireEvent> {
     Some(WireEvent {
@@ -329,6 +341,15 @@ mod tests {
         assert_eq!(key_code(0, false, 0xA6), Some(158)); // browser back
         assert_eq!(key_code(0, false, 0xA7), Some(159)); // browser forward
         assert_eq!(key_code(0, false, 0xAC), Some(172)); // browser home
+    }
+
+    #[test]
+    fn synthetic_altgr_and_keypad_shift_are_recognized() {
+        assert!(is_synthetic_modifier(0x021D, 0xA2));
+        assert!(!is_synthetic_modifier(0x01D, 0xA2));
+        assert!(is_synthetic_modifier(0x02A, 0xA0));
+        assert!(is_synthetic_modifier(0x036, 0xA1));
+        assert!(!is_synthetic_modifier(0x02A, 0x10));
     }
 
     #[test]
