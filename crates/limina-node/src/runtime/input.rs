@@ -331,6 +331,15 @@ impl Runtime {
         // instead of retargeting the source to a screen the user did not aim
         // at. Normal local pointer behavior is unchanged outside this window.
         let pointer_cancels_handoff = !key && self.handoff.target.is_pending();
+        if self.conflict_mode == limina_config::ConflictMode::BlendConcurrent {
+            if pointer_cancels_handoff {
+                // A local pointer frame makes a pending retarget ambiguous.
+                // Cancel the held bridge reply without revoking the inbound
+                // lease, rejecting input as LocalInput, or arming cooldown.
+                self.clear_entry_edge();
+            }
+            return;
+        }
         let Some(lease) = self.leases.revoke_inbound_for_local_activity(
             self.conflict_mode,
             key,

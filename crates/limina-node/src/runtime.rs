@@ -3737,6 +3737,51 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn blend_conflict_mode_cancels_pending_handoff_without_revoking_inbound_lease() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime.conflict_cooldown_ms = 50;
+        let local = runtime.local;
+        let source = PeerId([0xce; 16]);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .accept_claim(local, source, 5, now, LEASE_TTL_MS)
+            .expect("inbound lease");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .handoff
+            .target
+            .begin(
+                TargetHandoff {
+                    next: PeerId([0x11; 16]),
+                    epoch: 5,
+                    handoff_id: 1,
+                    deadline_ms: now + 5_000,
+                },
+                reply_tx,
+            )
+            .expect("pending handoff");
+        runtime.entry_edge = Some(Side::Right);
+        runtime.entry_edge_armed = true;
+
+        runtime.on_local_activity(false).await;
+
+        let reply = reply_rx.await.expect("pending handoff reply");
+        assert!(!reply.ok);
+        assert!(runtime.handoff.target.pending().is_none());
+        assert!(runtime.entry_edge.is_none());
+        assert_eq!(
+            runtime.leases.inbound().map(|lease| lease.source),
+            Some(source)
+        );
+        assert_eq!(runtime.leases.cooldown_until_ms(), None);
+        assert!(runtime.last_input_reject.is_none());
+    }
+
+    #[tokio::test]
     async fn exclusive_conflict_mode_preserves_local_preemption_and_cooldown() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
