@@ -3,11 +3,11 @@ use limina_ipc::SettingsPatch;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};
-use crate::model::{Action, Model, ShortcutCapture, ShortcutRow, shortcut_row_errors};
+use crate::model::{Action, Model, ShortcutCapture, ShortcutRow, pretty_key, shortcut_row_errors};
 use crate::ui::AgentApp;
 use crate::ui::theme::*;
 
-use super::shortcuts::{capture_panel, pretty_key};
+use super::shortcuts::{capture_panel, emergency_capture_panel};
 
 pub(super) fn section(
     ui: &mut egui::Ui,
@@ -36,6 +36,150 @@ pub(super) fn section(
                     }));
                 }
                 ui.label(muted(t(Key::SettingsRemoteUnlockHint), 10.0));
+                ui.add_space(10.0);
+                ui.label(label(t(Key::SettingsEmergencyFocus)));
+                ui.label(muted(t(Key::SettingsEmergencyHint), 10.0));
+                ui.add_space(6.0);
+                let mut start_emergency_capture: Option<usize> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(muted(t(Key::SettingsEmergencyShortcut), 11.0));
+                    for (slot_index, slot) in
+                        model.receiver.emergency_shortcut.slots.iter().enumerate()
+                    {
+                        if slot_index > 0 {
+                            ui.label(semibold("+", 12.0));
+                        }
+                        let text = if slot.trim().is_empty() {
+                            "…".to_owned()
+                        } else {
+                            pretty_key(slot)
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new(text).size(12.0))
+                                    .corner_radius(0)
+                                    .min_size(egui::vec2(34.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            start_emergency_capture = Some(slot_index);
+                        }
+                    }
+                });
+                if AgentApp::secondary_button(ui, t(Key::SettingsEmergencyCapture), 160.0).clicked()
+                {
+                    start_emergency_capture = Some(0);
+                }
+                if let Some(slot) = start_emergency_capture {
+                    model.emergency_capture = Some(ShortcutCapture {
+                        row: 0,
+                        slot,
+                        filter: String::new(),
+                        captured: Vec::new(),
+                    });
+                }
+                if emergency_capture_panel(ui, model) {
+                    if let Ok(patch) = model.receiver.emergency_patch() {
+                        let _ = actions.send(Action::UpdateSettings(patch));
+                    }
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(muted(t(Key::SettingsEmergencyTriggerMode), 11.0));
+                    let mode_label = match model.receiver.emergency_trigger_mode.as_str() {
+                        "hold" => t(Key::SettingsEmergencyModeHold),
+                        "multi_tap" => t(Key::SettingsEmergencyModeMultiTap),
+                        _ => t(Key::SettingsEmergencyModePress),
+                    };
+                    let mut selected = model.receiver.emergency_trigger_mode.clone();
+                    ui.scope(|ui| {
+                        AgentApp::style_combo(ui);
+                        egui::ComboBox::from_id_salt("emergency-trigger-mode")
+                            .selected_text(mode_label)
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                AgentApp::style_combo(ui);
+                                for (value, label) in [
+                                    ("press", t(Key::SettingsEmergencyModePress)),
+                                    ("hold", t(Key::SettingsEmergencyModeHold)),
+                                    ("multi_tap", t(Key::SettingsEmergencyModeMultiTap)),
+                                ] {
+                                    ui.selectable_value(&mut selected, value.to_owned(), label);
+                                }
+                            });
+                    });
+                    if selected != model.receiver.emergency_trigger_mode {
+                        model.receiver.emergency_trigger_mode = selected;
+                        if let Ok(patch) = model.receiver.emergency_patch() {
+                            let _ = actions.send(Action::UpdateSettings(patch));
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(muted(t(Key::SettingsEmergencyTapCount), 11.0));
+                    let mut taps = model.receiver.emergency_tap_count;
+                    if ui
+                        .add(egui::DragValue::new(&mut taps).range(2..=5))
+                        .changed()
+                    {
+                        model.receiver.emergency_tap_count = taps;
+                        if let Ok(patch) = model.receiver.emergency_patch() {
+                            let _ = actions.send(Action::UpdateSettings(patch));
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(muted(t(Key::SettingsEmergencyHoldMs), 11.0));
+                    let mut hold = model.receiver.emergency_hold_ms;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut hold)
+                                .range(0..=5000)
+                                .speed(50.0)
+                                .suffix(" ms"),
+                        )
+                        .changed()
+                    {
+                        model.receiver.emergency_hold_ms = hold;
+                        if let Ok(patch) = model.receiver.emergency_patch() {
+                            let _ = actions.send(Action::UpdateSettings(patch));
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(muted(t(Key::SettingsEmergencyDoubleTapMs), 11.0));
+                    let mut window = model.receiver.emergency_double_tap_ms;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut window)
+                                .range(0..=1000)
+                                .speed(25.0)
+                                .suffix(" ms"),
+                        )
+                        .changed()
+                    {
+                        model.receiver.emergency_double_tap_ms = window;
+                        if let Ok(patch) = model.receiver.emergency_patch() {
+                            let _ = actions.send(Action::UpdateSettings(patch));
+                        }
+                    }
+                });
+                let mut allow_inactive = model.receiver.emergency_allow_inactive;
+                if AgentApp::checkbox(
+                    ui,
+                    &mut allow_inactive,
+                    t(Key::SettingsEmergencyAllowInactive),
+                )
+                .changed()
+                {
+                    model.receiver.emergency_allow_inactive = allow_inactive;
+                    if let Ok(patch) = model.receiver.emergency_patch() {
+                        let _ = actions.send(Action::UpdateSettings(patch));
+                    }
+                }
+                if let Some(error) = model.receiver.emergency_settings_error() {
+                    ui.label(egui::RichText::new(error).size(10.0).color(ERROR));
+                }
                 ui.add_space(10.0);
                 ui.label(label(t(Key::SettingsBlockedShortcuts)));
                 ui.add_space(2.0);

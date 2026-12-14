@@ -205,6 +205,7 @@ pub async fn worker(
                             model.view = View::Settings;
                             model.error = None;
                             model.shortcut_capture = None;
+                            model.emergency_capture = None;
                         }
                         wake(&repaint, true);
                         refresh(&socket, &model).await;

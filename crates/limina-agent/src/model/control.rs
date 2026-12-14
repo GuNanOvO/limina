@@ -207,8 +207,13 @@ pub(super) async fn update_settings(
     model: &Arc<Mutex<Model>>,
     patch: SettingsPatch,
 ) {
-    let shortcuts_changed = patch.blocked_shortcuts.is_some();
-    let result = control(socket, &Command::UpdateSettings { patch }).await;
+    let result = control(
+        socket,
+        &Command::UpdateSettings {
+            patch: patch.clone(),
+        },
+    )
+    .await;
     let ok = matches!(&result, Ok(reply) if reply.ok);
     match result {
         Ok(reply) if reply.ok => apply_reply(model, reply),
@@ -218,11 +223,8 @@ pub(super) async fn update_settings(
     refresh(socket, model).await;
     if ok {
         if let Ok(mut model) = model.lock() {
-            let pending_shortcuts = model.receiver.blocked_shortcuts.clone();
-            model.receiver = ReceiverSettings::from_status(&model.status);
-            if !shortcuts_changed {
-                model.receiver.blocked_shortcuts = pending_shortcuts;
-            }
+            let status = model.status.clone();
+            model.receiver.sync_after_patch(&status, &patch);
             model.notice = Some(t(Key::SettingsSaved).to_owned());
         }
     }

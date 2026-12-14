@@ -5,7 +5,7 @@ use std::time::Duration;
 use limina_ipc::{Command, PairingInfo, Reply, ReplyCode, SettingsPatch, Status};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use limina_input::shortcuts::{Shortcut, parse_shortcut};
+use limina_input::shortcuts::{Shortcut, is_modifier_key, parse_shortcut};
 
 use crate::i18n::{self, Key, t};
 use crate::platform::setup::SetupError;
@@ -47,6 +47,144 @@ pub struct Model {
     pub diagnostics_open: bool,
     pub close_request: bool,
     pub shortcut_capture: Option<ShortcutCapture>,
+    pub emergency_capture: Option<ShortcutCapture>,
+}
+
+pub(crate) fn pretty_key(name: &str) -> String {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => "Ctrl".to_owned(),
+        "lctrl" | "leftctrl" | "leftcontrol" => "LCtrl".to_owned(),
+        "rctrl" | "rightctrl" | "rightcontrol" => "RCtrl".to_owned(),
+        "shift" => "Shift".to_owned(),
+        "lshift" | "leftshift" => "LShift".to_owned(),
+        "rshift" | "rightshift" => "RShift".to_owned(),
+        "alt" | "option" => "Alt".to_owned(),
+        "lalt" | "leftalt" => "LAlt".to_owned(),
+        "ralt" | "rightalt" => "RAlt".to_owned(),
+        "super" | "meta" | "leftmeta" | "leftsuper" | "command" | "cmd" | "win" | "lsuper"
+        | "lwin" => "Win".to_owned(),
+        "rsuper" | "rightmeta" | "rightsuper" | "rwin" => "RWin".to_owned(),
+        "leftbrace" => "[".to_owned(),
+        "rightbrace" => "]".to_owned(),
+        "backslash" => "\\".to_owned(),
+        "semicolon" => ";".to_owned(),
+        "apostrophe" => "'".to_owned(),
+        "grave" | "backtick" => "`".to_owned(),
+        "comma" => ",".to_owned(),
+        "period" => ".".to_owned(),
+        "slash" => "/".to_owned(),
+        "minus" => "-".to_owned(),
+        "equal" => "=".to_owned(),
+        "space" => "Space".to_owned(),
+        "esc" | "escape" => "Esc".to_owned(),
+        "enter" | "return" => "Enter".to_owned(),
+        "backspace" => "Backspace".to_owned(),
+        "tab" => "Tab".to_owned(),
+        "delete" | "del" => "Delete".to_owned(),
+        "insert" | "ins" => "Insert".to_owned(),
+        "home" => "Home".to_owned(),
+        "end" => "End".to_owned(),
+        "pageup" | "pgup" => "PageUp".to_owned(),
+        "pagedown" | "pgdn" => "PageDown".to_owned(),
+        "up" => "Up".to_owned(),
+        "down" => "Down".to_owned(),
+        "left" => "Left".to_owned(),
+        "right" => "Right".to_owned(),
+        other if other.chars().count() == 1 => other.to_ascii_uppercase(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+/// Raw shortcut used by the daemon for the effective emergency gesture.
+pub fn effective_emergency_shortcut_input(status: &Status) -> String {
+    let configured = status.emergency_shortcut.trim();
+    if !configured.is_empty() {
+        configured.to_owned()
+    } else if status.emergency_single_key {
+        "F12".to_owned()
+    } else {
+        "Ctrl+Alt+Shift+F12".to_owned()
+    }
+}
+
+pub fn emergency_shortcut_label(status: &Status) -> String {
+    effective_emergency_shortcut_input(status)
+        .split('+')
+        .map(|part| pretty_key(part.trim()))
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+fn is_single_modifier_shortcut(input: &str) -> bool {
+    parse_shortcut(input)
+        .map(|shortcut| shortcut.keys.len() == 1 && is_modifier_key(shortcut.key))
+        .unwrap_or(false)
+}
+
+pub fn effective_emergency_trigger_mode(status: &Status) -> &'static str {
+    match status.emergency_trigger_mode.as_str() {
+        "press" => "press",
+        "hold" => "hold",
+        "multi_tap" => "multi_tap",
+        _ => {
+            let input = effective_emergency_shortcut_input(status);
+            if status.emergency_single_key || is_single_modifier_shortcut(&input) {
+                "hold"
+            } else {
+                "press"
+            }
+        }
+    }
+}
+
+pub fn emergency_trigger_label(status: &Status) -> String {
+    let mode = effective_emergency_trigger_mode(status);
+    let label = match mode {
+        "hold" => i18n::format(
+            Key::StatusEmergencyTriggerHold,
+            &[("ms", &status.emergency_hold_ms.to_string())],
+        ),
+        "multi_tap" => {
+            let taps = if status.emergency_tap_count == 0 {
+                2
+            } else {
+                status.emergency_tap_count
+            };
+            i18n::format(
+                Key::StatusEmergencyTriggerMultiTap,
+                &[
+                    ("taps", &taps.to_string()),
+                    ("ms", &status.emergency_double_tap_ms.to_string()),
+                ],
+            )
+        }
+        _ => t(Key::StatusEmergencyTriggerPress).to_owned(),
+    };
+    if status.emergency_allow_inactive {
+        format!("{label} · {}", t(Key::StatusEmergencyInactiveAllowed))
+    } else {
+        label
+    }
+}
+
+pub fn emergency_summary_label(status: &Status) -> String {
+    format!(
+        "{} · {}",
+        emergency_shortcut_label(status),
+        emergency_trigger_label(status)
+    )
+}
+
+pub fn shortcut_is_single_key(chord: &str) -> bool {
+    parse_shortcut(chord.trim())
+        .map(|shortcut| shortcut.keys.len() == 1)
+        .unwrap_or(false)
 }
 
 /// Editable copy of the receiver-local preferences shown in Settings.
@@ -56,6 +194,13 @@ pub struct Model {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiverSettings {
     pub blocked_shortcuts: Vec<ShortcutRow>,
+    pub emergency_shortcut: ShortcutRow,
+    pub emergency_single_key: bool,
+    pub emergency_trigger_mode: String,
+    pub emergency_tap_count: u32,
+    pub emergency_hold_ms: u64,
+    pub emergency_double_tap_ms: u64,
+    pub emergency_allow_inactive: bool,
     pub corner_deadzone_px: u16,
     pub edge_dwell_ms: u64,
     pub pointer_scale_milli: u16,
@@ -141,6 +286,13 @@ impl Default for ReceiverSettings {
     fn default() -> Self {
         Self {
             blocked_shortcuts: Vec::new(),
+            emergency_shortcut: ShortcutRow::from_chord("Ctrl+Alt+Shift+F12"),
+            emergency_single_key: false,
+            emergency_trigger_mode: "press".to_owned(),
+            emergency_tap_count: 2,
+            emergency_hold_ms: 1200,
+            emergency_double_tap_ms: 350,
+            emergency_allow_inactive: false,
             corner_deadzone_px: 0,
             edge_dwell_ms: 0,
             pointer_scale_milli: 1000,
@@ -151,18 +303,184 @@ impl Default for ReceiverSettings {
 }
 
 impl ReceiverSettings {
-    fn from_status(status: &Status) -> Self {
+    pub(crate) fn from_status(status: &Status) -> Self {
         Self {
             blocked_shortcuts: status
                 .blocked_shortcuts
                 .iter()
                 .map(|shortcut| ShortcutRow::from_chord(shortcut))
                 .collect(),
+            emergency_shortcut: ShortcutRow::from_chord(&effective_emergency_shortcut_input(
+                status,
+            )),
+            emergency_single_key: status.emergency_single_key,
+            emergency_trigger_mode: effective_emergency_trigger_mode(status).to_owned(),
+            emergency_tap_count: if status.emergency_tap_count == 0 {
+                2
+            } else {
+                status.emergency_tap_count
+            },
+            emergency_hold_ms: status.emergency_hold_ms,
+            emergency_double_tap_ms: status.emergency_double_tap_ms,
+            emergency_allow_inactive: status.emergency_allow_inactive,
             corner_deadzone_px: status.corner_deadzone_px,
             edge_dwell_ms: status.edge_dwell_ms,
             pointer_scale_milli: status.pointer_scale_milli,
             focus_lock: status.focus_lock,
             remote_unlock: status.remote_unlock,
+        }
+    }
+
+    pub fn emergency_settings_error(&self) -> Option<String> {
+        let slots = self.emergency_shortcut.effective_slots();
+        if slots.is_empty() || slots.iter().any(|slot| slot.is_empty()) {
+            return Some(t(Key::SettingsShortcutIncomplete).to_owned());
+        }
+        let input = slots.join("+");
+        if let Err(err) = parse_shortcut(&input) {
+            return Some(i18n::format(
+                Key::SettingsShortcutInvalid,
+                &[("error", &err.to_string())],
+            ));
+        }
+        if self.emergency_single_key && !shortcut_is_single_key(&input) {
+            return Some(t(Key::SettingsEmergencySingleKeyError).to_owned());
+        }
+        if !matches!(
+            self.emergency_trigger_mode.as_str(),
+            "press" | "hold" | "multi_tap"
+        ) {
+            return Some(t(Key::SettingsEmergencyInvalidMode).to_owned());
+        }
+        if !(2..=5).contains(&self.emergency_tap_count) {
+            return Some(t(Key::SettingsEmergencyTapRange).to_owned());
+        }
+        if self.emergency_hold_ms != 0 && !(250..=5000).contains(&self.emergency_hold_ms) {
+            return Some(t(Key::SettingsEmergencyHoldRange).to_owned());
+        }
+        if self.emergency_double_tap_ms != 0
+            && !(100..=1000).contains(&self.emergency_double_tap_ms)
+        {
+            return Some(t(Key::SettingsEmergencyDoubleTapRange).to_owned());
+        }
+        None
+    }
+
+    pub fn emergency_patch(&self) -> Result<SettingsPatch, String> {
+        if let Some(error) = self.emergency_settings_error() {
+            return Err(error);
+        }
+        Ok(SettingsPatch {
+            emergency_shortcut: Some(self.emergency_shortcut.chord()),
+            emergency_single_key: Some(self.emergency_single_key),
+            emergency_trigger_mode: Some(self.emergency_trigger_mode.clone()),
+            emergency_tap_count: Some(self.emergency_tap_count),
+            emergency_hold_ms: Some(self.emergency_hold_ms),
+            emergency_double_tap_ms: Some(self.emergency_double_tap_ms),
+            emergency_allow_inactive: Some(self.emergency_allow_inactive),
+            ..SettingsPatch::default()
+        })
+    }
+
+    fn emergency_matches_patch(&self, patch: &SettingsPatch) -> bool {
+        let mut any = false;
+        if let Some(value) = patch.emergency_shortcut.as_deref() {
+            any = true;
+            if self.emergency_shortcut.chord() != value {
+                return false;
+            }
+        }
+        if let Some(value) = patch.emergency_single_key {
+            any = true;
+            if self.emergency_single_key != value {
+                return false;
+            }
+        }
+        if let Some(value) = patch.emergency_trigger_mode.as_deref() {
+            any = true;
+            if self.emergency_trigger_mode != value {
+                return false;
+            }
+        }
+        if let Some(value) = patch.emergency_tap_count {
+            any = true;
+            if self.emergency_tap_count != value {
+                return false;
+            }
+        }
+        if let Some(value) = patch.emergency_hold_ms {
+            any = true;
+            if self.emergency_hold_ms != value {
+                return false;
+            }
+        }
+        if let Some(value) = patch.emergency_double_tap_ms {
+            any = true;
+            if self.emergency_double_tap_ms != value {
+                return false;
+            }
+        }
+        if let Some(value) = patch.emergency_allow_inactive {
+            any = true;
+            if self.emergency_allow_inactive != value {
+                return false;
+            }
+        }
+        any
+    }
+
+    /// Apply daemon-canonical values only for fields whose submitted patch
+    /// still matches the local buffer; newer active edits are preserved.
+    pub(crate) fn sync_after_patch(&mut self, status: &Status, patch: &SettingsPatch) {
+        let fresh = Self::from_status(status);
+        if let Some(shortcuts) = &patch.blocked_shortcuts {
+            let current: Vec<String> = self
+                .blocked_shortcuts
+                .iter()
+                .map(ShortcutRow::chord)
+                .collect();
+            if &current == shortcuts {
+                self.blocked_shortcuts = fresh.blocked_shortcuts;
+            }
+        }
+        if patch
+            .corner_deadzone_px
+            .is_some_and(|value| self.corner_deadzone_px == value)
+        {
+            self.corner_deadzone_px = fresh.corner_deadzone_px;
+        }
+        if patch
+            .edge_dwell_ms
+            .is_some_and(|value| self.edge_dwell_ms == value)
+        {
+            self.edge_dwell_ms = fresh.edge_dwell_ms;
+        }
+        if patch
+            .pointer_scale_milli
+            .is_some_and(|value| self.pointer_scale_milli == value)
+        {
+            self.pointer_scale_milli = fresh.pointer_scale_milli;
+        }
+        if patch
+            .focus_lock
+            .is_some_and(|value| self.focus_lock == value)
+        {
+            self.focus_lock = fresh.focus_lock;
+        }
+        if patch
+            .remote_unlock
+            .is_some_and(|value| self.remote_unlock == value)
+        {
+            self.remote_unlock = fresh.remote_unlock;
+        }
+        if self.emergency_matches_patch(patch) {
+            self.emergency_shortcut = fresh.emergency_shortcut;
+            self.emergency_single_key = fresh.emergency_single_key;
+            self.emergency_trigger_mode = fresh.emergency_trigger_mode;
+            self.emergency_tap_count = fresh.emergency_tap_count;
+            self.emergency_hold_ms = fresh.emergency_hold_ms;
+            self.emergency_double_tap_ms = fresh.emergency_double_tap_ms;
+            self.emergency_allow_inactive = fresh.emergency_allow_inactive;
         }
     }
 }
@@ -232,6 +550,7 @@ impl Default for Model {
             diagnostics_open: false,
             close_request: false,
             shortcut_capture: None,
+            emergency_capture: None,
         }
     }
 }
@@ -510,6 +829,100 @@ mod tests {
         );
         rows[1] = ShortcutRow::default();
         assert!(shortcut_row_errors(&rows)[1].is_some());
+    }
+
+    #[test]
+    fn emergency_labels_cover_fallbacks_and_modes() {
+        set_lang(Lang::En);
+        let default = Status::default();
+        assert_eq!(
+            emergency_shortcut_label(&default),
+            "Ctrl + Alt + Shift + F12"
+        );
+        assert_eq!(emergency_trigger_label(&default), "Press");
+
+        let f12 = Status {
+            emergency_shortcut: String::new(),
+            emergency_single_key: true,
+            emergency_trigger_mode: String::new(),
+            emergency_hold_ms: 800,
+            ..Status::default()
+        };
+        assert_eq!(emergency_shortcut_label(&f12), "F12");
+        assert_eq!(emergency_trigger_label(&f12), "Hold 800 ms");
+
+        let rshift = Status {
+            emergency_shortcut: "RShift".to_owned(),
+            emergency_trigger_mode: "hold".to_owned(),
+            emergency_hold_ms: 800,
+            ..Status::default()
+        };
+        assert_eq!(emergency_shortcut_label(&rshift), "RShift");
+        assert_eq!(emergency_trigger_label(&rshift), "Hold 800 ms");
+
+        let multi = Status {
+            emergency_shortcut: "RShift".to_owned(),
+            emergency_trigger_mode: "multi_tap".to_owned(),
+            emergency_tap_count: 3,
+            emergency_double_tap_ms: 250,
+            emergency_allow_inactive: true,
+            ..Status::default()
+        };
+        assert_eq!(emergency_shortcut_label(&multi), "RShift");
+        assert_eq!(
+            emergency_trigger_label(&multi),
+            "Multi-tap ×3 (250 ms) · inactive allowed"
+        );
+    }
+
+    #[test]
+    fn model_sync_builds_emergency_patch_and_preserves_active_edits() {
+        set_lang(Lang::En);
+        let status = Status {
+            emergency_shortcut: "RShift".to_owned(),
+            emergency_single_key: true,
+            emergency_trigger_mode: "multi_tap".to_owned(),
+            emergency_tap_count: 3,
+            emergency_hold_ms: 800,
+            emergency_double_tap_ms: 250,
+            emergency_allow_inactive: true,
+            ..Status::default()
+        };
+        let mut receiver = ReceiverSettings::from_status(&status);
+        assert_eq!(receiver.emergency_shortcut.chord(), "RShift");
+        assert_eq!(receiver.emergency_trigger_mode, "multi_tap");
+        let patch = receiver.emergency_patch().expect("valid emergency patch");
+        assert_eq!(patch.emergency_shortcut.as_deref(), Some("RShift"));
+        assert_eq!(patch.emergency_single_key, Some(true));
+        assert_eq!(patch.emergency_trigger_mode.as_deref(), Some("multi_tap"));
+        assert_eq!(patch.emergency_tap_count, Some(3));
+        assert_eq!(patch.emergency_hold_ms, Some(800));
+        assert_eq!(patch.emergency_double_tap_ms, Some(250));
+        assert_eq!(patch.emergency_allow_inactive, Some(true));
+
+        let mut inconsistent = receiver.clone();
+        inconsistent.emergency_single_key = true;
+        inconsistent.emergency_shortcut = ShortcutRow::from_chord("Ctrl+RShift");
+        assert!(inconsistent.emergency_settings_error().is_some());
+
+        receiver.emergency_hold_ms = 900;
+        let mut updated = status.clone();
+        updated.emergency_hold_ms = 900;
+        receiver.sync_after_patch(&updated, &patch);
+        assert_eq!(
+            receiver.emergency_hold_ms, 900,
+            "newer local edit must not be overwritten"
+        );
+
+        let mut receiver = ReceiverSettings::from_status(&status);
+        let patch = receiver.emergency_patch().expect("valid emergency patch");
+        let mut updated = status.clone();
+        updated.emergency_hold_ms = 1000;
+        receiver.sync_after_patch(&updated, &patch);
+        assert_eq!(
+            receiver.emergency_hold_ms, 1000,
+            "matching submitted patch syncs daemon status"
+        );
     }
 
     #[test]

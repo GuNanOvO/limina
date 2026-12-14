@@ -2,7 +2,7 @@ use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
-use crate::model::{Action, Model, peer_short};
+use crate::model::{Action, Model, emergency_summary_label, peer_short};
 
 use super::super::AgentApp;
 use super::super::theme::*;
@@ -560,21 +560,16 @@ impl AgentApp {
             }
         }
         ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.label(label(t(if model.status.capture == "on" {
-                Key::StatusEmergencyFocus
-            } else {
-                Key::StatusCapturePausedLabel
-            })));
+        ui.horizontal_wrapped(|ui| {
+            if model.status.capture != "on" {
+                ui.label(label(t(Key::StatusCapturePausedLabel)));
+            }
+            ui.label(label(t(Key::StatusEmergencyFocus)));
             ui.label(
-                egui::RichText::new(t(if model.status.capture == "on" {
-                    Key::StatusHotkey
-                } else {
-                    Key::StatusInputNotForwarded
-                }))
-                .family(semibold_family())
-                .size(10.0)
-                .color(MUTED),
+                egui::RichText::new(emergency_summary_label(&model.status))
+                    .family(semibold_family())
+                    .size(10.0)
+                    .color(MUTED),
             );
         });
         if let Some(error) = model.error.as_ref() {
