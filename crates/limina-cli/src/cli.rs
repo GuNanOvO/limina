@@ -7,8 +7,49 @@ use limina_proto::Side;
 
 /// Limina control CLI.
 #[derive(Debug, Parser)]
-#[command(name = "limina", version, about = "The threshold between machines")]
+#[command(
+    name = "limina",
+    version,
+    about = "The threshold between machines",
+    after_help = "CORE SETUP & USE
+  limina setup                 Run the one-time system setup
+  limina status [--json]        Show connection and input status
+  limina peers                  List this device and known devices
+  limina pair <COMMAND>         Add or connect to another device
+  limina name set <NAME>        Rename this device
+
+DAILY CONTROL
+  limina capture on|off         Turn local capture on or off
+  limina focus [claim|status]   Show or take input on this device
+  limina reconnect              Reconnect to the network
+  limina network pause|resume   Pause or resume the active network
+  limina remote-unlock on|off   Accept input while locked
+
+LOCAL SETTINGS
+  limina name show|set          Show or change this device's name
+  limina conflict get|set       Show or change input conflict policy
+  limina emergency get|set      Show or change the emergency shortcut
+  limina watchdog get|set       Show or change automatic focus recovery
+  limina block add|remove|list  Manage shortcuts from other devices
+  limina lock | unlock          Allow or block edge handoff
+
+DIAGNOSTICS & ADMIN
+  limina diag [--json]          Print a redacted diagnostics report
+  limina discover [--timeout SECONDS]
+                                Find Limina devices on the local network
+  limina topology <COMMAND>     Show or edit the active network layout
+  limina network <COMMAND>      Create, activate, pause, or remove networks
+  limina shutdown               Stop capture and exit Limina cleanly
+
+EXAMPLES
+  limina status
+  limina pair join --connect 192.0.2.20:7382 --code 12345678
+  limina name set Studio
+  limina capture off
+"
+)]
 pub(crate) struct Cli {
+    /// Path to the local control socket (overrides the default).
     #[arg(long, global = true)]
     pub(crate) control_socket: Option<PathBuf>,
 
@@ -18,15 +59,15 @@ pub(crate) struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum CommandLine {
-    /// Print connection and focus status.
+    /// Print connection and input status.
     Status {
-        /// Print the Status object as pretty JSON instead of the human summary.
+        /// Print the status as pretty JSON instead of the human summary.
         #[arg(long)]
         json: bool,
     },
-    /// List the local peer id and paired peers.
+    /// List this device's ID and known devices.
     Peers,
-    /// Show or edit the active network topology.
+    /// Show or edit the active network layout.
     Topology {
         #[command(subcommand)]
         action: TopologyCommand,
@@ -36,56 +77,61 @@ pub(crate) enum CommandLine {
         #[command(subcommand)]
         action: NetworkCommand,
     },
-    /// Pair with another node.
+    /// Add or connect to another device.
     Pair {
         #[command(subcommand)]
         action: Option<PairCommand>,
-        /// Legacy controller address (loopback or LAN).
-        #[arg(long, default_value = "127.0.0.1:7382")]
+        /// Legacy pairing address.
+        #[arg(long, default_value = "127.0.0.1:7382", hide = true)]
         connect: String,
-        /// Legacy 8-digit code shown by the other node.
-        #[arg(long)]
+        /// Legacy 8-digit code shown by another device.
+        #[arg(long, hide = true)]
         code: Option<String>,
-        /// Optional local alias; the signed remote device name is used otherwise.
-        #[arg(long)]
+        /// Legacy optional device name.
+        #[arg(long, hide = true)]
         name: Option<String>,
     },
     /// Run the one-time system setup script.
     Setup,
-    /// Show focus state, or claim focus with no subcommand.
+    /// Show which device has input, or take input on this device.
     Focus {
         #[command(subcommand)]
         action: Option<FocusCommand>,
     },
-    /// Show the target input lease.
+    /// Show the current input connection.
+    #[command(hide = true)]
     Lease {
         #[command(subcommand)]
         action: LeaseCommand,
     },
-    /// Show or set the local device name.
+    /// Show or set this device's name.
     Name {
         #[command(subcommand)]
         action: NameCommand,
     },
-    /// Show or set multi-keyboard conflict policy.
+    /// Show or set input conflict policy.
     Conflict {
         #[command(subcommand)]
         action: ConflictCommand,
     },
+    /// Show or set the emergency shortcut and trigger.
     Emergency {
         #[command(subcommand)]
         action: EmergencyCommand,
     },
+    /// Show or set automatic focus recovery.
     Watchdog {
         #[command(subcommand)]
         action: WatchdogCommand,
     },
-    /// Drop all mesh sessions and let the reconnect loop dial again.
+    /// Reconnect to the network.
     Reconnect,
-    /// Turn local capture and forwarding on or off.
+    /// Turn local capture on or off.
     Capture {
+        /// Turn capture on or off.
         #[arg(value_enum)]
         action: ToggleAction,
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
@@ -95,24 +141,30 @@ pub(crate) enum CommandLine {
     /// Deprecated alias for `capture on`.
     #[command(hide = true)]
     Resume,
-    /// Temporarily leave the active network without dropping membership.
+    /// Temporarily pause the active network without leaving it.
+    #[command(hide = true)]
     Away {
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Return from Away to the active network.
+    /// Resume the paused active network.
+    #[command(hide = true)]
     ResumeNetwork {
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Allow the current focus owner to inject input while this machine is locked.
+    /// Allow the device using input to type while this device is locked.
     RemoteUnlock {
+        /// Accept (`on`) or refuse (`off`) input while locked.
         #[arg(value_enum)]
         action: ToggleAction,
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Manage receiver-local blocked shortcuts.
+    /// Manage shortcuts blocked from other devices.
     Block {
         #[command(subcommand)]
         action: BlockCommand,
@@ -127,10 +179,12 @@ pub(crate) enum CommandLine {
         #[arg(long)]
         json: bool,
     },
-    /// Stop helper capture and exit the daemon and helper cleanly.
+    /// Stop capture and exit Limina cleanly.
     Shutdown,
     /// Report a synthetic outer-edge hint (normally sent by KWin).
+    #[command(hide = true)]
     Edge {
+        /// Edge side to report.
         #[arg(value_enum)]
         side: SideArg,
         /// Position along the edge, 0..=1000.
@@ -138,15 +192,18 @@ pub(crate) enum CommandLine {
         along: u16,
     },
     /// Replace the N-machine layout graph.
+    #[command(hide = true)]
     Layout {
+        /// Layout revision number.
         #[arg(long, default_value_t = 1)]
         revision: u64,
         /// Edge as FROM:SIDE:PEER_HEX:TO, repeatable.
         #[arg(long = "edge", value_name = "FROM:SIDE:PEER:TO")]
         edge: Vec<String>,
     },
-    /// Discover Limina peers on the local LAN.
+    /// Find Limina devices on the local network.
     Discover {
+        /// Discovery timeout in seconds.
         #[arg(long, default_value_t = 2)]
         timeout: u64,
         /// Include an interface pattern in addition to the defaults (repeatable).
@@ -163,16 +220,19 @@ pub(crate) enum CommandLine {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub(crate) enum ToggleAction {
+    /// Turn the setting on.
     On,
+    /// Turn the setting off.
     Off,
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum FocusCommand {
-    /// Claim focus locally.
+    /// Take input on this device.
     Claim,
-    /// Print focus/generation state.
+    /// Print input-control state.
     Status {
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
@@ -180,8 +240,9 @@ pub(crate) enum FocusCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum LeaseCommand {
-    /// Print the target input lease.
+    /// Print the current input connection.
     Status {
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
@@ -189,14 +250,17 @@ pub(crate) enum LeaseCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum NameCommand {
-    /// Print the local device name.
+    /// Print this device's name.
     Show {
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Set and persist the local device name.
+    /// Set and persist this device's name.
     Set {
+        /// New device name.
         name: String,
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
@@ -204,17 +268,21 @@ pub(crate) enum NameCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConflictCommand {
-    /// Print conflict policy.
+    /// Print input conflict policy.
     Get {
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Update conflict policy; omitted fields are unchanged.
+    /// Update input conflict policy; omitted fields are unchanged.
     Set {
+        /// Conflict mode: `exclusive` or `blend`.
         #[arg(long, value_name = "exclusive|blend", value_parser = ["exclusive", "blend"])]
         mode: Option<String>,
+        /// Cooldown in milliseconds (0–10000).
         #[arg(long)]
         cooldown_ms: Option<u64>,
+        /// Let local pointer input take control in exclusive mode.
         #[arg(
             long,
             value_name = "BOOL",
@@ -222,6 +290,7 @@ pub(crate) enum ConflictCommand {
             default_missing_value = "true"
         )]
         pointer_preempts: Option<bool>,
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
@@ -229,14 +298,18 @@ pub(crate) enum ConflictCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum EmergencyCommand {
-    /// Print emergency-focus configuration.
+    /// Print emergency shortcut configuration.
     Get {
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
+    /// Update emergency shortcut configuration; omitted fields are unchanged.
     Set {
+        /// Emergency shortcut chord (for example `Ctrl+Alt+Shift+F12`).
         #[arg(long)]
         shortcut: Option<String>,
+        /// Allow a single key or modifier as the emergency shortcut.
         #[arg(
             long,
             value_name = "BOOL",
@@ -244,18 +317,23 @@ pub(crate) enum EmergencyCommand {
             default_missing_value = "true"
         )]
         single_key: Option<bool>,
+        /// Hold duration in milliseconds (0 or 250–5000).
         #[arg(long)]
         hold_ms: Option<u64>,
+        /// Multi-tap window in milliseconds (0 or 100–1000).
         #[arg(long)]
         double_tap_ms: Option<u64>,
+        /// Trigger mode: `press`, `hold`, or `multi_tap`.
         #[arg(
             long,
             value_name = "press|hold|multi_tap",
             value_parser = ["press", "hold", "multi_tap", "multi-tap"]
         )]
         trigger_mode: Option<String>,
+        /// Number of taps for multi-tap mode (2–5).
         #[arg(long)]
         tap_count: Option<u32>,
+        /// Allow the shortcut while this device is inactive or locked.
         #[arg(
             long,
             value_name = "BOOL",
@@ -263,6 +341,7 @@ pub(crate) enum EmergencyCommand {
             default_missing_value = "true"
         )]
         allow_inactive: Option<bool>,
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
@@ -270,12 +349,15 @@ pub(crate) enum EmergencyCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum WatchdogCommand {
-    /// Print watchdog configuration.
+    /// Print automatic focus recovery configuration.
     Get {
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
+    /// Update automatic focus recovery; omitted fields are unchanged.
     Set {
+        /// Enable automatic focus recovery.
         #[arg(
             long,
             value_name = "BOOL",
@@ -283,10 +365,13 @@ pub(crate) enum WatchdogCommand {
             default_missing_value = "true"
         )]
         enabled: Option<bool>,
+        /// Recovery timeout in milliseconds (500–60000).
         #[arg(long)]
         timeout_ms: Option<u64>,
+        /// Failure threshold before recovery (1–100).
         #[arg(long)]
         threshold: Option<u32>,
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
@@ -294,27 +379,38 @@ pub(crate) enum WatchdogCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum NetworkCommand {
-    /// List stored networks, including closed tombstones.
+    /// List stored networks, including closed networks.
     List,
     /// Create a network. It becomes active only when none is active.
     Create {
-        /// Display name. The daemon generates one when omitted.
+        /// Display name. Limina generates one when omitted.
         #[arg(long)]
         name: Option<String>,
     },
     /// Make a stored network active.
-    Activate { id: String },
+    Activate {
+        /// Stored network ID.
+        id: String,
+    },
     /// Leave a network and delete its local memberships.
-    Leave { id: String },
-    /// Dissolve a network for every member.
-    Close { id: String },
-    /// Temporarily leave the active network (same semantics as `away`).
+    Leave {
+        /// Stored network ID.
+        id: String,
+    },
+    /// Dissolve a network for every device.
+    Close {
+        /// Stored network ID.
+        id: String,
+    },
+    /// Temporarily pause the active network without leaving it.
     Pause {
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Return from network pause (same semantics as `resume-network`).
+    /// Resume the paused active network.
     Resume {
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
@@ -322,54 +418,63 @@ pub(crate) enum NetworkCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum PairCommand {
-    /// Generate a one-time code and wait for one controller.
+    /// Generate a one-time code and wait for another device.
     Start {
-        /// Pairing listener address. Defaults to the daemon's configured listener.
+        /// Pairing listener address. Defaults to Limina's configured listener.
         #[arg(long)]
         listen: Option<String>,
         /// Wait for pairing success, failure, or timeout.
         #[arg(long)]
         wait: bool,
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Connect to a peer's pairing listener.
+    /// Connect to another device's pairing listener.
     Connect {
         /// Pairing address (loopback or LAN).
         #[arg(long)]
         connect: String,
-        /// The 8-digit code shown by the other node.
+        /// The 8-digit code shown by the other device.
         #[arg(long, conflicts_with = "code_stdin")]
         code: Option<String>,
         /// Read the pairing code from stdin without echoing it.
         #[arg(long)]
         code_stdin: bool,
-        /// Name to store for this peer.
+        /// Name to store for the added device.
         #[arg(long)]
         name: Option<String>,
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Alias for connect.
+    /// Connect to another device with a pairing code (alias for connect).
     Join {
+        /// Pairing address (loopback or LAN).
         #[arg(long)]
         connect: String,
+        /// The 8-digit code shown by the other device.
         #[arg(long, conflicts_with = "code_stdin")]
         code: Option<String>,
+        /// Read the pairing code from stdin without echoing it.
         #[arg(long)]
         code_stdin: bool,
+        /// Name to store for the added device.
         #[arg(long)]
         name: Option<String>,
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
     /// Cancel a pending pairing or connecting operation.
     Cancel {
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
     /// Print current pairing state.
     Status {
+        /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
@@ -377,35 +482,43 @@ pub(crate) enum PairCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum BlockCommand {
-    /// Block a single key or chord on this receiving machine.
-    Add { shortcut: String },
+    /// Block a key or chord from other devices on this device.
+    Add {
+        /// Key or chord to block (for example `Super+L`).
+        shortcut: String,
+    },
     /// Remove a blocked key or chord.
-    Remove { shortcut: String },
+    Remove {
+        /// Key or chord to stop blocking.
+        shortcut: String,
+    },
     /// Print blocked shortcuts.
     List,
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum TopologyCommand {
-    /// Print the active network and its topology nodes/edges.
+    /// Print the active network layout and its devices.
     Show,
-    /// Link a peer on one side of the local node.
+    /// Link a device on one side of this device.
     Link {
-        /// Peer name, full id, or unique id prefix.
+        /// Device name, full ID, or unique ID prefix.
         name_or_id: String,
+        /// Side of this device to link.
         #[arg(long, value_enum)]
         side: SideArg,
-        /// Local output id whose layout edge is updated (defaults to 0 when any hint is given).
+        /// Local output ID whose layout edge is updated (defaults to 0 when any hint is given).
         #[arg(long)]
         from_output: Option<u16>,
-        /// Remote output id on the linked peer (defaults to 0 when any hint is given).
+        /// Output ID on the linked device (defaults to 0 when any hint is given).
         #[arg(long)]
         to_output: Option<u16>,
     },
-    /// Remove the reciprocal link between the local node and a peer.
+    /// Remove the reciprocal link between this device and another device.
     Unlink {
-        /// Peer name, full id, or unique id prefix.
+        /// Device name, full ID, or unique ID prefix.
         name_or_id: String,
+        /// Side of this device to unlink.
         #[arg(long, value_enum)]
         side: SideArg,
     },
@@ -413,9 +526,13 @@ pub(crate) enum TopologyCommand {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum SideArg {
+    /// Left side.
     Left,
+    /// Right side.
     Right,
+    /// Top side.
     Top,
+    /// Bottom side.
     Bottom,
 }
 
@@ -445,6 +562,7 @@ impl SideArg {
 mod tests {
     use super::*;
     use crate::test_support::parse_cli;
+    use clap::CommandFactory;
 
     #[test]
     fn parses_status_and_peers_commands() {
@@ -818,5 +936,115 @@ mod tests {
                 .command,
             CommandLine::Resume
         ));
+    }
+
+    #[test]
+    fn rendered_help_groups_commands_and_hides_legacy_entries() {
+        let mut command = Cli::command();
+        let help = command.render_help().to_string();
+        for heading in [
+            "CORE SETUP & USE",
+            "DAILY CONTROL",
+            "LOCAL SETTINGS",
+            "DIAGNOSTICS & ADMIN",
+            "EXAMPLES",
+        ] {
+            assert!(help.contains(heading), "help missing heading {heading}");
+        }
+        assert!(help.contains("limina pair join --connect"));
+        assert!(help.contains("limina capture off"));
+        for hidden in [
+            "edge",
+            "layout",
+            "away",
+            "resume-network",
+            "lease",
+            "suspend",
+            "resume",
+        ] {
+            assert!(
+                !help.lines().any(|line| {
+                    let trimmed = line.trim_start();
+                    trimmed == hidden
+                        || trimmed
+                            .strip_prefix(hidden)
+                            .is_some_and(|rest| rest.starts_with(' '))
+                }),
+                "rendered help exposes hidden command {hidden}:\n{help}"
+            );
+        }
+        let pair = command
+            .find_subcommand_mut("pair")
+            .expect("pair subcommand");
+        let pair_help = pair.render_help().to_string();
+        assert!(!pair_help.contains("--connect"));
+        assert!(!pair_help.contains("--code"));
+        assert!(!pair_help.contains("--name"));
+
+        assert!(Cli::try_parse_from(["limina", "edge", "left"]).is_ok());
+        assert!(Cli::try_parse_from(["limina", "layout"]).is_ok());
+        assert!(Cli::try_parse_from(["limina", "away"]).is_ok());
+        assert!(Cli::try_parse_from(["limina", "resume-network"]).is_ok());
+        assert!(Cli::try_parse_from(["limina", "lease", "status"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "limina",
+                "pair",
+                "--connect",
+                "127.0.0.1:7382",
+                "--code",
+                "12345678"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn every_visible_subcommand_and_argument_has_help() {
+        fn assert_help(command: &mut clap::Command, path: &str) {
+            let name = command.get_name().to_owned();
+            let path = if path.is_empty() {
+                name.clone()
+            } else {
+                format!("{path} {name}")
+            };
+            let about = command
+                .get_about()
+                .or_else(|| command.get_long_about())
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            assert!(!about.trim().is_empty(), "missing about for `{path}`");
+            for arg in command.get_arguments() {
+                if arg.is_hide_set() {
+                    continue;
+                }
+                let id = arg.get_id().to_string();
+                if id == "help" || id == "version" {
+                    continue;
+                }
+                let help = arg
+                    .get_help()
+                    .or_else(|| arg.get_long_help())
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                assert!(
+                    !help.trim().is_empty(),
+                    "missing help for `{path}` arg `{id}`"
+                );
+            }
+            let subcommands: Vec<String> = command
+                .get_subcommands()
+                .filter(|subcommand| !subcommand.is_hide_set() && subcommand.get_name() != "help")
+                .map(|subcommand| subcommand.get_name().to_owned())
+                .collect();
+            for subcommand in subcommands {
+                if let Some(child) = command.find_subcommand_mut(&subcommand) {
+                    assert_help(child, &path);
+                }
+            }
+        }
+
+        let mut command = Cli::command();
+        assert_help(&mut command, "");
     }
 }
