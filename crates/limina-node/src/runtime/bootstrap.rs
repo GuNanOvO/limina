@@ -97,6 +97,34 @@ pub(super) async fn run_inner(
     } else {
         NetworkPresence::Left
     };
+    let listen: std::net::SocketAddr = args.listen.parse()?;
+    let discovery_announcement: Option<Arc<Mutex<limina_discovery::Announcement>>> = if args
+        .discovery
+    {
+        let pair_port = args
+            .pair_listen
+            .parse::<std::net::SocketAddr>()
+            .map(|address| address.port())
+            .unwrap_or(7382);
+        let (network_id, network_name) = {
+            let state = network_state.lock().expect("network state mutex");
+            let network_id = state.active().map(ToOwned::to_owned);
+            let network_name = network_id.as_ref().and_then(|id| {
+                state
+                    .store()
+                    .get(id)
+                    .map(|record| limina_node::naming::network_display_name(Some(&record.name)))
+            });
+            (network_id, network_name)
+        };
+        Some(Arc::new(Mutex::new(
+            limina_discovery::Announcement::node(identity.peer_id(), name.clone(), listen.port())
+                .with_pair_port(pair_port)
+                .with_network(network_id, network_name),
+        )))
+    } else {
+        None
+    };
     let status = Arc::new(Mutex::new(Status {
         role: "node".to_owned(),
         local_peer_id: hex(&local.0),
@@ -187,6 +215,7 @@ pub(super) async fn run_inner(
         operation: Arc::new(tokio::sync::Mutex::new(())),
         networks: network_state.clone(),
         local_name: Arc::new(Mutex::new(name.clone())),
+        discovery_announcement: discovery_announcement.clone(),
         connect_cancel: Arc::new(Mutex::new(None)),
         cooldown_until: Arc::new(Mutex::new(None)),
         code_ttl: crate::pairing::PAIRING_CODE_TTL,
@@ -225,24 +254,14 @@ pub(super) async fn run_inner(
     #[cfg(windows)]
     tokio::spawn(windows_session_monitor(events_tx.clone(), uid));
 
-    let listen: std::net::SocketAddr = args.listen.parse()?;
     if args.discovery {
-        let pair_port = args
-            .pair_listen
-            .parse::<std::net::SocketAddr>()
-            .map(|address| address.port())
-            .unwrap_or(7382);
-        let announcement = limina_discovery::Announcement::new(
-            identity.peer_id(),
-            Role::Controlled,
-            name.clone(),
-            listen.port(),
-        )
-        .with_pair_port(pair_port);
+        let shared = discovery_announcement
+            .clone()
+            .expect("discovery announcement prepared");
         match limina_discovery::bind(limina_discovery::DISCOVERY_PORT).await {
             Ok(socket) => {
                 tokio::spawn(async move {
-                    if let Err(err) = limina_discovery::serve(socket, announcement).await {
+                    if let Err(err) = limina_discovery::serve_dynamic(socket, shared).await {
                         tracing::warn!(target: "limina_node::runtime", %err, "discovery responder stopped");
                     }
                 });
@@ -336,6 +355,7 @@ pub(super) async fn run_inner(
         identity,
         pairing: pairing.clone(),
         peer_outputs,
+        discovery_announcement,
         mesh,
         helper,
         events_rx,

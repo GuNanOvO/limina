@@ -35,6 +35,7 @@ impl Runtime {
                     self.mesh.set_network(id.clone());
                     self.mesh.reconnect();
                 }
+                self.refresh_discovery_announcement();
                 refresh_network_status(
                     &self.shared_status,
                     &self.network_state,
@@ -123,6 +124,7 @@ impl Runtime {
             if self.away_network.as_deref() == Some(network.as_str()) {
                 self.away_network = None;
             }
+            self.refresh_discovery_announcement();
             refresh_network_status(
                 &self.shared_status,
                 &self.network_state,
@@ -131,6 +133,7 @@ impl Runtime {
             );
             return;
         }
+        self.clear_discovery_announcement_network();
         self.release_all_leases(RejectReason::Unreachable).await;
         self.clear_rejection();
         self.network_presence = NetworkPresence::Closed;
@@ -166,6 +169,7 @@ impl Runtime {
         self.last_input.clear();
         self.mesh.set_network("__inactive__");
         self.mesh.reconnect();
+        self.refresh_discovery_announcement();
         refresh_network_status(
             &self.shared_status,
             &self.network_state,
@@ -275,6 +279,7 @@ impl Runtime {
             if self.away_network.as_deref() == Some(network.as_str()) {
                 self.away_network = None;
             }
+            self.refresh_discovery_announcement();
             refresh_network_status(
                 &self.shared_status,
                 &self.network_state,
@@ -284,6 +289,7 @@ impl Runtime {
             let _ = reply.send(Reply::ok(format!("left network {network}"), None));
             return;
         }
+        self.clear_discovery_announcement_network();
         self.release_all_leases(RejectReason::Unreachable).await;
         let epoch = self
             .network_state
@@ -336,6 +342,7 @@ impl Runtime {
         self.last_input.clear();
         self.mesh.set_network("__inactive__");
         self.mesh.reconnect();
+        self.refresh_discovery_announcement();
         refresh_network_status(
             &self.shared_status,
             &self.network_state,
@@ -502,6 +509,7 @@ impl Runtime {
             state.activate(id).map_err(|err| err.to_string())?;
             let _ = state.set_local_presence(NodePresence::Active);
         }
+        self.refresh_discovery_announcement();
 
         self.release_all_leases(RejectReason::Unreachable).await;
         if let Some(previous) = previous.filter(|previous| previous != id) {
@@ -722,6 +730,7 @@ impl Runtime {
         self.pairing.set_local_name(&name);
         self.mesh.set_name(&name);
         self.mesh.reconnect();
+        self.refresh_discovery_announcement();
         self.refresh_runtime_status();
         let _ = reply.send(Reply::ok(
             limina_node::naming::device_name_update_message(&name),
@@ -779,6 +788,7 @@ impl Runtime {
             if self.away_network.as_deref() == Some(network.as_str()) {
                 self.away_network = None;
             }
+            self.refresh_discovery_announcement();
             refresh_network_status(
                 &self.shared_status,
                 &self.network_state,
@@ -788,6 +798,7 @@ impl Runtime {
             let _ = reply.send(Reply::ok(format!("network {network} closed"), None));
             return;
         }
+        self.clear_discovery_announcement_network();
         self.release_all_leases(RejectReason::Unreachable).await;
         let epoch = self
             .network_state
@@ -841,6 +852,7 @@ impl Runtime {
         self.last_input.clear();
         self.mesh.set_network("__inactive__");
         self.mesh.reconnect();
+        self.refresh_discovery_announcement();
         refresh_network_status(
             &self.shared_status,
             &self.network_state,
@@ -1680,6 +1692,7 @@ impl Runtime {
                 self.mesh.reconnect();
             }
         }
+        self.refresh_discovery_announcement();
         refresh_network_status(
             &self.shared_status,
             &self.network_state,
@@ -1782,6 +1795,7 @@ impl Runtime {
             &self.shared_status,
             self.local,
         );
+        self.refresh_discovery_announcement();
         refresh_network_status(
             &self.shared_status,
             &self.network_state,

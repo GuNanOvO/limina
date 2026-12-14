@@ -25,7 +25,6 @@ use limina_node::input_state::{
 };
 use limina_node::network::NetworkState;
 use limina_node::session::{LogindState, SessionGate, remote_lock_input_allowed};
-use limina_proto::Role;
 use limina_proto::{
     ClipboardDedupe, ClipboardMessage, InputBatch, InputEvent, NodePresence, OutputAnnounce,
     PeerId, Side, TopologyAnnounce, clipboard_offer_is_sensitive,
@@ -671,6 +670,7 @@ struct Runtime {
     identity: Arc<Identity>,
     pairing: Arc<PairingService>,
     peer_outputs: HashMap<PeerId, (u64, Vec<OutputAnnounce>)>,
+    discovery_announcement: Option<Arc<Mutex<limina_discovery::Announcement>>>,
     mesh: MeshHandle,
     helper: Option<HelperHandle>,
     events_rx: mpsc::Receiver<Event>,
@@ -792,6 +792,38 @@ enum Wake {
 }
 
 impl Runtime {
+    fn refresh_discovery_announcement(&self) {
+        let Some(shared) = self.discovery_announcement.as_ref() else {
+            return;
+        };
+        let (network_id, network_name) = {
+            let state = self.network_state.lock().expect("network state mutex");
+            let network_id = state.active().map(ToOwned::to_owned);
+            let network_name = network_id.as_ref().and_then(|id| {
+                state
+                    .store()
+                    .get(id)
+                    .map(|record| limina_node::naming::network_display_name(Some(&record.name)))
+            });
+            (network_id, network_name)
+        };
+        if let Ok(mut announcement) = shared.lock() {
+            announcement.name = self.name.clone();
+            announcement.network_id = network_id;
+            announcement.network_name = network_name;
+        }
+    }
+
+    fn clear_discovery_announcement_network(&self) {
+        let Some(shared) = self.discovery_announcement.as_ref() else {
+            return;
+        };
+        if let Ok(mut announcement) = shared.lock() {
+            announcement.network_id = None;
+            announcement.network_name = None;
+        }
+    }
+
     /// Keep `focus`/`generation` as a pure projection of the outbound lease.
     /// The inbound lease never changes local ownership.
     fn sync_focus_projection(&mut self) {
@@ -1246,6 +1278,7 @@ impl Runtime {
                             .lock()
                             .expect("network state mutex")
                             .set_local_presence(NodePresence::Active);
+                        self.refresh_discovery_announcement();
                         self.refresh_runtime_status();
                     }
                     if self.mesh.network() != id {
@@ -1776,6 +1809,7 @@ mod runtime_event_tests {
             operation: Arc::new(tokio::sync::Mutex::new(())),
             networks: network_state.clone(),
             local_name: Arc::new(Mutex::new("test-node".to_owned())),
+            discovery_announcement: None,
             connect_cancel: Arc::new(Mutex::new(None)),
             cooldown_until: Arc::new(Mutex::new(None)),
             code_ttl: crate::pairing::PAIRING_CODE_TTL,
@@ -1802,6 +1836,7 @@ mod runtime_event_tests {
             identity,
             pairing,
             peer_outputs: HashMap::new(),
+            discovery_announcement: None,
             mesh,
             helper,
             events_rx,
@@ -2746,6 +2781,85 @@ mod runtime_event_tests {
             .insert_if_absent(record.clone())
             .expect("store peer");
         record
+    }
+
+    #[tokio::test]
+    async fn discovery_announcement_tracks_active_network_and_device_name() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let shared = Arc::new(Mutex::new(limina_discovery::Announcement::node(
+            runtime.local,
+            "test-node",
+            7381,
+        )));
+        runtime.discovery_announcement = Some(shared.clone());
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_network_create(Some("home".to_owned()), reply_tx)
+            .await;
+        assert!(reply_rx.await.expect("create reply").ok);
+        let home = runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .active()
+            .expect("active home")
+            .to_owned();
+        {
+            let announcement = shared.lock().expect("announcement mutex");
+            assert_eq!(announcement.network_id.as_deref(), Some(home.as_str()));
+            assert_eq!(announcement.network_name.as_deref(), Some("home"));
+        }
+
+        let office = join_network(runtime, "office");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime.on_network_activate(office.clone(), reply_tx).await;
+        assert!(reply_rx.await.expect("activate reply").ok);
+        {
+            let announcement = shared.lock().expect("announcement mutex");
+            assert_eq!(announcement.network_id.as_deref(), Some(office.as_str()));
+            assert_eq!(announcement.network_name.as_deref(), Some("office"));
+        }
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_set_device_name("renamed".to_owned(), reply_tx)
+            .await;
+        assert!(reply_rx.await.expect("rename reply").ok);
+        {
+            let announcement = shared.lock().expect("announcement mutex");
+            assert_eq!(announcement.name, "renamed");
+            assert_eq!(announcement.network_id.as_deref(), Some(office.as_str()));
+        }
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime.on_network_leave(office.clone(), reply_tx).await;
+        assert!(reply_rx.await.expect("leave reply").ok);
+        {
+            let announcement = shared.lock().expect("announcement mutex");
+            assert_eq!(announcement.network_id, None);
+            assert_eq!(announcement.network_name, None);
+        }
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_network_create(Some("temporary".to_owned()), reply_tx)
+            .await;
+        assert!(reply_rx.await.expect("create temporary reply").ok);
+        let temporary = runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .active()
+            .expect("active temporary")
+            .to_owned();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime.on_network_close(temporary, reply_tx).await;
+        assert!(reply_rx.await.expect("close reply").ok);
+        let announcement = shared.lock().expect("announcement mutex");
+        assert_eq!(announcement.network_id, None);
+        assert_eq!(announcement.network_name, None);
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 #[cfg(not(target_os = "windows"))]
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use limina_proto::{PeerId, Role};
@@ -72,6 +73,12 @@ pub struct Announcement {
     pub port: u16,
     #[serde(default = "default_pair_port")]
     pub pair_port: u16,
+    /// Active network id, when this node currently belongs to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<String>,
+    /// Human-readable active network name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_name: Option<String>,
 }
 
 fn default_pair_port() -> u16 {
@@ -87,7 +94,26 @@ impl Announcement {
             name: name.into(),
             port,
             pair_port: default_pair_port(),
+            network_id: None,
+            network_name: None,
         }
+    }
+
+    /// Build a daemon announcement. The legacy `role` wire field is retained
+    /// for old peers, but node semantics and display use identity and network
+    /// metadata rather than a controlled/controlling role.
+    pub fn node(peer_id: PeerId, name: impl Into<String>, port: u16) -> Self {
+        Self::new(peer_id, Role::Controlled, name, port)
+    }
+
+    pub fn with_network(
+        mut self,
+        network_id: Option<impl Into<String>>,
+        network_name: Option<impl Into<String>>,
+    ) -> Self {
+        self.network_id = network_id.map(Into::into);
+        self.network_name = network_name.map(Into::into);
+        self
     }
 
     pub fn with_pair_port(mut self, pair_port: u16) -> Self {
@@ -96,7 +122,19 @@ impl Announcement {
     }
 
     fn valid(&self) -> bool {
-        self.protocol == 1 && !self.name.is_empty() && self.name.len() <= 128 && self.port != 0
+        fn valid_optional(value: Option<&str>, max_len: usize) -> bool {
+            value.is_none_or(|text| {
+                !text.trim().is_empty()
+                    && text.len() <= max_len
+                    && !text.chars().any(char::is_control)
+            })
+        }
+        self.protocol == 1
+            && !self.name.is_empty()
+            && self.name.len() <= 128
+            && self.port != 0
+            && valid_optional(self.network_id.as_deref(), 64)
+            && valid_optional(self.network_name.as_deref(), 128)
     }
 }
 
@@ -374,8 +412,18 @@ fn is_transient_recv_error(error: &std::io::Error) -> bool {
     )
 }
 
-/// Reply to discovery queries until the socket is closed.
+/// Reply to discovery queries with a fixed announcement until the socket is
+/// closed.
 pub async fn serve(socket: UdpSocket, announcement: Announcement) -> std::io::Result<()> {
+    serve_dynamic(socket, Arc::new(Mutex::new(announcement))).await
+}
+
+/// Reply to discovery queries using the latest announcement snapshot. The
+/// node updates the shared announcement on network and device-name changes.
+pub async fn serve_dynamic(
+    socket: UdpSocket,
+    announcement: Arc<Mutex<Announcement>>,
+) -> std::io::Result<()> {
     let mut buffer = [0u8; 256];
     loop {
         let (len, source) = match socket.recv_from(&mut buffer).await {
@@ -386,8 +434,14 @@ pub async fn serve(socket: UdpSocket, announcement: Announcement) -> std::io::Re
         if &buffer[..len] != QUERY {
             continue;
         }
-        if let Ok(payload) = serde_json::to_vec(&announcement) {
-            let _ = socket.send_to(&payload, source).await;
+        let current = announcement
+            .lock()
+            .ok()
+            .and_then(|announcement| announcement.valid().then(|| announcement.clone()));
+        if let Some(current) = current {
+            if let Ok(payload) = serde_json::to_vec(&current) {
+                let _ = socket.send_to(&payload, source).await;
+            }
         }
     }
 }
@@ -934,6 +988,87 @@ mod tests {
         ] {
             assert!(!is_transient_recv_error(&std::io::Error::from(kind)));
         }
+    }
+
+    #[test]
+    fn legacy_announcements_without_network_metadata_still_parse() {
+        let announcement = Announcement::new(PeerId([7; 16]), Role::Controlled, "old", 7381);
+        let mut value = serde_json::to_value(&announcement).expect("json");
+        value.as_object_mut().expect("object").remove("network_id");
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("network_name");
+        let parsed: Announcement = serde_json::from_value(value).expect("legacy json");
+        assert_eq!(parsed, announcement);
+        assert_eq!(parsed.network_id, None);
+        assert_eq!(parsed.network_name, None);
+        assert_eq!(parsed.protocol, 1);
+    }
+
+    #[test]
+    fn network_metadata_round_trips_and_validates() {
+        let announcement = Announcement::node(PeerId([8; 16]), "node", 7381)
+            .with_pair_port(7382)
+            .with_network(Some("network-id"), Some("Home Network"));
+        let json = serde_json::to_string(&announcement).expect("serialize");
+        let parsed: Announcement = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed, announcement);
+        assert_eq!(parsed.role, Role::Controlled);
+        assert_eq!(parsed.network_id.as_deref(), Some("network-id"));
+        assert_eq!(parsed.network_name.as_deref(), Some("Home Network"));
+        assert!(parsed.valid());
+
+        for (id, name) in [
+            (Some("".to_owned()), None),
+            (Some("   ".to_owned()), None),
+            (Some("x".repeat(65)), None),
+            (Some("bad\u{1b}id".to_owned()), None),
+            (None, Some("".to_owned())),
+            (None, Some("x".repeat(129))),
+            (None, Some("bad\u{1b}name".to_owned())),
+        ] {
+            let mut malformed = announcement.clone();
+            malformed.network_id = id;
+            malformed.network_name = name;
+            assert!(!malformed.valid());
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_responder_serves_updated_network_metadata() {
+        let socket = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind");
+        let address = socket.local_addr().expect("addr");
+        let shared = Arc::new(Mutex::new(
+            Announcement::node(PeerId([9; 16]), "node", 7381)
+                .with_network(Some("home-id"), Some("Home")),
+        ));
+        let task = tokio::spawn(serve_dynamic(socket, shared.clone()));
+        let first = discover(Duration::from_millis(750), Some(address))
+            .await
+            .expect("first discover");
+        assert_eq!(first[0].announcement.network_id.as_deref(), Some("home-id"));
+        assert_eq!(first[0].announcement.network_name.as_deref(), Some("Home"));
+
+        {
+            let mut announcement = shared.lock().expect("announcement");
+            announcement.name = "renamed".to_owned();
+            announcement.network_id = Some("office-id".to_owned());
+            announcement.network_name = Some("Office".to_owned());
+        }
+        let second = discover(Duration::from_millis(750), Some(address))
+            .await
+            .expect("second discover");
+        assert_eq!(second[0].announcement.name, "renamed");
+        assert_eq!(
+            second[0].announcement.network_id.as_deref(),
+            Some("office-id")
+        );
+        assert_eq!(
+            second[0].announcement.network_name.as_deref(),
+            Some("Office")
+        );
+        task.abort();
     }
 
     #[cfg(target_os = "windows")]

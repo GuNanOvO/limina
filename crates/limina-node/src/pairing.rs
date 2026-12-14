@@ -55,6 +55,7 @@ pub(crate) struct PairingService {
     pub(crate) operation: Arc<tokio::sync::Mutex<()>>,
     pub(crate) networks: Arc<Mutex<NetworkState>>,
     pub(crate) local_name: Arc<Mutex<String>>,
+    pub(crate) discovery_announcement: Option<Arc<Mutex<limina_discovery::Announcement>>>,
     pub(crate) connect_cancel: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     pub(crate) cooldown_until: Arc<Mutex<Option<Instant>>>,
     pub(crate) code_ttl: Duration,
@@ -77,6 +78,29 @@ fn pairing_success_text(local_name: &str, peer_name: &str, cert: &[u8]) -> Strin
 }
 
 impl PairingService {
+    fn refresh_discovery_announcement(&self) {
+        let Some(shared) = self.discovery_announcement.as_ref() else {
+            return;
+        };
+        let local_name = self.local_name.lock().expect("local name mutex").clone();
+        let (network_id, network_name) = {
+            let state = self.networks.lock().expect("network state mutex");
+            let network_id = state.active().map(ToOwned::to_owned);
+            let network_name = network_id.as_ref().and_then(|id| {
+                state
+                    .store()
+                    .get(id)
+                    .map(|record| network_display_name(Some(&record.name)))
+            });
+            (network_id, network_name)
+        };
+        if let Ok(mut announcement) = shared.lock() {
+            announcement.name = local_name;
+            announcement.network_id = network_id;
+            announcement.network_name = network_name;
+        }
+    }
+
     fn cooldown_remaining(&self) -> Option<u64> {
         let mut until = self.cooldown_until.lock().ok()?;
         let deadline = (*until)?;
@@ -203,6 +227,7 @@ impl PairingService {
                 .unwrap_or_else(|| NEW_NETWORK_NAME.to_owned());
             (id, name)
         };
+        self.refresh_discovery_announcement();
         let code = match PairingCode::generate() {
             Ok(code) => code,
             Err(err) => {
@@ -534,6 +559,7 @@ impl PairingService {
                                 .with_param("network", network_id.as_str());
                             }
                         }
+                        self.refresh_discovery_announcement();
                         refresh_network_status(
                             &self.status,
                             &self.networks,
@@ -734,6 +760,7 @@ mod lifecycle_tests {
             operation: Arc::new(tokio::sync::Mutex::new(())),
             networks,
             local_name: Arc::new(Mutex::new("Desk".to_owned())),
+            discovery_announcement: None,
             connect_cancel: Arc::new(Mutex::new(None)),
             cooldown_until: Arc::new(Mutex::new(None)),
             code_ttl: PAIRING_CODE_TTL,

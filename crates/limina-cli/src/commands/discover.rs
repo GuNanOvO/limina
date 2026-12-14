@@ -28,14 +28,24 @@ pub(crate) async fn discover_peers(
         return Ok(());
     }
     for peer in peers {
+        let network = match (
+            peer.announcement.network_name.as_deref(),
+            peer.announcement.network_id.as_deref(),
+        ) {
+            (Some(name), Some(id)) => format!("  network {name} ({id})"),
+            (Some(name), None) => format!("  network {name}"),
+            (None, Some(id)) => format!("  network {id}"),
+            (None, None) => String::new(),
+        };
         println!(
-            "{}  {}  {}:{}  pair {}:{}",
+            "{}  {}  {}:{}  pair {}:{}{}",
             hex(&peer.announcement.peer_id.0),
             peer.announcement.name,
             peer.address.ip(),
             peer.announcement.port,
             peer.address.ip(),
-            peer.announcement.pair_port
+            peer.announcement.pair_port,
+            network
         );
     }
     Ok(())
