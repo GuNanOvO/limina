@@ -4,6 +4,8 @@
 //! be unit tested on Linux CI. The Win32 backend in [`crate::windows`] only
 //! feeds raw callback fields into these functions.
 
+use std::sync::atomic::{AtomicI32, Ordering};
+
 use limina_proto::InputEvent as WireEvent;
 use limina_proto::keymap::{ScanCode, scan_to_evdev, vk_to_evdev};
 
@@ -155,6 +157,37 @@ pub fn wheel_events(delta: i32, horizontal: bool) -> [Option<WireEvent>; 2] {
             value: delta,
         }),
         axis_event(notches, notch_delta),
+    ]
+}
+
+/// Translate one Windows wheel delta while carrying partial notches across
+/// callbacks. A precision touchpad can report 30/60 units per event; without
+/// the remainder a target that only understands legacy notches never scrolls.
+pub fn wheel_events_accumulated(
+    delta: i32,
+    horizontal: bool,
+    remainder: &AtomicI32,
+) -> [Option<WireEvent>; 2] {
+    if delta == 0 {
+        return [None, None];
+    }
+    let total = remainder.fetch_add(delta, Ordering::Relaxed) + delta;
+    let notches = total / WHEEL_DELTA;
+    if notches != 0 {
+        remainder.fetch_sub(notches * WHEEL_DELTA, Ordering::Relaxed);
+    }
+    let (hi_res, legacy) = if horizontal {
+        (REL_HWHEEL_HI_RES, REL_HWHEEL)
+    } else {
+        (REL_WHEEL_HI_RES, REL_WHEEL)
+    };
+    [
+        Some(WireEvent {
+            kind: EV_REL,
+            code: hi_res,
+            value: delta,
+        }),
+        axis_event(legacy, notches),
     ]
 }
 
@@ -368,6 +401,28 @@ mod tests {
                 Some(rel(REL_HWHEEL_HI_RES, -120)),
                 Some(rel(REL_HWHEEL, -1))
             ]
+        );
+    }
+
+    #[test]
+    fn wheel_remainders_produce_legacy_notches_across_events() {
+        let remainder = AtomicI32::new(0);
+        assert_eq!(
+            wheel_events_accumulated(60, false, &remainder),
+            [Some(rel(REL_WHEEL_HI_RES, 60)), None]
+        );
+        assert_eq!(
+            wheel_events_accumulated(60, false, &remainder),
+            [Some(rel(REL_WHEEL_HI_RES, 60)), Some(rel(REL_WHEEL, 1))]
+        );
+        assert_eq!(remainder.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            wheel_events_accumulated(-60, true, &remainder),
+            [Some(rel(REL_HWHEEL_HI_RES, -60)), None]
+        );
+        assert_eq!(
+            wheel_events_accumulated(-60, true, &remainder),
+            [Some(rel(REL_HWHEEL_HI_RES, -60)), Some(rel(REL_HWHEEL, -1))]
         );
     }
 

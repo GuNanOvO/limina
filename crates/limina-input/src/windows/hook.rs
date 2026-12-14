@@ -11,7 +11,9 @@ use std::io;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering,
+};
 
 use crossbeam_queue::ArrayQueue;
 use limina_proto::InputEvent as WireEvent;
@@ -40,7 +42,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::capture::Capture;
 use super::inject::Injector;
 
-use crate::windows_convert::{key_event, mouse_button_event, raw_mouse_motion, wheel_events};
+use crate::windows_convert::{
+    key_event, mouse_button_event, raw_mouse_motion, wheel_events_accumulated,
+};
 use crate::{DeviceClass, DeviceInfo, InputBackend};
 
 const EVENT_QUEUE_CAPACITY: usize = 4096;
@@ -75,6 +79,8 @@ pub(super) struct Shared {
     pub(super) thread_id: AtomicU32,
     pub(super) hwnd: AtomicIsize,
     pub(super) display_changed: AtomicBool,
+    pub(super) wheel_v: AtomicI32,
+    pub(super) wheel_h: AtomicI32,
     /// Physical keys currently held. Windows reports auto-repeat as another
     /// key-down; the wire protocol uses `value = 2` for repeats so Linux
     /// targets repeat the key and the emergency gesture does not mistake a
@@ -92,6 +98,8 @@ impl Shared {
             thread_id: AtomicU32::new(0),
             hwnd: AtomicIsize::new(0),
             display_changed: AtomicBool::new(false),
+            wheel_v: AtomicI32::new(0),
+            wheel_h: AtomicI32::new(0),
             pressed: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -215,7 +223,13 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     if message != WM_MOUSEMOVE {
                         if matches!(message, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
                             let delta = ((info.mouseData >> 16) & 0xffff) as u16 as i16 as i32;
-                            for event in wheel_events(delta, message == WM_MOUSEHWHEEL)
+                            let horizontal = message == WM_MOUSEHWHEEL;
+                            let remainder = if horizontal {
+                                &shared.wheel_h
+                            } else {
+                                &shared.wheel_v
+                            };
+                            for event in wheel_events_accumulated(delta, horizontal, remainder)
                                 .into_iter()
                                 .flatten()
                             {
