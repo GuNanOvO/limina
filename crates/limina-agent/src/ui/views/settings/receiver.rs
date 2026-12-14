@@ -9,6 +9,138 @@ use crate::ui::theme::*;
 
 use super::shortcuts::{capture_panel, emergency_capture_panel};
 
+fn send_conflict_watchdog_patch(model: &Model, actions: &UnboundedSender<Action>) {
+    if let Ok(patch) = model.receiver.conflict_watchdog_patch() {
+        let _ = actions.send(Action::UpdateSettings(patch));
+    }
+}
+
+pub(super) fn conflict_and_watchdog_section(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    actions: &UnboundedSender<Action>,
+    online: bool,
+) {
+    egui::Frame::new()
+        .fill(CANVAS)
+        .stroke(egui::Stroke::new(1.5_f32, INK))
+        .corner_radius(0)
+        .inner_margin(egui::Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(label(t(Key::SettingsInputPolicy)));
+            ui.add_space(6.0);
+            ui.add_enabled_ui(online, |ui| {
+                ui.label(muted(t(Key::SettingsConflictHint), 10.0));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(muted(t(Key::SettingsConflictMode), 11.0));
+                    let mode_label = if model.receiver.conflict_mode == "blend" {
+                        t(Key::SettingsConflictBlend)
+                    } else {
+                        t(Key::SettingsConflictExclusive)
+                    };
+                    let mut selected = model.receiver.conflict_mode.clone();
+                    ui.scope(|ui| {
+                        AgentApp::style_combo(ui);
+                        egui::ComboBox::from_id_salt("conflict-mode")
+                            .selected_text(mode_label)
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                AgentApp::style_combo(ui);
+                                for (value, label) in [
+                                    ("exclusive", t(Key::SettingsConflictExclusive)),
+                                    ("blend", t(Key::SettingsConflictBlend)),
+                                ] {
+                                    ui.selectable_value(&mut selected, value.to_owned(), label);
+                                }
+                            });
+                    });
+                    if selected != model.receiver.conflict_mode {
+                        model.receiver.conflict_mode = selected;
+                        send_conflict_watchdog_patch(model, actions);
+                    }
+                });
+                let mut pointer_preempts = model.receiver.conflict_pointer_preempts;
+                if AgentApp::checkbox(
+                    ui,
+                    &mut pointer_preempts,
+                    t(Key::SettingsConflictPointerPreempts),
+                )
+                .changed()
+                {
+                    model.receiver.conflict_pointer_preempts = pointer_preempts;
+                    send_conflict_watchdog_patch(model, actions);
+                }
+                ui.label(muted(t(Key::SettingsConflictPointerPreemptsHint), 10.0));
+                ui.horizontal(|ui| {
+                    ui.label(muted(t(Key::SettingsConflictCooldown), 11.0));
+                    let mut cooldown = model.receiver.conflict_cooldown_ms;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut cooldown)
+                                .range(0..=10_000)
+                                .speed(50.0)
+                                .suffix(" ms"),
+                        )
+                        .changed()
+                    {
+                        model.receiver.conflict_cooldown_ms = cooldown;
+                        send_conflict_watchdog_patch(model, actions);
+                    }
+                });
+                ui.label(muted(t(Key::SettingsConflictCooldownHint), 10.0));
+                ui.add_space(8.0);
+                let mut watchdog_enabled = model.receiver.watchdog_enabled;
+                if AgentApp::checkbox(ui, &mut watchdog_enabled, t(Key::SettingsWatchdogToggle))
+                    .changed()
+                {
+                    model.receiver.watchdog_enabled = watchdog_enabled;
+                    send_conflict_watchdog_patch(model, actions);
+                }
+                ui.label(muted(t(Key::SettingsWatchdogHint), 10.0));
+                ui.horizontal(|ui| {
+                    ui.label(muted(t(Key::SettingsWatchdogTimeout), 11.0));
+                    let mut timeout = model.receiver.watchdog_timeout_ms;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut timeout)
+                                .range(500..=60_000)
+                                .speed(100.0)
+                                .suffix(" ms"),
+                        )
+                        .changed()
+                    {
+                        model.receiver.watchdog_timeout_ms = timeout;
+                        send_conflict_watchdog_patch(model, actions);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(muted(t(Key::SettingsWatchdogThreshold), 11.0));
+                    let mut threshold = model.receiver.watchdog_threshold;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut threshold)
+                                .range(1..=100)
+                                .speed(1.0),
+                        )
+                        .changed()
+                    {
+                        model.receiver.watchdog_threshold = threshold;
+                        send_conflict_watchdog_patch(model, actions);
+                    }
+                });
+                if let Some(error) = model.receiver.conflict_watchdog_settings_error() {
+                    ui.label(egui::RichText::new(error).size(10.0).color(ERROR));
+                }
+            });
+            if !online {
+                ui.add_space(6.0);
+                ui.label(muted(t(Key::SettingsReceiverOffline), 10.0));
+            }
+        });
+}
+
 pub(super) fn section(
     ui: &mut egui::Ui,
     model: &mut Model,

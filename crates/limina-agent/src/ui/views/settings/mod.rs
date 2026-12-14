@@ -34,6 +34,8 @@ impl AgentApp {
         capabilities::section(ui);
         ui.add_space(14.0);
         let online = model.link_error.is_none() && !model.status.role.is_empty();
+        receiver::conflict_and_watchdog_section(ui, model, actions, online);
+        ui.add_space(14.0);
         receiver::section(ui, model, actions, online);
         if model.status.capture != "on" {
             ui.add_space(10.0);

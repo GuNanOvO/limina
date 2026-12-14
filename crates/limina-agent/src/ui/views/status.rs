@@ -2,7 +2,9 @@ use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
-use crate::model::{Action, Model, emergency_summary_label, peer_short};
+use crate::model::{
+    Action, Model, emergency_summary_label, input_policy_summary_label, peer_short,
+};
 
 use super::super::AgentApp;
 use super::super::theme::*;
@@ -418,6 +420,12 @@ impl AgentApp {
                 t(Key::StatusCaptureEffective),
                 effective_label(model.status.capture_effective),
                 model.status.capture_effective,
+            );
+            Self::status_row(
+                ui,
+                t(Key::StatusInputPolicy),
+                &input_policy_summary_label(&model.status),
+                false,
             );
             let has_directional_lease =
                 model.status.outbound.is_some() || model.status.inbound.is_some();

@@ -181,6 +181,69 @@ pub fn emergency_summary_label(status: &Status) -> String {
     )
 }
 
+pub fn effective_conflict_mode(status: &Status) -> &'static str {
+    match status
+        .conflict_mode
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_")
+        .as_str()
+    {
+        "blend" | "blend_concurrent" => "blend",
+        _ => "exclusive",
+    }
+}
+
+pub fn conflict_mode_label(status: &Status) -> &'static str {
+    if effective_conflict_mode(status) == "blend" {
+        t(Key::StatusConflictBlend)
+    } else {
+        t(Key::StatusConflictExclusive)
+    }
+}
+
+fn watchdog_action_label(action: &str) -> String {
+    let key = match action {
+        "focus ping-pong" => Key::StatusWatchdogActionPingPong,
+        "focus owner disconnected" => Key::StatusWatchdogActionDisconnected,
+        "focus owner unreachable" => Key::StatusWatchdogActionUnreachable,
+        "input ack timeout" => Key::StatusWatchdogActionAckTimeout,
+        "input lease ack timeout" => Key::StatusWatchdogActionLeaseAckTimeout,
+        "input handoff timeout" => Key::StatusWatchdogActionHandoffTimeout,
+        "input lease expired" => Key::StatusWatchdogActionLeaseExpired,
+        _ => return action.to_owned(),
+    };
+    t(key).to_owned()
+}
+
+pub fn watchdog_summary_label(status: &Status) -> String {
+    let state = if status.watchdog_enabled {
+        t(Key::StatusWatchdogOn)
+    } else {
+        t(Key::StatusWatchdogOff)
+    };
+    let action = status.watchdog_last_action.trim();
+    if action.is_empty() {
+        state.to_owned()
+    } else {
+        format!(
+            "{state} · {}",
+            i18n::format(
+                Key::StatusWatchdogLast,
+                &[("action", &watchdog_action_label(action))]
+            )
+        )
+    }
+}
+
+pub fn input_policy_summary_label(status: &Status) -> String {
+    format!(
+        "{} · {}",
+        conflict_mode_label(status),
+        watchdog_summary_label(status)
+    )
+}
+
 pub fn shortcut_is_single_key(chord: &str) -> bool {
     parse_shortcut(chord.trim())
         .map(|shortcut| shortcut.keys.len() == 1)
@@ -206,6 +269,12 @@ pub struct ReceiverSettings {
     pub pointer_scale_milli: u16,
     pub focus_lock: bool,
     pub remote_unlock: bool,
+    pub conflict_mode: String,
+    pub conflict_cooldown_ms: u64,
+    pub conflict_pointer_preempts: bool,
+    pub watchdog_enabled: bool,
+    pub watchdog_timeout_ms: u64,
+    pub watchdog_threshold: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,6 +367,12 @@ impl Default for ReceiverSettings {
             pointer_scale_milli: 1000,
             focus_lock: false,
             remote_unlock: false,
+            conflict_mode: "exclusive".to_owned(),
+            conflict_cooldown_ms: 1500,
+            conflict_pointer_preempts: false,
+            watchdog_enabled: true,
+            watchdog_timeout_ms: 2000,
+            watchdog_threshold: 6,
         }
     }
 }
@@ -328,6 +403,20 @@ impl ReceiverSettings {
             pointer_scale_milli: status.pointer_scale_milli,
             focus_lock: status.focus_lock,
             remote_unlock: status.remote_unlock,
+            conflict_mode: effective_conflict_mode(status).to_owned(),
+            conflict_cooldown_ms: status.conflict_cooldown_ms,
+            conflict_pointer_preempts: status.conflict_pointer_preempts,
+            watchdog_enabled: status.watchdog_enabled,
+            watchdog_timeout_ms: if status.watchdog_timeout_ms == 0 {
+                2000
+            } else {
+                status.watchdog_timeout_ms
+            },
+            watchdog_threshold: if status.watchdog_threshold == 0 {
+                6
+            } else {
+                status.watchdog_threshold
+            },
         }
     }
 
@@ -378,6 +467,37 @@ impl ReceiverSettings {
             emergency_hold_ms: Some(self.emergency_hold_ms),
             emergency_double_tap_ms: Some(self.emergency_double_tap_ms),
             emergency_allow_inactive: Some(self.emergency_allow_inactive),
+            ..SettingsPatch::default()
+        })
+    }
+
+    pub fn conflict_watchdog_settings_error(&self) -> Option<String> {
+        if !matches!(self.conflict_mode.as_str(), "exclusive" | "blend") {
+            return Some(t(Key::SettingsConflictInvalidMode).to_owned());
+        }
+        if self.conflict_cooldown_ms > 10_000 {
+            return Some(t(Key::SettingsConflictCooldownRange).to_owned());
+        }
+        if !(500..=60_000).contains(&self.watchdog_timeout_ms) {
+            return Some(t(Key::SettingsWatchdogTimeoutRange).to_owned());
+        }
+        if !(1..=100).contains(&self.watchdog_threshold) {
+            return Some(t(Key::SettingsWatchdogThresholdRange).to_owned());
+        }
+        None
+    }
+
+    pub fn conflict_watchdog_patch(&self) -> Result<SettingsPatch, String> {
+        if let Some(error) = self.conflict_watchdog_settings_error() {
+            return Err(error);
+        }
+        Ok(SettingsPatch {
+            conflict_mode: Some(self.conflict_mode.clone()),
+            conflict_cooldown_ms: Some(self.conflict_cooldown_ms),
+            conflict_pointer_preempts: Some(self.conflict_pointer_preempts),
+            watchdog_enabled: Some(self.watchdog_enabled),
+            watchdog_timeout_ms: Some(self.watchdog_timeout_ms),
+            watchdog_threshold: Some(self.watchdog_threshold),
             ..SettingsPatch::default()
         })
     }
@@ -481,6 +601,43 @@ impl ReceiverSettings {
             self.emergency_hold_ms = fresh.emergency_hold_ms;
             self.emergency_double_tap_ms = fresh.emergency_double_tap_ms;
             self.emergency_allow_inactive = fresh.emergency_allow_inactive;
+        }
+        if patch
+            .conflict_mode
+            .as_deref()
+            .is_some_and(|value| self.conflict_mode == value)
+        {
+            self.conflict_mode = fresh.conflict_mode;
+        }
+        if patch
+            .conflict_cooldown_ms
+            .is_some_and(|value| self.conflict_cooldown_ms == value)
+        {
+            self.conflict_cooldown_ms = fresh.conflict_cooldown_ms;
+        }
+        if patch
+            .conflict_pointer_preempts
+            .is_some_and(|value| self.conflict_pointer_preempts == value)
+        {
+            self.conflict_pointer_preempts = fresh.conflict_pointer_preempts;
+        }
+        if patch
+            .watchdog_enabled
+            .is_some_and(|value| self.watchdog_enabled == value)
+        {
+            self.watchdog_enabled = fresh.watchdog_enabled;
+        }
+        if patch
+            .watchdog_timeout_ms
+            .is_some_and(|value| self.watchdog_timeout_ms == value)
+        {
+            self.watchdog_timeout_ms = fresh.watchdog_timeout_ms;
+        }
+        if patch
+            .watchdog_threshold
+            .is_some_and(|value| self.watchdog_threshold == value)
+        {
+            self.watchdog_threshold = fresh.watchdog_threshold;
         }
     }
 }
@@ -923,6 +1080,201 @@ mod tests {
             receiver.emergency_hold_ms, 1000,
             "matching submitted patch syncs daemon status"
         );
+    }
+
+    #[test]
+    fn conflict_and_watchdog_status_sync_and_patch_round_trip() {
+        set_lang(Lang::En);
+        let status = Status {
+            conflict_mode: "blend".to_owned(),
+            conflict_cooldown_ms: 2200,
+            conflict_pointer_preempts: true,
+            watchdog_enabled: true,
+            watchdog_timeout_ms: 3000,
+            watchdog_threshold: 3,
+            ..Status::default()
+        };
+        let receiver = ReceiverSettings::from_status(&status);
+        assert_eq!(receiver.conflict_mode, "blend");
+        assert_eq!(receiver.conflict_cooldown_ms, 2200);
+        assert!(receiver.conflict_pointer_preempts);
+        assert!(receiver.watchdog_enabled);
+        assert_eq!(receiver.watchdog_timeout_ms, 3000);
+        assert_eq!(receiver.watchdog_threshold, 3);
+
+        let patch = receiver
+            .conflict_watchdog_patch()
+            .expect("valid conflict/watchdog patch");
+        assert_eq!(patch.conflict_mode.as_deref(), Some("blend"));
+        assert_eq!(patch.conflict_cooldown_ms, Some(2200));
+        assert_eq!(patch.conflict_pointer_preempts, Some(true));
+        assert_eq!(patch.watchdog_enabled, Some(true));
+        assert_eq!(patch.watchdog_timeout_ms, Some(3000));
+        assert_eq!(patch.watchdog_threshold, Some(3));
+    }
+
+    #[test]
+    fn conflict_and_watchdog_validation_rejects_invalid_values() {
+        set_lang(Lang::En);
+        let mut receiver = ReceiverSettings {
+            conflict_mode: "invalid".to_owned(),
+            ..Default::default()
+        };
+        assert!(receiver.conflict_watchdog_settings_error().is_some());
+        receiver.conflict_mode = "exclusive".to_owned();
+        receiver.conflict_cooldown_ms = 10_001;
+        assert!(receiver.conflict_watchdog_settings_error().is_some());
+        receiver.conflict_cooldown_ms = 0;
+        receiver.watchdog_timeout_ms = 499;
+        assert!(receiver.conflict_watchdog_settings_error().is_some());
+        receiver.watchdog_timeout_ms = 60_001;
+        assert!(receiver.conflict_watchdog_settings_error().is_some());
+        receiver.watchdog_timeout_ms = 500;
+        receiver.watchdog_threshold = 0;
+        assert!(receiver.conflict_watchdog_settings_error().is_some());
+        receiver.watchdog_threshold = 101;
+        assert!(receiver.conflict_watchdog_settings_error().is_some());
+        receiver.watchdog_threshold = 1;
+        receiver.conflict_mode = "blend".to_owned();
+        receiver.conflict_cooldown_ms = 10_000;
+        receiver.watchdog_timeout_ms = 60_000;
+        assert!(receiver.conflict_watchdog_settings_error().is_none());
+        assert!(receiver.conflict_watchdog_patch().is_ok());
+    }
+
+    #[test]
+    fn conflict_and_watchdog_sync_preserves_unsent_edits() {
+        set_lang(Lang::En);
+        let status = Status {
+            conflict_mode: "exclusive".to_owned(),
+            conflict_cooldown_ms: 1500,
+            conflict_pointer_preempts: false,
+            watchdog_enabled: true,
+            watchdog_timeout_ms: 2000,
+            watchdog_threshold: 6,
+            ..Status::default()
+        };
+        let mut receiver = ReceiverSettings::from_status(&status);
+        let patch = receiver.conflict_watchdog_patch().expect("valid patch");
+        receiver.conflict_cooldown_ms = 8888;
+        receiver.watchdog_threshold = 9;
+        let mut refreshed = status.clone();
+        refreshed.watchdog_timeout_ms = 3000;
+        receiver.sync_after_patch(&refreshed, &patch);
+        assert_eq!(
+            receiver.conflict_cooldown_ms, 8888,
+            "unsent edit must survive refresh"
+        );
+        assert_eq!(
+            receiver.watchdog_threshold, 9,
+            "unsent edit must survive refresh"
+        );
+        assert_eq!(
+            receiver.watchdog_timeout_ms, 3000,
+            "submitted fields still sync from daemon status"
+        );
+        assert_eq!(receiver.conflict_mode, "exclusive");
+
+        let mut receiver = ReceiverSettings::from_status(&status);
+        let patch = receiver.conflict_watchdog_patch().expect("valid patch");
+        let mut updated = status.clone();
+        updated.conflict_mode = "blend".to_owned();
+        updated.watchdog_timeout_ms = 3000;
+        receiver.sync_after_patch(&updated, &patch);
+        assert_eq!(receiver.conflict_mode, "blend");
+        assert_eq!(receiver.watchdog_timeout_ms, 3000);
+    }
+
+    #[test]
+    fn status_summary_formats_conflict_mode_and_watchdog() {
+        set_lang(Lang::En);
+        let blend = Status {
+            conflict_mode: "blend".to_owned(),
+            watchdog_enabled: true,
+            watchdog_last_action: "focus ping-pong".to_owned(),
+            ..Status::default()
+        };
+        assert_eq!(conflict_mode_label(&blend), "Blend");
+        assert_eq!(
+            watchdog_summary_label(&blend),
+            "Watchdog on · last: focus ping-pong"
+        );
+        assert_eq!(
+            input_policy_summary_label(&blend),
+            "Blend · Watchdog on · last: focus ping-pong"
+        );
+        let off = Status {
+            conflict_mode: "exclusive".to_owned(),
+            watchdog_enabled: false,
+            ..Status::default()
+        };
+        assert_eq!(input_policy_summary_label(&off), "Exclusive · Watchdog off");
+        let default = Status::default();
+        assert_eq!(
+            input_policy_summary_label(&default),
+            "Exclusive · Watchdog off"
+        );
+        let enabled = Status {
+            watchdog_enabled: true,
+            ..Status::default()
+        };
+        assert_eq!(
+            input_policy_summary_label(&enabled),
+            "Exclusive · Watchdog on"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_preserves_unsent_conflict_and_watchdog_edits_in_settings() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let status = Status {
+            role: "local".to_owned(),
+            connected: true,
+            conflict_mode: "blend".to_owned(),
+            conflict_cooldown_ms: 2200,
+            conflict_pointer_preempts: true,
+            watchdog_enabled: true,
+            watchdog_timeout_ms: 3000,
+            watchdog_threshold: 3,
+            ..Status::default()
+        };
+        let line = serde_json::to_string(&Reply::ok("ok", Some(status)))
+            .expect("serialize status reply")
+            + "\n";
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept agent");
+            let mut request = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut request)
+                .await
+                .expect("read control request");
+            assert_eq!(request, "{\"cmd\":\"status\"}\n");
+            stream
+                .write_all(line.as_bytes())
+                .await
+                .expect("write status reply");
+        });
+        let mut model = Model {
+            view: View::Settings,
+            ..Default::default()
+        };
+        model.status.role = "local".to_owned();
+        model.receiver.conflict_mode = "exclusive".to_owned();
+        model.receiver.conflict_cooldown_ms = 7777;
+        model.receiver.watchdog_threshold = 9;
+        let model = Arc::new(Mutex::new(model));
+        refresh(&socket, &model).await;
+        server.await.expect("control server completes");
+        let model = model.lock().expect("model mutex");
+        assert_eq!(model.status.conflict_mode, "blend");
+        assert_eq!(model.receiver.conflict_mode, "exclusive");
+        assert_eq!(model.receiver.conflict_cooldown_ms, 7777);
+        assert_eq!(model.receiver.watchdog_threshold, 9);
+        assert_eq!(model.receiver.watchdog_timeout_ms, 2000);
     }
 
     #[test]
