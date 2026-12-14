@@ -730,6 +730,12 @@ struct Runtime {
     edge_token: u64,
     #[cfg(test)]
     released_outbounds: Vec<(PeerId, u64)>,
+    #[cfg(test)]
+    presence_events: Vec<(Option<PeerId>, String, u64, bool)>,
+    #[cfg(test)]
+    presence_broadcast_mesh: Vec<String>,
+    #[cfg(test)]
+    topology_sent: Vec<(PeerId, String, PeerId)>,
 }
 
 struct PendingEdge {
@@ -1171,6 +1177,18 @@ impl Runtime {
                     .active()
                     .map(ToOwned::to_owned);
                 if active.as_deref() == Some(id.as_str()) {
+                    if matches!(
+                        self.network_presence,
+                        NetworkPresence::Left | NetworkPresence::Closed
+                    ) {
+                        self.network_presence = NetworkPresence::Active;
+                        let _ = self
+                            .network_state
+                            .lock()
+                            .expect("network state mutex")
+                            .set_local_presence(NodePresence::Active);
+                        self.refresh_runtime_status();
+                    }
                     if self.mesh.network() != id {
                         self.mesh.set_network(id.clone());
                         self.mesh.reconnect();
@@ -1786,6 +1804,12 @@ mod runtime_event_tests {
             edge_token: 0,
             #[cfg(test)]
             released_outbounds: Vec::new(),
+            #[cfg(test)]
+            presence_events: Vec::new(),
+            #[cfg(test)]
+            presence_broadcast_mesh: Vec::new(),
+            #[cfg(test)]
+            topology_sent: Vec::new(),
         };
         TestNode { runtime, _dir: dir }
     }
@@ -2243,6 +2267,412 @@ mod runtime_event_tests {
         assert!(
             runtime.leases.inbound().is_some(),
             "manual release never clears an inbound lease"
+        );
+    }
+
+    fn create_active_network(runtime: &mut Runtime, name: &str) -> String {
+        runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .create_active(name)
+            .expect("active network")
+    }
+
+    fn join_network(runtime: &mut Runtime, name: &str) -> String {
+        let local = runtime.local;
+        let topology = limina_layout::Topology::empty(local, "test-node");
+        let mut state = runtime.network_state.lock().expect("network state mutex");
+        let id = format!("network-{name}");
+        state
+            .join(&id, name, topology.announcement())
+            .expect("join network");
+        id
+    }
+
+    #[tokio::test]
+    async fn joining_a_network_while_another_is_active_switches_and_parks_the_old_one() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let previous = create_active_network(runtime, "home");
+        runtime.mesh.set_network(previous.clone());
+        let next = join_network(runtime, "office");
+        let local = runtime.local;
+        let target = PeerId([0xba; 16]);
+        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.local_capture = true;
+        runtime.focus = target;
+        runtime
+            .leases
+            .begin_outbound(target, 3, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("outbound");
+        runtime
+            .leases
+            .activate_outbound(target, 3, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("active outbound");
+
+        runtime
+            .on_peer_paired(PeerId([0xbb; 16]), next.clone(), false)
+            .await;
+
+        assert_eq!(
+            runtime
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .active(),
+            Some(next.as_str())
+        );
+        assert_eq!(runtime.away_network.as_deref(), Some(previous.as_str()));
+        assert!(
+            runtime
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .store()
+                .get(&previous)
+                .is_some(),
+            "the old membership must survive"
+        );
+        assert_eq!(runtime.network_presence, NetworkPresence::Active);
+        assert_eq!(runtime.focus, local);
+        assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
+        assert!(runtime.leases.outbound().is_none());
+        assert_eq!(runtime.mesh.network(), next);
+        assert_eq!(
+            runtime.presence_events,
+            vec![(None, previous.clone(), 1, true)],
+            "the old network is told it is away before the mesh switch"
+        );
+        assert_eq!(
+            runtime.presence_broadcast_mesh,
+            vec![previous],
+            "the away broadcast must be issued while the mesh still uses the old network"
+        );
+    }
+
+    #[tokio::test]
+    async fn switching_back_parks_the_intermediate_network() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        runtime.mesh.set_network(home.clone());
+        let office = join_network(runtime, "office");
+        runtime
+            .on_peer_paired(PeerId([0xbc; 16]), office.clone(), false)
+            .await;
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime.on_network_activate(home.clone(), reply_tx).await;
+        let reply = reply_rx.await.expect("activate reply");
+        assert!(reply.ok, "{}", reply.message);
+        assert_eq!(
+            runtime
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .active(),
+            Some(home.as_str())
+        );
+        assert_eq!(runtime.away_network.as_deref(), Some(office.as_str()));
+        assert!(
+            runtime
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .store()
+                .get(&office)
+                .is_some()
+        );
+        assert_eq!(runtime.mesh.network(), home);
+        assert_eq!(
+            runtime.presence_events.last(),
+            Some(&(None, office.clone(), 1, true))
+        );
+        assert_eq!(runtime.presence_broadcast_mesh.last(), Some(&office));
+    }
+
+    #[tokio::test]
+    async fn joining_with_no_active_network_activates_the_joined_network() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let joined = join_network(runtime, "home");
+        assert_eq!(
+            runtime
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .active(),
+            Some(joined.as_str())
+        );
+        runtime.network_presence = NetworkPresence::Left;
+        runtime
+            .on_peer_paired(PeerId([0xbd; 16]), joined.clone(), false)
+            .await;
+
+        assert_eq!(runtime.network_presence, NetworkPresence::Active);
+        assert_eq!(runtime.away_network, None);
+        assert_eq!(runtime.mesh.network(), joined);
+        assert!(
+            runtime.presence_events.is_empty(),
+            "there is no previous network to mark away"
+        );
+    }
+
+    #[tokio::test]
+    async fn network_prepared_promotes_left_presence_and_topology() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let id = create_active_network(runtime, "home");
+        runtime.network_presence = NetworkPresence::Left;
+        runtime
+            .on_control_event(Event::NetworkPrepared { id: id.clone() })
+            .await;
+        assert_eq!(runtime.network_presence, NetworkPresence::Active);
+        assert_eq!(
+            runtime
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .topology()
+                .and_then(|topology| topology.presence(runtime.local)),
+            Some(NodePresence::Active)
+        );
+        assert_eq!(runtime.mesh.network(), id);
+    }
+
+    #[tokio::test]
+    async fn joining_after_closed_presence_activates_and_resets_local_state() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let closed = create_active_network(runtime, "home");
+        runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .close_active(1)
+            .expect("close active");
+        runtime.network_presence = NetworkPresence::Closed;
+        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.local_capture = true;
+        let local = runtime.local;
+        runtime.focus = PeerId([0xc0; 16]);
+        runtime
+            .leases
+            .begin_outbound(PeerId([0xc1; 16]), 4, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("outbound");
+        runtime
+            .leases
+            .activate_outbound(PeerId([0xc1; 16]), 4, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("active outbound");
+
+        let joined = join_network(runtime, "office");
+        assert_ne!(closed, joined);
+        runtime
+            .on_peer_paired(PeerId([0xc2; 16]), joined.clone(), false)
+            .await;
+
+        assert_eq!(runtime.network_presence, NetworkPresence::Active);
+        assert_eq!(runtime.focus, local);
+        assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
+        assert!(runtime.leases.outbound().is_none());
+        assert_eq!(runtime.mesh.network(), joined);
+        assert_eq!(runtime.away_network, None);
+    }
+
+    #[tokio::test]
+    async fn reconnect_delivers_local_presence_and_topology_per_peer() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let peer = PeerId([0xbe; 16]);
+        runtime
+            .peer_store
+            .lock()
+            .expect("peer store mutex")
+            .insert_if_absent(
+                PeerRecord::new(peer, "peer", None)
+                    .expect("peer record")
+                    .with_network(home.clone())
+                    .expect("network membership"),
+            )
+            .expect("store peer");
+        let remote_author = PeerId([0xbf; 16]);
+        {
+            let local = runtime.local;
+            let mut topology = limina_layout::Topology::empty(local, "test-node");
+            topology
+                .upsert_node(peer, "peer")
+                .expect("add peer topology");
+            let mut announcement = topology
+                .set_edge(local, local, Side::Right, peer)
+                .expect("link peer");
+            announcement.author = remote_author;
+            runtime
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .replace_topology(announcement)
+                .expect("remote-authored topology");
+        }
+        runtime.network_presence = NetworkPresence::Away;
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime.on_resume_network(reply_tx).await;
+        let reply = reply_rx.await.expect("resume reply");
+        assert!(reply.ok);
+        assert_eq!(runtime.network_presence, NetworkPresence::Active);
+        assert!(runtime.connected.is_empty());
+        assert!(
+            runtime
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .topology()
+                .and_then(|topology| topology.presence(runtime.local))
+                == Some(NodePresence::Active)
+        );
+
+        runtime
+            .on_connected(peer, "peer".to_owned(), home.clone())
+            .await;
+
+        assert!(runtime.connected.contains(&peer));
+        assert!(
+            runtime
+                .presence_events
+                .iter()
+                .any(|(target, network, _, away)| {
+                    *target == Some(peer) && network == &home && !away
+                }),
+            "the handshake must send away:false even though the resume broadcast raced"
+        );
+        assert_eq!(
+            runtime.topology_sent,
+            vec![(peer, home.clone(), remote_author)],
+            "relaying a stored topology must preserve its original LWW author"
+        );
+    }
+
+    #[tokio::test]
+    async fn relayed_topology_from_a_member_is_accepted() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let sender = PeerId([0xc4; 16]);
+        let author = PeerId([0xc5; 16]);
+        for (peer, name) in [(sender, "sender"), (author, "author")] {
+            runtime
+                .peer_store
+                .lock()
+                .expect("peer store mutex")
+                .insert_if_absent(
+                    PeerRecord::new(peer, name, None)
+                        .expect("peer record")
+                        .with_network(home.clone())
+                        .expect("network membership"),
+                )
+                .expect("store peer");
+        }
+        let announcement = {
+            let mut state = runtime.network_state.lock().expect("network state mutex");
+            state.add_member(sender, "sender").expect("sender node");
+            state.add_member(author, "author").expect("author node");
+            let mut announcement = state.topology().expect("topology").announcement();
+            announcement.author = author;
+            announcement.revision += 1;
+            announcement
+        };
+        let revision = announcement.revision;
+        runtime
+            .on_topology_message(sender, home.clone(), announcement)
+            .await;
+        let stored = runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .topology()
+            .expect("topology")
+            .announcement();
+        assert_eq!(stored.author, author);
+        assert_eq!(stored.revision, revision);
+    }
+
+    #[tokio::test]
+    async fn disconnect_preserves_an_away_peer() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let peer = PeerId([0xc6; 16]);
+        {
+            let mut state = runtime.network_state.lock().expect("network state mutex");
+            state.add_member(peer, "peer").expect("peer node");
+            state
+                .set_presence(peer, NodePresence::Away)
+                .expect("away presence");
+        }
+        runtime.on_disconnected(peer, home).await;
+        assert_eq!(
+            runtime
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .topology()
+                .and_then(|topology| topology.presence(peer)),
+            Some(NodePresence::Away),
+            "teardown after an intentional away must not downgrade to unreachable"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnect_while_not_active_advertises_away_and_topology_away() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let peer = PeerId([0xc3; 16]);
+        runtime
+            .peer_store
+            .lock()
+            .expect("peer store mutex")
+            .insert_if_absent(
+                PeerRecord::new(peer, "peer", None)
+                    .expect("peer record")
+                    .with_network(home.clone())
+                    .expect("network membership"),
+            )
+            .expect("store peer");
+        runtime.network_presence = NetworkPresence::Left;
+
+        runtime
+            .on_connected(peer, "peer".to_owned(), home.clone())
+            .await;
+
+        assert!(
+            runtime
+                .presence_events
+                .iter()
+                .any(|(target, network, _, away)| {
+                    *target == Some(peer) && network == &home && *away
+                }),
+            "a non-active local presence must be advertised as away"
+        );
+        assert_eq!(
+            runtime
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .topology()
+                .and_then(|topology| topology.presence(runtime.local)),
+            Some(NodePresence::Away)
         );
     }
 

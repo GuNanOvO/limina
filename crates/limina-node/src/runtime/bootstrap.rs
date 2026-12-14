@@ -403,6 +403,12 @@ pub(super) async fn run_inner(
         edge_token: 0,
         #[cfg(test)]
         released_outbounds: Vec::new(),
+        #[cfg(test)]
+        presence_events: Vec::new(),
+        #[cfg(test)]
+        presence_broadcast_mesh: Vec::new(),
+        #[cfg(test)]
+        topology_sent: Vec::new(),
     };
     runtime.run_loop().await
 }

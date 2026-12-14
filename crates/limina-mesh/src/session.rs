@@ -218,11 +218,11 @@ where
     let write_sessions = sessions.clone();
     let write_events = events.clone();
     let write_network = network.to_owned();
-    let write_task = tokio::spawn(async move {
+    let mut write_task = tokio::spawn(async move {
         let mut heartbeat = tokio::time::interval(Duration::from_secs(2));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut backlog: VecDeque<MeshMessage> = VecDeque::new();
-        'write: loop {
+        loop {
             let first = if let Some(message) = backlog.pop_front() {
                 message
             } else {
@@ -260,12 +260,12 @@ where
                         continue;
                     }
                     Err(mpsc::error::TryRecvError::Empty) => {}
-                    Err(mpsc::error::TryRecvError::Disconnected) => break 'write,
+                    Err(mpsc::error::TryRecvError::Disconnected) => break,
                 }
                 match bulk_rx.try_recv() {
                     Ok(message) => batch.push(message),
                     Err(mpsc::error::TryRecvError::Empty) => break,
-                    Err(mpsc::error::TryRecvError::Disconnected) => break 'write,
+                    Err(mpsc::error::TryRecvError::Disconnected) => break,
                 }
             }
             let (bytes, consumed) = encode_batch(&batch, LINE_LIMIT);
@@ -313,9 +313,13 @@ where
         }
     });
 
+    let mut graceful_stop = false;
     loop {
         let read = tokio::select! {
-            _ = &mut stop_rx => break,
+            _ = &mut stop_rx => {
+                graceful_stop = true;
+                break;
+            }
             read = tokio::time::timeout(Duration::from_secs(6), read_line(&mut reader)) => read,
         };
         let line = match read {
@@ -345,7 +349,19 @@ where
             })
             .await;
     }
-    write_task.abort();
+    if graceful_stop {
+        // Network switches tear down sessions after enqueueing final
+        // presence/topology control messages. Let the writer drain those
+        // queues instead of aborting it and dropping the final messages.
+        if tokio::time::timeout(Duration::from_secs(6), &mut write_task)
+            .await
+            .is_err()
+        {
+            write_task.abort();
+        }
+    } else {
+        write_task.abort();
+    }
     let removed = {
         let mut sessions = sessions.lock().expect("mesh sessions mutex");
         let removed = sessions.get(&peer).is_some_and(|session| session.id == id);
@@ -1023,5 +1039,115 @@ mod windows_tests {
             .await
             .expect("udp socket");
         assert_ne!(udp.local_addr().expect("local addr").port(), 0);
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn stop_drains_queued_control_messages_before_aborting_the_writer() {
+        let local = PeerId([0x11; 16]);
+        let peer = PeerId([0x22; 16]);
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (mut client_read, mut client_write) = tokio::io::split(client);
+        let mut client_read = BufReader::new(&mut client_read);
+        let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+        let (events_tx, _events_rx) = mpsc::channel(8);
+        let next_id = Arc::new(AtomicU64::new(1));
+        let local_name = Arc::new(Mutex::new("local".to_owned()));
+        let live_network = Arc::new(Mutex::new("net".to_owned()));
+        let sessions_for_server = sessions.clone();
+        let local_name_for_server = local_name.clone();
+        let live_network_for_server = live_network.clone();
+        let next_id_for_server = next_id.clone();
+        let server_task = tokio::spawn(async move {
+            handle_stream(
+                server,
+                local,
+                &local_name_for_server,
+                "net",
+                &live_network_for_server,
+                Some(peer),
+                false,
+                "127.0.0.1:0".parse().expect("address"),
+                0,
+                None,
+                sessions_for_server,
+                events_tx,
+                next_id_for_server,
+                None,
+            )
+            .await
+        });
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), read_line(&mut client_read))
+            .await
+            .expect("hello timeout")
+            .expect("hello read")
+            .expect("hello line");
+        let hello = MeshMessage::Hello {
+            version: MESH_VERSION,
+            peer_id: hex(&peer.0),
+            name: "peer".to_owned(),
+            network_id: "net".to_owned(),
+            udp_port: 0,
+        };
+        client_write
+            .write_all(
+                format!("{}\n", serde_json::to_string(&hello).expect("hello json")).as_bytes(),
+            )
+            .await
+            .expect("write hello");
+        client_write.flush().await.expect("flush hello");
+
+        let session = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(session) = sessions.lock().expect("sessions").remove(&peer) {
+                    break session;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("session install timeout");
+        let Session { control, stop, .. } = session;
+        control
+            .send(MeshMessage::NetworkMemberPresence {
+                network: "net".to_owned(),
+                epoch: 3,
+                peer: hex(&local.0),
+                away: true,
+            })
+            .expect("queue presence");
+        drop(control);
+        let _ = stop.send(());
+
+        let message = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let line = read_line(&mut client_read)
+                    .await
+                    .expect("read line")
+                    .expect("line present");
+                let message: MeshMessage = serde_json::from_str(line.trim()).expect("message json");
+                if matches!(message, MeshMessage::NetworkMemberPresence { .. }) {
+                    break message;
+                }
+            }
+        })
+        .await
+        .expect("presence delivery timeout");
+        assert_eq!(
+            message,
+            MeshMessage::NetworkMemberPresence {
+                network: "net".to_owned(),
+                epoch: 3,
+                peer: hex(&local.0),
+                away: true,
+            }
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
     }
 }

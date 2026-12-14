@@ -151,7 +151,7 @@ impl Runtime {
             .expect("network state mutex")
             .active()
             .map(ToOwned::to_owned);
-        if active.as_deref() != Some(network.as_str()) || topology.author != peer {
+        if active.as_deref() != Some(network.as_str()) {
             return;
         }
         let allowed: std::collections::HashSet<PeerId> = {
@@ -163,10 +163,14 @@ impl Runtime {
                 .chain(store.iter_network(&network).map(|record| record.peer_id))
                 .collect()
         };
-        if !topology
-            .nodes
-            .iter()
-            .all(|node| allowed.contains(&node.peer))
+        // A topology can be relayed after reconnect by a different member;
+        // keep the original LWW author, but only accept authors that belong
+        // to this network.
+        if !allowed.contains(&topology.author)
+            || !topology
+                .nodes
+                .iter()
+                .all(|node| allowed.contains(&node.peer))
         {
             return;
         }
@@ -343,7 +347,15 @@ impl Runtime {
         self.connected.remove(&peer);
         let unreachable = {
             let mut state = self.network_state.lock().expect("network state mutex");
-            state.set_presence(peer, NodePresence::Unreachable)
+            let already_away = state
+                .topology()
+                .and_then(|topology| topology.presence(peer))
+                == Some(NodePresence::Away);
+            if already_away {
+                Ok(None)
+            } else {
+                state.set_presence(peer, NodePresence::Unreachable)
+            }
         };
         if let Ok(Some(topology)) = unreachable {
             self.mesh
@@ -411,37 +423,28 @@ impl Runtime {
         self.apply_capture(desired).await;
     }
 
-    pub(super) async fn on_network_activate(&mut self, id: String, reply: oneshot::Sender<Reply>) {
-        let already_active = self
-            .network_state
-            .lock()
-            .expect("network state mutex")
-            .active()
-            .map(ToOwned::to_owned)
-            == Some(id.clone());
-        if already_active && self.network_presence == NetworkPresence::Active {
-            let _ = reply.send(Reply::ok("network already active", None));
-            return;
-        }
+    /// Make `id` the active network without touching the stored membership of
+    /// the previous network. Presence for the old network is broadcast while
+    /// the mesh is still attached to it; the mesh switch happens afterwards.
+    async fn switch_active_network(&mut self, id: &str) -> Result<(), String> {
         let previous = self
             .network_state
             .lock()
             .expect("network state mutex")
             .active()
             .map(ToOwned::to_owned);
-        let activated = {
-            let mut state = self.network_state.lock().expect("network state mutex");
-            state.activate(&id)
-        };
-        if let Err(err) = activated {
-            let _ = reply.send(
-                Reply::coded(ReplyCode::NetworkSetupFailed, err.to_string())
-                    .with_param("network", id),
-            );
-            return;
+        let already_active = previous.as_deref() == Some(id);
+        if already_active && self.network_presence == NetworkPresence::Active {
+            return Ok(());
         }
+        {
+            let mut state = self.network_state.lock().expect("network state mutex");
+            state.activate(id).map_err(|err| err.to_string())?;
+            let _ = state.set_local_presence(NodePresence::Active);
+        }
+
         self.release_all_leases(RejectReason::Unreachable).await;
-        if let Some(previous) = previous.filter(|previous| previous != &id) {
+        if let Some(previous) = previous.filter(|previous| previous != id) {
             let epoch = self
                 .network_state
                 .lock()
@@ -450,6 +453,12 @@ impl Runtime {
                 .get(&previous)
                 .map(|record| record.membership_epoch)
                 .unwrap_or(1);
+            #[cfg(test)]
+            {
+                self.presence_broadcast_mesh.push(self.mesh.network());
+                self.presence_events
+                    .push((None, previous.clone(), epoch, true));
+            }
             self.mesh
                 .broadcast(MeshMessage::NetworkMemberPresence {
                     network: previous.clone(),
@@ -459,8 +468,11 @@ impl Runtime {
                 })
                 .await;
             self.away_network = Some(previous);
+        } else if self.away_network.as_deref() == Some(id) {
+            self.away_network = None;
         }
-        self.network_presence = NetworkPresence::Left;
+
+        self.network_presence = NetworkPresence::Active;
         self.session.capture_intent = CaptureIntent::Off;
         self.leases.clear_leases();
         self.handoff.target.reject("network session changed");
@@ -482,15 +494,9 @@ impl Runtime {
             self.local,
             &self.focus_generation_path,
         );
-        self.network_presence = NetworkPresence::Active;
-        if self.away_network.as_deref() == Some(id.as_str()) {
-            self.away_network = None;
-        }
-        self.session.capture_intent = CaptureIntent::Off;
-        self.leases.clear_leases();
-        self.handoff.target.reject("network session changed");
-        self.clear_rejection();
-        self.mesh.set_network(id.clone());
+        self.refresh_runtime_status();
+
+        self.mesh.set_network(id.to_owned());
         self.mesh.reconnect();
         self.connected.clear();
         self.last_input.clear();
@@ -507,6 +513,26 @@ impl Runtime {
             &self.shared_status,
             self.local,
         );
+        Ok(())
+    }
+
+    pub(super) async fn on_network_activate(&mut self, id: String, reply: oneshot::Sender<Reply>) {
+        let already_active = self
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .active()
+            .map(ToOwned::to_owned)
+            == Some(id.clone());
+        if already_active && self.network_presence == NetworkPresence::Active {
+            let _ = reply.send(Reply::ok("network already active", None));
+            return;
+        }
+        if let Err(err) = self.switch_active_network(&id).await {
+            let _ = reply
+                .send(Reply::coded(ReplyCode::NetworkSetupFailed, err).with_param("network", id));
+            return;
+        }
         let _ = reply.send(Reply::ok(format!("network {id} activated"), None));
     }
 
@@ -1020,6 +1046,39 @@ impl Runtime {
         tracing::info!(target: "limina_node::runtime", peer=%hex(&peer.0), "mesh connected");
         self.connected.insert(peer);
         self.last_input.remove(&peer);
+        // Presence must be delivered after this peer's handshake. A broadcast
+        // sent right after `reconnect()` can be dropped while the dialer is
+        // still replacing sessions.
+        let epoch = self
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .store()
+            .get(&network)
+            .map(|record| record.membership_epoch)
+            .unwrap_or(1);
+        let local_away = self.network_presence != NetworkPresence::Active;
+        if local_away {
+            let _ = self
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .set_local_presence(NodePresence::Away);
+        }
+        #[cfg(test)]
+        self.presence_events
+            .push((Some(peer), network.clone(), epoch, local_away));
+        self.mesh
+            .send(
+                peer,
+                MeshMessage::NetworkMemberPresence {
+                    network: network.clone(),
+                    epoch,
+                    peer: hex(&self.local.0),
+                    away: local_away,
+                },
+            )
+            .await;
         {
             let (revision, outputs) = local_outputs(&self.layout);
             self.mesh
@@ -1047,9 +1106,32 @@ impl Runtime {
             .expect("network state mutex")
             .active()
             .map(ToOwned::to_owned);
-        if let (Some(topology), Some(network)) = (named, active_network) {
+        if let (Some(topology), Some(active_network)) = (named, active_network) {
             self.mesh
-                .broadcast(MeshMessage::Topology { network, topology })
+                .broadcast(MeshMessage::Topology {
+                    network: active_network,
+                    topology,
+                })
+                .await;
+        }
+        let current_topology = self
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .topology()
+            .map(|topology| topology.announcement());
+        if let Some(topology) = current_topology {
+            #[cfg(test)]
+            self.topology_sent
+                .push((peer, network.clone(), topology.author));
+            self.mesh
+                .send(
+                    peer,
+                    MeshMessage::Topology {
+                        network: network.clone(),
+                        topology,
+                    },
+                )
                 .await;
         }
         sync_layout_from_topology(
@@ -1318,15 +1400,23 @@ impl Runtime {
                 .expect("network state mutex")
                 .active()
                 .map(ToOwned::to_owned);
-            if active.as_deref() == Some(network.as_str()) {
-                if self.network_presence == NetworkPresence::Left {
-                    self.network_presence = NetworkPresence::Active;
-                    self.refresh_runtime_status();
+            if active.as_deref() != Some(network.as_str())
+                || matches!(
+                    self.network_presence,
+                    NetworkPresence::Left | NetworkPresence::Closed
+                )
+            {
+                if let Err(err) = self.switch_active_network(&network).await {
+                    // The peer is paired, but the network could not be made
+                    // active (for example, it was closed between join and this
+                    // event). Keep the durable membership and let the operator
+                    // retry.
+                    tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), %network, %err, "paired network could not be activated");
+                    return;
                 }
-                if self.mesh.network() != network {
-                    self.mesh.set_network(network.clone());
-                    self.mesh.reconnect();
-                }
+            } else if self.mesh.network() != network {
+                self.mesh.set_network(network.clone());
+                self.mesh.reconnect();
             }
         }
         refresh_network_status(
@@ -1400,14 +1490,6 @@ impl Runtime {
             ));
             return;
         };
-        let epoch = self
-            .network_state
-            .lock()
-            .expect("network state mutex")
-            .store()
-            .get(&network)
-            .map(|record| record.membership_epoch)
-            .unwrap_or(1);
         self.network_presence = NetworkPresence::Active;
         self.clear_rejection();
         let desired = self.session.capture_desired(self.focus, self.local);
@@ -1415,26 +1497,23 @@ impl Runtime {
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = self.session.capture_intent == CaptureIntent::On;
         }
-        self.mesh.set_network(network.clone());
-        self.mesh.reconnect();
-        self.mesh
-            .broadcast(MeshMessage::NetworkMemberPresence {
-                network: network.clone(),
-                epoch,
-                peer: hex(&self.local.0),
-                away: false,
-            })
-            .await;
-        let topology = self
+        self.refresh_runtime_status();
+        // Publish the local presence in the stored topology before the mesh
+        // reconnects. The reconnect path sends the current presence and
+        // topology to each peer after the handshake; a broadcast immediately
+        // after `reconnect()` can race the dialer and be dropped.
+        let _ = self
             .network_state
             .lock()
             .expect("network state mutex")
             .set_local_presence(NodePresence::Active);
-        if let Ok(Some(topology)) = topology {
-            self.mesh
-                .broadcast(MeshMessage::Topology { network, topology })
-                .await;
+        if self.away_network.as_deref() == Some(network.as_str()) {
+            self.away_network = None;
         }
+        self.mesh.set_network(network.clone());
+        self.mesh.reconnect();
+        self.connected.clear();
+        self.last_input.clear();
         sync_layout_from_topology(
             &self.network_state,
             &self.layout,
