@@ -1,0 +1,432 @@
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use limina_ipc::{Command, Reply};
+
+use crate::cli::PairCommand;
+use crate::support::{
+    fail, fetch_status, json_or_fail, print_reply, send, send_and_print, send_reply,
+};
+
+pub(crate) fn pair_command(
+    socket: &Path,
+    action: Option<PairCommand>,
+    connect: String,
+    code: Option<String>,
+    name: Option<String>,
+) -> ExitCode {
+    match action {
+        Some(PairCommand::Status { json }) => pair_status(socket, json),
+        Some(PairCommand::Start { listen, wait, json }) => {
+            send_pair_start(socket, &Command::PairStart { listen }, wait, json)
+        }
+        Some(PairCommand::Connect {
+            connect,
+            code,
+            code_stdin,
+            name,
+            json,
+        })
+        | Some(PairCommand::Join {
+            connect,
+            code,
+            code_stdin,
+            name,
+            json,
+        }) => match resolve_pair_code(code, code_stdin) {
+            Ok(code) => send_reply(
+                socket,
+                &Command::PairConnect {
+                    connect,
+                    code,
+                    name,
+                },
+                json,
+            ),
+            Err(err) => fail(err),
+        },
+        Some(PairCommand::Cancel { json }) => send_reply(socket, &Command::PairCancel, json),
+        None => match legacy_pair_command(connect, code, name) {
+            Ok(command) => send_and_print(socket, &command),
+            Err(err) => fail(err),
+        },
+    }
+}
+
+fn legacy_pair_command(
+    connect: String,
+    code: Option<String>,
+    name: Option<String>,
+) -> Result<Command, String> {
+    let Some(code) = code else {
+        return Err("pair requires --code or --code-stdin (or use `limina pair join`)".to_owned());
+    };
+    Ok(Command::PairConnect {
+        connect,
+        code,
+        name,
+    })
+}
+
+fn resolve_pair_code(code: Option<String>, code_stdin: bool) -> Result<String, String> {
+    match (code, code_stdin) {
+        (Some(code), false) => Ok(code),
+        (None, true) => {
+            let mut line = String::new();
+            std::io::stdin()
+                .read_line(&mut line)
+                .map_err(|err| format!("cannot read pairing code from stdin: {err}"))?;
+            let code = line.trim();
+            if code.is_empty() {
+                return Err("stdin contained no pairing code".to_owned());
+            }
+            Ok(code.to_owned())
+        }
+        _ => Err("provide exactly one of --code or --code-stdin".to_owned()),
+    }
+}
+
+fn pair_status(socket: &Path, json: bool) -> ExitCode {
+    let status = match fetch_status(socket) {
+        Ok(status) => status,
+        Err(err) => return fail(err),
+    };
+    if json {
+        return json_or_fail(&serde_json::json!({
+            "active": status.pairing_active,
+            "pairing": status.pairing,
+            "result": status.pairing_result,
+            "error": status.pairing_error,
+        }));
+    }
+    println!(
+        "pairing: {}",
+        if status.pairing_active {
+            "active"
+        } else {
+            "idle"
+        }
+    );
+    if let Some(pairing) = status.pairing.as_ref() {
+        println!("code:    {}", pairing.code);
+        println!("address: {}", pairing_address(&pairing.address));
+        println!("single use: yes");
+    }
+    if let Some(result) = status.pairing_result.as_deref() {
+        println!("result:  {result}");
+    }
+    if let Some(error) = status.pairing_error.as_deref() {
+        println!("error:   {error}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn send_pair_start(socket: &Path, command: &Command, wait: bool, json: bool) -> ExitCode {
+    match send(socket, command) {
+        Ok(reply) if reply.ok => {
+            if json {
+                match serde_json::to_string_pretty(&reply) {
+                    Ok(text) => println!("{text}"),
+                    Err(err) => return fail(format!("json reply: {err}")),
+                }
+            } else {
+                match pair_start_lines(&reply) {
+                    Ok(lines) => {
+                        for line in lines {
+                            println!("{line}");
+                        }
+                    }
+                    Err(err) => return fail(err),
+                }
+            }
+            if wait {
+                wait_for_pairing(socket, json)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Ok(reply) => {
+            if json {
+                let _ = serde_json::to_string_pretty(&reply).map(|text| println!("{text}"));
+            } else {
+                print_reply(&reply);
+            }
+            ExitCode::FAILURE
+        }
+        Err(err) => fail(err),
+    }
+}
+
+fn wait_for_pairing(socket: &Path, json: bool) -> ExitCode {
+    let deadline = Instant::now() + Duration::from_secs(150);
+    loop {
+        match fetch_status(socket) {
+            Ok(status) if !status.pairing_active => {
+                let result = status.pairing_result.clone();
+                let error = status.pairing_error.clone();
+                if let Some(result) = result.as_deref() {
+                    if json {
+                        let _ = serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "result": result,
+                        }))
+                        .map(|text| println!("{text}"));
+                    } else {
+                        println!("result: {result}");
+                    }
+                    return ExitCode::SUCCESS;
+                }
+                if let Some(error) = error.as_deref() {
+                    return fail(error);
+                }
+                return fail("pairing ended without a result");
+            }
+            Ok(_) => {}
+            Err(err) => return fail(err),
+        }
+        if Instant::now() >= deadline {
+            return fail("timed out waiting for pairing result");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn pair_start_lines(reply: &Reply) -> Result<Vec<String>, String> {
+    let info = reply
+        .status
+        .as_ref()
+        .and_then(|status| status.pairing.as_ref())
+        .ok_or_else(|| "daemon returned no pairing details".to_owned())?;
+    let mut lines = vec![
+        format!("code:    {}", info.code),
+        format!("address: {}", pairing_address(&info.address)),
+        "single use: yes".to_owned(),
+    ];
+    if let Some(network) = info.network_name.as_deref() {
+        lines.push(format!("network: {network}"));
+    } else if let Some(network) = info.network_id.as_deref() {
+        lines.push(format!("network: {network}"));
+    }
+    if let Some(seconds) = info.expires_at_unix_ms.map(|expires| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        expires.saturating_sub(now) / 1000
+    }) {
+        lines.push(format!("expires: {seconds}s"));
+    }
+    if let Some(source) = info.source.as_deref() {
+        lines.push(format!("source:  {source}"));
+    }
+    Ok(lines)
+}
+
+fn pairing_address(address: &str) -> String {
+    for prefix in ["0.0.0.0:", "[::]:"] {
+        if let Some(port) = address.strip_prefix(prefix) {
+            return format!("port {port} (enter this host's address)");
+        }
+    }
+    address.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::CommandLine;
+    use crate::test_support::parse_cli;
+    use limina_ipc::{PairingInfo, Status};
+
+    #[test]
+    fn parses_pair_commands() {
+        assert!(matches!(
+            parse_cli(&["limina", "pair", "start"]),
+            CommandLine::Pair {
+                action: Some(PairCommand::Start {
+                    listen: None,
+                    wait: false,
+                    json: false
+                }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "pair", "start", "--listen", "127.0.0.1:0"]),
+            CommandLine::Pair {
+                action: Some(PairCommand::Start {
+                    listen: Some(listen),
+                    wait: false,
+                    json: false
+                }),
+                ..
+            } if listen == "127.0.0.1:0"
+        ));
+        let CommandLine::Pair {
+            action:
+                Some(PairCommand::Connect {
+                    connect,
+                    code,
+                    code_stdin,
+                    name,
+                    json: false,
+                }),
+            ..
+        } = parse_cli(&[
+            "limina",
+            "pair",
+            "connect",
+            "--connect",
+            "192.0.2.20:7382",
+            "--code",
+            "12345678",
+            "--name",
+            "laptop",
+        ])
+        else {
+            panic!("pair connect");
+        };
+        assert_eq!(connect, "192.0.2.20:7382");
+        assert_eq!(code.as_deref(), Some("12345678"));
+        assert!(!code_stdin);
+        assert_eq!(name.as_deref(), Some("laptop"));
+        assert!(matches!(
+            parse_cli(&[
+                "limina",
+                "pair",
+                "connect",
+                "--connect",
+                "192.0.2.20:7382",
+                "--code",
+                "12345678",
+            ]),
+            CommandLine::Pair {
+                action: Some(PairCommand::Connect { name: None, .. }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "pair", "cancel"]),
+            CommandLine::Pair {
+                action: Some(PairCommand::Cancel { json: false }),
+                ..
+            }
+        ));
+        assert!(resolve_pair_code(None, false).is_err());
+        assert!(resolve_pair_code(Some("12345678".to_owned()), true).is_err());
+        assert_eq!(
+            resolve_pair_code(Some("12345678".to_owned()), false).expect("code"),
+            "12345678"
+        );
+    }
+
+    #[test]
+    fn parses_legacy_pair_flags() {
+        let command = parse_cli(&[
+            "limina",
+            "pair",
+            "--connect",
+            "192.0.2.20:7382",
+            "--code",
+            "12345678",
+        ]);
+        let CommandLine::Pair {
+            action,
+            connect,
+            code,
+            name,
+        } = command
+        else {
+            panic!("legacy pair");
+        };
+        assert!(action.is_none());
+        assert_eq!(connect, "192.0.2.20:7382");
+        assert_eq!(code.as_deref(), Some("12345678"));
+        assert_eq!(name, None);
+        let request = legacy_pair_command(connect, code, name).expect("pair request");
+        assert_eq!(
+            request,
+            Command::PairConnect {
+                connect: "192.0.2.20:7382".to_owned(),
+                code: "12345678".to_owned(),
+                name: None,
+            }
+        );
+
+        let command = parse_cli(&["limina", "pair", "--code", "87654321", "--name", "desk"]);
+        let CommandLine::Pair {
+            action: _,
+            connect,
+            code,
+            name,
+        } = command
+        else {
+            panic!("legacy pair defaults");
+        };
+        let request = legacy_pair_command(connect, code, name).expect("pair request");
+        assert_eq!(
+            request,
+            Command::PairConnect {
+                connect: "127.0.0.1:7382".to_owned(),
+                code: "87654321".to_owned(),
+                name: Some("desk".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn legacy_pair_requires_a_code() {
+        let request = legacy_pair_command("127.0.0.1:7382".to_owned(), None, None);
+        assert!(request.is_err());
+    }
+
+    #[test]
+    fn pair_start_lines_include_code_and_address() {
+        let reply = Reply::ok(
+            "pairing code 12345678",
+            Some(Status {
+                pairing: Some(PairingInfo {
+                    code: "12345678".to_owned(),
+                    address: "127.0.0.1:7382".to_owned(),
+                    network_id: Some("0123456789abcdef0123456789abcdef".to_owned()),
+                    network_name: Some("home".to_owned()),
+                    expires_at_unix_ms: None,
+                    source: None,
+                    single_use: true,
+                }),
+                ..Status::default()
+            }),
+        );
+        let lines = pair_start_lines(&reply).expect("pairing lines");
+        assert!(lines.iter().any(|line| line.contains("12345678")));
+        assert!(lines.iter().any(|line| line.contains("127.0.0.1:7382")));
+        assert!(lines.iter().any(|line| line.contains("home")));
+        assert!(lines.iter().any(|line| line.contains("single use")));
+        let reply = Reply::ok("pairing", Some(Status::default()));
+        assert!(pair_start_lines(&reply).is_err());
+
+        let wildcard = Reply::ok(
+            "pairing",
+            Some(Status {
+                pairing: Some(PairingInfo {
+                    code: "12345678".to_owned(),
+                    address: "0.0.0.0:7382".to_owned(),
+                    network_id: None,
+                    network_name: Some("New network".to_owned()),
+                    expires_at_unix_ms: None,
+                    source: None,
+                    single_use: true,
+                }),
+                ..Status::default()
+            }),
+        );
+        let lines = pair_start_lines(&wildcard).expect("wildcard lines");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("enter this host's address"))
+        );
+        assert!(!lines.iter().any(|line| line.contains("0.0.0.0")));
+    }
+}

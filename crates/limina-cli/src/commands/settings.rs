@@ -1,0 +1,252 @@
+use std::path::Path;
+use std::process::ExitCode;
+
+use limina_ipc::{Command, SettingsPatch};
+
+use crate::cli::{BlockCommand, ConflictCommand, EmergencyCommand, NameCommand, WatchdogCommand};
+use crate::support::{
+    emergency_shortcut_label, fail, fetch_status, json_or_fail, send_and_print, send_reply,
+};
+
+pub(crate) fn block_command(socket: &Path, action: BlockCommand) -> ExitCode {
+    let mut status = match fetch_status(socket) {
+        Ok(status) => status,
+        Err(err) => return fail(err),
+    };
+    let shortcuts = &mut status.blocked_shortcuts;
+    match action {
+        BlockCommand::List => {
+            if shortcuts.is_empty() {
+                println!("No blocked shortcuts.");
+            } else {
+                for shortcut in shortcuts {
+                    println!("{shortcut}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        BlockCommand::Add { shortcut } => {
+            let shortcut = shortcut.trim();
+            if shortcut.is_empty() {
+                return fail("shortcut must not be empty");
+            }
+            if !shortcuts.iter().any(|existing| existing == shortcut) {
+                shortcuts.push(shortcut.to_owned());
+            }
+            send_settings(socket, shortcuts.clone())
+        }
+        BlockCommand::Remove { shortcut } => {
+            let shortcut = shortcut.trim();
+            shortcuts.retain(|existing| existing != shortcut);
+            send_settings(socket, shortcuts.clone())
+        }
+    }
+}
+
+fn send_settings(socket: &Path, shortcuts: Vec<String>) -> ExitCode {
+    send_and_print(
+        socket,
+        &Command::UpdateSettings {
+            patch: SettingsPatch {
+                blocked_shortcuts: Some(shortcuts),
+                ..SettingsPatch::default()
+            },
+        },
+    )
+}
+
+pub(crate) fn update_focus_lock(socket: &Path, locked: bool) -> ExitCode {
+    send_and_print(
+        socket,
+        &Command::UpdateSettings {
+            patch: SettingsPatch {
+                focus_lock: Some(locked),
+                ..SettingsPatch::default()
+            },
+        },
+    )
+}
+
+pub(crate) fn update_remote_unlock(socket: &Path, enabled: bool, json: bool) -> ExitCode {
+    send_reply(
+        socket,
+        &Command::UpdateSettings {
+            patch: SettingsPatch {
+                remote_unlock: Some(enabled),
+                ..SettingsPatch::default()
+            },
+        },
+        json,
+    )
+}
+
+pub(crate) fn name_command(socket: &Path, action: NameCommand) -> ExitCode {
+    match action {
+        NameCommand::Show { json } => match fetch_status(socket) {
+            Ok(status) => {
+                let name = status
+                    .local_name
+                    .unwrap_or_else(|| "Unnamed device".to_owned());
+                if json {
+                    json_or_fail(&serde_json::json!({ "name": name }))
+                } else {
+                    println!("{name}");
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(err) => fail(err),
+        },
+        NameCommand::Set { name, json } => {
+            let command = Command::SetDeviceName { name };
+            send_reply(socket, &command, json)
+        }
+    }
+}
+
+pub(crate) fn conflict_command(socket: &Path, action: ConflictCommand) -> ExitCode {
+    match action {
+        ConflictCommand::Get { json } => match fetch_status(socket) {
+            Ok(status) => {
+                let value = serde_json::json!({
+                    "cooldown_ms": status.conflict_cooldown_ms,
+                    "pointer_preempts": status.conflict_pointer_preempts,
+                });
+                if json {
+                    json_or_fail(&value)
+                } else {
+                    println!("cooldown_ms:       {}", status.conflict_cooldown_ms);
+                    println!("pointer_preempts:  {}", status.conflict_pointer_preempts);
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(err) => fail(err),
+        },
+        ConflictCommand::Set {
+            cooldown_ms,
+            pointer_preempts,
+            json,
+        } => {
+            if cooldown_ms.is_none() && pointer_preempts.is_none() {
+                return fail("conflict set requires --cooldown-ms or --pointer-preempts");
+            }
+            let command = Command::UpdateSettings {
+                patch: SettingsPatch {
+                    conflict_cooldown_ms: cooldown_ms,
+                    conflict_pointer_preempts: pointer_preempts,
+                    ..SettingsPatch::default()
+                },
+            };
+            send_reply(socket, &command, json)
+        }
+    }
+}
+
+pub(crate) fn emergency_command(socket: &Path, action: EmergencyCommand) -> ExitCode {
+    match action {
+        EmergencyCommand::Get { json } => match fetch_status(socket) {
+            Ok(status) => {
+                let value = serde_json::json!({
+                    "shortcut": status.emergency_shortcut,
+                    "effective_shortcut": emergency_shortcut_label(&status),
+                    "single_key": status.emergency_single_key,
+                    "hold_ms": status.emergency_hold_ms,
+                    "double_tap_ms": status.emergency_double_tap_ms,
+                    "allow_inactive": status.emergency_allow_inactive,
+                    "behavior": "active",
+                });
+                if json {
+                    json_or_fail(&value)
+                } else {
+                    println!("shortcut:      {}", emergency_shortcut_label(&status));
+                    println!("single_key:    {}", status.emergency_single_key);
+                    println!("hold_ms:       {}", status.emergency_hold_ms);
+                    println!("double_tap_ms: {}", status.emergency_double_tap_ms);
+                    println!("allow_inactive: {}", status.emergency_allow_inactive);
+                    println!("behavior:      active");
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(err) => fail(err),
+        },
+        EmergencyCommand::Set {
+            shortcut,
+            single_key,
+            hold_ms,
+            double_tap_ms,
+            allow_inactive,
+            json,
+        } => {
+            if shortcut.is_none()
+                && single_key.is_none()
+                && hold_ms.is_none()
+                && double_tap_ms.is_none()
+                && allow_inactive.is_none()
+            {
+                return fail("emergency set requires at least one field");
+            }
+            send_reply(
+                socket,
+                &Command::UpdateSettings {
+                    patch: SettingsPatch {
+                        emergency_shortcut: shortcut,
+                        emergency_single_key: single_key,
+                        emergency_hold_ms: hold_ms,
+                        emergency_double_tap_ms: double_tap_ms,
+                        emergency_allow_inactive: allow_inactive,
+                        ..SettingsPatch::default()
+                    },
+                },
+                json,
+            )
+        }
+    }
+}
+
+pub(crate) fn watchdog_command(socket: &Path, action: WatchdogCommand) -> ExitCode {
+    match action {
+        WatchdogCommand::Get { json } => match fetch_status(socket) {
+            Ok(status) => {
+                let value = serde_json::json!({
+                    "enabled": status.watchdog_enabled,
+                    "timeout_ms": status.watchdog_timeout_ms,
+                    "threshold": status.watchdog_threshold,
+                    "last_action": status.watchdog_last_action,
+                    "behavior": "active",
+                });
+                if json {
+                    json_or_fail(&value)
+                } else {
+                    println!("enabled:    {}", status.watchdog_enabled);
+                    println!("timeout_ms: {}", status.watchdog_timeout_ms);
+                    println!("threshold:  {}", status.watchdog_threshold);
+                    println!("last_action: {}", status.watchdog_last_action);
+                    println!("behavior:   active");
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(err) => fail(err),
+        },
+        WatchdogCommand::Set {
+            enabled,
+            timeout_ms,
+            threshold,
+            json,
+        } => {
+            if enabled.is_none() && timeout_ms.is_none() && threshold.is_none() {
+                return fail("watchdog set requires at least one field");
+            }
+            send_reply(
+                socket,
+                &Command::UpdateSettings {
+                    patch: SettingsPatch {
+                        watchdog_enabled: enabled,
+                        watchdog_timeout_ms: timeout_ms,
+                        watchdog_threshold: threshold,
+                        ..SettingsPatch::default()
+                    },
+                },
+                json,
+            )
+        }
+    }
+}
