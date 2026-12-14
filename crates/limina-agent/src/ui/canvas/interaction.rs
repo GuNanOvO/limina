@@ -1,0 +1,227 @@
+use std::collections::BTreeMap;
+
+use eframe::egui;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::model::Action;
+
+use super::geometry::{CanvasViewport, DeviceShape, resolve_canvas_overlaps};
+use super::state::{CanvasDrag, CanvasPending, CanvasSeen, CanvasUndo, merge_undo_topology};
+
+pub(super) struct DragOutcome {
+    pub(super) guide_x: Option<f32>,
+    pub(super) guide_y: Option<f32>,
+    pub(super) released: bool,
+}
+
+pub(super) fn drag_nodes(
+    ui: &mut egui::Ui,
+    nodes: &[limina_proto::TopologyNode],
+    shapes: &BTreeMap<[u8; 16], DeviceShape>,
+    positions: &mut BTreeMap<[u8; 16], egui::Pos2>,
+    (idle_viewport, viewport): (&CanvasViewport, &CanvasViewport),
+    drag: &mut Option<CanvasDrag>,
+    pending: &mut Option<CanvasPending>,
+) -> DragOutcome {
+    let mut guide_x: Option<f32> = None;
+    let mut guide_y: Option<f32> = None;
+    let mut released = false;
+
+    for node in nodes {
+        let Some(shape) = shapes.get(&node.peer.0) else {
+            continue;
+        };
+        let Some(position) = positions.get(&node.peer.0).copied() else {
+            continue;
+        };
+        let card = viewport.card_rect(position, shape);
+        let response = ui.interact(
+            card,
+            egui::Id::new(("topology-node", node.peer.0)),
+            egui::Sense::drag(),
+        );
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if response.drag_started() && drag.is_none() {
+            *pending = None;
+            let pointer = response
+                .interact_pointer_pos()
+                .or_else(|| ui.input(|input| input.pointer.interact_pos()))
+                .unwrap_or(card.center());
+            *drag = Some(CanvasDrag {
+                peer: node.peer.0,
+                start: position,
+                pointer,
+                viewport: idle_viewport.clone(),
+            });
+        }
+        if response.dragged() {
+            if let Some(current) = drag.as_mut() {
+                if current.peer == node.peer.0 {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    let pointer = response
+                        .interact_pointer_pos()
+                        .or_else(|| ui.input(|input| input.pointer.interact_pos()))
+                        .unwrap_or(current.pointer);
+                    let raw = current.start
+                        + (pointer - current.pointer) / current.viewport.scale().max(0.02);
+                    let snap = (10.0 / current.viewport.scale().max(0.02)).max(1.0);
+                    let mut snapped = raw;
+                    let mut best_dx = snap + 1.0;
+                    let mut best_dy = snap + 1.0;
+                    let mut best_x_line = raw.x;
+                    let mut best_y_line = raw.y;
+                    for other in nodes {
+                        if other.peer == node.peer {
+                            continue;
+                        }
+                        let (Some(other_pos), Some(other_shape)) =
+                            (positions.get(&other.peer.0), shapes.get(&other.peer.0))
+                        else {
+                            continue;
+                        };
+                        for candidate in [other_pos.x, other_pos.x + other_shape.width as f32] {
+                            for target in [raw.x, raw.x + shape.width as f32] {
+                                let distance = (candidate - target).abs();
+                                if distance < best_dx {
+                                    best_dx = distance;
+                                    snapped.x = raw.x + candidate - target;
+                                    best_x_line = candidate;
+                                }
+                            }
+                        }
+                        let center_x =
+                            other_pos.x + other_shape.width as f32 / 2.0 - shape.width as f32 / 2.0;
+                        let distance = (center_x - raw.x).abs();
+                        if distance < best_dx {
+                            best_dx = distance;
+                            snapped.x = center_x;
+                            best_x_line = other_pos.x + other_shape.width as f32 / 2.0;
+                        }
+                        for candidate in [other_pos.y, other_pos.y + other_shape.height as f32] {
+                            for target in [raw.y, raw.y + shape.height as f32] {
+                                let distance = (candidate - target).abs();
+                                if distance < best_dy {
+                                    best_dy = distance;
+                                    snapped.y = raw.y + candidate - target;
+                                    best_y_line = candidate;
+                                }
+                            }
+                        }
+                        let center_y = other_pos.y + other_shape.height as f32 / 2.0
+                            - shape.height as f32 / 2.0;
+                        let distance = (center_y - raw.y).abs();
+                        if distance < best_dy {
+                            best_dy = distance;
+                            snapped.y = center_y;
+                            best_y_line = other_pos.y + other_shape.height as f32 / 2.0;
+                        }
+                    }
+                    positions.insert(node.peer.0, snapped);
+                    if best_dx <= snap {
+                        guide_x = Some(best_x_line);
+                    }
+                    if best_dy <= snap {
+                        guide_y = Some(best_y_line);
+                    }
+                }
+            }
+        }
+        if response.drag_stopped() && drag.as_ref().is_some_and(|drag| drag.peer == node.peer.0) {
+            released = true;
+        }
+    }
+
+    if drag.is_some() && !released && !ui.input(|input| input.pointer.any_down()) {
+        // The window can lose the release event (focus change/overlay). Never
+        // leave the viewport and drag accumulator frozen forever.
+        *drag = None;
+    }
+
+    DragOutcome {
+        guide_x,
+        guide_y,
+        released,
+    }
+}
+
+pub(super) struct CanvasRelease<'a> {
+    pub(super) nodes: &'a [limina_proto::TopologyNode],
+    pub(super) topology: &'a limina_layout::Topology,
+    pub(super) network: &'a str,
+    pub(super) shapes: &'a BTreeMap<[u8; 16], DeviceShape>,
+    pub(super) sizes: &'a [(limina_proto::PeerId, i32, i32)],
+    pub(super) local: Option<limina_proto::PeerId>,
+    pub(super) actions: &'a UnboundedSender<Action>,
+}
+
+pub(super) fn commit_positions(
+    release: &CanvasRelease<'_>,
+    positions: &mut BTreeMap<[u8; 16], egui::Pos2>,
+    error: &mut Option<String>,
+) -> (CanvasUndo, CanvasSeen, CanvasPending) {
+    resolve_canvas_overlaps(positions, release.shapes);
+    if let Some(min_x) = positions
+        .values()
+        .map(|position| position.x)
+        .reduce(f32::min)
+    {
+        if let Some(min_y) = positions
+            .values()
+            .map(|position| position.y)
+            .reduce(f32::min)
+        {
+            for position in positions.values_mut() {
+                position.x -= min_x;
+                position.y -= min_y;
+            }
+        }
+    }
+    let author = release.local.unwrap_or(release.nodes[0].peer);
+    let mut edited = release.topology.clone();
+    for node in release.nodes {
+        if let Some(position) = positions.get(&node.peer.0) {
+            let x = position.x.round() as i32;
+            let y = position.y.round() as i32;
+            if let Err(err) = edited.set_position(author, node.peer, x, y) {
+                *error = Some(err.to_string());
+            }
+            positions.insert(node.peer.0, egui::pos2(x as f32, y as f32));
+        }
+    }
+    let synced = match edited.sync_edges_from_positions(author, release.sizes) {
+        Ok(Some(announce)) => announce,
+        Ok(None) => edited.announcement(),
+        Err(err) => {
+            *error = Some(err.to_string());
+            edited.announcement()
+        }
+    };
+    let nodes: Vec<[u8; 16]> = release.nodes.iter().map(|node| node.peer.0).collect();
+    let undo = CanvasUndo {
+        topology: merge_undo_topology(&synced, &release.topology.announcement()),
+        network: release.network.to_owned(),
+        revision: synced.revision,
+        nodes: nodes.clone(),
+    };
+    let pending_edges = synced
+        .edges
+        .iter()
+        .map(|edge| (edge.from, edge.side, edge.to))
+        .collect();
+    let seen = CanvasSeen {
+        network: release.network.to_owned(),
+        revision: synced.revision,
+        nodes: nodes.clone(),
+        topology: synced.clone(),
+    };
+    let pending = CanvasPending {
+        revision: synced.revision,
+        positions: positions.clone(),
+        edges: pending_edges,
+        since: std::time::Instant::now(),
+    };
+    let _ = release.actions.send(Action::SetTopology(synced));
+    (undo, seen, pending)
+}
