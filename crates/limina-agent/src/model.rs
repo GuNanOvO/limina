@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -939,6 +940,83 @@ pub fn service_online(model: &Model) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusHomeState {
+    Offline,
+    Welcome,
+    SingleDevice,
+    MultiDevice,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfflinePrimaryAction {
+    StartService,
+    Retry,
+}
+
+pub fn offline_primary_action_for(windows: bool) -> OfflinePrimaryAction {
+    if windows {
+        OfflinePrimaryAction::Retry
+    } else {
+        OfflinePrimaryAction::StartService
+    }
+}
+
+pub fn offline_primary_action() -> OfflinePrimaryAction {
+    offline_primary_action_for(cfg!(windows))
+}
+
+pub fn has_active_network(status: &Status) -> bool {
+    status
+        .active_network
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+        || status
+            .networks
+            .iter()
+            .any(|network| network.active && !network.closed)
+}
+
+/// Count remote paired devices; this device is never part of the count.
+pub fn paired_device_count(status: &Status) -> usize {
+    let local = status.local_peer_id.trim().to_ascii_lowercase();
+    let mut peers = BTreeSet::new();
+    let mut insert = |peer_id: &str| {
+        let key = peer_id.trim().to_ascii_lowercase();
+        if !key.is_empty() && key != local {
+            peers.insert(key);
+        }
+    };
+    for peer in &status.peers {
+        insert(&peer.peer_id);
+    }
+    if let Some(topology) = &status.topology {
+        for node in &topology.nodes {
+            insert(&peer_hex(node.peer));
+        }
+    }
+    for network in &status.networks {
+        for member in &network.members {
+            insert(&member.peer_id);
+        }
+    }
+    peers.len()
+}
+
+pub fn status_home_state(model: &Model) -> StatusHomeState {
+    if !service_online(model) {
+        return StatusHomeState::Offline;
+    }
+    if paired_device_count(&model.status) > 0 {
+        return StatusHomeState::MultiDevice;
+    }
+    if has_active_network(&model.status) {
+        StatusHomeState::SingleDevice
+    } else {
+        StatusHomeState::Welcome
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     Show,
     ToggleCapture,
@@ -1085,6 +1163,16 @@ mod tests {
         assert_eq!(command_timeout(&Command::Status), Duration::from_secs(2));
         assert_eq!(command_timeout(&Command::Shutdown), Duration::from_secs(2));
         assert_eq!(command_timeout(&Command::Away), Duration::from_secs(40));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn control_inner_missing_socket_reports_endpoint() {
+        let path = PathBuf::from("/nonexistent/limina-agent-missing.sock");
+        let err = control_inner(&path, &Command::Status)
+            .await
+            .expect_err("missing socket");
+        assert!(err.contains(path.to_string_lossy().as_ref()));
     }
 
     #[cfg(unix)]
@@ -1535,6 +1623,97 @@ mod tests {
         let model = Model::default();
         assert!(!model.visible);
         assert_eq!(model.view, View::Status);
+    }
+
+    #[test]
+    fn paired_device_count_excludes_this_device() {
+        let local = "01".repeat(16);
+        let remote = "02".repeat(16);
+        let status = Status {
+            local_peer_id: local.clone(),
+            ..Default::default()
+        };
+        assert_eq!(paired_device_count(&status), 0);
+
+        let mut with_peer = status.clone();
+        with_peer.peers = vec![limina_ipc::PeerView {
+            peer_id: remote.clone(),
+            name: "Laptop".to_owned(),
+            address: None,
+            connected: true,
+        }];
+        assert_eq!(paired_device_count(&with_peer), 1);
+
+        let mut with_local_in_peer_list = with_peer.clone();
+        with_local_in_peer_list.peers.push(limina_ipc::PeerView {
+            peer_id: local.clone(),
+            name: "Studio".to_owned(),
+            address: None,
+            connected: true,
+        });
+        assert_eq!(paired_device_count(&with_local_in_peer_list), 1);
+
+        let mut with_topology = status.clone();
+        with_topology.topology = Some(limina_proto::TopologyAnnounce {
+            revision: 1,
+            author: limina_proto::PeerId([1; 16]),
+            nodes: vec![
+                limina_proto::TopologyNode {
+                    peer: limina_proto::PeerId([1; 16]),
+                    name: "Studio".to_owned(),
+                    x: 0,
+                    y: 0,
+                    presence: Default::default(),
+                },
+                limina_proto::TopologyNode {
+                    peer: limina_proto::PeerId([2; 16]),
+                    name: "Laptop".to_owned(),
+                    x: 100,
+                    y: 0,
+                    presence: Default::default(),
+                },
+            ],
+            edges: Vec::new(),
+            aligned: false,
+        });
+        assert_eq!(paired_device_count(&with_topology), 1);
+    }
+
+    #[test]
+    fn home_state_classification_covers_offline_welcome_single_and_multi() {
+        set_lang(Lang::En);
+        let offline = Model::default();
+        assert_eq!(status_home_state(&offline), StatusHomeState::Offline);
+
+        let mut welcome = Model::default();
+        welcome.status.role = "local".to_owned();
+        assert_eq!(status_home_state(&welcome), StatusHomeState::Welcome);
+
+        let mut single = welcome.clone();
+        single.status.active_network = Some("net-1".to_owned());
+        assert_eq!(status_home_state(&single), StatusHomeState::SingleDevice);
+
+        let mut multi = single;
+        multi.status.peers = vec![limina_ipc::PeerView {
+            peer_id: "02".repeat(16),
+            name: "Laptop".to_owned(),
+            address: None,
+            connected: true,
+        }];
+        assert_eq!(status_home_state(&multi), StatusHomeState::MultiDevice);
+
+        assert_eq!(
+            offline_primary_action_for(false),
+            OfflinePrimaryAction::StartService
+        );
+        assert_eq!(
+            offline_primary_action_for(true),
+            OfflinePrimaryAction::Retry
+        );
+        #[cfg(not(windows))]
+        assert_eq!(offline_primary_action(), OfflinePrimaryAction::StartService);
+        #[cfg(windows)]
+        assert_eq!(offline_primary_action(), OfflinePrimaryAction::Retry);
     }
     #[test]
     fn shortcut_rows_capture_slots_and_validate_conflicts() {

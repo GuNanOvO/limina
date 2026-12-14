@@ -2,15 +2,24 @@ use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
-use crate::model::{Action, DeviceDirectory, Model};
+use crate::model::{Action, DeviceDirectory, Model, input_policy_summary_label};
 use crate::platform;
+
+use super::views::status::{
+    capture_label, effective_label, inbound_label, legacy_lease_label, lock_access_label,
+    outbound_label, reject_label, session_label, unlock_grace_label,
+};
 
 use super::AgentApp;
 use super::theme::{
     CANVAS, ERROR, INK, MUTED, VERSION, display, label, muted, semibold, semibold_family,
 };
 
-fn danger_button(ui: &mut egui::Ui, text: impl Into<String>, min_width: f32) -> egui::Response {
+pub(crate) fn danger_button(
+    ui: &mut egui::Ui,
+    text: impl Into<String>,
+    min_width: f32,
+) -> egui::Response {
     ui.scope(|ui| {
         let mut visuals = ui.visuals().clone();
         visuals.widgets.inactive.bg_fill = CANVAS;
@@ -135,34 +144,24 @@ fn log_tail(text: &str, max_lines: usize) -> String {
 
 fn diagnostics_fields(
     status: &limina_ipc::Status,
+    link_error: Option<&str>,
     log_path: &std::path::Path,
 ) -> Vec<(String, String)> {
     let names = DeviceDirectory::from_status(status);
-    let capture = format!(
-        "{} ({})",
-        status.capture,
-        if status.capture_effective {
-            t(Key::StatusEffectiveOn)
-        } else {
-            t(Key::StatusEffectiveOff)
-        }
-    );
+    let connection = link_error
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| t(Key::DiagnosticsConnected).to_owned());
+    let outbound = outbound_label(status.outbound.as_ref(), &names);
+    let inbound = inbound_label(status.inbound.as_ref(), &names);
     let lease = match status.lease.as_ref() {
-        Some(lease) => i18n::format(
-            Key::StatusLeaseValue,
-            &[
-                ("source", &names.label(&lease.source)),
-                ("target", &names.label(&lease.target)),
-                ("seconds", &(lease.remaining_ms / 1000).to_string()),
-            ],
-        ),
+        Some(lease) => legacy_lease_label(lease, &names),
         None => t(Key::StatusLeaseNone).to_owned(),
     };
-    let lock_grant = if status.remote_lock_allowed {
-        t(Key::StatusGrantAllowed)
-    } else {
-        t(Key::StatusGrantDenied)
-    };
+    let rejection = status
+        .reject
+        .as_ref()
+        .map(|reject| reject_label(reject, &names))
+        .unwrap_or_else(|| t(Key::CommonNone).to_owned());
     let network = status
         .active_network
         .as_deref()
@@ -174,22 +173,41 @@ fn diagnostics_fields(
             t(Key::DiagnosticsVersion).to_owned(),
             format!("Limina {VERSION}"),
         ),
+        (t(Key::DiagnosticsConnectionDetails).to_owned(), connection),
         (t(Key::DiagnosticsRole).to_owned(), status.role.clone()),
         (
             t(Key::DiagnosticsPresence).to_owned(),
             status.presence.clone(),
         ),
-        (t(Key::DiagnosticsCapture).to_owned(), capture),
+        (t(Key::DiagnosticsNetwork).to_owned(), network),
+        (
+            t(Key::DiagnosticsCaptureRequest).to_owned(),
+            capture_label(&status.capture).to_owned(),
+        ),
+        (
+            t(Key::DiagnosticsCaptureEffective).to_owned(),
+            effective_label(status.capture_effective).to_owned(),
+        ),
         (
             t(Key::DiagnosticsSession).to_owned(),
-            status.session.clone(),
+            session_label(&status.session).to_owned(),
         ),
+        (t(Key::DiagnosticsOutbound).to_owned(), outbound),
+        (t(Key::DiagnosticsInbound).to_owned(), inbound),
         (t(Key::DiagnosticsLease).to_owned(), lease),
         (
             t(Key::DiagnosticsLockGrant).to_owned(),
-            lock_grant.to_owned(),
+            lock_access_label(status).to_owned(),
         ),
-        (t(Key::DiagnosticsNetwork).to_owned(), network),
+        (
+            t(Key::DiagnosticsUnlockWindow).to_owned(),
+            unlock_grace_label(status),
+        ),
+        (t(Key::DiagnosticsRecentRejection).to_owned(), rejection),
+        (
+            t(Key::DiagnosticsInputPolicy).to_owned(),
+            input_policy_summary_label(status),
+        ),
         (
             t(Key::DiagnosticsLog).to_owned(),
             log_path.display().to_string(),
@@ -215,7 +233,7 @@ pub(crate) fn diagnostics_dialog(
         return;
     }
     let status = &model.status;
-    let fields = diagnostics_fields(status, log_path);
+    let fields = diagnostics_fields(status, model.link_error.as_deref(), log_path);
     let summary = diagnostics_summary(&fields);
     let tail = read_log_tail(log_path, 64 * 1024, 160)
         .unwrap_or_else(|| t(Key::DiagnosticsNoLog).to_owned());
@@ -412,6 +430,14 @@ mod tests {
         set_lang(Lang::En);
         let local = "01".repeat(16);
         let remote = "02".repeat(16);
+        let lease = limina_ipc::LeaseView {
+            target: remote.clone(),
+            source: local.clone(),
+            epoch: 1,
+            remaining_ms: 4_000,
+            policy: "local_priority".to_owned(),
+            state: Some("active".to_owned()),
+        };
         let status = limina_ipc::Status {
             role: "local".to_owned(),
             presence: "active".to_owned(),
@@ -427,15 +453,24 @@ mod tests {
                 address: None,
                 connected: true,
             }],
-            lease: Some(limina_ipc::LeaseView {
-                target: remote,
-                source: local,
-                epoch: 1,
-                remaining_ms: 4_000,
+            outbound: Some(lease.clone()),
+            inbound: Some(limina_ipc::LeaseView {
+                source: remote.clone(),
+                target: local.clone(),
+                epoch: 9,
+                remaining_ms: 2_000,
                 policy: "local_priority".to_owned(),
-                state: Some("active".to_owned()),
+                state: Some("provisional".to_owned()),
+            }),
+            lease: Some(lease),
+            reject: Some(limina_ipc::RejectView {
+                peer: remote,
+                epoch: 2,
+                reason: "LeaseBusy".to_owned(),
             }),
             remote_lock_allowed: true,
+            unlock_grace: "grace".to_owned(),
+            unlock_grace_expires_in_ms: Some(30_000),
             active_network: Some("net-1".to_owned()),
             networks: vec![limina_ipc::NetworkView {
                 id: "net-1".to_owned(),
@@ -448,14 +483,88 @@ mod tests {
             }],
             ..Default::default()
         };
-        let fields = diagnostics_fields(&status, std::path::Path::new("/tmp/limina.log"));
+        let fields = diagnostics_fields(
+            &status,
+            Some("connection refused at /run/limina/control.sock"),
+            std::path::Path::new("/tmp/limina.log"),
+        );
         let summary = diagnostics_summary(&fields);
+        let value_for = |key: Key| -> Option<String> {
+            let labels = [
+                crate::i18n::text(Lang::En, key),
+                crate::i18n::text(Lang::Zh, key),
+            ];
+            summary.lines().find_map(|line| {
+                labels.iter().find_map(|label| {
+                    line.strip_prefix(&format!("{label}: "))
+                        .map(ToOwned::to_owned)
+                })
+            })
+        };
+        for key in [
+            Key::DiagnosticsConnectionDetails,
+            Key::DiagnosticsCaptureRequest,
+            Key::DiagnosticsCaptureEffective,
+            Key::DiagnosticsOutbound,
+            Key::DiagnosticsInbound,
+            Key::DiagnosticsLease,
+            Key::DiagnosticsLockGrant,
+            Key::DiagnosticsUnlockWindow,
+            Key::DiagnosticsRecentRejection,
+            Key::DiagnosticsInputPolicy,
+            Key::DiagnosticsSession,
+        ] {
+            assert!(
+                value_for(key).is_some(),
+                "missing diagnostics field {key:?}"
+            );
+        }
+        assert_eq!(
+            value_for(Key::DiagnosticsConnectionDetails).as_deref(),
+            Some("connection refused at /run/limina/control.sock")
+        );
+        assert!(
+            value_for(Key::DiagnosticsOutbound)
+                .expect("outbound")
+                .contains("Laptop")
+        );
+        assert!(
+            value_for(Key::DiagnosticsInbound)
+                .expect("inbound")
+                .contains("Laptop")
+        );
+        assert!(
+            value_for(Key::DiagnosticsLease)
+                .expect("connection")
+                .contains("Studio → Laptop")
+        );
+        assert!(
+            value_for(Key::DiagnosticsRecentRejection)
+                .expect("rejection")
+                .contains("Laptop")
+        );
+        assert!(
+            value_for(Key::DiagnosticsUnlockWindow)
+                .expect("unlock window")
+                .contains("30")
+        );
         assert!(summary.lines().any(|line| line.ends_with(": local")));
         assert!(summary.lines().any(|line| line.ends_with(": active")));
-        assert!(summary.lines().any(|line| line.contains("Studio → Laptop")));
         assert!(summary.lines().any(|line| line.ends_with(": Home")));
         assert!(!summary.contains("role="));
         assert!(!summary.contains("presence="));
         assert!(!summary.contains("effective="));
+
+        let connected = diagnostics_fields(&status, None, std::path::Path::new("/tmp/limina.log"));
+        let connected = diagnostics_summary(&connected);
+        let expected_connected = [
+            crate::i18n::text(Lang::En, Key::DiagnosticsConnected),
+            crate::i18n::text(Lang::Zh, Key::DiagnosticsConnected),
+        ];
+        assert!(connected.lines().any(|line| {
+            expected_connected
+                .iter()
+                .any(|value| line.ends_with(&format!(": {value}")))
+        }));
     }
 }
