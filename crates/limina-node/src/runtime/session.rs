@@ -250,6 +250,7 @@ impl Runtime {
         if let Some(lease) = lease {
             self.leases.clear_inbound();
             self.clear_entry_edge();
+            self.note_focus_transition();
             self.reject_input(
                 lease.source,
                 lease.epoch as u32,
@@ -293,6 +294,7 @@ pub(super) async fn helper_capture_blocked(runtime: &mut Runtime, reason: String
     runtime.stop_outbound().await;
     if let Some(lease) = runtime.leases.clear_inbound() {
         runtime.clear_entry_edge();
+        runtime.note_focus_transition();
         runtime
             .reject_input(
                 lease.source,

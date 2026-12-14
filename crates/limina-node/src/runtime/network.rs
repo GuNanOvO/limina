@@ -396,6 +396,7 @@ impl Runtime {
             self.shortcut_filter.reset();
             send_helper(&self.helper, HelperCommand::ReleaseAll).await;
             self.sync_focus_projection();
+            self.note_focus_transition();
             tracing::info!(target: "limina_node::runtime",
                 source = %hex(&peer.0),
                 "inbound source disconnected; releasing injected state"
@@ -600,6 +601,7 @@ impl Runtime {
                 self.shortcut_filter.reset();
                 send_helper(&self.helper, HelperCommand::ReleaseAll).await;
                 self.sync_focus_projection();
+                self.note_focus_transition();
             }
         }
         let changed = {
@@ -1748,6 +1750,7 @@ impl Runtime {
             self.leases.clear_inbound();
             self.clear_entry_edge();
             self.sync_focus_projection();
+            self.note_focus_transition();
         }
         {
             let mut store = self.peer_store.lock().expect("peer store mutex");

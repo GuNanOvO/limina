@@ -60,6 +60,8 @@ impl Runtime {
     /// recovery, shutdown, and network teardown. This is a direct release,
     /// never a global focus takeover broadcast.
     pub(super) async fn release_all_leases(&mut self, reason: RejectReason) {
+        let focus_before = self.focus;
+        let had_inbound = self.leases.inbound().is_some();
         self.abort_handoff("leases cleared", false).await;
         self.cancel_pending_lease("leases cleared").await;
         if let Some(lease) = self.leases.clear_outbound() {
@@ -90,6 +92,9 @@ impl Runtime {
         self.pending_input_ack = None;
         self.clear_entry_edge();
         self.sync_focus_projection();
+        if had_inbound && self.focus == focus_before {
+            self.note_focus_transition();
+        }
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         let desired = self.session.capture_desired(self.focus, self.local);
@@ -150,6 +155,13 @@ impl Runtime {
         }
         self.clear_rejection();
         self.sync_focus_projection();
+        if self.focus_recovery_pending.is_some() {
+            let _ = pending.reply.send(Reply::coded(
+                ReplyCode::CaptureSuspended,
+                "focus ping-pong recovery",
+            ));
+            return;
+        }
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         let desired = self.session.capture_desired(self.focus, self.local);
         self.apply_capture(desired).await;
@@ -198,6 +210,7 @@ impl Runtime {
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         self.sync_focus_projection();
+        self.note_focus_transition();
         let desired = self.session.capture_desired(self.focus, self.local);
         self.apply_capture(desired).await;
         self.mesh
@@ -512,6 +525,41 @@ impl Runtime {
             LEASE_TTL_MS,
         ) {
             Ok((lease, previous)) => {
+                self.pending_input_ack = None;
+                self.entry_edge_armed = false;
+                self.handoff.target.reject("handoff committed");
+                self.warp_pending = false;
+                self.deferred_pointer.clear();
+                self.early_pointer.clear();
+                self.shortcut_filter.reset();
+                self.clear_rejection();
+                self.sync_focus_projection();
+                if self.focus_recovery_pending.is_some() {
+                    // The old target treats a bare LeaseRelease as proof that
+                    // the handoff committed. Reject the handoff first so it
+                    // cannot answer the held edge request with success, then
+                    // release its inbound lease. Recovery will release the
+                    // candidate on the next event-loop turn.
+                    self.send_handoff_reject(
+                        handoff.from,
+                        handoff.next,
+                        handoff.from_epoch,
+                        handoff.handoff_id,
+                        "focus ping-pong recovery",
+                    )
+                    .await;
+                    self.mesh
+                        .send(
+                            handoff.from,
+                            MeshMessage::LeaseRelease {
+                                target: hex(&handoff.from.0),
+                                source: hex(&self.local.0),
+                                epoch: previous.epoch,
+                            },
+                        )
+                        .await;
+                    return;
+                }
                 self.mesh
                     .send(
                         handoff.from,
@@ -522,15 +570,6 @@ impl Runtime {
                         },
                     )
                     .await;
-                self.pending_input_ack = None;
-                self.entry_edge_armed = false;
-                self.handoff.target.reject("handoff committed");
-                self.warp_pending = false;
-                self.deferred_pointer.clear();
-                self.early_pointer.clear();
-                self.shortcut_filter.reset();
-                self.clear_rejection();
-                self.sync_focus_projection();
                 let desired = self.session.capture_desired(self.focus, self.local);
                 self.apply_capture(desired).await;
                 self.flush_handoff_buffer_to(lease.target, lease.epoch)
@@ -658,14 +697,19 @@ impl Runtime {
         }
     }
 
-    async fn send_handoff_batch(&mut self, target: PeerId, epoch: u64, events: Vec<InputEvent>) {
+    pub(super) async fn send_handoff_batch(
+        &mut self,
+        target: PeerId,
+        epoch: u64,
+        events: Vec<InputEvent>,
+    ) {
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
-        self.note_outbound_input(target, epoch as u32, seq);
-        if events
-            .iter()
-            .all(|event| event.kind == 0 || event.kind == 2)
-        {
+        let pointer_only = pointer_only_events(&events);
+        if !pointer_only {
+            self.note_outbound_input(target, epoch as u32, seq);
+        }
+        if pointer_only {
             self.mesh
                 .send_pointer(
                     target,
@@ -735,10 +779,17 @@ impl Runtime {
                 .await;
             return;
         }
+        let now_ms = Self::now_ms();
+        let prior_inbound_source = self
+            .leases
+            .inbound()
+            .filter(|lease| !lease.is_expired(now_ms))
+            .map(|lease| lease.source);
+        let focus_before = self.focus;
         let accepted =
             match self
                 .leases
-                .accept_claim(self.local, source, epoch, Self::now_ms(), LEASE_TTL_MS)
+                .accept_claim(self.local, source, epoch, now_ms, LEASE_TTL_MS)
             {
                 Ok(accepted) => accepted,
                 Err(reason) => {
@@ -789,6 +840,15 @@ impl Runtime {
                 epoch,
                 "reciprocal claim won by the smaller source; outbound released"
             );
+        }
+        if self.focus_recovery_pending.is_some() {
+            return;
+        }
+        if self.focus == focus_before && prior_inbound_source != Some(source) {
+            self.note_focus_transition();
+        }
+        if self.focus_recovery_pending.is_some() {
+            return;
         }
         self.session.note_remote_unlock_source(peer);
         self.clear_rejection();
@@ -965,6 +1025,7 @@ impl Runtime {
             self.shortcut_filter.reset();
             send_helper(&self.helper, HelperCommand::ReleaseAll).await;
             self.sync_focus_projection();
+            self.note_focus_transition();
             let desired = self.session.capture_desired(self.focus, self.local);
             self.apply_capture(desired).await;
             tracing::info!(target: "limina_node::runtime", peer = %hex(&lease.source.0), epoch, "inbound lease released by source");

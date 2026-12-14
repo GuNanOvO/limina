@@ -70,6 +70,7 @@ impl Runtime {
                 self.shortcut_filter.reset();
                 send_helper(&self.helper, HelperCommand::ReleaseAll).await;
                 self.sync_focus_projection();
+                self.note_focus_transition();
             } else {
                 match target_edge_decision(
                     self.entry_edge,

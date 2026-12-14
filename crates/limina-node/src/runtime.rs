@@ -167,6 +167,13 @@ pub(crate) fn valid_outputs(outputs: &[OutputAnnounce]) -> bool {
         }
 }
 
+fn pointer_only_events(events: &[InputEvent]) -> bool {
+    !events.is_empty()
+        && events
+            .iter()
+            .all(|event| event.kind == 0 || event.kind == 2)
+}
+
 pub(crate) fn local_outputs(layout: &Arc<Mutex<Layout>>) -> (u64, Vec<OutputAnnounce>) {
     let graph = layout.lock().expect("layout mutex");
     (graph.revision(), graph.outputs().to_vec())
@@ -690,6 +697,7 @@ struct Runtime {
     early_pointer: Vec<(u32, PeerId, Instant, Vec<InputEvent>)>,
     emergency: Option<EmergencyRouter>,
     focus_watchdog: FocusWatchdog,
+    focus_recovery_pending: Option<&'static str>,
     watchdog_last_action: String,
     network_presence: NetworkPresence,
     away_network: Option<String>,
@@ -800,6 +808,7 @@ impl Runtime {
         if self.focus == projection.owner && self.generation == projection.epoch {
             return;
         }
+        let owner_changed = self.focus != projection.owner;
         self.focus = projection.owner;
         self.generation = projection.epoch;
         set_focus(
@@ -808,6 +817,56 @@ impl Runtime {
             self.generation,
             self.local,
             &self.focus_generation_path,
+        );
+        if owner_changed {
+            self.note_focus_transition();
+        }
+    }
+
+    fn note_focus_transition(&mut self) {
+        if self.focus_recovery_pending.is_some() {
+            return;
+        }
+        if let Some(reason) = self.focus_watchdog.note_focus_change(Instant::now()) {
+            self.focus_recovery_pending = Some(reason);
+        }
+    }
+
+    async fn flush_focus_recovery(&mut self) {
+        if let Some(reason) = self.focus_recovery_pending.take() {
+            self.recover_focus_ping_pong(reason).await;
+            self.refresh_runtime_status();
+        }
+    }
+
+    async fn recover_focus_ping_pong(&mut self, reason: &'static str) {
+        self.note_watchdog_action(reason);
+        // Recovery runs after the triggering handler has finished. Publish
+        // local ownership before clearing leases so cleanup cannot count as
+        // another ping-pong transition.
+        self.focus = self.local;
+        self.generation = takeover_generation(self.generation);
+        set_focus(
+            &self.shared_status,
+            self.local,
+            self.generation,
+            self.local,
+            &self.focus_generation_path,
+        );
+        self.warp_pending = false;
+        self.deferred_pointer.clear();
+        self.early_pointer.clear();
+        self.release_all_leases(RejectReason::LocalInput).await;
+        self.clear_entry_edge();
+        self.pending_input_ack = None;
+        self.clear_rejection();
+        self.shortcut_filter.reset();
+        let desired = self.session.capture_desired(self.focus, self.local);
+        self.apply_capture(desired).await;
+        tracing::warn!(
+            target: "limina_node::runtime",
+            reason,
+            "focus watchdog forced local ownership"
         );
     }
 
@@ -901,21 +960,20 @@ impl Runtime {
                 Wake::Control(None) | Wake::Mesh(None) => break,
                 Wake::Control(Some(event)) => {
                     self.on_control_event(event).await;
-                    self.refresh_runtime_status();
                     if self.shutdown_requested {
                         return Ok(());
                     }
                 }
                 Wake::Mesh(Some(event)) => {
                     self.on_mesh_event(event).await;
-                    self.refresh_runtime_status();
                 }
                 Wake::Input(None) => continue,
                 Wake::Input(Some(event)) => {
                     self.on_input_event(event).await;
-                    self.refresh_runtime_status();
                 }
             }
+            self.flush_focus_recovery().await;
+            self.refresh_runtime_status();
         }
         Ok(())
     }
@@ -1020,6 +1078,7 @@ impl Runtime {
             self.leases.clear_inbound();
             self.clear_entry_edge();
             send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+            self.note_focus_transition();
             if let Some(reason) = self.focus_watchdog.note_lease_expired(now) {
                 self.note_watchdog_action(reason);
             }
@@ -1769,6 +1828,7 @@ mod runtime_event_tests {
             early_pointer: Vec::new(),
             emergency: None,
             focus_watchdog: FocusWatchdog::default(),
+            focus_recovery_pending: None,
             watchdog_last_action: String::new(),
             network_presence: NetworkPresence::Left,
             away_network: None,
@@ -3115,6 +3175,238 @@ mod runtime_event_tests {
         // A stale/duplicate release cannot release the helper again.
         node.runtime.on_lease_release(peer, target, source, 7).await;
         assert!(critical.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn focus_watchdog_recovers_once_and_respects_cooldown() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let target = PeerId([0xd1; 16]);
+        manual_ready(runtime, target);
+        runtime.focus_watchdog.configure(true, 1_000, 2);
+        runtime.settings.watchdog_enabled = true;
+        runtime.settings.watchdog_timeout_ms = 1_000;
+
+        let reply_rx = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("pending").epoch;
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        assert!(reply_rx.await.expect("ack reply").ok);
+        assert_eq!(runtime.focus, target);
+        assert_eq!(runtime.watchdog_last_action, "");
+
+        let reply = release_target(runtime).await;
+        assert!(reply.ok);
+        runtime.flush_focus_recovery().await;
+        assert_eq!(runtime.focus, runtime.local);
+        assert!(runtime.leases.outbound().is_none());
+        assert!(runtime.leases.inbound().is_none());
+        assert_eq!(runtime.watchdog_last_action, "focus ping-pong");
+        assert_eq!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status mutex")
+                .watchdog_last_action,
+            "focus ping-pong"
+        );
+
+        // Re-entering remote focus during cooldown must not trigger a second
+        // recovery or count as another ping-pong.
+        let reply_rx = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("pending").epoch;
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        assert!(reply_rx.await.expect("ack reply").ok);
+        assert_eq!(runtime.focus, target);
+        assert_eq!(runtime.watchdog_last_action, "focus ping-pong");
+        assert!(release_target(runtime).await.ok);
+        assert_eq!(runtime.watchdog_last_action, "focus ping-pong");
+    }
+
+    #[tokio::test]
+    async fn focus_watchdog_recovery_releases_a_live_outbound_lease() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let target = PeerId([0xd6; 16]);
+        manual_ready(runtime, target);
+        runtime.focus_watchdog.configure(true, 1_000, 1);
+        runtime.settings.watchdog_enabled = true;
+
+        let reply_rx = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("pending").epoch;
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        let _ = reply_rx.await.expect("ack reply");
+        assert_eq!(runtime.focus, target);
+        assert!(runtime.leases.outbound().is_some());
+        runtime.warp_pending = true;
+        runtime.deferred_pointer.push(rel_event(0, 1));
+
+        runtime.flush_focus_recovery().await;
+        assert_eq!(runtime.focus, runtime.local);
+        assert!(runtime.leases.outbound().is_none());
+        assert!(!runtime.warp_pending);
+        assert!(runtime.deferred_pointer.is_empty());
+        assert_eq!(runtime.watchdog_last_action, "focus ping-pong");
+    }
+
+    #[tokio::test]
+    async fn focus_watchdog_recovery_releases_a_live_inbound_lease() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.focus_watchdog.configure(true, 1_000, 1);
+        runtime.settings.watchdog_enabled = true;
+        let peer = PeerId([0xd7; 16]);
+        let local = hex(&runtime.local.0);
+        let source = hex(&peer.0);
+
+        runtime
+            .on_lease_claim(peer, local, source, 8, None, 500, 0, 0, 0, false)
+            .await;
+        assert!(runtime.leases.inbound().is_some());
+        runtime.flush_focus_recovery().await;
+        assert!(runtime.leases.inbound().is_none());
+        assert_eq!(runtime.focus, runtime.local);
+        assert_eq!(runtime.watchdog_last_action, "focus ping-pong");
+    }
+
+    #[tokio::test]
+    async fn focus_watchdog_below_threshold_does_not_trigger() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let target = PeerId([0xd2; 16]);
+        manual_ready(runtime, target);
+        runtime.focus_watchdog.configure(true, 1_000, 3);
+        runtime.settings.watchdog_enabled = true;
+
+        let reply_rx = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("pending").epoch;
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        assert!(reply_rx.await.expect("ack reply").ok);
+        assert!(release_target(runtime).await.ok);
+
+        assert_eq!(runtime.focus, runtime.local);
+        assert_eq!(runtime.watchdog_last_action, "");
+        assert!(runtime.leases.outbound().is_none());
+    }
+
+    #[tokio::test]
+    async fn disabled_focus_watchdog_never_acts() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let target = PeerId([0xd3; 16]);
+        manual_ready(runtime, target);
+        runtime.focus_watchdog.configure(false, 1_000, 1);
+        runtime.settings.watchdog_enabled = false;
+
+        let reply_rx = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("pending").epoch;
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        assert!(reply_rx.await.expect("ack reply").ok);
+        assert!(release_target(runtime).await.ok);
+
+        assert_eq!(runtime.focus, runtime.local);
+        assert_eq!(runtime.watchdog_last_action, "");
+        assert!(runtime.leases.outbound().is_none());
+    }
+
+    #[tokio::test]
+    async fn focus_watchdog_counts_inbound_claim_and_release() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.focus_watchdog.configure(true, 1_000, 2);
+        runtime.settings.watchdog_enabled = true;
+        let peer = PeerId([0xd4; 16]);
+        let local = hex(&runtime.local.0);
+        let source = hex(&peer.0);
+
+        runtime
+            .on_lease_claim(
+                peer,
+                local.clone(),
+                source.clone(),
+                7,
+                None,
+                500,
+                0,
+                0,
+                0,
+                false,
+            )
+            .await;
+        assert_eq!(runtime.watchdog_last_action, "");
+        runtime.on_lease_release(peer, local, source, 7).await;
+        runtime.flush_focus_recovery().await;
+
+        assert_eq!(runtime.watchdog_last_action, "focus ping-pong");
+        assert_eq!(runtime.focus, runtime.local);
+        assert!(runtime.leases.inbound().is_none());
+    }
+
+    #[tokio::test]
+    async fn pointer_only_input_does_not_arm_ack_timeout_but_tcp_input_does() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let target = PeerId([0xd5; 16]);
+        manual_ready(runtime, target);
+        runtime.settings.watchdog_enabled = true;
+        runtime.settings.watchdog_timeout_ms = 20;
+        runtime.focus_watchdog.configure(true, 1_000, 10);
+
+        let reply_rx = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("pending").epoch;
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        assert!(reply_rx.await.expect("ack reply").ok);
+
+        runtime.on_input_event(rel_event(0, 1)).await;
+        runtime.on_input_event(syn_event()).await;
+        assert!(
+            runtime.pending_input_ack.is_none(),
+            "pointer-only UDP batches must not arm the ack watchdog"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        runtime.on_focus_tick().await;
+        assert!(
+            runtime.leases.outbound().is_some(),
+            "a dropped pointer-only batch must not expire the outbound lease"
+        );
+
+        runtime
+            .send_handoff_batch(target, epoch, vec![rel_event(0, 2), syn_event()])
+            .await;
+        assert!(runtime.pending_input_ack.is_none());
+
+        runtime
+            .send_handoff_batch(
+                target,
+                epoch,
+                vec![InputEvent {
+                    kind: 1,
+                    code: 30,
+                    value: 1,
+                }],
+            )
+            .await;
+        assert!(
+            runtime.pending_input_ack.is_some(),
+            "keyboard TCP input must arm the ack watchdog"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        runtime.on_focus_tick().await;
+        assert!(runtime.leases.outbound().is_none());
+        assert_eq!(runtime.watchdog_last_action, "input ack timeout");
     }
 
     #[tokio::test]

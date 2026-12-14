@@ -347,6 +347,7 @@ impl Runtime {
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         self.sync_focus_projection();
+        self.note_focus_transition();
         let desired = self.session.capture_desired(self.focus, self.local);
         self.apply_capture(desired).await;
         self.clear_rejection();
@@ -603,12 +604,11 @@ impl Runtime {
             }
             self.leases
                 .refresh_outbound(lease.target, lease.epoch, Self::now_ms(), LEASE_TTL_MS);
-            self.note_outbound_input(lease.target, lease.epoch as u32, self.seq);
-            if !events.is_empty()
-                && events
-                    .iter()
-                    .all(|event| event.kind == 0 || event.kind == 2)
-            {
+            let pointer_only = pointer_only_events(&events);
+            if !pointer_only && !events.is_empty() {
+                self.note_outbound_input(lease.target, lease.epoch as u32, self.seq);
+            }
+            if pointer_only {
                 self.mesh
                     .send_pointer(
                         lease.target,

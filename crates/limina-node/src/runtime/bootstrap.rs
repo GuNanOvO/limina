@@ -365,6 +365,7 @@ pub(super) async fn run_inner(
         early_pointer: Vec::new(),
         emergency,
         focus_watchdog,
+        focus_recovery_pending: None,
         watchdog_last_action: String::new(),
         // Safe boot state: no capture and no forwarding until the user
         // explicitly presses Resume. This prevents a headless/background
