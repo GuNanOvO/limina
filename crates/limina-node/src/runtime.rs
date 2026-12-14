@@ -728,6 +728,8 @@ struct Runtime {
     /// Without it a local crossing can never be attributed remotely.
     local_monitor_available: bool,
     edge_token: u64,
+    #[cfg(test)]
+    released_outbounds: Vec<(PeerId, u64)>,
 }
 
 struct PendingEdge {
@@ -1235,6 +1237,25 @@ impl Runtime {
         self.session.forget_sleep();
         self.abort_handoff("capture suspended", true).await;
         self.cancel_pending_lease("capture suspended").await;
+        if let Some(lease) = self.leases.clear_outbound() {
+            self.mesh
+                .send(
+                    lease.target,
+                    MeshMessage::LeaseRelease {
+                        target: hex(&lease.target.0),
+                        source: hex(&self.local.0),
+                        epoch: lease.epoch,
+                    },
+                )
+                .await;
+            self.pending_input_ack = None;
+            self.entry_edge_armed = false;
+            self.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
+            self.handoff.target.reject("capture suspended");
+            self.sync_focus_projection();
+            #[cfg(test)]
+            self.released_outbounds.push((lease.target, lease.epoch));
+        }
         if self.session.capture_intent == CaptureIntent::Off && !self.local_capture {
             let _ = reply.send(Reply::ok("capture already suspended", None));
             return;
@@ -1761,6 +1782,8 @@ mod runtime_event_tests {
             last_local_pointer_at: None,
             local_monitor_available: false,
             edge_token: 0,
+            #[cfg(test)]
+            released_outbounds: Vec::new(),
         };
         TestNode { runtime, _dir: dir }
     }
@@ -2219,6 +2242,84 @@ mod runtime_event_tests {
             runtime.leases.inbound().is_some(),
             "manual release never clears an inbound lease"
         );
+    }
+
+    #[tokio::test]
+    async fn capture_off_releases_outbound_and_returns_focus_local() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.local_capture = true;
+        let local = runtime.local;
+        let target = PeerId([0xab; 16]);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .begin_outbound(target, 7, now, LEASE_TTL_MS)
+            .expect("provisional outbound");
+        runtime
+            .leases
+            .activate_outbound(target, 7, now, LEASE_TTL_MS)
+            .expect("active outbound");
+        runtime.focus = target;
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_control_event(Event::Capture {
+                enabled: false,
+                reply: reply_tx,
+            })
+            .await;
+        let reply = reply_rx.await.expect("capture off reply");
+        assert!(reply.ok);
+        assert_eq!(reply.message, "capture suspended");
+        assert!(runtime.leases.outbound().is_none());
+        assert_eq!(runtime.focus, local);
+        assert_eq!(runtime.released_outbounds, vec![(target, 7)]);
+
+        runtime
+            .on_control_event(Event::Capture {
+                enabled: false,
+                reply: oneshot::channel().0,
+            })
+            .await;
+        assert_eq!(
+            runtime.released_outbounds,
+            vec![(target, 7)],
+            "a repeated capture-off must not send another release"
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_off_preserves_an_inbound_lease() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.local_capture = true;
+        let local = runtime.local;
+        let source = PeerId([0xcd; 16]);
+        runtime
+            .leases
+            .accept_claim(local, source, 9, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("inbound lease");
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_control_event(Event::Capture {
+                enabled: false,
+                reply: reply_tx,
+            })
+            .await;
+        let reply = reply_rx.await.expect("capture off reply");
+        assert!(reply.ok);
+        assert_eq!(
+            runtime.leases.inbound().map(|lease| lease.source),
+            Some(source),
+            "capture-off stops outbound forwarding but never releases inbound"
+        );
+        assert!(runtime.released_outbounds.is_empty());
     }
 
     #[tokio::test]

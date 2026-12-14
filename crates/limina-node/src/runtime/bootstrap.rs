@@ -401,6 +401,8 @@ pub(super) async fn run_inner(
         last_local_pointer_at: None,
         local_monitor_available: false,
         edge_token: 0,
+        #[cfg(test)]
+        released_outbounds: Vec::new(),
     };
     runtime.run_loop().await
 }
