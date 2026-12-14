@@ -50,14 +50,14 @@ pub(crate) fn topology_command(socket: &Path, action: TopologyCommand) -> ExitCo
         } => edit_topology(
             socket,
             &name_or_id,
-            side.proto(),
+            Some(side.proto()),
             TopologyEdit::Link,
             layout_hint(from_output, to_output),
         ),
         TopologyCommand::Unlink { name_or_id, side } => edit_topology(
             socket,
             &name_or_id,
-            side.proto(),
+            side.map(SideArg::proto),
             TopologyEdit::Unlink,
             None,
         ),
@@ -116,7 +116,7 @@ fn print_topology(status: &Status) -> Result<(), String> {
 fn edit_topology(
     socket: &Path,
     name_or_id: &str,
-    side: Side,
+    side: Option<Side>,
     edit: TopologyEdit,
     hint: Option<LayoutHint>,
 ) -> ExitCode {
@@ -146,6 +146,16 @@ fn edit_topology(
     if target == local {
         return fail("cannot edit a link from the local node to itself");
     }
+    let side = match side {
+        Some(side) => side,
+        None => match edit {
+            TopologyEdit::Unlink => match unique_unlink_side(topology, local, target) {
+                Ok(side) => side,
+                Err(err) => return fail(err),
+            },
+            TopologyEdit::Link => return fail("--side is required for link"),
+        },
+    };
     // Validate and build the projected local layout before changing the
     // network topology, so a bad output hint cannot leave a half-applied edit.
     let (topology, hinted) = match plan_topology_edit(&status, local, target, side, edit, hint) {
@@ -311,10 +321,11 @@ fn resolve_node<'a>(
     topology: &'a TopologyAnnounce,
     needle: &str,
 ) -> Result<&'a TopologyNode, String> {
+    let needle = needle.trim();
     let named: Vec<&TopologyNode> = topology
         .nodes
         .iter()
-        .filter(|node| node.name == needle)
+        .filter(|node| node.name.trim().eq_ignore_ascii_case(needle))
         .collect();
     match named.len() {
         1 => return Ok(named[0]),
@@ -348,6 +359,35 @@ fn resolve_node<'a>(
         "unknown peer {needle:?}; candidates: {}",
         candidate_list(&topology.nodes)
     ))
+}
+
+fn unique_unlink_side(
+    topology: &TopologyAnnounce,
+    local: PeerId,
+    target: PeerId,
+) -> Result<Side, String> {
+    let mut sides: Vec<Side> = Vec::new();
+    for edge in &topology.edges {
+        if edge.from == local && edge.to == target && !sides.contains(&edge.side) {
+            sides.push(edge.side);
+        }
+    }
+    match sides.as_slice() {
+        [side] => Ok(*side),
+        [] => Err(format!(
+            "no link configured between this device and {}",
+            node_label(topology, target)
+        )),
+        _ => Err(format!(
+            "multiple links exist between this device and {} on sides {}; specify --side",
+            node_label(topology, target),
+            sides
+                .iter()
+                .map(|side| side.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
 }
 
 fn candidate_list<'a>(nodes: impl IntoIterator<Item = &'a TopologyNode>) -> String {
@@ -597,7 +637,13 @@ mod tests {
             panic!("topology unlink");
         };
         assert_eq!(name_or_id, "desk");
-        assert_eq!(side, SideArg::Bottom);
+        assert_eq!(side, Some(SideArg::Bottom));
+        assert!(matches!(
+            parse_cli(&["limina", "topology", "unlink", "desk"]),
+            CommandLine::Topology {
+                action: TopologyCommand::Unlink { side: None, .. }
+            }
+        ));
         for (text, expected) in [
             ("left", SideArg::Left),
             ("right", SideArg::Right),
@@ -772,6 +818,12 @@ mod tests {
         let graph = topology_graph();
         assert_eq!(resolve_node(&graph, "desk").expect("name").peer, peer(2));
         assert_eq!(
+            resolve_node(&graph, "DESK")
+                .expect("case-insensitive name")
+                .peer,
+            peer(2)
+        );
+        assert_eq!(
             resolve_node(&graph, &hex(&peer(0xab).0))
                 .expect("full id")
                 .peer,
@@ -817,6 +869,37 @@ mod tests {
         let err = resolve_node(&graph, "ffff").expect_err("unknown prefix");
         assert!(err.contains("unknown"));
         assert!(err.contains("tablet"));
+    }
+
+    #[test]
+    fn unlink_side_is_optional_only_when_the_neighbor_link_is_unique() {
+        let local = peer(1);
+        let target = peer(2);
+        let other = peer(0xab);
+        let mut graph = topology_graph();
+        graph.edges = vec![
+            topology_edge(local, Side::Right, target, 0, 0),
+            topology_edge(target, Side::Left, local, 0, 0),
+            topology_edge(local, Side::Top, other, 0, 0),
+            topology_edge(other, Side::Bottom, local, 0, 0),
+        ];
+        assert_eq!(
+            unique_unlink_side(&graph, local, target).expect("unique side"),
+            Side::Right
+        );
+        let err = unique_unlink_side(&graph, local, peer(0xac)).expect_err("no link");
+        assert!(err.contains("no link"));
+        assert!(err.contains("watch"));
+
+        let mut ambiguous = graph.clone();
+        ambiguous
+            .edges
+            .push(topology_edge(local, Side::Left, target, 0, 0));
+        let err = unique_unlink_side(&ambiguous, local, target).expect_err("multiple sides");
+        assert!(err.contains("multiple links"));
+        assert!(err.contains("--side"));
+        assert!(err.contains("right"));
+        assert!(err.contains("left"));
     }
 
     #[test]

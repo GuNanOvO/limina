@@ -76,6 +76,9 @@ fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCod
         CommandLine::Emergency { action } => settings::emergency_command(&socket, action),
         CommandLine::Watchdog { action } => settings::watchdog_command(&socket, action),
         CommandLine::Reconnect => send_and_print(&socket, &Command::Reconnect),
+        CommandLine::Operate { peer, release } => {
+            support::operate_command(&socket, peer.as_deref(), release)
+        }
         CommandLine::Capture { action, json } => send_reply(
             &socket,
             &Command::Capture {

@@ -62,6 +62,226 @@ pub(crate) fn json_or_fail(value: &serde_json::Value) -> ExitCode {
     }
 }
 
+pub(crate) fn resolve_network(status: &Status, target: &str) -> Result<String, String> {
+    let needle = target.trim();
+    if needle.is_empty() {
+        return Err("network target must not be empty".to_owned());
+    }
+    let exact_ids: Vec<usize> = status
+        .networks
+        .iter()
+        .enumerate()
+        .filter(|(_, network)| network.id.eq_ignore_ascii_case(needle))
+        .map(|(index, _)| index)
+        .collect();
+    if exact_ids.len() == 1 {
+        return Ok(status.networks[exact_ids[0]].id.clone());
+    }
+    if exact_ids.len() > 1 {
+        return Err(format!(
+            "ambiguous network {target:?}; candidates: {}",
+            network_candidates(&status.networks, &exact_ids)
+        ));
+    }
+    let mut matches: Vec<usize> = status
+        .networks
+        .iter()
+        .enumerate()
+        .filter(|(_, network)| network.name.trim().eq_ignore_ascii_case(needle))
+        .map(|(index, _)| index)
+        .collect();
+    let needle_lower = needle.to_ascii_lowercase();
+    if needle_lower.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        for (index, network) in status.networks.iter().enumerate() {
+            if network.id.to_ascii_lowercase().starts_with(&needle_lower)
+                && !matches.contains(&index)
+            {
+                matches.push(index);
+            }
+        }
+    }
+    match matches.len() {
+        1 => Ok(status.networks[matches[0]].id.clone()),
+        count if count > 1 => Err(format!(
+            "ambiguous network {target:?}; candidates: {}",
+            network_candidates(&status.networks, &matches)
+        )),
+        _ => Err(format!(
+            "unknown network {target:?}; available: {}",
+            network_candidates(
+                &status.networks,
+                &(0..status.networks.len()).collect::<Vec<_>>()
+            )
+        )),
+    }
+}
+
+pub(crate) fn resolve_network_target(
+    status: &Status,
+    target: Option<&str>,
+) -> Result<String, String> {
+    match target {
+        Some(target) => resolve_network(status, target),
+        None => status
+            .active_network
+            .clone()
+            .ok_or_else(|| "no active network".to_owned()),
+    }
+}
+
+fn network_candidates(networks: &[limina_ipc::NetworkView], indexes: &[usize]) -> String {
+    if indexes.is_empty() {
+        return "none".to_owned();
+    }
+    indexes
+        .iter()
+        .filter_map(|index| networks.get(*index))
+        .map(|network| format!("{} ({})", network.name, network.id))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn add_device_candidate(entries: &mut Vec<(String, String)>, id: &str, name: &str) {
+    let id = id.trim().to_ascii_lowercase();
+    if id.is_empty() {
+        return;
+    }
+    let name = name.trim();
+    if let Some((_, existing_name)) = entries.iter_mut().find(|(existing, _)| *existing == id) {
+        if existing_name.is_empty() && !name.is_empty() {
+            *existing_name = name.to_owned();
+        }
+    } else {
+        entries.push((id, name.to_owned()));
+    }
+}
+
+pub(crate) fn resolve_operate_target(status: &Status, target: &str) -> Result<String, String> {
+    let needle = target.trim();
+    if needle.is_empty() {
+        return Err("device target must not be empty".to_owned());
+    }
+    let mut entries: Vec<(String, String)> = Vec::new();
+    add_device_candidate(
+        &mut entries,
+        &status.local_peer_id,
+        status.local_name.as_deref().unwrap_or(""),
+    );
+    for peer in &status.peers {
+        add_device_candidate(&mut entries, &peer.peer_id, &peer.name);
+    }
+    if let Some(topology) = status.topology.as_ref() {
+        for node in &topology.nodes {
+            add_device_candidate(&mut entries, &hex(&node.peer.0), &node.name);
+        }
+    }
+    for network in &status.networks {
+        for member in &network.members {
+            add_device_candidate(&mut entries, &member.peer_id, &member.name);
+        }
+    }
+    let local_id = status.local_peer_id.trim().to_ascii_lowercase();
+    let reject_local = |id: &str| -> Result<String, String> {
+        if !local_id.is_empty() && id == local_id {
+            return Err(format!(
+                "cannot operate this device ({}); use --release or another device",
+                candidate_label(entries.iter().find(|(candidate, _)| candidate == id))
+            ));
+        }
+        Ok(id.to_owned())
+    };
+    let name_matches: Vec<&(String, String)> = entries
+        .iter()
+        .filter(|(_, name)| !name.is_empty() && name.eq_ignore_ascii_case(needle))
+        .collect();
+    match name_matches.len() {
+        1 => return reject_local(&name_matches[0].0),
+        count if count > 1 => {
+            return Err(format!(
+                "ambiguous device {target:?}; candidates: {}",
+                device_candidates(&name_matches)
+            ));
+        }
+        _ => {}
+    }
+    let needle_lower = needle.to_ascii_lowercase();
+    if needle_lower.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let prefix_matches: Vec<&(String, String)> = entries
+            .iter()
+            .filter(|(id, _)| id.starts_with(&needle_lower))
+            .collect();
+        match prefix_matches.len() {
+            1 => return reject_local(&prefix_matches[0].0),
+            count if count > 1 => {
+                return Err(format!(
+                    "ambiguous device ID prefix {target:?}; candidates: {}",
+                    device_candidates(&prefix_matches)
+                ));
+            }
+            _ => {}
+        }
+    }
+    Err(format!(
+        "unknown device {target:?}; candidates: {}",
+        device_candidates(&entries.iter().collect::<Vec<_>>())
+    ))
+}
+
+fn candidate_label(entry: Option<&(String, String)>) -> String {
+    entry.map_or_else(|| "this device".to_owned(), |entry| entry.1.clone())
+}
+
+fn device_candidates(entries: &[&(String, String)]) -> String {
+    if entries.is_empty() {
+        return "none".to_owned();
+    }
+    entries
+        .iter()
+        .map(|(id, name)| {
+            if name.is_empty() {
+                (*id).clone()
+            } else {
+                format!("{name} ({id})")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub(crate) fn operate_request(
+    status: Option<&Status>,
+    target: Option<&str>,
+    release: bool,
+) -> Result<Command, String> {
+    if release {
+        return Ok(Command::ReleaseTarget);
+    }
+    let target =
+        target.ok_or_else(|| "operate requires a device name or ID, or --release".to_owned())?;
+    let status =
+        status.ok_or_else(|| "status is required to resolve a device target".to_owned())?;
+    let target = resolve_operate_target(status, target)?;
+    Ok(Command::Operate { target })
+}
+
+pub(crate) fn operate_command(socket: &Path, target: Option<&str>, release: bool) -> ExitCode {
+    if release {
+        return send_and_print(socket, &Command::ReleaseTarget);
+    }
+    let Some(target) = target else {
+        return fail("operate requires a device name or ID, or --release");
+    };
+    let status = match fetch_status(socket) {
+        Ok(status) => status,
+        Err(err) => return fail(err),
+    };
+    let command = match operate_request(Some(&status), Some(target), false) {
+        Ok(command) => command,
+        Err(err) => return fail(err),
+    };
+    send_and_print(socket, &command)
+}
+
 pub(crate) fn fetch_status(socket: &Path) -> Result<Status, String> {
     let reply = send(socket, &Command::Status).map_err(|err| err.to_string())?;
     if !reply.ok {
@@ -236,6 +456,7 @@ pub(crate) fn yes_no(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use limina_ipc::PeerView;
 
     #[test]
     fn emergency_shortcut_label_tracks_effective_shortcut() {
@@ -245,5 +466,87 @@ mod tests {
         assert_eq!(emergency_shortcut_label(&status), "F12");
         status.emergency_shortcut = "RShift".to_owned();
         assert_eq!(emergency_shortcut_label(&status), "RShift");
+    }
+
+    fn peer_view(byte: u8, name: &str) -> PeerView {
+        PeerView {
+            peer_id: hex(&[byte; 16]),
+            name: name.to_owned(),
+            address: None,
+            connected: true,
+        }
+    }
+
+    #[test]
+    fn resolves_operate_devices_by_name_and_unique_prefix() {
+        let status = Status {
+            local_peer_id: hex(&[1; 16]),
+            local_name: Some("local".to_owned()),
+            peers: vec![peer_view(2, "desk"), peer_view(0xab, "tablet")],
+            ..Status::default()
+        };
+        assert_eq!(
+            resolve_operate_target(&status, "DESK").expect("case-insensitive name"),
+            hex(&[2; 16])
+        );
+        assert_eq!(
+            resolve_operate_target(&status, "AB").expect("uppercase prefix"),
+            hex(&[0xab; 16])
+        );
+        assert_eq!(
+            resolve_operate_target(&status, &hex(&[2; 16])).expect("full id"),
+            hex(&[2; 16])
+        );
+        let err = resolve_operate_target(&status, "LOCAL").expect_err("local target");
+        assert!(err.contains("cannot operate this device"));
+        let err = resolve_operate_target(&status, "phone").expect_err("unknown device");
+        assert!(err.contains("unknown"));
+        assert!(err.contains("desk"));
+        assert!(err.contains(&hex(&[2; 16])));
+    }
+
+    #[test]
+    fn rejects_ambiguous_operate_devices() {
+        let status = Status {
+            local_peer_id: hex(&[1; 16]),
+            local_name: Some("local".to_owned()),
+            peers: vec![
+                peer_view(2, "desk"),
+                peer_view(0xab, "desk"),
+                peer_view(0xac, "watch"),
+            ],
+            ..Status::default()
+        };
+        let err = resolve_operate_target(&status, "desk").expect_err("duplicate names");
+        assert!(err.contains("ambiguous"));
+        assert!(err.contains(&hex(&[2; 16])));
+        assert!(err.contains(&hex(&[0xab; 16])));
+
+        let err = resolve_operate_target(&status, "a").expect_err("ambiguous prefix");
+        assert!(err.contains("ambiguous"));
+        assert!(err.contains(&hex(&[0xab; 16])));
+        assert!(err.contains(&hex(&[0xac; 16])));
+    }
+
+    #[test]
+    fn operate_request_dispatches_operate_and_release() {
+        let status = Status {
+            local_peer_id: hex(&[1; 16]),
+            local_name: Some("local".to_owned()),
+            peers: vec![peer_view(2, "desk")],
+            ..Status::default()
+        };
+        assert_eq!(
+            operate_request(Some(&status), Some("desk"), false).expect("operate"),
+            Command::Operate {
+                target: hex(&[2; 16]),
+            }
+        );
+        assert_eq!(
+            operate_request(None, None, true).expect("release"),
+            Command::ReleaseTarget
+        );
+        assert!(operate_request(None, None, false).is_err());
+        assert!(operate_request(Some(&status), Some("phone"), false).is_err());
     }
 }

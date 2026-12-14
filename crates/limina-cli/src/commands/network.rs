@@ -4,7 +4,9 @@ use std::process::ExitCode;
 use limina_ipc::{Command, Status};
 
 use crate::cli::NetworkCommand;
-use crate::support::{fail, fetch_status, send_and_print, send_reply, yes_no};
+use crate::support::{
+    fail, fetch_status, resolve_network, resolve_network_target, send_and_print, send_reply, yes_no,
+};
 
 pub(crate) fn network_command(socket: &Path, action: NetworkCommand) -> ExitCode {
     let command = match action {
@@ -20,9 +22,36 @@ pub(crate) fn network_command(socket: &Path, action: NetworkCommand) -> ExitCode
             };
         }
         NetworkCommand::Create { name } => Command::NetworkCreate { name },
-        NetworkCommand::Activate { id } => Command::NetworkActivate { id },
-        NetworkCommand::Leave { id } => Command::NetworkLeave { network: id },
-        NetworkCommand::Close { id } => Command::NetworkClose { network: id },
+        NetworkCommand::Activate { id } => {
+            let status = match fetch_status(socket) {
+                Ok(status) => status,
+                Err(err) => return fail(err),
+            };
+            match resolve_network(&status, &id) {
+                Ok(id) => Command::NetworkActivate { id },
+                Err(err) => return fail(err),
+            }
+        }
+        NetworkCommand::Leave { id } => {
+            let status = match fetch_status(socket) {
+                Ok(status) => status,
+                Err(err) => return fail(err),
+            };
+            match resolve_network_target(&status, id.as_deref()) {
+                Ok(network) => Command::NetworkLeave { network },
+                Err(err) => return fail(err),
+            }
+        }
+        NetworkCommand::Close { id } => {
+            let status = match fetch_status(socket) {
+                Ok(status) => status,
+                Err(err) => return fail(err),
+            };
+            match resolve_network_target(&status, id.as_deref()) {
+                Ok(network) => Command::NetworkClose { network },
+                Err(err) => return fail(err),
+            }
+        }
         NetworkCommand::Pause { json } => {
             return send_reply(socket, &Command::Away, json);
         }
@@ -93,13 +122,25 @@ mod tests {
             parse_cli(&["limina", "network", "leave", "beta"]),
             CommandLine::Network {
                 action: NetworkCommand::Leave { id }
-            } if id == "beta"
+            } if id.as_deref() == Some("beta")
         ));
         assert!(matches!(
             parse_cli(&["limina", "network", "close", "gamma"]),
             CommandLine::Network {
                 action: NetworkCommand::Close { id }
-            } if id == "gamma"
+            } if id.as_deref() == Some("gamma")
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "network", "leave"]),
+            CommandLine::Network {
+                action: NetworkCommand::Leave { id: None }
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "network", "close"]),
+            CommandLine::Network {
+                action: NetworkCommand::Close { id: None }
+            }
         ));
         assert!(matches!(
             parse_cli(&["limina", "network", "pause", "--json"]),
@@ -141,5 +182,67 @@ mod tests {
         assert!(lines[1].contains("yes"));
         assert!(lines[1].contains("no"));
         assert!(lines[1].ends_with('1'));
+    }
+
+    #[test]
+    fn resolves_networks_by_name_prefix_and_active_default() {
+        let status = Status {
+            active_network: Some("aa000000000000000000000000000000".to_owned()),
+            networks: vec![
+                NetworkView {
+                    id: "aa000000000000000000000000000000".to_owned(),
+                    name: "Home".to_owned(),
+                    active: true,
+                    closed: false,
+                    membership_epoch: 1,
+                    members: Vec::new(),
+                    topology: None,
+                },
+                NetworkView {
+                    id: "ab000000000000000000000000000000".to_owned(),
+                    name: "Office".to_owned(),
+                    active: false,
+                    closed: false,
+                    membership_epoch: 1,
+                    members: Vec::new(),
+                    topology: None,
+                },
+                NetworkView {
+                    id: "bb000000000000000000000000000000".to_owned(),
+                    name: "Lab".to_owned(),
+                    active: false,
+                    closed: false,
+                    membership_epoch: 1,
+                    members: Vec::new(),
+                    topology: None,
+                },
+            ],
+            ..Status::default()
+        };
+        assert_eq!(
+            resolve_network(&status, "HOME").expect("case-insensitive name"),
+            "aa000000000000000000000000000000"
+        );
+        assert_eq!(
+            resolve_network(&status, "AB000000000000000000000000000000").expect("full id"),
+            "ab000000000000000000000000000000"
+        );
+        assert_eq!(
+            resolve_network(&status, "BB").expect("unique id prefix"),
+            "bb000000000000000000000000000000"
+        );
+        let err = resolve_network(&status, "a").expect_err("ambiguous prefix");
+        assert!(err.contains("ambiguous"));
+        assert!(err.contains("Home"));
+        assert!(err.contains("Office"));
+        let err = resolve_network(&status, "missing").expect_err("unknown network");
+        assert!(err.contains("unknown"));
+        assert!(err.contains("Lab"));
+        assert_eq!(
+            resolve_network_target(&status, None).expect("active default"),
+            "aa000000000000000000000000000000"
+        );
+        let err = resolve_network_target(&Status::default(), None).expect_err("no active");
+        assert!(err.contains("no active network"));
     }
 }

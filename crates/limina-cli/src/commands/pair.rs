@@ -27,15 +27,30 @@ pub(crate) fn pair_command(
             code_stdin,
             name,
             json,
-        })
-        | Some(PairCommand::Join {
+        }) => match default_pair_address(&connect)
+            .and_then(|connect| resolve_pair_code(code, code_stdin).map(|code| (connect, code)))
+        {
+            Ok((connect, code)) => send_reply(
+                socket,
+                &Command::PairConnect {
+                    connect,
+                    code,
+                    name,
+                },
+                json,
+            ),
+            Err(err) => fail(err),
+        },
+        Some(PairCommand::Join {
+            address,
+            join_code,
             connect,
             code,
             code_stdin,
             name,
             json,
-        }) => match resolve_pair_code(code, code_stdin) {
-            Ok(code) => send_reply(
+        }) => match resolve_pair_join(address, join_code, connect, code, code_stdin) {
+            Ok((connect, code)) => send_reply(
                 socket,
                 &Command::PairConnect {
                     connect,
@@ -63,10 +78,73 @@ fn legacy_pair_command(
         return Err("pair requires --code or --code-stdin (or use `limina pair join`)".to_owned());
     };
     Ok(Command::PairConnect {
-        connect,
+        connect: default_pair_address(&connect)?,
         code,
         name,
     })
+}
+
+fn resolve_pair_join(
+    address: Option<String>,
+    join_code: Option<String>,
+    connect: Option<String>,
+    code: Option<String>,
+    code_stdin: bool,
+) -> Result<(String, String), String> {
+    let address = match (address, connect) {
+        (Some(address), None) | (None, Some(address)) => address,
+        (Some(_), Some(_)) => {
+            return Err("provide either a positional address or --connect, not both".to_owned());
+        }
+        (None, None) => return Err("pair join requires an address".to_owned()),
+    };
+    if join_code.is_some() && code.is_some() {
+        return Err("provide exactly one pairing code source".to_owned());
+    }
+    let code = resolve_pair_code(join_code.or(code), code_stdin)?;
+    let address = default_pair_address(&address)?;
+    Ok((address, code))
+}
+
+fn default_pair_address(address: &str) -> Result<String, String> {
+    let address = address.trim();
+    if address.is_empty() {
+        return Err("pairing address must not be empty".to_owned());
+    }
+    if address.starts_with('[') {
+        let Some(close) = address.find(']') else {
+            return Err(format!("invalid pairing address {address:?}: missing ']'"));
+        };
+        let rest = &address[close + 1..];
+        if rest.is_empty() {
+            return Ok(format!("{address}:7382"));
+        }
+        if let Some(port) = rest.strip_prefix(':') {
+            if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Ok(address.to_owned());
+            }
+        }
+        return Err(format!(
+            "invalid pairing address {address:?}: port must be numeric"
+        ));
+    }
+    let colon_count = address.matches(':').count();
+    if colon_count == 0 {
+        return Ok(format!("{address}:7382"));
+    }
+    if colon_count == 1 {
+        let (host, port) = address.rsplit_once(':').expect("single colon");
+        if host.is_empty() {
+            return Err(format!("invalid pairing address {address:?}: missing host"));
+        }
+        if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Ok(address.to_owned());
+        }
+        return Err(format!(
+            "invalid pairing address {address:?}: port must be numeric"
+        ));
+    }
+    Ok(format!("[{address}]:7382"))
 }
 
 fn resolve_pair_code(code: Option<String>, code_stdin: bool) -> Result<String, String> {
@@ -319,6 +397,89 @@ mod tests {
             resolve_pair_code(Some("12345678".to_owned()), false).expect("code"),
             "12345678"
         );
+    }
+
+    #[test]
+    fn parses_join_positional_and_flag_forms() {
+        let CommandLine::Pair {
+            action:
+                Some(PairCommand::Join {
+                    address,
+                    join_code,
+                    connect: flag_connect,
+                    code: flag_code,
+                    code_stdin,
+                    name: None,
+                    json: false,
+                }),
+            ..
+        } = parse_cli(&["limina", "pair", "join", "192.0.2.20", "12345678"])
+        else {
+            panic!("pair join positional");
+        };
+        assert_eq!(address.as_deref(), Some("192.0.2.20"));
+        assert_eq!(join_code.as_deref(), Some("12345678"));
+        assert_eq!(flag_connect, None);
+        assert_eq!(flag_code, None);
+        assert!(!code_stdin);
+        assert_eq!(
+            resolve_pair_join(address, join_code, flag_connect, flag_code, code_stdin)
+                .expect("positional join"),
+            ("192.0.2.20:7382".to_owned(), "12345678".to_owned())
+        );
+
+        let CommandLine::Pair {
+            action:
+                Some(PairCommand::Join {
+                    address,
+                    join_code,
+                    connect: flag_connect,
+                    code: flag_code,
+                    code_stdin,
+                    name: Some(name),
+                    json,
+                }),
+            ..
+        } = parse_cli(&[
+            "limina",
+            "pair",
+            "join",
+            "--connect",
+            "192.0.2.20:9999",
+            "--code",
+            "87654321",
+            "--name",
+            "laptop",
+            "--json",
+        ])
+        else {
+            panic!("pair join flags");
+        };
+        assert_eq!(address, None);
+        assert_eq!(join_code, None);
+        assert_eq!(flag_connect.as_deref(), Some("192.0.2.20:9999"));
+        assert_eq!(flag_code.as_deref(), Some("87654321"));
+        assert_eq!(name, "laptop");
+        assert!(json);
+        assert_eq!(
+            resolve_pair_join(address, join_code, flag_connect, flag_code, code_stdin)
+                .expect("flag join"),
+            ("192.0.2.20:9999".to_owned(), "87654321".to_owned())
+        );
+
+        assert_eq!(
+            default_pair_address("192.0.2.20").expect("host default port"),
+            "192.0.2.20:7382"
+        );
+        assert_eq!(
+            default_pair_address("[::1]").expect("ipv6 default port"),
+            "[::1]:7382"
+        );
+        assert_eq!(
+            default_pair_address("[::1]:9999").expect("ipv6 explicit port"),
+            "[::1]:9999"
+        );
+        assert!(default_pair_address("192.0.2.20:").is_err());
     }
 
     #[test]

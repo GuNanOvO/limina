@@ -21,6 +21,8 @@ use limina_proto::Side;
 DAILY CONTROL
   limina capture on|off         Turn local capture on or off
   limina focus [claim|status]   Show or take input on this device
+  limina operate <DEVICE>       Send input to another device
+  limina operate --release      Release the remote target
   limina reconnect              Reconnect to the network
   limina network pause|resume   Pause or resume the active network
   limina remote-unlock on|off   Accept input while locked
@@ -43,7 +45,9 @@ DIAGNOSTICS & ADMIN
 
 EXAMPLES
   limina status
+  limina pair join 192.0.2.20 12345678
   limina pair join --connect 192.0.2.20:7382 --code 12345678
+  limina operate desk
   limina name set Studio
   limina capture off
 "
@@ -134,6 +138,19 @@ pub(crate) enum CommandLine {
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Send input to another device, or release the current remote target.
+    Operate {
+        /// Device name, full ID, or unique ID prefix.
+        #[arg(
+            value_name = "PEER",
+            conflicts_with = "release",
+            required_unless_present = "release"
+        )]
+        peer: Option<String>,
+        /// Release the remote target instead of selecting a device.
+        #[arg(long)]
+        release: bool,
     },
     /// Deprecated alias for `capture off`.
     #[command(hide = true)]
@@ -389,18 +406,18 @@ pub(crate) enum NetworkCommand {
     },
     /// Make a stored network active.
     Activate {
-        /// Stored network ID.
+        /// Network name, full ID, or unique ID prefix.
         id: String,
     },
     /// Leave a network and delete its local memberships.
     Leave {
-        /// Stored network ID.
-        id: String,
+        /// Network name, full ID, or unique ID prefix; defaults to the active network.
+        id: Option<String>,
     },
     /// Dissolve a network for every device.
     Close {
-        /// Stored network ID.
-        id: String,
+        /// Network name, full ID, or unique ID prefix; defaults to the active network.
+        id: Option<String>,
     },
     /// Temporarily pause the active network without leaving it.
     Pause {
@@ -431,6 +448,7 @@ pub(crate) enum PairCommand {
         json: bool,
     },
     /// Connect to another device's pairing listener.
+    #[command(hide = true)]
     Connect {
         /// Pairing address (loopback or LAN).
         #[arg(long)]
@@ -450,9 +468,15 @@ pub(crate) enum PairCommand {
     },
     /// Connect to another device with a pairing code (alias for connect).
     Join {
+        /// Pairing address; port 7382 is used when omitted.
+        #[arg(value_name = "ADDRESS", conflicts_with = "connect")]
+        address: Option<String>,
+        /// The 8-digit code shown by the other device.
+        #[arg(value_name = "CODE", conflicts_with_all = ["code", "code_stdin"])]
+        join_code: Option<String>,
         /// Pairing address (loopback or LAN).
         #[arg(long)]
-        connect: String,
+        connect: Option<String>,
         /// The 8-digit code shown by the other device.
         #[arg(long, conflicts_with = "code_stdin")]
         code: Option<String>,
@@ -518,9 +542,9 @@ pub(crate) enum TopologyCommand {
     Unlink {
         /// Device name, full ID, or unique ID prefix.
         name_or_id: String,
-        /// Side of this device to unlink.
+        /// Side of this device to unlink; optional when only one link exists.
         #[arg(long, value_enum)]
-        side: SideArg,
+        side: Option<SideArg>,
     },
 }
 
@@ -641,6 +665,24 @@ mod tests {
                 action: BlockCommand::List
             }
         ));
+    }
+
+    #[test]
+    fn parses_operate_commands() {
+        assert!(matches!(
+            parse_cli(&["limina", "operate", "desk"]),
+            CommandLine::Operate { peer, release: false }
+                if peer.as_deref() == Some("desk")
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "operate", "--release"]),
+            CommandLine::Operate {
+                peer: None,
+                release: true
+            }
+        ));
+        assert!(Cli::try_parse_from(["limina", "operate"]).is_err());
+        assert!(Cli::try_parse_from(["limina", "operate", "desk", "--release"]).is_err());
     }
 
     #[test]
