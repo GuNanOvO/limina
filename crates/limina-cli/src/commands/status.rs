@@ -127,6 +127,8 @@ mod tests {
             "emergency_hold_ms",
             "emergency_double_tap_ms",
             "emergency_allow_inactive",
+            "emergency_trigger_mode",
+            "emergency_tap_count",
             "watchdog_enabled",
             "watchdog_last_action",
             "watchdog_timeout_ms",

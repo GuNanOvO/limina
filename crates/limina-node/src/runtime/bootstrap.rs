@@ -143,6 +143,11 @@ pub(super) async fn run_inner(
         require_arm: false,
         seat: args.seat.clone(),
         emergency_allow_inactive: settings.emergency_allow_inactive,
+        emergency_trigger_mode: settings
+            .effective_emergency_trigger_mode()
+            .as_str()
+            .to_owned(),
+        emergency_tap_count: settings.emergency_tap_count,
         watchdog_last_action: String::new(),
         peers: initial_peers,
         layout: Some(initial_layout),

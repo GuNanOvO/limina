@@ -83,6 +83,12 @@ impl Runtime {
             status.emergency_hold_ms = self.settings.emergency_hold_ms;
             status.emergency_double_tap_ms = self.settings.emergency_double_tap_ms;
             status.emergency_allow_inactive = self.settings.emergency_allow_inactive;
+            status.emergency_trigger_mode = self
+                .settings
+                .effective_emergency_trigger_mode()
+                .as_str()
+                .to_owned();
+            status.emergency_tap_count = self.settings.emergency_tap_count;
             status.watchdog_enabled = self.settings.watchdog_enabled;
             status.watchdog_timeout_ms = self.settings.watchdog_timeout_ms;
             status.watchdog_threshold = self.settings.watchdog_threshold;

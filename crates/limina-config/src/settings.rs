@@ -1,6 +1,34 @@
 use super::*;
 use crate::identity::write_private;
 
+/// Trigger mode for the local emergency-focus gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmergencyTriggerMode {
+    Press,
+    Hold,
+    MultiTap,
+}
+
+impl EmergencyTriggerMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Press => "press",
+            Self::Hold => "hold",
+            Self::MultiTap => "multi_tap",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "press" => Some(Self::Press),
+            "hold" => Some(Self::Hold),
+            "multi_tap" | "multitap" => Some(Self::MultiTap),
+            _ => None,
+        }
+    }
+}
+
 /// Receiver-local preferences. This file is never synchronized to peers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -30,6 +58,13 @@ pub struct LocalSettings {
     pub emergency_double_tap_ms: u64,
     #[serde(default)]
     pub emergency_allow_inactive: bool,
+    /// Explicit emergency gesture trigger mode. Missing in legacy files,
+    /// where chord settings remain immediate and single-key settings keep
+    /// their existing hold/double-tap behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emergency_trigger_mode: Option<EmergencyTriggerMode>,
+    #[serde(default = "default_emergency_tap_count")]
+    pub emergency_tap_count: u32,
     /// Watchdog configuration.
     #[serde(default = "default_watchdog_enabled")]
     pub watchdog_enabled: bool,
@@ -71,6 +106,10 @@ fn default_emergency_double_tap_ms() -> u64 {
     350
 }
 
+fn default_emergency_tap_count() -> u32 {
+    2
+}
+
 fn default_watchdog_enabled() -> bool {
     true
 }
@@ -99,6 +138,8 @@ impl Default for LocalSettings {
             emergency_hold_ms: default_emergency_hold_ms(),
             emergency_double_tap_ms: default_emergency_double_tap_ms(),
             emergency_allow_inactive: false,
+            emergency_trigger_mode: None,
+            emergency_tap_count: default_emergency_tap_count(),
             watchdog_enabled: default_watchdog_enabled(),
             watchdog_timeout_ms: default_watchdog_timeout_ms(),
             watchdog_threshold: default_watchdog_threshold(),
@@ -109,6 +150,15 @@ impl Default for LocalSettings {
 }
 
 impl LocalSettings {
+    pub fn effective_emergency_trigger_mode(&self) -> EmergencyTriggerMode {
+        self.emergency_trigger_mode
+            .unwrap_or(if self.emergency_single_key {
+                EmergencyTriggerMode::Hold
+            } else {
+                EmergencyTriggerMode::Press
+            })
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
         let text = match fs::read_to_string(path) {
@@ -163,14 +213,21 @@ impl LocalSettings {
                 "emergency_shortcut must be <= 128 visible characters".to_owned(),
             ));
         }
-        if !(250..=5000).contains(&self.emergency_hold_ms) {
+        if self.emergency_hold_ms != 0 && !(250..=5000).contains(&self.emergency_hold_ms) {
             return Err(ConfigError::InvalidSettings(
-                "emergency_hold_ms must be 250..=5000".to_owned(),
+                "emergency_hold_ms must be 0 or 250..=5000".to_owned(),
             ));
         }
-        if !(100..=1000).contains(&self.emergency_double_tap_ms) {
+        if self.emergency_double_tap_ms != 0
+            && !(100..=1000).contains(&self.emergency_double_tap_ms)
+        {
             return Err(ConfigError::InvalidSettings(
-                "emergency_double_tap_ms must be 100..=1000".to_owned(),
+                "emergency_double_tap_ms must be 0 or 100..=1000".to_owned(),
+            ));
+        }
+        if !(2..=5).contains(&self.emergency_tap_count) {
+            return Err(ConfigError::InvalidSettings(
+                "emergency_tap_count must be 2..=5".to_owned(),
             ));
         }
         if !(500..=60_000).contains(&self.watchdog_timeout_ms) {

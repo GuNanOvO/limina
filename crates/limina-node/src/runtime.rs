@@ -1694,6 +1694,8 @@ mod local_settings_tests {
             emergency_hold_ms: Some(1200),
             emergency_double_tap_ms: Some(350),
             emergency_allow_inactive: None,
+            emergency_trigger_mode: Some("multi_tap".to_owned()),
+            emergency_tap_count: Some(3),
             watchdog_enabled: Some(true),
             watchdog_timeout_ms: Some(3000),
             watchdog_threshold: Some(3),
@@ -1713,6 +1715,11 @@ mod local_settings_tests {
         assert_eq!(settings.remote_unlock_grace_ms, 60_000);
         assert_eq!(settings.emergency_shortcut, "Ctrl+Alt+Shift+F12");
         assert!(settings.emergency_single_key);
+        assert_eq!(
+            settings.emergency_trigger_mode,
+            Some(limina_config::EmergencyTriggerMode::MultiTap)
+        );
+        assert_eq!(settings.emergency_tap_count, 3);
         assert!(settings.watchdog_enabled);
         assert_eq!(settings.watchdog_timeout_ms, 3000);
         assert_eq!(rules.len(), 2);
@@ -1727,6 +1734,16 @@ mod local_settings_tests {
             ..SettingsPatch::default()
         };
         assert!(apply_settings_patch(LocalSettings::default(), &invalid_scale).is_err());
+        let invalid_mode = SettingsPatch {
+            emergency_trigger_mode: Some("nope".to_owned()),
+            ..SettingsPatch::default()
+        };
+        assert!(apply_settings_patch(LocalSettings::default(), &invalid_mode).is_err());
+        let invalid_tap_count = SettingsPatch {
+            emergency_tap_count: Some(1),
+            ..SettingsPatch::default()
+        };
+        assert!(apply_settings_patch(LocalSettings::default(), &invalid_tap_count).is_err());
     }
 }
 

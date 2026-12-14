@@ -55,6 +55,16 @@ pub(super) fn apply_settings_patch(
     if let Some(allow_inactive) = patch.emergency_allow_inactive {
         settings.emergency_allow_inactive = allow_inactive;
     }
+    if let Some(mode) = patch.emergency_trigger_mode.as_deref() {
+        settings.emergency_trigger_mode = Some(
+            limina_config::EmergencyTriggerMode::parse(mode).ok_or_else(|| {
+                "emergency trigger mode must be press, hold, or multi_tap".to_owned()
+            })?,
+        );
+    }
+    if let Some(tap_count) = patch.emergency_tap_count {
+        settings.emergency_tap_count = tap_count;
+    }
     if let Some(enabled) = patch.watchdog_enabled {
         settings.watchdog_enabled = enabled;
     }
@@ -168,6 +178,11 @@ impl Runtime {
             status.emergency_hold_ms = settings.emergency_hold_ms;
             status.emergency_double_tap_ms = settings.emergency_double_tap_ms;
             status.emergency_allow_inactive = settings.emergency_allow_inactive;
+            status.emergency_trigger_mode = settings
+                .effective_emergency_trigger_mode()
+                .as_str()
+                .to_owned();
+            status.emergency_tap_count = settings.emergency_tap_count;
             status.watchdog_enabled = settings.watchdog_enabled;
             status.watchdog_timeout_ms = settings.watchdog_timeout_ms;
             status.watchdog_threshold = settings.watchdog_threshold;

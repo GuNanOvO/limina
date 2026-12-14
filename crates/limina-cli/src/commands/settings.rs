@@ -151,6 +151,8 @@ pub(crate) fn emergency_command(socket: &Path, action: EmergencyCommand) -> Exit
                     "single_key": status.emergency_single_key,
                     "hold_ms": status.emergency_hold_ms,
                     "double_tap_ms": status.emergency_double_tap_ms,
+                    "trigger_mode": status.emergency_trigger_mode,
+                    "tap_count": status.emergency_tap_count,
                     "allow_inactive": status.emergency_allow_inactive,
                     "behavior": "active",
                 });
@@ -161,6 +163,8 @@ pub(crate) fn emergency_command(socket: &Path, action: EmergencyCommand) -> Exit
                     println!("single_key:    {}", status.emergency_single_key);
                     println!("hold_ms:       {}", status.emergency_hold_ms);
                     println!("double_tap_ms: {}", status.emergency_double_tap_ms);
+                    println!("trigger_mode:  {}", status.emergency_trigger_mode);
+                    println!("tap_count:     {}", status.emergency_tap_count);
                     println!("allow_inactive: {}", status.emergency_allow_inactive);
                     println!("behavior:      active");
                     ExitCode::SUCCESS
@@ -173,6 +177,8 @@ pub(crate) fn emergency_command(socket: &Path, action: EmergencyCommand) -> Exit
             single_key,
             hold_ms,
             double_tap_ms,
+            trigger_mode,
+            tap_count,
             allow_inactive,
             json,
         } => {
@@ -180,6 +186,8 @@ pub(crate) fn emergency_command(socket: &Path, action: EmergencyCommand) -> Exit
                 && single_key.is_none()
                 && hold_ms.is_none()
                 && double_tap_ms.is_none()
+                && trigger_mode.is_none()
+                && tap_count.is_none()
                 && allow_inactive.is_none()
             {
                 return fail("emergency set requires at least one field");
@@ -192,6 +200,8 @@ pub(crate) fn emergency_command(socket: &Path, action: EmergencyCommand) -> Exit
                         emergency_single_key: single_key,
                         emergency_hold_ms: hold_ms,
                         emergency_double_tap_ms: double_tap_ms,
+                        emergency_trigger_mode: trigger_mode,
+                        emergency_tap_count: tap_count,
                         emergency_allow_inactive: allow_inactive,
                         ..SettingsPatch::default()
                     },

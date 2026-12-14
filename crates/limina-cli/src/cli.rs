@@ -248,6 +248,14 @@ pub(crate) enum EmergencyCommand {
         double_tap_ms: Option<u64>,
         #[arg(
             long,
+            value_name = "press|hold|multi_tap",
+            value_parser = ["press", "hold", "multi_tap", "multi-tap"]
+        )]
+        trigger_mode: Option<String>,
+        #[arg(long)]
+        tap_count: Option<u32>,
+        #[arg(
+            long,
             value_name = "BOOL",
             num_args = 0..=1,
             default_missing_value = "true"
@@ -583,6 +591,10 @@ mod tests {
                 "900",
                 "--double-tap-ms",
                 "300",
+                "--trigger-mode",
+                "multi_tap",
+                "--tap-count",
+                "3",
                 "--allow-inactive"
             ]),
             CommandLine::Emergency {
@@ -590,11 +602,29 @@ mod tests {
                     shortcut: Some(shortcut),
                     hold_ms: Some(900),
                     double_tap_ms: Some(300),
+                    trigger_mode: Some(mode),
+                    tap_count: Some(3),
                     allow_inactive: Some(true),
                     ..
                 }
-            } if shortcut == "Ctrl+Alt+Shift+F12"
+            } if shortcut == "Ctrl+Alt+Shift+F12" && mode == "multi_tap"
         ));
+        assert!(
+            Cli::try_parse_from([
+                "limina",
+                "emergency",
+                "set",
+                "--trigger-mode",
+                "multi-tap",
+                "--tap-count",
+                "2"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["limina", "emergency", "set", "--trigger-mode", "invalid"])
+                .is_err()
+        );
         assert!(matches!(
             parse_cli(&[
                 "limina",

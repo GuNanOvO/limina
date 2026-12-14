@@ -5,8 +5,8 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use limina_config::LocalSettings;
-use limina_input::shortcuts::{Shortcut, parse_shortcut};
+use limina_config::{EmergencyTriggerMode, LocalSettings};
+use limina_input::shortcuts::{Shortcut, is_modifier_key, parse_shortcut};
 use limina_proto::InputEvent;
 
 use crate::escape::RightShiftEscape;
@@ -19,6 +19,8 @@ const FALLBACK_SHORTCUT: &str = "Ctrl+Alt+Shift+F12";
 pub struct EmergencyConfig {
     pub shortcut: Shortcut,
     pub single_key: bool,
+    pub trigger_mode: Option<EmergencyTriggerMode>,
+    pub tap_count: u32,
     pub hold: Duration,
     pub double_tap: Duration,
     pub allow_inactive: bool,
@@ -36,19 +38,32 @@ impl EmergencyConfig {
             settings.emergency_shortcut.trim()
         };
         let shortcut = parse_shortcut(input).map_err(|err| err.to_string())?;
-        if settings.emergency_single_key
-            && (shortcut.keys.len() != 1 || !shortcut.modifiers.is_empty())
-        {
-            return Err("single-key emergency requires one non-modifier key".to_owned());
+        if settings.emergency_single_key && shortcut.keys.len() != 1 {
+            return Err("single-key emergency requires one key".to_owned());
+        }
+        if !(2..=5).contains(&settings.emergency_tap_count) {
+            return Err("emergency tap count must be 2..=5".to_owned());
         }
         Ok(Self {
             shortcut,
             single_key: settings.emergency_single_key,
+            trigger_mode: settings.emergency_trigger_mode,
+            tap_count: settings.emergency_tap_count,
             hold: Duration::from_millis(settings.emergency_hold_ms),
             double_tap: Duration::from_millis(settings.emergency_double_tap_ms),
             allow_inactive: settings.emergency_allow_inactive,
-            legacy_right_shift: fallback && !settings.emergency_single_key,
+            legacy_right_shift: fallback
+                && !settings.emergency_single_key
+                && settings.emergency_trigger_mode.is_none(),
         })
+    }
+
+    pub fn uses_single_key(&self) -> bool {
+        if self.trigger_mode.is_some() {
+            self.shortcut.keys.len() == 1
+        } else {
+            self.single_key || (self.shortcut.keys.len() == 1 && is_modifier_key(self.shortcut.key))
+        }
     }
 }
 
@@ -57,7 +72,9 @@ pub struct EmergencyGesture {
     config: EmergencyConfig,
     held: BTreeSet<u16>,
     chord_started: Option<Instant>,
+    chord_active: bool,
     last_press: Option<Instant>,
+    tap_progress: u32,
     fired: bool,
     right_shift: RightShiftEscape,
 }
@@ -68,7 +85,9 @@ impl EmergencyGesture {
             config,
             held: BTreeSet::new(),
             chord_started: None,
+            chord_active: false,
             last_press: None,
+            tap_progress: 0,
             fired: false,
             right_shift: RightShiftEscape::default(),
         }
@@ -82,7 +101,7 @@ impl EmergencyGesture {
         if event.kind != EVENT_KEY || event.value == 0 {
             return false;
         }
-        if self.config.single_key {
+        if self.config.uses_single_key() {
             return event.code == self.config.shortcut.key;
         }
         event.code == self.config.shortcut.key
@@ -90,6 +109,49 @@ impl EmergencyGesture {
                 .config
                 .shortcut
                 .matches(event.code, |code| self.held.contains(&code))
+    }
+
+    fn chord_matches(&self) -> bool {
+        self.held.contains(&self.config.shortcut.key)
+            && (self
+                .config
+                .shortcut
+                .matches(self.config.shortcut.key, |code| self.held.contains(&code))
+                || (self.config.shortcut.keys.len() > 1
+                    && self
+                        .config
+                        .shortcut
+                        .keys
+                        .iter()
+                        .all(|code| self.held.contains(code))))
+    }
+
+    fn fire(&mut self) -> bool {
+        self.fired = true;
+        self.chord_started = None;
+        self.last_press = None;
+        self.tap_progress = 0;
+        true
+    }
+
+    fn note_tap(&mut self, now: Instant) -> bool {
+        if self.config.double_tap.is_zero() {
+            return false;
+        }
+        if self
+            .last_press
+            .is_some_and(|last| now.saturating_duration_since(last) <= self.config.double_tap)
+        {
+            self.tap_progress = self.tap_progress.saturating_add(1);
+        } else {
+            self.tap_progress = 1;
+        }
+        self.last_press = Some(now);
+        if self.tap_progress >= self.config.tap_count {
+            self.fire()
+        } else {
+            false
+        }
     }
 
     pub fn observe(&mut self, event: InputEvent, now: Instant) -> bool {
@@ -106,6 +168,7 @@ impl EmergencyGesture {
             self.held.remove(&event.code);
             if self.config.shortcut.keys.contains(&event.code) {
                 self.chord_started = None;
+                self.chord_active = false;
             }
             if !self
                 .config
@@ -125,42 +188,59 @@ impl EmergencyGesture {
         if self.fired {
             return false;
         }
-        if self.config.single_key {
-            if event.code != self.config.shortcut.key {
-                return false;
-            }
-            // A single physical key is easier to hit accidentally, so it is
-            // accepted only as a deliberate hold or a double tap. A chord is
-            // unambiguous and fires on the press.
-            if !self.config.double_tap.is_zero() {
-                if self.last_press.is_some_and(|last| {
-                    now.saturating_duration_since(last) <= self.config.double_tap
-                }) {
-                    self.fired = true;
-                    self.last_press = None;
-                    self.chord_started = None;
-                    return true;
+        let single = self.config.uses_single_key();
+        let matched = if single {
+            event.code == self.config.shortcut.key
+        } else {
+            self.chord_matches()
+        };
+        if !matched {
+            return false;
+        }
+        match self.config.trigger_mode {
+            Some(EmergencyTriggerMode::Press) => self.fire(),
+            Some(EmergencyTriggerMode::Hold) => {
+                if self.config.hold.is_zero() {
+                    return false;
                 }
-                self.last_press = Some(now);
+                if single {
+                    self.chord_started.get_or_insert(now);
+                } else if !self.chord_active {
+                    self.chord_active = true;
+                    self.chord_started.get_or_insert(now);
+                }
+                false
             }
-            if !self.config.hold.is_zero() {
-                self.chord_started.get_or_insert(now);
+            Some(EmergencyTriggerMode::MultiTap) => {
+                if single {
+                    self.note_tap(now)
+                } else if !self.chord_active {
+                    self.chord_active = true;
+                    self.note_tap(now)
+                } else {
+                    false
+                }
             }
-            return false;
+            None if single => {
+                // Legacy single-key behavior: firing on a deliberate hold
+                // and/or double tap remains available together.
+                if !self.config.double_tap.is_zero() {
+                    if self.last_press.is_some_and(|last| {
+                        now.saturating_duration_since(last) <= self.config.double_tap
+                    }) {
+                        self.last_press = None;
+                        self.chord_started = None;
+                        return self.fire();
+                    }
+                    self.last_press = Some(now);
+                }
+                if !self.config.hold.is_zero() {
+                    self.chord_started.get_or_insert(now);
+                }
+                false
+            }
+            None => self.fire(),
         }
-        if !self
-            .config
-            .shortcut
-            .matches(event.code, |code| self.held.contains(&code))
-        {
-            return false;
-        }
-        // Chords are explicit and intentionally fire immediately; hold and
-        // double-tap settings apply to the accident-prone single-key mode.
-        self.fired = true;
-        self.chord_started = None;
-        self.last_press = None;
-        true
     }
 
     pub fn check(&mut self, now: Instant) -> bool {
@@ -173,11 +253,11 @@ impl EmergencyGesture {
         let Some(started) = self.chord_started else {
             return false;
         };
+        if self.config.hold.is_zero() {
+            return false;
+        }
         if now.saturating_duration_since(started) >= self.config.hold {
-            self.fired = true;
-            self.chord_started = None;
-            self.last_press = None;
-            true
+            self.fire()
         } else {
             false
         }
@@ -186,7 +266,9 @@ impl EmergencyGesture {
     pub fn reset(&mut self) {
         self.held.clear();
         self.chord_started = None;
+        self.chord_active = false;
         self.last_press = None;
+        self.tap_progress = 0;
         self.fired = false;
         self.right_shift.reset();
     }
@@ -412,6 +494,115 @@ mod tests {
         assert!(!gesture.observe(key(56, 1), now));
         assert!(gesture.consumes(&key(37, 1)));
         assert!(!gesture.consumes(&key(88, 1)));
+    }
+
+    #[test]
+    fn single_modifier_rshift_hold_800_triggers() {
+        let mut local = settings("RShift");
+        local.emergency_trigger_mode = Some(EmergencyTriggerMode::Hold);
+        local.emergency_hold_ms = 800;
+        local.emergency_double_tap_ms = 0;
+        let mut gesture =
+            EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
+        let now = Instant::now();
+        assert!(!gesture.observe(key(54, 1), now));
+        assert!(!gesture.check(now + Duration::from_millis(799)));
+        assert!(gesture.check(now + Duration::from_millis(800)));
+    }
+
+    #[test]
+    fn single_modifier_rshift_multi_tap_three_taps_triggers() {
+        let mut local = settings("RShift");
+        local.emergency_trigger_mode = Some(EmergencyTriggerMode::MultiTap);
+        local.emergency_tap_count = 3;
+        local.emergency_hold_ms = 0;
+        local.emergency_double_tap_ms = 350;
+        let mut gesture =
+            EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
+        let now = Instant::now();
+        assert!(!gesture.observe(key(54, 1), now));
+        assert!(!gesture.observe(key(54, 0), now));
+        assert!(!gesture.observe(key(54, 1), now + Duration::from_millis(100)));
+        assert!(!gesture.observe(key(54, 0), now + Duration::from_millis(100)));
+        assert!(gesture.observe(key(54, 1), now + Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn ctrl_alt_f12_hold_1000_and_chord_multi_tap() {
+        let mut local = settings("Ctrl+Alt+F12");
+        local.emergency_trigger_mode = Some(EmergencyTriggerMode::Hold);
+        local.emergency_hold_ms = 1000;
+        local.emergency_double_tap_ms = 0;
+        let mut gesture =
+            EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
+        let now = Instant::now();
+        assert!(!gesture.observe(key(29, 1), now));
+        assert!(!gesture.observe(key(56, 1), now));
+        assert!(!gesture.observe(key(88, 1), now));
+        assert!(!gesture.check(now + Duration::from_millis(999)));
+        assert!(gesture.check(now + Duration::from_millis(1000)));
+
+        let mut local = settings("Ctrl+Alt+K");
+        local.emergency_trigger_mode = Some(EmergencyTriggerMode::MultiTap);
+        local.emergency_tap_count = 2;
+        local.emergency_hold_ms = 0;
+        local.emergency_double_tap_ms = 350;
+        let mut gesture =
+            EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
+        let now = Instant::now();
+        for code in [29, 56, 37] {
+            assert!(!gesture.observe(key(code, 1), now));
+        }
+        for code in [37, 56, 29] {
+            assert!(!gesture.observe(key(code, 0), now));
+        }
+        assert!(!gesture.observe(key(29, 1), now + Duration::from_millis(100)));
+        assert!(!gesture.observe(key(56, 1), now + Duration::from_millis(100)));
+        assert!(gesture.observe(key(37, 1), now + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn press_mode_allows_single_keys_and_chords_together() {
+        let mut local = settings("F12");
+        local.emergency_trigger_mode = Some(EmergencyTriggerMode::Press);
+        let mut gesture =
+            EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
+        let now = Instant::now();
+        assert!(gesture.observe(key(88, 1), now));
+        assert!(!gesture.observe(key(88, 2), now));
+        assert!(!gesture.observe(key(88, 0), now));
+
+        let mut local = settings("Ctrl+Alt+K");
+        local.emergency_trigger_mode = Some(EmergencyTriggerMode::Press);
+        let mut gesture =
+            EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
+        assert!(!gesture.observe(key(29, 1), now));
+        assert!(!gesture.observe(key(56, 1), now));
+        assert!(gesture.observe(key(37, 1), now));
+    }
+
+    #[test]
+    fn zero_durations_disable_timing_gestures() {
+        let mut local = settings("RShift");
+        local.emergency_trigger_mode = Some(EmergencyTriggerMode::Hold);
+        local.emergency_hold_ms = 0;
+        local.emergency_double_tap_ms = 0;
+        local.validate().expect("zero durations are valid");
+        let mut gesture =
+            EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
+        let now = Instant::now();
+        assert!(!gesture.observe(key(54, 1), now));
+        assert!(!gesture.check(now + Duration::from_secs(10)));
+
+        let mut local = settings("RShift");
+        local.emergency_trigger_mode = Some(EmergencyTriggerMode::MultiTap);
+        local.emergency_double_tap_ms = 0;
+        let mut gesture =
+            EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
+        let now = Instant::now();
+        assert!(!gesture.observe(key(54, 1), now));
+        assert!(!gesture.observe(key(54, 0), now));
+        assert!(!gesture.observe(key(54, 1), now + Duration::from_millis(10)));
     }
 
     #[test]

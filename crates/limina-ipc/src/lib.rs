@@ -227,6 +227,10 @@ pub struct SettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emergency_allow_inactive: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emergency_trigger_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emergency_tap_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watchdog_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watchdog_timeout_ms: Option<u64>,
@@ -517,6 +521,10 @@ pub struct Status {
     pub emergency_double_tap_ms: u64,
     #[serde(default)]
     pub emergency_allow_inactive: bool,
+    #[serde(default)]
+    pub emergency_trigger_mode: String,
+    #[serde(default)]
+    pub emergency_tap_count: u32,
     #[serde(default)]
     pub watchdog_last_action: String,
     #[serde(default)]
@@ -876,6 +884,8 @@ mod tests {
                 emergency_hold_ms: 0,
                 emergency_double_tap_ms: 0,
                 emergency_allow_inactive: false,
+                emergency_trigger_mode: String::new(),
+                emergency_tap_count: 0,
                 watchdog_last_action: String::new(),
                 watchdog_enabled: false,
                 watchdog_timeout_ms: 0,
@@ -1013,6 +1023,7 @@ mod tests {
                 r#""conflict_cooldown_ms":0,"conflict_pointer_preempts":false,"#,
                 r#""emergency_shortcut":"","emergency_single_key":false,"emergency_hold_ms":0,"#,
                 r#""emergency_double_tap_ms":0,"emergency_allow_inactive":false,"#,
+                r#""emergency_trigger_mode":"","emergency_tap_count":0,"#,
                 r#""watchdog_last_action":"","watchdog_enabled":false,"#,
                 r#""watchdog_timeout_ms":0,"watchdog_threshold":0,"local_name":null}}"#,
             ),
@@ -1035,6 +1046,8 @@ mod tests {
                 emergency_hold_ms: Some(1200),
                 emergency_double_tap_ms: Some(350),
                 emergency_allow_inactive: None,
+                emergency_trigger_mode: None,
+                emergency_tap_count: None,
                 watchdog_enabled: Some(true),
                 watchdog_timeout_ms: Some(3000),
                 watchdog_threshold: Some(3),

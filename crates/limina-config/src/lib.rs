@@ -411,6 +411,28 @@ mod tests {
     }
 
     #[test]
+    fn legacy_settings_without_trigger_mode_keep_legacy_emergency_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        std::fs::write(
+            &path,
+            "emergency_shortcut = \"F12\"\nemergency_single_key = true\n",
+        )
+        .expect("write");
+        let settings = LocalSettings::load(&path).expect("load");
+        assert_eq!(settings.emergency_trigger_mode, None);
+        assert_eq!(settings.emergency_tap_count, 2);
+        assert_eq!(
+            settings.effective_emergency_trigger_mode(),
+            EmergencyTriggerMode::Hold
+        );
+        assert_eq!(
+            EmergencyTriggerMode::parse("multi-tap"),
+            Some(EmergencyTriggerMode::MultiTap)
+        );
+    }
+
+    #[test]
     fn explicit_watchdog_disable_round_trips() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.toml");
@@ -443,6 +465,8 @@ mod tests {
             emergency_hold_ms: 1200,
             emergency_double_tap_ms: 350,
             emergency_allow_inactive: true,
+            emergency_trigger_mode: Some(EmergencyTriggerMode::MultiTap),
+            emergency_tap_count: 3,
             watchdog_enabled: true,
             watchdog_timeout_ms: 3000,
             watchdog_threshold: 3,
@@ -468,6 +492,26 @@ mod tests {
             invalid.validate(),
             Err(ConfigError::InvalidSettings(_))
         ));
+        let zero_disabled = LocalSettings {
+            emergency_trigger_mode: Some(EmergencyTriggerMode::Hold),
+            emergency_hold_ms: 0,
+            emergency_double_tap_ms: 0,
+            emergency_tap_count: 5,
+            ..LocalSettings::default()
+        };
+        zero_disabled
+            .validate()
+            .expect("zero durations disable timing gestures");
+        for tap_count in [0, 1, 6] {
+            let invalid = LocalSettings {
+                emergency_tap_count: tap_count,
+                ..LocalSettings::default()
+            };
+            assert!(
+                invalid.validate().is_err(),
+                "tap count {tap_count} accepted"
+            );
+        }
     }
 
     #[test]

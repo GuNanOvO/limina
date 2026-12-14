@@ -156,9 +156,11 @@ pub(crate) fn print_status(status: &Status) {
         status.conflict_cooldown_ms, status.conflict_pointer_preempts
     );
     println!(
-        "emergency:   {} (single key {}, hold {} ms, double tap {} ms, inactive allowed {})",
+        "emergency:   {} (single key {}, mode {}, tap count {}, hold {} ms, double tap {} ms, inactive allowed {})",
         emergency_shortcut_label(status),
         status.emergency_single_key,
+        status.emergency_trigger_mode,
+        status.emergency_tap_count,
         status.emergency_hold_ms,
         status.emergency_double_tap_ms,
         status.emergency_allow_inactive
@@ -220,4 +222,19 @@ pub(crate) fn short_id(id: &str) -> &str {
 
 pub(crate) fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emergency_shortcut_label_tracks_effective_shortcut() {
+        let mut status = Status::default();
+        assert_eq!(emergency_shortcut_label(&status), "Ctrl+Alt+Shift+F12");
+        status.emergency_single_key = true;
+        assert_eq!(emergency_shortcut_label(&status), "F12");
+        status.emergency_shortcut = "RShift".to_owned();
+        assert_eq!(emergency_shortcut_label(&status), "RShift");
+    }
 }

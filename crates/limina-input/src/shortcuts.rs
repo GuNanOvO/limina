@@ -112,6 +112,13 @@ impl Shortcut {
             keys.push(code);
         }
         let Some(key) = terminal else {
+            if keys.len() == 1 && modifier_bit(keys[0]) != 0 {
+                return Ok(Self {
+                    modifiers,
+                    key: keys[0],
+                    keys,
+                });
+            }
             return Err(ShortcutError {
                 input: input.to_owned(),
                 reason: "chord must include a non-modifier key",
@@ -182,6 +189,10 @@ impl Shortcut {
                     }
             })
     }
+}
+
+pub fn is_modifier_key(code: u16) -> bool {
+    modifier_bit(code) != 0
 }
 
 fn modifier_code(name: &str) -> Option<u16> {
@@ -454,6 +465,22 @@ mod tests {
         assert_eq!(
             parse_shortcut(" ctrl + alt + delete ").expect("cad").key,
             111
+        );
+        assert_eq!(
+            parse_shortcut("RShift").expect("rshift"),
+            Shortcut {
+                modifiers: ModifierMask::SHIFT,
+                key: 54,
+                keys: vec![54],
+            }
+        );
+        assert_eq!(
+            parse_shortcut("RCtrl").expect("rctrl"),
+            Shortcut {
+                modifiers: ModifierMask::CTRL,
+                key: 97,
+                keys: vec![97],
+            }
         );
         assert!(parse_shortcut("Ctrl+Shift").is_err());
         assert!(parse_shortcut("Ctrl+Nope").is_err());
