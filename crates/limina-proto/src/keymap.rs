@@ -501,7 +501,7 @@ pub const MAPPINGS: &[Mapping] = &[
     m(
         69,
         HidUsage::keyboard(0x53),
-        Some(ScanCode::plain(0x45)),
+        Some(ScanCode::extended(0x45)),
         Some(0x90),
     ), // Num Lock
     m(
@@ -1066,7 +1066,7 @@ pub fn evdev_from_name(name: &str) -> Option<u16> {
         "suspend" => 205,
         "leftmeta" | "leftsuper" | "super" | "win" | "command" => 125,
         "rightmeta" | "rightsuper" => 126,
-        "menu" => 139,
+        "menu" => 127,
         "nextsong" | "nexttrack" => 163,
         "playpause" => 164,
         "prevsong" | "previoustrack" => 165,
@@ -1211,6 +1211,12 @@ mod tests {
         assert_eq!(evdev_to_hid(KEY_KPENTER), Some(HidUsage::keyboard(0x58)));
         assert_eq!(evdev_to_scan(KEY_KPENTER), Some(ScanCode::extended(0x1C)));
         assert_eq!(evdev_to_vk(KEY_KPENTER), None);
+    }
+
+    #[test]
+    fn numlock_is_extended_and_menu_uses_the_application_key() {
+        assert_eq!(evdev_to_scan(69), Some(ScanCode::extended(0x45)));
+        assert_eq!(evdev_from_name("menu"), Some(KEY_COMPOSE));
     }
 
     #[test]

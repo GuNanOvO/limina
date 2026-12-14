@@ -123,7 +123,13 @@ impl Injector {
             return Ok(());
         }
         let events = self.held.release_events();
-        self.apply(&events)
+        let mut first_error = None;
+        for event in events {
+            if let Err(err) = self.apply(&[event]) {
+                first_error.get_or_insert(err);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     fn flush(&mut self, pending: &mut Pending) -> io::Result<()> {

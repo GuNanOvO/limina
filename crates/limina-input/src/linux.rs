@@ -661,7 +661,13 @@ impl Injector {
             return Ok(());
         }
         let events = self.held.release_events();
-        self.apply(&events)
+        let mut first_error = None;
+        for event in events {
+            if let Err(err) = self.apply(&[event]) {
+                first_error.get_or_insert(err);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -842,6 +848,39 @@ mod tests {
         let mut held = HeldInput::default();
         held.observe(&event(EV_KEY, 125, 1));
         assert!(is_blocked_key(&event(EV_KEY, 38, 1), &held));
+    }
+
+    #[test]
+    fn blocked_key_release_is_never_blocked() {
+        let mut held = HeldInput::default();
+        held.observe(&event(EV_KEY, KEY_LEFTCTRL, 1));
+        held.observe(&event(EV_KEY, KEY_LEFTALT, 1));
+        assert!(is_blocked_key(&event(EV_KEY, KEY_DELETE, 1), &held));
+        assert!(!is_blocked_key(&event(EV_KEY, KEY_DELETE, 0), &held));
+        assert!(!is_blocked_key(&event(EV_KEY, 38, 0), &held));
+    }
+
+    #[test]
+    fn release_events_puts_modifiers_last() {
+        let mut held = HeldInput::default();
+        held.observe(&event(EV_KEY, KEY_LEFTCTRL, 1));
+        held.observe(&event(EV_KEY, KEY_LEFTALT, 1));
+        held.observe(&event(EV_KEY, KeyCode::KEY_A.0, 1));
+        held.observe(&event(EV_KEY, KeyCode::BTN_LEFT.0, 1));
+        let releases = held.release_events();
+        let position = |code| {
+            releases
+                .iter()
+                .position(|event| event.kind == EV_KEY && event.code == code)
+                .expect("release present")
+        };
+        let key = position(KeyCode::KEY_A.0);
+        let button = position(KeyCode::BTN_LEFT.0);
+        let ctrl = position(KEY_LEFTCTRL);
+        let alt = position(KEY_LEFTALT);
+        assert!(key < ctrl && key < alt);
+        assert!(button < ctrl && button < alt);
+        assert_eq!(releases.last(), Some(&event(EV_SYN, SYN_REPORT, 0)));
     }
 
     #[test]

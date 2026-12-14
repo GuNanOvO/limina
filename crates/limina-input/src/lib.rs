@@ -11,6 +11,7 @@ use std::io;
 use std::path::PathBuf;
 
 use limina_proto::InputEvent as WireEvent;
+use limina_proto::keymap::modifier;
 
 pub mod pointer;
 pub mod shortcuts;
@@ -95,7 +96,12 @@ impl HeldInput {
 
     pub fn release_events(&self) -> Vec<WireEvent> {
         let mut events = Vec::with_capacity(self.keys.len() + self.buttons.len() + 1);
-        for code in self.keys.iter().copied() {
+        let (modifiers, keys): (Vec<_>, Vec<_>) = self
+            .keys
+            .iter()
+            .copied()
+            .partition(|code| modifier(*code).is_some());
+        for code in keys {
             events.push(WireEvent {
                 kind: EV_KEY,
                 code,
@@ -103,6 +109,13 @@ impl HeldInput {
             });
         }
         for code in self.buttons.iter().copied() {
+            events.push(WireEvent {
+                kind: EV_KEY,
+                code,
+                value: 0,
+            });
+        }
+        for code in modifiers {
             events.push(WireEvent {
                 kind: EV_KEY,
                 code,
@@ -129,7 +142,7 @@ pub fn is_button(code: u16) -> bool {
 /// Dangerous remote keys that can escape the desktop session or power off
 /// the machine. VT switches are blocked only in the Ctrl+Alt combination.
 pub fn is_blocked_key(event: &WireEvent, held: &HeldInput) -> bool {
-    if event.kind != EV_KEY {
+    if event.kind != EV_KEY || event.value == 0 {
         return false;
     }
     if matches!(
