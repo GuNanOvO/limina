@@ -154,12 +154,12 @@ impl Runtime {
         let desired = self.session.capture_desired(self.focus, self.local);
         self.apply_capture(desired).await;
         match pending.side {
-            Some(side) => tracing::info!(
+            Some(side) => tracing::info!(target: "limina_node::runtime",
                 elapsed_us = elapsed.as_micros() as u64,
                 side = side.as_str(),
                 "edge switch completed"
             ),
-            None => tracing::info!(
+            None => tracing::info!(target: "limina_node::runtime",
                 elapsed_us = elapsed.as_micros() as u64,
                 target = %hex(&pending.target.0),
                 "manual target switch completed"
@@ -210,7 +210,7 @@ impl Runtime {
                 },
             )
             .await;
-        tracing::info!(peer = %hex(&target.0), side = side.as_str(), "input lease returned");
+        tracing::info!(target: "limina_node::runtime", peer = %hex(&target.0), side = side.as_str(), "input lease returned");
         let _ = reply.send(Reply::ok("focus returned", None));
     }
 
@@ -326,7 +326,7 @@ impl Runtime {
                 },
             )
             .await;
-        tracing::info!(
+        tracing::info!(target: "limina_node::runtime",
             owner = %hex(&lease.source.0),
             next = %hex(&target.0),
             epoch = lease.epoch,
@@ -449,7 +449,7 @@ impl Runtime {
                 },
             )
             .await;
-        tracing::info!(
+        tracing::info!(target: "limina_node::runtime",
             from = %hex(&from.0),
             next = %hex(&to.0),
             from_epoch = epoch,
@@ -492,7 +492,7 @@ impl Runtime {
             return;
         }
         self.handoff.target.reject(&reason);
-        tracing::warn!(
+        tracing::warn!(target: "limina_node::runtime",
             owner = %hex(&peer.0),
             candidate = %hex(&to.0),
             handoff_id,
@@ -535,7 +535,7 @@ impl Runtime {
                 self.apply_capture(desired).await;
                 self.flush_handoff_buffer_to(lease.target, lease.epoch)
                     .await;
-                tracing::info!(
+                tracing::info!(target: "limina_node::runtime",
                     from = %hex(&handoff.from.0),
                     next = %hex(&handoff.next.0),
                     epoch = lease.epoch,
@@ -572,7 +572,7 @@ impl Runtime {
                 self.pending_input_ack = None;
                 self.shortcut_filter.reset();
                 self.stop_outbound().await;
-                tracing::warn!(
+                tracing::warn!(target: "limina_node::runtime",
                     from = %hex(&handoff.from.0),
                     next = %hex(&handoff.next.0),
                     ?reason,
@@ -626,7 +626,7 @@ impl Runtime {
         } else {
             self.handoff.buffer.clear();
         }
-        tracing::warn!(
+        tracing::warn!(target: "limina_node::runtime",
             from = %hex(&handoff.from.0),
             next = %hex(&handoff.next.0),
             handoff_id = handoff.handoff_id,
@@ -784,7 +784,7 @@ impl Runtime {
             self.sync_focus_projection();
             let desired = self.session.capture_desired(self.focus, self.local);
             self.apply_capture(desired).await;
-            tracing::info!(
+            tracing::info!(target: "limina_node::runtime",
                 peer = %hex(&peer.0),
                 epoch,
                 "reciprocal claim won by the smaller source; outbound released"
@@ -817,7 +817,7 @@ impl Runtime {
             )
             .await;
         self.flush_early_pointer(peer, epoch).await;
-        tracing::info!(peer = %hex(&peer.0), epoch, side = ?side, along, to_output, global_x, global_y, aligned, "input lease granted");
+        tracing::info!(target: "limina_node::runtime", peer = %hex(&peer.0), epoch, side = ?side, along, to_output, global_x, global_y, aligned, "input lease granted");
     }
 
     pub(super) async fn on_lease_ack(
@@ -919,7 +919,7 @@ impl Runtime {
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         let desired = self.session.capture_desired(self.focus, self.local);
         self.apply_capture(desired).await;
-        tracing::warn!(peer = %hex(&peer.0), epoch, %reason, "input lease rejected");
+        tracing::warn!(target: "limina_node::runtime", peer = %hex(&peer.0), epoch, %reason, "input lease rejected");
         self.mesh
             .send(
                 peer,
@@ -967,7 +967,7 @@ impl Runtime {
             self.sync_focus_projection();
             let desired = self.session.capture_desired(self.focus, self.local);
             self.apply_capture(desired).await;
-            tracing::info!(peer = %hex(&lease.source.0), epoch, "inbound lease released by source");
+            tracing::info!(target: "limina_node::runtime", peer = %hex(&lease.source.0), epoch, "inbound lease released by source");
             return;
         }
         if source == self.local && target == peer {
@@ -1018,7 +1018,7 @@ impl Runtime {
             send_helper(&self.helper, HelperCommand::ReleaseAll).await;
             let desired = self.session.capture_desired(self.focus, self.local);
             self.apply_capture(desired).await;
-            tracing::info!(peer = %hex(&peer.0), epoch, "outbound lease released by target");
+            tracing::info!(target: "limina_node::runtime", peer = %hex(&peer.0), epoch, "outbound lease released by target");
         }
     }
 
@@ -1075,7 +1075,7 @@ impl Runtime {
         self.leases
             .record_rejection(peer, lease.epoch, reason.clone());
         self.last_input_reject = Some((peer, epoch, reason.clone()));
-        tracing::warn!(
+        tracing::warn!(target: "limina_node::runtime",
             peer = %hex(&peer.0),
             epoch,
             seq,
