@@ -10,6 +10,140 @@ use super::super::AgentApp;
 use super::super::canvas::{canvas_shapes, side_aligned_position, topology_canvas};
 use super::super::modals::network_switcher;
 use super::super::theme::*;
+use super::status::device_name_control;
+
+pub(crate) fn is_single_device_network(
+    nodes: &[limina_proto::TopologyNode],
+    local: Option<limina_proto::PeerId>,
+) -> bool {
+    nodes.len() == 1 && local == Some(nodes[0].peer)
+}
+
+fn legend_entries() -> [(Key, bool); 2] {
+    [
+        (Key::LayoutLegendConnected, true),
+        (Key::LayoutLegendUnplaced, false),
+    ]
+}
+
+fn draw_legend_swatch(ui: &mut egui::Ui, solid: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 14.0), egui::Sense::hover());
+    let painter = ui.painter();
+    if solid {
+        let y = rect.center().y;
+        painter.line_segment(
+            [
+                egui::pos2(rect.left() + 2.0, y),
+                egui::pos2(rect.right() - 2.0, y),
+            ],
+            egui::Stroke::new(2.0_f32, ACCENT),
+        );
+    } else {
+        let card = rect.shrink(2.0);
+        let points = [
+            (card.left_top(), card.right_top()),
+            (card.right_top(), card.right_bottom()),
+            (card.right_bottom(), card.left_bottom()),
+            (card.left_bottom(), card.left_top()),
+        ];
+        for (start, end) in points {
+            painter.add(egui::Shape::dashed_line(
+                &[start, end],
+                egui::Stroke::new(1.0_f32, MUTED),
+                4.0,
+                3.0,
+            ));
+        }
+    }
+}
+
+fn layout_legend(ui: &mut egui::Ui) {
+    ui.horizontal_wrapped(|ui| {
+        for (key, solid) in legend_entries() {
+            draw_legend_swatch(ui, solid);
+            ui.add_space(5.0);
+            ui.label(muted(t(key), 11.0));
+            ui.add_space(12.0);
+        }
+    });
+}
+
+fn copy_id_button(ui: &mut egui::Ui, id: &str) -> bool {
+    let (_, rect) = ui.allocate_space(egui::vec2(24.0, 24.0));
+    let response = ui.interact(
+        rect,
+        egui::Id::new(("copy-id-button", id)),
+        egui::Sense::click(),
+    );
+    let hovered = response.hovered();
+    let border = if hovered { ACCENT } else { MUTED };
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        0.0,
+        if hovered {
+            egui::Color32::from_rgb(251, 244, 245)
+        } else {
+            CANVAS
+        },
+    );
+    painter.rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let center = rect.center();
+    let back = egui::Rect::from_min_size(center + egui::vec2(-6.0, -6.0), egui::vec2(8.0, 8.0));
+    let front = egui::Rect::from_min_size(center + egui::vec2(-2.0, -2.0), egui::vec2(8.0, 8.0));
+    let icon = egui::Stroke::new(1.2_f32, if hovered { INK } else { MUTED });
+    painter.rect_stroke(back, 1.0, icon, egui::StrokeKind::Inside);
+    painter.rect_filled(front, 1.0, CANVAS);
+    painter.rect_stroke(front, 1.0, icon, egui::StrokeKind::Inside);
+    response.on_hover_text(t(Key::CommonCopyId)).clicked()
+}
+
+fn apply_copy_id(ctx: &egui::Context, model: &mut Model, id: &str) {
+    ctx.copy_text(id.to_owned());
+    model.notice = Some(t(Key::CommonCopied).to_owned());
+}
+
+fn single_device_card(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    local: limina_proto::PeerId,
+    connected: bool,
+    actions: &UnboundedSender<Action>,
+    copied_id: &mut Option<String>,
+) {
+    let full_id = peer_hex(local);
+    AgentApp::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(semibold(t(Key::LayoutOnlyThisDevice), 16.0));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(label(t(Key::CommonThisNode)));
+            if copy_id_button(ui, &full_id) {
+                *copied_id = Some(full_id.clone());
+            }
+            let status = if connected {
+                t(Key::CommonOnline)
+            } else {
+                t(Key::CommonOffline)
+            };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(muted(status, 12.0));
+            });
+        });
+        ui.add_space(8.0);
+        device_name_control(ui, model, actions);
+        ui.add_space(12.0);
+        let width = ui.available_width();
+        if AgentApp::primary_button(ui, t(Key::CommonAddDevice), width).clicked() {
+            let _ = actions.send(Action::Pair);
+        }
+    });
+}
 
 fn parse_peer_id(text: &str) -> Option<limina_proto::PeerId> {
     if text.len() != 32 {
@@ -78,7 +212,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     ui.add_space(16.0);
     ui.label(display(t(Key::LayoutTitle), 29.0));
     ui.add_space(6.0);
-    ui.label(muted(t(Key::LayoutDescription), 13.0));
+    layout_legend(ui);
     ui.add_space(12.0);
     let Some(active) = model.status.active_network.clone() else {
         egui::Frame::new()
@@ -168,16 +302,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
 
     let local = parse_peer_id(&model.status.local_peer_id);
     let names = DeviceDirectory::from_status(&model.status);
-    topology_canvas(
-        ui,
-        &topology,
-        &network.id,
-        &model.status.peer_outputs,
-        local,
-        actions,
-        &mut model.error,
-    );
-    ui.add_space(10.0);
+    let single_device = is_single_device_network(topology.nodes(), local);
     let mut nodes = topology.nodes().to_vec();
     nodes.sort_by_key(|node| {
         (
@@ -192,139 +317,162 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
         limina_proto::Side,
         Option<limina_proto::PeerId>,
     )> = None;
-    for node in &nodes {
-        let is_local = local == Some(node.peer);
-        let connected = (is_local
-            || model
-                .status
-                .peers
-                .iter()
-                .any(|peer| peer.peer_id == peer_hex(node.peer) && peer.connected))
-            && node.presence == limina_proto::NodePresence::Active;
-        let available = node.presence == limina_proto::NodePresence::Active;
-        let full_id = peer_hex(node.peer);
-        egui::Frame::new()
-            .fill(if !available {
-                egui::Color32::from_rgb(238, 236, 237)
-            } else if is_local {
-                egui::Color32::from_rgb(251, 244, 245)
-            } else {
-                CANVAS
-            })
-            .stroke(egui::Stroke::new(
-                if is_local { 2.0_f32 } else { 1.2_f32 },
-                if is_local { ACCENT } else { INK },
-            ))
-            .corner_radius(0)
-            .inner_margin(egui::Margin::same(14))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let name = names.label(&full_id);
-                    ui.label(semibold(name, 16.0));
-                    let id = ui
-                        .add(
-                            egui::Label::new(muted(t(Key::CommonCopyId), 12.0))
-                                .sense(egui::Sense::click()),
-                        )
-                        .on_hover_text(t(Key::CommonCopyId));
-                    if id.clicked() {
-                        copied_id = Some(full_id.clone());
-                    }
-                    if is_local {
-                        ui.label(label(t(Key::CommonThisNode)));
-                    }
-                    let status = if connected {
-                        t(Key::CommonOnline)
-                    } else {
-                        t(Key::CommonOffline)
-                    };
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(muted(status, 12.0));
-                    });
-                });
-                ui.add_space(6.0);
-                egui::Grid::new(("device-sides", node.peer.0))
-                    .num_columns(4)
-                    .spacing(egui::vec2(8.0, 8.0))
-                    .show(ui, |ui| {
-                        for pair in [
-                            [limina_proto::Side::Left, limina_proto::Side::Right],
-                            [limina_proto::Side::Top, limina_proto::Side::Bottom],
-                        ] {
-                            for side in pair {
-                                ui.label(label(t(side_display(side))));
-                                let current = topology_neighbour(&topology, node.peer, side);
-                                let current_label = current
-                                    .map(|peer| names.label(&peer_hex(peer)))
-                                    .unwrap_or_else(|| t(Key::CommonUnassigned).to_owned());
-                                ui.scope(|ui| {
-                                    AgentApp::style_combo(ui);
-                                    egui::ComboBox::from_id_salt((
-                                        "device-side",
-                                        node.peer.0,
-                                        side as u8,
-                                    ))
-                                    .selected_text(current_label.clone())
-                                    .width(175.0)
-                                    .show_ui(ui, |ui| {
-                                        AgentApp::style_combo(ui);
-                                        if ui
-                                            .selectable_label(
-                                                current.is_none(),
-                                                t(Key::CommonUnassigned),
-                                            )
-                                            .clicked()
-                                        {
-                                            edit = Some((node.peer, side, None));
-                                        }
-                                        for other in &nodes {
-                                            if other.peer == node.peer {
-                                                continue;
-                                            }
-                                            if ui
-                                                .selectable_label(
-                                                    current == Some(other.peer),
-                                                    names.label(&peer_hex(other.peer)),
-                                                )
-                                                .clicked()
-                                            {
-                                                edit = Some((node.peer, side, Some(other.peer)));
-                                            }
-                                        }
-                                    });
-                                });
-                            }
-                            ui.end_row();
+    if single_device {
+        if let (Some(node), Some(local)) = (nodes.first(), local) {
+            single_device_card(
+                ui,
+                model,
+                local,
+                node.presence == limina_proto::NodePresence::Active,
+                actions,
+                &mut copied_id,
+            );
+        }
+    } else {
+        topology_canvas(
+            ui,
+            &topology,
+            &network.id,
+            &model.status.peer_outputs,
+            local,
+            actions,
+            &mut model.error,
+        );
+        ui.add_space(10.0);
+        for node in &nodes {
+            let is_local = local == Some(node.peer);
+            let connected = (is_local
+                || model
+                    .status
+                    .peers
+                    .iter()
+                    .any(|peer| peer.peer_id == peer_hex(node.peer) && peer.connected))
+                && node.presence == limina_proto::NodePresence::Active;
+            let available = node.presence == limina_proto::NodePresence::Active;
+            let full_id = peer_hex(node.peer);
+            egui::Frame::new()
+                .fill(if !available {
+                    egui::Color32::from_rgb(238, 236, 237)
+                } else if is_local {
+                    egui::Color32::from_rgb(251, 244, 245)
+                } else {
+                    CANVAS
+                })
+                .stroke(egui::Stroke::new(
+                    if is_local { 2.0_f32 } else { 1.2_f32 },
+                    if is_local { ACCENT } else { INK },
+                ))
+                .corner_radius(0)
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let name = names.label(&full_id);
+                        ui.label(semibold(name, 16.0));
+                        if copy_id_button(ui, &full_id) {
+                            copied_id = Some(full_id.clone());
                         }
+                        if is_local {
+                            ui.label(label(t(Key::CommonThisNode)));
+                        }
+                        let status = if connected {
+                            t(Key::CommonOnline)
+                        } else {
+                            t(Key::CommonOffline)
+                        };
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(muted(status, 12.0));
+                        });
                     });
-                if let Some(action) = manual_control_action(
-                    is_local,
-                    connected,
-                    model
-                        .status
-                        .outbound
-                        .as_ref()
-                        .map(|lease| lease.target.as_str()),
-                    &full_id,
-                ) {
-                    ui.add_space(8.0);
-                    let label = if matches!(action, Action::ReleaseTarget) {
-                        t(Key::CommonReturnLocal)
-                    } else {
-                        t(Key::CommonControlDevice)
-                    };
-                    if AgentApp::secondary_button(ui, label, 168.0).clicked() {
-                        let _ = actions.send(action);
+                    ui.add_space(6.0);
+                    egui::Grid::new(("device-sides", node.peer.0))
+                        .num_columns(4)
+                        .spacing(egui::vec2(8.0, 8.0))
+                        .show(ui, |ui| {
+                            for pair in [
+                                [limina_proto::Side::Left, limina_proto::Side::Right],
+                                [limina_proto::Side::Top, limina_proto::Side::Bottom],
+                            ] {
+                                for side in pair {
+                                    ui.label(label(t(side_display(side))));
+                                    let current = topology_neighbour(&topology, node.peer, side);
+                                    let current_label = current
+                                        .map(|peer| names.label(&peer_hex(peer)))
+                                        .unwrap_or_else(|| t(Key::CommonUnassigned).to_owned());
+                                    ui.scope(|ui| {
+                                        AgentApp::style_combo(ui);
+                                        egui::ComboBox::from_id_salt((
+                                            "device-side",
+                                            node.peer.0,
+                                            side as u8,
+                                        ))
+                                        .selected_text(current_label.clone())
+                                        .width(175.0)
+                                        .show_ui(
+                                            ui,
+                                            |ui| {
+                                                AgentApp::style_combo(ui);
+                                                if ui
+                                                    .selectable_label(
+                                                        current.is_none(),
+                                                        t(Key::CommonUnassigned),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    edit = Some((node.peer, side, None));
+                                                }
+                                                for other in &nodes {
+                                                    if other.peer == node.peer {
+                                                        continue;
+                                                    }
+                                                    if ui
+                                                        .selectable_label(
+                                                            current == Some(other.peer),
+                                                            names.label(&peer_hex(other.peer)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        edit = Some((
+                                                            node.peer,
+                                                            side,
+                                                            Some(other.peer),
+                                                        ));
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    if let Some(action) = manual_control_action(
+                        is_local,
+                        connected,
+                        model
+                            .status
+                            .outbound
+                            .as_ref()
+                            .map(|lease| lease.target.as_str()),
+                        &full_id,
+                    ) {
+                        ui.add_space(8.0);
+                        let label = if matches!(action, Action::ReleaseTarget) {
+                            t(Key::CommonReturnLocal)
+                        } else {
+                            t(Key::CommonControlDevice)
+                        };
+                        if AgentApp::secondary_button(ui, label, 168.0).clicked() {
+                            let _ = actions.send(action);
+                        }
                     }
-                }
-            });
-        ui.add_space(8.0);
+                });
+            ui.add_space(8.0);
+        }
     }
 
     if let Some(id) = copied_id {
-        ui.ctx().copy_text(id);
-        model.notice = Some(t(Key::CommonCopied).to_owned());
+        apply_copy_id(ui.ctx(), model, &id);
     }
 
     if let Some((from, side, target)) = edit {
@@ -374,6 +522,409 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn collect_shape_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_shape_texts(shape, texts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_shape_text_centers(shape: &egui::Shape, texts: &mut Vec<(String, egui::Pos2)>) {
+        match shape {
+            egui::Shape::Text(text) => texts.push((
+                text.galley.text().to_owned(),
+                text.pos + text.galley.size() / 2.0,
+            )),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_shape_text_centers(shape, texts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn layout_frame(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        model: &mut Model,
+        actions: &UnboundedSender<Action>,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        layout_view(ui, model, actions);
+                    });
+                });
+            },
+        )
+    }
+
+    fn output_text_centers(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+        let mut centers = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape_text_centers(&clipped.shape, &mut centers);
+        }
+        centers
+    }
+
+    fn click_at(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        model: &mut Model,
+        actions: &UnboundedSender<Action>,
+        pos: egui::Pos2,
+    ) -> egui::FullOutput {
+        let modifiers = egui::Modifiers::default();
+        layout_frame(
+            ctx,
+            screen,
+            model,
+            actions,
+            vec![egui::Event::PointerMoved(pos)],
+        );
+        layout_frame(
+            ctx,
+            screen,
+            model,
+            actions,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+        );
+        layout_frame(
+            ctx,
+            screen,
+            model,
+            actions,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+        )
+    }
+
+    fn render_layout_texts(model: &mut Model, actions: &UnboundedSender<Action>) -> Vec<String> {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let output = layout_frame(&ctx, screen, model, actions, Vec::new());
+            texts.clear();
+            for clipped in &output.shapes {
+                collect_shape_texts(&clipped.shape, &mut texts);
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn single_device_detection_requires_only_the_local_node() {
+        let local = limina_proto::PeerId([1; 16]);
+        let remote = limina_proto::PeerId([2; 16]);
+        let topology = limina_layout::Topology::empty(local, "Studio");
+        assert!(is_single_device_network(topology.nodes(), Some(local)));
+        assert!(!is_single_device_network(topology.nodes(), None));
+        assert!(!is_single_device_network(topology.nodes(), Some(remote)));
+        let mut multi = topology.clone();
+        multi.upsert_node(remote, "Laptop").expect("remote");
+        assert!(!is_single_device_network(multi.nodes(), Some(local)));
+    }
+
+    #[test]
+    fn legend_and_long_device_name_helpers_are_localized_and_safe() {
+        let entries = legend_entries();
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[0].0, entries[1].0);
+        for lang in [i18n::Lang::En, i18n::Lang::Zh] {
+            let connected = i18n::text(lang, Key::LayoutLegendConnected);
+            let unplaced = i18n::text(lang, Key::LayoutLegendUnplaced);
+            assert!(!connected.is_empty());
+            assert!(!unplaced.is_empty());
+            assert_ne!(connected, unplaced);
+        }
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 110.0));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    layout_legend(ui);
+                });
+            },
+        );
+        let rendered = output_text_centers(&output);
+        for key in [Key::LayoutLegendConnected, Key::LayoutLegendUnplaced] {
+            let labels = [
+                i18n::text(i18n::Lang::En, key),
+                i18n::text(i18n::Lang::Zh, key),
+            ];
+            assert!(
+                rendered
+                    .iter()
+                    .any(|(text, _)| labels.contains(&text.as_str())),
+                "rendered legend is missing {key:?}: {rendered:?}"
+            );
+        }
+        let mut solid = 0;
+        let mut dashed = 0;
+        for clipped in &output.shapes {
+            count_legend_strokes(&clipped.shape, &mut solid, &mut dashed);
+        }
+        assert!(solid >= 1, "solid connected-edge swatch missing");
+        assert!(dashed >= 4, "dashed unplaced/dimmed swatch missing");
+        let local = limina_proto::PeerId([1; 16]);
+        let long_name = "Studio workstation with a very long descriptive name";
+        let topology = limina_layout::Topology::empty(local, long_name);
+        let label = topology_name(&topology, local);
+        assert!(label.ends_with('…'));
+        assert!(label.chars().count() <= 25);
+    }
+
+    fn count_legend_strokes(shape: &egui::Shape, solid: &mut usize, dashed: &mut usize) {
+        match shape {
+            egui::Shape::LineSegment { stroke, .. } => {
+                if stroke.color == ACCENT && stroke.width >= 2.0 {
+                    *solid += 1;
+                } else if stroke.color == MUTED && stroke.width <= 1.0 {
+                    *dashed += 1;
+                }
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    count_legend_strokes(shape, solid, dashed);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn copy_button_publishes_the_id_and_sets_the_notice() {
+        let (mut model, _) = single_device_model();
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        for _ in 0..2 {
+            let _ = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
+        }
+        let id = peer_hex(limina_proto::PeerId([1; 16]));
+        let response = ctx
+            .read_response(egui::Id::new(("copy-id-button", id.as_str())))
+            .expect("copy button should be rendered and hit-testable");
+        let output = click_at(&ctx, screen, &mut model, &actions, response.rect.center());
+        assert!(
+            output.platform_output.commands.iter().any(
+                |command| matches!(command, egui::OutputCommand::CopyText(text) if text == &id)
+            )
+        );
+        let expected = [
+            i18n::text(i18n::Lang::En, Key::CommonCopied),
+            i18n::text(i18n::Lang::Zh, Key::CommonCopied),
+        ];
+        assert!(
+            model
+                .notice
+                .as_deref()
+                .is_some_and(|notice| expected.contains(&notice))
+        );
+    }
+
+    fn single_device_model() -> (Model, Vec<String>) {
+        let local = limina_proto::PeerId([1; 16]);
+        let topology = limina_layout::Topology::empty(local, "Studio");
+        let announce = topology.announcement();
+        let model = Model {
+            status: limina_ipc::Status {
+                role: "local".to_owned(),
+                local_peer_id: peer_hex(local),
+                local_name: Some("Studio".to_owned()),
+                presence: "active".to_owned(),
+                connected: true,
+                active_network: Some("net-1".to_owned()),
+                networks: vec![limina_ipc::NetworkView {
+                    id: "net-1".to_owned(),
+                    name: "Home".to_owned(),
+                    active: true,
+                    closed: false,
+                    membership_epoch: 1,
+                    members: Vec::new(),
+                    topology: Some(announce.clone()),
+                }],
+                topology: Some(announce),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let unassigned = vec![
+            i18n::text(i18n::Lang::En, Key::CommonUnassigned).to_owned(),
+            i18n::text(i18n::Lang::Zh, Key::CommonUnassigned).to_owned(),
+        ];
+        (model, unassigned)
+    }
+
+    #[test]
+    fn single_device_layout_hides_neighbor_grid_and_offers_add_and_rename() {
+        let (mut model, unassigned) = single_device_model();
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let texts = render_layout_texts(&mut model, &actions);
+        assert!(
+            !texts.iter().any(|text| unassigned.contains(text)),
+            "single-device layout should not render neighbor dropdowns: {texts:?}"
+        );
+        let only_device = [
+            i18n::text(i18n::Lang::En, Key::LayoutOnlyThisDevice),
+            i18n::text(i18n::Lang::Zh, Key::LayoutOnlyThisDevice),
+        ];
+        assert!(
+            texts
+                .iter()
+                .any(|text| only_device.contains(&text.as_str())),
+            "single-device card title missing: {texts:?}"
+        );
+        let add_device = [
+            i18n::text(i18n::Lang::En, Key::CommonAddDevice),
+            i18n::text(i18n::Lang::Zh, Key::CommonAddDevice),
+        ];
+        assert!(
+            texts.iter().any(|text| add_device.contains(&text.as_str())),
+            "single-device Add device action missing: {texts:?}"
+        );
+        let rename = [
+            i18n::text(i18n::Lang::En, Key::CommonRename),
+            i18n::text(i18n::Lang::Zh, Key::CommonRename),
+        ];
+        assert!(
+            texts.iter().any(|text| rename.contains(&text.as_str())),
+            "single-device rename path missing: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn single_device_add_button_opens_pairing() {
+        let (mut model, _) = single_device_model();
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        let only_device = [
+            i18n::text(i18n::Lang::En, Key::LayoutOnlyThisDevice),
+            i18n::text(i18n::Lang::Zh, Key::LayoutOnlyThisDevice),
+        ];
+        let add_device = [
+            i18n::text(i18n::Lang::En, Key::CommonAddDevice),
+            i18n::text(i18n::Lang::Zh, Key::CommonAddDevice),
+        ];
+        let mut centers = Vec::new();
+        for _ in 0..2 {
+            let output = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
+            centers = output_text_centers(&output);
+        }
+        let title_y = centers
+            .iter()
+            .filter(|(text, _)| only_device.contains(&text.as_str()))
+            .map(|(_, center)| center.y)
+            .max_by(f32::total_cmp)
+            .expect("single-device card title missing");
+        let pos = centers
+            .iter()
+            .filter(|(text, center)| {
+                add_device.contains(&text.as_str()) && center.y > title_y + 40.0
+            })
+            .map(|(_, center)| *center)
+            .max_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("primary Add device action in the single-device card is missing");
+        let _ = click_at(&ctx, screen, &mut model, &actions, pos);
+        let mut paired = false;
+        while let Ok(action) = received.try_recv() {
+            if matches!(action, Action::Pair) {
+                paired = true;
+            }
+        }
+        assert!(
+            paired,
+            "single-device Add device button did not send Action::Pair"
+        );
+    }
+
+    #[test]
+    fn single_device_rename_button_uses_existing_set_device_name_path() {
+        let (mut model, _) = single_device_model();
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        let rename = [
+            i18n::text(i18n::Lang::En, Key::CommonRename),
+            i18n::text(i18n::Lang::Zh, Key::CommonRename),
+        ];
+        let mut centers = Vec::new();
+        for _ in 0..2 {
+            let output = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
+            centers = output_text_centers(&output);
+        }
+        let rename_pos = centers
+            .iter()
+            .filter(|(text, _)| rename.contains(&text.as_str()))
+            .map(|(_, center)| *center)
+            .next()
+            .expect("single-device Rename control missing");
+        let _ = click_at(&ctx, screen, &mut model, &actions, rename_pos);
+        assert!(
+            model.device_name_draft.is_some(),
+            "Rename did not open the editor"
+        );
+        model.device_name_draft = Some("Studio 2".to_owned());
+        for _ in 0..2 {
+            let output = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
+            centers = output_text_centers(&output);
+        }
+        let save = [
+            i18n::text(i18n::Lang::En, Key::CommonSave),
+            i18n::text(i18n::Lang::Zh, Key::CommonSave),
+        ];
+        let save_pos = centers
+            .iter()
+            .filter(|(text, _)| save.contains(&text.as_str()))
+            .map(|(_, center)| *center)
+            .next()
+            .expect("single-device Save control missing");
+        let _ = click_at(&ctx, screen, &mut model, &actions, save_pos);
+        let mut renamed = false;
+        while let Ok(action) = received.try_recv() {
+            if matches!(action, Action::SetDeviceName(name) if name == "Studio 2") {
+                renamed = true;
+            }
+        }
+        assert!(
+            renamed,
+            "single-device Rename save did not send Action::SetDeviceName"
+        );
+    }
 
     #[test]
     fn topology_hex_round_trips() {

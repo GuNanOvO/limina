@@ -38,6 +38,29 @@ fn dashed_rect(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) 
     }
 }
 
+pub(super) const NODE_LABEL_TOP_PADDING: f32 = 8.0;
+pub(super) const NODE_LABEL_LEFT_PADDING: f32 = 24.0;
+
+pub(super) fn node_label_origin(card: egui::Rect) -> egui::Pos2 {
+    egui::pos2(
+        card.left() + NODE_LABEL_LEFT_PADDING,
+        card.top() + NODE_LABEL_TOP_PADDING,
+    )
+}
+
+fn paint_grip_dots(painter: &egui::Painter, card: egui::Rect, color: egui::Color32) {
+    let start = card.left_top() + egui::vec2(9.0, 10.0);
+    for row in 0..3 {
+        for column in 0..2 {
+            painter.circle_filled(
+                start + egui::vec2(column as f32 * 4.0, row as f32 * 4.0),
+                1.2,
+                color,
+            );
+        }
+    }
+}
+
 pub(super) fn paint_nodes(
     painter: &egui::Painter,
     nodes: &[limina_proto::TopologyNode],
@@ -45,7 +68,11 @@ pub(super) fn paint_nodes(
     shapes: &BTreeMap<[u8; 16], DeviceShape>,
     positions: &BTreeMap<[u8; 16], egui::Pos2>,
     viewport: &CanvasViewport,
-    (active_peer, local): (Option<[u8; 16]>, Option<limina_proto::PeerId>),
+    (active_peer, local, hovered_peer): (
+        Option<[u8; 16]>,
+        Option<limina_proto::PeerId>,
+        Option<[u8; 16]>,
+    ),
 ) {
     let mut order: Vec<usize> = (0..nodes.len()).collect();
     order.sort_by_key(|index| active_peer == Some(nodes[*index].peer.0));
@@ -59,10 +86,16 @@ pub(super) fn paint_nodes(
         };
         let card = viewport.card_rect(position, shape);
         let active = local == Some(node.peer);
+        let dragging = active_peer == Some(node.peer.0);
+        let hovered = hovered_peer == Some(node.peer.0);
         let dimmed = matches!(
             node.presence,
             limina_proto::NodePresence::Away | limina_proto::NodePresence::Unreachable
         );
+        if dragging {
+            let shadow = card.translate(egui::vec2(4.0, 5.0));
+            painter.rect_filled(shadow.expand(2.0), 3.0, egui::Color32::from_black_alpha(36));
+        }
         let bezel = if dimmed {
             egui::Color32::from_rgb(118, 116, 120)
         } else {
@@ -73,8 +106,12 @@ pub(super) fn paint_nodes(
             .edges()
             .iter()
             .any(|edge| edge.from == node.peer || edge.to == node.peer);
-        if !placed {
-            dashed_rect(painter, card.shrink(3.0), MUTED);
+        if !placed || dimmed {
+            dashed_rect(
+                painter,
+                card.shrink(3.0),
+                egui::Color32::from_rgb(225, 220, 224),
+            );
         }
         for (ox, oy, ow, oh) in &shape.outputs {
             let output_rect = egui::Rect::from_min_size(
@@ -103,11 +140,25 @@ pub(super) fn paint_nodes(
                 egui::StrokeKind::Inside,
             );
         }
-        painter.rect_stroke(
-            card,
-            2.0,
+        let label_band_height = (card.height() - 8.0).clamp(0.0, 24.0);
+        let label_band_width = (card.width() - 8.0).max(0.0);
+        if label_band_width > 0.0 && label_band_height > 0.0 {
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    card.min + egui::vec2(4.0, 4.0),
+                    egui::vec2(label_band_width, label_band_height),
+                ),
+                1.0,
+                if dimmed {
+                    egui::Color32::from_rgb(238, 236, 237)
+                } else {
+                    egui::Color32::from_rgb(255, 255, 255)
+                },
+            );
+        }
+        let normal_border = if active {
             egui::Stroke::new(
-                if active { 2.0_f32 } else { 1.2_f32 },
+                if active && !dimmed { 2.0_f32 } else { 1.2_f32 },
                 if active && !dimmed {
                     ACCENT
                 } else if dimmed {
@@ -115,14 +166,30 @@ pub(super) fn paint_nodes(
                 } else {
                     INK
                 },
-            ),
-            egui::StrokeKind::Inside,
+            )
+        } else if dimmed {
+            egui::Stroke::new(1.2_f32, MUTED)
+        } else {
+            egui::Stroke::new(1.2_f32, INK)
+        };
+        let border = if dragging {
+            egui::Stroke::new(2.4_f32, ACCENT_DARK)
+        } else if hovered {
+            egui::Stroke::new(2.0_f32, ACCENT_DARK)
+        } else {
+            normal_border
+        };
+        painter.rect_stroke(card, 2.0, border, egui::StrokeKind::Inside);
+        paint_grip_dots(
+            painter,
+            card,
+            if dragging || hovered { ACCENT } else { MUTED },
         );
         painter.text(
-            card.left_top() + egui::vec2(4.0, -17.0),
+            node_label_origin(card),
             egui::Align2::LEFT_TOP,
             topology_name(topology, node.peer),
-            egui::FontId::new(14.0, semibold_family()),
+            egui::FontId::new(13.5, semibold_family()),
             if dimmed { MUTED } else { INK },
         );
         painter.text(
@@ -132,20 +199,6 @@ pub(super) fn paint_nodes(
             egui::FontId::new(11.5, egui::FontFamily::Monospace),
             MUTED,
         );
-        if card.height() > 52.0 {
-            let inside_label = if active {
-                t(Key::CommonThisNode).to_owned()
-            } else {
-                topology_name(topology, node.peer)
-            };
-            painter.text(
-                card.left_top() + egui::vec2(6.0, 6.0),
-                egui::Align2::LEFT_TOP,
-                inside_label,
-                egui::FontId::new(11.5, semibold_family()),
-                MUTED,
-            );
-        }
     }
 }
 

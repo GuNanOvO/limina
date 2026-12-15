@@ -247,7 +247,11 @@ pub(crate) fn reject_label(reject: &limina_ipc::RejectView, names: &DeviceDirect
     )
 }
 
-fn device_name_control(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
+pub(crate) fn device_name_control(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    actions: &UnboundedSender<Action>,
+) {
     if let Some(mut draft) = model.device_name_draft.clone() {
         let mut submit = false;
         let mut cancel = false;

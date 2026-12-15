@@ -131,6 +131,11 @@ pub(crate) fn topology_canvas(
     let painter = ui.painter_at(rect);
     paint::paint_background(&painter, rect);
     let active_peer = drag.as_ref().map(|drag| drag.peer);
+    let hovered_peer = if active_peer.is_some() {
+        None
+    } else {
+        outcome.hovered
+    };
     paint::paint_nodes(
         &painter,
         &nodes,
@@ -138,7 +143,7 @@ pub(crate) fn topology_canvas(
         &shapes,
         &positions,
         &viewport,
-        (active_peer, local),
+        (active_peer, local, hovered_peer),
     );
     let seams = paint::seam_edges(
         topology,
@@ -196,6 +201,16 @@ mod canvas_tests {
             side_aligned_position(from, from_size, to_size, limina_proto::Side::Top),
             (100 + (1920 - 1067) / 2, 200 - 1707)
         );
+    }
+
+    #[test]
+    fn device_label_origin_stays_inside_safe_top_padding() {
+        let card = egui::Rect::from_min_size(egui::pos2(40.0, 80.0), egui::vec2(220.0, 120.0));
+        let origin = super::paint::node_label_origin(card);
+        assert!(origin.y >= card.top() + 6.0);
+        assert!(origin.y < card.bottom());
+        assert!(origin.x >= card.left() + 20.0);
+        assert!(origin.x < card.right());
     }
 
     #[test]
@@ -270,7 +285,7 @@ mod canvas_drag_tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
         let mut canvas_height = 0.0;
         let mut run = |events: Vec<egui::Event>| {
-            let _ = ctx.run(
+            ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     events,
@@ -291,9 +306,15 @@ mod canvas_drag_tests {
                         canvas_height = ui.cursor().top() - top;
                     });
                 },
-            );
+            )
         };
         run(vec![egui::Event::PointerMoved(egui::pos2(260.0, 150.0))]);
+        let hover_output = run(vec![egui::Event::PointerMoved(egui::pos2(260.0, 150.0))]);
+        assert_eq!(
+            hover_output.platform_output.cursor_icon,
+            egui::CursorIcon::Grab,
+            "hovering a canvas card should advertise draggability"
+        );
         run(vec![egui::Event::PointerButton {
             pos: egui::pos2(260.0, 150.0),
             button: egui::PointerButton::Primary,

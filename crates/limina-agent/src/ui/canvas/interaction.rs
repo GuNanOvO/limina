@@ -12,6 +12,7 @@ pub(super) struct DragOutcome {
     pub(super) guide_x: Option<f32>,
     pub(super) guide_y: Option<f32>,
     pub(super) released: bool,
+    pub(super) hovered: Option<[u8; 16]>,
 }
 
 pub(super) fn drag_nodes(
@@ -26,6 +27,7 @@ pub(super) fn drag_nodes(
     let mut guide_x: Option<f32> = None;
     let mut guide_y: Option<f32> = None;
     let mut released = false;
+    let mut hovered = None;
 
     for node in nodes {
         let Some(shape) = shapes.get(&node.peer.0) else {
@@ -41,7 +43,7 @@ pub(super) fn drag_nodes(
             egui::Sense::drag(),
         );
         if response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            hovered = Some(node.peer.0);
         }
         if response.drag_started() && drag.is_none() {
             *pending = None;
@@ -59,7 +61,6 @@ pub(super) fn drag_nodes(
         if response.dragged() {
             if let Some(current) = drag.as_mut() {
                 if current.peer == node.peer.0 {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                     let pointer = response
                         .interact_pointer_pos()
                         .or_else(|| ui.input(|input| input.pointer.interact_pos()))
@@ -138,11 +139,17 @@ pub(super) fn drag_nodes(
         // leave the viewport and drag accumulator frozen forever.
         *drag = None;
     }
+    if drag.is_some() && ui.input(|input| input.pointer.any_down()) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if hovered.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
 
     DragOutcome {
         guide_x,
         guide_y,
         released,
+        hovered,
     }
 }
 
