@@ -128,7 +128,9 @@ conflicting inbound lease. Capture-off targets still accept injected input and
 can return it through their entry edge.
 
 Clipboard sync is opt-in on both sides: start `liminad --clipboard` and
-`limina-bridge --clipboard`. Text, PNG images, and `text/uri-list` files are
+`limina-bridge --clipboard`. On Windows, install the service with
+`install-service.ps1 -Clipboard` or select the MSI `Clipboard` feature; the
+default is off. Text, PNG images, and `text/uri-list` files are
 chunked over the reliable TCP mesh; the UDP pointer path is never used.
 Offers mentioning `x-kde-passwordManagerHint` are abandoned before any data is
 read, and received files are written only to a private

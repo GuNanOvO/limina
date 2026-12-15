@@ -24,7 +24,8 @@ supplied by the release pipeline.
   (single-file MSI), explicitly installs the four executables, and registers
   the node as an auto-start LocalSystem service with
   `--service --discovery --config-dir "[CommonAppDataFolder]Limina\config"
-  --runtime-dir "[CommonAppDataFolder]Limina\runtime"`. Also included:
+  --runtime-dir "[CommonAppDataFolder]Limina\runtime"` (plus `--clipboard`
+  only when the optional Level-2 `Clipboard` feature is selected). Also included:
   automatic restart on the first two failures, `LIMINA_LOG_FILE` in the
   service key, inbound firewall rules for TCP 7381/7382 and UDP 7383/7384 on
   Domain + Private only (Public is never opened), an optional Start Menu
@@ -35,7 +36,11 @@ supplied by the release pipeline.
   or automation can pass `APPLICATIONFOLDER=D:\Apps\Limina`. Start Menu and
   desktop shortcuts are Level-2 features:
   `ADDLOCAL=FeatureStartMenu,FeatureDesktop`. The `Autostart` feature is also
-  optional (`ADDLOCAL=Autostart`). It writes an
+  optional (`ADDLOCAL=Autostart`), and `Clipboard` is an optional feature
+  (`ADDLOCAL=Main,Clipboard` for unattended installs, or select it in the
+  feature tree) that appends `--clipboard` to the service command line so the
+  per-session helper starts its clipboard listener. It is off by default.
+  Autostart writes an
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry for
   `limina-agent.exe --minimized` for the account that runs the installer; the
   agent tray toggle remains the reliable per-user path.
@@ -54,12 +59,15 @@ supplied by the release pipeline.
   DACLs, waits for the service key to disappear, then recreates it. Keep the
   four executables outside `-DataRoot`: the service intentionally makes data
   files SYSTEM-only, so co-locating the CLI/agent there would lock them out.
+  Pass `-Clipboard` to opt into clipboard sharing by appending `--clipboard`
+  to the service command line; it is off by default.
 - `uninstall-service.ps1` waits for `Stopped` before deleting the service,
   waits for the service to disappear, and removes all firewall rules in the
   `Limina` group.
 - `service-status.ps1` lists the control and helper named pipes, attempts a
-  short connection to the control pipe, and reports `limina-helper` processes
-  with PID, session, start time, and path.
+  short connection to the control pipe, reports `limina-helper` processes
+  with PID, session, start time, and path, and shows whether the service
+  command line has `--clipboard` enabled.
 
 ## Paths and private files
 

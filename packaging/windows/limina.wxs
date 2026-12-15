@@ -21,6 +21,13 @@
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
     <Property Id="ApplicationFolderName" Value="Limina" />
     <Property Id="WixAppFolder" Value="WixPerMachineFolder" />
+    <!-- Set before InstallServices only when the Clipboard feature is selected. -->
+    <Property Id="LIMINA_CLIPBOARD_ARGS" Value=" " />
+    <SetProperty Id="LIMINA_CLIPBOARD_ARGS"
+                 Value="--clipboard"
+                 Condition="&amp;Clipboard = 3"
+                 Sequence="execute"
+                 Before="InstallServices" />
 
     <!-- Standard feature-tree UI: install directory, optional shortcuts,
          license, progress, and maintenance mode. -->
@@ -84,6 +91,15 @@
       <ComponentRef Id="AgentAutostart" />
     </Feature>
 
+    <!-- Opt-in service clipboard: adds the clipboard switch to the service
+         command line and starts the per-session helper clipboard listener. -->
+    <Feature Id="Clipboard"
+             Title="Clipboard sharing"
+             Description="Starts the per-session helper clipboard listener and syncs text between paired devices."
+             Level="2">
+      <ComponentRef Id="ServiceClipboardMarker" />
+    </Feature>
+
     <!-- Interactive installs launch the tray after files are in place. -->
     <CustomAction Id="LaunchAgent" FileRef="AgentExe" ExeCommand="" Impersonate="yes" Return="asyncNoWait" />
     <InstallExecuteSequence>
@@ -114,7 +130,7 @@
                       Type="ownProcess"
                       Start="auto"
                       ErrorControl="normal"
-                      Arguments="--service --discovery --config-dir &quot;[CommonAppDataFolder]Limina\config&quot; --runtime-dir &quot;[CommonAppDataFolder]Limina\runtime&quot; $(var.ServiceExtraArguments)">
+                      Arguments="--service --discovery --config-dir &quot;[CommonAppDataFolder]Limina\config&quot; --runtime-dir &quot;[CommonAppDataFolder]Limina\runtime&quot; $(var.ServiceExtraArguments) [LIMINA_CLIPBOARD_ARGS]">
         <util:ServiceConfig ServiceName="LiminaNode"
                             FirstFailureActionType="restart"
                             SecondFailureActionType="restart"
@@ -196,6 +212,15 @@
                      Name="Limina"
                      Type="string"
                      Value="&quot;[APPLICATIONFOLDER]limina-agent.exe&quot; --minimized"
+                     KeyPath="yes" />
+    </Component>
+
+    <Component Id="ServiceClipboardMarker" Directory="APPLICATIONFOLDER" Guid="bfff1bf8-9589-407c-b76e-d07efaaa1e1e">
+      <RegistryValue Root="HKLM"
+                     Key="Software\Limina"
+                     Name="ServiceClipboard"
+                     Type="integer"
+                     Value="1"
                      KeyPath="yes" />
     </Component>
   </Fragment>

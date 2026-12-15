@@ -36,7 +36,11 @@ if (-not $service) {
     Write-Output "service: $($service.Status)"
     $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
     $imagePath = (Get-ItemProperty -Path $key -Name ImagePath -ErrorAction SilentlyContinue).ImagePath
-    if ($imagePath) { Write-Output "image:   $imagePath" }
+    if ($imagePath) {
+        Write-Output "image:   $imagePath"
+        $clipboard = [regex]::IsMatch($imagePath, '(?i)(^|\s)--clipboard(?=\s|$)')
+        Write-Output "clipboard: $(if ($clipboard) { 'enabled' } else { 'disabled' })"
+    }
 }
 
 $control = @(Get-LiminaPipeName 'limina-control')

@@ -6,6 +6,7 @@ param(
     [string]$Cli = "",
     [string]$DataRoot = "",
     [bool]$RequireSignature = $true,
+    [switch]$Clipboard,
     [switch]$Upgrade
 )
 
@@ -201,6 +202,9 @@ if ($resolvedHelper -ne $defaultHelper) {
 if ($RequireSignature) {
     $imagePath += " --require-signature"
 }
+if ($Clipboard) {
+    $imagePath += " --clipboard"
+}
 
 New-Service -Name $ServiceName -BinaryPathName $imagePath -DisplayName "Limina Node" `
     -StartupType Automatic | Out-Null
@@ -228,4 +232,5 @@ Write-Output "config:  $configDir"
 Write-Output "runtime: $runtimeDir"
 Write-Output "log:     $logFile"
 Write-Output "firewall: inbound TCP 7381/7382 and UDP 7383/7384 on Domain + Private only"
+Write-Output "clipboard: $(if ($Clipboard) { 'enabled (opt-in)' } else { 'disabled (opt-in with -Clipboard)' })"
 Write-Output "UAC, secure desktop, and lock-screen injection are intentionally not supported."
