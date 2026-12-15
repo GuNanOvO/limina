@@ -160,6 +160,11 @@ impl SleepLatch {
         ))
     }
 
+    /// Whether a suspend cycle is still awaiting its wake notification.
+    pub fn is_sleeping(&self) -> bool {
+        self.sleeping
+    }
+
     /// Drop a latch that can no longer receive its wake signal. Explicit
     /// Resume/Suspend starts a new cycle, so stale restore state must not
     /// survive a missed PrepareForSleep(false).
@@ -401,6 +406,10 @@ impl SessionGate {
 
     pub fn forget_sleep(&mut self) {
         self.sleep_latch.forget();
+    }
+
+    pub fn sleeping(&self) -> bool {
+        self.sleep_latch.is_sleeping()
     }
 }
 
