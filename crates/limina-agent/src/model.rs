@@ -19,6 +19,57 @@ use control::*;
 pub use worker::worker;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlBackend {
+    Service,
+    Portable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuitDialogCopy {
+    pub detail: Key,
+    pub secondary: Option<Key>,
+    pub quit: Key,
+}
+
+/// Choose quit-dialog copy that matches whether exiting the agent also stops
+/// the daemon. Service-backed exits leave input sharing running.
+pub fn quit_dialog_copy(
+    control_backend: Option<ControlBackend>,
+    can_hide: bool,
+    tray_available: bool,
+) -> QuitDialogCopy {
+    let service = control_backend == Some(ControlBackend::Service);
+    let detail = match (service, can_hide, tray_available) {
+        (true, true, _) => Key::DialogQuitDetailService,
+        (true, false, true) => Key::DialogQuitDetailWaylandService,
+        (true, false, false) => Key::DialogQuitDetailNoTrayService,
+        (false, true, _) => Key::DialogQuitDetail,
+        (false, false, true) => Key::DialogQuitDetailWayland,
+        (false, false, false) => Key::DialogQuitDetailNoTray,
+    };
+    let secondary = if can_hide {
+        Some(Key::DialogTrayDetail)
+    } else if tray_available {
+        Some(if service {
+            Key::DialogWaylandDetailService
+        } else {
+            Key::DialogWaylandDetail
+        })
+    } else {
+        None
+    };
+    QuitDialogCopy {
+        detail,
+        secondary,
+        quit: if service {
+            Key::DialogQuitService
+        } else {
+            Key::DialogQuit
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Status,
     Pairing,
@@ -55,6 +106,7 @@ pub struct Model {
     pub discovery_busy: bool,
     pub discovery_completed: bool,
     pub link_error: Option<String>,
+    pub control_backend: Option<ControlBackend>,
     pub confirm: Option<ConfirmKind>,
     pub auto_resume_pending: bool,
     pub receiver: ReceiverSettings,
@@ -720,6 +772,7 @@ impl Default for Model {
             discovery_busy: false,
             discovery_completed: false,
             link_error: None,
+            control_backend: None,
             confirm: None,
             auto_resume_pending: false,
             receiver: ReceiverSettings::default(),
@@ -1183,6 +1236,18 @@ impl TrayAction {
         }
     }
 
+    pub fn label_for(
+        self,
+        capture_enabled: bool,
+        control_backend: Option<ControlBackend>,
+    ) -> &'static str {
+        if self == Self::Quit && control_backend == Some(ControlBackend::Service) {
+            t(Key::TrayQuitAgentService)
+        } else {
+            self.label(capture_enabled)
+        }
+    }
+
     #[cfg(unix)]
     pub fn icon_name(self, capture_enabled: bool) -> &'static str {
         match self {
@@ -1295,6 +1360,81 @@ mod tests {
         assert_eq!(command_timeout(&Command::Status), Duration::from_secs(2));
         assert_eq!(command_timeout(&Command::Shutdown), Duration::from_secs(2));
         assert_eq!(command_timeout(&Command::Away), Duration::from_secs(40));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_records_the_connected_control_backend() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept agent");
+            let mut request = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut request)
+                .await
+                .expect("read status request");
+            assert_eq!(request, "{\"cmd\":\"status\"}\n");
+            stream
+                .write_all(b"{\"ok\":true,\"message\":\"ok\"}\n")
+                .await
+                .expect("write status reply");
+        });
+        let model = Arc::new(Mutex::new(Model::default()));
+        refresh(&socket, &model).await;
+        server.await.expect("status server");
+        let model = model.lock().expect("model mutex");
+        assert_eq!(model.control_backend, Some(ControlBackend::Portable));
+    }
+
+    #[test]
+    fn quit_copy_distinguishes_service_and_portable_connections() {
+        let service = quit_dialog_copy(Some(ControlBackend::Service), true, true);
+        assert_eq!(service.detail, Key::DialogQuitDetailService);
+        assert_eq!(service.secondary, Some(Key::DialogTrayDetail));
+        assert_eq!(service.quit, Key::DialogQuitService);
+
+        let service_wayland = quit_dialog_copy(Some(ControlBackend::Service), false, true);
+        assert_eq!(service_wayland.detail, Key::DialogQuitDetailWaylandService);
+        assert_eq!(
+            service_wayland.secondary,
+            Some(Key::DialogWaylandDetailService)
+        );
+        assert_eq!(service_wayland.quit, Key::DialogQuitService);
+
+        let service_no_tray = quit_dialog_copy(Some(ControlBackend::Service), false, false);
+        assert_eq!(service_no_tray.detail, Key::DialogQuitDetailNoTrayService);
+        assert_eq!(service_no_tray.secondary, None);
+
+        let portable = quit_dialog_copy(Some(ControlBackend::Portable), true, true);
+        assert_eq!(portable.detail, Key::DialogQuitDetail);
+        assert_eq!(portable.secondary, Some(Key::DialogTrayDetail));
+        assert_eq!(portable.quit, Key::DialogQuit);
+        assert_eq!(
+            quit_dialog_copy(None, false, true).detail,
+            Key::DialogQuitDetailWayland
+        );
+        assert_eq!(
+            quit_dialog_copy(None, false, false).detail,
+            Key::DialogQuitDetailNoTray
+        );
+    }
+
+    #[test]
+    fn tray_quit_label_distinguishes_service_backed_agents() {
+        set_lang(Lang::En);
+        assert_eq!(
+            TrayAction::Quit.label_for(false, Some(ControlBackend::Service)),
+            "Exit tray app…"
+        );
+        assert_eq!(
+            TrayAction::Quit.label_for(false, Some(ControlBackend::Portable)),
+            "Quit Limina…"
+        );
+        assert_eq!(TrayAction::Quit.label(false), "Quit Limina…");
     }
 
     #[cfg(unix)]

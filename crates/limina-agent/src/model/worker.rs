@@ -640,15 +640,21 @@ pub async fn worker(
                 }
             }
             Action::Quit => {
-                // A tray Quit stops capture and tears down the daemon
-                // and helper, so no privileged process is left behind.
-                let _ = control(&socket, &Command::Shutdown).await;
-                let _ = crate::platform::service::stop_bridge();
+                // Exiting the tray must not tear down a system service. Only
+                // a portable per-user daemon is shut down and has its local
+                // bridge stopped.
+                shutdown_for_quit(&socket, &model, || {
+                    let _ = crate::platform::service::stop_bridge();
+                })
+                .await;
                 // Drop the tray before process::exit skips destructors;
                 // the handle's drop removes the icon and joins its
                 // thread with a bounded wait.
                 drop(tray.take());
+                #[cfg(not(test))]
                 std::process::exit(0);
+                #[cfg(test)]
+                break;
             }
         }
         if let Some(tray) = tray.as_ref() {

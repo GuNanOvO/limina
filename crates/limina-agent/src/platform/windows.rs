@@ -5,17 +5,19 @@ pub(crate) mod control {
 
     use limina_ipc::ControlClient;
 
+    use crate::model::ControlBackend;
+
     const NODE_EXE: &str = "limina-node.exe";
 
     /// Connect to whichever daemon is running: the LocalSystem service first,
     /// then a portable per-user node. The service pipe keeps its LocalSystem
     /// server check, and the portable pipe only accepts the node image that
     /// ships beside this agent. There is no fallback to an unverified pipe.
-    pub(crate) async fn connect(socket: &Path) -> io::Result<ControlClient> {
+    pub(crate) async fn connect(socket: &Path) -> io::Result<(ControlClient, ControlBackend)> {
         match limina_ipc::connect(socket).await {
-            Ok(client) => Ok(client),
+            Ok(client) => Ok((client, ControlBackend::Service)),
             Err(service_error) => match connect_portable().await {
-                Ok(client) => Ok(client),
+                Ok(client) => Ok((client, ControlBackend::Portable)),
                 Err(portable_error) => Err(io::Error::new(
                     service_error.kind(),
                     format!(

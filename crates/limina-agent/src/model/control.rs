@@ -1,5 +1,7 @@
 use super::*;
 
+use limina_ipc::ControlClient;
+
 pub(super) fn command_timeout(command: &Command) -> Duration {
     match command {
         Command::Status | Command::Shutdown => Duration::from_secs(2),
@@ -7,21 +9,14 @@ pub(super) fn command_timeout(command: &Command) -> Duration {
     }
 }
 
-pub(super) async fn control(socket: &Path, command: &Command) -> Result<Reply, String> {
-    tokio::time::timeout(command_timeout(command), control_inner(socket, command))
-        .await
-        .map_err(|_| t(Key::ErrorDaemonTimeout).to_owned())?
+fn connect_error(socket: &Path, err: std::io::Error) -> String {
+    i18n::format(
+        Key::ErrorDaemonUnavailable,
+        &[("error", &format!("{}: {err}", socket.display()))],
+    )
 }
 
-pub(super) async fn control_inner(socket: &Path, command: &Command) -> Result<Reply, String> {
-    let mut client = crate::platform::control::connect(socket)
-        .await
-        .map_err(|err| {
-            i18n::format(
-                Key::ErrorDaemonUnavailable,
-                &[("error", &format!("{}: {err}", socket.display()))],
-            )
-        })?;
+async fn exchange(client: &mut ControlClient, command: &Command) -> Result<Reply, String> {
     let line = serde_json::to_string(command).map_err(|err| err.to_string())?;
     client
         .write_line(&line)
@@ -34,6 +29,190 @@ pub(super) async fn control_inner(socket: &Path, command: &Command) -> Result<Re
         .map_err(|err| i18n::format(Key::ErrorControlRead, &[("error", &err.to_string())]))?;
     serde_json::from_str(reply.trim())
         .map_err(|err| i18n::format(Key::ErrorInvalidReply, &[("error", &err.to_string())]))
+}
+
+pub(super) async fn control(socket: &Path, command: &Command) -> Result<Reply, String> {
+    control_with_backend(socket, command)
+        .await
+        .map(|(reply, _)| reply)
+}
+
+pub(super) async fn control_with_backend(
+    socket: &Path,
+    command: &Command,
+) -> Result<(Reply, ControlBackend), String> {
+    tokio::time::timeout(
+        command_timeout(command),
+        control_inner_with_backend(socket, command),
+    )
+    .await
+    .map_err(|_| t(Key::ErrorDaemonTimeout).to_owned())?
+}
+
+async fn control_inner_with_backend(
+    socket: &Path,
+    command: &Command,
+) -> Result<(Reply, ControlBackend), String> {
+    let (mut client, backend) = crate::platform::control::connect(socket)
+        .await
+        .map_err(|err| connect_error(socket, err))?;
+    let reply = exchange(&mut client, command).await?;
+    Ok((reply, backend))
+}
+
+#[cfg(all(test, unix))]
+pub(super) async fn control_inner(socket: &Path, command: &Command) -> Result<Reply, String> {
+    control_inner_with_backend(socket, command)
+        .await
+        .map(|(reply, _)| reply)
+}
+
+/// Send Shutdown only on a connection that actually points at a portable
+/// per-user daemon. A service-backed connection is left running untouched.
+pub(super) async fn shutdown_if_portable(
+    client: &mut ControlClient,
+    backend: ControlBackend,
+) -> bool {
+    if backend != ControlBackend::Portable {
+        return false;
+    }
+    let _ = exchange(client, &Command::Shutdown).await;
+    true
+}
+
+/// Close the agent's daemon only when it owns it. If the control endpoint
+/// cannot be reached, preserve the previous portable bridge cleanup behavior
+/// without ever sending Shutdown to a service-backed daemon.
+pub(super) async fn shutdown_for_quit<F: FnOnce() + Send>(
+    socket: &Path,
+    model: &Arc<Mutex<Model>>,
+    stop_bridge: F,
+) {
+    let known_service = model
+        .lock()
+        .map(|model| model.control_backend == Some(ControlBackend::Service))
+        .unwrap_or(false);
+    if known_service {
+        return;
+    }
+    let outcome = tokio::time::timeout(command_timeout(&Command::Shutdown), async {
+        let (mut client, backend) = crate::platform::control::connect(socket)
+            .await
+            .map_err(|err| connect_error(socket, err))?;
+        let portable = shutdown_if_portable(&mut client, backend).await;
+        Ok::<_, String>((backend, portable))
+    })
+    .await;
+    match outcome {
+        Ok(Ok((backend, portable))) => {
+            if let Ok(mut model) = model.lock() {
+                model.control_backend = Some(backend);
+            }
+            if portable {
+                stop_bridge();
+            }
+        }
+        _ => {
+            let portable = model
+                .lock()
+                .map(|model| model.control_backend == Some(ControlBackend::Portable))
+                .unwrap_or(false);
+            if portable {
+                stop_bridge();
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn service_backed_quit_sends_no_shutdown() {
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept quit client");
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).await.unwrap_or(0);
+            line.truncate(read);
+            line
+        });
+        let (mut client, _) = crate::platform::control::connect(&socket)
+            .await
+            .expect("connect test socket");
+        let portable = shutdown_if_portable(&mut client, ControlBackend::Service).await;
+        assert!(!portable);
+        drop(client);
+        let request = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server observes client close")
+            .expect("server task");
+        assert!(request.is_empty(), "service quit wrote {request:?}");
+    }
+
+    #[tokio::test]
+    async fn service_backed_quit_leaves_the_bridge_running_without_connecting() {
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let model = Arc::new(Mutex::new(Model {
+            control_backend: Some(ControlBackend::Service),
+            ..Default::default()
+        }));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_by_worker = stopped.clone();
+        shutdown_for_quit(&socket, &model, move || {
+            stopped_by_worker.store(true, Ordering::SeqCst);
+        })
+        .await;
+        assert!(!stopped.load(Ordering::SeqCst));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "service-backed quit must not connect or send Shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn portable_quit_sends_shutdown_and_stops_bridge() {
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept quit client");
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .await
+                .expect("read shutdown request");
+            stream
+                .write_all(b"{\"ok\":true,\"message\":\"ok\"}\n")
+                .await
+                .expect("write shutdown reply");
+            line
+        });
+        let model = Arc::new(Mutex::new(Model::default()));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_by_worker = stopped.clone();
+        shutdown_for_quit(&socket, &model, move || {
+            stopped_by_worker.store(true, Ordering::SeqCst);
+        })
+        .await;
+        let request = server.await.expect("server task");
+        assert_eq!(request, "{\"cmd\":\"shutdown\"}\n");
+        assert!(stopped.load(Ordering::SeqCst));
+        assert_eq!(
+            model.lock().expect("model mutex").control_backend,
+            Some(ControlBackend::Portable)
+        );
+    }
 }
 
 pub(super) fn reply_error_text(reply: &Reply) -> String {
@@ -88,9 +267,10 @@ pub(super) fn set_visible(model: &Arc<Mutex<Model>>, visible: bool) {
 }
 
 pub(super) async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
-    match control(socket, &Command::Status).await {
-        Ok(reply) => {
+    match control_with_backend(socket, &Command::Status).await {
+        Ok((reply, backend)) => {
             if let Ok(mut model) = model.lock() {
+                model.control_backend = Some(backend);
                 if let Some(status) = reply.status {
                     let was_offline = model.status.role.is_empty();
                     if model.view != View::Settings || was_offline {

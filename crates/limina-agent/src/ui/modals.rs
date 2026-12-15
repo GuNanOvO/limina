@@ -2,7 +2,7 @@ use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
-use crate::model::{Action, DeviceDirectory, Model, input_policy_summary_label};
+use crate::model::{Action, DeviceDirectory, Model, input_policy_summary_label, quit_dialog_copy};
 use crate::platform;
 
 use super::views::status::{
@@ -51,12 +51,13 @@ pub(crate) fn danger_button(
 
 impl AgentApp {
     pub(crate) fn close_dialog(&mut self, ctx: &egui::Context) {
-        let tray_available = self
+        let (tray_available, control_backend) = self
             .model
             .lock()
-            .map(|model| model.tray_available)
-            .unwrap_or(false);
+            .map(|model| (model.tray_available, model.control_backend))
+            .unwrap_or((false, None));
         let can_hide = tray_available && !self.native_wayland;
+        let copy = quit_dialog_copy(control_backend, can_hide, tray_available);
         let mut choice = None;
         let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
         egui::Modal::new(egui::Id::new("close-limina-modal"))
@@ -70,20 +71,10 @@ impl AgentApp {
                 ui.set_width(360.0);
                 ui.label(display(t(Key::DialogCloseTitle), 24.0));
                 ui.add_space(6.0);
-                let detail_key = if can_hide {
-                    Key::DialogQuitDetail
-                } else if tray_available {
-                    Key::DialogQuitDetailWayland
-                } else {
-                    Key::DialogQuitDetailNoTray
-                };
-                ui.label(body(t(detail_key)));
-                if can_hide {
+                ui.label(body(t(copy.detail)));
+                if let Some(secondary_key) = copy.secondary {
                     ui.add_space(4.0);
-                    ui.label(secondary(t(Key::DialogTrayDetail)));
-                } else if tray_available {
-                    ui.add_space(4.0);
-                    ui.label(secondary(t(Key::DialogWaylandDetail)));
+                    ui.label(secondary(t(secondary_key)));
                 }
                 ui.add_space(16.0);
                 ui.vertical(|ui| {
@@ -97,7 +88,7 @@ impl AgentApp {
                         self.close_prompt = false;
                     }
                     ui.add_space(4.0);
-                    if danger_button(ui, t(Key::DialogQuit), 360.0).clicked() {
+                    if danger_button(ui, t(copy.quit), 360.0).clicked() {
                         choice = Some(true);
                     }
                     if can_hide

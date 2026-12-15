@@ -15,6 +15,11 @@ fn send_conflict_watchdog_patch(model: &Model, actions: &UnboundedSender<Action>
     }
 }
 
+/// Remote unlock is implemented by the Linux lock-screen integration only.
+pub(super) fn remote_unlock_visible(windows: bool) -> bool {
+    !windows
+}
+
 pub(super) fn conflict_and_watchdog_section(
     ui: &mut egui::Ui,
     model: &mut Model,
@@ -160,18 +165,20 @@ pub(super) fn section(
             ui.label(label(t(Key::SettingsReceiver)));
             ui.add_space(6.0);
             ui.add_enabled_ui(online, |ui| {
-                let mut remote_unlock = model.receiver.remote_unlock;
-                if AgentApp::checkbox(ui, &mut remote_unlock, t(Key::SettingsRemoteUnlock))
-                    .changed()
-                {
-                    model.receiver.remote_unlock = remote_unlock;
-                    let _ = actions.send(Action::UpdateSettings(SettingsPatch {
-                        remote_unlock: Some(remote_unlock),
-                        ..Default::default()
-                    }));
+                if remote_unlock_visible(cfg!(windows)) {
+                    let mut remote_unlock = model.receiver.remote_unlock;
+                    if AgentApp::checkbox(ui, &mut remote_unlock, t(Key::SettingsRemoteUnlock))
+                        .changed()
+                    {
+                        model.receiver.remote_unlock = remote_unlock;
+                        let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                            remote_unlock: Some(remote_unlock),
+                            ..Default::default()
+                        }));
+                    }
+                    ui.label(muted(t(Key::SettingsRemoteUnlockHint), SECONDARY_SIZE));
+                    ui.add_space(10.0);
                 }
-                ui.label(muted(t(Key::SettingsRemoteUnlockHint), SECONDARY_SIZE));
-                ui.add_space(10.0);
                 ui.label(label(t(Key::SettingsEmergencyFocus)));
                 ui.label(muted(t(Key::SettingsEmergencyHint), SECONDARY_SIZE));
                 ui.add_space(6.0);
@@ -533,4 +540,57 @@ pub(super) fn section(
                 ui.label(muted(t(Key::SettingsReceiverOffline), SECONDARY_SIZE));
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_shape_text(shape: &egui::Shape, texts: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_shape_text(shape, texts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn remote_unlock_is_linux_only() {
+        assert!(remote_unlock_visible(false));
+        assert!(!remote_unlock_visible(true));
+    }
+
+    #[test]
+    fn receiver_section_hides_remote_unlock_only_on_windows() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let mut model = Model::default();
+        let (actions, _receiver) = tokio::sync::mpsc::unbounded_channel::<Action>();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 2000.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    section(ui, &mut model, &actions, true);
+                });
+            },
+        );
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_shape_text(&clipped.shape, &mut texts);
+        }
+        let visible = texts
+            .iter()
+            .any(|text| text.contains(t(Key::SettingsRemoteUnlock)));
+        assert_eq!(visible, remote_unlock_visible(cfg!(windows)));
+    }
 }

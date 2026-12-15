@@ -4,9 +4,46 @@ pub(crate) mod control {
 
     use limina_ipc::ControlClient;
 
-    /// Connect to the daemon control socket.
-    pub(crate) async fn connect(socket: &Path) -> io::Result<ControlClient> {
-        limina_ipc::connect(socket).await
+    use crate::model::ControlBackend;
+
+    const SYSTEM_CONTROL_SOCKET: &str = "/run/limina/control.sock";
+
+    /// Connect to the daemon control socket and report whether it belongs to
+    /// the system service or a portable per-user daemon.
+    pub(crate) async fn connect(socket: &Path) -> io::Result<(ControlClient, ControlBackend)> {
+        let client = limina_ipc::connect(socket).await?;
+        Ok((client, control_backend_for_path(socket)))
+    }
+
+    pub(crate) fn control_backend_for_path(socket: &Path) -> ControlBackend {
+        if socket == Path::new(SYSTEM_CONTROL_SOCKET) {
+            ControlBackend::Service
+        } else {
+            ControlBackend::Portable
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::control_backend_for_path;
+        use crate::model::ControlBackend;
+        use std::path::Path;
+
+        #[test]
+        fn control_backend_matches_the_standard_service_socket() {
+            assert_eq!(
+                control_backend_for_path(Path::new("/run/limina/control.sock")),
+                ControlBackend::Service
+            );
+            assert_eq!(
+                control_backend_for_path(Path::new("/run/user/1000/limina/control.sock")),
+                ControlBackend::Portable
+            );
+            assert_eq!(
+                control_backend_for_path(Path::new("/tmp/limina/control.sock")),
+                ControlBackend::Portable
+            );
+        }
     }
 }
 

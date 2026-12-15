@@ -489,7 +489,7 @@ fn show_menu(window: HWND) {
     let Some(context) = current_context() else {
         return;
     };
-    let (summary, capture_enabled, online) = context
+    let (summary, capture_enabled, online, control_backend) = context
         .model
         .lock()
         .map(|model| {
@@ -497,9 +497,10 @@ fn show_menu(window: HWND) {
                 tray_status_text(&model),
                 model.status.capture == "on",
                 service_online(&model),
+                model.control_backend,
             )
         })
-        .unwrap_or_else(|_| (t(Key::TrayUnavailable).to_owned(), false, false));
+        .unwrap_or_else(|_| (t(Key::TrayUnavailable).to_owned(), false, false, None));
     // SAFETY: creating an empty popup menu has no preconditions.
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
@@ -521,7 +522,7 @@ fn show_menu(window: HWND) {
         let label = if action == TrayAction::ToggleCapture {
             t(capture_label(capture_enabled))
         } else {
-            action.label(capture_enabled)
+            action.label_for(capture_enabled, control_backend)
         };
         append_item_state(menu, id, label, action.enabled(online));
     }
@@ -529,7 +530,12 @@ fn show_menu(window: HWND) {
     unsafe {
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
     }
-    append_item_state(menu, QUIT_ID, TrayAction::Quit.label(capture_enabled), true);
+    append_item_state(
+        menu,
+        QUIT_ID,
+        TrayAction::Quit.label_for(capture_enabled, control_backend),
+        true,
+    );
 
     let mut point = POINT { x: 0, y: 0 };
     // SAFETY: `point` is writable for the duration of the call.
