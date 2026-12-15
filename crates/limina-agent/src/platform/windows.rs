@@ -320,27 +320,140 @@ pub(crate) mod diagnostics {
     use std::io;
     use std::path::Path;
 
-    pub(crate) fn open_path(_path: &Path) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            crate::i18n::t(crate::i18n::Key::CapabilitiesUnsupported),
-        ))
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStrExt;
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+    #[cfg(windows)]
+    use std::process::Command;
+    #[cfg(windows)]
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    #[cfg(windows)]
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    #[cfg(windows)]
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    #[cfg(windows)]
+    pub(crate) fn open_path(path: &Path) -> io::Result<()> {
+        open_path_with(path, open_with_shell, open_with_explorer)
+    }
+
+    fn open_path_with<S, E>(path: &Path, shell: S, explorer: E) -> io::Result<()>
+    where
+        S: FnOnce(&Path) -> io::Result<()>,
+        E: FnOnce(&Path) -> io::Result<()>,
+    {
+        match shell(path) {
+            Ok(()) => Ok(()),
+            Err(shell_error) => explorer(path).map_err(|explorer_error| {
+                io::Error::new(
+                    shell_error.kind(),
+                    format!(
+                        "ShellExecuteW failed: {shell_error}; explorer fallback failed: {explorer_error}"
+                    ),
+                )
+            }),
+        }
+    }
+
+    #[cfg(windows)]
+    fn wide(value: &std::ffi::OsStr) -> Vec<u16> {
+        value.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    #[cfg(windows)]
+    fn open_with_shell(path: &Path) -> io::Result<()> {
+        let verb = wide(std::ffi::OsStr::new("open"));
+        let file = wide(path.as_os_str());
+        // SAFETY: ShellExecuteW reads NUL-terminated UTF-16 strings that live
+        // for the duration of the call and does not create a console window.
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let code = result as isize;
+        if code > 32 {
+            Ok(())
+        } else if code != 0 {
+            Err(io::Error::from_raw_os_error(code as i32))
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    #[cfg(windows)]
+    fn explorer_command(path: &Path) -> Command {
+        let mut command = Command::new("explorer.exe");
+        command.arg(path);
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    }
+
+    #[cfg(windows)]
+    fn open_with_explorer(path: &Path) -> io::Result<()> {
+        explorer_command(path).spawn().map(|_| ())
     }
 
     #[cfg(test)]
     mod tests {
-        use super::open_path;
-        use std::io::ErrorKind;
+        use super::open_path_with;
+        use std::cell::RefCell;
+        use std::io;
         use std::path::Path;
+        use std::rc::Rc;
 
         #[test]
-        fn open_path_is_unsupported() {
+        fn open_path_falls_back_to_explorer_after_shell_failure() {
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let seen = Rc::clone(&calls);
+            open_path_with(
+                Path::new("logs"),
+                |_| Err(io::Error::other("ShellExecuteW failed")),
+                |path| {
+                    seen.borrow_mut().push(path.to_path_buf());
+                    Ok(())
+                },
+            )
+            .expect("explorer fallback succeeds");
+            assert_eq!(*calls.borrow(), vec![Path::new("logs").to_path_buf()]);
+        }
+
+        #[test]
+        fn open_path_reports_both_shell_and_explorer_failures() {
+            let error = open_path_with(
+                Path::new("logs"),
+                |_| Err(io::Error::other("shell unavailable")),
+                |_| Err(io::Error::other("explorer unavailable")),
+            )
+            .expect_err("both openers failed");
+            let text = error.to_string();
+            assert!(text.contains("shell unavailable"));
+            assert!(text.contains("explorer unavailable"));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn explorer_fallback_uses_explorer_command() {
+            let command = super::explorer_command(Path::new("logs"));
+            assert_eq!(command.get_program(), "explorer.exe");
             assert_eq!(
-                open_path(Path::new("logs"))
-                    .expect_err("opening paths is unsupported")
-                    .kind(),
-                ErrorKind::Unsupported
+                command.get_args().collect::<Vec<_>>(),
+                vec![std::ffi::OsStr::new("logs")]
             );
+        }
+
+        #[cfg(windows)]
+        #[test]
+        #[ignore = "opens a real Explorer window; run interactively on a desktop"]
+        fn open_path_opens_the_log_directory() {
+            let directory = tempfile::tempdir().expect("temporary log directory");
+            super::open_path(directory.path()).expect("open log directory");
         }
     }
 }

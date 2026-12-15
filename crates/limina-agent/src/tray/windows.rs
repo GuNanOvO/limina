@@ -22,11 +22,12 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE,
-    LoadIconW, LoadImageW, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
+    DispatchMessageW, GetCursorPos, GetMessageW, HICON, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTSIZE, LoadIconW, LoadImageW, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CANCELMODE,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 
 use crate::i18n::{Key, t};
@@ -42,6 +43,8 @@ const TRAY_ICON_RESOURCE: usize = 1;
 const TOOLTIP: &str = "Limina";
 /// How long shutdown waits for the tray thread before detaching it.
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
+/// Shell broadcast message sent after Explorer (re)starts.
+const TASKBAR_CREATED_NAME: &str = "TaskbarCreated";
 
 const SHOW_ID: usize = 1;
 const CAPTURE_ID: usize = 2;
@@ -187,6 +190,8 @@ fn run(
 struct TrayContext {
     model: Arc<Mutex<Model>>,
     actions: UnboundedSender<Action>,
+    icon: isize,
+    taskbar_created_message: u32,
 }
 
 thread_local! {
@@ -270,6 +275,7 @@ fn setup(model: Arc<Mutex<Model>>, actions: UnboundedSender<Action>) -> Result<H
             std::io::Error::last_os_error()
         ));
     }
+    let taskbar_created_message = register_taskbar_created_message()?;
     let title = wide(TOOLTIP);
     // SAFETY: the class name and title are NUL-terminated and live for the
     // call; the window is a hidden tool window with no parent or menu.
@@ -300,19 +306,15 @@ fn setup(model: Arc<Mutex<Model>>, actions: UnboundedSender<Action>) -> Result<H
         .map(|model| tray_tooltip(&model))
         .unwrap_or_else(|_| TOOLTIP.to_owned());
     CONTEXT.with(|slot| {
-        *slot.borrow_mut() = Some(Arc::new(TrayContext { model, actions }));
+        *slot.borrow_mut() = Some(Arc::new(TrayContext {
+            model,
+            actions,
+            icon: icon as isize,
+            taskbar_created_message,
+        }));
     });
 
-    let mut data = NOTIFYICONDATAW {
-        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: window,
-        uID: TRAY_ICON_ID,
-        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-        uCallbackMessage: TRAY_CALLBACK_MESSAGE,
-        hIcon: icon,
-        ..NOTIFYICONDATAW::default()
-    };
-    copy_tooltip(&mut data.szTip, &tooltip);
+    let data = notify_icon_data(window, icon, &tooltip);
     // SAFETY: `data` is a fully initialized NOTIFYICONDATAW for this window
     // and the shell only reads it during the call.
     let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
@@ -380,6 +382,17 @@ unsafe extern "system" fn window_proc(
                 WM_RBUTTONUP => show_menu(window),
                 _ => {}
             }
+            0
+        }
+        message
+            if is_taskbar_created_message(
+                message,
+                current_context()
+                    .map(|context| context.taskbar_created_message)
+                    .unwrap_or(0),
+            ) =>
+        {
+            re_add_icon(window);
             0
         }
         WM_COMMAND => {
@@ -605,6 +618,60 @@ fn update_tooltip(window: HWND, tooltip: &str) {
     }
 }
 
+fn register_taskbar_created_message() -> Result<u32, String> {
+    let name = wide(TASKBAR_CREATED_NAME);
+    // SAFETY: `name` is a NUL-terminated UTF-16 string for the duration of
+    // the call.
+    let message = unsafe { RegisterWindowMessageW(name.as_ptr()) };
+    if message == 0 {
+        Err(format!(
+            "RegisterWindowMessageW({TASKBAR_CREATED_NAME}) failed: {}",
+            std::io::Error::last_os_error()
+        ))
+    } else {
+        Ok(message)
+    }
+}
+
+fn is_taskbar_created_message(message: u32, registered: u32) -> bool {
+    registered != 0 && message == registered
+}
+
+fn notify_icon_data(window: HWND, icon: HICON, tooltip: &str) -> NOTIFYICONDATAW {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: TRAY_CALLBACK_MESSAGE,
+        hIcon: icon,
+        ..NOTIFYICONDATAW::default()
+    };
+    copy_tooltip(&mut data.szTip, tooltip);
+    data
+}
+
+fn re_add_icon(window: HWND) {
+    let Some(context) = current_context() else {
+        return;
+    };
+    let tooltip = context
+        .model
+        .lock()
+        .map(|model| tray_tooltip(&model))
+        .unwrap_or_else(|_| TOOLTIP.to_owned());
+    let data = notify_icon_data(window, context.icon as HICON, &tooltip);
+    // SAFETY: `data` identifies the live tray window and the shell reads it
+    // synchronously during the broadcast.
+    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
+    if added == 0 {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "failed to re-add the Windows tray icon after TaskbarCreated"
+        );
+    }
+}
+
 /// Copy text into the fixed-size notification tooltip, leaving a NUL
 /// terminator from the zero-initialized array.
 fn copy_tooltip(tip: &mut [u16; 128], tooltip: &str) {
@@ -698,5 +765,35 @@ mod tests {
         let tooltip = tray_tooltip(&model);
         assert!(tooltip.contains("Studio"));
         assert_eq!(tooltip, tray_status_text(&model));
+    }
+
+    #[test]
+    fn taskbar_created_matches_only_the_registered_shell_message() {
+        assert!(is_taskbar_created_message(0xCAFE, 0xCAFE));
+        assert!(!is_taskbar_created_message(0xCAFE, 0));
+        assert!(!is_taskbar_created_message(TRAY_CALLBACK_MESSAGE, 0xCAFE));
+    }
+
+    #[test]
+    fn taskbar_created_message_registers_with_windows() {
+        let message = register_taskbar_created_message().expect("register TaskbarCreated");
+        assert_ne!(message, 0);
+    }
+
+    #[test]
+    fn notification_icon_data_carries_callback_icon_and_tooltip() {
+        let data = notify_icon_data(null_mut(), 7 as HICON, "Limina · ready");
+        assert_eq!(data.cbSize, size_of::<NOTIFYICONDATAW>() as u32);
+        assert_eq!(data.uID, TRAY_ICON_ID);
+        assert_eq!(data.uFlags, NIF_MESSAGE | NIF_ICON | NIF_TIP);
+        assert_eq!(data.uCallbackMessage, TRAY_CALLBACK_MESSAGE);
+        assert_eq!(data.hIcon, 7 as HICON);
+        let tip: String = data
+            .szTip
+            .iter()
+            .take_while(|unit| **unit != 0)
+            .map(|unit| char::from_u32(u32::from(*unit)).unwrap())
+            .collect();
+        assert_eq!(tip, "Limina · ready");
     }
 }

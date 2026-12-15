@@ -6,22 +6,70 @@ use limina_ipc::{Status, Support, capability_matrix};
 use crate::support::{fail, fetch_status};
 
 pub(crate) fn diag_command(socket: Option<&Path>, json: bool) -> ExitCode {
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".to_owned());
-    let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".to_owned());
-    let backend = bridge_backend_label(&desktop, &session);
+    #[cfg(windows)]
+    {
+        diag_command_windows(socket, json)
+    }
+    #[cfg(not(windows))]
+    {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".to_owned());
+        let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".to_owned());
+        let backend = bridge_backend_label(&desktop, &session);
+        let status = socket.and_then(|socket| fetch_status(socket).ok());
+        let agent_state = unit_state(&["--user", "is-active", "limina-agent.service"]);
+        let bridge_state = unit_state(&["--user", "is-active", "limina-bridge.service"]);
+        let node_state = unit_state(&["is-active", "limina-system.service"]);
+        let report = diag_report(
+            &desktop,
+            &session,
+            backend,
+            status.as_ref(),
+            &agent_state,
+            &bridge_state,
+            &node_state,
+        );
+        let exit = diag_exit_code(status.as_ref());
+        if json {
+            match serde_json::to_string_pretty(&report) {
+                Ok(text) => {
+                    println!("{text}");
+                    exit
+                }
+                Err(err) => fail(format!("diagnostics JSON: {err}")),
+            }
+        } else {
+            println!("Limina diagnostics");
+            println!("desktop:            {desktop}");
+            println!("session:            {session}");
+            println!("bridge backend:     {backend}");
+            println!(
+                "control socket:     {}",
+                if status.is_some() {
+                    "reachable"
+                } else {
+                    "unavailable"
+                }
+            );
+            println!("limina-agent.service: {agent_state}");
+            println!("limina-bridge.service: {bridge_state}");
+            println!("limina-system.service: {node_state}");
+            print_capabilities();
+            print_daemon_status(status.as_ref());
+            exit
+        }
+    }
+}
+
+#[cfg(windows)]
+fn diag_command_windows(socket: Option<&Path>, json: bool) -> ExitCode {
     let status = socket.and_then(|socket| fetch_status(socket).ok());
-    let agent_state = unit_state(&["--user", "is-active", "limina-agent.service"]);
-    let bridge_state = unit_state(&["--user", "is-active", "limina-bridge.service"]);
-    let node_state = unit_state(&["is-active", "limina-system.service"]);
-    let report = diag_report(
-        &desktop,
-        &session,
-        backend,
-        status.as_ref(),
-        &agent_state,
-        &bridge_state,
-        &node_state,
-    );
+    let service = windows_service_state();
+    let helpers = windows_helper_state();
+    let session = limina_ipc::current_session_id()
+        .map(|session| session.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let control_pipe = windows_control_pipe_kind(socket);
+    let report = diag_report_windows(status.as_ref(), control_pipe, &service, &helpers, &session);
     let exit = diag_exit_code(status.as_ref());
     if json {
         match serde_json::to_string_pretty(&report) {
@@ -32,48 +80,159 @@ pub(crate) fn diag_command(socket: Option<&Path>, json: bool) -> ExitCode {
             Err(err) => fail(format!("diagnostics JSON: {err}")),
         }
     } else {
-        println!("Limina diagnostics");
-        println!("desktop:            {desktop}");
-        println!("session:            {session}");
-        println!("bridge backend:     {backend}");
+        println!("Limina diagnostics (Windows)");
         println!(
-            "control socket:     {}",
+            "control pipe:       {}",
             if status.is_some() {
-                "reachable"
+                format!("reachable ({control_pipe})")
             } else {
-                "unavailable"
+                "unavailable (service or portable)".to_owned()
             }
         );
-        println!("limina-agent.service: {agent_state}");
-        println!("limina-bridge.service: {bridge_state}");
-        println!("limina-system.service: {node_state}");
+        println!("LiminaNode service: {service}");
+        println!("limina-helper:      {helpers}");
+        println!("Windows session:    {session}");
+        println!("service pipe:       {}", limina_ipc::WINDOWS_PIPE_PATH);
+        println!("portable pipe:      {}", limina_ipc::WINDOWS_USER_PIPE_PATH);
         print_capabilities();
-        if let Some(status) = status.as_ref() {
-            println!("role:               {}", status.role);
-            println!("mode:               {}", diag_mode(status));
-            println!("enabled:            {}", status.enabled);
-            println!("features:           {}", diag_features(status).join(", "));
-            println!("edge handoff blocked: {}", status.focus_lock);
-            println!("blocked shortcuts:  {}", status.blocked_shortcuts.len());
-            println!(
-                "pointer scale:      {:.3}",
-                f64::from(status.pointer_scale_milli) / 1000.0
-            );
-            println!(
-                "deadzone/dwell:     {}px / {}ms",
-                status.corner_deadzone_px, status.edge_dwell_ms
-            );
-            println!("peers:              {}", status.peers.len());
-            if let Some(topology) = status.topology.as_ref() {
-                println!(
-                    "topology:           {} nodes, {} edges (details redacted)",
-                    topology.nodes.len(),
-                    topology.edges.len()
-                );
-            }
-        }
+        print_daemon_status(status.as_ref());
         exit
     }
+}
+
+fn print_daemon_status(status: Option<&Status>) {
+    if let Some(status) = status {
+        println!("role:               {}", status.role);
+        println!("mode:               {}", diag_mode(status));
+        println!("enabled:            {}", status.enabled);
+        println!("features:           {}", diag_features(status).join(", "));
+        println!("edge handoff blocked: {}", status.focus_lock);
+        println!("blocked shortcuts:  {}", status.blocked_shortcuts.len());
+        println!(
+            "pointer scale:      {:.3}",
+            f64::from(status.pointer_scale_milli) / 1000.0
+        );
+        println!(
+            "deadzone/dwell:     {}px / {}ms",
+            status.corner_deadzone_px, status.edge_dwell_ms
+        );
+        println!("peers:              {}", status.peers.len());
+        if let Some(topology) = status.topology.as_ref() {
+            println!(
+                "topology:           {} nodes, {} edges (details redacted)",
+                topology.nodes.len(),
+                topology.edges.len()
+            );
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_control_pipe_kind(socket: Option<&Path>) -> &'static str {
+    let Some(socket) = socket else {
+        return "unavailable";
+    };
+    let name = socket.as_os_str().to_string_lossy();
+    if name.eq_ignore_ascii_case(limina_ipc::WINDOWS_PIPE_PATH) {
+        "service"
+    } else if name.eq_ignore_ascii_case(limina_ipc::WINDOWS_USER_PIPE_PATH) {
+        "portable"
+    } else {
+        "explicit"
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_windows_service_state(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let line = line.trim();
+        if !line.to_ascii_uppercase().starts_with("STATE") {
+            return None;
+        }
+        line.split_whitespace().last().map(ToOwned::to_owned)
+    })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_windows_helper_count(output: &str) -> usize {
+    output
+        .lines()
+        .filter(|line| line.to_ascii_lowercase().contains("limina-helper.exe"))
+        .count()
+}
+
+#[cfg(windows)]
+fn windows_service_state() -> String {
+    let output = ProcessCommand::new("sc.exe")
+        .args(["query", "LiminaNode"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            parse_windows_service_state(&String::from_utf8_lossy(&output.stdout))
+                .unwrap_or_else(|| "unknown".to_owned())
+        }
+        Ok(output) => {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if text.contains("1060") {
+                "not installed".to_owned()
+            } else {
+                "unavailable".to_owned()
+            }
+        }
+        Err(_) => "unavailable".to_owned(),
+    }
+}
+
+#[cfg(windows)]
+fn windows_helper_state() -> String {
+    let output = ProcessCommand::new("tasklist.exe")
+        .args(["/FI", "IMAGENAME eq limina-helper.exe", "/FO", "CSV", "/NH"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    match output {
+        Ok(output) => {
+            let count = parse_windows_helper_count(&String::from_utf8_lossy(&output.stdout));
+            if count == 0 {
+                "none".to_owned()
+            } else {
+                format!("{count} running")
+            }
+        }
+        Err(_) => "unavailable".to_owned(),
+    }
+}
+
+#[cfg(windows)]
+fn diag_report_windows(
+    status: Option<&Status>,
+    control_pipe: &str,
+    service_state: &str,
+    helper_state: &str,
+    session: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "desktop": "windows",
+        "session": session,
+        "control_socket": if status.is_some() { "reachable" } else { "unavailable" },
+        "control_pipe": control_pipe,
+        "windows": {
+            "service_name": "LiminaNode",
+            "service": service_state,
+            "helpers": helper_state,
+            "service_pipe": limina_ipc::WINDOWS_PIPE_PATH,
+            "portable_pipe": limina_ipc::WINDOWS_USER_PIPE_PATH,
+        },
+        "daemon": daemon_json(status),
+        "capabilities": capability_json(),
+        "redaction": "addresses, peer ids, names, pairing codes, keys, and paths are omitted",
+    })
 }
 
 fn diag_exit_code(status: Option<&Status>) -> ExitCode {
@@ -171,16 +330,8 @@ pub(crate) fn print_capabilities() {
     }
 }
 
-fn diag_report(
-    desktop: &str,
-    session: &str,
-    backend: &str,
-    status: Option<&Status>,
-    agent_state: &str,
-    bridge_state: &str,
-    node_state: &str,
-) -> serde_json::Value {
-    let daemon = status.map(|status| {
+fn daemon_json(status: Option<&Status>) -> Option<serde_json::Value> {
+    status.map(|status| {
         serde_json::json!({
             "role": status.role,
             "mode": diag_mode(status),
@@ -196,7 +347,19 @@ fn diag_report(
             "topology_nodes": status.topology.as_ref().map_or(0, |topology| topology.nodes.len()),
             "topology_edges": status.topology.as_ref().map_or(0, |topology| topology.edges.len()),
         })
-    });
+    })
+}
+
+#[cfg(any(not(windows), test))]
+fn diag_report(
+    desktop: &str,
+    session: &str,
+    backend: &str,
+    status: Option<&Status>,
+    agent_state: &str,
+    bridge_state: &str,
+    node_state: &str,
+) -> serde_json::Value {
     serde_json::json!({
         "desktop": desktop,
         "session": session,
@@ -207,12 +370,13 @@ fn diag_report(
             "limina-bridge": bridge_state,
             "limina-system": node_state,
         },
-        "daemon": daemon,
+        "daemon": daemon_json(status),
         "capabilities": capability_json(),
         "redaction": "addresses, peer ids, names, pairing codes, keys, and paths are omitted",
     })
 }
 
+#[cfg(not(windows))]
 fn unit_state(args: &[&str]) -> String {
     match ProcessCommand::new("systemctl")
         .args(args)
@@ -233,6 +397,7 @@ fn unit_state(args: &[&str]) -> String {
     }
 }
 
+#[cfg(any(not(windows), test))]
 fn bridge_backend_label(desktop: &str, session: &str) -> &'static str {
     if session.eq_ignore_ascii_case("x11") {
         return "x11";
@@ -335,5 +500,48 @@ mod tests {
         assert_eq!(bridge_backend_label("Hyprland", "wayland"), "layer-shell");
         assert_eq!(bridge_backend_label("GNOME", "x11"), "x11");
         assert_eq!(bridge_backend_label("MATE", "wayland"), "none");
+    }
+
+    #[test]
+    fn windows_service_and_helper_output_parse_without_localized_assumptions() {
+        let sc = "SERVICE_NAME: LiminaNode\r\n        TYPE               : 10  WIN32_OWN_PROCESS\r\n        STATE              : 4  RUNNING\r\n";
+        assert_eq!(parse_windows_service_state(sc).as_deref(), Some("RUNNING"));
+        let helpers = "\"limina-helper.exe\",\"101\",\"Console\",\"1\",\"10,000 K\"\r\n\"limina-helper.exe\",\"202\",\"Services\",\"0\",\"11,000 K\"\r\n";
+        assert_eq!(parse_windows_helper_count(helpers), 2);
+        assert_eq!(
+            parse_windows_helper_count(
+                "INFO: No tasks are running which match the specified criteria.\r\n"
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn windows_pipe_kind_identifies_service_portable_and_explicit_endpoints() {
+        assert_eq!(
+            windows_control_pipe_kind(Some(Path::new(limina_ipc::WINDOWS_PIPE_PATH))),
+            "service"
+        );
+        assert_eq!(
+            windows_control_pipe_kind(Some(Path::new(limina_ipc::WINDOWS_USER_PIPE_PATH))),
+            "portable"
+        );
+        assert_eq!(
+            windows_control_pipe_kind(Some(Path::new(r"\\.\pipe\limina-custom"))),
+            "explicit"
+        );
+        assert_eq!(windows_control_pipe_kind(None), "unavailable");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_report_exposes_native_service_helper_and_pipe_diagnostics() {
+        let report = diag_report_windows(None, "unavailable", "not installed", "none", "unknown");
+        let text = serde_json::to_string(&report).expect("diag json");
+        assert!(text.contains("\"service\":\"not installed\""));
+        assert!(text.contains("\"helpers\":\"none\""));
+        assert!(text.contains("limina-control-user"));
+        assert!(!text.contains("limina-agent.service"));
+        assert!(!text.contains("systemctl"));
     }
 }

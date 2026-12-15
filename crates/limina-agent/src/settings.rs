@@ -13,6 +13,8 @@ pub struct Settings {
     pub autostart: bool,
     #[serde(default)]
     pub auto_resume: bool,
+    #[serde(skip)]
+    pub autostart_error: Option<String>,
 }
 
 fn default_language() -> String {
@@ -26,6 +28,7 @@ impl Default for Settings {
             language: default_language(),
             autostart: false,
             auto_resume: false,
+            autostart_error: None,
         }
     }
 }
@@ -61,8 +64,132 @@ impl Settings {
     }
 
     pub fn set_autostart(&mut self, enabled: bool) -> io::Result<()> {
+        self.set_autostart_with(enabled, crate::platform::autostart::set, |settings| {
+            settings.save()
+        })
+    }
+
+    fn set_autostart_with<F, G>(
+        &mut self,
+        enabled: bool,
+        set_platform: F,
+        mut save: G,
+    ) -> io::Result<()>
+    where
+        F: Fn(bool) -> io::Result<()>,
+        G: FnMut(&Settings) -> io::Result<()>,
+    {
+        let previous = self.autostart;
+        if let Err(error) = set_platform(enabled) {
+            self.autostart_error = Some(error.to_string());
+            return Err(error);
+        }
         self.autostart = enabled;
-        crate::platform::autostart::set(enabled)?;
-        self.save()
+        if let Err(save_error) = save(self) {
+            self.autostart = previous;
+            let restored = set_platform(previous);
+            let error = match restored {
+                Ok(()) => save_error,
+                Err(rollback_error) => io::Error::new(
+                    save_error.kind(),
+                    format!("{save_error}; could not restore autostart: {rollback_error}"),
+                ),
+            };
+            self.autostart_error = Some(error.to_string());
+            return Err(error);
+        }
+        self.autostart_error = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    #[test]
+    fn autostart_platform_failure_restores_previous_value_without_saving() {
+        let mut settings = Settings {
+            autostart: true,
+            ..Default::default()
+        };
+        let mut saves = 0;
+        let error = settings
+            .set_autostart_with(
+                false,
+                |_enabled| {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "registry denied",
+                    ))
+                },
+                |_| {
+                    saves += 1;
+                    Ok(())
+                },
+            )
+            .expect_err("platform failure");
+        assert_eq!(error.to_string(), "registry denied");
+        assert!(settings.autostart);
+        assert_eq!(settings.autostart_error.as_deref(), Some("registry denied"));
+        assert_eq!(saves, 0);
+    }
+
+    #[test]
+    fn autostart_save_failure_rolls_back_setting_and_platform_state() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let saves = Rc::new(RefCell::new(Vec::new()));
+        let mut settings = Settings::default();
+        let error = settings
+            .set_autostart_with(
+                true,
+                |enabled| {
+                    calls.borrow_mut().push(enabled);
+                    Ok(())
+                },
+                |current| {
+                    saves.borrow_mut().push(current.autostart);
+                    Err(io::Error::other("disk full"))
+                },
+            )
+            .expect_err("save failure");
+        assert_eq!(error.to_string(), "disk full");
+        assert!(!settings.autostart);
+        assert_eq!(settings.autostart_error.as_deref(), Some("disk full"));
+        assert_eq!(*calls.borrow(), vec![true, false]);
+        assert_eq!(*saves.borrow(), vec![true]);
+    }
+
+    #[test]
+    fn autostart_success_persists_new_value() {
+        let mut settings = Settings {
+            autostart_error: Some("previous error".to_owned()),
+            ..Default::default()
+        };
+        settings
+            .set_autostart_with(
+                true,
+                |_| Ok(()),
+                |current| {
+                    assert!(current.autostart);
+                    Ok(())
+                },
+            )
+            .expect("success");
+        assert!(settings.autostart);
+        assert!(settings.autostart_error.is_none());
+    }
+
+    #[test]
+    fn autostart_error_is_not_serialized() {
+        let settings = Settings {
+            autostart_error: Some("denied".to_owned()),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&settings).expect("json");
+        assert!(!text.contains("autostart_error"));
     }
 }

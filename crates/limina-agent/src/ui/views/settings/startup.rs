@@ -13,7 +13,6 @@ pub(super) fn section(
     actions: &UnboundedSender<Action>,
 ) -> bool {
     let mut changed = false;
-    let mut autostart_error = None;
     egui::Frame::new()
         .fill(CANVAS)
         .stroke(egui::Stroke::new(1.5_f32, INK))
@@ -23,12 +22,12 @@ pub(super) fn section(
             ui.set_width(ui.available_width());
             ui.label(label(t(Key::SettingsStartup)));
             ui.add_space(6.0);
-            if AgentApp::checkbox(ui, &mut settings.autostart, t(Key::SettingsAutostart)).changed()
-            {
-                if let Err(err) = settings.set_autostart(settings.autostart) {
-                    autostart_error = Some(err.to_string());
+            let mut autostart = settings.autostart;
+            if AgentApp::checkbox(ui, &mut autostart, t(Key::SettingsAutostart)).changed() {
+                match settings.set_autostart(autostart) {
+                    Ok(()) => changed = true,
+                    Err(_) => ui.ctx().request_repaint(),
                 }
-                changed = true;
             }
             ui.add_space(8.0);
             if AgentApp::checkbox(ui, &mut settings.auto_resume, t(Key::SettingsAutoResume))
@@ -55,7 +54,7 @@ pub(super) fn section(
             });
             ui.add_space(12.0);
             ui.label(muted(t(Key::SettingsAutostartNote), 10.0));
-            if let Some(error) = autostart_error.as_ref() {
+            if let Some(error) = settings.autostart_error.as_ref() {
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(error).size(10.0).color(ERROR));
             }

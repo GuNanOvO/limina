@@ -1,13 +1,37 @@
-use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
-use std::process::{Command as ProcessCommand, ExitCode, Stdio};
+use std::process::ExitCode;
 
+#[cfg(not(windows))]
+use std::io::IsTerminal;
+#[cfg(not(windows))]
+use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::process::{Command as ProcessCommand, Stdio};
+
+#[cfg(not(windows))]
 use crate::support::fail;
 
+#[cfg(not(windows))]
 const SETUP_SCRIPT: &str = "/usr/bin/limina-setup";
+#[cfg(not(windows))]
 const DIRECT_ARGV: &[&str] = &[];
+#[cfg(not(windows))]
 const SUDO_ARGV: &[&str] = &[SETUP_SCRIPT];
 
+#[cfg(windows)]
+pub(crate) fn windows_setup_guidance() -> &'static str {
+    "Limina setup on Windows\n\
+  Portable mode: keep limina.exe, limina-node.exe, limina-helper.exe, and limina-agent.exe in the same folder, then start limina-node.exe. No administrator setup is required.\n\
+  Service mode: install LiminaNode with the Windows installer or run packaging/windows/install-service.ps1 from an elevated PowerShell, then verify with `sc query LiminaNode`.\n\
+  Check the selected endpoint with `limina status` and `limina diag`."
+}
+
+#[cfg(windows)]
+pub(crate) fn run_setup() -> ExitCode {
+    println!("{}", windows_setup_guidance());
+    ExitCode::SUCCESS
+}
+
+#[cfg(not(windows))]
 pub(crate) fn run_setup() -> ExitCode {
     let euid = match current_effective_uid() {
         Ok(euid) => euid,
@@ -43,6 +67,7 @@ pub(crate) fn run_setup() -> ExitCode {
     }
 }
 
+#[cfg(not(windows))]
 fn setup_argv(euid: u32) -> (&'static str, &'static [&'static str]) {
     if euid == 0 {
         (SETUP_SCRIPT, DIRECT_ARGV)
@@ -51,6 +76,7 @@ fn setup_argv(euid: u32) -> (&'static str, &'static [&'static str]) {
     }
 }
 
+#[cfg(not(windows))]
 fn current_effective_uid() -> Result<u32, String> {
     let status = std::fs::read_to_string("/proc/self/status")
         .map_err(|err| format!("cannot determine effective uid: {err}"))?;
@@ -58,6 +84,7 @@ fn current_effective_uid() -> Result<u32, String> {
         .ok_or_else(|| "cannot determine effective uid from /proc/self/status".to_owned())
 }
 
+#[cfg(not(windows))]
 fn effective_uid_from_proc_status(text: &str) -> Option<u32> {
     text.lines().find_map(|line| {
         let fields = line.strip_prefix("Uid:")?;
@@ -65,6 +92,7 @@ fn effective_uid_from_proc_status(text: &str) -> Option<u32> {
     })
 }
 
+#[cfg(not(windows))]
 fn find_program(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
@@ -76,6 +104,19 @@ fn find_program(name: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_setup_guidance_describes_portable_and_service_modes() {
+        let message = windows_setup_guidance();
+        assert!(message.contains("limina-node.exe"));
+        assert!(message.contains("LiminaNode"));
+        assert!(message.contains("limina diag"));
+        assert!(!message.contains("/proc"));
+        assert!(!message.contains("sudo"));
+        assert!(!message.contains("systemctl"));
+    }
+
+    #[cfg(not(windows))]
     #[test]
     fn setup_command_selection_depends_on_euid() {
         let (program, args) = setup_argv(0);
@@ -86,6 +127,7 @@ mod tests {
         assert_eq!(args, &[SETUP_SCRIPT]);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn effective_uid_is_read_from_proc_status() {
         let sample = "Name:\tlimina\nUid:\t1000\t1001\t1001\t1001\n";
