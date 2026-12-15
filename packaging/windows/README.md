@@ -122,6 +122,14 @@ It refuses to run when a Limina service or firewall rules already exist. The
 Windows CI workflow runs this smoke test and the release workflow gates
 Windows packages on the Windows format, clippy, and test job.
 
+For interactive-session injection acceptance (QEMU or a disposable VM), run
+`acceptance/helper-injection.ps1` in an elevated interactive PowerShell, or
+launch it in session 1 as SYSTEM through `acceptance/run-session1.ps1` from a
+SYSTEM scheduled task. Supply the built `limina-helper.exe`, a unique pipe
+name, and `-Privileged -AllowSecureDesktop` for the privileged path. Add
+`-LockTest -Password <password>` to verify winlogon unlock; the script writes
+a bounded text result and rejects when keyboard/pointer injection fails.
+
 No template contains a workstation path, username, private key, or real pairing
 code. Replace `__VERSION__`, `UpgradeCode`, `ServiceComponentGuid`, and hashes
 in CI; repository URLs point at GuNanOvO/limina.
