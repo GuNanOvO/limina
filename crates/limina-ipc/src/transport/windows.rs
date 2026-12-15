@@ -40,12 +40,13 @@ use windows_sys::Win32::Security::WinTrust::{
     WinVerifyTrust,
 };
 use windows_sys::Win32::Security::{
-    ACL, CreateWellKnownSid, DuplicateTokenEx, EqualSid, GetTokenInformation,
-    InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SecurityImpersonation,
-    SetSecurityDescriptorDacl, SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE,
-    TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenGroups,
-    TokenPrimary, TokenSessionId, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    ACL, CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx,
+    EqualSid, GetTokenInformation, InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
+    SecurityImpersonation, SetSecurityDescriptorDacl, SetTokenInformation, TOKEN_ALL_ACCESS,
+    TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER, TokenElevation,
+    TokenGroups, TokenPrimary, TokenSessionId, TokenUser, WinBuiltinAdministratorsSid,
+    WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_APPEND_DATA, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
@@ -1275,11 +1276,35 @@ pub fn spawn_privileged_session_helper(
         return Err(io::Error::last_os_error());
     }
     let primary = OwnedHandle::new(primary)?;
+    // Drop every optional privilege (SeDebug, SeTcb, SeLoadDriver, ...) from
+    // the child while keeping its LocalSystem identity and session. Input
+    // injection and desktop switching need the interactive session, not the
+    // service's administrative privileges.
+    let mut restricted = null_mut();
+    // SAFETY: `primary` is a live primary token; all empty optional arrays are
+    // null with zero counts.
+    if unsafe {
+        CreateRestrictedToken(
+            primary.raw(),
+            DISABLE_MAX_PRIVILEGE,
+            0,
+            null(),
+            0,
+            null(),
+            0,
+            null(),
+            &mut restricted,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let token = OwnedHandle::new(restricted)?;
     let session_value = session;
     // SAFETY: TokenSessionId reads one DWORD from `session_value`.
     if unsafe {
         SetTokenInformation(
-            primary.raw(),
+            token.raw(),
             TokenSessionId,
             (&session_value as *const u32).cast(),
             size_of::<u32>() as u32,
@@ -1289,9 +1314,9 @@ pub fn spawn_privileged_session_helper(
         return Err(io::Error::last_os_error());
     }
     let mut environment = null_mut();
-    // SAFETY: `primary` is a primary token; the returned block is released by
+    // SAFETY: `token` is a primary token; the returned block is released by
     // EnvironmentBlock.
-    if unsafe { CreateEnvironmentBlock(&mut environment, primary.raw(), 0) } == 0 {
+    if unsafe { CreateEnvironmentBlock(&mut environment, token.raw(), 0) } == 0 {
         return Err(io::Error::last_os_error());
     }
     let environment = EnvironmentBlock(environment);
@@ -1317,7 +1342,7 @@ pub fn spawn_privileged_session_helper(
     // returned process/thread handles are owned or closed below.
     let created = unsafe {
         CreateProcessAsUserW(
-            primary.raw(),
+            token.raw(),
             application.as_ptr(),
             command.as_mut_ptr(),
             null(),
