@@ -18,9 +18,16 @@ use interaction::{CanvasRelease, commit_positions, drag_nodes};
 use state::{CanvasState, observe_topology};
 
 #[derive(Clone, Copy)]
+pub(crate) struct CanvasResetTarget<'a> {
+    pub(crate) network: &'a str,
+    pub(crate) revision: u64,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct CanvasEpoch<'a> {
     pub(crate) network: &'a str,
     pub(crate) reset_generation: u64,
+    pub(crate) reset_target: Option<CanvasResetTarget<'a>>,
 }
 
 #[cfg(test)]
@@ -39,6 +46,7 @@ pub(crate) fn topology_canvas(
         CanvasEpoch {
             network,
             reset_generation: 0,
+            reset_target: None,
         },
         peer_outputs,
         local,
@@ -59,9 +67,51 @@ pub(crate) fn topology_canvas_with_reset(
     let CanvasEpoch {
         network,
         reset_generation,
+        reset_target,
     } = epoch;
+    let state_id = egui::Id::new("limina-layout-canvas-state");
+    let mut state: CanvasState = ui.data(|data| data.get_temp(state_id)).unwrap_or_default();
+    let network_changed = state.network.as_deref() != Some(network);
+    let generation_changed = state.reset_generation != reset_generation;
+    let reset_applies = match reset_target {
+        None => true,
+        Some(target) => {
+            state.network.as_deref() == Some(target.network)
+                && state
+                    .base_revision
+                    .is_none_or(|base_revision| base_revision == target.revision)
+        }
+    };
+    if network_changed || (generation_changed && reset_applies) {
+        let stale_preview =
+            state.network.is_some() && (state.pending.is_some() || state.drag.is_some());
+        state = CanvasState {
+            network: Some(network.to_owned()),
+            reset_generation,
+            base_revision: Some(topology.revision()),
+            ..Default::default()
+        };
+        if stale_preview && (network_changed || error.is_none()) {
+            *error = Some(t(Key::ErrorTopologyChanged).to_owned());
+        }
+    } else if generation_changed {
+        // A stale rejection targets an older base revision; keep a newer local
+        // preview while acknowledging the generation so it is not revisited.
+        state.reset_generation = reset_generation;
+    }
     let nodes = topology.nodes().to_vec();
     if nodes.len() < 2 {
+        let stale_preview = state.pending.is_some() || state.drag.is_some() || state.undo.is_some();
+        state = CanvasState {
+            network: Some(network.to_owned()),
+            reset_generation,
+            base_revision: Some(topology.revision()),
+            ..Default::default()
+        };
+        if stale_preview && error.is_none() {
+            *error = Some(t(Key::ErrorTopologyChanged).to_owned());
+        }
+        ui.data_mut(|data| data.insert_temp(state_id, state));
         return;
     }
     let shapes = canvas_shapes(&nodes, peer_outputs);
@@ -74,22 +124,6 @@ pub(crate) fn topology_canvas_with_reset(
         })
         .collect();
 
-    let state_id = egui::Id::new("limina-layout-canvas-state");
-    let mut state: CanvasState = ui.data(|data| data.get_temp(state_id)).unwrap_or_default();
-    let network_changed = state.network.as_deref() != Some(network);
-    let generation_changed = state.reset_generation != reset_generation;
-    if network_changed || generation_changed {
-        let stale_preview =
-            state.network.is_some() && (state.pending.is_some() || state.drag.is_some());
-        state = CanvasState {
-            network: Some(network.to_owned()),
-            reset_generation,
-            ..Default::default()
-        };
-        if stale_preview && (network_changed || error.is_none()) {
-            *error = Some(t(Key::ErrorTopologyChanged).to_owned());
-        }
-    }
     let mut positions = std::mem::take(&mut state.positions);
     let mut drag = state.drag.take();
     let mut pending = state.pending.take();
@@ -216,12 +250,18 @@ pub(crate) fn topology_canvas_with_reset(
         );
     }
 
+    let base_revision = if pending.is_some() || drag.is_some() {
+        state.base_revision.or(Some(topology.revision()))
+    } else {
+        Some(topology.revision())
+    };
     ui.data_mut(|data| {
         data.insert_temp(
             state_id,
             CanvasState {
                 network: Some(network.to_owned()),
                 reset_generation,
+                base_revision,
                 positions,
                 drag,
                 pending,
@@ -454,7 +494,10 @@ mod canvas_drag_tests {
         AgentApp::install_style(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
         let state_id = egui::Id::new("limina-layout-canvas-state");
-        let run = |network: &str, reset_generation: u64, error: &mut Option<String>| {
+        let run = |network: &str,
+                   reset_generation: u64,
+                   reset_target: Option<(&str, u64)>,
+                   error: &mut Option<String>| {
             ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -468,6 +511,9 @@ mod canvas_drag_tests {
                             CanvasEpoch {
                                 network,
                                 reset_generation,
+                                reset_target: reset_target.map(|(network, revision)| {
+                                    CanvasResetTarget { network, revision }
+                                }),
                             },
                             &[],
                             Some(local),
@@ -478,7 +524,7 @@ mod canvas_drag_tests {
                 },
             )
         };
-        run("home", 0, &mut error);
+        run("home", 0, None, &mut error);
         let mut state: CanvasState = ctx
             .data(|data| data.get_temp(state_id))
             .expect("canvas state");
@@ -497,7 +543,7 @@ mod canvas_drag_tests {
         ctx.data_mut(|data| data.insert_temp(state_id, state));
 
         error = None;
-        run("office", 0, &mut error);
+        run("office", 0, None, &mut error);
         let state: CanvasState = ctx
             .data(|data| data.get_temp(state_id))
             .expect("switched canvas state");
@@ -516,12 +562,40 @@ mod canvas_drag_tests {
         });
         ctx.data_mut(|data| data.insert_temp(state_id, state));
         error = Some("localized rejection".to_owned());
-        run("office", 1, &mut error);
+        run("office", 1, None, &mut error);
         let state: CanvasState = ctx
             .data(|data| data.get_temp(state_id))
             .expect("rejected canvas state");
         assert!(state.pending.is_none());
         assert_eq!(error.as_deref(), Some("localized rejection"));
+
+        let mut state = state;
+        state.base_revision = Some(2);
+        state.reset_generation = 1;
+        state.pending = Some(CanvasPending {
+            revision: 3,
+            positions: BTreeMap::new(),
+            edges: Vec::new(),
+            since: std::time::Instant::now(),
+        });
+        ctx.data_mut(|data| data.insert_temp(state_id, state));
+        error = None;
+        run("office", 2, Some(("office", 1)), &mut error);
+        let state: CanvasState = ctx
+            .data(|data| data.get_temp(state_id))
+            .expect("newer preview state");
+        assert!(
+            state.pending.is_some(),
+            "a rejection for an older base must not clear a newer preview"
+        );
+        assert_eq!(state.reset_generation, 2);
+        assert!(error.is_none());
+        run("office", 3, Some(("office", 2)), &mut error);
+        let state: CanvasState = ctx
+            .data(|data| data.get_temp(state_id))
+            .expect("matching rejection state");
+        assert!(state.pending.is_none());
+        assert_eq!(error.as_deref(), Some(t(Key::ErrorTopologyChanged)));
     }
 
     #[test]

@@ -119,6 +119,8 @@ pub struct Model {
     pub network_name_draft: Option<String>,
     pub network_name_target: Option<String>,
     pub topology_reset_generation: u64,
+    pub topology_reset_network: Option<String>,
+    pub topology_reset_revision: Option<u64>,
 }
 
 pub(crate) fn pretty_key(name: &str) -> String {
@@ -788,6 +790,8 @@ impl Default for Model {
             network_name_draft: None,
             network_name_target: None,
             topology_reset_generation: 0,
+            topology_reset_network: None,
+            topology_reset_revision: None,
         }
     }
 }
@@ -2002,6 +2006,8 @@ mod tests {
         ];
         let model = model.lock().expect("model mutex");
         assert_eq!(model.topology_reset_generation, 1);
+        assert_eq!(model.topology_reset_network.as_deref(), Some("net-1"));
+        assert_eq!(model.topology_reset_revision, Some(1));
         assert!(
             model
                 .error

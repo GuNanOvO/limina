@@ -11,7 +11,8 @@ pub(crate) use crate::model::peer_hex;
 
 use super::super::AgentApp;
 use super::super::canvas::{
-    CanvasEpoch, canvas_shapes, side_aligned_position, topology_canvas_with_reset,
+    CanvasEpoch, CanvasResetTarget, canvas_shapes, side_aligned_position,
+    topology_canvas_with_reset,
 };
 use super::super::modals::network_switcher;
 use super::super::theme::*;
@@ -471,12 +472,18 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             );
         }
     } else {
+        let reset_network = model.topology_reset_network.clone();
+        let reset_target = reset_network
+            .as_deref()
+            .zip(model.topology_reset_revision)
+            .map(|(network, revision)| CanvasResetTarget { network, revision });
         topology_canvas_with_reset(
             ui,
             &topology,
             CanvasEpoch {
                 network: &network.id,
                 reset_generation: model.topology_reset_generation,
+                reset_target,
             },
             &model.status.peer_outputs,
             local,

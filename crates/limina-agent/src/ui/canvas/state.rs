@@ -32,6 +32,7 @@ pub(super) struct CanvasSeen {
 pub(super) struct CanvasState {
     pub(super) network: Option<String>,
     pub(super) reset_generation: u64,
+    pub(super) base_revision: Option<u64>,
     pub(super) positions: BTreeMap<[u8; 16], egui::Pos2>,
     pub(super) drag: Option<CanvasDrag>,
     pub(super) pending: Option<CanvasPending>,

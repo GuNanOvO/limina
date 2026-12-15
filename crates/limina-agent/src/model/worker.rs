@@ -446,6 +446,8 @@ pub async fn worker(
                 expected_network_id,
                 expected_revision,
             } => {
+                let reset_network = expected_network_id.clone();
+                let reset_revision = expected_revision;
                 let result = control(
                     &socket,
                     &Command::SetTopology {
@@ -462,8 +464,13 @@ pub async fn worker(
                             model.notice = Some(t(Key::NoticeTopologyUpdated).to_owned());
                         }
                     }
-                    Ok(reply) => set_topology_error(&model, reply_error_text(&reply)),
-                    Err(err) => set_topology_error(&model, err),
+                    Ok(reply) => set_topology_error(
+                        &model,
+                        reply_error_text(&reply),
+                        reset_network,
+                        reset_revision,
+                    ),
+                    Err(err) => set_topology_error(&model, err, reset_network, reset_revision),
                 }
                 refresh(&socket, &model).await;
             }

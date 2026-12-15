@@ -7766,4 +7766,98 @@ mod runtime_event_tests {
                 .is_none()
         );
     }
+
+    #[tokio::test]
+    async fn guarded_topology_rejects_partial_guards_and_keeps_monotonic_revisions() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let network = create_active_network(runtime, "home");
+        let base = runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .topology()
+            .expect("base topology")
+            .announcement();
+        let before = base.clone();
+
+        for (expected_network_id, expected_revision) in
+            [(Some(network.clone()), None), (None, Some(base.revision))]
+        {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            runtime
+                .on_set_topology(
+                    base.clone(),
+                    expected_network_id,
+                    expected_revision,
+                    reply_tx,
+                )
+                .await;
+            let reply = reply_rx.await.expect("partial guard reply");
+            assert!(!reply.ok);
+            assert_eq!(reply.code, Some(ReplyCode::TopologyRejected));
+            assert!(reply.message.contains("guard"));
+            assert_eq!(
+                runtime
+                    .network_state
+                    .lock()
+                    .expect("network state mutex")
+                    .topology()
+                    .expect("topology")
+                    .announcement(),
+                before
+            );
+        }
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_set_topology(
+                base.clone(),
+                Some(network.clone()),
+                Some(base.revision),
+                reply_tx,
+            )
+            .await;
+        assert!(reply_rx.await.expect("equal revision reply").ok);
+        let equal = runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .topology()
+            .expect("topology")
+            .announcement();
+        assert_eq!(equal.revision, base.revision + 1);
+        assert_eq!(equal.author, runtime.local);
+
+        let mut lower = equal.clone();
+        lower.revision = base.revision;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_set_topology(lower, Some(network.clone()), Some(equal.revision), reply_tx)
+            .await;
+        assert!(reply_rx.await.expect("lower revision reply").ok);
+        let lowered = runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .topology()
+            .expect("topology")
+            .announcement();
+        assert_eq!(lowered.revision, equal.revision + 1);
+
+        let mut legacy = lowered.clone();
+        legacy.revision = base.revision;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime.on_set_topology(legacy, None, None, reply_tx).await;
+        assert!(reply_rx.await.expect("legacy reply").ok);
+        let after_legacy = runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .topology()
+            .expect("topology")
+            .announcement();
+        assert_eq!(after_legacy.revision, lowered.revision + 1);
+    }
 }

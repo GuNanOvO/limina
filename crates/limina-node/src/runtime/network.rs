@@ -926,7 +926,17 @@ impl Runtime {
         expected_revision: Option<u64>,
         reply: oneshot::Sender<Reply>,
     ) {
-        let guarded = expected_network_id.is_some() || expected_revision.is_some();
+        if expected_network_id.is_some() != expected_revision.is_some() {
+            let _ = reply.send(
+                Reply::coded(
+                    ReplyCode::TopologyRejected,
+                    "incomplete topology guard: expected_network_id and expected_revision must be supplied together",
+                )
+                .with_param("network", expected_network_id.as_deref().unwrap_or("active")),
+            );
+            return;
+        }
+        let guarded = expected_network_id.is_some();
         let (active, active_revision) = {
             let state = self.network_state.lock().expect("network state mutex");
             (
@@ -1035,6 +1045,20 @@ impl Runtime {
                     );
                     return;
                 }
+            }
+            let allowed_now: std::collections::HashSet<PeerId> = {
+                let store = self.peer_store.lock().expect("peer store mutex");
+                std::iter::once(self.local)
+                    .chain(store.iter_network(&network).map(|peer| peer.peer_id))
+                    .collect()
+            };
+            if nodes != allowed_now {
+                drop(state);
+                let _ = reply.send(Reply::coded(
+                    ReplyCode::TopologyMembersMismatch,
+                    "topology must include exactly the active network members",
+                ));
+                return;
             }
             if topology.revision <= current_revision {
                 topology.revision = current_revision.saturating_add(1);
