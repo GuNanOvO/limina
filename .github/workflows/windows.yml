@@ -12,6 +12,11 @@ jobs:
   windows-build:
     name: Windows build, test, and unsigned package
     runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      WINDOWS_TARGET: x86_64-pc-windows-msvc
+      LIMINA_MSI_UPGRADE_CODE: E4C4B5B0-5B7D-4D0A-9E0E-3F0D1D0D2A10
+      LIMINA_MSI_SERVICE_COMPONENT_GUID: 8A0E1A50-7C9D-4B6E-9F5B-2B3C4D5E6F70
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -19,27 +24,115 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Format
+        shell: pwsh
         run: cargo fmt --all -- --check
+      - name: Read workspace version
+        id: version
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $package = $metadata.packages |
+            Where-Object { $_.name -eq "limina-node" } |
+            Select-Object -First 1
+          if (-not $package -or -not $package.version) {
+            throw "limina-node version not found in cargo metadata"
+          }
+          "version=$($package.version)" >> $env:GITHUB_OUTPUT
       - name: Clippy Windows-capable crates
+        shell: pwsh
         run: >
-          cargo clippy --locked -p limina-node -p limina-helper -p limina-cli
-          -p limina-ipc -p limina-input -p limina-agent --all-targets -- -D warnings
+          cargo clippy --locked --target $env:WINDOWS_TARGET
+          -p limina-proto -p limina-pair -p limina-config -p limina-input
+          -p limina-layout -p limina-discovery -p limina-mesh -p limina-node
+          -p limina-ipc -p limina-helper -p limina-tls -p limina-agent -p limina-cli
+          --all-targets -- -D warnings
       - name: Build Windows binaries
+        shell: pwsh
         run: >
-          cargo build --locked -p limina-node -p limina-helper -p limina-cli
-          -p limina-agent
+          cargo build --locked --target $env:WINDOWS_TARGET
+          -p limina-node -p limina-helper -p limina-cli -p limina-agent
       - name: Test Windows-capable crates
+        shell: pwsh
         run: >
-          cargo test --locked -p limina-node -p limina-helper -p limina-ipc
-          -p limina-input -p limina-cli -p limina-agent
+          cargo test --locked --target $env:WINDOWS_TARGET --all-targets
+          -p limina-proto -p limina-pair -p limina-config -p limina-input
+          -p limina-layout -p limina-discovery -p limina-mesh -p limina-node
+          -p limina-ipc -p limina-helper -p limina-tls -p limina-agent -p limina-cli
+      - name: Named-pipe current-user tests
+        shell: pwsh
+        run: |
+          cargo test --locked --target $env:WINDOWS_TARGET -p limina-ipc current_user_pipe -- --nocapture
+          cargo test --locked --target $env:WINDOWS_TARGET -p limina-ipc blocking_user_client_verifies_server_image_and_session -- --nocapture
+      - name: PowerShell syntax and PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $failed = $false
+          Get-ChildItem packaging/windows -Filter *.ps1 | ForEach-Object {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              $_.FullName,
+              [ref]$tokens,
+              [ref]$errors
+            ) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$($_.Extent.File):$($_.Extent.StartLineNumber): $($_.Message)" }
+              $failed = $true
+            }
+          }
+          if ($failed) { throw "PowerShell syntax checks failed" }
+          if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
+            try {
+              Install-Module PSScriptAnalyzer -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
+            } catch {
+              Write-Warning "PSScriptAnalyzer is unavailable: $($_.Exception.Message)"
+            }
+          }
+          if (Get-Module -ListAvailable PSScriptAnalyzer) {
+            $issues = Invoke-ScriptAnalyzer -Path packaging/windows -Severity Error
+            if ($issues) {
+              $issues | Format-Table -AutoSize | Out-String | Write-Host
+              throw "PSScriptAnalyzer reported errors"
+            }
+          }
+      - name: Install WiX
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 4.0.5
+          $tools = Join-Path $env:USERPROFILE ".dotnet/tools"
+          $tools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$tools;$env:PATH"
+          & wix extension add -g WixToolset.Firewall.wixext/4.0.5
+          & wix extension add -g WixToolset.Util.wixext/4.0.5
+          & wix extension add -g WixToolset.UI.wixext/4.0.5
       - name: Build unsigned development package
         shell: pwsh
-        run: ./packaging/windows/build.ps1 -Version "0.0.0-ci" -Configuration debug -Output "dist/windows-ci"
-      - name: Upload unsigned package and binaries
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: ./packaging/windows/build.ps1 -Version $env:VERSION -Configuration debug -Output "dist/windows-ci"
+      - name: Build and validate MSI
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $msiVersion = ($env:VERSION -split '[-+]')[0]
+          if ($msiVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "MSI version must be numeric Major.Minor.Build: $msiVersion"
+          }
+          $msi = "dist/windows-ci/limina-$($env:VERSION)-windows-x86_64-unsigned.msi"
+          ./packaging/windows/build-msi.ps1 `
+            -Version $msiVersion `
+            -StageDir (Join-Path (Get-Location) "dist/windows-ci") `
+            -Output $msi `
+            -UpgradeCode $env:LIMINA_MSI_UPGRADE_CODE `
+            -ServiceComponentGuid $env:LIMINA_MSI_SERVICE_COMPONENT_GUID
+          if (-not (Test-Path $msi -PathType Leaf)) { throw "MSI validation output missing: $msi" }
+      - name: Upload unsigned package, MSI, and binaries
         uses: actions/upload-artifact@v4
         with:
           name: limina-windows-unsigned
           path: |
             dist/windows-ci/*.zip
+            dist/windows-ci/*.msi
             dist/windows-ci/*.exe
           if-no-files-found: error

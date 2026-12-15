@@ -83,6 +83,126 @@ jobs:
           fail_on_unmatched_files: true
           generate_release_notes: true
 
+  windows-packages:
+    name: Build Windows packages
+    needs: packages
+    runs-on: windows-latest
+    env:
+      LIMINA_MSI_UPGRADE_CODE: E4C4B5B0-5B7D-4D0A-9E0E-3F0D1D0D2A10
+      LIMINA_MSI_SERVICE_COMPONENT_GUID: 8A0E1A50-7C9D-4B6E-9F5B-2B3C4D5E6F70
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install WiX
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 4.0.5
+          $tools = Join-Path $env:USERPROFILE ".dotnet/tools"
+          $tools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$tools;$env:PATH"
+          & wix extension add -g WixToolset.Firewall.wixext/4.0.5
+          & wix extension add -g WixToolset.Util.wixext/4.0.5
+          & wix extension add -g WixToolset.UI.wixext/4.0.5
+      - name: Build Windows ZIP and MSI
+        shell: pwsh
+        env:
+          VERSION: ${{ github.ref_name }}
+          LIMINA_WINDOWS_CERTIFICATE_BASE64: ${{ secrets.LIMINA_WINDOWS_CERTIFICATE_BASE64 }}
+          LIMINA_WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.LIMINA_WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $version = "$env:VERSION".TrimStart("v")
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$') {
+            throw "invalid Windows release version: $env:VERSION"
+          }
+          $msiVersion = ($version -split '[-+]')[0]
+          if ($msiVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "MSI version must be numeric Major.Minor.Build: $msiVersion"
+          }
+          $certBase64 = if ($env:LIMINA_WINDOWS_CERTIFICATE_BASE64) {
+            $env:LIMINA_WINDOWS_CERTIFICATE_BASE64
+          } else {
+            $env:WINDOWS_CERTIFICATE_BASE64
+          }
+          $certPassword = if ($env:LIMINA_WINDOWS_CERTIFICATE_PASSWORD) {
+            $env:LIMINA_WINDOWS_CERTIFICATE_PASSWORD
+          } else {
+            $env:WINDOWS_CERTIFICATE_PASSWORD
+          }
+          $sign = @{}
+          if ($certBase64) {
+            if (-not $certPassword) {
+              throw "Windows signing certificate is configured but password is missing"
+            }
+            if (-not (Get-Command signtool.exe -ErrorAction SilentlyContinue)) {
+              $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" `
+                -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -like '*\x64\signtool.exe' } |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1
+              if ($signtool) {
+                $env:PATH = "$($signtool.DirectoryName);$env:PATH"
+              }
+            }
+            $certificatePath = Join-Path $env:RUNNER_TEMP "limina-signing.pfx"
+            [IO.File]::WriteAllBytes(
+              $certificatePath,
+              [Convert]::FromBase64String($certBase64)
+            )
+            $sign = @{
+              Sign = $true
+              CertificatePath = $certificatePath
+              CertificatePassword = $certPassword
+            }
+          }
+          ./packaging/windows/build.ps1 `
+            -Version $version `
+            -Configuration release `
+            -Output "dist/windows" `
+            @sign
+          $suffix = if ($sign.Count -gt 0) { "" } else { "-unsigned" }
+          $zip = "dist/windows/limina-$version-windows-x86_64$suffix.zip"
+          $msi = "dist/windows/limina-$version-windows-x86_64$suffix.msi"
+          if (-not (Test-Path $zip -PathType Leaf)) { throw "Windows ZIP missing: $zip" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip))
+          try {
+            foreach ($name in @("limina-node.exe", "limina-helper.exe", "limina-agent.exe", "limina.exe")) {
+              if (-not ($archive.Entries | Where-Object { $_.FullName -eq $name })) {
+                throw "Windows ZIP missing $name"
+              }
+            }
+          } finally {
+            $archive.Dispose()
+          }
+          ./packaging/windows/build-msi.ps1 `
+            -Version $msiVersion `
+            -StageDir (Join-Path (Get-Location) "dist/windows") `
+            -Output $msi `
+            -UpgradeCode $env:LIMINA_MSI_UPGRADE_CODE `
+            -ServiceComponentGuid $env:LIMINA_MSI_SERVICE_COMPONENT_GUID `
+            @sign
+          if (-not (Test-Path $msi -PathType Leaf)) { throw "Windows MSI missing: $msi" }
+          Write-Output "windows package signed: $($sign.Count -gt 0)"
+      - name: Upload Windows packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: limina-windows-packages
+          path: |
+            dist/windows/*.zip
+            dist/windows/*.msi
+          if-no-files-found: error
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/windows/*.zip
+            dist/windows/*.msi
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+
   publish-repo:
     name: Publish static APT/RPM repositories
     needs: packages

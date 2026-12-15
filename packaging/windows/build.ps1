@@ -25,7 +25,7 @@ $bin = Join-Path $root "target/$target/$Configuration"
 # tray agent, and CLI.
 $names = @("limina-node.exe", "limina-helper.exe", "limina-agent.exe", "limina.exe")
 $packages = @("limina-node", "limina-helper", "limina-agent", "limina-cli")
-$cargoArgs = @("build", "--target", $target)
+$cargoArgs = @("build", "--locked", "--target", $target)
 if ($Configuration -eq "release") {
     $cargoArgs += "--release"
 } elseif ($Configuration -ne "debug") {
