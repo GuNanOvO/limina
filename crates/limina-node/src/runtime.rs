@@ -798,6 +798,10 @@ struct Runtime {
     /// live local activity monitor, or no local pointer devices at all.
     /// Without it a local crossing can never be attributed remotely.
     local_monitor_available: bool,
+    /// Latest confident physical input-device presence reported by the
+    /// helper. `None` is unknown; only `Some(false)` allows automatic kept
+    /// continuity after remote unlock.
+    local_input_presence: Option<bool>,
     edge_token: u64,
     #[cfg(test)]
     released_outbounds: Vec<(PeerId, u64)>,
@@ -1327,12 +1331,16 @@ impl Runtime {
             Event::HelperConnected => {
                 // A new helper restarts block generations at 1; never treat
                 // its first frame as stale from the previous connection.
+                self.local_input_presence = None;
+                self.session.clear_kept_continuity();
                 self.session.on_helper_connected();
             }
             Event::HelperDisconnected => {
                 // The old helper can no longer report ready for a blocked
                 // generation. Drop the high-water mark and re-derive the
                 // session instead of staying blocked forever.
+                self.local_input_presence = None;
+                self.session.clear_kept_continuity();
                 let was_blocked = self.session.on_helper_disconnected(self.target_uid);
                 self.capture_block_reason = None;
                 self.local_capture = false;
@@ -1364,9 +1372,28 @@ impl Runtime {
                 self.on_edge_handoff_probe(output, side, along, source, epoch, reply)
                     .await
             }
+            Event::InputPresence { present } => {
+                if present == Some(true) && !self.settings.remote_unlock_keep_after_unlock {
+                    // Devices appeared, so an automatic no-device keep is no
+                    // longer justified. Explicitly configured keep continues
+                    // until physical input, teardown, or disabling remote unlock.
+                    self.session.clear_kept_continuity();
+                }
+                if self.local_input_presence != present {
+                    self.local_input_presence = present;
+                    tracing::info!(?present, "helper local input presence changed");
+                }
+            }
             Event::LocalMonitor { available } => {
+                let changed = self.local_monitor_available != available;
                 self.local_monitor_available = available;
-                tracing::info!(available, "local input monitor health changed");
+                if !available {
+                    self.local_input_presence = None;
+                    self.session.clear_kept_continuity();
+                }
+                if changed {
+                    tracing::info!(available, "local input monitor health changed");
+                }
             }
             Event::UpdateSettings { patch, reply } => self.on_update_settings(patch, reply).await,
             Event::EdgeDwell { token } => self.on_edge_dwell(token).await,
@@ -2075,6 +2102,7 @@ mod runtime_event_tests {
             last_remote_pointer_at: None,
             last_local_pointer_at: None,
             local_monitor_available: false,
+            local_input_presence: None,
             edge_token: 0,
             #[cfg(test)]
             released_outbounds: Vec::new(),
@@ -2164,6 +2192,230 @@ mod runtime_event_tests {
         assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Normal);
         assert!(runtime.session.logind_lockdown);
         assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
+    }
+
+    #[tokio::test]
+    async fn remote_unlock_keeps_automatically_when_no_local_input_devices() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.settings.remote_unlock = true;
+        runtime.settings.remote_unlock_keep_after_unlock = false;
+        runtime.settings.remote_unlock_grace_ms = 60_000;
+        runtime.network_presence = NetworkPresence::Active;
+        runtime
+            .on_control_event(Event::InputPresence {
+                present: Some(false),
+            })
+            .await;
+        let source = PeerId([0xaa; 16]);
+        runtime
+            .on_logind_state(LogindState {
+                locked: Some(true),
+                active: Some(true),
+                active_uid: Some(0),
+            })
+            .await;
+        runtime.session.note_remote_unlock_source(source);
+        runtime
+            .on_logind_state(LogindState {
+                locked: Some(false),
+                active: Some(true),
+                active_uid: Some(0),
+            })
+            .await;
+        assert_eq!(
+            runtime.session.unlock_continuity,
+            UnlockContinuity::Kept { source }
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_unlock_hotplug_or_disconnect_clears_auto_kept_continuity() {
+        let source = PeerId([0xaa; 16]);
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.settings.remote_unlock = true;
+        runtime.settings.remote_unlock_keep_after_unlock = false;
+        runtime.network_presence = NetworkPresence::Active;
+        runtime
+            .on_control_event(Event::InputPresence {
+                present: Some(false),
+            })
+            .await;
+        runtime
+            .on_logind_state(LogindState {
+                locked: Some(true),
+                active: Some(true),
+                active_uid: Some(0),
+            })
+            .await;
+        runtime.session.note_remote_unlock_source(source);
+        runtime
+            .on_logind_state(LogindState {
+                locked: Some(false),
+                active: Some(true),
+                active_uid: Some(0),
+            })
+            .await;
+        assert_eq!(
+            runtime.session.unlock_continuity,
+            UnlockContinuity::Kept { source }
+        );
+        runtime
+            .on_control_event(Event::InputPresence {
+                present: Some(true),
+            })
+            .await;
+        assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Normal);
+
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.settings.remote_unlock = true;
+        runtime.settings.remote_unlock_keep_after_unlock = false;
+        runtime.network_presence = NetworkPresence::Active;
+        runtime
+            .on_control_event(Event::InputPresence {
+                present: Some(false),
+            })
+            .await;
+        runtime
+            .on_logind_state(LogindState {
+                locked: Some(true),
+                active: Some(true),
+                active_uid: Some(0),
+            })
+            .await;
+        runtime.session.note_remote_unlock_source(source);
+        runtime
+            .on_logind_state(LogindState {
+                locked: Some(false),
+                active: Some(true),
+                active_uid: Some(0),
+            })
+            .await;
+        assert_eq!(
+            runtime.session.unlock_continuity,
+            UnlockContinuity::Kept { source }
+        );
+        runtime.on_control_event(Event::HelperDisconnected).await;
+        assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Normal);
+        assert_eq!(runtime.local_input_presence, None);
+
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.settings.remote_unlock = true;
+        runtime.settings.remote_unlock_keep_after_unlock = false;
+        runtime.network_presence = NetworkPresence::Active;
+        runtime
+            .on_control_event(Event::InputPresence {
+                present: Some(false),
+            })
+            .await;
+        runtime
+            .on_logind_state(LogindState {
+                locked: Some(true),
+                active: Some(true),
+                active_uid: Some(0),
+            })
+            .await;
+        runtime.session.note_remote_unlock_source(source);
+        runtime
+            .on_logind_state(LogindState {
+                locked: Some(false),
+                active: Some(true),
+                active_uid: Some(0),
+            })
+            .await;
+        assert_eq!(
+            runtime.session.unlock_continuity,
+            UnlockContinuity::Kept { source }
+        );
+        runtime
+            .on_control_event(Event::LocalMonitor { available: true })
+            .await;
+        runtime
+            .on_control_event(Event::LocalMonitor { available: false })
+            .await;
+        assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Normal);
+        assert_eq!(runtime.local_input_presence, None);
+    }
+
+    #[tokio::test]
+    async fn configured_keep_survives_device_presence_until_physical_input() {
+        let source = PeerId([0xaa; 16]);
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.settings.remote_unlock = true;
+        runtime.settings.remote_unlock_keep_after_unlock = true;
+        runtime.network_presence = NetworkPresence::Active;
+        runtime
+            .on_logind_state(LogindState {
+                locked: Some(true),
+                active: Some(true),
+                active_uid: Some(0),
+            })
+            .await;
+        runtime.session.note_remote_unlock_source(source);
+        runtime
+            .on_logind_state(LogindState {
+                locked: Some(false),
+                active: Some(true),
+                active_uid: Some(0),
+            })
+            .await;
+        assert_eq!(
+            runtime.session.unlock_continuity,
+            UnlockContinuity::Kept { source }
+        );
+        runtime
+            .on_control_event(Event::InputPresence {
+                present: Some(true),
+            })
+            .await;
+        assert_eq!(
+            runtime.session.unlock_continuity,
+            UnlockContinuity::Kept { source }
+        );
+        runtime.session.recover_unlock_from_physical_input();
+        assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Normal);
+    }
+
+    #[tokio::test]
+    async fn remote_unlock_unknown_presence_preserves_grace() {
+        let source = PeerId([0xaa; 16]);
+        for presence in [None, Some(true)] {
+            let mut node = test_node(None).await;
+            let runtime = &mut node.runtime;
+            runtime.settings.remote_unlock = true;
+            runtime.settings.remote_unlock_keep_after_unlock = false;
+            runtime.settings.remote_unlock_grace_ms = 60_000;
+            runtime.network_presence = NetworkPresence::Active;
+            runtime
+                .on_control_event(Event::InputPresence { present: presence })
+                .await;
+            runtime
+                .on_logind_state(LogindState {
+                    locked: Some(true),
+                    active: Some(true),
+                    active_uid: Some(0),
+                })
+                .await;
+            runtime.session.note_remote_unlock_source(source);
+            runtime
+                .on_logind_state(LogindState {
+                    locked: Some(false),
+                    active: Some(true),
+                    active_uid: Some(0),
+                })
+                .await;
+            assert!(
+                matches!(
+                    runtime.session.unlock_continuity,
+                    UnlockContinuity::Grace { source: kept, .. } if kept == source
+                ),
+                "presence {presence:?} must preserve bounded grace"
+            );
+        }
     }
 
     #[tokio::test]

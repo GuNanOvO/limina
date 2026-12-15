@@ -3,8 +3,9 @@
 //! `limina_node::session::SessionGate`; this module owns the side effects.
 
 use limina_node::session::{
-    CaptureRefusal, LogindPolicy, LogindState, lock_status_label, logind_confirms_unlock,
-    logind_policy, remote_lock_input_allowed, remote_unlock_gate_closed, sleep_wake_restores,
+    CaptureRefusal, LogindPolicy, LogindState, keep_remote_unlock_continuity, lock_status_label,
+    logind_confirms_unlock, logind_policy, remote_lock_input_allowed, remote_unlock_gate_closed,
+    sleep_wake_restores,
 };
 
 use super::*;
@@ -60,10 +61,16 @@ impl Runtime {
                         .take()
                         .filter(|_| self.settings.remote_unlock);
                     if let Some(source) = source {
-                        if self.settings.remote_unlock_keep_after_unlock {
+                        let keep_after_unlock = keep_remote_unlock_continuity(
+                            self.settings.remote_unlock_keep_after_unlock,
+                            self.local_input_presence,
+                        );
+                        if keep_after_unlock {
                             self.session.unlock_continuity.keep_after_unlock(source);
                             tracing::info!(
                                 source = hex(&source.0),
+                                configured = self.settings.remote_unlock_keep_after_unlock,
+                                no_local_input_devices = self.local_input_presence == Some(false),
                                 "remote unlock ended; keeping authenticated remote input continuity"
                             );
                         } else {

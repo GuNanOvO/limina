@@ -66,6 +66,17 @@ pub fn remote_unlock_gate_closed(previous: bool, next: bool) -> bool {
     previous && !next
 }
 
+/// Decide whether a remote-unlock transition should keep the authenticated
+/// source beyond the bounded grace. Only an explicit configured keep or a
+/// confidently observed no-local-devices state qualifies; unknown state must
+/// preserve the existing grace behavior.
+pub fn keep_remote_unlock_continuity(
+    keep_after_unlock: bool,
+    local_input_presence: Option<bool>,
+) -> bool {
+    keep_after_unlock || local_input_presence == Some(false)
+}
+
 pub fn lock_status_label(locked: Option<bool>) -> &'static str {
     match locked {
         Some(true) => "Locked",
@@ -493,6 +504,15 @@ mod tests {
         assert!(!remote_unlock_gate_closed(false, true));
         assert!(!remote_unlock_gate_closed(true, true));
         assert!(!remote_unlock_gate_closed(false, false));
+    }
+
+    #[test]
+    fn no_device_keep_requires_confident_absence_or_explicit_setting() {
+        assert!(keep_remote_unlock_continuity(true, None));
+        assert!(keep_remote_unlock_continuity(true, Some(true)));
+        assert!(keep_remote_unlock_continuity(false, Some(false)));
+        assert!(!keep_remote_unlock_continuity(false, Some(true)));
+        assert!(!keep_remote_unlock_continuity(false, None));
     }
 
     #[test]

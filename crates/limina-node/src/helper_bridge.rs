@@ -1452,6 +1452,13 @@ mod helper_loop_ordering_tests {
             next_node_event(&mut fixture.node_events).await,
             Event::LocalMonitor { available: false }
         ));
+        // A repeated loss is still forwarded: the runtime must invalidate any
+        // presence observation accepted while the health flag was already down.
+        fixture.script(WireMessage::MonitorLost);
+        assert!(matches!(
+            next_node_event(&mut fixture.node_events).await,
+            Event::LocalMonitor { available: false }
+        ));
 
         // Activity queued while the monitor is down is suppressed, but keys
         // are still forwarded and no event from the suppressed frame leaks.
@@ -1470,6 +1477,21 @@ mod helper_loop_ordering_tests {
         assert!(matches!(
             next_node_event(&mut fixture.node_events).await,
             Event::LocalMonitor { available: true }
+        ));
+
+        fixture.script(WireMessage::InputPresence { present: false });
+        assert!(matches!(
+            next_node_event(&mut fixture.node_events).await,
+            Event::InputPresence {
+                present: Some(false)
+            }
+        ));
+        fixture.script(WireMessage::InputPresence { present: true });
+        assert!(matches!(
+            next_node_event(&mut fixture.node_events).await,
+            Event::InputPresence {
+                present: Some(true)
+            }
         ));
 
         fixture.script(WireMessage::LocalActivity { key: false });

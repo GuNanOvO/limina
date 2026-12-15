@@ -56,6 +56,11 @@ pub(crate) enum Event {
     HelperCaptureReady {
         generation: u32,
     },
+    /// Latest helper observation of local physical input devices. `None`
+    /// makes the state unknown; only `Some(false)` is confidently no-device.
+    InputPresence {
+        present: Option<bool>,
+    },
     OutputsReported {
         revision: u64,
         outputs: Vec<OutputAnnounce>,

@@ -196,6 +196,45 @@ fn monitor_needs_refresh(has_monitor: bool, has_activity: bool) -> bool {
     !(has_monitor && has_activity)
 }
 
+/// Reply for a successful `monitor_local` request. The monitor-ready frame
+/// always precedes the presence observation so the daemon processes health
+/// and device state in wire order.
+fn monitor_local_ready_reply(message: &str, present: bool) -> Reply {
+    Reply::ok(message)
+        .with_follow_up(WireMessage::MonitorReady)
+        .with_follow_up(WireMessage::InputPresence { present })
+}
+
+/// Frames a monitor refresh must emit after a successful discovery. A
+/// no-device result emits presence only when it changed, avoiding a frame
+/// every poll interval on headless hosts. A positive result always pairs
+/// `MonitorReady` with the live-device presence frame.
+fn tick_presence_plan(
+    previous: Option<bool>,
+    was_monitoring: bool,
+    devices_present: bool,
+) -> Vec<WireMessage> {
+    if devices_present {
+        return vec![
+            WireMessage::MonitorReady,
+            WireMessage::InputPresence { present: true },
+        ];
+    }
+    let mut frames = Vec::with_capacity(3);
+    if was_monitoring {
+        frames.push(WireMessage::MonitorLost);
+    }
+    if previous != Some(false) || was_monitoring {
+        // A no-device result is a healthy attribution state. If presence was
+        // unknown or the monitor had just been lost, re-announce readiness
+        // before the presence observation so the daemon never combines an
+        // unavailable monitor with a stale no-device grant.
+        frames.push(WireMessage::MonitorReady);
+        frames.push(WireMessage::InputPresence { present: false });
+    }
+    frames
+}
+
 struct ClientState {
     injector: Option<Injector>,
     prepared: Option<PreparedCapture>,
@@ -208,6 +247,9 @@ struct ClientState {
     monitor: Option<LocalMonitor>,
     local_activity: Option<mpsc::Receiver<LocalMonitorEvent>>,
     monitor_requested: bool,
+    /// Latest confidently observed physical input-device presence. `None`
+    /// means unknown after a monitor failure, discovery error, or stop.
+    input_presence: Option<bool>,
 }
 
 struct UnixBackend {
@@ -389,6 +431,7 @@ pub(crate) async fn handle_client(stream: UnixStream) -> io::Result<()> {
         monitor: None,
         local_activity: None,
         monitor_requested: false,
+        input_presence: None,
     };
     let mut monitor_tick = tokio::time::interval(std::time::Duration::from_secs(5));
     monitor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -551,6 +594,7 @@ async fn handle_monitor_local(state: &mut ClientState) -> Reply {
     }
     state.local_activity = None;
     state.monitor_requested = true;
+    state.input_presence = None;
     match discover() {
         Ok(devices) if devices.is_empty() => {
             // No physical pointer/keyboard means no local edge can be
@@ -558,13 +602,15 @@ async fn handle_monitor_local(state: &mut ClientState) -> Reply {
             // attribution state instead of disabling target handoff on
             // headless or input-less nodes. `monitor_tick` will install a
             // real monitor if devices appear later.
-            Reply::ok("monitor ready; no local devices").with_follow_up(WireMessage::MonitorReady)
+            state.input_presence = Some(false);
+            monitor_local_ready_reply("monitor ready; no local devices", false)
         }
         Ok(devices) => match LocalMonitor::start(&devices).await {
             Ok(mut new_monitor) => {
                 state.local_activity = new_monitor.take_activity();
                 state.monitor = Some(new_monitor);
-                Reply::ok("monitoring local input").with_follow_up(WireMessage::MonitorReady)
+                state.input_presence = Some(true);
+                monitor_local_ready_reply("monitoring local input", true)
             }
             Err(err) => Reply::error(format!("monitor failed: {err}")),
         },
@@ -578,6 +624,7 @@ async fn handle_monitor_stop(state: &mut ClientState) -> Reply {
         old.stop();
     }
     state.local_activity = None;
+    state.input_presence = None;
     Reply::ok("monitor stopped")
 }
 
@@ -750,24 +797,40 @@ async fn handle_monitor_tick(state: &mut ClientState, out: &mpsc::Sender<WireMes
         Ok(devices) => devices,
         Err(err) => {
             tracing::warn!(%err, "local monitor rediscovery failed");
-            Vec::new()
+            let notify = state.monitor.is_some() || state.input_presence.is_some();
+            if let Some(mut old) = state.monitor.take() {
+                old.stop();
+            }
+            state.local_activity = None;
+            state.input_presence = None;
+            if notify
+                && tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    out.send(WireMessage::MonitorLost),
+                )
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            return true;
         }
     };
     if devices.is_empty() {
-        if state.monitor.is_some()
-            && tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                out.send(WireMessage::MonitorLost),
-            )
-            .await
-            .is_err()
-        {
-            return false;
-        }
+        let frames = tick_presence_plan(state.input_presence, state.monitor.is_some(), false);
         if let Some(mut old) = state.monitor.take() {
             old.stop();
         }
         state.local_activity = None;
+        for frame in frames {
+            if tokio::time::timeout(std::time::Duration::from_secs(2), out.send(frame))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+        state.input_presence = Some(false);
     } else {
         match LocalMonitor::start(&devices).await {
             Ok(mut new_monitor) => {
@@ -776,25 +839,30 @@ async fn handle_monitor_tick(state: &mut ClientState, out: &mpsc::Sender<WireMes
                 }
                 state.local_activity = new_monitor.take_activity();
                 state.monitor = Some(new_monitor);
-                if tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    out.send(WireMessage::MonitorReady),
-                )
-                .await
-                .is_err()
-                {
-                    return false;
+                let frames = tick_presence_plan(state.input_presence, false, true);
+                state.input_presence = Some(true);
+                for frame in frames {
+                    if tokio::time::timeout(std::time::Duration::from_secs(2), out.send(frame))
+                        .await
+                        .is_err()
+                    {
+                        return false;
+                    }
                 }
             }
             Err(err) => {
                 tracing::warn!(%err, "local monitor refresh failed");
-                if state.monitor.is_none()
-                    && tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        out.send(WireMessage::MonitorLost),
-                    )
-                    .await
-                    .is_err()
+                state.input_presence = None;
+                if let Some(mut old) = state.monitor.take() {
+                    old.stop();
+                }
+                state.local_activity = None;
+                if tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    out.send(WireMessage::MonitorLost),
+                )
+                .await
+                .is_err()
                 {
                     return false;
                 }
@@ -836,6 +904,7 @@ async fn handle_local_activity(
         None => {
             state.local_activity = None;
             state.monitor = None;
+            state.input_presence = None;
             if state.monitor_requested
                 && tokio::time::timeout(
                     std::time::Duration::from_secs(2),
@@ -915,6 +984,7 @@ mod tests {
                 monitor: None,
                 local_activity: None,
                 monitor_requested: false,
+                input_presence: None,
             },
             prewarm_rx,
         )
@@ -950,6 +1020,77 @@ mod tests {
         assert!(!monitor_needs_refresh(true, true));
         assert!(monitor_needs_refresh(false, true));
         assert!(monitor_needs_refresh(true, false));
+    }
+
+    #[tokio::test]
+    async fn monitor_local_replies_emit_ready_then_presence_in_order() {
+        let (tx, mut rx) = mpsc::channel(4);
+        monitor_local_ready_reply("monitor ready; no local devices", false)
+            .send(&tx)
+            .await;
+        assert_eq!(
+            rx.recv().await,
+            Some(WireMessage::Reply {
+                ok: true,
+                message: "monitor ready; no local devices".to_owned(),
+            })
+        );
+        assert_eq!(rx.recv().await, Some(WireMessage::MonitorReady));
+        assert_eq!(
+            rx.recv().await,
+            Some(WireMessage::InputPresence { present: false })
+        );
+
+        monitor_local_ready_reply("monitoring local input", true)
+            .send(&tx)
+            .await;
+        assert_eq!(
+            rx.recv().await,
+            Some(WireMessage::Reply {
+                ok: true,
+                message: "monitoring local input".to_owned(),
+            })
+        );
+        assert_eq!(rx.recv().await, Some(WireMessage::MonitorReady));
+        assert_eq!(
+            rx.recv().await,
+            Some(WireMessage::InputPresence { present: true })
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn monitor_refresh_emits_presence_for_no_devices_and_hotplug() {
+        assert_eq!(
+            tick_presence_plan(None, false, false),
+            vec![
+                WireMessage::MonitorReady,
+                WireMessage::InputPresence { present: false }
+            ]
+        );
+        assert!(tick_presence_plan(Some(false), false, false).is_empty());
+        assert_eq!(
+            tick_presence_plan(Some(true), true, false),
+            vec![
+                WireMessage::MonitorLost,
+                WireMessage::MonitorReady,
+                WireMessage::InputPresence { present: false }
+            ]
+        );
+        assert_eq!(
+            tick_presence_plan(Some(false), false, true),
+            vec![
+                WireMessage::MonitorReady,
+                WireMessage::InputPresence { present: true }
+            ]
+        );
+        assert_eq!(
+            tick_presence_plan(None, false, true),
+            vec![
+                WireMessage::MonitorReady,
+                WireMessage::InputPresence { present: true }
+            ]
+        );
     }
 
     #[test]

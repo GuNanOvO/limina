@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 
 /// Helper wire-protocol version. A daemon refuses a helper with a different
 /// value rather than interpreting an incompatible request stream.
-pub const PROTOCOL_VERSION: &str = "4";
+pub const PROTOCOL_VERSION: &str = "5";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn wire_version() -> String {
@@ -65,6 +65,12 @@ pub enum WireMessage {
     /// The local activity monitor is live again after a device hotplug or an
     /// internal restart. Distinguishes recovery from stale queued activity.
     MonitorReady,
+    /// Latest observation of physical input devices on the helper host.
+    /// `false` is emitted only after a successful discovery found no devices;
+    /// monitor loss or helper disconnect makes this state unknown again.
+    InputPresence {
+        present: bool,
+    },
     /// A deferred grab finished. Sent without a request so a slow capture
     /// prewarm can never hold up release or warp commands.
     Captured {
@@ -123,6 +129,9 @@ pub enum HelperEvent {
     },
     MonitorLost,
     MonitorReady,
+    InputPresence {
+        present: bool,
+    },
     Outputs(Vec<OutputAnnounce>),
     Edge {
         output: u16,
@@ -249,6 +258,15 @@ impl HelperClient {
                         }
                         Ok(WireMessage::MonitorReady) => {
                             if control_tx.send(HelperEvent::MonitorReady).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(WireMessage::InputPresence { present }) => {
+                            if control_tx
+                                .send(HelperEvent::InputPresence { present })
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -424,6 +442,7 @@ impl HelperClient {
                 | Ok(Some(WireMessage::LocalKey { .. }))
                 | Ok(Some(WireMessage::MonitorLost))
                 | Ok(Some(WireMessage::MonitorReady))
+                | Ok(Some(WireMessage::InputPresence { .. }))
                 | Ok(Some(WireMessage::Captured { .. }))
                 | Ok(Some(WireMessage::Outputs { .. }))
                 | Ok(Some(WireMessage::Edge { .. }))
@@ -456,14 +475,14 @@ mod protocol_version_tests {
     #[test]
     fn wire_version_carries_protocol_and_package_versions() {
         let version = wire_version();
-        assert_eq!(version, format!("protocol=4;package={PACKAGE_VERSION}"));
+        assert_eq!(version, format!("protocol=5;package={PACKAGE_VERSION}"));
         assert!(version.contains(&format!("package={PACKAGE_VERSION}")));
     }
 
     #[test]
     fn old_protocol_two_is_rejected_by_exact_comparison() {
-        let old = format!("protocol=3;package={PACKAGE_VERSION}");
-        assert_eq!(PROTOCOL_VERSION, "4");
+        let old = format!("protocol=4;package={PACKAGE_VERSION}");
+        assert_eq!(PROTOCOL_VERSION, "5");
         assert_ne!(wire_version(), old);
     }
 
@@ -473,6 +492,17 @@ mod protocol_version_tests {
         assert_eq!(line, r#"{"type":"monitor_ready"}"#);
         let decoded: WireMessage = serde_json::from_str(&line).unwrap();
         assert!(matches!(decoded, WireMessage::MonitorReady));
+    }
+
+    #[test]
+    fn input_presence_is_an_explicit_wire_event() {
+        let line = serde_json::to_string(&WireMessage::InputPresence { present: false }).unwrap();
+        assert_eq!(line, r#"{"type":"input_presence","present":false}"#);
+        let decoded: WireMessage = serde_json::from_str(&line).unwrap();
+        assert!(matches!(
+            decoded,
+            WireMessage::InputPresence { present: false }
+        ));
     }
 
     #[test]
@@ -558,6 +588,7 @@ mod client_lifecycle_tests {
             WireMessage::LocalActivity { key: true },
             WireMessage::LocalKey { event: key },
             WireMessage::MonitorReady,
+            WireMessage::InputPresence { present: false },
             WireMessage::Captured {
                 ok: true,
                 message: "grabbed".to_owned(),
@@ -614,6 +645,7 @@ mod client_lifecycle_tests {
             HelperEvent::LocalActivity { key: true },
             HelperEvent::LocalKey { event: key },
             HelperEvent::MonitorReady,
+            HelperEvent::InputPresence { present: false },
             HelperEvent::CaptureUpdate(CaptureUpdate {
                 ok: true,
                 message: "grabbed".to_owned(),

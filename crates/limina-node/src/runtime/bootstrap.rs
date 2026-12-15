@@ -520,6 +520,7 @@ pub(super) async fn run_inner(
         last_remote_pointer_at: None,
         last_local_pointer_at: None,
         local_monitor_available: false,
+        local_input_presence: None,
         edge_token: 0,
         #[cfg(test)]
         released_outbounds: Vec::new(),

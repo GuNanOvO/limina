@@ -422,12 +422,13 @@ impl HelperSession {
                 let _ = node_events.send(Event::LocalKey { event }).await;
             }
             HelperEvent::MonitorLost => {
-                if self.monitor_available {
-                    self.monitor_available = false;
-                    let _ = node_events
-                        .send(Event::LocalMonitor { available: false })
-                        .await;
-                }
+                // Monitor loss invalidates any prior presence observation even
+                // if the health flag was already false; the runtime must see
+                // every loss so stale `Some(false)` cannot grant automatic keep.
+                self.monitor_available = false;
+                let _ = node_events
+                    .send(Event::LocalMonitor { available: false })
+                    .await;
             }
             HelperEvent::MonitorReady => {
                 if !self.monitor_available {
@@ -436,6 +437,15 @@ impl HelperSession {
                         .send(Event::LocalMonitor { available: true })
                         .await;
                 }
+            }
+            HelperEvent::InputPresence { present } => {
+                // Presence is an independent latest observation; accept it
+                // even while the activity monitor is being refreshed.
+                let _ = node_events
+                    .send(Event::InputPresence {
+                        present: Some(present),
+                    })
+                    .await;
             }
             HelperEvent::Outputs(outputs) => {
                 if !valid_outputs(&outputs) {

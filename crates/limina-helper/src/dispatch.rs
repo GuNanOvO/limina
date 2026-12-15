@@ -20,7 +20,7 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct Reply {
     pub ok: bool,
     pub message: String,
-    follow_up: Option<WireMessage>,
+    follow_up: Vec<WireMessage>,
 }
 
 impl Reply {
@@ -28,7 +28,7 @@ impl Reply {
         Self {
             ok: true,
             message: message.into(),
-            follow_up: None,
+            follow_up: Vec::new(),
         }
     }
 
@@ -36,18 +36,18 @@ impl Reply {
         Self {
             ok: false,
             message: message.into(),
-            follow_up: None,
+            follow_up: Vec::new(),
         }
     }
 
     pub fn with_follow_up(mut self, message: WireMessage) -> Self {
-        self.follow_up = Some(message);
+        self.follow_up.push(message);
         self
     }
 
     pub fn into_wire(self) -> WireMessage {
         debug_assert!(
-            self.follow_up.is_none(),
+            self.follow_up.is_empty(),
             "follow-up frames require Reply::send"
         );
         WireMessage::Reply {
@@ -65,7 +65,7 @@ impl Reply {
             follow_up,
         } = self;
         reply(out, ok, message).await;
-        if let Some(message) = follow_up {
+        for message in follow_up {
             let _ = tokio::time::timeout(SEND_TIMEOUT, out.send(message)).await;
         }
     }
@@ -310,10 +310,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn follow_up_is_written_after_the_reply() {
-        let (tx, mut rx) = mpsc::channel(2);
+    async fn follow_ups_are_written_after_the_reply_in_order() {
+        let (tx, mut rx) = mpsc::channel(4);
         Reply::ok("monitoring local input")
             .with_follow_up(WireMessage::MonitorReady)
+            .with_follow_up(WireMessage::InputPresence { present: false })
             .send(&tx)
             .await;
         assert_eq!(
@@ -324,6 +325,10 @@ mod tests {
             })
         );
         assert_eq!(rx.recv().await, Some(WireMessage::MonitorReady));
+        assert_eq!(
+            rx.recv().await,
+            Some(WireMessage::InputPresence { present: false })
+        );
         assert!(rx.try_recv().is_err());
     }
 
