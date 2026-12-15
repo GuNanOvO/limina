@@ -61,7 +61,9 @@ impl Runtime {
         if text.is_empty() || text.len() > CLIPBOARD_MAX_BYTES || text.contains('\0') {
             return;
         }
-        let _ = send_helper(&self.helper, HelperCommand::ClipboardWrite(text)).await;
+        if !send_helper(&self.helper, HelperCommand::ClipboardWrite(text)).await {
+            tracing::warn!(target: "limina_node::runtime", "no helper available for remote clipboard text");
+        }
     }
 
     /// Forward text captured by a helper (for example the Windows clipboard

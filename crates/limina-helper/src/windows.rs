@@ -828,10 +828,16 @@ impl HelperBackend for WindowsState {
         let Some(clipboard) = self.clipboard.as_ref() else {
             return Reply::error("clipboard not started");
         };
-        match clipboard.write_text(text) {
-            Ok(()) => Reply::ok("clipboard write queued"),
-            Err(err) => Reply::error(err.to_string()),
+        for attempt in 0..20 {
+            match clipboard.write_text(text) {
+                Ok(()) => return Reply::ok("clipboard write queued"),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && attempt < 19 => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => return Reply::error(err.to_string()),
+            }
         }
+        Reply::error("clipboard writer busy")
     }
 
     async fn apply(&mut self, batch: &InputBatch) -> Reply {

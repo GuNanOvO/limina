@@ -236,6 +236,10 @@ where
                         let Some(message) = message else { break; };
                         message
                     }
+                    message = bulk_rx.recv() => {
+                        let Some(message) = message else { break; };
+                        message
+                    }
                     _ = heartbeat.tick() => MeshMessage::Ping,
                 }
             };
