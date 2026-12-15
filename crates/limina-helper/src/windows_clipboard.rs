@@ -92,6 +92,14 @@ pub(crate) fn decode_utf16(units: &[u16]) -> Option<String> {
     String::from_utf16(&units[..end]).ok()
 }
 
+fn clipboard_exclusion_flags_exclude(
+    marker_present: bool,
+    history: Option<u32>,
+    cloud: Option<u32>,
+) -> bool {
+    marker_present || history == Some(0) || cloud == Some(0)
+}
+
 #[cfg(windows)]
 mod windows_backend {
     use super::*;
@@ -103,7 +111,8 @@ mod windows_backend {
     use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::DataExchange::{
         AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-        GetClipboardSequenceNumber, OpenClipboard, RemoveClipboardFormatListener, SetClipboardData,
+        GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW,
+        RemoveClipboardFormatListener, SetClipboardData,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Memory::{
@@ -127,6 +136,84 @@ mod windows_backend {
         events: mpsc::UnboundedSender<String>,
     }
 
+    fn exclusion_formats() -> io::Result<(u32, u32, u32)> {
+        use std::sync::LazyLock;
+
+        static FORMATS: LazyLock<(u32, u32, u32)> = LazyLock::new(|| {
+            // SAFETY: the wide strings are NUL-terminated and live for each
+            // synchronous RegisterClipboardFormatW call.
+            unsafe {
+                let exclude = wide("ExcludeClipboardContentFromMonitorProcessing");
+                let history = wide("CanIncludeInClipboardHistory");
+                let cloud = wide("CanUploadToCloudClipboard");
+                (
+                    RegisterClipboardFormatW(exclude.as_ptr()),
+                    RegisterClipboardFormatW(history.as_ptr()),
+                    RegisterClipboardFormatW(cloud.as_ptr()),
+                )
+            }
+        });
+        let formats = *FORMATS;
+        if formats.0 == 0 || formats.1 == 0 || formats.2 == 0 {
+            return Err(io::Error::other(
+                "cannot register Windows clipboard exclusion formats",
+            ));
+        }
+        Ok(formats)
+    }
+
+    fn read_clipboard_flag(handle: HGLOBAL) -> io::Result<u32> {
+        // SAFETY: handle is a clipboard HGLOBAL protected by the open clipboard.
+        let size = unsafe { GlobalSize(handle) };
+        if size < std::mem::size_of::<u32>() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "clipboard exclusion flag is too small",
+            ));
+        }
+        // SAFETY: the handle was returned by GetClipboardData and remains valid
+        // while the clipboard is open on this thread.
+        let pointer = unsafe { GlobalLock(handle) };
+        if pointer.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut value = 0u32;
+        // SAFETY: GlobalLock returned writable memory of at least four bytes;
+        // the unlock is paired with the successful lock.
+        unsafe {
+            std::ptr::copy_nonoverlapping(pointer.cast::<u32>(), &mut value, 1);
+            let _ = GlobalUnlock(handle);
+        }
+        Ok(value)
+    }
+
+    fn optional_clipboard_flag(format: u32) -> io::Result<Option<u32>> {
+        // SAFETY: the caller holds the clipboard open on this thread and
+        // `format` was returned by RegisterClipboardFormatW.
+        let handle = unsafe { GetClipboardData(format) };
+        if handle.is_null() {
+            Ok(None)
+        } else {
+            read_clipboard_flag(handle).map(Some)
+        }
+    }
+
+    /// Password managers mark Windows clipboard content as excluded from
+    /// history/cloud monitoring. Respect those markers before reading text so
+    /// excluded secrets never enter the mesh clipboard path.
+    fn clipboard_is_excluded() -> io::Result<bool> {
+        let (exclude_format, history_format, cloud_format) = exclusion_formats()?;
+        // SAFETY: the caller holds the clipboard open on this thread and the
+        // exclusion format was registered by exclusion_formats.
+        let marker = unsafe { GetClipboardData(exclude_format) };
+        if !marker.is_null() {
+            return Ok(clipboard_exclusion_flags_exclude(true, None, None));
+        }
+        let history = optional_clipboard_flag(history_format)?;
+        let cloud = optional_clipboard_flag(cloud_format)?;
+        Ok(clipboard_exclusion_flags_exclude(false, history, cloud))
+    }
+
     fn read_clipboard_text() -> io::Result<Option<String>> {
         retry_bounded(CLIPBOARD_RETRY_ATTEMPTS, CLIPBOARD_RETRY_DELAY, || {
             // SAFETY: a null owner requests the current-thread clipboard
@@ -135,6 +222,9 @@ mod windows_backend {
                 return Err(io::Error::last_os_error());
             }
             let result = (|| -> io::Result<Option<String>> {
+                if clipboard_is_excluded()? {
+                    return Ok(None);
+                }
                 // SAFETY: the clipboard is open for this thread and the
                 // format code is the documented CF_UNICODETEXT value.
                 let handle: HGLOBAL = unsafe { GetClipboardData(CF_UNICODETEXT_FORMAT) };
@@ -182,10 +272,17 @@ mod windows_backend {
                 Ok(Some(text))
             })();
             // SAFETY: paired with the successful OpenClipboard above.
-            unsafe {
-                let _ = CloseClipboard();
+            let close_ok = unsafe { CloseClipboard() } != 0;
+            let close_error = if close_ok {
+                None
+            } else {
+                Some(io::Error::last_os_error())
+            };
+            match result {
+                Ok(value) if close_ok => Ok(value),
+                Ok(_) => Err(close_error.unwrap_or_else(io::Error::last_os_error)),
+                Err(err) => Err(err),
             }
-            result
         })
     }
 
@@ -205,59 +302,78 @@ mod windows_backend {
             })?;
         let mut guard = gate.lock().unwrap_or_else(|poison| poison.into_inner());
         retry_bounded(CLIPBOARD_RETRY_ATTEMPTS, CLIPBOARD_RETRY_DELAY, || {
-            // SAFETY: a null owner requests the current-thread clipboard.
-            if unsafe { OpenClipboard(null_mut()) } == 0 {
+            // Prepare the complete global block before touching the current
+            // clipboard so allocation failures cannot erase user content.
+            // SAFETY: allocate a movable global block of exactly the UTF-16
+            // buffer size; ownership stays with us until SetClipboardData.
+            let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
+            if handle.is_null() {
                 return Err(io::Error::last_os_error());
             }
+            // SAFETY: the freshly allocated handle is exclusively ours.
+            let pointer = unsafe { GlobalLock(handle) };
+            if pointer.is_null() {
+                let error = io::Error::last_os_error();
+                // SAFETY: the pointer was not handed to the clipboard.
+                unsafe {
+                    let _ = GlobalFree(handle);
+                }
+                return Err(error);
+            }
+            // SAFETY: GlobalLock gave us `bytes` writable bytes and `units`
+            // contains exactly the encoded UTF-16 data.
+            unsafe {
+                std::ptr::copy_nonoverlapping(units.as_ptr(), pointer.cast::<u16>(), units.len());
+                let _ = GlobalUnlock(handle);
+            }
+            // SAFETY: a null owner requests the current-thread clipboard.
+            if unsafe { OpenClipboard(null_mut()) } == 0 {
+                let error = io::Error::last_os_error();
+                // SAFETY: OpenClipboard failed, so the block was never handed
+                // to the clipboard and is still exclusively ours.
+                unsafe {
+                    let _ = GlobalFree(handle);
+                }
+                return Err(error);
+            }
+            let mut transferred = false;
             let result = (|| -> io::Result<()> {
                 // SAFETY: the clipboard is open for this thread.
                 if unsafe { EmptyClipboard() } == 0 {
                     return Err(io::Error::last_os_error());
                 }
-                // SAFETY: allocate a movable global block of exactly the
-                // UTF-16 buffer size; ownership transfers on success.
-                let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
-                if handle.is_null() {
-                    return Err(io::Error::last_os_error());
-                }
-                // SAFETY: the freshly allocated handle is exclusively ours.
-                let pointer = unsafe { GlobalLock(handle) };
-                if pointer.is_null() {
-                    let error = io::Error::last_os_error();
-                    // SAFETY: the pointer was not handed to the clipboard.
-                    unsafe {
-                        let _ = GlobalFree(handle);
-                    }
-                    return Err(error);
-                }
-                // SAFETY: GlobalLock gave us `bytes` writable bytes and
-                // `units` contains exactly the encoded UTF-16 data.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        units.as_ptr(),
-                        pointer.cast::<u16>(),
-                        units.len(),
-                    );
-                    let _ = GlobalUnlock(handle);
-                }
                 // SAFETY: the clipboard owns the global memory after a
                 // successful SetClipboardData; on failure we free it.
                 if unsafe { SetClipboardData(CF_UNICODETEXT_FORMAT, handle) }.is_null() {
-                    let error = io::Error::last_os_error();
-                    // SAFETY: SetClipboardData failed, so ownership stayed
-                    // with this process.
-                    unsafe {
-                        let _ = GlobalFree(handle);
-                    }
-                    return Err(error);
+                    return Err(io::Error::last_os_error());
                 }
+                transferred = true;
                 Ok(())
             })();
             // SAFETY: paired with the successful OpenClipboard above.
-            unsafe {
-                let _ = CloseClipboard();
+            let close_ok = unsafe { CloseClipboard() } != 0;
+            let close_error = if close_ok {
+                None
+            } else {
+                Some(io::Error::last_os_error())
+            };
+            if !transferred {
+                // SAFETY: SetClipboardData failed, so ownership stayed with us.
+                unsafe {
+                    let _ = GlobalFree(handle);
+                }
             }
-            result
+            result?;
+            if let Some(err) = close_error {
+                // Data was accepted before CloseClipboard failed; still
+                // suppress its update so it cannot echo back into the mesh.
+                // SAFETY: the clipboard sequence number query has no
+                // preconditions.
+                let sequence = unsafe { GetClipboardSequenceNumber() };
+                guard.suppress_next(sequence);
+                return Err(err);
+            }
+            Ok(())
         })?;
         // SAFETY: the clipboard sequence number is a side-effect-free query.
         let sequence = unsafe { GetClipboardSequenceNumber() };
@@ -266,12 +382,14 @@ mod windows_backend {
     }
 
     fn handle_clipboard_update(state: &WorkerState) {
-        // SAFETY: sequence query has no preconditions.
-        let sequence = unsafe { GetClipboardSequenceNumber() };
         let mut gate = state
             .gate
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        // Query the sequence while holding the gate so a concurrent remote
+        // write cannot replace a suppression between the query and decision.
+        // SAFETY: sequence query has no preconditions.
+        let sequence = unsafe { GetClipboardSequenceNumber() };
         if !gate.should_emit(sequence) {
             return;
         }
@@ -412,7 +530,8 @@ mod windows_backend {
 
     pub(crate) struct WindowsClipboard {
         hwnd: Arc<AtomicIsize>,
-        gate: Arc<Mutex<SequenceGate>>,
+        writer: Option<std::sync::mpsc::SyncSender<String>>,
+        writer_thread: Option<JoinHandle<()>>,
         thread: Option<JoinHandle<()>>,
     }
 
@@ -421,38 +540,84 @@ mod windows_backend {
             let (events_tx, events_rx) = mpsc::unbounded_channel();
             let hwnd = Arc::new(AtomicIsize::new(0));
             let gate = Arc::new(Mutex::new(SequenceGate::default()));
+            let (write_tx, write_rx) = std::sync::mpsc::sync_channel::<String>(1);
+            let writer_gate = Arc::clone(&gate);
+            let writer_thread = thread::Builder::new()
+                .name("limina-clipboard-writer".to_owned())
+                .spawn(move || {
+                    while let Ok(text) = write_rx.recv() {
+                        if let Err(err) = write_clipboard_text(&writer_gate, &text) {
+                            tracing::debug!(%err, "Windows clipboard write failed");
+                        }
+                    }
+                })
+                .map_err(io::Error::other)?;
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
             let worker_hwnd = Arc::clone(&hwnd);
             let worker_gate = Arc::clone(&gate);
-            let thread = thread::Builder::new()
+            let thread = match thread::Builder::new()
                 .name("limina-clipboard".to_owned())
                 .spawn(move || run_worker(worker_hwnd, worker_gate, events_tx, ready_tx))
-                .map_err(io::Error::other)?;
+            {
+                Ok(thread) => thread,
+                Err(err) => {
+                    drop(write_tx);
+                    let _ = writer_thread.join();
+                    return Err(io::Error::other(err));
+                }
+            };
             match ready_rx.recv() {
                 Ok(Ok(())) => Ok((
                     Self {
                         hwnd,
-                        gate,
+                        writer: Some(write_tx),
+                        writer_thread: Some(writer_thread),
                         thread: Some(thread),
                     },
                     events_rx,
                 )),
                 Ok(Err(err)) => {
                     let _ = thread.join();
+                    drop(write_tx);
+                    let _ = writer_thread.join();
                     Err(err)
                 }
                 Err(_) => {
                     let _ = thread.join();
+                    drop(write_tx);
+                    let _ = writer_thread.join();
                     Err(io::Error::other("clipboard listener failed to start"))
                 }
             }
         }
 
         pub(crate) fn write_text(&self, text: &str) -> io::Result<()> {
-            write_clipboard_text(&self.gate, text)
+            if text.is_empty() || text.len() > CLIPBOARD_TEXT_LIMIT {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "clipboard text is empty or exceeds the size limit",
+                ));
+            }
+            let Some(writer) = self.writer.as_ref() else {
+                return Err(io::Error::other("clipboard writer stopped"));
+            };
+            match writer.try_send(text.to_owned()) {
+                Ok(()) => Ok(()),
+                Err(std::sync::mpsc::TrySendError::Full(_)) => Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "clipboard writer busy",
+                )),
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    Err(io::Error::other("clipboard writer stopped"))
+                }
+            }
         }
 
         pub(crate) fn stop(&mut self) {
+            self.writer.take();
+            if let Some(writer_thread) = self.writer_thread.take() {
+                let _ = writer_thread.join();
+            }
             if let Some(thread) = self.thread.take() {
                 let hwnd = self.hwnd.load(Ordering::SeqCst);
                 if hwnd != 0 {
@@ -470,6 +635,54 @@ mod windows_backend {
     impl Drop for WindowsClipboard {
         fn drop(&mut self) {
             self.stop();
+        }
+    }
+
+    #[cfg(test)]
+    mod backend_tests {
+        use super::*;
+
+        #[test]
+        fn exclusion_formats_are_registered() {
+            let (exclude, history, cloud) =
+                exclusion_formats().expect("register clipboard exclusion formats");
+            assert_ne!(exclude, 0);
+            assert_ne!(history, 0);
+            assert_ne!(cloud, 0);
+        }
+
+        #[test]
+        fn clipboard_flag_reads_zero_and_nonzero_dwords() {
+            for value in [0u32, 1] {
+                // SAFETY: allocate a private movable block for this test.
+                let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, 4) };
+                assert!(!handle.is_null());
+                // SAFETY: handle is live and exclusively owned here.
+                let pointer = unsafe { GlobalLock(handle) };
+                assert!(!pointer.is_null());
+                // SAFETY: the private block is locked and has room for one
+                // u32; unlock is paired with the successful lock.
+                unsafe {
+                    std::ptr::write(pointer.cast::<u32>(), value);
+                    let _ = GlobalUnlock(handle);
+                }
+                assert_eq!(
+                    read_clipboard_flag(handle).expect("read clipboard flag"),
+                    value
+                );
+                // SAFETY: the block was never handed to the clipboard.
+                unsafe {
+                    let _ = GlobalFree(handle);
+                }
+            }
+        }
+
+        #[test]
+        fn overlarge_clipboard_write_is_rejected_before_win32() {
+            let gate = Mutex::new(SequenceGate::default());
+            let error = write_clipboard_text(&gate, &"x".repeat(CLIPBOARD_TEXT_LIMIT + 1))
+                .expect_err("oversized text must be rejected");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         }
     }
 }
@@ -527,6 +740,15 @@ mod tests {
         assert_eq!(decode_utf16(&units).as_deref(), Some("hello"));
         assert_eq!(decode_utf16(&[104, 105, 0, 120]).as_deref(), Some("hi"));
         assert_eq!(decode_utf16(&[]).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn clipboard_exclusion_flags_skip_password_manager_content() {
+        assert!(clipboard_exclusion_flags_exclude(true, None, None));
+        assert!(clipboard_exclusion_flags_exclude(false, Some(0), Some(1)));
+        assert!(clipboard_exclusion_flags_exclude(false, Some(1), Some(0)));
+        assert!(!clipboard_exclusion_flags_exclude(false, Some(1), Some(1)));
+        assert!(!clipboard_exclusion_flags_exclude(false, None, None));
     }
 
     #[cfg(windows)]

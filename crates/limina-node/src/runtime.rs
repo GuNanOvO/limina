@@ -1295,6 +1295,7 @@ impl Runtime {
     }
 
     async fn on_outputs_tick(&mut self) {
+        self.expire_clipboard_incoming(Instant::now());
         let (revision, outputs) = local_outputs(&self.layout);
         self.mesh
             .broadcast(MeshMessage::Outputs {
@@ -1945,27 +1946,32 @@ mod runtime_event_tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::helper_bridge::ClipboardSlot;
 
     struct FakeHelper {
         handle: HelperHandle,
         apply: mpsc::Receiver<HelperCommand>,
         critical: mpsc::UnboundedReceiver<HelperCommand>,
         warp: mpsc::Receiver<HelperCommand>,
+        clipboard: Arc<ClipboardSlot>,
     }
 
     fn fake_helper() -> FakeHelper {
         let (apply, apply_rx) = mpsc::channel(8);
         let (critical, critical_rx) = mpsc::unbounded_channel();
         let (warp, warp_rx) = mpsc::channel(4);
+        let clipboard = Arc::new(ClipboardSlot::new());
         FakeHelper {
             handle: HelperHandle {
                 apply,
                 critical,
                 warp,
+                clipboard: Arc::clone(&clipboard),
             },
             apply: apply_rx,
             critical: critical_rx,
             warp: warp_rx,
+            clipboard,
         }
     }
 
@@ -3270,6 +3276,7 @@ mod runtime_event_tests {
             apply: _apply,
             critical,
             warp: _warp,
+            clipboard: _,
         } = fake_helper();
         let mut critical = critical;
         let mut node = test_node(Some(handle)).await;
@@ -3318,6 +3325,7 @@ mod runtime_event_tests {
             apply: _apply,
             critical: _critical,
             warp: _warp,
+            clipboard: _,
         } = fake_helper();
         let mut node = test_node(Some(handle)).await;
         let runtime = &mut node.runtime;
@@ -3494,6 +3502,7 @@ mod runtime_event_tests {
             apply: _apply,
             critical: _critical,
             warp: _warp,
+            clipboard: _,
         } = fake_helper();
         let mut node = test_node(Some(handle)).await;
         let runtime = &mut node.runtime;
@@ -3561,6 +3570,7 @@ mod runtime_event_tests {
             apply: _apply,
             critical,
             warp: _warp,
+            clipboard: _,
         } = fake_helper();
         let mut critical = critical;
         let mut node = test_node(Some(handle)).await;
@@ -6029,6 +6039,7 @@ mod runtime_event_tests {
             apply: _apply,
             critical,
             warp: _warp,
+            clipboard: _,
         } = fake_helper();
         let responder = tokio::spawn(async move {
             let mut critical = critical;
@@ -6095,6 +6106,7 @@ mod runtime_event_tests {
             apply: _apply,
             critical,
             warp: _warp,
+            clipboard: _,
         } = fake_helper();
         let mut critical = critical;
         let mut node = test_node(Some(handle)).await;
@@ -6195,6 +6207,7 @@ mod runtime_event_tests {
             apply: _apply,
             critical: _critical,
             warp: _warp,
+            clipboard: _,
         } = fake_helper();
         let mut node = test_node(Some(handle)).await;
 
@@ -6274,6 +6287,7 @@ mod runtime_event_tests {
             apply: _apply,
             critical,
             mut warp,
+            clipboard: _,
         } = fake_helper();
         let mut critical = critical;
         let mut node = test_node(Some(handle)).await;
@@ -7276,6 +7290,7 @@ mod runtime_event_tests {
         let FakeHelper {
             handle,
             mut critical,
+            clipboard,
             ..
         } = fake_helper();
         let mut node = test_node(Some(handle)).await;
@@ -7302,20 +7317,195 @@ mod runtime_event_tests {
                 .on_remote_clipboard(peer, ClipboardMessage::Complete { transfer_id: id })
                 .await;
             if enabled {
-                assert!(
-                    matches!(
-                        critical.try_recv(),
-                        Ok(HelperCommand::ClipboardWrite(received)) if received == text
-                    ),
+                assert_eq!(
+                    clipboard.take().as_deref(),
+                    Some(text.as_str()),
                     "enabled remote text must be written to the helper"
+                );
+                assert!(
+                    critical.try_recv().is_err(),
+                    "clipboard writes must stay off the critical input queue"
                 );
             } else {
                 assert!(
-                    critical.try_recv().is_err(),
+                    clipboard.take().is_none(),
                     "disabled clipboard must not write remote text to the helper"
                 );
+                assert!(critical.try_recv().is_err());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn expired_pending_clipboard_is_not_written() {
+        let FakeHelper {
+            handle, clipboard, ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard_enabled = true;
+        let peer = PeerId([0xab; 16]);
+        let id = [0x21; 16];
+        let text = "expired";
+        runtime
+            .on_remote_clipboard(peer, clipboard_text_offer(id, peer, text))
+            .await;
+        runtime
+            .on_remote_clipboard(
+                peer,
+                ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
+                    transfer_id: id,
+                    offset: 0,
+                    data: text.as_bytes().to_vec(),
+                }),
+            )
+            .await;
+        runtime
+            .clipboard_incoming
+            .get_mut(&id)
+            .expect("pending clipboard entry")
+            .deadline = std::time::Instant::now() - Duration::from_millis(1);
+        runtime
+            .on_remote_clipboard(peer, ClipboardMessage::Complete { transfer_id: id })
+            .await;
+        assert!(clipboard.take().is_none());
+        assert!(!runtime.clipboard_active.contains_key(&id));
+        assert!(!runtime.clipboard_incoming.contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn stale_pending_clipboard_cannot_be_completed_by_another_peer() {
+        let FakeHelper {
+            handle, clipboard, ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard_enabled = true;
+        let peer_a = PeerId([0xa1; 16]);
+        let peer_b = PeerId([0xb2; 16]);
+        let id = [0x22; 16];
+        let text = "secret";
+        runtime
+            .on_remote_clipboard(peer_a, clipboard_text_offer(id, peer_a, text))
+            .await;
+        runtime
+            .on_remote_clipboard(
+                peer_a,
+                ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
+                    transfer_id: id,
+                    offset: 0,
+                    data: text.as_bytes().to_vec(),
+                }),
+            )
+            .await;
+        // Simulate active-map eviction while an old pending payload remains.
+        runtime.clipboard_active.remove(&id);
+        runtime.clipboard_dedupe.clear();
+        let image = ClipboardMessage::Offer(limina_proto::ClipboardOffer {
+            transfer_id: id,
+            origin: peer_b,
+            kind: limina_proto::ClipboardKind::Image,
+            mime: "image/png".to_owned(),
+            mimes: vec!["image/png".to_owned()],
+            total: 4,
+            sha256: [7; 32],
+            files: Vec::new(),
+        });
+        runtime.on_remote_clipboard(peer_b, image).await;
+        assert!(!runtime.clipboard_incoming.contains_key(&id));
+        runtime
+            .on_remote_clipboard(peer_b, ClipboardMessage::Complete { transfer_id: id })
+            .await;
+        assert!(clipboard.take().is_none());
+        assert!(!runtime.clipboard_active.contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn parameterized_sensitive_clipboard_offer_is_rejected() {
+        let FakeHelper {
+            handle, clipboard, ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard_enabled = true;
+        let mut rx = runtime.clipboard_tx.subscribe();
+        let peer = PeerId([0xdd; 16]);
+        let id = [0x24; 16];
+        let text = b"secret";
+        let offer = ClipboardMessage::Offer(limina_proto::ClipboardOffer {
+            transfer_id: id,
+            origin: peer,
+            kind: limina_proto::ClipboardKind::Text,
+            mime: "text/plain;x-kde-passwordmanagerhint".to_owned(),
+            mimes: vec!["text/plain".to_owned()],
+            total: text.len() as u32,
+            sha256: [3; 32],
+            files: Vec::new(),
+        });
+        runtime.on_remote_clipboard(peer, offer).await;
+        assert!(!runtime.clipboard_active.contains_key(&id));
+        assert!(!runtime.clipboard_incoming.contains_key(&id));
+        assert!(rx.try_recv().is_err());
+        assert!(clipboard.take().is_none());
+    }
+
+    #[tokio::test]
+    async fn clipboard_active_eviction_removes_pending_entry() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard_enabled = true;
+        let peer = PeerId([0xcc; 16]);
+        let mut ids = Vec::new();
+        for index in 0..64u8 {
+            let mut id = [0u8; 16];
+            id[0] = index;
+            id[1] = 0x5b;
+            ids.push(id);
+            runtime.clipboard_active.insert(id, peer);
+            runtime.clipboard_incoming.insert(
+                id,
+                super::clipboard::PendingRemoteClipboard {
+                    owner: peer,
+                    offer: limina_proto::ClipboardOffer {
+                        transfer_id: id,
+                        origin: peer,
+                        kind: limina_proto::ClipboardKind::Text,
+                        mime: "text/plain".to_owned(),
+                        mimes: vec!["text/plain".to_owned()],
+                        total: 1,
+                        sha256: [0; 32],
+                        files: Vec::new(),
+                    },
+                    data: Vec::new(),
+                    deadline: std::time::Instant::now() + Duration::from_secs(30),
+                },
+            );
+        }
+        let mut next = [0u8; 16];
+        next[0] = 0xff;
+        next[1] = 0x5b;
+        let image = ClipboardMessage::Offer(limina_proto::ClipboardOffer {
+            transfer_id: next,
+            origin: peer,
+            kind: limina_proto::ClipboardKind::Image,
+            mime: "image/png".to_owned(),
+            mimes: vec!["image/png".to_owned()],
+            total: 4,
+            sha256: [9; 32],
+            files: Vec::new(),
+        });
+        runtime.on_remote_clipboard(peer, image).await;
+        assert_eq!(runtime.clipboard_active.len(), 64);
+        let removed = ids
+            .iter()
+            .find(|id| !runtime.clipboard_active.contains_key(*id))
+            .copied()
+            .expect("one active transfer evicted");
+        assert!(
+            !runtime.clipboard_incoming.contains_key(&removed),
+            "evicted transfer must not retain pending payload"
+        );
+        assert!(!runtime.clipboard_incoming.contains_key(&next));
     }
 
     #[tokio::test]
@@ -7325,6 +7515,7 @@ mod runtime_event_tests {
             apply,
             critical,
             warp: _warp,
+            clipboard: _,
         } = fake_helper();
         let mut apply = apply;
         let mut critical = critical;

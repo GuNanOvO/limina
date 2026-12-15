@@ -327,6 +327,7 @@ pub(super) async fn run_inner(
     let (helper_tx, helper_rx) = mpsc::channel::<HelperCommand>(1024);
     let (helper_critical_tx, helper_critical_rx) = mpsc::unbounded_channel::<HelperCommand>();
     let (helper_warp_tx, helper_warp_rx) = mpsc::channel::<HelperCommand>(4);
+    let helper_clipboard = Arc::new(crate::helper_bridge::ClipboardSlot::new());
     #[cfg(windows)]
     let mut portable_helper_guard: Option<Arc<Mutex<PortableHelper>>> = None;
     let helper = if args.dry_run_input {
@@ -352,12 +353,14 @@ pub(super) async fn run_inner(
             helper_rx,
             helper_critical_rx,
             helper_warp_rx,
+            Arc::clone(&helper_clipboard),
             events_tx.clone(),
         ));
         Some(HelperHandle {
             apply: helper_tx,
             critical: helper_critical_tx,
             warp: helper_warp_tx,
+            clipboard: helper_clipboard,
         })
     } else {
         #[cfg(windows)]
@@ -403,12 +406,14 @@ pub(super) async fn run_inner(
                     helper_rx,
                     helper_critical_rx,
                     helper_warp_rx,
+                    Arc::clone(&helper_clipboard),
                     events_tx.clone(),
                 ));
                 Some(HelperHandle {
                     apply: helper_tx,
                     critical: helper_critical_tx,
                     warp: helper_warp_tx,
+                    clipboard: helper_clipboard,
                 })
             } else {
                 None

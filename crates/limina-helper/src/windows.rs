@@ -730,7 +730,7 @@ impl HelperBackend for WindowsState {
             return Reply::error("clipboard not started");
         };
         match clipboard.write_text(text) {
-            Ok(()) => Reply::ok("clipboard written"),
+            Ok(()) => Reply::ok("clipboard write queued"),
             Err(err) => Reply::error(err.to_string()),
         }
     }

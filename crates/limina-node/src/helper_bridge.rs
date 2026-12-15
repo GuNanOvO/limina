@@ -42,11 +42,39 @@ pub(crate) enum HelperCommand {
     },
 }
 
+#[derive(Default)]
+pub(crate) struct ClipboardSlot {
+    latest: Mutex<Option<String>>,
+    notify: tokio::sync::Notify,
+}
+
+impl ClipboardSlot {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn store(&self, text: String) {
+        *self
+            .latest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text);
+        self.notify.notify_one();
+    }
+
+    pub(crate) fn take(&self) -> Option<String> {
+        self.latest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct HelperHandle {
     pub(crate) apply: mpsc::Sender<HelperCommand>,
     pub(crate) critical: mpsc::UnboundedSender<HelperCommand>,
     pub(crate) warp: mpsc::Sender<HelperCommand>,
+    pub(crate) clipboard: Arc<ClipboardSlot>,
 }
 
 pub(crate) fn helper_has_no_devices(err: &io::Error) -> bool {
@@ -291,6 +319,7 @@ pub(crate) async fn helper_loop(
     mut commands: mpsc::Receiver<HelperCommand>,
     mut critical: mpsc::UnboundedReceiver<HelperCommand>,
     mut warps: mpsc::Receiver<HelperCommand>,
+    clipboard: Arc<ClipboardSlot>,
     node_events: mpsc::Sender<Event>,
 ) {
     #[cfg(not(windows))]
@@ -389,6 +418,20 @@ pub(crate) async fn helper_loop(
                     session
                         .handle_command(command, true, &mut commands, &node_events)
                         .await
+                }
+                _ = clipboard.notify.notified() => {
+                    if let Some(text) = clipboard.take() {
+                        session
+                            .handle_command(
+                                HelperCommand::ClipboardWrite(text),
+                                false,
+                                &mut commands,
+                                &node_events,
+                            )
+                            .await
+                    } else {
+                        Flow::Continue
+                    }
                 }
                 event = async {
                     match session.events.as_mut() {
@@ -670,6 +713,12 @@ pub(crate) async fn send_helper(helper: &Option<HelperHandle>, command: HelperCo
                 true
             }
         }
+        HelperCommand::ClipboardWrite(text) => {
+            // Latest write wins; never let clipboard churn grow memory or
+            // place remote text ahead of input release/focus work.
+            helper.clipboard.store(text);
+            true
+        }
         command => helper.critical.send(command).is_ok(),
     }
 }
@@ -896,19 +945,57 @@ mod inbound_input_tests {
 }
 
 #[cfg(test)]
+mod clipboard_queue_tests {
+    use super::{ClipboardSlot, HelperCommand, HelperHandle, send_helper};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn clipboard_writes_are_latest_wins_and_never_fill_critical_queue() {
+        let (apply, _apply_rx) = mpsc::channel(8);
+        let (critical, mut critical_rx) = mpsc::unbounded_channel();
+        let (warp, _warp_rx) = mpsc::channel(8);
+        let clipboard = Arc::new(ClipboardSlot::new());
+        let helper = Some(HelperHandle {
+            apply,
+            critical,
+            warp,
+            clipboard: Arc::clone(&clipboard),
+        });
+        for index in 0..100 {
+            assert!(
+                send_helper(
+                    &helper,
+                    HelperCommand::ClipboardWrite(format!("clipboard-{index}"))
+                )
+                .await
+            );
+        }
+        assert_eq!(clipboard.take().as_deref(), Some("clipboard-99"));
+        assert!(clipboard.take().is_none());
+        assert!(critical_rx.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
 mod capture_release_tests {
-    use super::{HelperCommand, HelperHandle, capture_update_applies, set_local_capture};
+    use super::{
+        ClipboardSlot, HelperCommand, HelperHandle, capture_update_applies, set_local_capture,
+    };
+    use std::sync::Arc;
     use tokio::sync::mpsc;
 
     fn fake_helper() -> (Option<HelperHandle>, mpsc::UnboundedReceiver<HelperCommand>) {
         let (apply, _apply_rx) = mpsc::channel(8);
         let (critical, critical_rx) = mpsc::unbounded_channel();
         let (warp, _warp_rx) = mpsc::channel(8);
+        let clipboard = Arc::new(ClipboardSlot::new());
         (
             Some(HelperHandle {
                 apply,
                 critical,
                 warp,
+                clipboard,
             }),
             critical_rx,
         )
@@ -958,6 +1045,7 @@ mod capture_release_tests {
 // harness rather than carrying a second socket implementation.
 #[cfg(all(test, unix))]
 mod helper_loop_ordering_tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use limina_helper::{Request, WireMessage, wire_version};
@@ -966,7 +1054,7 @@ mod helper_loop_ordering_tests {
     use tokio::net::UnixListener;
     use tokio::sync::mpsc;
 
-    use super::{HelperCommand, helper_loop};
+    use super::{ClipboardSlot, HelperCommand, helper_loop};
     use crate::events::Event;
 
     const WAIT: Duration = Duration::from_secs(3);
@@ -1130,6 +1218,7 @@ mod helper_loop_ordering_tests {
         let (commands, commands_rx) = mpsc::channel(8);
         let (critical, critical_rx) = mpsc::unbounded_channel();
         let (warps, warp_rx) = mpsc::channel(4);
+        let clipboard = Arc::new(ClipboardSlot::new());
         let (node_tx, node_rx) = mpsc::channel(16);
         let task = tokio::spawn(helper_loop(
             path,
@@ -1142,6 +1231,7 @@ mod helper_loop_ordering_tests {
             commands_rx,
             critical_rx,
             warp_rx,
+            clipboard,
             node_tx,
         ));
 

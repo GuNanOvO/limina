@@ -21,11 +21,19 @@
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
     <Property Id="ApplicationFolderName" Value="Limina" />
     <Property Id="WixAppFolder" Value="WixPerMachineFolder" />
-    <!-- Set before InstallServices only when the Clipboard feature is selected. -->
-    <Property Id="LIMINA_CLIPBOARD_ARGS" Value=" " />
-    <SetProperty Id="LIMINA_CLIPBOARD_ARGS"
+    <!-- Private property (mixed case, not command-line overridable) and both
+         branches execute before InstallServices so the feature alone gates the flag. -->
+    <Property Id="LiminaClipboardArgs" Value=" " />
+    <SetProperty Action="SetClipboardArgsEnabled"
+                 Id="LiminaClipboardArgs"
                  Value="--clipboard"
                  Condition="&amp;Clipboard = 3"
+                 Sequence="execute"
+                 Before="InstallServices" />
+    <SetProperty Action="SetClipboardArgsDisabled"
+                 Id="LiminaClipboardArgs"
+                 Value=" "
+                 Condition="NOT (&amp;Clipboard = 3)"
                  Sequence="execute"
                  Before="InstallServices" />
 
@@ -130,7 +138,7 @@
                       Type="ownProcess"
                       Start="auto"
                       ErrorControl="normal"
-                      Arguments="--service --discovery --config-dir &quot;[CommonAppDataFolder]Limina\config&quot; --runtime-dir &quot;[CommonAppDataFolder]Limina\runtime&quot; $(var.ServiceExtraArguments) [LIMINA_CLIPBOARD_ARGS]">
+                      Arguments="--service --discovery --config-dir &quot;[CommonAppDataFolder]Limina\config&quot; --runtime-dir &quot;[CommonAppDataFolder]Limina\runtime&quot; $(var.ServiceExtraArguments) [LiminaClipboardArgs]">
         <util:ServiceConfig ServiceName="LiminaNode"
                             FirstFailureActionType="restart"
                             SecondFailureActionType="restart"

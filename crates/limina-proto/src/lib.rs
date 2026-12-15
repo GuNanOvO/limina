@@ -303,18 +303,17 @@ impl ClipboardMessage {
 /// MIME names that indicate a password manager secret. Presence is enough to
 /// abandon the offer: the data must never be read into this process.
 pub fn is_sensitive_clipboard_mime(mime: &str) -> bool {
-    let base = mime
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .split('=')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    base == "x-kde-passwordmanagerhint"
-        || base == "x-kde-password-manager-hint"
-        || base == "application/x-kde-passwordmanagerhint"
+    mime.split(';').any(|part| {
+        let base = part
+            .split('=')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        base == "x-kde-passwordmanagerhint"
+            || base == "x-kde-password-manager-hint"
+            || base == "application/x-kde-passwordmanagerhint"
+    })
 }
 
 pub fn clipboard_offer_is_sensitive(mimes: &[String]) -> bool {
@@ -331,6 +330,13 @@ mod tests {
         assert!(is_sensitive_clipboard_mime(
             "x-kde-passwordManagerHint;charset=utf-8"
         ));
+        assert!(is_sensitive_clipboard_mime(
+            "text/plain;x-kde-passwordManagerHint"
+        ));
+        assert!(is_sensitive_clipboard_mime(
+            "text/plain; charset=utf-8; x-kde-password-manager-hint=1"
+        ));
+        assert!(!is_sensitive_clipboard_mime("text/plain;charset=utf-8"));
         assert!(clipboard_offer_is_sensitive(&[
             "text/plain".to_owned(),
             "x-kde-passwordManagerHint".to_owned()

@@ -1,5 +1,7 @@
 use super::*;
 
+use std::time::{Duration, Instant};
+
 use limina_proto::{
     CLIPBOARD_CHUNK_BYTES, CLIPBOARD_MAX_BYTES, ClipboardChunk, ClipboardKind, ClipboardOffer,
 };
@@ -7,10 +9,13 @@ use sha2::{Digest, Sha256};
 
 const CLIPBOARD_ACTIVE_LIMIT: usize = 64;
 const CLIPBOARD_INCOMING_LIMIT: usize = 8;
+const CLIPBOARD_INCOMING_TTL: Duration = Duration::from_secs(30);
 
 pub(super) struct PendingRemoteClipboard {
-    offer: ClipboardOffer,
-    data: Vec<u8>,
+    pub(super) owner: PeerId,
+    pub(super) offer: ClipboardOffer,
+    pub(super) data: Vec<u8>,
+    pub(super) deadline: Instant,
 }
 
 fn clipboard_sha256(data: &[u8]) -> [u8; 32] {
@@ -31,9 +36,15 @@ impl Runtime {
         {
             if let Some(oldest) = self.clipboard_active.keys().next().copied() {
                 self.clipboard_active.remove(&oldest);
+                self.clipboard_incoming.remove(&oldest);
             }
         }
         self.clipboard_active.insert(transfer_id, owner);
+    }
+
+    pub(super) fn expire_clipboard_incoming(&mut self, now: Instant) {
+        self.clipboard_incoming
+            .retain(|_, pending| now <= pending.deadline);
     }
 
     async fn write_remote_text_to_helper(&mut self, pending: PendingRemoteClipboard) {
@@ -164,6 +175,8 @@ impl Runtime {
         if !self.clipboard_enabled || !message.validate() {
             return;
         }
+        let now = Instant::now();
+        self.expire_clipboard_incoming(now);
         match &message {
             ClipboardMessage::Offer(offer) => {
                 if offer.origin != peer
@@ -189,6 +202,7 @@ impl Runtime {
                     return;
                 }
                 self.remember_clipboard_transfer(offer.transfer_id, peer);
+                self.clipboard_incoming.remove(&offer.transfer_id);
                 if offer.kind == ClipboardKind::Text
                     && offer.files.is_empty()
                     && is_text_clipboard_mime(&offer.mime)
@@ -202,8 +216,10 @@ impl Runtime {
                     self.clipboard_incoming.insert(
                         offer.transfer_id,
                         PendingRemoteClipboard {
+                            owner: peer,
                             offer: offer.clone(),
                             data: Vec::new(),
+                            deadline: now + CLIPBOARD_INCOMING_TTL,
                         },
                     );
                 }
@@ -214,17 +230,21 @@ impl Runtime {
                 }
                 let mut invalid = false;
                 if let Some(pending) = self.clipboard_incoming.get_mut(&chunk.transfer_id) {
-                    let expected = pending.data.len();
-                    let next = expected.checked_add(chunk.data.len());
-                    if chunk.offset as usize != expected
-                        || next.is_none_or(|next| {
-                            next > pending.offer.total as usize || next > CLIPBOARD_MAX_BYTES
-                        })
-                    {
+                    if pending.owner != peer || now > pending.deadline {
                         invalid = true;
-                    } else if let Some(next) = next {
-                        pending.data.reserve(next - expected);
-                        pending.data.extend_from_slice(&chunk.data);
+                    } else {
+                        let expected = pending.data.len();
+                        let next = expected.checked_add(chunk.data.len());
+                        if chunk.offset as usize != expected
+                            || next.is_none_or(|next| {
+                                next > pending.offer.total as usize || next > CLIPBOARD_MAX_BYTES
+                            })
+                        {
+                            invalid = true;
+                        } else if let Some(next) = next {
+                            pending.data.reserve(next - expected);
+                            pending.data.extend_from_slice(&chunk.data);
+                        }
                     }
                 }
                 if invalid {
@@ -237,7 +257,11 @@ impl Runtime {
                 }
                 self.clipboard_active.remove(transfer_id);
                 if let Some(pending) = self.clipboard_incoming.remove(transfer_id) {
-                    self.write_remote_text_to_helper(pending).await;
+                    if pending.owner == peer && now <= pending.deadline {
+                        self.write_remote_text_to_helper(pending).await;
+                    } else {
+                        tracing::warn!(target: "limina_node::runtime", peer = %hex(&peer.0), "dropping stale remote clipboard text");
+                    }
                 }
             }
             ClipboardMessage::Cancel { transfer_id, .. } => {
