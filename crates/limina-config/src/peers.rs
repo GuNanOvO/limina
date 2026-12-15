@@ -458,16 +458,24 @@ impl NetworkStore {
         if record.id.is_empty() || record.id.len() > 64 || record.id == INACTIVE_NETWORK {
             return Err(ConfigError::InvalidNetworkId);
         }
-        if let Some(existing) = self
+        if let Some(index) = self
             .networks
-            .iter_mut()
-            .find(|network| network.id == record.id)
+            .iter()
+            .position(|network| network.id == record.id)
         {
-            *existing = record;
+            let previous = std::mem::replace(&mut self.networks[index], record);
+            if let Err(err) = self.save() {
+                self.networks[index] = previous;
+                return Err(err);
+            }
         } else {
             self.networks.push(record);
+            if let Err(err) = self.save() {
+                self.networks.pop();
+                return Err(err);
+            }
         }
-        self.save()
+        Ok(())
     }
 
     pub fn remove(&mut self, id: &str) -> Result<bool, ConfigError> {

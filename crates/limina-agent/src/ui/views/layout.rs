@@ -217,6 +217,14 @@ fn network_name_control(
     network: &limina_ipc::NetworkView,
     actions: &UnboundedSender<Action>,
 ) {
+    if model
+        .network_name_target
+        .as_deref()
+        .is_some_and(|target| target != network.id)
+    {
+        model.network_name_draft = None;
+        model.network_name_target = None;
+    }
     if let Some(mut draft) = model.network_name_draft.clone() {
         ui.horizontal_wrapped(|ui| {
             ui.label(label(t(Key::LayoutActiveNetwork)));
@@ -232,10 +240,13 @@ fn network_name_control(
                     .char_limit(128),
             );
             changed = response.changed();
-            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+            if !model.busy
+                && response.lost_focus()
+                && ui.input(|input| input.key_pressed(egui::Key::Enter))
+            {
                 submit = true;
             }
-            if AgentApp::primary_button(ui, t(Key::CommonSave), 72.0).clicked() {
+            if !model.busy && AgentApp::primary_button(ui, t(Key::CommonSave), 72.0).clicked() {
                 submit = true;
             }
             if AgentApp::ghost_button(ui, t(Key::CommonCancel)).clicked() {
@@ -249,6 +260,7 @@ fn network_name_control(
             match normalized_network_name(&draft) {
                 Ok(name) => {
                     model.network_name_draft = Some(draft);
+                    model.busy = true;
                     let _ = actions.send(Action::NetworkRename(name));
                 }
                 Err(error) => {
@@ -258,13 +270,15 @@ fn network_name_control(
             }
         } else if cancel {
             model.network_name_draft = None;
+            model.network_name_target = None;
             model.error = None;
         }
     } else {
         ui.horizontal_wrapped(|ui| {
             ui.label(label(t(Key::LayoutActiveNetwork)));
-            if AgentApp::secondary_button(ui, t(Key::CommonRename), 86.0).clicked() {
+            if !model.busy && AgentApp::secondary_button(ui, t(Key::CommonRename), 86.0).clicked() {
                 model.network_name_draft = Some(editable_active_network_name(&model.status));
+                model.network_name_target = Some(network.id.clone());
                 model.error = None;
             }
         });
@@ -1127,6 +1141,7 @@ mod tests {
             .expect("network Rename control missing");
         let _ = click_at(&ctx, screen, &mut model, &actions, network_rename_pos);
         assert_eq!(model.network_name_draft.as_deref(), Some("Home"));
+        assert_eq!(model.network_name_target.as_deref(), Some("net-1"));
         assert!(model.device_name_draft.is_none());
         model.network_name_draft = Some(" Home 2 ".to_owned());
         let save = [
@@ -1181,7 +1196,24 @@ mod tests {
             .expect("multi-device network Rename control missing");
         let _ = click_at(&ctx, screen, &mut model, &actions, network_rename_pos);
         assert_eq!(model.network_name_draft.as_deref(), Some("Home"));
+        assert_eq!(model.network_name_target.as_deref(), Some("net-1"));
         assert!(model.device_name_draft.is_none());
+    }
+
+    #[test]
+    fn stale_network_draft_is_cleared_for_new_active_network() {
+        let (mut model, _) = single_device_model();
+        model.network_name_draft = Some("Old Home".to_owned());
+        model.network_name_target = Some("net-old".to_owned());
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let texts = render_layout_texts(&mut model, &actions);
+        assert!(model.network_name_draft.is_none());
+        assert!(model.network_name_target.is_none());
+        let save = [
+            i18n::text(i18n::Lang::En, Key::CommonSave),
+            i18n::text(i18n::Lang::Zh, Key::CommonSave),
+        ];
+        assert!(!texts.iter().any(|text| save.contains(&text.as_str())));
     }
 
     #[test]

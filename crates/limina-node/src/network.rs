@@ -908,6 +908,25 @@ mod tests {
     }
 
     #[test]
+    fn rename_rolls_back_memory_when_persistence_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("networks.toml");
+        let local = PeerId([1; 16]);
+        let store = NetworkStore::load(&path).expect("load");
+        let mut state = NetworkState::load(store, local).expect("state");
+        let id = state.create_active("home").expect("network");
+        std::fs::remove_file(&path).expect("remove persisted store");
+        std::fs::create_dir(&path).expect("block store path with directory");
+        let err = state.rename(&id, "Office").expect_err("save failure");
+        assert!(!err.to_string().is_empty());
+        assert_eq!(
+            state.store().get(&id).map(|record| record.name.as_str()),
+            Some("home")
+        );
+        assert_eq!(state.active(), Some(id.as_str()));
+    }
+
+    #[test]
     fn rename_rejects_invalid_unknown_and_closed_networks() {
         let dir = tempfile::tempdir().expect("tempdir");
         let local = PeerId([1; 16]);

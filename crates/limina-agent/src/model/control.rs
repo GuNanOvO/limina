@@ -273,6 +273,14 @@ pub(super) async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                 model.control_backend = Some(backend);
                 if let Some(status) = reply.status {
                     let was_offline = model.status.role.is_empty();
+                    if model
+                        .network_name_target
+                        .as_deref()
+                        .is_some_and(|target| status.active_network.as_deref() != Some(target))
+                    {
+                        model.network_name_draft = None;
+                        model.network_name_target = None;
+                    }
                     if model.view != View::Settings || was_offline {
                         model.receiver = ReceiverSettings::from_status(&status);
                     }
@@ -503,15 +511,31 @@ pub(super) async fn rename_network(socket: &Path, model: &Arc<Mutex<Model>>, nam
             return;
         }
     };
-    let id = if let Ok(model) = model.lock() {
-        model.status.active_network.clone()
+    let (active_id, target_id) = if let Ok(model) = model.lock() {
+        (
+            model.status.active_network.clone(),
+            model.network_name_target.clone(),
+        )
     } else {
-        None
+        (None, None)
     };
-    let Some(id) = id else {
+    let Some(active_id) = active_id else {
+        if let Ok(mut model) = model.lock() {
+            model.network_name_draft = None;
+            model.network_name_target = None;
+        }
         set_error(model, t(Key::ErrorCodeNoActiveNetwork).to_owned());
         return;
     };
+    let id = target_id.unwrap_or_else(|| active_id.clone());
+    if id != active_id {
+        if let Ok(mut model) = model.lock() {
+            model.network_name_draft = None;
+            model.network_name_target = None;
+        }
+        set_error(model, t(Key::ErrorNetworkChanged).to_owned());
+        return;
+    }
     if let Ok(mut model) = model.lock() {
         model.busy = true;
         model.error = None;
@@ -536,7 +560,14 @@ pub(super) async fn rename_network(socket: &Path, model: &Arc<Mutex<Model>>, nam
                 {
                     network.name = name.clone();
                 }
-                model.network_name_draft = None;
+                if model
+                    .network_name_target
+                    .as_deref()
+                    .is_none_or(|target| target == id)
+                {
+                    model.network_name_draft = None;
+                    model.network_name_target = None;
+                }
                 model.notice = Some(i18n::format(
                     Key::NoticeNetworkRenamed,
                     &[("network", &name)],
