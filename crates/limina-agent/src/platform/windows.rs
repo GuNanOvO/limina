@@ -16,24 +16,32 @@ pub(crate) mod control {
     pub(crate) async fn connect(socket: &Path) -> io::Result<(ControlClient, ControlBackend)> {
         match limina_ipc::connect(socket).await {
             Ok(client) => Ok((client, ControlBackend::Service)),
-            Err(service_error) => match connect_portable().await {
+            Err(service_error) => match connect_portable(socket).await {
                 Ok(client) => Ok((client, ControlBackend::Portable)),
                 Err(portable_error) => Err(io::Error::new(
                     service_error.kind(),
                     format!(
                         "service pipe {}: {service_error}; portable pipe {}: {portable_error}",
                         socket.display(),
-                        limina_ipc::WINDOWS_USER_PIPE_PATH
+                        portable_pipe_path(socket).display()
                     ),
                 )),
             },
         }
     }
 
-    async fn connect_portable() -> io::Result<ControlClient> {
+    fn portable_pipe_path(socket: &Path) -> PathBuf {
+        if socket == Path::new(limina_ipc::WINDOWS_PIPE_PATH) {
+            PathBuf::from(limina_ipc::WINDOWS_USER_PIPE_PATH)
+        } else {
+            socket.to_path_buf()
+        }
+    }
+
+    async fn connect_portable(socket: &Path) -> io::Result<ControlClient> {
         let node = node_exe_beside(&std::env::current_exe()?)?;
         limina_ipc::connect_user(
-            Path::new(limina_ipc::WINDOWS_USER_PIPE_PATH),
+            &portable_pipe_path(socket),
             &node,
             limina_ipc::current_session_id(),
         )
@@ -52,8 +60,18 @@ pub(crate) mod control {
 
     #[cfg(test)]
     mod tests {
-        use super::node_exe_beside;
-        use std::path::Path;
+        use super::{node_exe_beside, portable_pipe_path};
+        use std::path::{Path, PathBuf};
+
+        #[test]
+        fn explicit_portable_socket_is_not_replaced_by_default() {
+            let custom = Path::new(r"\\.\pipe\limina-control-custom");
+            assert_eq!(portable_pipe_path(custom), custom);
+            assert_eq!(
+                portable_pipe_path(Path::new(limina_ipc::WINDOWS_PIPE_PATH)),
+                PathBuf::from(limina_ipc::WINDOWS_USER_PIPE_PATH)
+            );
+        }
 
         #[test]
         fn node_executable_is_resolved_beside_the_agent() {
