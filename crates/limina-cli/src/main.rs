@@ -23,17 +23,21 @@ async fn main() -> ExitCode {
     match cli.command {
         CommandLine::Setup => setup::run_setup(),
         CommandLine::Discover {
+            timeout_secs,
             timeout,
             interface,
             exclude_interface,
             target,
             json,
-        } => match discover::discover_peers(timeout, interface, exclude_interface, target, json)
-            .await
-        {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => fail_for(json, err),
-        },
+        } => {
+            let timeout = discover::effective_timeout(timeout_secs, timeout);
+            match discover::discover_peers(timeout, interface, exclude_interface, target, json)
+                .await
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => fail_for(json, err),
+            }
+        }
         CommandLine::Diag { json } => {
             let socket = resolve_socket(cli.control_socket).ok();
             diag::diag_command(socket.as_deref(), json)
@@ -106,6 +110,7 @@ fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCod
         CommandLine::Conflict { action } => settings::conflict_command(&socket, action),
         CommandLine::Emergency { action } => settings::emergency_command(&socket, action),
         CommandLine::Watchdog { action } => settings::watchdog_command(&socket, action),
+        CommandLine::Tuning { action } => settings::tuning_command(&socket, action),
         CommandLine::Reconnect { json } => send_reply(&socket, &Command::Reconnect, json),
         CommandLine::Operate { peer, release } => {
             support::operate_command(&socket, peer.as_deref(), release)

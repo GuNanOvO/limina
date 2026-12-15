@@ -3,10 +3,50 @@ use std::process::ExitCode;
 
 use limina_ipc::{Command, SettingsPatch};
 
-use crate::cli::{BlockCommand, ConflictCommand, EmergencyCommand, NameCommand, WatchdogCommand};
+use crate::cli::{
+    BlockCommand, ConflictCommand, EmergencyCommand, NameCommand, TuningCommand, WatchdogCommand,
+};
 use crate::support::{
     emergency_shortcut_label, fail_for, fetch_status_detailed, json_or_fail, send_reply,
 };
+
+fn parse_blocked_shortcut(input: &str) -> Result<limina_input::shortcuts::Shortcut, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("shortcut must not be empty".to_owned());
+    }
+    limina_input::shortcuts::parse_shortcut(trimmed).map_err(|err| err.to_string())
+}
+
+fn add_blocked_shortcut(shortcuts: &mut Vec<String>, input: &str) -> Result<(), String> {
+    let parsed = parse_blocked_shortcut(input)?;
+    let normalized = parsed.chord();
+    let duplicate = shortcuts.iter().any(|existing| {
+        existing == &normalized
+            || limina_input::shortcuts::parse_shortcut(existing)
+                .is_ok_and(|existing| existing.same_chord(&parsed))
+    });
+    if !duplicate {
+        shortcuts.push(normalized);
+    }
+    Ok(())
+}
+
+fn remove_blocked_shortcut(shortcuts: &mut Vec<String>, input: &str) -> Result<bool, String> {
+    let parsed = parse_blocked_shortcut(input)?;
+    let normalized = parsed.chord();
+    let before = shortcuts.len();
+    shortcuts.retain(|existing| {
+        if existing == &normalized {
+            return false;
+        }
+        match limina_input::shortcuts::parse_shortcut(existing) {
+            Ok(existing) => !existing.same_chord(&parsed),
+            Err(_) => true,
+        }
+    });
+    Ok(shortcuts.len() != before)
+}
 
 pub(crate) fn block_command(socket: &Path, action: BlockCommand) -> ExitCode {
     let json = match &action {
@@ -36,19 +76,24 @@ pub(crate) fn block_command(socket: &Path, action: BlockCommand) -> ExitCode {
             ExitCode::SUCCESS
         }
         BlockCommand::Add { shortcut, .. } => {
-            let shortcut = shortcut.trim();
-            if shortcut.is_empty() {
-                return fail_for(json, "shortcut must not be empty");
-            }
-            if !shortcuts.iter().any(|existing| existing == shortcut) {
-                shortcuts.push(shortcut.to_owned());
+            if let Err(err) = add_blocked_shortcut(shortcuts, &shortcut) {
+                return fail_for(json, err);
             }
             send_settings(socket, shortcuts.clone(), json)
         }
         BlockCommand::Remove { shortcut, .. } => {
-            let shortcut = shortcut.trim();
-            shortcuts.retain(|existing| existing != shortcut);
-            send_settings(socket, shortcuts.clone(), json)
+            let normalized = match parse_blocked_shortcut(&shortcut) {
+                Ok(parsed) => parsed.chord(),
+                Err(err) => return fail_for(json, err),
+            };
+            match remove_blocked_shortcut(shortcuts, &shortcut) {
+                Ok(true) => send_settings(socket, shortcuts.clone(), json),
+                Ok(false) => fail_for(
+                    json,
+                    format!("shortcut `{normalized}` is not currently blocked"),
+                ),
+                Err(err) => fail_for(json, err),
+            }
         }
     }
 }
@@ -235,6 +280,89 @@ pub(crate) fn emergency_command(socket: &Path, action: EmergencyCommand) -> Exit
     }
 }
 
+fn tuning_json(status: &limina_ipc::Status) -> serde_json::Value {
+    serde_json::json!({
+        "corner_deadzone_px": status.corner_deadzone_px,
+        "edge_dwell_ms": status.edge_dwell_ms,
+        "pointer_scale": f64::from(status.pointer_scale_milli) / 1000.0,
+    })
+}
+
+fn tuning_lines(status: &limina_ipc::Status) -> Vec<String> {
+    vec![
+        format!("corner_deadzone_px: {}", status.corner_deadzone_px),
+        format!("edge_dwell_ms:     {}", status.edge_dwell_ms),
+        format!(
+            "pointer_scale:     {:.3}",
+            f64::from(status.pointer_scale_milli) / 1000.0
+        ),
+    ]
+}
+
+fn tuning_patch(
+    corner_deadzone_px: Option<u16>,
+    edge_dwell_ms: Option<u64>,
+    pointer_scale: Option<f64>,
+) -> Result<SettingsPatch, String> {
+    if corner_deadzone_px.is_none() && edge_dwell_ms.is_none() && pointer_scale.is_none() {
+        return Err(
+            "tuning set requires --corner-deadzone-px, --edge-dwell-ms, or --pointer-scale"
+                .to_owned(),
+        );
+    }
+    if corner_deadzone_px.is_some_and(|value| value > 512) {
+        return Err("--corner-deadzone-px must be between 0 and 512".to_owned());
+    }
+    if edge_dwell_ms.is_some_and(|value| value > 5000) {
+        return Err("--edge-dwell-ms must be between 0 and 5000".to_owned());
+    }
+    let pointer_scale_milli = match pointer_scale {
+        Some(scale) => {
+            if !scale.is_finite() || !(0.1..=4.0).contains(&scale) {
+                return Err("--pointer-scale must be between 0.1 and 4.0".to_owned());
+            }
+            Some((scale * 1000.0).round() as u16)
+        }
+        None => None,
+    };
+    Ok(SettingsPatch {
+        corner_deadzone_px,
+        edge_dwell_ms,
+        pointer_scale_milli,
+        ..SettingsPatch::default()
+    })
+}
+
+pub(crate) fn tuning_command(socket: &Path, action: TuningCommand) -> ExitCode {
+    match action {
+        TuningCommand::Get { json } => match fetch_status_detailed(socket) {
+            Ok(status) => {
+                if json {
+                    json_or_fail(&tuning_json(&status))
+                } else {
+                    for line in tuning_lines(&status) {
+                        println!("{line}");
+                    }
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(err) => err.exit(json),
+        },
+        TuningCommand::Set {
+            corner_deadzone_px,
+            edge_dwell_ms,
+            pointer_scale,
+            json,
+        } => {
+            let patch = match tuning_patch(corner_deadzone_px, edge_dwell_ms, pointer_scale) {
+                Ok(patch) => patch,
+                Err(err) => return fail_for(json, err),
+            };
+            send_reply(socket, &Command::UpdateSettings { patch }, json)
+        }
+    }
+}
+
 fn watchdog_behavior(status: &limina_ipc::Status) -> &'static str {
     if status.watchdog_enabled {
         "active"
@@ -342,5 +470,69 @@ mod tests {
                 .join("\n")
                 .contains("behavior:   active")
         );
+    }
+
+    #[test]
+    fn tuning_get_and_patch_convert_milli_and_validate_ranges() {
+        let status = limina_ipc::Status {
+            corner_deadzone_px: 24,
+            edge_dwell_ms: 250,
+            pointer_scale_milli: 1250,
+            ..limina_ipc::Status::default()
+        };
+        let value = tuning_json(&status);
+        assert_eq!(value["corner_deadzone_px"], 24);
+        assert_eq!(value["edge_dwell_ms"], 250);
+        assert_eq!(value["pointer_scale"], 1.25);
+        let lines = tuning_lines(&status).join("\n");
+        assert!(lines.contains("corner_deadzone_px: 24"));
+        assert!(lines.contains("edge_dwell_ms:     250"));
+        assert!(lines.contains("pointer_scale:     1.250"));
+
+        let patch = tuning_patch(Some(0), Some(0), Some(0.1)).expect("minimum tuning");
+        assert_eq!(patch.corner_deadzone_px, Some(0));
+        assert_eq!(patch.edge_dwell_ms, Some(0));
+        assert_eq!(patch.pointer_scale_milli, Some(100));
+        let patch = tuning_patch(None, None, Some(4.0)).expect("maximum scale");
+        assert_eq!(patch.pointer_scale_milli, Some(4000));
+        let patch = tuning_patch(None, None, Some(1.25)).expect("fractional scale");
+        assert_eq!(patch.pointer_scale_milli, Some(1250));
+        assert_eq!(
+            tuning_patch(None, None, None).expect_err("no fields"),
+            "tuning set requires --corner-deadzone-px, --edge-dwell-ms, or --pointer-scale"
+        );
+        assert!(tuning_patch(Some(513), None, None).is_err());
+        assert!(tuning_patch(None, Some(5001), None).is_err());
+        assert!(tuning_patch(None, None, Some(0.05)).is_err());
+        assert!(tuning_patch(None, None, Some(f64::NAN)).is_err());
+    }
+
+    #[test]
+    fn block_shortcuts_are_parsed_normalized_and_deduplicated() {
+        let mut shortcuts = vec!["Super+L".to_owned()];
+        add_blocked_shortcut(&mut shortcuts, "  super+l  ").expect("valid duplicate");
+        assert_eq!(shortcuts, vec!["Super+L".to_owned()]);
+
+        add_blocked_shortcut(&mut shortcuts, "Alt+ctrl+Delete").expect("valid normalized chord");
+        assert_eq!(shortcuts.len(), 2);
+        assert_ne!(shortcuts[1], "Alt+ctrl+Delete");
+        assert!(
+            limina_input::shortcuts::parse_shortcut(&shortcuts[1])
+                .expect("normalized chord parses")
+                .same_chord(
+                    &limina_input::shortcuts::parse_shortcut("Alt+ctrl+Delete")
+                        .expect("input parses")
+                )
+        );
+        add_blocked_shortcut(&mut shortcuts, "Delete+Ctrl+Alt").expect("equivalent chord");
+        assert_eq!(shortcuts.len(), 2);
+
+        assert!(remove_blocked_shortcut(&mut shortcuts, "Delete+Alt+Ctrl").expect("removal"));
+        assert_eq!(shortcuts, vec!["Super+L".to_owned()]);
+        assert!(remove_blocked_shortcut(&mut shortcuts, "super+l").expect("normalized removal"));
+        assert!(shortcuts.is_empty());
+        assert!(!remove_blocked_shortcut(&mut shortcuts, "Super+L").expect("missing removal"));
+        assert!(add_blocked_shortcut(&mut shortcuts, "NotAKey").is_err());
+        assert!(remove_blocked_shortcut(&mut shortcuts, "  ").is_err());
     }
 }

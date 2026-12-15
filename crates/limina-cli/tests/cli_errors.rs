@@ -154,6 +154,7 @@ fn base_status() -> Status {
         }],
         pairing_active: false,
         pairing_result: Some("Device added".to_owned()),
+        blocked_shortcuts: vec!["Super+L".to_owned()],
         ..Status::default()
     }
 }
@@ -427,6 +428,8 @@ fn every_json_command_emits_one_json_document_on_stdout() {
         ],
         &["watchdog", "get", "--json"],
         &["watchdog", "set", "--enabled", "true", "--json"],
+        &["tuning", "get", "--json"],
+        &["tuning", "set", "--corner-deadzone-px", "24", "--json"],
         &["focus", "status", "--json"],
         &["lease", "status", "--json"],
         &["pair", "status", "--json"],

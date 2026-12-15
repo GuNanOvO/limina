@@ -33,12 +33,13 @@ LOCAL SETTINGS
   limina conflict get|set       Show or change input conflict policy
   limina emergency get|set      Show or change the emergency shortcut
   limina watchdog get|set       Show or change automatic focus recovery
+  limina tuning get|set         Show or change motion tuning
   limina block add|remove|list  Manage shortcuts from other devices
   limina lock | unlock          Allow or block edge handoff
 
 DIAGNOSTICS & ADMIN
   limina diag [--json]          Print a redacted diagnostics report
-  limina discover [--timeout SECONDS]
+  limina discover [--timeout-secs SECONDS]
                                 Find Limina devices on the local network
   limina topology <COMMAND>     Show or edit the active network layout
   limina network <COMMAND>      Create, activate, pause, or remove networks
@@ -135,6 +136,11 @@ pub(crate) enum CommandLine {
     Watchdog {
         #[command(subcommand)]
         action: WatchdogCommand,
+    },
+    /// Show or set motion tuning.
+    Tuning {
+        #[command(subcommand)]
+        action: TuningCommand,
     },
     /// Reconnect to the network.
     Reconnect {
@@ -251,8 +257,11 @@ pub(crate) enum CommandLine {
     /// Find Limina devices on the local network.
     Discover {
         /// Discovery timeout in seconds.
-        #[arg(long, default_value_t = 2)]
-        timeout: u64,
+        #[arg(long = "timeout-secs")]
+        timeout_secs: Option<u64>,
+        /// Deprecated alias for `--timeout-secs`.
+        #[arg(long = "timeout", hide = true)]
+        timeout: Option<u64>,
         /// Include an interface pattern in addition to the defaults (repeatable).
         #[arg(long = "interface", value_name = "PATTERN")]
         interface: Vec<String>,
@@ -425,6 +434,41 @@ pub(crate) enum WatchdogCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum TuningCommand {
+    /// Print motion tuning values.
+    Get {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update motion tuning; omitted fields are unchanged.
+    Set {
+        /// Corner deadzone in pixels (0–512).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(0..=512))]
+        corner_deadzone_px: Option<u16>,
+        /// Edge dwell time in milliseconds (0–5000).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(0..=5000))]
+        edge_dwell_ms: Option<u64>,
+        /// Pointer sensitivity multiplier (0.1–4.0).
+        #[arg(long, value_parser = parse_pointer_scale)]
+        pointer_scale: Option<f64>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn parse_pointer_scale(value: &str) -> Result<f64, String> {
+    let scale: f64 = value
+        .parse()
+        .map_err(|_| "pointer scale must be a number".to_owned())?;
+    if !scale.is_finite() || !(0.1..=4.0).contains(&scale) {
+        return Err("pointer scale must be between 0.1 and 4.0".to_owned());
+    }
+    Ok(scale)
 }
 
 #[derive(Debug, Subcommand)]
@@ -679,6 +723,9 @@ impl CommandLine {
             Self::Watchdog { action } => match action {
                 WatchdogCommand::Get { json } | WatchdogCommand::Set { json, .. } => *json,
             },
+            Self::Tuning { action } => match action {
+                TuningCommand::Get { json } | TuningCommand::Set { json, .. } => *json,
+            },
             Self::Block { action } => match action {
                 BlockCommand::List { json }
                 | BlockCommand::Add { json, .. }
@@ -855,6 +902,68 @@ mod tests {
                 action: BlockCommand::List { json: false }
             }
         ));
+    }
+
+    #[test]
+    fn parses_tuning_get_set_and_rejects_out_of_range_values() {
+        assert!(matches!(
+            parse_cli(&["limina", "tuning", "get", "--json"]),
+            CommandLine::Tuning {
+                action: TuningCommand::Get { json: true }
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&[
+                "limina",
+                "tuning",
+                "set",
+                "--corner-deadzone-px",
+                "24",
+                "--edge-dwell-ms",
+                "250",
+                "--pointer-scale",
+                "1.25",
+                "--json"
+            ]),
+            CommandLine::Tuning {
+                action: TuningCommand::Set {
+                    corner_deadzone_px: Some(24),
+                    edge_dwell_ms: Some(250),
+                    pointer_scale: Some(scale),
+                    json: true,
+                }
+            } if (scale - 1.25).abs() < f64::EPSILON
+        ));
+        assert!(matches!(
+            parse_cli(&[
+                "limina",
+                "tuning",
+                "set",
+                "--corner-deadzone-px",
+                "0",
+                "--edge-dwell-ms",
+                "0",
+                "--pointer-scale",
+                "0.1"
+            ]),
+            CommandLine::Tuning {
+                action: TuningCommand::Set {
+                    corner_deadzone_px: Some(0),
+                    edge_dwell_ms: Some(0),
+                    pointer_scale: Some(_),
+                    ..
+                }
+            }
+        ));
+        for args in [
+            vec!["limina", "tuning", "set", "--corner-deadzone-px", "513"],
+            vec!["limina", "tuning", "set", "--edge-dwell-ms", "5001"],
+            vec!["limina", "tuning", "set", "--pointer-scale", "0.05"],
+            vec!["limina", "tuning", "set", "--pointer-scale", "4.1"],
+            vec!["limina", "tuning", "set", "--pointer-scale", "NaN"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
     }
 
     #[test]

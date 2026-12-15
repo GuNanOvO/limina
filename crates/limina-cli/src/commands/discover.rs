@@ -2,6 +2,12 @@ use std::net::SocketAddr;
 
 use crate::support::{hex, short_id};
 
+/// Resolve the documented `--timeout-secs` flag over the hidden legacy
+/// `--timeout` alias; both default to two seconds.
+pub(crate) fn effective_timeout(timeout_secs: Option<u64>, timeout: Option<u64>) -> u64 {
+    timeout_secs.or(timeout).unwrap_or(2)
+}
+
 pub(crate) async fn discover_peers(
     timeout: u64,
     interface: Vec<String>,
@@ -58,7 +64,7 @@ fn discover_lines(peers: &[limina_discovery::Discovered]) -> Vec<String> {
     if peers.is_empty() {
         return vec![
             "no Limina peers found".to_owned(),
-            "next: make sure Limina is running on the other device and both devices are on the same LAN, or try `limina discover --timeout 5` (use `--target IP:PORT` for an overlay or tunnel)".to_owned(),
+            "next: make sure Limina is running on the other device and both devices are on the same LAN, or try `limina discover --timeout-secs 5` (use `--target IP:PORT` for an overlay or tunnel)".to_owned(),
         ];
     }
     peers.iter().map(discover_line).collect()
@@ -103,7 +109,7 @@ mod tests {
         let command = parse_cli(&[
             "limina",
             "discover",
-            "--timeout",
+            "--timeout-secs",
             "3",
             "--interface",
             "tailscale*",
@@ -117,7 +123,8 @@ mod tests {
         assert!(matches!(
             command,
             CommandLine::Discover {
-                timeout: 3,
+                timeout_secs: Some(3),
+                timeout: None,
                 interface,
                 exclude_interface,
                 target,
@@ -125,6 +132,39 @@ mod tests {
             } if interface == vec!["tailscale*".to_owned(), "eth0".to_owned()]
                 && exclude_interface == vec!["eth1".to_owned()]
                 && target == Some(SocketAddr::from(([192, 0, 2, 10], 7384)))
+        ));
+    }
+
+    #[test]
+    fn discover_timeout_secs_and_hidden_timeout_alias_precedence() {
+        let legacy = parse_cli(&["limina", "discover", "--timeout", "7"]);
+        assert!(matches!(
+            legacy,
+            CommandLine::Discover {
+                timeout_secs: None,
+                timeout: Some(7),
+                ..
+            }
+        ));
+        assert_eq!(effective_timeout(None, Some(7)), 7);
+        assert_eq!(effective_timeout(Some(4), None), 4);
+        assert_eq!(effective_timeout(Some(4), Some(7)), 4);
+        assert_eq!(effective_timeout(None, None), 2);
+        let both = parse_cli(&[
+            "limina",
+            "discover",
+            "--timeout",
+            "7",
+            "--timeout-secs",
+            "4",
+        ]);
+        assert!(matches!(
+            both,
+            CommandLine::Discover {
+                timeout_secs: Some(4),
+                timeout: Some(7),
+                ..
+            }
         ));
     }
 
