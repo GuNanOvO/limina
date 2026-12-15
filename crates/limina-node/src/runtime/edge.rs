@@ -4,6 +4,99 @@
 use super::*;
 
 impl Runtime {
+    fn active_inbound_lease_for_edge(&self, now: u64) -> Option<InboundLease> {
+        let active_leases: Vec<_> = self
+            .leases
+            .inbounds()
+            .iter()
+            .copied()
+            .filter(|lease| !lease.is_expired(now))
+            .collect();
+        if active_leases.is_empty() {
+            return None;
+        }
+        Some(
+            self.last_remote_pointer_source
+                .and_then(|source| {
+                    active_leases
+                        .iter()
+                        .copied()
+                        .find(|lease| lease.source == source)
+                })
+                .or_else(|| {
+                    self.entry_edge_source.and_then(|source| {
+                        active_leases
+                            .iter()
+                            .copied()
+                            .find(|lease| lease.source == source)
+                    })
+                })
+                .unwrap_or(active_leases[0]),
+        )
+    }
+
+    /// A Windows corner can report more than one outer edge at once. Choose
+    /// the first candidate that is not in the corner deadzone and is eligible
+    /// for the current entry-edge/session context; an unusable first candidate
+    /// must not shadow a connected second candidate.
+    pub(super) async fn on_helper_edge(&mut self, candidates: Vec<HelperEdgeCandidate>) {
+        let mut saw_deadzone = false;
+        let now = Self::now_ms();
+        for candidate in candidates {
+            if self.corner_deadzone_hit(candidate.output, candidate.side, candidate.along) {
+                saw_deadzone = true;
+                continue;
+            }
+            let resolved = self
+                .layout
+                .lock()
+                .expect("layout mutex")
+                .resolve(candidate.output, candidate.side);
+            let Some((target, _)) = resolved else {
+                continue;
+            };
+            if target == self.local || !self.connected.contains(&target) {
+                continue;
+            }
+            if let Some(lease) = self.active_inbound_lease_for_edge(now) {
+                let (entry_edge, entry_armed) = self.entry_edge_for(lease.source);
+                if target_edge_decision(
+                    entry_edge,
+                    entry_armed,
+                    candidate.side,
+                    lease.source,
+                    target,
+                ) == EdgeDecision::Suppressed
+                {
+                    continue;
+                }
+            }
+            let (reply, _drop) = oneshot::channel();
+            self.on_edge_command_inner(
+                candidate.output,
+                candidate.side,
+                candidate.along,
+                reply,
+                true,
+            )
+            .await;
+            return;
+        }
+        if saw_deadzone {
+            // Match the single-edge deadzone path: reset the Windows helper
+            // latch so the same physical crossing can report after sliding out.
+            send_helper(
+                &self.helper,
+                HelperCommand::ApplyNow(InputBatch {
+                    epoch: 0,
+                    seq: 0,
+                    events: Vec::new(),
+                }),
+            )
+            .await;
+        }
+    }
+
     pub(super) async fn on_edge_command_inner(
         &mut self,
         output: u16,
@@ -101,31 +194,7 @@ impl Runtime {
             }
             self.sync_focus_projection();
         }
-        let active_leases: Vec<_> = self
-            .leases
-            .inbounds()
-            .iter()
-            .copied()
-            .filter(|lease| !lease.is_expired(now))
-            .collect();
-        if !active_leases.is_empty() {
-            let lease = self
-                .last_remote_pointer_source
-                .and_then(|source| {
-                    active_leases
-                        .iter()
-                        .copied()
-                        .find(|lease| lease.source == source)
-                })
-                .or_else(|| {
-                    self.entry_edge_source.and_then(|source| {
-                        active_leases
-                            .iter()
-                            .copied()
-                            .find(|lease| lease.source == source)
-                    })
-                })
-                .unwrap_or(active_leases[0]);
+        if let Some(lease) = self.active_inbound_lease_for_edge(now) {
             let (entry_edge, entry_armed) = self.entry_edge_for(lease.source);
             match target_edge_decision(entry_edge, entry_armed, side, lease.source, target) {
                 EdgeDecision::Suppressed => {

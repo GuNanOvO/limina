@@ -12,10 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use limina_helper::WireMessage;
 use limina_helper::dispatch::{HelperBackend, Reply};
 use limina_helper::session::authorized_client;
-use limina_input::windows::display::{self, DisplayMonitor};
+use limina_helper::{EdgeCandidate, WireMessage};
+use limina_input::windows::display::{self, DisplayEdge, DisplayMonitor};
 use limina_input::windows::security;
 use limina_input::windows::{Capture, Injector, WindowsMonitorEvent};
 use limina_input::{EV_ABS, EV_REL};
@@ -80,10 +80,20 @@ enum EdgeTransition {
     Cancel,
 }
 
+type EdgeKey = Vec<(u16, &'static str)>;
+
+fn edge_key(edges: &[DisplayEdge]) -> Option<EdgeKey> {
+    if edges.is_empty() {
+        None
+    } else {
+        Some(edges.iter().map(|edge| (edge.output, edge.side)).collect())
+    }
+}
+
 #[derive(Debug, Default)]
 struct EdgeLatch {
-    last_edge: Option<(u16, &'static str)>,
-    restored_edge: Option<(u16, &'static str)>,
+    last_edge: Option<EdgeKey>,
+    restored_edge: Option<EdgeKey>,
 }
 
 impl EdgeLatch {
@@ -96,14 +106,14 @@ impl EdgeLatch {
     /// which is normally the outer edge that triggered the crossing. Ignore
     /// that edge until the cursor departs, and suppress the departure cancel:
     /// the restored pixel is state from before the capture, not a new crossing.
-    fn suppress_restored(&mut self, current: Option<(u16, &'static str)>) {
-        self.last_edge = current;
+    fn suppress_restored(&mut self, current: Option<EdgeKey>) {
+        self.last_edge = current.clone();
         self.restored_edge = current;
     }
 
-    fn update(&mut self, current: Option<(u16, &'static str)>) -> EdgeTransition {
-        if let Some(restored) = self.restored_edge {
-            if current == Some(restored) {
+    fn update(&mut self, current: Option<EdgeKey>) -> EdgeTransition {
+        if let Some(restored) = self.restored_edge.as_ref() {
+            if current.as_ref() == Some(restored) {
                 return EdgeTransition::None;
             }
             self.restored_edge = None;
@@ -119,7 +129,7 @@ impl EdgeLatch {
         self.last_edge = current;
         if left_edge {
             EdgeTransition::Cancel
-        } else if current.is_some() {
+        } else if self.last_edge.is_some() {
             EdgeTransition::Enter
         } else {
             EdgeTransition::None
@@ -482,9 +492,10 @@ impl WindowsState {
     }
 
     fn note_restored_cursor(&mut self) {
-        let current = display::cursor_position()
-            .and_then(|(x, y)| display::edge_at(&self.monitors, x, y, 1))
-            .map(|edge| (edge.output, edge.side));
+        let current = display::cursor_position().and_then(|(x, y)| {
+            let edges = display::edges_at(&self.monitors, x, y, 1);
+            edge_key(&edges)
+        });
         self.edge_latch.suppress_restored(current);
     }
 
@@ -551,8 +562,8 @@ impl WindowsState {
         let Some((x, y)) = display::cursor_position() else {
             return Ok(());
         };
-        let edge = display::edge_at(&self.monitors, x, y, 1);
-        let key = edge.as_ref().map(|edge| (edge.output, edge.side));
+        let edges = display::edges_at(&self.monitors, x, y, 1);
+        let key = edge_key(&edges);
         match self.edge_latch.update(key) {
             EdgeTransition::None => return Ok(()),
             EdgeTransition::Cancel => {
@@ -561,7 +572,7 @@ impl WindowsState {
             }
             EdgeTransition::Enter => {}
         }
-        let Some(edge) = edge else {
+        let Some(edge) = edges.first() else {
             return Ok(());
         };
         let extent = match edge.side {
@@ -577,6 +588,17 @@ impl WindowsState {
         } else {
             0
         };
+        let candidates = edges
+            .iter()
+            .map(|candidate| EdgeCandidate {
+                output: candidate.output,
+                side: candidate.side.to_owned(),
+                x: candidate.x,
+                y: candidate.y,
+                width: candidate.width,
+                height: candidate.height,
+            })
+            .collect();
         self.write
             .send(WireMessage::Edge {
                 output: edge.output,
@@ -585,6 +607,7 @@ impl WindowsState {
                 y: edge.y,
                 width: edge.width,
                 height: edge.height,
+                candidates,
             })
             .await?;
         tracing::debug!(
@@ -1095,16 +1118,16 @@ mod tests {
 
     #[test]
     fn edge_latch_suppresses_restored_edge_until_departure() {
-        let edge = Some((0, "right"));
+        let edge = Some(vec![(0, "right")]);
         let mut latch = EdgeLatch::default();
-        assert_eq!(latch.update(edge), EdgeTransition::Enter);
-        assert_eq!(latch.update(edge), EdgeTransition::None);
+        assert_eq!(latch.update(edge.clone()), EdgeTransition::Enter);
+        assert_eq!(latch.update(edge.clone()), EdgeTransition::None);
         latch.reset();
-        assert_eq!(latch.update(edge), EdgeTransition::Enter);
+        assert_eq!(latch.update(edge.clone()), EdgeTransition::Enter);
 
-        latch.suppress_restored(edge);
+        latch.suppress_restored(edge.clone());
         assert_eq!(
-            latch.update(edge),
+            latch.update(edge.clone()),
             EdgeTransition::None,
             "a restored cursor on the edge must not report a new crossing"
         );
@@ -1114,19 +1137,35 @@ mod tests {
             "leaving the restored edge must not emit a stale cancel"
         );
         assert_eq!(
-            latch.update(edge),
+            latch.update(edge.clone()),
             EdgeTransition::Enter,
             "a genuinely new crossing after departure still reports"
         );
 
         latch.suppress_restored(None);
-        assert_eq!(latch.update(edge), EdgeTransition::Enter);
+        assert_eq!(latch.update(edge.clone()), EdgeTransition::Enter);
         latch.reset();
         assert_eq!(
             latch.update(None),
             EdgeTransition::None,
             "warp/reset to an interior point is silent"
         );
+    }
+
+    #[test]
+    fn edge_latch_tracks_candidate_sets_at_corners() {
+        let corner = Some(vec![(0, "left"), (0, "top")]);
+        let connected = Some(vec![(0, "right")]);
+        let mut latch = EdgeLatch::default();
+        assert_eq!(latch.update(corner.clone()), EdgeTransition::Enter);
+        assert_eq!(latch.update(corner.clone()), EdgeTransition::None);
+        assert_eq!(
+            latch.update(connected.clone()),
+            EdgeTransition::Enter,
+            "sliding from a corner candidate set to a connected side reports once"
+        );
+        assert_eq!(latch.update(connected), EdgeTransition::None);
+        assert_eq!(latch.update(None), EdgeTransition::Cancel);
     }
 
     #[test]

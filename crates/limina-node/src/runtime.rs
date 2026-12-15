@@ -35,7 +35,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use crate::cli::Args;
 use crate::consts::SESSION_PORT;
 use crate::control::{ControlMode, serve_control};
-use crate::events::Event;
+use crate::events::{Event, HelperEdgeCandidate};
 use crate::helper_bridge::{
     HelperCommand, HelperHandle, helper_loop, inbound_input_allowed, output_rect, send_helper,
     set_local_capture, workspace_geometry,
@@ -1329,14 +1329,8 @@ impl Runtime {
                 self.on_edge_command_inner(output, side, along, reply, true)
                     .await
             }
-            Event::HelperEdge {
-                output,
-                side,
-                along,
-            } => {
-                let (reply, _drop) = oneshot::channel();
-                self.on_edge_command_inner(output, side, along, reply, true)
-                    .await;
+            Event::HelperEdge { candidates } => {
+                self.on_helper_edge(candidates).await;
             }
             Event::HelperConnected => {
                 // A new helper restarts block generations at 1; never treat
@@ -3305,6 +3299,303 @@ mod runtime_event_tests {
             .await;
         let reply = reply_rx.await.expect("deadzone reply");
         assert_eq!(reply.code, Some(ReplyCode::EdgeDeadzone));
+        assert!(matches!(
+            critical.try_recv(),
+            Ok(HelperCommand::ApplyNow(batch)) if batch.events.is_empty()
+        ));
+    }
+
+    #[tokio::test]
+    async fn helper_corner_candidate_falls_through_to_connected_side() {
+        let target = PeerId([0xe1; 16]);
+        let FakeHelper {
+            handle,
+            apply: _apply,
+            critical: _critical,
+            warp: _warp,
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        manual_ready(runtime, target);
+        runtime.settings.edge_dwell_ms = 0;
+        runtime
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 1000,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+                vec![limina_proto::LayoutEdge {
+                    from_output: 0,
+                    side: Side::Right,
+                    to_peer: target,
+                    to_output: 0,
+                }],
+            )
+            .expect("layout");
+        runtime
+            .on_control_event(Event::HelperEdge {
+                candidates: vec![
+                    crate::events::HelperEdgeCandidate {
+                        output: 0,
+                        side: Side::Left,
+                        along: 500,
+                    },
+                    crate::events::HelperEdgeCandidate {
+                        output: 0,
+                        side: Side::Right,
+                        along: 500,
+                    },
+                ],
+            })
+            .await;
+        let pending = runtime
+            .pending_lease
+            .as_ref()
+            .expect("connected candidate claims");
+        assert_eq!(pending.target, target);
+        assert_eq!(pending.side, Some(Side::Right));
+    }
+
+    #[tokio::test]
+    async fn helper_no_connected_candidate_produces_no_claim() {
+        let target = PeerId([0xe2; 16]);
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.settings.edge_dwell_ms = 0;
+        runtime
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 1000,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+                vec![limina_proto::LayoutEdge {
+                    from_output: 0,
+                    side: Side::Right,
+                    to_peer: target,
+                    to_output: 0,
+                }],
+            )
+            .expect("layout");
+        runtime
+            .on_control_event(Event::HelperEdge {
+                candidates: vec![
+                    crate::events::HelperEdgeCandidate {
+                        output: 0,
+                        side: Side::Left,
+                        along: 500,
+                    },
+                    crate::events::HelperEdgeCandidate {
+                        output: 0,
+                        side: Side::Right,
+                        along: 500,
+                    },
+                ],
+            })
+            .await;
+        assert!(runtime.pending_lease.is_none());
+        assert!(runtime.leases.outbound().is_none());
+        assert!(runtime.pending_edge.is_none());
+    }
+
+    #[tokio::test]
+    async fn helper_corner_entry_suppressed_candidate_falls_through() {
+        let source = PeerId([0xe5; 16]);
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime
+            .leases
+            .accept_claim(runtime.local, source, 7, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("inbound lease");
+        runtime.entry_edge = Some(Side::Left);
+        runtime.entry_edge_armed = false;
+        runtime.entry_edge_source = Some(source);
+        runtime.connected.insert(source);
+        runtime
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 1000,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+                vec![
+                    limina_proto::LayoutEdge {
+                        from_output: 0,
+                        side: Side::Left,
+                        to_peer: source,
+                        to_output: 0,
+                    },
+                    limina_proto::LayoutEdge {
+                        from_output: 0,
+                        side: Side::Top,
+                        to_peer: source,
+                        to_output: 0,
+                    },
+                ],
+            )
+            .expect("layout");
+        runtime
+            .on_control_event(Event::HelperEdge {
+                candidates: vec![
+                    crate::events::HelperEdgeCandidate {
+                        output: 0,
+                        side: Side::Left,
+                        along: 500,
+                    },
+                    crate::events::HelperEdgeCandidate {
+                        output: 0,
+                        side: Side::Top,
+                        along: 500,
+                    },
+                ],
+            })
+            .await;
+        assert!(
+            runtime.leases.inbound_for(source).is_none(),
+            "usable top candidate should return despite suppressed left entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn helper_corner_deadzone_candidate_is_skipped_for_usable_side() {
+        let target = PeerId([0xe3; 16]);
+        let FakeHelper {
+            handle,
+            apply: _apply,
+            critical: _critical,
+            warp: _warp,
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        manual_ready(runtime, target);
+        runtime.settings.edge_dwell_ms = 0;
+        runtime.settings.corner_deadzone_px = 24;
+        runtime
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 1000,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+                vec![
+                    limina_proto::LayoutEdge {
+                        from_output: 0,
+                        side: Side::Left,
+                        to_peer: target,
+                        to_output: 0,
+                    },
+                    limina_proto::LayoutEdge {
+                        from_output: 0,
+                        side: Side::Right,
+                        to_peer: target,
+                        to_output: 0,
+                    },
+                ],
+            )
+            .expect("layout");
+        runtime
+            .on_control_event(Event::HelperEdge {
+                candidates: vec![
+                    crate::events::HelperEdgeCandidate {
+                        output: 0,
+                        side: Side::Left,
+                        along: 0,
+                    },
+                    crate::events::HelperEdgeCandidate {
+                        output: 0,
+                        side: Side::Right,
+                        along: 500,
+                    },
+                ],
+            })
+            .await;
+        let pending = runtime
+            .pending_lease
+            .as_ref()
+            .expect("usable side still claims");
+        assert_eq!(pending.side, Some(Side::Right));
+    }
+
+    #[tokio::test]
+    async fn helper_deadzone_only_candidate_resets_latch_without_claim() {
+        let target = PeerId([0xe4; 16]);
+        let FakeHelper {
+            handle,
+            apply: _apply,
+            critical,
+            warp: _warp,
+        } = fake_helper();
+        let mut critical = critical;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        manual_ready(runtime, target);
+        runtime.settings.edge_dwell_ms = 0;
+        runtime.settings.corner_deadzone_px = 24;
+        runtime
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 1000,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+                vec![limina_proto::LayoutEdge {
+                    from_output: 0,
+                    side: Side::Right,
+                    to_peer: target,
+                    to_output: 0,
+                }],
+            )
+            .expect("layout");
+        runtime
+            .on_control_event(Event::HelperEdge {
+                candidates: vec![crate::events::HelperEdgeCandidate {
+                    output: 0,
+                    side: Side::Right,
+                    along: 0,
+                }],
+            })
+            .await;
+        assert!(runtime.pending_lease.is_none());
+        assert!(runtime.leases.outbound().is_none());
         assert!(matches!(
             critical.try_recv(),
             Ok(HelperCommand::ApplyNow(batch)) if batch.events.is_empty()

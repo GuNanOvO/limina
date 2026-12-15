@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 
 /// Helper wire-protocol version. A daemon refuses a helper with a different
 /// value rather than interpreting an incompatible request stream.
-pub const PROTOCOL_VERSION: &str = "5";
+pub const PROTOCOL_VERSION: &str = "6";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn wire_version() -> String {
@@ -40,6 +40,16 @@ pub enum Request {
     ApplyFast { batch: InputBatch },
     ReleaseAll,
     Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeCandidate {
+    pub output: u16,
+    pub side: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -91,6 +101,8 @@ pub enum WireMessage {
         y: i32,
         width: i32,
         height: i32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        candidates: Vec<EdgeCandidate>,
     },
     /// Injection is blocked at an integrity boundary. Produced by the UIPI
     /// UIPI boundary detection.
@@ -140,6 +152,7 @@ pub enum HelperEvent {
         y: i32,
         width: i32,
         height: i32,
+        candidates: Vec<EdgeCandidate>,
     },
     CaptureBlocked {
         reason: String,
@@ -295,6 +308,7 @@ impl HelperClient {
                             y,
                             width,
                             height,
+                            candidates,
                         }) => {
                             if control_tx
                                 .send(HelperEvent::Edge {
@@ -304,6 +318,7 @@ impl HelperClient {
                                     y,
                                     width,
                                     height,
+                                    candidates,
                                 })
                                 .await
                                 .is_err()
@@ -469,20 +484,20 @@ impl Drop for HelperClient {
 
 #[cfg(test)]
 mod protocol_version_tests {
-    use super::{PACKAGE_VERSION, PROTOCOL_VERSION, WireMessage, wire_version};
+    use super::{EdgeCandidate, PACKAGE_VERSION, PROTOCOL_VERSION, WireMessage, wire_version};
     use limina_proto::OutputAnnounce;
 
     #[test]
     fn wire_version_carries_protocol_and_package_versions() {
         let version = wire_version();
-        assert_eq!(version, format!("protocol=5;package={PACKAGE_VERSION}"));
+        assert_eq!(version, format!("protocol=6;package={PACKAGE_VERSION}"));
         assert!(version.contains(&format!("package={PACKAGE_VERSION}")));
     }
 
     #[test]
     fn old_protocol_two_is_rejected_by_exact_comparison() {
-        let old = format!("protocol=4;package={PACKAGE_VERSION}");
-        assert_eq!(PROTOCOL_VERSION, "5");
+        let old = format!("protocol=5;package={PACKAGE_VERSION}");
+        assert_eq!(PROTOCOL_VERSION, "6");
         assert_ne!(wire_version(), old);
     }
 
@@ -503,6 +518,58 @@ mod protocol_version_tests {
             decoded,
             WireMessage::InputPresence { present: false }
         ));
+    }
+
+    #[test]
+    fn edge_candidates_are_additive_and_round_trip_in_order() {
+        let legacy: WireMessage = serde_json::from_str(
+            r#"{"type":"edge","output":0,"side":"left","x":0,"y":0,"width":1920,"height":1080}"#,
+        )
+        .expect("legacy edge decode");
+        assert!(matches!(
+            legacy,
+            WireMessage::Edge {
+                candidates,
+                ..
+            } if candidates.is_empty()
+        ));
+
+        let message = WireMessage::Edge {
+            output: 0,
+            side: "left".to_owned(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            candidates: vec![
+                EdgeCandidate {
+                    output: 0,
+                    side: "left".to_owned(),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                EdgeCandidate {
+                    output: 0,
+                    side: "top".to_owned(),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+            ],
+        };
+        let value = serde_json::to_value(&message).expect("encode edge");
+        let sides: Vec<&str> = value["candidates"]
+            .as_array()
+            .expect("candidates array")
+            .iter()
+            .map(|candidate| candidate["side"].as_str().expect("side"))
+            .collect();
+        assert_eq!(sides, vec!["left", "top"]);
+        let decoded: WireMessage = serde_json::from_value(value).expect("decode edge");
+        assert_eq!(decoded, message);
     }
 
     #[test]
@@ -531,6 +598,14 @@ mod protocol_version_tests {
                     y: 0,
                     width: 1920,
                     height: 1080,
+                    candidates: vec![EdgeCandidate {
+                        output: 2,
+                        side: "left".to_owned(),
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    }],
                 },
                 "edge",
             ),
@@ -603,6 +678,7 @@ mod client_lifecycle_tests {
                 y: 0,
                 width: 1920,
                 height: 1080,
+                candidates: Vec::new(),
             },
             WireMessage::CaptureBlocked {
                 reason: "secure desktop".to_owned(),
@@ -658,6 +734,7 @@ mod client_lifecycle_tests {
                 y: 0,
                 width: 1920,
                 height: 1080,
+                candidates: Vec::new(),
             },
             HelperEvent::CaptureBlocked {
                 reason: "secure desktop".to_owned(),

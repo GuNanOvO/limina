@@ -1523,6 +1523,14 @@ mod helper_loop_ordering_tests {
             y: 0,
             width: 1920,
             height: 1080,
+            candidates: vec![limina_helper::EdgeCandidate {
+                output: 0,
+                side: "left".to_owned(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }],
         });
         fixture.script(WireMessage::CaptureBlocked {
             reason: "secure desktop".to_owned(),
@@ -1543,11 +1551,12 @@ mod helper_loop_ordering_tests {
         }
         assert!(matches!(
             next_node_event(&mut fixture.node_events).await,
-            Event::HelperEdge {
-                output: 0,
-                side: Side::Left,
-                along: 0
-            }
+            Event::HelperEdge { candidates }
+                if candidates == vec![crate::events::HelperEdgeCandidate {
+                    output: 0,
+                    side: Side::Left,
+                    along: 0,
+                }]
         ));
         assert!(matches!(
             next_node_event(&mut fixture.node_events).await,
@@ -1578,6 +1587,61 @@ mod helper_loop_ordering_tests {
             rest.iter().all(|item| item.kind == "shutdown"),
             "control events must not issue helper commands: {rest:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn helper_edge_candidate_set_is_forwarded_in_order() {
+        let mut fixture = start().await;
+        fixture.script(WireMessage::Edge {
+            output: 0,
+            side: "left".to_owned(),
+            x: 0,
+            y: 100,
+            width: 1000,
+            height: 1000,
+            candidates: vec![
+                limina_helper::EdgeCandidate {
+                    output: 0,
+                    side: "left".to_owned(),
+                    x: 0,
+                    y: 100,
+                    width: 1000,
+                    height: 1000,
+                },
+                limina_helper::EdgeCandidate {
+                    output: 0,
+                    side: "top".to_owned(),
+                    x: 250,
+                    y: 0,
+                    width: 1000,
+                    height: 1000,
+                },
+            ],
+        });
+        let event = tokio::time::timeout(WAIT, fixture.node_events.recv())
+            .await
+            .expect("candidate edge timeout")
+            .expect("node event");
+        let Event::HelperEdge { candidates } = event else {
+            panic!("candidate edge did not arrive as HelperEdge");
+        };
+        assert_eq!(
+            candidates,
+            vec![
+                crate::events::HelperEdgeCandidate {
+                    output: 0,
+                    side: Side::Left,
+                    along: 100,
+                },
+                crate::events::HelperEdgeCandidate {
+                    output: 0,
+                    side: Side::Top,
+                    along: 250,
+                },
+            ]
+        );
+        let rest = shutdown(fixture).await;
+        assert!(rest.iter().all(|item| item.kind == "shutdown"));
     }
 
     #[tokio::test]

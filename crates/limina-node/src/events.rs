@@ -7,6 +7,13 @@ use tokio::sync::oneshot;
 
 use limina_node::session::LogindState;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HelperEdgeCandidate {
+    pub output: u16,
+    pub side: Side,
+    pub along: u16,
+}
+
 #[cfg_attr(windows, allow(dead_code))]
 pub(crate) enum Event {
     EdgePrepare,
@@ -38,10 +45,9 @@ pub(crate) enum Event {
         reply: oneshot::Sender<Reply>,
     },
     /// Windows helper physical outer-edge report. No bridge reply is held.
+    /// Candidates are ordered as reported by the helper.
     HelperEdge {
-        output: u16,
-        side: Side,
-        along: u16,
+        candidates: Vec<HelperEdgeCandidate>,
     },
     /// A helper process finished its handshake. Block generations restart at
     /// 1, so the runtime drops the previous connection's high-water mark.

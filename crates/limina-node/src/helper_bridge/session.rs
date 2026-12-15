@@ -11,7 +11,7 @@ use limina_helper::{HelperClient, HelperEvent};
 use limina_proto::{InputBatch, InputEvent, Side};
 use tokio::sync::mpsc;
 
-use crate::events::Event;
+use crate::events::{Event, HelperEdgeCandidate};
 use crate::runtime::valid_outputs;
 
 use super::{
@@ -471,34 +471,67 @@ impl HelperSession {
                 y,
                 width,
                 height,
+                candidates,
             } => {
-                let side = match side.as_str() {
-                    "left" => Side::Left,
-                    "right" => Side::Right,
-                    "top" => Side::Top,
-                    "bottom" => Side::Bottom,
-                    _ => return Flow::Continue,
-                };
-                let extent = match side {
-                    Side::Left | Side::Right => height,
-                    Side::Top | Side::Bottom => width,
-                };
-                let position = match side {
-                    Side::Left | Side::Right => y,
-                    Side::Top | Side::Bottom => x,
-                };
-                let along = if extent > 0 {
-                    (i64::from(position.max(0)) * 1000 / i64::from(extent)).clamp(0, 1000) as u16
-                } else {
-                    0
-                };
-                let _ = node_events
-                    .send(Event::HelperEdge {
+                fn candidate(
+                    output: u16,
+                    side: &str,
+                    x: i32,
+                    y: i32,
+                    width: i32,
+                    height: i32,
+                ) -> Option<HelperEdgeCandidate> {
+                    let side = match side {
+                        "left" => Side::Left,
+                        "right" => Side::Right,
+                        "top" => Side::Top,
+                        "bottom" => Side::Bottom,
+                        _ => return None,
+                    };
+                    let extent = match side {
+                        Side::Left | Side::Right => height,
+                        Side::Top | Side::Bottom => width,
+                    };
+                    let position = match side {
+                        Side::Left | Side::Right => y,
+                        Side::Top | Side::Bottom => x,
+                    };
+                    let along = if extent > 0 {
+                        (i64::from(position.max(0)) * 1000 / i64::from(extent)).clamp(0, 1000)
+                            as u16
+                    } else {
+                        0
+                    };
+                    Some(HelperEdgeCandidate {
                         output,
                         side,
                         along,
                     })
-                    .await;
+                }
+                let mapped: Vec<HelperEdgeCandidate> = if candidates.is_empty() {
+                    candidate(output, &side, x, y, width, height)
+                        .into_iter()
+                        .collect()
+                } else {
+                    candidates
+                        .into_iter()
+                        .filter_map(|candidate_report| {
+                            candidate(
+                                candidate_report.output,
+                                &candidate_report.side,
+                                candidate_report.x,
+                                candidate_report.y,
+                                candidate_report.width,
+                                candidate_report.height,
+                            )
+                        })
+                        .collect()
+                };
+                if !mapped.is_empty() {
+                    let _ = node_events
+                        .send(Event::HelperEdge { candidates: mapped })
+                        .await;
+                }
             }
             HelperEvent::CaptureBlocked { reason, generation } => {
                 let _ = node_events

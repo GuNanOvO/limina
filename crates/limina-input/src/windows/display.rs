@@ -94,42 +94,42 @@ fn has_neighbour(
         }
         match side {
             "left" => {
-                (other.right() - monitor.x).abs() <= tolerance
-                    && y >= other.y - tolerance
-                    && y <= other.bottom() + tolerance
+                (other.right() - monitor.x).abs() <= tolerance && y >= other.y && y < other.bottom()
             }
             "right" => {
-                (other.x - monitor.right()).abs() <= tolerance
-                    && y >= other.y - tolerance
-                    && y <= other.bottom() + tolerance
+                (other.x - monitor.right()).abs() <= tolerance && y >= other.y && y < other.bottom()
             }
             "top" => {
-                (other.bottom() - monitor.y).abs() <= tolerance
-                    && x >= other.x - tolerance
-                    && x <= other.right() + tolerance
+                (other.bottom() - monitor.y).abs() <= tolerance && x >= other.x && x < other.right()
             }
             "bottom" => {
-                (other.y - monitor.bottom()).abs() <= tolerance
-                    && x >= other.x - tolerance
-                    && x <= other.right() + tolerance
+                (other.y - monitor.bottom()).abs() <= tolerance && x >= other.x && x < other.right()
             }
             _ => false,
         }
     })
 }
 
-/// Find an outer edge, suppressing seams shared with another monitor.
-pub fn edge_at(monitors: &[DisplayMonitor], x: i32, y: i32, tolerance: i32) -> Option<DisplayEdge> {
-    let index = monitor_at(monitors, x, y)?;
+/// Find every outer edge hit at a point, suppressing seams shared with another
+/// monitor. Left/right/top/bottom order is preserved; a corner normally yields
+/// two candidates.
+pub fn edges_at(monitors: &[DisplayMonitor], x: i32, y: i32, tolerance: i32) -> Vec<DisplayEdge> {
+    let Some(index) = monitor_at(monitors, x, y) else {
+        return Vec::new();
+    };
+    let Ok(output) = u16::try_from(index) else {
+        return Vec::new();
+    };
     let monitor = &monitors[index];
+    let mut edges = Vec::new();
     for side in ["left", "right", "top", "bottom"] {
         if !on_side(monitor, side, x, y, tolerance)
             || has_neighbour(monitors, index, side, x, y, tolerance)
         {
             continue;
         }
-        return Some(DisplayEdge {
-            output: u16::try_from(index).ok()?,
+        edges.push(DisplayEdge {
+            output,
             side,
             x: x - monitor.x,
             y: y - monitor.y,
@@ -137,7 +137,12 @@ pub fn edge_at(monitors: &[DisplayMonitor], x: i32, y: i32, tolerance: i32) -> O
             height: monitor.height,
         });
     }
-    None
+    edges
+}
+
+/// Find the first outer edge, suppressing seams shared with another monitor.
+pub fn edge_at(monitors: &[DisplayMonitor], x: i32, y: i32, tolerance: i32) -> Option<DisplayEdge> {
+    edges_at(monitors, x, y, tolerance).into_iter().next()
 }
 
 /// Convert an effective DPI to the protocol's thousandths scale.
@@ -749,6 +754,76 @@ mod tests {
         assert!(edge_at(&monitors, 1919, 500, 1).is_none());
         assert!(edge_at(&monitors, 1920, 500, 1).is_none());
         assert!(edge_at(&monitors, 500, 500, 1).is_none());
+        assert_eq!(
+            edges_at(&monitors, 0, 500, 1)
+                .iter()
+                .map(|edge| edge.side)
+                .collect::<Vec<_>>(),
+            vec!["left"]
+        );
+    }
+
+    #[test]
+    fn corners_return_both_outer_edges_in_stable_order() {
+        let monitors = vec![
+            monitor("L", 0, 0, 1920, 1080),
+            monitor("R", 1920, 0, 1920, 1080),
+        ];
+        let top_left = edges_at(&monitors, 0, 0, 1);
+        assert_eq!(
+            top_left
+                .iter()
+                .map(|edge| (edge.output, edge.side))
+                .collect::<Vec<_>>(),
+            vec![(0, "left"), (0, "top")]
+        );
+        assert_eq!((top_left[0].x, top_left[0].y), (0, 0));
+        assert_eq!((top_left[0].width, top_left[0].height), (1920, 1080));
+
+        let bottom_right = edges_at(&monitors, 3839, 1079, 1);
+        assert_eq!(
+            bottom_right
+                .iter()
+                .map(|edge| (edge.output, edge.side))
+                .collect::<Vec<_>>(),
+            vec![(1, "right"), (1, "bottom")]
+        );
+        assert_eq!(
+            edges_at(&monitors, 1919, 0, 1)
+                .iter()
+                .map(|edge| (edge.output, edge.side))
+                .collect::<Vec<_>>(),
+            vec![(0, "top")]
+        );
+        assert_eq!(
+            edges_at(&monitors, 1920, 0, 1)
+                .iter()
+                .map(|edge| (edge.output, edge.side))
+                .collect::<Vec<_>>(),
+            vec![(1, "top")]
+        );
+    }
+
+    #[test]
+    fn diagonal_corner_contact_does_not_suppress_outer_edges() {
+        let monitors = vec![
+            monitor("A", 0, 0, 100, 100),
+            monitor("B", 100, 100, 100, 100),
+        ];
+        assert_eq!(
+            edges_at(&monitors, 99, 99, 1)
+                .iter()
+                .map(|edge| (edge.output, edge.side))
+                .collect::<Vec<_>>(),
+            vec![(0, "right"), (0, "bottom")]
+        );
+        assert_eq!(
+            edges_at(&monitors, 100, 100, 1)
+                .iter()
+                .map(|edge| (edge.output, edge.side))
+                .collect::<Vec<_>>(),
+            vec![(1, "left"), (1, "top")]
+        );
     }
 
     #[test]
