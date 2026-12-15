@@ -15,9 +15,14 @@ fn send_conflict_watchdog_patch(model: &Model, actions: &UnboundedSender<Action>
     }
 }
 
-/// Remote unlock is implemented by the Linux lock-screen integration only.
-pub(super) fn remote_unlock_visible(windows: bool) -> bool {
-    !windows
+/// Remote unlock is available on Linux and (via the installed service's
+/// privileged helper) on Windows.
+pub(super) fn remote_unlock_visible(_windows: bool) -> bool {
+    true
+}
+
+pub(super) fn admin_windows_visible(windows: bool) -> bool {
+    windows
 }
 
 pub(super) fn conflict_and_watchdog_section(
@@ -165,18 +170,53 @@ pub(super) fn section(
             ui.label(label(t(Key::SettingsReceiver)));
             ui.add_space(6.0);
             ui.add_enabled_ui(online, |ui| {
-                if remote_unlock_visible(cfg!(windows)) {
-                    let mut remote_unlock = model.receiver.remote_unlock;
-                    if AgentApp::checkbox(ui, &mut remote_unlock, t(Key::SettingsRemoteUnlock))
-                        .changed()
+                let windows = cfg!(windows);
+                if admin_windows_visible(windows) {
+                    let mut allow_admin_windows = model.receiver.allow_admin_windows;
+                    if AgentApp::checkbox(
+                        ui,
+                        &mut allow_admin_windows,
+                        t(Key::SettingsAdminWindows),
+                    )
+                    .changed()
                     {
+                        model.receiver.allow_admin_windows = allow_admin_windows;
+                        if !allow_admin_windows {
+                            model.receiver.remote_unlock = false;
+                        }
+                        let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                            allow_admin_windows: Some(allow_admin_windows),
+                            remote_unlock: (!allow_admin_windows).then_some(false),
+                            ..Default::default()
+                        }));
+                    }
+                    ui.label(muted(t(Key::SettingsAdminWindowsHint), SECONDARY_SIZE));
+                    ui.add_space(10.0);
+                }
+                if remote_unlock_visible(windows) {
+                    let remote_unlock_enabled = !windows || model.receiver.allow_admin_windows;
+                    let mut remote_unlock = model.receiver.remote_unlock;
+                    let changed = ui
+                        .add_enabled_ui(remote_unlock_enabled, |ui| {
+                            AgentApp::checkbox(ui, &mut remote_unlock, t(Key::SettingsRemoteUnlock))
+                                .changed()
+                        })
+                        .inner;
+                    if changed {
                         model.receiver.remote_unlock = remote_unlock;
                         let _ = actions.send(Action::UpdateSettings(SettingsPatch {
                             remote_unlock: Some(remote_unlock),
                             ..Default::default()
                         }));
                     }
-                    ui.label(muted(t(Key::SettingsRemoteUnlockHint), SECONDARY_SIZE));
+                    if windows && !model.receiver.allow_admin_windows {
+                        ui.label(muted(
+                            t(Key::SettingsRemoteUnlockRequiresAdmin),
+                            SECONDARY_SIZE,
+                        ));
+                    } else {
+                        ui.label(muted(t(Key::SettingsRemoteUnlockHint), SECONDARY_SIZE));
+                    }
                     ui.add_space(10.0);
                 }
                 ui.label(label(t(Key::SettingsEmergencyFocus)));
@@ -559,13 +599,15 @@ mod tests {
     }
 
     #[test]
-    fn remote_unlock_is_linux_only() {
+    fn remote_unlock_and_admin_window_visibility() {
         assert!(remote_unlock_visible(false));
-        assert!(!remote_unlock_visible(true));
+        assert!(remote_unlock_visible(true));
+        assert!(!admin_windows_visible(false));
+        assert!(admin_windows_visible(true));
     }
 
     #[test]
-    fn receiver_section_hides_remote_unlock_only_on_windows() {
+    fn receiver_section_shows_platform_security_controls() {
         let ctx = egui::Context::default();
         AgentApp::install_style(&ctx);
         let mut model = Model::default();
@@ -588,9 +630,13 @@ mod tests {
         for clipped in &output.shapes {
             collect_shape_text(&clipped.shape, &mut texts);
         }
-        let visible = texts
+        let remote_visible = texts
             .iter()
             .any(|text| text.contains(t(Key::SettingsRemoteUnlock)));
-        assert_eq!(visible, remote_unlock_visible(cfg!(windows)));
+        assert!(remote_visible);
+        let admin_visible = texts
+            .iter()
+            .any(|text| text.contains(t(Key::SettingsAdminWindows)));
+        assert_eq!(admin_visible, admin_windows_visible(cfg!(windows)));
     }
 }

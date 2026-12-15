@@ -341,6 +341,7 @@ pub struct ReceiverSettings {
     pub edge_dwell_ms: u64,
     pub pointer_scale_milli: u16,
     pub focus_lock: bool,
+    pub allow_admin_windows: bool,
     pub remote_unlock: bool,
     pub conflict_mode: String,
     pub conflict_cooldown_ms: u64,
@@ -439,6 +440,7 @@ impl Default for ReceiverSettings {
             edge_dwell_ms: 0,
             pointer_scale_milli: 1000,
             focus_lock: false,
+            allow_admin_windows: false,
             remote_unlock: false,
             conflict_mode: "exclusive".to_owned(),
             conflict_cooldown_ms: 1500,
@@ -475,6 +477,7 @@ impl ReceiverSettings {
             edge_dwell_ms: status.edge_dwell_ms,
             pointer_scale_milli: status.pointer_scale_milli,
             focus_lock: status.focus_lock,
+            allow_admin_windows: status.allow_admin_windows,
             remote_unlock: status.remote_unlock,
             conflict_mode: effective_conflict_mode(status).to_owned(),
             conflict_cooldown_ms: status.conflict_cooldown_ms,
@@ -659,6 +662,12 @@ impl ReceiverSettings {
             .is_some_and(|value| self.focus_lock == value)
         {
             self.focus_lock = fresh.focus_lock;
+        }
+        if patch
+            .allow_admin_windows
+            .is_some_and(|value| self.allow_admin_windows == value)
+        {
+            self.allow_admin_windows = fresh.allow_admin_windows;
         }
         if patch
             .remote_unlock
@@ -3368,6 +3377,37 @@ mod tests {
             receiver.emergency_hold_ms, 1000,
             "matching submitted patch syncs daemon status"
         );
+    }
+
+    #[test]
+    fn admin_windows_setting_syncs_without_clobbering_newer_edits() {
+        set_lang(Lang::En);
+        let status = Status {
+            allow_admin_windows: true,
+            remote_unlock: true,
+            ..Status::default()
+        };
+        let mut receiver = ReceiverSettings::from_status(&status);
+        assert!(receiver.allow_admin_windows);
+        assert!(receiver.remote_unlock);
+
+        let patch = SettingsPatch {
+            allow_admin_windows: Some(true),
+            ..SettingsPatch::default()
+        };
+        let mut updated = status.clone();
+        updated.allow_admin_windows = false;
+        receiver.allow_admin_windows = false;
+        receiver.sync_after_patch(&updated, &patch);
+        assert!(
+            !receiver.allow_admin_windows,
+            "submitted field syncs from daemon status"
+        );
+
+        let mut newer = ReceiverSettings::from_status(&status);
+        newer.allow_admin_windows = false;
+        newer.sync_after_patch(&updated, &patch);
+        assert!(!newer.allow_admin_windows, "newer local edit is preserved");
     }
 
     #[test]
