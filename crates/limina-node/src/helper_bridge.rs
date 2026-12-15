@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io;
 #[cfg(any(windows, test))]
 use std::path::Path;
@@ -331,6 +332,7 @@ pub(crate) async fn helper_loop(
     #[cfg(not(windows))]
     let _ = (&portable_helper, require_signature);
     let mut capture_requested = false;
+    let mut pending_input = VecDeque::new();
     loop {
         #[cfg(windows)]
         let active_session = match session_source {
@@ -418,6 +420,16 @@ pub(crate) async fn helper_loop(
         let mut regrab = tokio::time::interval(Duration::from_secs(5));
         regrab.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            while let Some(event) = pending_input.pop_front() {
+                match input_tx.try_send(event) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(event)) => {
+                        pending_input.push_front(event);
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => return,
+                }
+            }
             let flow = tokio::select! {
                 biased;
                 command = warps.recv(), if critical.is_empty() => {
@@ -443,6 +455,13 @@ pub(crate) async fn helper_loop(
                         .handle_command(command, true, &mut commands, &node_events)
                         .await
                 }
+                permit = input_tx.reserve(), if !pending_input.is_empty() => {
+                    let Ok(permit) = permit else { return; };
+                    if let Some(event) = pending_input.pop_front() {
+                        permit.send(event);
+                    }
+                    Flow::Continue
+                }
                 event = async {
                     match session.events.as_mut() {
                         Some(events) => events.recv().await,
@@ -450,13 +469,26 @@ pub(crate) async fn helper_loop(
                     }
                 } => match event {
                     Some(event) => {
-                        // Local capture must never block the control path. If
-                        // the node is temporarily behind, drop a pointer frame
-                        // rather than delaying release/warp.
+                        // Local capture must never block the control path.
+                        // Motion may be dropped when the node is temporarily
+                        // behind, but key/button events are retained and
+                        // delivered as soon as capacity is available.
                         if input_tx.try_send(event).is_err() {
-                            tracing::debug!("local input queue full; dropping frame");
+                            if event.kind == limina_input::EV_KEY {
+                                if pending_input.len() >= 8192 {
+                                    tracing::warn!("local key queue overflow; reconnecting helper");
+                                    Flow::Reconnect
+                                } else {
+                                    pending_input.push_back(event);
+                                    Flow::Continue
+                                }
+                            } else {
+                                tracing::debug!("local motion queue full; dropping frame");
+                                Flow::Continue
+                            }
+                        } else {
+                            Flow::Continue
                         }
-                        Flow::Continue
                     }
                     None => Flow::Reconnect,
                 },

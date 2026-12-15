@@ -420,24 +420,28 @@ pub fn absolute_normalized(x: i32, y: i32, desktop: VirtualDesktop) -> (i32, i32
     )
 }
 
-fn wire_to_pixel(value: i32, origin: i32, extent: i32) -> i32 {
-    if extent <= 1 {
-        return origin;
-    }
-    let last = i64::from(extent) - 1;
-    let relative =
-        i64::from(value.clamp(0, WIRE_ABSOLUTE_MAX)) * last / i64::from(WIRE_ABSOLUTE_MAX);
-    (i64::from(origin) + relative).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+fn normalize_wire_axis(value: i32) -> i32 {
+    let value = i64::from(value.clamp(0, WIRE_ABSOLUTE_MAX));
+    let max = i64::from(ABSOLUTE_MAX);
+    let wire_max = i64::from(WIRE_ABSOLUTE_MAX);
+    ((value * max + wire_max / 2) / wire_max) as i32
 }
 
 /// Map a wire absolute-warp coordinate (`0..=32767`, relative to the sender's
 /// workspace) across the local virtual desktop and normalize it for
-/// `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`.
+/// `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` in one rounding step.
 pub fn absolute_from_wire(x: i32, y: i32, desktop: VirtualDesktop) -> (i32, i32) {
-    absolute_normalized(
-        wire_to_pixel(x, desktop.left, desktop.width),
-        wire_to_pixel(y, desktop.top, desktop.height),
-        desktop,
+    (
+        if desktop.width <= 1 {
+            0
+        } else {
+            normalize_wire_axis(x)
+        },
+        if desktop.height <= 1 {
+            0
+        } else {
+            normalize_wire_axis(y)
+        },
     )
 }
 

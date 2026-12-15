@@ -67,8 +67,8 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTS_SESSION_INFOW, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
-    WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
-    WTSQueryUserToken, WTSSessionInfoEx,
+    WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW,
+    WTSQuerySessionInformationW, WTSQueryUserToken, WTSSessionInfoEx,
 };
 use windows_sys::Win32::System::SystemServices::{SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY};
 use windows_sys::Win32::System::Threading::{
@@ -917,8 +917,20 @@ pub fn active_sessions() -> Vec<u32> {
     active
 }
 
+fn preferred_active_session(sessions: Vec<u32>, console: u32) -> Option<u32> {
+    if console != u32::MAX && sessions.contains(&console) {
+        Some(console)
+    } else {
+        sessions.into_iter().next()
+    }
+}
+
 pub fn active_session_id() -> Option<u32> {
-    active_sessions().into_iter().next()
+    let sessions = active_sessions();
+    // SAFETY: WTSGetActiveConsoleSessionId has no preconditions and returns
+    // 0xFFFFFFFF when no active console session exists.
+    let console = unsafe { WTSGetActiveConsoleSessionId() };
+    preferred_active_session(sessions, console)
 }
 
 fn session_lock_state(flags: u32) -> Option<bool> {
@@ -1958,6 +1970,14 @@ mod tests {
             "rejection came from the server identity check, got: {error}"
         );
         server.abort();
+    }
+
+    #[test]
+    fn preferred_active_session_uses_console_when_it_is_active() {
+        assert_eq!(preferred_active_session(vec![1, 2], 2), Some(2));
+        assert_eq!(preferred_active_session(vec![1, 2], u32::MAX), Some(1));
+        assert_eq!(preferred_active_session(vec![1, 2], 3), Some(1));
+        assert_eq!(preferred_active_session(vec![], 1), None);
     }
 
     async fn spawn_non_system_server() -> (PathBuf, tokio::task::JoinHandle<()>) {
