@@ -35,8 +35,7 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
-    LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage,
+    HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage,
     RegisterClassW, SPI_SETWORKAREA, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
     UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -47,8 +46,8 @@ use super::capture::Capture;
 use super::inject::Injector;
 
 use crate::windows_convert::{
-    is_synthetic_modifier, key_event, mouse_button_event, raw_mouse_motion,
-    wheel_events_accumulated,
+    MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, NULL_HANDLE_SOURCE_BIT, RawAbsoluteTracker,
+    is_synthetic_modifier, key_event, mouse_button_event, wheel_events_accumulated,
 };
 use crate::{DeviceClass, DeviceInfo, EV_REL, EV_SYN, InputBackend};
 
@@ -176,6 +175,8 @@ pub enum WindowsMonitorEvent {
 /// Covers every Linux `KEY_*` code used by the wire protocol.
 const PRESSED_WORDS: usize = 16;
 const PRESSED_BITS: u16 = (PRESSED_WORDS * 64) as u16;
+const UNMAPPED_WORDS: usize = 4;
+const UNMAPPED_BITS: u16 = (UNMAPPED_WORDS * 64) as u16;
 
 pub(super) struct Shared {
     queue: Mutex<EventQueue>,
@@ -190,6 +191,7 @@ pub(super) struct Shared {
     pub(super) display_changed: AtomicBool,
     pub(super) wheel_v: AtomicI32,
     pub(super) wheel_h: AtomicI32,
+    raw_absolute: Mutex<RawAbsoluteTracker>,
     /// Set while a `WM_APP_DRAIN` wakeup is in flight so a burst of hook
     /// records posts at most one message.
     wake_pending: AtomicBool,
@@ -202,11 +204,16 @@ pub(super) struct Shared {
     /// release must pass through to the local desktop instead of being
     /// swallowed or forwarded to a remote target.
     preheld: [AtomicU64; PRESSED_WORDS],
+    /// Raw virtual-key markers for unmapped keys held when capture resumes.
+    /// Their first release must pass through to release the locally delivered
+    /// key-down even though active capture consumes unmapped keys.
+    unmapped_preheld: [AtomicU64; UNMAPPED_WORDS],
     /// Physical key/button transitions already delivered while capture was
     /// paused, merged into `preheld` atomically at resume. This closes the
     /// window where a local key-down was delivered before unpause but its
     /// release callback is still queued behind the resume message.
     paused_pressed: [AtomicU64; PRESSED_WORDS],
+    paused_unmapped: [AtomicU64; UNMAPPED_WORDS],
 }
 
 impl Shared {
@@ -227,10 +234,13 @@ impl Shared {
             display_changed: AtomicBool::new(false),
             wheel_v: AtomicI32::new(0),
             wheel_h: AtomicI32::new(0),
+            raw_absolute: Mutex::new(RawAbsoluteTracker::new()),
             wake_pending: AtomicBool::new(false),
             pressed: std::array::from_fn(|_| AtomicU64::new(0)),
             preheld: std::array::from_fn(|_| AtomicU64::new(0)),
+            unmapped_preheld: std::array::from_fn(|_| AtomicU64::new(0)),
             paused_pressed: std::array::from_fn(|_| AtomicU64::new(0)),
+            paused_unmapped: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 }
@@ -299,8 +309,45 @@ fn track_paused_event(shared: &Shared, code: u16, down: bool) {
     }
 }
 
+fn unmapped_bit(vk: u16) -> Option<(usize, u64)> {
+    if vk >= UNMAPPED_BITS {
+        return None;
+    }
+    Some((usize::from(vk / 64), 1u64 << (vk % 64)))
+}
+
+fn track_paused_unmapped(shared: &Shared, vk: u16, down: bool) {
+    let Some((index, bit)) = unmapped_bit(vk) else {
+        return;
+    };
+    if down {
+        shared.paused_unmapped[index].fetch_or(bit, Ordering::Relaxed);
+    } else {
+        shared.paused_unmapped[index].fetch_and(!bit, Ordering::Relaxed);
+    }
+}
+
+fn unmapped_preheld_passthrough(down: bool, words: &[AtomicU64; UNMAPPED_WORDS], vk: u16) -> bool {
+    let Some((index, bit)) = unmapped_bit(vk) else {
+        return false;
+    };
+    if down {
+        words[index].load(Ordering::Relaxed) & bit != 0
+    } else {
+        words[index].fetch_and(!bit, Ordering::Relaxed) & bit != 0
+    }
+}
+
 fn merge_paused_preheld(shared: &Shared) {
     for (slot, paused) in shared.preheld.iter().zip(shared.paused_pressed.iter()) {
+        let bits = paused.swap(0, Ordering::AcqRel);
+        slot.fetch_or(bits, Ordering::AcqRel);
+    }
+    for (slot, paused) in shared
+        .unmapped_preheld
+        .iter()
+        .zip(shared.paused_unmapped.iter())
+    {
         let bits = paused.swap(0, Ordering::AcqRel);
         slot.fetch_or(bits, Ordering::AcqRel);
     }
@@ -399,18 +446,30 @@ pub(super) fn resume_capture(shared: &Shared) -> io::Result<()> {
 /// injectable so unit tests can exercise the mapping without a live desktop.
 fn snapshot_preheld_from(shared: &Shared, is_down: impl Fn(u16) -> bool) {
     let mut words = [0u64; PRESSED_WORDS];
+    let mut unmapped_words = [0u64; UNMAPPED_WORDS];
     for vk in 0u16..=0xFF {
         if !is_down(vk) {
             continue;
         }
+        let mut mapped = false;
         if let Some(code) = vk_to_evdev(vk) {
             set_preheld_code(&mut words, code);
+            mapped = true;
         }
         for &code in alias_codes_for_vk(vk) {
             set_preheld_code(&mut words, code);
+            mapped = true;
+        }
+        if !mapped {
+            if let Some((index, bit)) = unmapped_bit(vk) {
+                unmapped_words[index] |= bit;
+            }
         }
     }
     for (slot, value) in shared.preheld.iter().zip(words) {
+        slot.store(value, Ordering::Release);
+    }
+    for (slot, value) in shared.unmapped_preheld.iter().zip(unmapped_words) {
         slot.store(value, Ordering::Release);
     }
 }
@@ -429,10 +488,29 @@ pub(super) fn clear_preheld(shared: &Shared) {
     for slot in &shared.paused_pressed {
         slot.store(0, Ordering::Release);
     }
+    for slot in &shared.unmapped_preheld {
+        slot.store(0, Ordering::Release);
+    }
+    for slot in &shared.paused_unmapped {
+        slot.store(0, Ordering::Release);
+    }
 }
 
-fn is_synthetic_input(flags: u32, extra_info: usize, injected_flags: u32) -> bool {
-    flags & injected_flags != 0 || extra_info == INJECT_TAG
+/// Only Limina's own injected events carry `INJECT_TAG`. Third-party injected
+/// or remapped input (PowerToys, AutoHotkey, and similar tools) must be
+/// handled like local physical input so an active capture can own it.
+fn is_limina_injected(extra_info: usize) -> bool {
+    extra_info == INJECT_TAG
+}
+
+/// Drop absolute-coordinate history when capture pauses or resumes so a
+/// sample from the previous active period cannot produce a jump.
+pub(super) fn clear_raw_absolute_state(shared: &Shared) {
+    shared
+        .raw_absolute
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .reset();
 }
 
 /// Borrow the active hook state from a callback.
@@ -494,21 +572,30 @@ fn enqueue_local(shared: &Shared, event: WindowsMonitorEvent) {
 /// stream. Sending both duplicates the gesture and can inject a stray key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyDestination {
-    /// Injected or unmapped keys are left alone for the local session.
+    /// Limina-injected or paused unmapped keys are left for the local session.
     PassThrough,
     /// Capture is paused: report activity so local focus can preempt a lease.
     LocalOnly,
     /// Capture is active: consume the key and forward it on the input queue.
     Capture,
+    /// Capture is active and the key has no wire mapping: consume it without
+    /// forwarding so it cannot leak to the local desktop.
+    Consume,
 }
 
-fn key_destination(injected: bool, paused: bool, mapped: bool) -> KeyDestination {
-    if injected || !mapped {
+fn key_destination(limina_injected: bool, paused: bool, mapped: bool) -> KeyDestination {
+    if limina_injected {
         KeyDestination::PassThrough
     } else if paused {
-        KeyDestination::LocalOnly
-    } else {
+        if mapped {
+            KeyDestination::LocalOnly
+        } else {
+            KeyDestination::PassThrough
+        }
+    } else if mapped {
         KeyDestination::Capture
+    } else {
+        KeyDestination::Consume
     }
 }
 
@@ -517,11 +604,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         if let Some(shared) = hook_shared() {
             // SAFETY: for nCode >= 0 Windows passes a valid KBDLLHOOKSTRUCT.
             let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-            let injected = is_synthetic_input(
-                info.flags,
-                info.dwExtraInfo,
-                LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED,
-            );
+            let limina_injected = is_limina_injected(info.dwExtraInfo);
             let message = wparam as u32;
             let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
             let up = matches!(message, WM_KEYUP | WM_SYSKEYUP);
@@ -529,12 +612,14 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 let extended = info.flags & LLKHF_EXTENDED != 0;
                 let event = key_event(info.scanCode as u8, extended, info.vkCode as u16, down);
                 let paused = shared.paused.load(Ordering::Relaxed);
-                if !injected && paused {
+                if !limina_injected && paused {
                     if let Some(event) = event.as_ref() {
                         track_paused_event(shared, event.code, down);
+                    } else {
+                        track_paused_unmapped(shared, info.vkCode as u16, down);
                     }
                 }
-                if injected {
+                if limina_injected {
                     // Remote-held releases stay ordinary injected passes. Clear a
                     // stale pre-held marker for the same code so a later physical
                     // press after this capture began is captured normally.
@@ -574,7 +659,22 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                             return 1;
                         }
                         KeyDestination::PassThrough => {}
+                        KeyDestination::Consume => {}
                     }
+                } else if !paused
+                    && unmapped_preheld_passthrough(
+                        down,
+                        &shared.unmapped_preheld,
+                        info.vkCode as u16,
+                    )
+                {
+                    // The local application saw this unmapped key-down before
+                    // capture became active; let its first release (and repeats)
+                    // finish locally instead of sticking the key.
+                } else if key_destination(false, paused, false) == KeyDestination::Consume {
+                    // Keep unmapped keys local while paused, but never let them
+                    // leak to the local desktop while capture owns input.
+                    return 1;
                 }
             }
         }
@@ -588,11 +688,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         if let Some(shared) = hook_shared() {
             // SAFETY: for nCode >= 0 Windows passes a valid MSLLHOOKSTRUCT.
             let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-            let injected = is_synthetic_input(
-                info.flags,
-                info.dwExtraInfo,
-                LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED,
-            );
+            let limina_injected = is_limina_injected(info.dwExtraInfo);
             let message = wparam as u32;
             let xbutton = ((info.mouseData >> 16) & 0xffff) as u16;
             let button_event = if message == WM_MOUSEMOVE {
@@ -600,7 +696,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             } else {
                 mouse_button_event(message, xbutton)
             };
-            if injected {
+            if limina_injected {
                 // Remote-held button releases stay ordinary injected passes.
                 // Clear a stale pre-held marker so later physical presses are
                 // captured normally.
@@ -713,6 +809,7 @@ unsafe extern "system" fn raw_window_proc(
                 if claim_resume(shared, generation) {
                     // This runs on the hook thread, so no input callback can
                     // interleave between the snapshot and unpausing capture.
+                    clear_raw_absolute_state(shared);
                     snapshot_preheld(shared);
                     merge_paused_preheld(shared);
                     shared.paused.store(false, Ordering::Release);
@@ -731,12 +828,24 @@ unsafe extern "system" fn raw_window_proc(
     }
 }
 
-/// A raw mouse report is physical only when it carries a device handle and
-/// was not synthesized by Limina's own `SendInput`. Windows delivers injected
-/// input to `RIDEV_INPUTSINK` windows as `WM_INPUT` with a null `hDevice`, so
-/// accepting it would feed remote motion back into local activity and edges.
-fn raw_input_is_physical(device: HANDLE, extra_information: usize) -> bool {
-    !device.is_null() && extra_information != INJECT_TAG
+/// Limina tags every synthetic `SendInput` frame with `INJECT_TAG`. Raw
+/// Input may report a null device handle for virtual/RDP/tablet devices and
+/// for third-party injected input, so only Limina's own tag is rejected.
+fn raw_input_is_physical(extra_information: usize) -> bool {
+    extra_information != INJECT_TAG
+}
+
+/// A null handle cannot distinguish virtual/RDP/tablet or third-party injected
+/// devices. Keep one stable ambiguous source bucket instead of incorporating
+/// transient report flags/extra data, which would split one device into stale
+/// per-mode baselines.
+fn raw_mouse_source(device: HANDLE) -> u64 {
+    let handle = device as usize as u64;
+    if handle != 0 {
+        handle
+    } else {
+        NULL_HANDLE_SOURCE_BIT
+    }
 }
 
 fn handle_raw_input(lparam: LPARAM) {
@@ -763,17 +872,26 @@ fn handle_raw_input(lparam: LPARAM) {
     let mouse = unsafe { raw.data.mouse };
     // Filter before touching either queue: closing this path is what keeps
     // `SendInput` from being observed as local activity.
-    if !raw_input_is_physical(raw.header.hDevice, mouse.ulExtraInformation as usize) {
+    if !raw_input_is_physical(mouse.ulExtraInformation as usize) {
         return;
     }
     if shared.paused.load(Ordering::Relaxed) {
         return;
     }
+    let source = raw_mouse_source(raw.header.hDevice);
+    let flags = mouse.usFlags;
+    let desktop = if flags & MOUSE_MOVE_ABSOLUTE != 0 {
+        super::display::raw_input_desktop(flags & MOUSE_VIRTUAL_DESKTOP != 0)
+    } else {
+        None
+    };
+    let motion = shared
+        .raw_absolute
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .raw_mouse_motion(source, flags, mouse.lLastX, mouse.lLastY, desktop);
     let mut any = false;
-    for event in raw_mouse_motion(mouse.usFlags, mouse.lLastX, mouse.lLastY)
-        .into_iter()
-        .flatten()
-    {
+    for event in motion.into_iter().flatten() {
         enqueue(shared, event);
         any = true;
     }
@@ -1075,18 +1193,15 @@ impl InputBackend for Backend {
 mod tests {
     use super::{
         EV_REL, EV_SYN, EventQueue, INJECT_TAG, KeyDestination, PRESSED_WORDS, Shared,
-        cancel_resume, claim_resume, clear_preheld, clear_preheld_bit, is_synthetic_input,
+        cancel_resume, claim_resume, clear_preheld, clear_preheld_bit, is_limina_injected,
         key_destination, merge_paused_preheld, note_pressed, preheld_event_passthrough,
-        raw_input_is_physical, snapshot_preheld_from, track_paused_event, vk_to_evdev,
+        raw_input_is_physical, raw_mouse_source, snapshot_preheld_from, track_paused_event,
+        track_paused_unmapped, unmapped_preheld_passthrough, vk_to_evdev,
     };
     use crate::EV_KEY;
-    use crate::windows_convert::{BTN_LEFT, REL_X, REL_Y};
+    use crate::windows_convert::{BTN_LEFT, NULL_HANDLE_SOURCE_BIT, REL_X, REL_Y};
     use limina_proto::InputEvent as WireEvent;
     use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn physical_handle() -> windows_sys::Win32::Foundation::HANDLE {
-        1usize as windows_sys::Win32::Foundation::HANDLE
-    }
 
     fn event(kind: u16, code: u16, value: i32) -> WireEvent {
         WireEvent { kind, code, value }
@@ -1187,12 +1302,70 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_raw_input_is_not_physical() {
-        let handle = physical_handle();
-        assert!(!raw_input_is_physical(std::ptr::null_mut(), 0));
-        assert!(!raw_input_is_physical(handle, INJECT_TAG));
-        assert!(raw_input_is_physical(handle, 0));
-        assert!(raw_input_is_physical(handle, 0x1234));
+    fn synthetic_raw_input_is_filtered_only_by_the_limina_tag() {
+        assert!(!raw_input_is_physical(INJECT_TAG));
+        assert!(raw_input_is_physical(0));
+        assert!(raw_input_is_physical(0x1234));
+    }
+
+    #[test]
+    fn null_handle_raw_sources_use_one_stable_ambiguous_bucket() {
+        let null = std::ptr::null_mut();
+        assert_eq!(raw_mouse_source(null), NULL_HANDLE_SOURCE_BIT);
+        assert_eq!(
+            raw_mouse_source(null),
+            raw_mouse_source(std::ptr::null_mut())
+        );
+        assert_eq!(raw_mouse_source(1usize as _), 1);
+        assert_eq!(raw_mouse_source(0x1234usize as _), 0x1234);
+    }
+
+    #[test]
+    fn unmapped_key_pressed_while_paused_passes_first_release_after_resume() {
+        let shared = Shared::new();
+        track_paused_unmapped(&shared, 0xFE, true);
+        merge_paused_preheld(&shared);
+        assert!(unmapped_preheld_passthrough(
+            true,
+            &shared.unmapped_preheld,
+            0xFE
+        ));
+        assert!(unmapped_preheld_passthrough(
+            false,
+            &shared.unmapped_preheld,
+            0xFE
+        ));
+        assert!(!unmapped_preheld_passthrough(
+            false,
+            &shared.unmapped_preheld,
+            0xFE
+        ));
+
+        let shared = Shared::new();
+        track_paused_unmapped(&shared, 0xFE, true);
+        track_paused_unmapped(&shared, 0xFE, false);
+        merge_paused_preheld(&shared);
+        assert!(!unmapped_preheld_passthrough(
+            false,
+            &shared.unmapped_preheld,
+            0xFE
+        ));
+    }
+
+    #[test]
+    fn unmapped_key_held_at_resume_is_passed_until_first_release() {
+        let shared = Shared::new();
+        snapshot_preheld_from(&shared, |vk| vk == 0xFE);
+        assert!(unmapped_preheld_passthrough(
+            false,
+            &shared.unmapped_preheld,
+            0xFE
+        ));
+        assert!(!unmapped_preheld_passthrough(
+            false,
+            &shared.unmapped_preheld,
+            0xFE
+        ));
     }
 
     #[test]
@@ -1222,16 +1395,46 @@ mod tests {
         );
         assert_eq!(
             key_destination(false, false, false),
+            KeyDestination::Consume
+        );
+        assert_eq!(
+            key_destination(false, true, false),
+            KeyDestination::PassThrough
+        );
+        assert_eq!(
+            key_destination(true, false, false),
             KeyDestination::PassThrough
         );
     }
 
     #[test]
-    fn synthetic_input_detection_honors_injected_flags_or_tag() {
-        assert!(is_synthetic_input(1, 0, 1));
-        assert!(is_synthetic_input(0, INJECT_TAG, 1));
-        assert!(!is_synthetic_input(0, 0, 1));
-        assert!(!is_synthetic_input(0, 0x1234, 1));
+    fn only_limina_tag_marks_injected_events_synthetic() {
+        assert!(is_limina_injected(INJECT_TAG));
+        assert!(!is_limina_injected(0));
+        assert!(!is_limina_injected(0x1234));
+        // A third-party injected/remapped key (flags are not carried into
+        // this helper) is captured like a physical key while active.
+        let third_party = is_limina_injected(0x1234);
+        assert_eq!(
+            key_destination(third_party, false, true),
+            KeyDestination::Capture
+        );
+        assert_eq!(
+            key_destination(third_party, true, true),
+            KeyDestination::LocalOnly
+        );
+    }
+
+    #[test]
+    fn unmapped_keys_are_consumed_only_while_capture_is_active() {
+        assert_eq!(
+            key_destination(false, false, false),
+            KeyDestination::Consume
+        );
+        assert_eq!(
+            key_destination(false, true, false),
+            KeyDestination::PassThrough
+        );
     }
 
     #[test]

@@ -214,15 +214,172 @@ pub fn relative_motion(dx: i32, dy: i32) -> [Option<WireEvent>; 2] {
     [axis_event(REL_X, dx), axis_event(REL_Y, dy)]
 }
 
-/// Translate a Raw Input mouse report into relative pointer events.
-/// Raw Input may report absolute coordinates (tablets, touchpads in absolute
-/// mode). Those cannot be turned into a relative delta without per-device
-/// state, so they are ignored; the low-level hook still reports buttons.
+/// Translate a stateless Raw Input mouse report into relative pointer events.
+/// Absolute reports need per-source state; use [`RawAbsoluteTracker`] for
+/// those. The low-level hook still reports buttons.
 pub fn raw_mouse_motion(flags: u16, dx: i32, dy: i32) -> [Option<WireEvent>; 2] {
     if flags & MOUSE_MOVE_ABSOLUTE != 0 {
         return [None, None];
     }
     relative_motion(dx, dy)
+}
+
+/// Maximum pixel delta accepted from one absolute report. Larger jumps are
+/// clamped rather than injected as a single cursor teleport.
+pub const MAX_ABSOLUTE_DELTA: i32 = 4096;
+/// Source-id bit reserved for raw devices without a stable device handle.
+/// Such sources share one virtual bucket; a discontinuity only re-baselines
+/// because two different null-handle devices cannot be told apart.
+pub const NULL_HANDLE_SOURCE_BIT: u64 = 1 << 63;
+const RAW_ABSOLUTE_SOURCES: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AbsoluteSourceState {
+    source: u64,
+    x: i32,
+    y: i32,
+    desktop: VirtualDesktop,
+}
+
+/// Per-device absolute-coordinate history for Raw Input mice.
+///
+/// VM, RDP, touchpad, and tablet devices can report `MOUSE_MOVE_ABSOLUTE`
+/// with normalized coordinates instead of relative deltas. Each device keeps
+/// its own previous absolute sample so switching devices cannot manufacture a
+/// jump. The first sample after a reset, a zero-coordinate reset, or a desktop
+/// geometry change only establishes a new baseline; it never emits motion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawAbsoluteTracker {
+    sources: [Option<AbsoluteSourceState>; RAW_ABSOLUTE_SOURCES],
+    next_evict: usize,
+}
+
+impl Default for RawAbsoluteTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RawAbsoluteTracker {
+    pub fn new() -> Self {
+        Self {
+            sources: [None; RAW_ABSOLUTE_SOURCES],
+            next_evict: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.sources = [None; RAW_ABSOLUTE_SOURCES];
+        self.next_evict = 0;
+    }
+
+    pub fn reset_source(&mut self, source: u64) {
+        if let Some(entry) = self
+            .sources
+            .iter_mut()
+            .find(|entry| entry.is_some_and(|entry| entry.source == source))
+        {
+            *entry = None;
+        }
+    }
+
+    /// Translate one Raw Input mouse report for `source`. Absolute reports use
+    /// `desktop` (the primary monitor or virtual desktop selected by the
+    /// report flags); relative reports reset the source's absolute baseline so
+    /// a later mode switch does not compute a stale delta.
+    pub fn raw_mouse_motion(
+        &mut self,
+        source: u64,
+        flags: u16,
+        x: i32,
+        y: i32,
+        desktop: Option<VirtualDesktop>,
+    ) -> [Option<WireEvent>; 2] {
+        if flags & MOUSE_MOVE_ABSOLUTE == 0 {
+            if x != 0 || y != 0 {
+                self.reset_source(source);
+            }
+            return relative_motion(x, y);
+        }
+        let Some(desktop) = desktop.filter(|desktop| desktop.width > 1 && desktop.height > 1)
+        else {
+            self.reset_source(source);
+            return [None, None];
+        };
+        let x = x.clamp(0, ABSOLUTE_MAX);
+        let y = y.clamp(0, ABSOLUTE_MAX);
+        // A zero-coordinate report marks contact/report reset on tablets and
+        // remote sessions. Treat it as a fresh baseline, not a jump to the
+        // desktop origin.
+        if x == 0 && y == 0 {
+            self.reset_source(source);
+            return [None, None];
+        }
+        let state = AbsoluteSourceState {
+            source,
+            x,
+            y,
+            desktop,
+        };
+        let existing = self
+            .sources
+            .iter()
+            .position(|entry| entry.is_some_and(|entry| entry.source == source));
+        let Some(index) = existing else {
+            let index = self
+                .sources
+                .iter()
+                .position(Option::is_none)
+                .unwrap_or_else(|| {
+                    let index = self.next_evict;
+                    self.next_evict = (self.next_evict + 1) % RAW_ABSOLUTE_SOURCES;
+                    index
+                });
+            self.sources[index] = Some(state);
+            return [None, None];
+        };
+        let Some(previous) = self.sources[index] else {
+            self.sources[index] = Some(state);
+            return [None, None];
+        };
+        self.sources[index] = Some(state);
+        if previous.desktop != desktop {
+            return [None, None];
+        }
+        let previous_x = raw_axis_to_pixel(previous.x, desktop.width);
+        let previous_y = raw_axis_to_pixel(previous.y, desktop.height);
+        let current_x = raw_axis_to_pixel(x, desktop.width);
+        let current_y = raw_axis_to_pixel(y, desktop.height);
+        let raw_dx = current_x - previous_x;
+        let raw_dy = current_y - previous_y;
+        if source & NULL_HANDLE_SOURCE_BIT != 0
+            && (raw_dx.abs() > ambiguous_delta_limit(desktop.width)
+                || raw_dy.abs() > ambiguous_delta_limit(desktop.height))
+        {
+            // A null handle cannot distinguish two interleaved devices. Treat
+            // a desktop-implausible discontinuity as a new baseline instead of
+            // clamping it into a teleport; the state was already advanced.
+            return [None, None];
+        }
+        let dx = raw_dx.clamp(-MAX_ABSOLUTE_DELTA, MAX_ABSOLUTE_DELTA);
+        let dy = raw_dy.clamp(-MAX_ABSOLUTE_DELTA, MAX_ABSOLUTE_DELTA);
+        relative_motion(dx, dy)
+    }
+}
+
+fn raw_axis_to_pixel(value: i32, extent: i32) -> i32 {
+    if extent <= 1 {
+        return 0;
+    }
+    let last = i64::from(extent) - 1;
+    (i64::from(value.clamp(0, ABSOLUTE_MAX)) * last / i64::from(ABSOLUTE_MAX)) as i32
+}
+
+fn ambiguous_delta_limit(extent: i32) -> i32 {
+    // A single absolute report covers one pointer frame. One eighth of the
+    // desktop is generous for a real flick while still catching a full-screen
+    // jump between two indistinguishable null-handle sources.
+    (extent / 8).clamp(64, MAX_ABSOLUTE_DELTA)
 }
 
 /// Bounding rectangle of the Windows virtual desktop, in physical pixels.
@@ -453,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_mouse_reports_relative_motion_only() {
+    fn raw_mouse_relative_reports_keep_their_deltas() {
         assert_eq!(
             raw_mouse_motion(MOUSE_MOVE_RELATIVE, 5, -3),
             [Some(rel(REL_X, 5)), Some(rel(REL_Y, -3))]
@@ -463,14 +620,182 @@ mod tests {
             [None, Some(rel(REL_Y, 4))]
         );
         assert_eq!(raw_mouse_motion(MOUSE_MOVE_RELATIVE, 0, 0), [None, None]);
-        assert_eq!(raw_mouse_motion(MOUSE_MOVE_ABSOLUTE, 10, 10), [None, None]);
-        assert_eq!(
-            raw_mouse_motion(MOUSE_MOVE_ABSOLUTE | MOUSE_VIRTUAL_DESKTOP, 10, 10),
-            [None, None]
-        );
         assert_eq!(
             raw_mouse_motion(MOUSE_ATTRIBUTES_CHANGED, 1, 1),
             [Some(rel(REL_X, 1)), Some(rel(REL_Y, 1))]
+        );
+    }
+
+    #[test]
+    fn absolute_mouse_tracks_sources_deltas_and_clamps_jumps() {
+        let desktop = VirtualDesktop::new(0, 0, 65_536, 65_536);
+        let mut tracker = RawAbsoluteTracker::new();
+        // First sample is a baseline only; switching sources never shares it.
+        assert_eq!(
+            tracker.raw_mouse_motion(1, MOUSE_MOVE_ABSOLUTE, 1000, 2000, Some(desktop)),
+            [None, None]
+        );
+        assert_eq!(
+            tracker.raw_mouse_motion(2, MOUSE_MOVE_ABSOLUTE, 30000, 30000, Some(desktop)),
+            [None, None]
+        );
+        assert_eq!(
+            tracker.raw_mouse_motion(1, MOUSE_MOVE_ABSOLUTE, 1010, 1990, Some(desktop)),
+            [Some(rel(REL_X, 10)), Some(rel(REL_Y, -10))]
+        );
+        assert_eq!(
+            tracker.raw_mouse_motion(2, MOUSE_MOVE_ABSOLUTE, 30020, 30000, Some(desktop)),
+            [Some(rel(REL_X, 20)), None]
+        );
+        // A large discontinuity is clamped, not injected as a teleport.
+        assert_eq!(
+            tracker.raw_mouse_motion(1, MOUSE_MOVE_ABSOLUTE, 65535, 65535, Some(desktop)),
+            [
+                Some(rel(REL_X, MAX_ABSOLUTE_DELTA)),
+                Some(rel(REL_Y, MAX_ABSOLUTE_DELTA))
+            ]
+        );
+    }
+
+    #[test]
+    fn absolute_mouse_ignores_first_sample_zero_reset_and_mode_switch() {
+        let desktop = VirtualDesktop::new(0, 0, 1920, 1080);
+        let mut tracker = RawAbsoluteTracker::new();
+        assert_eq!(
+            tracker.raw_mouse_motion(1, MOUSE_MOVE_ABSOLUTE, 32768, 32768, Some(desktop)),
+            [None, None]
+        );
+        // A zero-coordinate report resets the baseline instead of jumping.
+        assert_eq!(
+            tracker.raw_mouse_motion(1, MOUSE_MOVE_ABSOLUTE, 0, 0, Some(desktop)),
+            [None, None]
+        );
+        assert_eq!(
+            tracker.raw_mouse_motion(1, MOUSE_MOVE_ABSOLUTE, 32768, 32768, Some(desktop)),
+            [None, None]
+        );
+        // A zero-motion relative report (for example a button-only report on
+        // an absolute device) must not discard the absolute baseline.
+        assert_eq!(
+            tracker.raw_mouse_motion(1, MOUSE_MOVE_RELATIVE, 0, 0, None),
+            [None, None]
+        );
+        let moved = tracker.raw_mouse_motion(1, MOUSE_MOVE_ABSOLUTE, 33096, 33096, Some(desktop));
+        assert_ne!(moved, [None, None]);
+        // Actual relative motion switches modes and drops absolute history.
+        assert_eq!(
+            tracker.raw_mouse_motion(1, MOUSE_MOVE_RELATIVE, 4, 0, None),
+            [Some(rel(REL_X, 4)), None]
+        );
+        assert_eq!(
+            tracker.raw_mouse_motion(1, MOUSE_MOVE_ABSOLUTE, 32768, 32768, Some(desktop)),
+            [None, None]
+        );
+        // A desktop geometry change establishes a fresh baseline.
+        let virtual_desktop = VirtualDesktop::new(-1920, -200, 3840, 1280);
+        assert_eq!(
+            tracker.raw_mouse_motion(
+                1,
+                MOUSE_MOVE_ABSOLUTE | MOUSE_VIRTUAL_DESKTOP,
+                32768,
+                32768,
+                Some(virtual_desktop)
+            ),
+            [None, None]
+        );
+        let moved = tracker.raw_mouse_motion(
+            1,
+            MOUSE_MOVE_ABSOLUTE | MOUSE_VIRTUAL_DESKTOP,
+            49152,
+            32768,
+            Some(virtual_desktop),
+        );
+        assert_eq!(moved[0], Some(rel(REL_X, 960)));
+        assert_eq!(moved[1], None);
+    }
+
+    #[test]
+    fn ambiguous_null_source_rebaselines_large_jumps_without_motion() {
+        let desktop = VirtualDesktop::new(0, 0, 1920, 1080);
+        let source = NULL_HANDLE_SOURCE_BIT;
+        let mut tracker = RawAbsoluteTracker::new();
+        assert_eq!(
+            tracker.raw_mouse_motion(source, MOUSE_MOVE_ABSOLUTE, 1000, 1000, Some(desktop)),
+            [None, None]
+        );
+        assert_eq!(
+            tracker.raw_mouse_motion(source, MOUSE_MOVE_ABSOLUTE, 60000, 1000, Some(desktop)),
+            [None, None]
+        );
+        // The discontinuity became the new baseline; a nearby next sample is
+        // relative motion again instead of an interleaved-source teleport.
+        let moved =
+            tracker.raw_mouse_motion(source, MOUSE_MOVE_ABSOLUTE, 60200, 1000, Some(desktop));
+        assert_eq!(moved[0], Some(rel(REL_X, 6)));
+        assert_eq!(moved[1], None);
+
+        let desktop = VirtualDesktop::new(0, 0, 3840, 2160);
+        let mut tracker = RawAbsoluteTracker::new();
+        assert_eq!(
+            tracker.raw_mouse_motion(source, MOUSE_MOVE_ABSOLUTE, 1000, 1000, Some(desktop)),
+            [None, None]
+        );
+        assert_eq!(
+            tracker.raw_mouse_motion(source, MOUSE_MOVE_ABSOLUTE, 60000, 1000, Some(desktop)),
+            [None, None]
+        );
+
+        // A null-handle mode switch must reuse/reset the same bucket rather
+        // than resurrect a stale absolute baseline.
+        assert_eq!(
+            tracker.raw_mouse_motion(source, MOUSE_MOVE_RELATIVE, 4, 0, None),
+            [Some(rel(REL_X, 4)), None]
+        );
+        assert_eq!(
+            tracker.raw_mouse_motion(source, MOUSE_MOVE_ABSOLUTE, 60100, 1000, Some(desktop)),
+            [None, None]
+        );
+    }
+
+    #[test]
+    fn absolute_mouse_maps_virtual_desktop_width_and_ignores_bad_geometry() {
+        let desktop = VirtualDesktop::new(-1920, -200, 3840, 1280);
+        let mut tracker = RawAbsoluteTracker::new();
+        assert_eq!(
+            tracker.raw_mouse_motion(
+                7,
+                MOUSE_MOVE_ABSOLUTE | MOUSE_VIRTUAL_DESKTOP,
+                1000,
+                2000,
+                Some(desktop)
+            ),
+            [None, None]
+        );
+        let expected_dx =
+            raw_axis_to_pixel(5000, desktop.width) - raw_axis_to_pixel(1000, desktop.width);
+        let expected_dy =
+            raw_axis_to_pixel(6000, desktop.height) - raw_axis_to_pixel(2000, desktop.height);
+        assert_eq!(
+            tracker.raw_mouse_motion(
+                7,
+                MOUSE_MOVE_ABSOLUTE | MOUSE_VIRTUAL_DESKTOP,
+                5000,
+                6000,
+                Some(desktop)
+            ),
+            [
+                axis_event(REL_X, expected_dx),
+                axis_event(REL_Y, expected_dy)
+            ]
+        );
+        let degenerate = VirtualDesktop::new(0, 0, 1, 0);
+        assert_eq!(
+            tracker.raw_mouse_motion(7, MOUSE_MOVE_ABSOLUTE, 1000, 2000, Some(degenerate)),
+            [None, None]
+        );
+        assert_eq!(
+            tracker.raw_mouse_motion(7, MOUSE_MOVE_ABSOLUTE, 1000, 2000, None),
+            [None, None]
         );
     }
 

@@ -153,6 +153,22 @@ pub fn dpi_to_scale_milli(dpi: u32) -> u16 {
     (dpi.saturating_mul(1000) / 96).clamp(1, u16::MAX as u32) as u16
 }
 
+/// Choose the pixel rectangle used to scale a raw absolute mouse report:
+/// the primary monitor unless `MOUSE_VIRTUAL_DESKTOP` selected the full
+/// virtual desktop. Degenerate rectangles are rejected.
+pub fn raw_mouse_desktop(
+    virtual_desktop: bool,
+    primary: VirtualDesktop,
+    all_desktops: VirtualDesktop,
+) -> Option<VirtualDesktop> {
+    let desktop = if virtual_desktop {
+        all_desktops
+    } else {
+        primary
+    };
+    (desktop.width > 1 && desktop.height > 1).then_some(desktop)
+}
+
 /// Normalize a virtual-desktop point for `MOUSEEVENTF_ABSOLUTE`.
 /// The canonical math lives in [`crate::windows_convert::absolute_normalized`];
 /// this adapter supplies the exclusive monitor bounds and keeps `None` for a
@@ -371,16 +387,40 @@ mod win32 {
         CURSOR_SHOWING, CURSORINFO, ClipCursor, CreateCursor, DestroyCursor, GetCursorInfo,
         GetCursorPos, GetSystemMetrics, HTCLIENT, MKF_MOUSEKEYSON, OCR_APPSTARTING, OCR_CROSS,
         OCR_HAND, OCR_HELP, OCR_IBEAM, OCR_NO, OCR_NORMAL, OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS,
-        OCR_SIZENWSE, OCR_SIZEWE, OCR_UP, OCR_WAIT, SM_CXCURSOR, SM_CXVIRTUALSCREEN, SM_CYCURSOR,
-        SM_CYVIRTUALSCREEN, SM_MOUSEPRESENT, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-        SMTO_ABORTIFHUNG, SMTO_BLOCK, SPI_GETMOUSEKEYS, SPI_SETCURSORS, SPI_SETMOUSEKEYS,
-        SPIF_SENDCHANGE, SYSTEM_CURSOR_ID, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        OCR_SIZENWSE, OCR_SIZEWE, OCR_UP, OCR_WAIT, SM_CXCURSOR, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+        SM_CYCURSOR, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_MOUSEPRESENT, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SMTO_BLOCK, SPI_GETMOUSEKEYS, SPI_SETCURSORS,
+        SPI_SETMOUSEKEYS, SPIF_SENDCHANGE, SYSTEM_CURSOR_ID, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
         SendMessageTimeoutW, SetSystemCursor, SystemParametersInfoW, WM_MOUSEMOVE, WM_NCHITTEST,
         WM_SETCURSOR, WindowFromPoint,
     };
 
     use super::super::hook::INJECT_TAG;
-    use super::{DisplayMonitor, MouseKeys, dpi_to_scale_milli, sort_monitors};
+    use super::{
+        DisplayMonitor, MouseKeys, VirtualDesktop, dpi_to_scale_milli, raw_mouse_desktop,
+        sort_monitors,
+    };
+
+    /// Pixel rectangle used to decode a raw absolute mouse report.
+    pub fn raw_input_desktop(virtual_desktop: bool) -> Option<VirtualDesktop> {
+        // SAFETY: GetSystemMetrics has no pointer arguments.
+        let (left, top, width, height) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        // SAFETY: GetSystemMetrics has no pointer arguments.
+        let (primary_width, primary_height) =
+            unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        raw_mouse_desktop(
+            virtual_desktop,
+            VirtualDesktop::new(0, 0, primary_width, primary_height),
+            VirtualDesktop::new(left, top, width, height),
+        )
+    }
 
     /// Enumerate active monitors with effective DPI.
     pub fn monitors() -> Vec<DisplayMonitor> {
@@ -694,7 +734,7 @@ mod win32 {
 #[cfg(target_os = "windows")]
 pub use win32::{
     clip_cursor, cursor_position, cursor_visible, hide_cursor, monitors, mouse_keys_enabled,
-    mouse_present, move_cursor, restore_cursor_visibility, set_mouse_keys,
+    mouse_present, move_cursor, raw_input_desktop, restore_cursor_visibility, set_mouse_keys,
 };
 
 #[cfg(target_os = "windows")]
@@ -840,6 +880,22 @@ mod tests {
         assert_eq!(outputs[1].id, 1);
         assert_eq!(outputs[1].x, 1920);
         assert!(outputs.iter().all(|output| output.width == 1920));
+    }
+
+    #[test]
+    fn raw_mouse_desktop_selects_primary_or_virtual_bounds() {
+        let primary = VirtualDesktop::new(0, 0, 1920, 1080);
+        let all = VirtualDesktop::new(-1920, -200, 3840, 1280);
+        assert_eq!(raw_mouse_desktop(false, primary, all), Some(primary));
+        assert_eq!(raw_mouse_desktop(true, primary, all), Some(all));
+        assert_eq!(
+            raw_mouse_desktop(false, VirtualDesktop::new(0, 0, 1, 1080), all),
+            None
+        );
+        assert_eq!(
+            raw_mouse_desktop(true, primary, VirtualDesktop::new(0, 0, 1920, 0)),
+            None
+        );
     }
 
     #[test]

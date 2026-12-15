@@ -10,8 +10,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::display::{CursorPark, SystemCursor};
 use super::hook::{
-    EVENT_CHANNEL_CAPACITY, Shared, WindowsMonitorEvent, clear_preheld, resume_capture,
-    run_hook_thread,
+    EVENT_CHANNEL_CAPACITY, Shared, WindowsMonitorEvent, clear_preheld, clear_raw_absolute_state,
+    resume_capture, run_hook_thread,
 };
 use crate::InputCapture;
 use limina_proto::InputEvent as WireEvent;
@@ -111,6 +111,7 @@ impl Capture {
         self.shared.paused.store(true, Ordering::Release);
         self.paused = true;
         clear_preheld(&self.shared);
+        clear_raw_absolute_state(&self.shared);
         self.cursor.restore();
         Ok(())
     }
@@ -146,6 +147,7 @@ impl Capture {
         self.shared.paused.store(true, Ordering::Release);
         self.paused = true;
         clear_preheld(&self.shared);
+        clear_raw_absolute_state(&self.shared);
         self.cursor.restore();
         let Some(thread) = self.thread.take() else {
             return;
