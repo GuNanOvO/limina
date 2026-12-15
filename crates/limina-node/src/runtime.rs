@@ -61,7 +61,7 @@ mod status;
 use bootstrap::run_inner;
 use lease::HandoffState;
 #[cfg(test)]
-use settings::apply_settings_patch;
+use settings::{apply_settings_patch, apply_settings_patch_for};
 
 pub(crate) const CONTROL_CHANNEL: usize = 64;
 const LEASE_TTL_MS: u64 = 300_000;
@@ -1811,7 +1811,7 @@ mod windows_session_policy_tests {
 
 #[cfg(test)]
 mod local_settings_tests {
-    use super::{apply_settings_patch, in_corner_deadzone};
+    use super::{apply_settings_patch, apply_settings_patch_for, in_corner_deadzone};
     use limina_config::LocalSettings;
     use limina_ipc::SettingsPatch;
 
@@ -1829,6 +1829,55 @@ mod local_settings_tests {
             apply_settings_patch(legacy, &patch).expect("unrelated patch must still apply");
         assert!(settings.focus_lock);
         assert!(rules.is_empty());
+    }
+
+    #[test]
+    fn windows_remote_unlock_requires_admin_windows_and_clears_on_disable() {
+        let remote_only = SettingsPatch {
+            remote_unlock: Some(true),
+            ..SettingsPatch::default()
+        };
+        assert!(apply_settings_patch_for(LocalSettings::default(), &remote_only, true).is_err());
+        let (linux, _) = apply_settings_patch_for(LocalSettings::default(), &remote_only, false)
+            .expect("Linux remote unlock stays independent");
+        assert!(linux.remote_unlock);
+        assert!(!linux.allow_admin_windows);
+
+        let enabled = SettingsPatch {
+            allow_admin_windows: Some(true),
+            remote_unlock: Some(true),
+            remote_unlock_keep_after_unlock: Some(true),
+            ..SettingsPatch::default()
+        };
+        let (both, _) = apply_settings_patch_for(LocalSettings::default(), &enabled, true)
+            .expect("Windows both opt-ins");
+        assert!(
+            both.allow_admin_windows && both.remote_unlock && both.remote_unlock_keep_after_unlock
+        );
+
+        let disable = SettingsPatch {
+            allow_admin_windows: Some(false),
+            ..SettingsPatch::default()
+        };
+        let (off, _) = apply_settings_patch_for(both, &disable, true).expect("disable admin");
+        assert!(!off.allow_admin_windows);
+        assert!(!off.remote_unlock);
+        assert!(!off.remote_unlock_keep_after_unlock);
+
+        let legacy = LocalSettings {
+            remote_unlock: true,
+            ..LocalSettings::default()
+        };
+        let (cleared, _) = apply_settings_patch_for(
+            legacy,
+            &SettingsPatch {
+                focus_lock: Some(true),
+                ..SettingsPatch::default()
+            },
+            true,
+        )
+        .expect("unrelated patch clears stale Windows remote unlock");
+        assert!(!cleared.remote_unlock);
     }
 
     #[test]

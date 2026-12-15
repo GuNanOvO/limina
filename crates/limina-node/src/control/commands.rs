@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use limina_ipc::{Command, Reply, ReplyCode, Status};
+use limina_ipc::{Command, PeerIdentity, Reply, ReplyCode, SettingsPatch, Status};
 use limina_layout::{Layout, LayoutAnnounce};
 use limina_proto::{ClipboardMessage, OutputAnnounce};
 use tokio::sync::{mpsc, oneshot};
@@ -24,6 +24,7 @@ pub(super) struct CommandContext {
     pub(super) layout_path: PathBuf,
     pub(super) pairing: Arc<PairingService>,
     pub(super) events: mpsc::Sender<Event>,
+    pub(super) peer: PeerIdentity,
 }
 
 /// How the transport loop finishes a command.
@@ -159,13 +160,24 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
         }
 
         // Receiver-local settings.
-        Command::UpdateSettings { patch } => Outcome::Reply(
-            request(&context.events, |reply| Event::UpdateSettings {
-                patch,
-                reply,
-            })
-            .await,
-        ),
+        Command::UpdateSettings { patch } => {
+            if cfg!(windows)
+                && privileged_windows_opt_in(&patch)
+                && !control_peer_is_elevated(&context.peer)
+            {
+                return Outcome::Reply(Reply::coded(
+                    ReplyCode::SettingsRejected,
+                    "enabling Windows admin-window or lock-screen input requires an elevated control client",
+                ));
+            }
+            Outcome::Reply(
+                request(&context.events, |reply| Event::UpdateSettings {
+                    patch,
+                    reply,
+                })
+                .await,
+            )
+        }
 
         // Diagnostics and daemon lifecycle.
         Command::FeatureUnavailable { feature } => Outcome::Reply(
@@ -181,6 +193,25 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
         Command::Shutdown => {
             Outcome::Reply(request(&context.events, |reply| Event::Shutdown { reply }).await)
         }
+    }
+}
+
+fn privileged_windows_opt_in(patch: &SettingsPatch) -> bool {
+    patch.allow_admin_windows == Some(true) || patch.remote_unlock == Some(true)
+}
+
+fn control_peer_is_elevated(peer: &PeerIdentity) -> bool {
+    #[cfg(windows)]
+    {
+        return peer
+            .pid
+            .and_then(|pid| limina_ipc::process_is_elevated(pid).ok())
+            .unwrap_or(false);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = peer;
+        true
     }
 }
 
@@ -304,4 +335,28 @@ async fn request(
 
 fn daemon_stopped() -> Reply {
     Reply::coded(ReplyCode::DaemonStopped, "daemon stopped")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::privileged_windows_opt_in;
+    use limina_ipc::SettingsPatch;
+
+    #[test]
+    fn privileged_windows_opt_in_detects_only_enabling_patches() {
+        assert!(!privileged_windows_opt_in(&SettingsPatch::default()));
+        assert!(privileged_windows_opt_in(&SettingsPatch {
+            allow_admin_windows: Some(true),
+            ..SettingsPatch::default()
+        }));
+        assert!(privileged_windows_opt_in(&SettingsPatch {
+            remote_unlock: Some(true),
+            ..SettingsPatch::default()
+        }));
+        assert!(!privileged_windows_opt_in(&SettingsPatch {
+            allow_admin_windows: Some(false),
+            remote_unlock: Some(false),
+            ..SettingsPatch::default()
+        }));
+    }
 }

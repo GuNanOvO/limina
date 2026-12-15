@@ -43,8 +43,9 @@ use windows_sys::Win32::Security::{
     ACL, CreateWellKnownSid, DuplicateTokenEx, EqualSid, GetTokenInformation,
     InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SecurityImpersonation,
-    SetSecurityDescriptorDacl, SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_QUERY,
-    TOKEN_USER, TokenPrimary, TokenSessionId, TokenUser, WinLocalSystemSid,
+    SetSecurityDescriptorDacl, SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE,
+    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenPrimary, TokenSessionId,
+    TokenUser, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_APPEND_DATA, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
@@ -698,6 +699,37 @@ fn well_known_sid(kind: i32) -> io::Result<[u32; SID_WORDS]> {
 
 fn local_system_sid() -> io::Result<[u32; SID_WORDS]> {
     well_known_sid(WinLocalSystemSid)
+}
+
+/// Whether the process token for `pid` is elevated (High integrity with the
+/// Administrators token enabled, or LocalSystem).
+pub fn process_is_elevated(pid: u32) -> io::Result<bool> {
+    // SAFETY: OpenProcess returns a new handle owned by `process`.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    let process = OwnedHandle::new(process)?;
+    let mut token = null_mut();
+    // SAFETY: `process` has query-limited access; `token` is a writable slot.
+    if unsafe { OpenProcessToken(process.raw(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let token = OwnedHandle::new(token)?;
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut length = 0u32;
+    // SAFETY: the caller-owned token is live and the output buffer is sized
+    // for TOKEN_ELEVATION.
+    if unsafe {
+        GetTokenInformation(
+            token.raw(),
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut length,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(elevation.TokenIsElevated != 0)
 }
 
 /// Whether the process token for `pid` belongs to LocalSystem.

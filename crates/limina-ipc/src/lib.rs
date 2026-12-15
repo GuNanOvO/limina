@@ -38,8 +38,8 @@ pub use transport::{
 #[cfg(windows)]
 pub use transport::{
     HelperJob, SessionHelper, active_session_id, active_sessions, bind_current_user,
-    bind_system_only, current_session_id, process_alive, process_is_local_system,
-    resolve_default_control_socket, session_locked, spawn_portable_helper,
+    bind_system_only, current_session_id, process_alive, process_is_elevated,
+    process_is_local_system, resolve_default_control_socket, session_locked, spawn_portable_helper,
     spawn_privileged_session_helper, spawn_session_helper, terminate_process,
 };
 #[cfg(windows)]

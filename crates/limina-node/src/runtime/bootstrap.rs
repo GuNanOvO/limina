@@ -22,13 +22,19 @@ pub(super) async fn run_inner(
     let _ = fs::set_permissions(&paths.config_dir, fs::Permissions::from_mode(0o700));
     fs::create_dir_all(&paths.runtime_dir)?;
     let settings_path = paths.settings_path();
-    let settings = match LocalSettings::load(&settings_path) {
+    #[allow(unused_mut)]
+    let mut settings = match LocalSettings::load(&settings_path) {
         Ok(settings) => settings,
         Err(err) => {
             tracing::warn!(target: "limina_node::runtime", %err, "local settings invalid; using defaults");
             LocalSettings::default()
         }
     };
+    #[cfg(windows)]
+    if !settings.allow_admin_windows {
+        settings.remote_unlock = false;
+        settings.remote_unlock_keep_after_unlock = false;
+    }
     let mut shortcut_rules: Vec<Shortcut> = Vec::with_capacity(settings.blocked_shortcuts.len());
     for shortcut in &settings.blocked_shortcuts {
         match parse_shortcut(shortcut) {

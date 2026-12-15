@@ -3,8 +3,18 @@
 use super::*;
 
 pub(super) fn apply_settings_patch(
+    settings: LocalSettings,
+    patch: &SettingsPatch,
+) -> Result<(LocalSettings, Vec<Shortcut>), String> {
+    apply_settings_patch_for(settings, patch, cfg!(windows))
+}
+
+/// Platform-parameterized settings validation so the Windows privileged
+/// invariant can be unit-tested on every host.
+pub(super) fn apply_settings_patch_for(
     mut settings: LocalSettings,
     patch: &SettingsPatch,
+    windows: bool,
 ) -> Result<(LocalSettings, Vec<Shortcut>), String> {
     if let Some(shortcuts) = &patch.blocked_shortcuts {
         let mut normalized = Vec::with_capacity(shortcuts.len());
@@ -34,7 +44,19 @@ pub(super) fn apply_settings_patch(
     if let Some(lock) = patch.focus_lock {
         settings.focus_lock = lock;
     }
+    if let Some(allow_admin_windows) = patch.allow_admin_windows {
+        settings.allow_admin_windows = allow_admin_windows;
+        if windows && !allow_admin_windows {
+            // Re-enabling the privileged helper later must not silently
+            // re-arm the lock/UAC secure-desktop opt-in.
+            settings.remote_unlock = false;
+            settings.remote_unlock_keep_after_unlock = false;
+        }
+    }
     if let Some(remote_unlock) = patch.remote_unlock {
+        if windows && remote_unlock && !settings.allow_admin_windows {
+            return Err("remote_unlock requires allow_admin_windows on Windows".to_owned());
+        }
         settings.remote_unlock = remote_unlock;
         if !remote_unlock {
             settings.remote_unlock_keep_after_unlock = false;
@@ -44,13 +66,20 @@ pub(super) fn apply_settings_patch(
         settings.remote_unlock_grace_ms = grace_ms;
     }
     if let Some(keep_after_unlock) = patch.remote_unlock_keep_after_unlock {
+        if keep_after_unlock && windows && !settings.allow_admin_windows {
+            return Err(
+                "remote_unlock_keep_after_unlock requires allow_admin_windows on Windows"
+                    .to_owned(),
+            );
+        }
         if keep_after_unlock && !settings.remote_unlock {
             return Err("remote_unlock_keep_after_unlock requires remote_unlock".to_owned());
         }
         settings.remote_unlock_keep_after_unlock = keep_after_unlock;
     }
-    if let Some(allow_admin_windows) = patch.allow_admin_windows {
-        settings.allow_admin_windows = allow_admin_windows;
+    if windows && !settings.allow_admin_windows {
+        settings.remote_unlock = false;
+        settings.remote_unlock_keep_after_unlock = false;
     }
     if let Some(shortcut) = patch.emergency_shortcut.clone() {
         settings.emergency_shortcut = shortcut;

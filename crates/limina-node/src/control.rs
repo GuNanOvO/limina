@@ -147,6 +147,7 @@ pub(crate) async fn serve_control(
             }
         };
         let peer = connection.peer_identity().clone();
+        let control_peer = peer.clone();
         let peer_pid = peer.pid;
         // Authenticode verification (Windows) and the Unix cmdline fallback
         // canonicalize paths; both block, so keep them off the accept loop.
@@ -199,6 +200,7 @@ pub(crate) async fn serve_control(
                 pairing,
                 events,
                 clipboard_tx,
+                control_peer,
             )
             .await
             {
@@ -208,6 +210,7 @@ pub(crate) async fn serve_control(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_control(
     mut connection: ControlConnection,
     status: Arc<Mutex<Status>>,
@@ -216,6 +219,7 @@ pub(crate) async fn handle_control(
     pairing: Arc<PairingService>,
     events: mpsc::Sender<Event>,
     clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
+    peer: PeerIdentity,
 ) -> io::Result<()> {
     let context = CommandContext {
         status,
@@ -223,6 +227,7 @@ pub(crate) async fn handle_control(
         layout_path,
         pairing,
         events,
+        peer,
     };
     // Keep the control connection alive. The desktop bridge deliberately uses
     // one long-lived socket for Approach/Edge; closing after one request made

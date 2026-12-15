@@ -161,16 +161,20 @@ pub(crate) fn update_remote_unlock(
 }
 
 pub(crate) fn update_admin_windows(socket: &Path, enabled: bool, json: bool) -> ExitCode {
-    send_reply(
-        socket,
-        &Command::UpdateSettings {
-            patch: SettingsPatch {
-                allow_admin_windows: Some(enabled),
-                ..SettingsPatch::default()
-            },
-        },
-        json,
-    )
+    let patch = if enabled {
+        SettingsPatch {
+            allow_admin_windows: Some(true),
+            ..SettingsPatch::default()
+        }
+    } else {
+        SettingsPatch {
+            allow_admin_windows: Some(false),
+            remote_unlock: Some(false),
+            remote_unlock_keep_after_unlock: Some(false),
+            ..SettingsPatch::default()
+        }
+    };
+    send_reply(socket, &Command::UpdateSettings { patch }, json)
 }
 
 pub(crate) fn name_command(socket: &Path, action: NameCommand) -> ExitCode {
