@@ -26,8 +26,8 @@ DAILY CONTROL
   limina operate --release      Release the remote target
   limina reconnect              Reconnect to the network
   limina network pause|resume   Pause or resume the active network
-  limina remote-unlock on|off [--keep-after-unlock]
-                                Accept input while locked
+  limina remote-unlock on|off [--keep-after-unlock] [--grace-ms MS]
+                                Accept input while locked (grace 0..=300000ms)
 
 LOCAL SETTINGS
   limina name show|set          Show or change this device's name
@@ -52,6 +52,8 @@ EXAMPLES
   limina pair join --connect 192.0.2.20:7382 --code 12345678
   limina operate desk
   limina name set Studio
+  limina topology move desk --x 1920 --y 0
+  limina remote-unlock on --grace-ms 60000
   limina capture off
 "
 )]
@@ -199,6 +201,9 @@ pub(crate) enum CommandLine {
         /// Keep the authenticated remote input source after unlock (valid with `on`).
         #[arg(long)]
         keep_after_unlock: bool,
+        /// Remote-unlock grace in milliseconds (0..=300000, valid with `on`).
+        #[arg(long, value_name = "MS")]
+        grace_ms: Option<u64>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -641,6 +646,20 @@ pub(crate) enum TopologyCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Move a device to canvas coordinates without changing its links.
+    Move {
+        /// Device name, full ID, or unique ID prefix.
+        name_or_id: String,
+        /// Shared canvas X coordinate in logical pixels.
+        #[arg(long, allow_hyphen_values = true, value_name = "X")]
+        x: i32,
+        /// Shared canvas Y coordinate in logical pixels.
+        #[arg(long, allow_hyphen_values = true, value_name = "Y")]
+        y: i32,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Link a device on one side of this device.
     Link {
         /// Device name, full ID, or unique ID prefix.
@@ -689,7 +708,8 @@ impl CommandLine {
             Self::Topology { action } => match action {
                 TopologyCommand::Show { json }
                 | TopologyCommand::Link { json, .. }
-                | TopologyCommand::Unlink { json, .. } => *json,
+                | TopologyCommand::Unlink { json, .. }
+                | TopologyCommand::Move { json, .. } => *json,
             },
             Self::Network { action } => match action {
                 NetworkCommand::List { json }
@@ -841,6 +861,7 @@ mod tests {
             CommandLine::RemoteUnlock {
                 action: ToggleAction::On,
                 keep_after_unlock: false,
+                grace_ms: None,
                 json: false
             }
         ));
@@ -849,6 +870,7 @@ mod tests {
             CommandLine::RemoteUnlock {
                 action: ToggleAction::On,
                 keep_after_unlock: true,
+                grace_ms: None,
                 json: false
             }
         ));
@@ -857,9 +879,35 @@ mod tests {
             CommandLine::RemoteUnlock {
                 action: ToggleAction::Off,
                 keep_after_unlock: false,
+                grace_ms: None,
                 json: false
             }
         ));
+        assert!(matches!(
+            parse_cli(&[
+                "limina",
+                "remote-unlock",
+                "on",
+                "--keep-after-unlock",
+                "--grace-ms",
+                "60000",
+                "--json"
+            ]),
+            CommandLine::RemoteUnlock {
+                action: ToggleAction::On,
+                keep_after_unlock: true,
+                grace_ms: Some(60_000),
+                json: true
+            }
+        ));
+        assert!(Cli::try_parse_from([
+            "limina",
+            "remote-unlock",
+            "on",
+            "--grace-ms",
+            "-1"
+        ])
+        .is_err());
         assert!(matches!(
             parse_cli(&["limina", "shutdown"]),
             CommandLine::Shutdown {
@@ -1241,6 +1289,59 @@ mod tests {
     }
 
     #[test]
+    fn topology_move_parses_coordinates_and_rejects_invalid_geometry() {
+        let CommandLine::Topology {
+            action: TopologyCommand::Move {
+                name_or_id,
+                x,
+                y,
+                json,
+            },
+        } = parse_cli(&[
+            "limina",
+            "topology",
+            "move",
+            "Desk",
+            "--x",
+            "1920",
+            "--y",
+            "-1080",
+            "--json",
+        ])
+        else {
+            panic!("topology move");
+        };
+        assert_eq!(name_or_id, "Desk");
+        assert_eq!(x, 1920);
+        assert_eq!(y, -1080);
+        assert!(json);
+        assert!(!parse_cli(&[
+            "limina", "topology", "move", "desk", "--x", "-1", "--y", "-2"
+        ])
+        .json_requested());
+        for invalid in [
+            vec!["limina", "topology", "move", "desk", "--x", "0"],
+            vec!["limina", "topology", "move", "desk", "--y", "0"],
+            vec!["limina", "topology", "move", "desk", "--x", "nope", "--y", "0"],
+            vec![
+                "limina",
+                "topology",
+                "move",
+                "desk",
+                "--x",
+                "2147483648",
+                "--y",
+                "0",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(invalid.iter().copied()).is_err(),
+                "invalid geometry must fail CLI parsing: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
     fn remaining_json_flags_parse_and_are_detected() {
         let cases: &[&[&str]] = &[
             &["limina", "peers", "--json"],
@@ -1258,6 +1359,9 @@ mod tests {
             ],
             &[
                 "limina", "topology", "unlink", "desk", "--side", "right", "--json",
+            ],
+            &[
+                "limina", "topology", "move", "desk", "--x", "10", "--y", "20", "--json",
             ],
             &["limina", "reconnect", "--json"],
             &["limina", "block", "list", "--json"],

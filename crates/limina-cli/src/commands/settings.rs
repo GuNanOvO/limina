@@ -124,12 +124,23 @@ pub(crate) fn update_focus_lock(socket: &Path, locked: bool, json: bool) -> Exit
     )
 }
 
-fn remote_unlock_patch(enabled: bool, keep_after_unlock: bool) -> Result<SettingsPatch, String> {
+fn remote_unlock_patch(
+    enabled: bool,
+    keep_after_unlock: bool,
+    grace_ms: Option<u64>,
+) -> Result<SettingsPatch, String> {
     if !enabled && keep_after_unlock {
         return Err("--keep-after-unlock is only valid with `remote-unlock on`".to_owned());
     }
+    if !enabled && grace_ms.is_some() {
+        return Err("--grace-ms is only valid with `remote-unlock on`".to_owned());
+    }
+    if grace_ms.is_some_and(|milliseconds| milliseconds > 300_000) {
+        return Err("--grace-ms must be between 0 and 300000 milliseconds".to_owned());
+    }
     Ok(SettingsPatch {
         remote_unlock: Some(enabled),
+        remote_unlock_grace_ms: grace_ms,
         remote_unlock_keep_after_unlock: Some(enabled && keep_after_unlock),
         ..SettingsPatch::default()
     })
@@ -139,9 +150,10 @@ pub(crate) fn update_remote_unlock(
     socket: &Path,
     enabled: bool,
     keep_after_unlock: bool,
+    grace_ms: Option<u64>,
     json: bool,
 ) -> ExitCode {
-    let patch = match remote_unlock_patch(enabled, keep_after_unlock) {
+    let patch = match remote_unlock_patch(enabled, keep_after_unlock, grace_ms) {
         Ok(patch) => patch,
         Err(err) => return fail_for(json, err),
     };
@@ -485,14 +497,36 @@ mod tests {
 
     #[test]
     fn remote_unlock_patch_round_trips_keep_after_unlock_and_rejects_off_flag() {
-        let patch = remote_unlock_patch(true, true).expect("keep enabled");
+        let patch = remote_unlock_patch(true, true, None).expect("keep enabled");
         assert_eq!(patch.remote_unlock, Some(true));
         assert_eq!(patch.remote_unlock_keep_after_unlock, Some(true));
-        let patch = remote_unlock_patch(false, false).expect("off path");
+        assert_eq!(patch.remote_unlock_grace_ms, None);
+        let patch = remote_unlock_patch(false, false, None).expect("off path");
         assert_eq!(patch.remote_unlock, Some(false));
         assert_eq!(patch.remote_unlock_keep_after_unlock, Some(false));
-        let error = remote_unlock_patch(false, true).expect_err("off with keep flag");
+        assert_eq!(patch.remote_unlock_grace_ms, None);
+        let error = remote_unlock_patch(false, true, None).expect_err("off with keep flag");
         assert!(error.contains("--keep-after-unlock"));
+    }
+
+    #[test]
+    fn remote_unlock_grace_is_optional_bounded_and_rejected_with_off() {
+        let patch = remote_unlock_patch(true, false, Some(0)).expect("zero grace");
+        assert_eq!(patch.remote_unlock, Some(true));
+        assert_eq!(patch.remote_unlock_keep_after_unlock, Some(false));
+        assert_eq!(patch.remote_unlock_grace_ms, Some(0));
+        let patch = remote_unlock_patch(true, true, Some(300_000)).expect("maximum grace");
+        assert_eq!(patch.remote_unlock, Some(true));
+        assert_eq!(patch.remote_unlock_keep_after_unlock, Some(true));
+        assert_eq!(patch.remote_unlock_grace_ms, Some(300_000));
+        let patch = remote_unlock_patch(true, false, None).expect("preserve grace");
+        assert_eq!(patch.remote_unlock_grace_ms, None);
+        let error = remote_unlock_patch(true, false, Some(300_001)).expect_err("too large");
+        assert!(error.contains("--grace-ms"));
+        assert!(error.contains("300000"));
+        let error = remote_unlock_patch(false, false, Some(1000)).expect_err("off with grace");
+        assert!(error.contains("--grace-ms"));
+        assert!(error.contains("remote-unlock on"));
     }
 
     #[test]

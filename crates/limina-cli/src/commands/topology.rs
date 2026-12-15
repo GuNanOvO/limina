@@ -38,6 +38,12 @@ enum TopologyEdit {
 
 pub(crate) fn topology_command(socket: &Path, action: TopologyCommand) -> ExitCode {
     match action {
+        TopologyCommand::Move {
+            name_or_id,
+            x,
+            y,
+            json,
+        } => move_topology_node(socket, &name_or_id, x, y, json),
         TopologyCommand::Show { json } => match fetch_status_detailed(socket) {
             Ok(status) => {
                 if json {
@@ -188,6 +194,69 @@ fn peer_outputs_for(status: &Status, peer: PeerId) -> Option<&[OutputAnnounce]> 
         .iter()
         .find(|view| view.peer_id.eq_ignore_ascii_case(&peer_id))
         .map(|view| view.outputs.as_slice())
+}
+
+fn move_topology_node(
+    socket: &Path,
+    name_or_id: &str,
+    x: i32,
+    y: i32,
+    json: bool,
+) -> ExitCode {
+    let status = match fetch_status_detailed(socket) {
+        Ok(status) => status,
+        Err(err) => return err.exit(json),
+    };
+    if status.active_network.is_none() {
+        return fail_for(json, "no active network");
+    }
+    let local = match parse_peer_id(&status.local_peer_id) {
+        Some(peer) => peer,
+        None => {
+            return fail_for(
+                json,
+                format!(
+                    "daemon reported an invalid local peer id: {:?}",
+                    status.local_peer_id
+                ),
+            );
+        }
+    };
+    let Some(topology) = status.topology.as_ref() else {
+        return fail_for(json, "active network has no topology");
+    };
+    let target = match resolve_node(topology, name_or_id) {
+        Ok(node) => node.peer,
+        Err(err) => return fail_for(json, err),
+    };
+    let updated = match plan_topology_move(topology, local, target, x, y) {
+        Ok(topology) => topology,
+        Err(err) => return fail_for(json, err),
+    };
+    send_reply(socket, &Command::SetTopology { topology: updated }, json)
+}
+
+fn plan_topology_move(
+    topology: &TopologyAnnounce,
+    local: PeerId,
+    target: PeerId,
+    x: i32,
+    y: i32,
+) -> Result<TopologyAnnounce, String> {
+    let mut graph = Topology::from_announcement(topology.clone()).map_err(invalid_topology)?;
+    if !graph.contains(local) {
+        return Err(format!(
+            "local peer {} is not in the active topology",
+            hex(&local.0)
+        ));
+    }
+    match graph
+        .set_position(local, target, x, y)
+        .map_err(|err| layout_error_text(&err))?
+    {
+        Some(updated) => Ok(updated),
+        None => Ok(topology.clone()),
+    }
 }
 
 fn edit_topology(
@@ -1010,6 +1079,73 @@ mod tests {
         .expect_err("unknown remote output");
         assert!(err.contains("has no output 9"));
         assert!(!err.contains("invalid topology"));
+    }
+
+    #[test]
+    fn move_topology_preserves_nodes_edges_and_alignment() {
+        let local = peer(1);
+        let target = peer(2);
+        let mut graph = topology_graph();
+        graph.edges = vec![
+            topology_edge(local, Side::Right, target, 0, 0),
+            topology_edge(target, Side::Left, local, 0, 0),
+        ];
+        let updated = plan_topology_move(&graph, local, target, 3200, -450).expect("move");
+        assert_eq!(updated.revision, graph.revision + 1);
+        assert_eq!(updated.author, local);
+        assert_eq!(updated.aligned, graph.aligned);
+        assert_eq!(updated.edges, graph.edges);
+        assert_eq!(updated.nodes.len(), graph.nodes.len());
+        let moved = updated
+            .nodes
+            .iter()
+            .find(|node| node.peer == target)
+            .expect("moved node");
+        assert_eq!((moved.x, moved.y), (3200, -450));
+        for original in &graph.nodes {
+            if original.peer != target {
+                let now = updated
+                    .nodes
+                    .iter()
+                    .find(|node| node.peer == original.peer)
+                    .expect("preserved node");
+                assert_eq!(now, original);
+            }
+        }
+        let unchanged = plan_topology_move(&graph, local, target, 1920, 0).expect("no-op move");
+        assert_eq!(unchanged, graph);
+        let local_moved = plan_topology_move(&graph, local, local, -10, 20).expect("local move");
+        assert_eq!(
+            local_moved
+                .nodes
+                .iter()
+                .find(|node| node.peer == local)
+                .expect("local")
+                .x,
+            -10
+        );
+    }
+
+    #[test]
+    fn move_topology_reports_unknown_stale_and_invalid_geometry_errors() {
+        let local = peer(1);
+        let graph = topology_graph();
+        let err = plan_topology_move(&graph, local, peer(0xee), 1, 2).expect_err("unknown peer");
+        assert!(err.contains("not in the active topology"));
+        let stale = layout_error_text(&LayoutError::StaleRevision);
+        assert!(stale.contains("stale"));
+
+        let mut malformed = graph.clone();
+        malformed.edges = vec![topology_edge(local, Side::Right, peer(2), 0, 0)];
+        let err = plan_topology_move(&malformed, local, peer(2), 100, 100).expect_err("bad edges");
+        assert!(err.contains("invalid topology"));
+        assert!(err.contains("reciprocal"));
+
+        let mut no_local = graph;
+        no_local.nodes.retain(|node| node.peer != local);
+        let err = plan_topology_move(&no_local, local, peer(2), 100, 100)
+            .expect_err("missing local node");
+        assert!(err.contains("local peer"));
     }
 
     #[test]

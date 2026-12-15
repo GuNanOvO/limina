@@ -280,6 +280,163 @@ fn stop_server(path: &PathBuf, stop: Arc<AtomicBool>, handle: JoinHandle<()>) {
     let _ = fs::remove_file(path);
 }
 
+fn capture_requests_server(
+    path: PathBuf,
+    requests: usize,
+    first_is_status: bool,
+) -> JoinHandle<Vec<serde_json::Value>> {
+    let listener = UnixListener::bind(&path).expect("bind capture socket");
+    thread::spawn(move || {
+        let mut captured = Vec::with_capacity(requests);
+        for index in 0..requests {
+            let (mut stream, _) = listener.accept().expect("accept capture client");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone capture stream"));
+            let mut request = String::new();
+            reader
+                .read_line(&mut request)
+                .expect("read capture request");
+            let value: serde_json::Value =
+                serde_json::from_str(request.trim()).expect("decode capture request");
+            let reply = if index == 0 && first_is_status {
+                Reply::ok("status", Some(base_status()))
+            } else {
+                Reply::ok("ok", Some(base_status()))
+            };
+            let text = serde_json::to_string(&reply).expect("encode capture reply");
+            stream
+                .write_all(text.as_bytes())
+                .expect("write capture reply");
+            stream.write_all(b"\n").expect("write capture newline");
+            stream.flush().expect("flush capture reply");
+            captured.push(value);
+        }
+        captured
+    })
+}
+
+#[test]
+fn topology_move_sends_set_topology_preserving_links_and_emits_json() {
+    let path = temp_socket("topology-move");
+    let path_text = path.to_string_lossy().into_owned();
+    let server = capture_requests_server(path.clone(), 2, true);
+    let output = run_limina(&[
+        "--control-socket",
+        &path_text,
+        "topology",
+        "move",
+        "DESK",
+        "--x",
+        "3000",
+        "--y",
+        "-240",
+        "--json",
+    ]);
+    let captured = server.join().expect("join capture server");
+    let _ = fs::remove_file(&path);
+    assert!(
+        output.status.success(),
+        "topology move failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply = parse_single_json(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(reply["ok"], true);
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0]["cmd"], "status");
+    assert_eq!(captured[1]["cmd"], "set_topology");
+    let topology = &captured[1]["topology"];
+    assert_eq!(topology["nodes"].as_array().expect("nodes").len(), 2);
+    assert_eq!(topology["edges"].as_array().expect("edges").len(), 2);
+    let desk = topology["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .find(|node| node["name"] == "desk")
+        .expect("desk node");
+    assert_eq!(desk["x"], 3000);
+    assert_eq!(desk["y"], -240);
+}
+
+#[test]
+fn remote_unlock_grace_json_patches_only_supplied_grace() {
+    let path = temp_socket("remote-unlock-grace");
+    let path_text = path.to_string_lossy().into_owned();
+    let server = capture_requests_server(path.clone(), 1, false);
+    let output = run_limina(&[
+        "--control-socket",
+        &path_text,
+        "remote-unlock",
+        "on",
+        "--keep-after-unlock",
+        "--grace-ms",
+        "60000",
+        "--json",
+    ]);
+    let captured = server.join().expect("join capture server");
+    let _ = fs::remove_file(&path);
+    assert!(output.status.success());
+    let reply = parse_single_json(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(reply["ok"], true);
+    assert_eq!(captured[0]["cmd"], "update_settings");
+    assert_eq!(captured[0]["patch"]["remote_unlock"], true);
+    assert_eq!(captured[0]["patch"]["remote_unlock_keep_after_unlock"], true);
+    assert_eq!(captured[0]["patch"]["remote_unlock_grace_ms"], 60000);
+
+    let path = temp_socket("remote-unlock-no-grace");
+    let path_text = path.to_string_lossy().into_owned();
+    let server = capture_requests_server(path.clone(), 1, false);
+    let output = run_limina(&[
+        "--control-socket",
+        &path_text,
+        "remote-unlock",
+        "on",
+        "--json",
+    ]);
+    let captured = server.join().expect("join capture server");
+    let _ = fs::remove_file(&path);
+    assert!(output.status.success());
+    assert_eq!(captured[0]["cmd"], "update_settings");
+    assert!(captured[0]["patch"].get("remote_unlock_grace_ms").is_none());
+    assert_eq!(captured[0]["patch"]["remote_unlock_keep_after_unlock"], false);
+}
+
+#[test]
+fn remote_unlock_grace_rejects_invalid_values_without_connecting() {
+    let path = temp_socket("remote-unlock-grace-invalid");
+    let path_text = path.to_string_lossy().into_owned();
+    for (args, expected) in [
+        (
+            vec![
+                "--control-socket",
+                path_text.as_str(),
+                "remote-unlock",
+                "on",
+                "--grace-ms",
+                "300001",
+                "--json",
+            ],
+            vec!["--grace-ms", "300000"],
+        ),
+        (
+            vec![
+                "--control-socket",
+                path_text.as_str(),
+                "remote-unlock",
+                "off",
+                "--grace-ms",
+                "1000",
+                "--json",
+            ],
+            vec!["--grace-ms", "remote-unlock on"],
+        ),
+    ] {
+        let output = run_limina(&args);
+        assert_rejected_without_connection(&output, &expected);
+        let error = parse_single_json(&String::from_utf8_lossy(&output.stderr));
+        assert_eq!(error["ok"], false);
+    }
+}
+
 #[test]
 fn failed_reply_is_written_to_stderr() {
     let path = temp_socket("error-reply");
@@ -403,6 +560,16 @@ fn every_json_command_emits_one_json_document_on_stdout() {
             "--json",
         ],
         &["topology", "unlink", "desk", "--side", "right", "--json"],
+        &[
+            "topology",
+            "move",
+            "desk",
+            "--x",
+            "3000",
+            "--y",
+            "-240",
+            "--json",
+        ],
         &["reconnect", "--json"],
         &["block", "list", "--json"],
         &["block", "add", "Super+L", "--json"],
@@ -415,6 +582,14 @@ fn every_json_command_emits_one_json_document_on_stdout() {
         &["resume-network", "--json"],
         &["remote-unlock", "on", "--json"],
         &["remote-unlock", "on", "--keep-after-unlock", "--json"],
+        &[
+            "remote-unlock",
+            "on",
+            "--keep-after-unlock",
+            "--grace-ms",
+            "60000",
+            "--json",
+        ],
         &["name", "show", "--json"],
         &["name", "set", "Studio", "--json"],
         &["conflict", "get", "--json"],
@@ -488,6 +663,16 @@ fn failed_json_replies_write_one_json_document_to_stderr() {
         &["topology", "show", "--json"],
         &["topology", "link", "desk", "--side", "right", "--json"],
         &["topology", "unlink", "desk", "--side", "right", "--json"],
+        &[
+            "topology",
+            "move",
+            "desk",
+            "--x",
+            "3000",
+            "--y",
+            "-240",
+            "--json",
+        ],
         &["block", "list", "--json"],
         &["block", "add", "Super+L", "--json"],
         &["block", "remove", "Super+L", "--json"],
@@ -527,6 +712,7 @@ fn failed_json_replies_write_one_json_document_to_stderr() {
         &["capture", "on", "--json"],
         &["resume-network", "--json"],
         &["remote-unlock", "on", "--json"],
+        &["remote-unlock", "on", "--grace-ms", "60000", "--json"],
     ];
     for command in cases {
         let args = socket_args(&path_text, command);

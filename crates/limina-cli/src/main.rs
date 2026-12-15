@@ -135,11 +135,13 @@ fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCod
         CommandLine::RemoteUnlock {
             action,
             keep_after_unlock,
+            grace_ms,
             json,
         } => settings::update_remote_unlock(
             &socket,
             matches!(action, ToggleAction::On),
             keep_after_unlock,
+            grace_ms,
             json,
         ),
         CommandLine::Block { action } => settings::block_command(&socket, action),
