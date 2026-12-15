@@ -1481,6 +1481,9 @@ impl Runtime {
             Event::NetworkActivate { id, reply } => self.on_network_activate(id, reply).await,
             Event::NetworkLeave { network, reply } => self.on_network_leave(network, reply).await,
             Event::NetworkClose { network, reply } => self.on_network_close(network, reply).await,
+            Event::NetworkRename { id, name, reply } => {
+                self.on_network_rename(id, name, reply).await
+            }
             Event::SetDeviceName { name, reply } => self.on_set_device_name(name, reply).await,
             Event::Away { reply } => self.on_away(reply).await,
             Event::ResumeNetwork { reply } => self.on_resume_network(reply).await,
@@ -4210,6 +4213,41 @@ mod runtime_event_tests {
             let announcement = shared.lock().expect("announcement mutex");
             assert_eq!(announcement.network_id.as_deref(), Some(home.as_str()));
             assert_eq!(announcement.network_name.as_deref(), Some("home"));
+        }
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_network_rename(home.clone(), " Home Studio ".to_owned(), reply_tx)
+            .await;
+        let reply = reply_rx.await.expect("rename reply");
+        assert!(reply.ok, "{reply:?}");
+        {
+            let announcement = shared.lock().expect("announcement mutex");
+            assert_eq!(announcement.network_id.as_deref(), Some(home.as_str()));
+            assert_eq!(announcement.network_name.as_deref(), Some("Home Studio"));
+        }
+        {
+            let status = runtime.shared_status.lock().expect("status mutex");
+            assert_eq!(status.active_network.as_deref(), Some(home.as_str()));
+            assert_eq!(
+                status
+                    .networks
+                    .iter()
+                    .find(|network| network.id == home)
+                    .map(|network| network.name.as_str()),
+                Some("Home Studio")
+            );
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_network_rename(home.clone(), "bad\nname".to_owned(), reply_tx)
+            .await;
+        let reply = reply_rx.await.expect("invalid rename reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ReplyCode::InvalidSettings));
+        {
+            let announcement = shared.lock().expect("announcement mutex");
+            assert_eq!(announcement.network_name.as_deref(), Some("Home Studio"));
         }
 
         let office = join_network(runtime, "office");

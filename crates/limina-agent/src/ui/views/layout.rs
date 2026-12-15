@@ -2,7 +2,10 @@ use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
-use crate::model::{Action, DeviceDirectory, Model, action_enabled};
+use crate::model::{
+    Action, DeviceDirectory, Model, action_enabled, editable_active_network_name,
+    normalized_network_name,
+};
 
 pub(crate) use crate::model::peer_hex;
 
@@ -208,6 +211,68 @@ fn side_display(side: limina_proto::Side) -> Key {
         limina_proto::Side::Bottom => Key::CommonSideBottom,
     }
 }
+fn network_name_control(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    network: &limina_ipc::NetworkView,
+    actions: &UnboundedSender<Action>,
+) {
+    if let Some(mut draft) = model.network_name_draft.clone() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(label(t(Key::LayoutActiveNetwork)));
+        });
+        ui.add_space(3.0);
+        let mut submit = false;
+        let mut cancel = false;
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut draft)
+                    .desired_width(200.0)
+                    .char_limit(128),
+            );
+            changed = response.changed();
+            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                submit = true;
+            }
+            if AgentApp::primary_button(ui, t(Key::CommonSave), 72.0).clicked() {
+                submit = true;
+            }
+            if AgentApp::ghost_button(ui, t(Key::CommonCancel)).clicked() {
+                cancel = true;
+            }
+        });
+        if changed {
+            model.network_name_draft = Some(draft.clone());
+        }
+        if submit {
+            match normalized_network_name(&draft) {
+                Ok(name) => {
+                    model.network_name_draft = Some(draft);
+                    let _ = actions.send(Action::NetworkRename(name));
+                }
+                Err(error) => {
+                    model.network_name_draft = Some(draft);
+                    model.error = Some(error);
+                }
+            }
+        } else if cancel {
+            model.network_name_draft = None;
+            model.error = None;
+        }
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(label(t(Key::LayoutActiveNetwork)));
+            if AgentApp::secondary_button(ui, t(Key::CommonRename), 86.0).clicked() {
+                model.network_name_draft = Some(editable_active_network_name(&model.status));
+                model.error = None;
+            }
+        });
+        ui.add_space(3.0);
+        ui.label(display(i18n::display_network_name(&network.name), 18.0));
+    }
+}
+
 pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
     ui.add_space(16.0);
     ui.label(display(t(Key::LayoutTitle), 29.0));
@@ -263,9 +328,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     };
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(label(t(Key::LayoutActiveNetwork)));
-        ui.add_space(3.0);
-        ui.label(display(i18n::display_network_name(&network.name), 18.0));
+        network_name_control(ui, model, &network, actions);
         let count = topology.nodes().len().to_string();
         ui.label(secondary(i18n::format(
             Key::CommonMembers,
@@ -988,7 +1051,7 @@ mod tests {
             .iter()
             .filter(|(text, _)| rename.contains(&text.as_str()))
             .map(|(_, center)| *center)
-            .next()
+            .max_by(|a, b| a.y.total_cmp(&b.y))
             .expect("single-device Rename control missing");
         let _ = click_at(&ctx, screen, &mut model, &actions, rename_pos);
         assert!(
@@ -1020,6 +1083,141 @@ mod tests {
         assert!(
             renamed,
             "single-device Rename save did not send Action::SetDeviceName"
+        );
+    }
+
+    fn multi_device_model() -> Model {
+        let (mut model, _) = single_device_model();
+        let local = limina_proto::PeerId([1; 16]);
+        let remote = limina_proto::PeerId([2; 16]);
+        let mut topology = limina_layout::Topology::empty(local, "Studio");
+        topology.upsert_node(remote, "desk").expect("remote node");
+        let mut announce = topology
+            .set_edge(local, local, limina_proto::Side::Right, remote)
+            .expect("edge");
+        announce.revision = 2;
+        model.status.topology = Some(announce.clone());
+        if let Some(network) = model.status.networks.first_mut() {
+            network.topology = Some(announce);
+        }
+        model
+    }
+
+    #[test]
+    fn single_device_network_rename_saves_trimmed_name() {
+        let (mut model, _) = single_device_model();
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        let rename = [
+            i18n::text(i18n::Lang::En, Key::CommonRename),
+            i18n::text(i18n::Lang::Zh, Key::CommonRename),
+        ];
+        let mut centers = Vec::new();
+        for _ in 0..2 {
+            let output = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
+            centers = output_text_centers(&output);
+        }
+        let network_rename_pos = centers
+            .iter()
+            .filter(|(text, _)| rename.contains(&text.as_str()))
+            .map(|(_, center)| *center)
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("network Rename control missing");
+        let _ = click_at(&ctx, screen, &mut model, &actions, network_rename_pos);
+        assert_eq!(model.network_name_draft.as_deref(), Some("Home"));
+        assert!(model.device_name_draft.is_none());
+        model.network_name_draft = Some(" Home 2 ".to_owned());
+        let save = [
+            i18n::text(i18n::Lang::En, Key::CommonSave),
+            i18n::text(i18n::Lang::Zh, Key::CommonSave),
+        ];
+        for _ in 0..2 {
+            let output = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
+            centers = output_text_centers(&output);
+        }
+        let save_pos = centers
+            .iter()
+            .filter(|(text, _)| save.contains(&text.as_str()))
+            .map(|(_, center)| *center)
+            .next()
+            .expect("network Save control missing");
+        let _ = click_at(&ctx, screen, &mut model, &actions, save_pos);
+        let mut renamed = false;
+        while let Ok(action) = received.try_recv() {
+            if matches!(action, Action::NetworkRename(name) if name == "Home 2") {
+                renamed = true;
+            }
+        }
+        assert!(
+            renamed,
+            "network Rename save did not send trimmed Action::NetworkRename"
+        );
+        assert_eq!(model.network_name_draft.as_deref(), Some(" Home 2 "));
+    }
+
+    #[test]
+    fn multi_device_layout_also_exposes_network_rename() {
+        let mut model = multi_device_model();
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1200.0));
+        let rename = [
+            i18n::text(i18n::Lang::En, Key::CommonRename),
+            i18n::text(i18n::Lang::Zh, Key::CommonRename),
+        ];
+        let mut centers = Vec::new();
+        for _ in 0..2 {
+            let output = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
+            centers = output_text_centers(&output);
+        }
+        let network_rename_pos = centers
+            .iter()
+            .filter(|(text, _)| rename.contains(&text.as_str()))
+            .map(|(_, center)| *center)
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("multi-device network Rename control missing");
+        let _ = click_at(&ctx, screen, &mut model, &actions, network_rename_pos);
+        assert_eq!(model.network_name_draft.as_deref(), Some("Home"));
+        assert!(model.device_name_draft.is_none());
+    }
+
+    #[test]
+    fn invalid_network_rename_keeps_draft_and_shows_localized_error() {
+        let (mut model, _) = single_device_model();
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        model.network_name_draft = Some("   ".to_owned());
+        let save = [
+            i18n::text(i18n::Lang::En, Key::CommonSave),
+            i18n::text(i18n::Lang::Zh, Key::CommonSave),
+        ];
+        let mut centers = Vec::new();
+        for _ in 0..2 {
+            let output = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
+            centers = output_text_centers(&output);
+        }
+        let save_pos = centers
+            .iter()
+            .filter(|(text, _)| save.contains(&text.as_str()))
+            .map(|(_, center)| *center)
+            .next()
+            .expect("network Save control missing");
+        let _ = click_at(&ctx, screen, &mut model, &actions, save_pos);
+        assert_eq!(
+            model.error.as_deref(),
+            Some(t(Key::ErrorNetworkNameInvalid))
+        );
+        assert_eq!(model.network_name_draft.as_deref(), Some("   "));
+        assert!(
+            !received
+                .try_recv()
+                .is_ok_and(|action| matches!(action, Action::NetworkRename(_))),
+            "invalid network name must not dispatch rename"
         );
     }
 

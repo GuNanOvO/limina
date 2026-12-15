@@ -92,6 +92,14 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
             })
             .await,
         ),
+        Command::NetworkRename { id, name } => Outcome::Reply(
+            request(&context.events, |reply| Event::NetworkRename {
+                id,
+                name,
+                reply,
+            })
+            .await,
+        ),
         Command::SetTopology { topology } => Outcome::Reply(
             request(&context.events, |reply| Event::SetTopology {
                 topology,

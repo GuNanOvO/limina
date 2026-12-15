@@ -495,6 +495,66 @@ pub(super) async fn set_device_name(socket: &Path, model: &Arc<Mutex<Model>>, na
     }
 }
 
+pub(super) async fn rename_network(socket: &Path, model: &Arc<Mutex<Model>>, name: String) {
+    let name = match normalized_network_name(&name) {
+        Ok(name) => name,
+        Err(error) => {
+            set_error(model, error);
+            return;
+        }
+    };
+    let id = if let Ok(model) = model.lock() {
+        model.status.active_network.clone()
+    } else {
+        None
+    };
+    let Some(id) = id else {
+        set_error(model, t(Key::ErrorCodeNoActiveNetwork).to_owned());
+        return;
+    };
+    if let Ok(mut model) = model.lock() {
+        model.busy = true;
+        model.error = None;
+    }
+    let result = control(
+        socket,
+        &Command::NetworkRename {
+            id: id.clone(),
+            name: name.clone(),
+        },
+    )
+    .await;
+    match result {
+        Ok(reply) if reply.ok => {
+            apply_reply(model, reply);
+            if let Ok(mut model) = model.lock() {
+                if let Some(network) = model
+                    .status
+                    .networks
+                    .iter_mut()
+                    .find(|network| network.id == id)
+                {
+                    network.name = name.clone();
+                }
+                model.network_name_draft = None;
+                model.notice = Some(i18n::format(
+                    Key::NoticeNetworkRenamed,
+                    &[("network", &name)],
+                ));
+            }
+        }
+        Ok(reply) => {
+            let error = if reply.code == Some(ReplyCode::InvalidSettings) {
+                t(Key::ErrorNetworkNameInvalid).to_owned()
+            } else {
+                reply_error_text(&reply)
+            };
+            set_error(model, error);
+        }
+        Err(err) => set_error(model, err),
+    }
+}
+
 pub(super) async fn update_settings(
     socket: &Path,
     model: &Arc<Mutex<Model>>,

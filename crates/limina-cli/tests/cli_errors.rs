@@ -358,6 +358,37 @@ fn topology_move_sends_set_topology_preserving_links_and_emits_json() {
 }
 
 #[test]
+fn network_rename_resolves_name_and_emits_json() {
+    let path = temp_socket("network-rename");
+    let path_text = path.to_string_lossy().into_owned();
+    let server = capture_requests_server(path.clone(), 2, true);
+    let output = run_limina(&[
+        "--control-socket",
+        &path_text,
+        "network",
+        "rename",
+        "home",
+        " Office ",
+        "--json",
+    ]);
+    let captured = server.join().expect("join capture server");
+    let _ = fs::remove_file(&path);
+    assert!(
+        output.status.success(),
+        "network rename failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply = parse_single_json(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(reply["ok"], true);
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0]["cmd"], "status");
+    assert_eq!(captured[1]["cmd"], "network_rename");
+    assert_eq!(captured[1]["id"], "0123456789abcdef0123456789abcdef");
+    assert_eq!(captured[1]["name"], " Office ");
+}
+
+#[test]
 fn remote_unlock_grace_json_patches_only_supplied_grace() {
     let path = temp_socket("remote-unlock-grace");
     let path_text = path.to_string_lossy().into_owned();
@@ -543,6 +574,7 @@ fn every_json_command_emits_one_json_document_on_stdout() {
         &["network", "activate", "home", "--json"],
         &["network", "leave", "--yes", "--json"],
         &["network", "close", "--yes", "--json"],
+        &["network", "rename", "home", "Office", "--json"],
         &["network", "pause", "--json"],
         &["network", "resume", "--json"],
         &["topology", "show", "--json"],
@@ -658,6 +690,7 @@ fn failed_json_replies_write_one_json_document_to_stderr() {
         &["network", "activate", "home", "--json"],
         &["network", "leave", "--yes", "--json"],
         &["network", "close", "--yes", "--json"],
+        &["network", "rename", "home", "Office", "--json"],
         &["network", "pause", "--json"],
         &["network", "resume", "--json"],
         &["topology", "show", "--json"],
@@ -1028,6 +1061,7 @@ fn json_resolution_and_discovery_errors_are_structured() {
     for command in [
         &["network", "activate", "missing", "--json"][..],
         &["network", "leave", "missing", "--yes", "--json"][..],
+        &["network", "rename", "missing", "Office", "--json"][..],
         &["topology", "link", "missing", "--side", "right", "--json"][..],
     ] {
         let output = run_owned(&socket_args(&path_text, command));

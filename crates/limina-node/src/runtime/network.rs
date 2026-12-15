@@ -1,6 +1,42 @@
 use super::*;
 
 impl Runtime {
+    pub(super) async fn on_network_rename(
+        &mut self,
+        id: String,
+        name: String,
+        reply: oneshot::Sender<Reply>,
+    ) {
+        let renamed = self
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .rename(&id, &name);
+        match renamed {
+            Ok(name) => {
+                self.refresh_discovery_announcement();
+                refresh_network_status(
+                    &self.shared_status,
+                    &self.network_state,
+                    &self.peer_store,
+                    &self.connected,
+                );
+                let _ = reply.send(Reply::ok(format!("network {id} renamed to {name}"), None));
+            }
+            Err(err) => {
+                let message = err.to_string();
+                let code = if message.starts_with("network name must be") {
+                    ReplyCode::InvalidSettings
+                } else if message == "unknown network" || message == "network is closed" {
+                    ReplyCode::NetworkNotActive
+                } else {
+                    ReplyCode::NetworkSetupFailed
+                };
+                let _ = reply.send(Reply::coded(code, message).with_param("network", id));
+            }
+        }
+    }
+
     pub(super) async fn on_network_create(
         &mut self,
         requested_name: Option<String>,

@@ -99,6 +99,11 @@ pub(crate) enum Event {
         network: String,
         reply: oneshot::Sender<Reply>,
     },
+    NetworkRename {
+        id: String,
+        name: String,
+        reply: oneshot::Sender<Reply>,
+    },
     SetDeviceName {
         name: String,
         reply: oneshot::Sender<Reply>,

@@ -116,6 +116,7 @@ pub struct Model {
     pub shortcut_capture: Option<ShortcutCapture>,
     pub emergency_capture: Option<ShortcutCapture>,
     pub device_name_draft: Option<String>,
+    pub network_name_draft: Option<String>,
 }
 
 pub(crate) fn pretty_key(name: &str) -> String {
@@ -782,6 +783,7 @@ impl Default for Model {
             shortcut_capture: None,
             emergency_capture: None,
             device_name_draft: None,
+            network_name_draft: None,
         }
     }
 }
@@ -819,6 +821,7 @@ pub enum Action {
     NetworkActivate(String),
     NetworkLeave(String),
     NetworkClose(String),
+    NetworkRename(String),
     Discover,
     Discovered {
         token: u64,
@@ -1009,6 +1012,15 @@ pub fn editable_local_device_name(status: &Status) -> String {
         .local_name
         .as_deref()
         .and_then(|name| clean_device_name(Some(name)))
+        .unwrap_or_default()
+}
+
+pub fn editable_active_network_name(status: &Status) -> String {
+    status
+        .active_network
+        .as_deref()
+        .and_then(|id| status.networks.iter().find(|network| network.id == id))
+        .map(|network| network.name.trim().to_owned())
         .unwrap_or_default()
 }
 
@@ -1322,6 +1334,22 @@ pub fn normalized_device_name(raw: &str) -> Result<String, String> {
     }
 }
 
+pub fn network_name_error(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if raw.chars().any(char::is_control) || name.is_empty() || name.len() > 128 {
+        Some(t(Key::ErrorNetworkNameInvalid).to_owned())
+    } else {
+        None
+    }
+}
+
+pub fn normalized_network_name(raw: &str) -> Result<String, String> {
+    match network_name_error(raw) {
+        Some(error) => Err(error),
+        None => Ok(raw.trim().to_owned()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1604,6 +1632,123 @@ mod tests {
         let model = model.lock().expect("model mutex");
         assert_eq!(model.status.local_name.as_deref(), Some("Studio"));
         assert!(model.device_name_draft.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_dispatches_network_rename_action() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept agent");
+                let mut line = String::new();
+                BufReader::new(&mut stream)
+                    .read_line(&mut line)
+                    .await
+                    .expect("read control request");
+                let status = Status {
+                    active_network: Some("net-1".to_owned()),
+                    networks: vec![limina_ipc::NetworkView {
+                        id: "net-1".to_owned(),
+                        name: "Office".to_owned(),
+                        active: true,
+                        closed: false,
+                        membership_epoch: 1,
+                        members: Vec::new(),
+                        topology: None,
+                    }],
+                    ..Default::default()
+                };
+                if line == "{\"cmd\":\"network_rename\",\"id\":\"net-1\",\"name\":\"Office\"}\n" {
+                    let reply = serde_json::to_string(&Reply::ok("ok", Some(status)))
+                        .expect("serialize rename reply")
+                        + "\n";
+                    stream
+                        .write_all(reply.as_bytes())
+                        .await
+                        .expect("write rename reply");
+                } else {
+                    assert_eq!(line, "{\"cmd\":\"status\"}\n");
+                    let reply = serde_json::to_string(&Reply::ok("status", Some(status)))
+                        .expect("serialize status reply")
+                        + "\n";
+                    stream
+                        .write_all(reply.as_bytes())
+                        .await
+                        .expect("write status reply");
+                    break;
+                }
+            }
+        });
+        let model = Arc::new(Mutex::new(Model {
+            status: Status {
+                active_network: Some("net-1".to_owned()),
+                networks: vec![limina_ipc::NetworkView {
+                    id: "net-1".to_owned(),
+                    name: "Home".to_owned(),
+                    active: true,
+                    closed: false,
+                    membership_epoch: 1,
+                    members: Vec::new(),
+                    topology: None,
+                }],
+                ..Default::default()
+            },
+            network_name_draft: Some("Office".to_owned()),
+            ..Default::default()
+        }));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker(
+            socket,
+            model.clone(),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        actions_tx
+            .send(Action::NetworkRename("Office".to_owned()))
+            .expect("queue rename");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("control server completes")
+            .expect("control server");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let done = model
+                    .lock()
+                    .map(|model| {
+                        model
+                            .status
+                            .networks
+                            .first()
+                            .is_some_and(|network| network.name == "Office")
+                            && model.network_name_draft.is_none()
+                    })
+                    .unwrap_or(false);
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker handles network rename reply");
+        worker_handle.abort();
+        let _ = worker_handle.await;
+        let model = model.lock().expect("model mutex");
+        assert_eq!(
+            model
+                .status
+                .networks
+                .first()
+                .map(|network| network.name.as_str()),
+            Some("Office")
+        );
+        assert!(model.network_name_draft.is_none());
     }
 
     #[cfg(unix)]
@@ -2215,6 +2360,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn network_name_validation_matches_daemon_rules() {
+        set_lang(Lang::En);
+        for invalid in ["", "   ", "bad\nname", "bad\tname", "bad\r"] {
+            assert!(
+                network_name_error(invalid).is_some(),
+                "accepted {invalid:?}"
+            );
+        }
+        assert!(network_name_error(&"a".repeat(129)).is_some());
+        assert!(network_name_error(" Home ").is_none());
+        assert_eq!(
+            normalized_network_name(" Home ").expect("valid network name"),
+            "Home"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn set_device_name_updates_status_and_clears_draft() {
@@ -2281,6 +2443,220 @@ mod tests {
         );
         assert_eq!(invalid.device_name_draft.as_deref(), Some("node"));
         assert!(!invalid.busy);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rename_network_updates_status_and_clears_draft() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept agent");
+            let mut request = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut request)
+                .await
+                .expect("read control request");
+            assert_eq!(
+                request,
+                "{\"cmd\":\"network_rename\",\"id\":\"net-1\",\"name\":\"Office\"}\n"
+            );
+            let status = Status {
+                active_network: Some("net-1".to_owned()),
+                networks: vec![limina_ipc::NetworkView {
+                    id: "net-1".to_owned(),
+                    name: "Office".to_owned(),
+                    active: true,
+                    closed: false,
+                    membership_epoch: 1,
+                    members: Vec::new(),
+                    topology: None,
+                }],
+                ..Default::default()
+            };
+            let reply = serde_json::to_string(&Reply::ok("ok", Some(status)))
+                .expect("serialize rename reply")
+                + "\n";
+            stream
+                .write_all(reply.as_bytes())
+                .await
+                .expect("write rename reply");
+        });
+        let model = Arc::new(Mutex::new(Model {
+            status: Status {
+                active_network: Some("net-1".to_owned()),
+                networks: vec![limina_ipc::NetworkView {
+                    id: "net-1".to_owned(),
+                    name: "Home".to_owned(),
+                    active: true,
+                    closed: false,
+                    membership_epoch: 1,
+                    members: Vec::new(),
+                    topology: None,
+                }],
+                ..Default::default()
+            },
+            network_name_draft: Some(" Office ".to_owned()),
+            error: Some("old error".to_owned()),
+            ..Default::default()
+        }));
+        rename_network(&socket, &model, " Office ".to_owned()).await;
+        server.await.expect("control server completes");
+        let model = model.lock().expect("model mutex");
+        assert_eq!(
+            model
+                .status
+                .networks
+                .first()
+                .map(|network| network.name.as_str()),
+            Some("Office")
+        );
+        assert!(model.network_name_draft.is_none());
+        let expected_notice = i18n::format(Key::NoticeNetworkRenamed, &[("network", "Office")]);
+        assert_eq!(model.notice.as_deref(), Some(expected_notice.as_str()));
+        assert!(model.error.is_none());
+        assert!(!model.busy);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rename_network_preserves_draft_on_local_and_daemon_errors() {
+        let model = Arc::new(Mutex::new(Model {
+            status: Status {
+                active_network: Some("net-1".to_owned()),
+                ..Default::default()
+            },
+            network_name_draft: Some("   ".to_owned()),
+            ..Default::default()
+        }));
+        rename_network(
+            Path::new("/nonexistent/limina-agent-test.sock"),
+            &model,
+            "   ".to_owned(),
+        )
+        .await;
+        {
+            let model = model.lock().expect("model mutex");
+            assert_eq!(
+                model.error.as_deref(),
+                Some(t(Key::ErrorNetworkNameInvalid))
+            );
+            assert_eq!(model.network_name_draft.as_deref(), Some("   "));
+            assert!(!model.busy);
+        }
+
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept agent");
+            let mut request = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut request)
+                .await
+                .expect("read control request");
+            assert_eq!(
+                request,
+                "{\"cmd\":\"network_rename\",\"id\":\"net-1\",\"name\":\"Bad\"}\n"
+            );
+            let reply = serde_json::to_string(
+                &Reply::coded(ReplyCode::InvalidSettings, "invalid network name")
+                    .with_param("network", "net-1"),
+            )
+            .expect("serialize rename error")
+                + "\n";
+            stream
+                .write_all(reply.as_bytes())
+                .await
+                .expect("write rename reply");
+        });
+        let daemon_error = Arc::new(Mutex::new(Model {
+            status: Status {
+                active_network: Some("net-1".to_owned()),
+                ..Default::default()
+            },
+            network_name_draft: Some(" Bad ".to_owned()),
+            ..Default::default()
+        }));
+        rename_network(&socket, &daemon_error, " Bad ".to_owned()).await;
+        server.await.expect("control server completes");
+        let daemon_error = daemon_error.lock().expect("model mutex");
+        assert_eq!(
+            daemon_error.error.as_deref(),
+            Some(t(Key::ErrorNetworkNameInvalid))
+        );
+        assert_eq!(daemon_error.network_name_draft.as_deref(), Some(" Bad "));
+        assert!(!daemon_error.busy);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_preserves_network_name_draft() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept agent");
+            let mut request = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut request)
+                .await
+                .expect("read control request");
+            assert_eq!(request, "{\"cmd\":\"status\"}\n");
+            let status = Status {
+                active_network: Some("net-1".to_owned()),
+                networks: vec![limina_ipc::NetworkView {
+                    id: "net-1".to_owned(),
+                    name: "Home Updated".to_owned(),
+                    active: true,
+                    closed: false,
+                    membership_epoch: 1,
+                    members: Vec::new(),
+                    topology: None,
+                }],
+                ..Default::default()
+            };
+            let reply = serde_json::to_string(&Reply::ok("status", Some(status)))
+                .expect("serialize status reply")
+                + "\n";
+            stream
+                .write_all(reply.as_bytes())
+                .await
+                .expect("write status reply");
+        });
+        let model = Arc::new(Mutex::new(Model {
+            status: Status {
+                active_network: Some("net-1".to_owned()),
+                networks: vec![limina_ipc::NetworkView {
+                    id: "net-1".to_owned(),
+                    name: "Home".to_owned(),
+                    active: true,
+                    closed: false,
+                    membership_epoch: 1,
+                    members: Vec::new(),
+                    topology: None,
+                }],
+                ..Default::default()
+            },
+            network_name_draft: Some("Unsaved".to_owned()),
+            ..Default::default()
+        }));
+        refresh(&socket, &model).await;
+        server.await.expect("status server completes");
+        let model = model.lock().expect("model mutex");
+        assert_eq!(model.network_name_draft.as_deref(), Some("Unsaved"));
+        assert_eq!(
+            model
+                .status
+                .networks
+                .first()
+                .map(|network| network.name.as_str()),
+            Some("Home Updated")
+        );
     }
 
     #[test]

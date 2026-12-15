@@ -110,6 +110,11 @@ pub enum Command {
     NetworkClose {
         network: String,
     },
+    /// Rename a stored, non-closed network's local display label.
+    NetworkRename {
+        id: String,
+        name: String,
+    },
     /// Set the local device display name. Persisted locally.
     SetDeviceName {
         name: String,
@@ -972,6 +977,13 @@ mod tests {
             (
                 Command::NetworkCreate { name: None },
                 r#"{"cmd":"network_create","name":null}"#,
+            ),
+            (
+                Command::NetworkRename {
+                    id: "net-1".to_owned(),
+                    name: "Home".to_owned(),
+                },
+                r#"{"cmd":"network_rename","id":"net-1","name":"Home"}"#,
             ),
             (
                 Command::Layout {

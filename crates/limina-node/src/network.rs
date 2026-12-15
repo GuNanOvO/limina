@@ -219,6 +219,34 @@ impl NetworkState {
         Ok(true)
     }
 
+    /// Rename a stored, non-closed network while preserving its identity and
+    /// activation state. Returns the normalized display name.
+    pub fn rename(
+        &mut self,
+        id: &str,
+        raw_name: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        if raw_name.chars().any(char::is_control) {
+            return Err("network name must be 1-128 bytes without control characters".into());
+        }
+        let name = raw_name.trim();
+        if name.is_empty() || name.len() > 128 {
+            return Err("network name must be 1-128 bytes without control characters".into());
+        }
+        let Some(mut record) = self.store.get(id).cloned() else {
+            return Err("unknown network".into());
+        };
+        if record.closed {
+            return Err("network is closed".into());
+        }
+        if record.name == name {
+            return Ok(name.to_owned());
+        }
+        record.name = name.to_owned();
+        self.store.upsert(record)?;
+        Ok(name.to_owned())
+    }
+
     /// Remove the active network from this node. Other networks stay dormant.
     pub fn leave_active(&mut self) -> Result<Option<String>, Box<dyn std::error::Error>> {
         let Some(id) = self.store.active().map(ToOwned::to_owned) else {
@@ -821,5 +849,83 @@ mod tests {
             before.iter().all(|edge| after.contains(edge)),
             "placing a new member must not rewrite existing edges"
         );
+    }
+    #[test]
+    fn rename_normalizes_and_preserves_network_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = PeerId([1; 16]);
+        let other = PeerId([2; 16]);
+        let path = dir.path().join("networks.toml");
+        let store = NetworkStore::load(&path).expect("load");
+        let mut state = NetworkState::load(store, local).expect("state");
+        let home = state.create_active("home").expect("home");
+        state.add_member(other, "other").expect("member");
+        let topology = state.topology().expect("topology").announcement();
+        let second = state.create("second").expect("second").0;
+        let before = state.store().get(&home).cloned().expect("record");
+        let epoch = before.membership_epoch;
+        let topology_before = state.topology().expect("topology").announcement();
+
+        assert_eq!(
+            state.rename(&second, "  Office  ").expect("rename dormant"),
+            "Office"
+        );
+        assert_eq!(state.active(), Some(home.as_str()));
+        assert_eq!(
+            state.topology().expect("topology").announcement(),
+            topology_before
+        );
+        assert_eq!(
+            state.rename(&home, " Home 2 ").expect("rename active"),
+            "Home 2"
+        );
+        let renamed = state.store().get(&home).expect("renamed record");
+        assert_eq!(renamed.name, "Home 2");
+        assert_eq!(renamed.id, before.id);
+        assert_eq!(renamed.closed, before.closed);
+        assert_eq!(renamed.membership_epoch, epoch);
+        assert_eq!(renamed.topology, before.topology);
+        assert_eq!(renamed.removed_members, before.removed_members);
+        assert_eq!(state.active(), Some(home.as_str()));
+        assert_eq!(state.topology().expect("topology").announcement(), topology);
+        drop(state);
+
+        let store = NetworkStore::load(&path).expect("reload");
+        let state = NetworkState::load(store, local).expect("state reload");
+        assert_eq!(
+            state.store().get(&home).map(|record| record.name.as_str()),
+            Some("Home 2")
+        );
+        assert_eq!(
+            state
+                .store()
+                .get(&second)
+                .map(|record| record.name.as_str()),
+            Some("Office")
+        );
+        assert_eq!(state.active(), Some(home.as_str()));
+        drop((state, dir));
+    }
+
+    #[test]
+    fn rename_rejects_invalid_unknown_and_closed_networks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = PeerId([1; 16]);
+        let store = NetworkStore::load(dir.path().join("networks.toml")).expect("load");
+        let mut state = NetworkState::load(store, local).expect("state");
+        let id = state.create_active("home").expect("network");
+        let original = state.store().get(&id).expect("record").clone();
+        let too_long = "a".repeat(129);
+        for invalid in ["", "   ", "bad\nname", "bad\tname", too_long.as_str()] {
+            assert!(state.rename(&id, invalid).is_err(), "accepted {invalid:?}");
+            assert_eq!(state.store().get(&id).expect("record").name, original.name);
+        }
+        assert!(state.rename("missing", "Home 2").is_err());
+        state.close_network(&id, 2).expect("close");
+        let err = state.rename(&id, "Home 2").expect_err("closed rejected");
+        assert!(err.to_string().contains("closed"));
+        let closed = state.store().get(&id).expect("closed record");
+        assert_eq!(closed.name, original.name);
+        assert!(closed.closed);
     }
 }

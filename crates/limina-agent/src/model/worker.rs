@@ -514,6 +514,10 @@ pub async fn worker(
                 }
                 refresh(&socket, &model).await;
             }
+            Action::NetworkRename(name) => {
+                rename_network(&socket, &model, name).await;
+                refresh(&socket, &model).await;
+            }
             Action::Discover => {
                 discovery_token = discovery_token.wrapping_add(1);
                 let token = discovery_token;

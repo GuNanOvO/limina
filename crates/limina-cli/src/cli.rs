@@ -527,6 +527,16 @@ pub(crate) enum NetworkCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Rename a stored network.
+    Rename {
+        /// Network name, full ID, or unique ID prefix.
+        id: String,
+        /// New display name.
+        name: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Temporarily pause the active network without leaving it.
     Pause {
         /// Emit machine-readable JSON.
@@ -717,6 +727,7 @@ impl CommandLine {
                 | NetworkCommand::Activate { json, .. }
                 | NetworkCommand::Leave { json, .. }
                 | NetworkCommand::Close { json, .. }
+                | NetworkCommand::Rename { json, .. }
                 | NetworkCommand::Pause { json }
                 | NetworkCommand::Resume { json } => *json,
             },

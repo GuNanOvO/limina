@@ -44,6 +44,7 @@ pub(crate) fn network_command(socket: &Path, action: NetworkCommand) -> ExitCode
         | NetworkCommand::Activate { json, .. }
         | NetworkCommand::Leave { json, .. }
         | NetworkCommand::Close { json, .. }
+        | NetworkCommand::Rename { json, .. }
         | NetworkCommand::Pause { json }
         | NetworkCommand::Resume { json } => *json,
     };
@@ -131,6 +132,16 @@ pub(crate) fn network_command(socket: &Path, action: NetworkCommand) -> ExitCode
                 return fail_for(json, err);
             }
             Command::NetworkClose { network }
+        }
+        NetworkCommand::Rename { id, name, .. } => {
+            let status = match fetch_status_detailed(socket) {
+                Ok(status) => status,
+                Err(err) => return err.exit(json),
+            };
+            match resolve_network(&status, &id) {
+                Ok(id) => Command::NetworkRename { id, name },
+                Err(err) => return fail_for(json, err),
+            }
         }
         NetworkCommand::Pause { .. } => return send_reply(socket, &Command::Away, json),
         NetworkCommand::Resume { .. } => return send_reply(socket, &Command::ResumeNetwork, json),
@@ -265,6 +276,26 @@ mod tests {
                     json: false
                 }
             }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "network", "rename", "home", "Home 2"]),
+            CommandLine::Network {
+                action: NetworkCommand::Rename {
+                    id,
+                    name,
+                    json: false
+                }
+            } if id == "home" && name == "Home 2"
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "network", "rename", "home", "Studio", "--json"]),
+            CommandLine::Network {
+                action: NetworkCommand::Rename {
+                    id,
+                    name,
+                    json: true
+                }
+            } if id == "home" && name == "Studio"
         ));
         assert!(matches!(
             parse_cli(&["limina", "network", "pause", "--json"]),
