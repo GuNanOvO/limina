@@ -222,6 +222,11 @@ pub enum Command {
     UpdateSettings {
         patch: SettingsPatch,
     },
+    /// Return a bounded tail of the locally configured service log for
+    /// authenticated local diagnostics.
+    ReadNodeLog {
+        max_lines: u16,
+    },
 }
 
 /// Receiver-local preference changes. This is deliberately separate from

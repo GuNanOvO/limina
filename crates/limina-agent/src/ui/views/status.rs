@@ -333,13 +333,22 @@ pub(crate) fn unlock_grace_label(status: &limina_ipc::Status) -> String {
     }
 }
 
-fn status_header(ui: &mut egui::Ui, model: &mut Model, title: &str, detail: &str) {
+fn status_header(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    title: &str,
+    detail: &str,
+    actions: &UnboundedSender<Action>,
+) {
     ui.add_space(20.0);
     ui.horizontal(|ui| {
         ui.label(display(title, 29.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if AgentApp::secondary_button(ui, t(Key::StatusDiagnostics), 96.0).clicked() {
                 model.diagnostics_open = true;
+                model.node_log_tail = None;
+                model.node_log_loading = true;
+                let _ = actions.send(Action::LoadNodeLog);
             }
         });
     });
@@ -502,7 +511,13 @@ fn emergency_footer(ui: &mut egui::Ui, model: &Model) {
 }
 
 fn offline_status_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
-    status_header(ui, model, t(focus_title(model)), t(focus_detail(model)));
+    status_header(
+        ui,
+        model,
+        t(focus_title(model)),
+        t(focus_detail(model)),
+        actions,
+    );
     ui.add_space(18.0);
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -539,7 +554,13 @@ fn offline_status_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unbounded
 }
 
 fn welcome_status_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
-    status_header(ui, model, t(focus_title(model)), &status_sentence(model));
+    status_header(
+        ui,
+        model,
+        t(focus_title(model)),
+        &status_sentence(model),
+        actions,
+    );
     ui.add_space(18.0);
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -562,7 +583,13 @@ fn single_device_status_view(
     let network_name = network
         .as_ref()
         .map_or_else(|| t(Key::CommonNone).to_owned(), |(_, name)| name.clone());
-    status_header(ui, model, t(focus_title(model)), &status_sentence(model));
+    status_header(
+        ui,
+        model,
+        t(focus_title(model)),
+        &status_sentence(model),
+        actions,
+    );
     ui.add_space(14.0);
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -602,7 +629,13 @@ fn multi_device_status_view(
     let network_name = network
         .as_ref()
         .map_or_else(|| t(Key::CommonNone).to_owned(), |(_, name)| name.clone());
-    status_header(ui, model, t(focus_title(model)), &status_sentence(model));
+    status_header(
+        ui,
+        model,
+        t(focus_title(model)),
+        &status_sentence(model),
+        actions,
+    );
     if model.status.session == "blocked" {
         if let Some(reason) = model.status.capture_block_reason.as_deref() {
             ui.add_space(4.0);

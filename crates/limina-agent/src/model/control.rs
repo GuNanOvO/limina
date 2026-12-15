@@ -4,7 +4,7 @@ use limina_ipc::ControlClient;
 
 pub(super) fn command_timeout(command: &Command) -> Duration {
     match command {
-        Command::Status | Command::Shutdown => Duration::from_secs(2),
+        Command::Status | Command::Shutdown | Command::ReadNodeLog { .. } => Duration::from_secs(2),
         _ => Duration::from_secs(40),
     }
 }

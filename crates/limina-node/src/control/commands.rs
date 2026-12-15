@@ -180,6 +180,7 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
         }
 
         // Diagnostics and daemon lifecycle.
+        Command::ReadNodeLog { max_lines } => Outcome::Reply(read_node_log(max_lines)),
         Command::FeatureUnavailable { feature } => Outcome::Reply(
             Reply::coded(
                 ReplyCode::NotImplemented,
@@ -194,6 +195,54 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
             Outcome::Reply(request(&context.events, |reply| Event::Shutdown { reply }).await)
         }
     }
+}
+
+fn read_node_log(max_lines: u16) -> Reply {
+    let Some(path) = std::env::var_os("LIMINA_LOG_FILE") else {
+        return Reply::coded(
+            ReplyCode::NotImplemented,
+            "node log file is unavailable in this mode",
+        );
+    };
+    let lines = usize::from(max_lines.clamp(1, 400));
+    match read_log_tail(std::path::Path::new(&path), 64 * 1024, lines) {
+        Ok(Some(tail)) => Reply::ok(tail, None),
+        Ok(None) => Reply::error("node log file is unavailable"),
+        Err(err) => Reply::error(format!("node log unavailable: {err}")),
+    }
+}
+
+fn read_log_tail(
+    path: &std::path::Path,
+    max_bytes: u64,
+    max_lines: usize,
+) -> std::io::Result<Option<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let length = file.metadata()?.len();
+    let start = length.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
+    }
+    let mut bytes = Vec::with_capacity((length - start) as usize);
+    file.read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let text = if start > 0 {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        text.as_ref()
+    };
+    Ok(Some(tail_lines(text, max_lines)))
+}
+
+fn tail_lines(text: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
 }
 
 fn privileged_windows_opt_in(patch: &SettingsPatch) -> bool {
@@ -339,8 +388,15 @@ fn daemon_stopped() -> Reply {
 
 #[cfg(test)]
 mod tests {
-    use super::privileged_windows_opt_in;
+    use super::{privileged_windows_opt_in, tail_lines};
     use limina_ipc::SettingsPatch;
+
+    #[test]
+    fn tail_lines_keeps_only_the_requested_history() {
+        assert_eq!(tail_lines("a\nb\nc\n", 2), "b\nc");
+        assert_eq!(tail_lines("only", 10), "only");
+        assert_eq!(tail_lines("", 3), "");
+    }
 
     #[test]
     fn privileged_windows_opt_in_detects_only_enabling_patches() {

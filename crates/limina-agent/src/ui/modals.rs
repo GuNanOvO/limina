@@ -272,6 +272,32 @@ pub(crate) fn diagnostics_dialog(
                             );
                         });
                 });
+            ui.add_space(10.0);
+            ui.label(label(t(Key::DiagnosticsServiceLog)));
+            let service_tail = match model.node_log_tail.as_deref() {
+                Some(text) => text.to_owned(),
+                None if model.node_log_loading => t(Key::DiagnosticsLogLoading).to_owned(),
+                None => t(Key::DiagnosticsNoServiceLog).to_owned(),
+            };
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(CANVAS)
+                .stroke(egui::Stroke::new(1.0_f32, INK))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&service_tail)
+                                        .monospace()
+                                        .size(SECONDARY_SIZE),
+                                )
+                                .wrap(),
+                            );
+                        });
+                });
             if let Some(error) = diagnostics_error.as_ref() {
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(error).size(SECONDARY_SIZE).color(ERROR));
@@ -279,7 +305,11 @@ pub(crate) fn diagnostics_dialog(
             ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {
                 if AgentApp::primary_button(ui, t(Key::DiagnosticsCopy), 150.0).clicked() {
-                    ctx.copy_text(format!("{summary}\n\n{tail}"));
+                    ctx.copy_text(format!(
+                        "{summary}\n\n{}\n{tail}\n\n{}\n{service_tail}",
+                        t(Key::DiagnosticsRecentLog),
+                        t(Key::DiagnosticsServiceLog)
+                    ));
                     model.notice = Some(t(Key::DiagnosticsCopied).to_owned());
                 }
                 if AgentApp::secondary_button(ui, t(Key::DiagnosticsOpenLogs), 160.0).clicked() {

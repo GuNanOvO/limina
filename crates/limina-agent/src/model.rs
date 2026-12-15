@@ -112,6 +112,8 @@ pub struct Model {
     pub receiver: ReceiverSettings,
     pub pairing_return: View,
     pub diagnostics_open: bool,
+    pub node_log_tail: Option<String>,
+    pub node_log_loading: bool,
     pub close_request: bool,
     pub shortcut_capture: Option<ShortcutCapture>,
     pub emergency_capture: Option<ShortcutCapture>,
@@ -792,6 +794,8 @@ impl Default for Model {
             receiver: ReceiverSettings::default(),
             pairing_return: View::Layout,
             diagnostics_open: false,
+            node_log_tail: None,
+            node_log_loading: false,
             close_request: false,
             shortcut_capture: None,
             emergency_capture: None,
@@ -859,6 +863,7 @@ pub enum Action {
     },
     Quit,
     RequestQuit,
+    LoadNodeLog,
 }
 
 pub fn topology_edit_action(
@@ -1136,6 +1141,7 @@ pub fn action_clears_notice(action: &Action) -> bool {
             | Action::Discovered { .. }
             | Action::PairStartResult { .. }
             | Action::PairConnectResult { .. }
+            | Action::LoadNodeLog
     )
 }
 

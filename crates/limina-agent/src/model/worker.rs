@@ -187,6 +187,16 @@ pub async fn worker(
                 }
             }
             Action::Refresh => refresh(&socket, &model).await,
+            Action::LoadNodeLog => {
+                let result = control(&socket, &Command::ReadNodeLog { max_lines: 160 }).await;
+                if let Ok(mut model) = model.lock() {
+                    model.node_log_loading = false;
+                    model.node_log_tail = match result {
+                        Ok(reply) if reply.ok => Some(reply.message),
+                        _ => None,
+                    };
+                }
+            }
             Action::Away => {
                 run_pending_control(
                     &socket,
