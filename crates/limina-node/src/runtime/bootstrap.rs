@@ -2,6 +2,10 @@
 
 use super::*;
 
+use crate::helper_bridge::HelperSessionSource;
+#[cfg(windows)]
+use crate::helper_bridge::{PortableHelper, portable_helper_plan};
+
 pub(super) async fn run_inner(
     args: Args,
     shutdown: Option<Arc<AtomicBool>>,
@@ -301,6 +305,8 @@ pub(super) async fn run_inner(
     let (helper_tx, helper_rx) = mpsc::channel::<HelperCommand>(1024);
     let (helper_critical_tx, helper_critical_rx) = mpsc::unbounded_channel::<HelperCommand>();
     let (helper_warp_tx, helper_warp_rx) = mpsc::channel::<HelperCommand>(4);
+    #[cfg(windows)]
+    let mut portable_helper_guard: Option<Arc<Mutex<PortableHelper>>> = None;
     let helper = if args.dry_run_input {
         None
     } else if let Some(path) = args.helper_socket.clone() {
@@ -317,6 +323,8 @@ pub(super) async fn run_inner(
             path,
             helper_exe,
             helper_pipe_prefix,
+            HelperSessionSource::Active,
+            None,
             input_tx,
             helper_rx,
             helper_critical_rx,
@@ -329,7 +337,63 @@ pub(super) async fn run_inner(
             warp: helper_warp_tx,
         })
     } else {
-        None
+        #[cfg(windows)]
+        {
+            let node_exe = std::env::current_exe().map_err(|err| {
+                std::io::Error::other(format!("cannot resolve the node executable: {err}"))
+            })?;
+            let plan = portable_helper_plan(
+                args.service,
+                args.dry_run_input,
+                args.helper_socket.as_deref(),
+                args.helper_exe.as_deref(),
+                &node_exe,
+                std::process::id(),
+            );
+            if let Some(plan) = plan {
+                let portable = Arc::new(Mutex::new(
+                    PortableHelper::spawn(plan, &node_exe, args.require_signature).map_err(
+                        |err| {
+                            std::io::Error::new(
+                                err.kind(),
+                                format!("cannot start the portable Windows helper: {err}"),
+                            )
+                        },
+                    )?,
+                ));
+                let (path, helper_exe) = {
+                    let helper = portable
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (helper.pipe.clone(), Some(helper.helper_exe.clone()))
+                };
+                portable_helper_guard = Some(Arc::clone(&portable));
+                let input_tx = input_tx.clone();
+                tokio::spawn(helper_loop(
+                    path,
+                    helper_exe,
+                    None,
+                    HelperSessionSource::Current,
+                    Some(portable),
+                    input_tx,
+                    helper_rx,
+                    helper_critical_rx,
+                    helper_warp_rx,
+                    events_tx.clone(),
+                ));
+                Some(HelperHandle {
+                    apply: helper_tx,
+                    critical: helper_critical_tx,
+                    warp: helper_warp_tx,
+                })
+            } else {
+                None
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
     };
 
     let focus_generation_path = paths.config_dir.join("focus.generation");
@@ -444,5 +508,18 @@ pub(super) async fn run_inner(
         #[cfg(test)]
         topology_sent: Vec::new(),
     };
-    runtime.run_loop().await
+    let result = runtime.run_loop().await;
+    #[cfg(windows)]
+    if let Some(helper) = portable_helper_guard.take() {
+        let grace = if result.is_ok() {
+            Duration::from_secs(3)
+        } else {
+            Duration::ZERO
+        };
+        helper
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shutdown(grace);
+    }
+    result
 }

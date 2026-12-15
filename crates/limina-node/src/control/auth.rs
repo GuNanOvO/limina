@@ -172,13 +172,14 @@ pub(crate) fn authorize_windows_peer(
     peer: &PeerIdentity,
     allowlist: &[PathBuf],
     require_signature: bool,
+    current_user_control: bool,
 ) -> Result<(), ControlReject> {
-    authorize_windows_peer_for_session(
-        peer,
-        limina_ipc::active_session_id(),
-        allowlist,
-        require_signature,
-    )
+    let session = if current_user_control {
+        limina_ipc::current_session_id()
+    } else {
+        limina_ipc::active_session_id()
+    };
+    authorize_windows_peer_for_session(peer, session, allowlist, require_signature)
 }
 
 /// Session and executable policy for a Windows control peer. Separate from
@@ -230,6 +231,7 @@ pub(crate) fn authorize_windows_peer_for_session(
 pub(crate) fn authorize_connection(
     peer: &PeerIdentity,
     allowed_uid: u32,
+    _current_user_control: bool,
     _require_signature: bool,
     allowlist: &[PathBuf],
 ) -> Result<bool, ControlReject> {
@@ -254,8 +256,9 @@ pub(crate) fn authorize_connection(
 pub(crate) fn authorize_connection(
     peer: &PeerIdentity,
     _allowed_uid: u32,
+    current_user_control: bool,
     require_signature: bool,
     allowlist: &[PathBuf],
 ) -> Result<bool, ControlReject> {
-    authorize_windows_peer(peer, allowlist, require_signature).map(|()| false)
+    authorize_windows_peer(peer, allowlist, require_signature, current_user_control).map(|()| false)
 }

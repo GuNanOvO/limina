@@ -1,4 +1,6 @@
 use std::io;
+#[cfg(any(windows, test))]
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -100,6 +102,171 @@ pub(crate) fn coalesce_pointer_events(events: Vec<InputEvent>) -> Vec<InputEvent
     out
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PortableHelperPlan {
+    pub(crate) pipe: PathBuf,
+    pub(crate) helper_exe: PathBuf,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HelperSessionSource {
+    /// Service and externally supplied helper sockets follow the active
+    /// interactive session, as they did before portable auto-launch.
+    Active,
+    /// A self-launched portable helper lives in the node's own session.
+    Current,
+}
+
+/// Decide whether a Windows portable node should launch its sibling helper.
+/// Service mode, dry-run input, and an explicit helper socket keep the
+/// existing external-helper behavior.
+#[cfg(any(windows, test))]
+pub(crate) fn portable_helper_plan(
+    service: bool,
+    dry_run_input: bool,
+    helper_socket: Option<&Path>,
+    helper_exe: Option<&Path>,
+    node_exe: &Path,
+    pid: u32,
+) -> Option<PortableHelperPlan> {
+    if service || dry_run_input || helper_socket.is_some() {
+        return None;
+    }
+    let helper_exe = helper_exe.map(Path::to_path_buf).unwrap_or_else(|| {
+        node_exe
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("limina-helper.exe")
+    });
+    Some(PortableHelperPlan {
+        pipe: limina_ipc::portable_helper_pipe_path(pid),
+        helper_exe,
+    })
+}
+
+#[cfg(windows)]
+pub(crate) type PortableHelperHandle = Arc<Mutex<PortableHelper>>;
+#[cfg(not(windows))]
+pub(crate) type PortableHelperHandle = ();
+
+#[cfg(windows)]
+pub(crate) struct PortableHelper {
+    pub(crate) pipe: PathBuf,
+    pub(crate) helper_exe: PathBuf,
+    node_exe: PathBuf,
+    session: u32,
+    require_signature: bool,
+    respawn: bool,
+    _job: limina_ipc::HelperJob,
+    _process: limina_ipc::SessionHelper,
+}
+
+// Windows kernel handles are process-wide and safe to pass between threads.
+// The helper is only accessed through a Mutex by the supervisor and shutdown
+// paths.
+#[cfg(windows)]
+// SAFETY: contained Windows kernel handles are process-wide and accessed only
+// through the supervisor/shutdown Mutex.
+unsafe impl Send for PortableHelper {}
+
+#[cfg(windows)]
+impl PortableHelper {
+    pub(crate) fn spawn(
+        plan: PortableHelperPlan,
+        node_exe: &Path,
+        require_signature: bool,
+    ) -> io::Result<Self> {
+        let session = limina_ipc::current_session_id().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "current Windows interactive session unavailable",
+            )
+        })?;
+        if session == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "portable helper requires an interactive Windows session",
+            ));
+        }
+        let job = limina_ipc::HelperJob::new()?;
+        let process = limina_ipc::spawn_portable_helper(
+            &job,
+            &plan.helper_exe,
+            &plan.pipe,
+            session,
+            Some(node_exe),
+            Some(std::process::id()),
+            require_signature,
+        )?;
+        Ok(Self {
+            pipe: plan.pipe,
+            helper_exe: plan.helper_exe,
+            node_exe: node_exe.to_path_buf(),
+            session,
+            require_signature,
+            respawn: true,
+            _job: job,
+            _process: process,
+        })
+    }
+
+    /// Relaunch the helper in the same job if it exited unexpectedly.
+    pub(crate) fn ensure_running(&mut self) -> io::Result<()> {
+        if !self.respawn || !self._process.wait_for_exit(Duration::ZERO) {
+            return Ok(());
+        }
+        let process = limina_ipc::spawn_portable_helper(
+            &self._job,
+            &self.helper_exe,
+            &self.pipe,
+            self.session,
+            Some(&self.node_exe),
+            Some(std::process::id()),
+            self.require_signature,
+        )?;
+        self._process = process;
+        Ok(())
+    }
+
+    pub(crate) fn disable_respawn(&mut self) {
+        self.respawn = false;
+    }
+
+    /// Give a normally stopping helper time to finish its own cleanup before
+    /// the kill-on-close job is dropped. Error exits terminate immediately.
+    pub(crate) fn shutdown(&mut self, grace: Duration) {
+        if grace.is_zero() || !self._process.wait_for_exit(grace) {
+            self._process.terminate();
+            let _ = self._process.wait_for_exit(Duration::from_secs(2));
+        }
+    }
+}
+
+#[cfg(windows)]
+fn ensure_portable_helper_running(handle: &Option<PortableHelperHandle>) {
+    let Some(handle) = handle else {
+        return;
+    };
+    let mut helper = handle
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Err(err) = helper.ensure_running() {
+        tracing::warn!(%err, "portable helper relaunch failed");
+    }
+}
+
+#[cfg(windows)]
+fn disable_portable_respawn(handle: &Option<PortableHelperHandle>) {
+    if let Some(handle) = handle {
+        handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .disable_respawn();
+    }
+}
+
 pub(crate) fn helper_path(base: &std::path::Path, prefix: Option<&str>) -> PathBuf {
     #[cfg(windows)]
     if let Some(prefix) = prefix {
@@ -116,18 +283,37 @@ pub(crate) async fn helper_loop(
     path: PathBuf,
     expected_exe: Option<PathBuf>,
     pipe_prefix: Option<String>,
+    session_source: HelperSessionSource,
+    portable_helper: Option<PortableHelperHandle>,
     input_tx: mpsc::Sender<InputEvent>,
     mut commands: mpsc::Receiver<HelperCommand>,
     mut critical: mpsc::UnboundedReceiver<HelperCommand>,
     mut warps: mpsc::Receiver<HelperCommand>,
     node_events: mpsc::Sender<Event>,
 ) {
+    #[cfg(not(windows))]
+    let _ = &portable_helper;
     let mut capture_requested = false;
     loop {
         #[cfg(windows)]
-        let active_session = limina_ipc::active_session_id();
+        let active_session = match session_source {
+            HelperSessionSource::Active => limina_ipc::active_session_id(),
+            HelperSessionSource::Current => match limina_ipc::current_session_id() {
+                Some(session) if session != 0 => Some(session),
+                _ => {
+                    tracing::warn!(
+                        "current Windows session unavailable; retrying helper connection"
+                    );
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            },
+        };
         #[cfg(not(windows))]
-        let active_session = None;
+        let active_session = {
+            let _ = session_source;
+            None
+        };
         let active_path = helper_path(&path, pipe_prefix.as_deref());
         let helper = match HelperClient::connect_with_expected(
             &active_path,
@@ -139,6 +325,8 @@ pub(crate) async fn helper_loop(
             Ok(helper) => helper,
             Err(err) => {
                 tracing::warn!(%err, "helper connect failed; retrying");
+                #[cfg(windows)]
+                ensure_portable_helper_running(&portable_helper);
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
@@ -182,12 +370,20 @@ pub(crate) async fn helper_loop(
                 }
                 command = commands.recv(), if critical.is_empty() => {
                     let Some(command) = command else { return; };
+                    if matches!(command, HelperCommand::Shutdown) {
+                        #[cfg(windows)]
+                        disable_portable_respawn(&portable_helper);
+                    }
                     session
                         .handle_command(command, false, &mut commands, &node_events)
                         .await
                 }
                 command = critical.recv() => {
                     let Some(command) = command else { return; };
+                    if matches!(command, HelperCommand::Shutdown) {
+                        #[cfg(windows)]
+                        disable_portable_respawn(&portable_helper);
+                    }
                     session
                         .handle_command(command, true, &mut commands, &node_events)
                         .await
@@ -934,6 +1130,8 @@ mod helper_loop_ordering_tests {
             path,
             None,
             None,
+            super::HelperSessionSource::Active,
+            None,
             input_tx,
             commands_rx,
             critical_rx,
@@ -1394,5 +1592,40 @@ mod helper_loop_ordering_tests {
             rest.iter().all(|item| item.kind == "shutdown"),
             "unexpected helper commands after capture updates: {rest:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod portable_helper_plan_tests {
+    use super::portable_helper_plan;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn portable_launch_skips_service_dry_run_and_explicit_socket() {
+        let node = PathBuf::from("Limina").join("limina-node.exe");
+        let socket = Path::new(r"\\.\pipe\limina-helper-custom");
+        assert!(portable_helper_plan(true, false, None, None, &node, 42).is_none());
+        assert!(portable_helper_plan(false, true, None, None, &node, 42).is_none());
+        assert!(portable_helper_plan(false, false, Some(socket), None, &node, 42).is_none());
+    }
+
+    #[test]
+    fn portable_launch_uses_pid_pipe_and_sibling_or_explicit_helper() {
+        let node = PathBuf::from("Limina").join("limina-node.exe");
+        let plan = portable_helper_plan(false, false, None, None, &node, 42)
+            .expect("portable helper plan");
+        assert_eq!(plan.pipe, PathBuf::from(r"\\.\pipe\limina-helper-user-42"));
+        assert_eq!(
+            plan.helper_exe,
+            node.parent()
+                .expect("node parent")
+                .join("limina-helper.exe")
+        );
+
+        let explicit = Path::new("Custom").join("helper.exe");
+        let plan = portable_helper_plan(false, false, None, Some(&explicit), &node, 7)
+            .expect("portable helper plan");
+        assert_eq!(plan.pipe, PathBuf::from(r"\\.\pipe\limina-helper-user-7"));
+        assert_eq!(plan.helper_exe, explicit);
     }
 }

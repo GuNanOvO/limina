@@ -69,8 +69,8 @@ use windows_sys::Win32::System::RemoteDesktop::{
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW,
-    CreateProcessAsUserW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    CreateProcessAsUserW, CreateProcessW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     QueryFullProcessImageNameW, ResetEvent, ResumeThread, STARTUPINFOW, TerminateProcess,
     WaitForSingleObject,
 };
@@ -908,6 +908,98 @@ impl Drop for EnvironmentBlock {
     }
 }
 
+fn helper_command_line(
+    helper: &Path,
+    pipe: &Path,
+    session: Option<u32>,
+    require_exe: Option<&Path>,
+    require_pid: Option<u32>,
+    require_signature: bool,
+) -> Vec<u16> {
+    let mut arguments: Vec<OsString> = vec![
+        helper.as_os_str().to_owned(),
+        OsString::from("--pipe"),
+        pipe.as_os_str().to_owned(),
+    ];
+    if let Some(session) = session {
+        arguments.push(OsString::from("--session"));
+        arguments.push(OsString::from(session.to_string()));
+    }
+    if let Some(exe) = require_exe {
+        arguments.push(OsString::from("--require-exe"));
+        arguments.push(exe.as_os_str().to_owned());
+    }
+    if let Some(pid) = require_pid {
+        arguments.push(OsString::from("--require-pid"));
+        arguments.push(OsString::from(pid.to_string()));
+    }
+    if require_signature {
+        arguments.push(OsString::from("--require-signature"));
+    }
+    let mut command: Vec<u16> = Vec::new();
+    for (index, argument) in arguments.iter().enumerate() {
+        if index > 0 {
+            command.push(u16::from(b' '));
+        }
+        append_arg(&mut command, &wide_units(argument.as_os_str()));
+    }
+    command.push(0);
+    command
+}
+
+fn close_helper_thread(handle: HANDLE) {
+    if !handle.is_null() {
+        // SAFETY: CreateProcessAsUserW/CreateProcessW returned this owned
+        // thread handle.
+        unsafe { CloseHandle(handle) };
+    }
+}
+
+fn attach_helper_to_job(
+    job: &HelperJob,
+    process_info: PROCESS_INFORMATION,
+    kind: &str,
+) -> io::Result<SessionHelper> {
+    let pid = process_info.dwProcessId;
+    let process = match OwnedHandle::new(process_info.hProcess) {
+        Ok(process) => process,
+        Err(error) => {
+            close_helper_thread(process_info.hThread);
+            return Err(error);
+        }
+    };
+    // Assign while the helper is still suspended, so it cannot spawn a child
+    // or observe the desktop before it is inside the kill-on-close job.
+    // SAFETY: the job and process handles are live.
+    if unsafe { AssignProcessToJobObject(job.job.raw(), process.raw()) } == 0 {
+        let error = io::Error::last_os_error();
+        // SAFETY: the helper is suspended and must not outlive a failed
+        // assignment.
+        let _ = unsafe { TerminateProcess(process.raw(), 1) };
+        close_helper_thread(process_info.hThread);
+        return Err(io::Error::new(
+            error.kind(),
+            format!("cannot assign the {kind} helper to the job object: {error}"),
+        ));
+    }
+    if process_info.hThread.is_null() {
+        // SAFETY: the helper is still suspended and unusable.
+        let _ = unsafe { TerminateProcess(process.raw(), 1) };
+        return Err(io::Error::other("helper process has no thread handle"));
+    }
+    // SAFETY: the thread belongs to the process just created; the process
+    // handle keeps it alive until here.
+    let resumed = unsafe { ResumeThread(process_info.hThread) };
+    close_helper_thread(process_info.hThread);
+    if resumed == u32::MAX {
+        let error = io::Error::last_os_error();
+        // SAFETY: the helper is still suspended and unusable.
+        let _ = unsafe { TerminateProcess(process.raw(), 1) };
+        return Err(error);
+    }
+    Ok(SessionHelper { pid, process })
+}
+
 /// Start the per-session helper with the active user's token. The service
 /// runs as LocalSystem in Session 0; this is the only process that must cross
 /// into an interactive session. The helper is assigned to `job` before this
@@ -938,34 +1030,14 @@ pub fn spawn_session_helper(
         return Err(io::Error::last_os_error());
     }
     let environment = EnvironmentBlock(environment);
-
-    let mut arguments: Vec<OsString> = vec![
-        helper.as_os_str().to_owned(),
-        OsString::from("--pipe"),
-        pipe.as_os_str().to_owned(),
-        OsString::from("--session"),
-        OsString::from(session.to_string()),
-    ];
-    if let Some(exe) = require_exe {
-        arguments.push(OsString::from("--require-exe"));
-        arguments.push(exe.as_os_str().to_owned());
-    }
-    if let Some(pid) = require_pid {
-        arguments.push(OsString::from("--require-pid"));
-        arguments.push(OsString::from(pid.to_string()));
-    }
-    if require_signature {
-        arguments.push(OsString::from("--require-signature"));
-    }
-    let mut command: Vec<u16> = Vec::new();
-    for (index, argument) in arguments.iter().enumerate() {
-        if index > 0 {
-            command.push(u16::from(b' '));
-        }
-        append_arg(&mut command, &wide_units(argument.as_os_str()));
-    }
-    command.push(0);
-
+    let mut command = helper_command_line(
+        helper,
+        pipe,
+        Some(session),
+        require_exe,
+        require_pid,
+        require_signature,
+    );
     let application = wide(helper.as_os_str());
     let desktop = wide(OsStr::new(r"winsta0\default"));
     let startup = STARTUPINFOW {
@@ -997,44 +1069,68 @@ pub fn spawn_session_helper(
     if created == 0 {
         return Err(create_error);
     }
-    let pid = process_info.dwProcessId;
-    let process = OwnedHandle::new(process_info.hProcess)?;
-    // Assign while the helper is still suspended, so it cannot spawn a child
-    // or observe the desktop before it is inside the kill-on-close job.
-    // SAFETY: the job and process handles are live.
-    if unsafe { AssignProcessToJobObject(job.job.raw(), process.raw()) } == 0 {
-        let error = io::Error::last_os_error();
-        // SAFETY: the helper is suspended and must not outlive a failed
-        // assignment.
-        let _ = unsafe { TerminateProcess(process.raw(), 1) };
-        if !process_info.hThread.is_null() {
-            // SAFETY: CreateProcessAsUserW returned this thread handle.
-            unsafe { CloseHandle(process_info.hThread) };
-        }
+    attach_helper_to_job(job, process_info, "session")
+}
+
+/// Start a sibling helper for a portable node running in the current
+/// interactive user session. The caller owns `job`; dropping it terminates the
+/// helper if the node exits or fails.
+pub fn spawn_portable_helper(
+    job: &HelperJob,
+    helper: &Path,
+    pipe: &Path,
+    session: u32,
+    require_exe: Option<&Path>,
+    require_pid: Option<u32>,
+    require_signature: bool,
+) -> io::Result<SessionHelper> {
+    if session == 0 || current_session_id() != Some(session) {
         return Err(io::Error::new(
-            error.kind(),
-            format!("cannot assign the session helper to the service job object: {error}"),
+            io::ErrorKind::PermissionDenied,
+            "portable helper requires the current interactive Windows session",
         ));
     }
-    if !process_info.hThread.is_null() {
-        // SAFETY: the thread belongs to the process just created; the process
-        // handle keeps it alive until here.
-        let resumed = unsafe { ResumeThread(process_info.hThread) };
-        // SAFETY: CreateProcessAsUserW returned this thread handle.
-        unsafe { CloseHandle(process_info.hThread) };
-        if resumed == u32::MAX {
-            let error = io::Error::last_os_error();
-            // SAFETY: the helper is still suspended and unusable.
-            let _ = unsafe { TerminateProcess(process.raw(), 1) };
-            return Err(error);
-        }
-    } else {
-        // A successful CreateProcessAsUserW always returns a thread handle.
-        // SAFETY: the helper is still suspended and unusable.
-        let _ = unsafe { TerminateProcess(process.raw(), 1) };
-        return Err(io::Error::other("helper process has no thread handle"));
+    // The child inherits this interactive node's session and desktop. Do not
+    // pass --session here: the helper's session-pipe-name check is intended
+    // for service pipes ending in the session id, while the portable pipe is
+    // pid-scoped. The node verifies the helper's session on every connection.
+    let mut command = helper_command_line(
+        helper,
+        pipe,
+        None,
+        require_exe,
+        require_pid,
+        require_signature,
+    );
+    let application = wide(helper.as_os_str());
+    let desktop = wide(OsStr::new(r"winsta0\default"));
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: desktop.as_ptr() as *mut u16,
+        ..STARTUPINFOW::default()
+    };
+    let mut process_info = PROCESS_INFORMATION::default();
+    // SAFETY: all buffers are NUL-terminated and live for the call;
+    // CreateProcessW creates the sibling in the current session/desktop and
+    // the unattached environment block is inherited by the child.
+    let created = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
+            null(),
+            null(),
+            &startup,
+            &mut process_info,
+        )
+    };
+    if created == 0 {
+        return Err(io::Error::last_os_error());
     }
-    Ok(SessionHelper { pid, process })
+    attach_helper_to_job(job, process_info, "portable")
 }
 
 pub fn process_alive(pid: u32) -> bool {
@@ -1132,7 +1228,7 @@ pub(super) struct BlockingStream {
 }
 
 impl BlockingStream {
-    pub(super) fn connect(path: &Path, timeout: Duration) -> io::Result<Self> {
+    fn open(path: &Path, timeout: Duration) -> io::Result<Self> {
         let name = wide(path.as_os_str());
         let deadline = Instant::now()
             .checked_add(timeout)
@@ -1173,7 +1269,6 @@ impl BlockingStream {
             }
         };
         let pipe = OwnedHandle::new(handle)?;
-        verify_server_is_local_system(pipe.raw())?;
         // SAFETY: creates an unnamed manual-reset event owned by `event`.
         let event = unsafe { CreateEventW(null(), 1, 0, null()) };
         let event = OwnedHandle::new(event)?;
@@ -1182,6 +1277,48 @@ impl BlockingStream {
             event,
             timeout,
         })
+    }
+
+    pub(super) fn connect(path: &Path, timeout: Duration) -> io::Result<Self> {
+        let stream = Self::open(path, timeout)?;
+        verify_server_is_local_system(stream.pipe.raw())?;
+        Ok(stream)
+    }
+
+    pub(super) fn connect_user(
+        path: &Path,
+        expected_exe: &Path,
+        expected_session: Option<u32>,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        let stream = Self::open(path, timeout)?;
+        verify_server_image(stream.pipe.raw(), expected_exe, expected_session)?;
+        Ok(stream)
+    }
+
+    /// Explicit custom endpoints may be served by either the verified
+    /// LocalSystem service or a verified per-user portable node. Try the
+    /// service identity first and, only for an identity rejection, verify the
+    /// same already-opened pipe as a per-user node server.
+    pub(super) fn connect_verified(
+        path: &Path,
+        user_exe: &Path,
+        user_session: Option<u32>,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        let stream = Self::open(path, timeout)?;
+        match verify_server_is_local_system(stream.pipe.raw()) {
+            Ok(()) => Ok(stream),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                let Some(user_session) = user_session else {
+                    return Err(error);
+                };
+                verify_server_image(stream.pipe.raw(), user_exe, Some(user_session))
+                    .map_err(|_| error)?;
+                Ok(stream)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn set_timeout(&mut self, timeout: Duration) -> io::Result<()> {
@@ -1304,6 +1441,51 @@ mod tests {
     }
 
     #[test]
+    fn helper_job_drop_terminates_assigned_child() {
+        let job = HelperJob::new().expect("job object");
+        let comspec = std::env::var_os("ComSpec").unwrap_or_else(|| OsString::from("cmd.exe"));
+        let mut command_text = OsString::from("\"");
+        command_text.push(&comspec);
+        command_text.push("\" /c ping -n 30 127.0.0.1 >nul");
+        let mut command = wide(&command_text);
+        let application = wide(&comspec);
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            ..STARTUPINFOW::default()
+        };
+        let mut process_info = PROCESS_INFORMATION::default();
+        // SAFETY: all buffers live through CreateProcessW; the child starts
+        // suspended and is assigned to the kill-on-close job before resume.
+        let created = unsafe {
+            CreateProcessW(
+                application.as_ptr(),
+                command.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                null(),
+                null(),
+                &startup,
+                &mut process_info,
+            )
+        };
+        assert_ne!(
+            created,
+            0,
+            "CreateProcessW failed: {}",
+            io::Error::last_os_error()
+        );
+        let child = attach_helper_to_job(&job, process_info, "test").expect("attach to job");
+        assert!(child.is_alive());
+        drop(job);
+        assert!(
+            child.wait_for_exit(Duration::from_secs(5)),
+            "closing the kill-on-close job must terminate the helper child"
+        );
+    }
+
+    #[test]
     fn client_access_cannot_create_pipe_instances() {
         assert_eq!(CLIENT_ACCESS & FILE_APPEND_DATA, 0);
         assert_ne!(SERVER_ACCESS & FILE_APPEND_DATA, 0);
@@ -1375,6 +1557,90 @@ mod tests {
             .await
             .err()
             .expect("unexpected server image must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn custom_explicit_pipe_accepts_only_verified_user_server() {
+        let path = unique_pipe();
+        let mut listener = bind_current_user(&path).await.expect("bind");
+        let server = tokio::spawn(async move {
+            listener.accept().await.expect("accept");
+        });
+        let exe = std::env::current_exe().expect("current exe");
+        let session = current_session_id();
+        let ok_path = path.clone();
+        let ok_exe = exe.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            BlockingStream::connect_verified(&ok_path, &ok_exe, session, Duration::from_secs(2))
+                .map(|_stream| ())
+        })
+        .await
+        .expect("blocking task");
+        assert!(result.is_ok());
+        server.await.expect("server");
+
+        let path = unique_pipe();
+        let mut listener = bind_current_user(&path).await.expect("bind");
+        let server = tokio::spawn(async move {
+            listener.accept().await.expect("accept");
+        });
+        let wrong = exe.with_file_name("limina-node.exe");
+        let error = tokio::task::spawn_blocking(move || {
+            BlockingStream::connect_verified(&path, &wrong, session, Duration::from_secs(2))
+                .err()
+                .expect("wrong server image must be rejected")
+        })
+        .await
+        .expect("blocking task");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn blocking_user_client_verifies_server_image_and_session() {
+        let path = unique_pipe();
+        let mut listener = bind_current_user(&path).await.expect("bind");
+        let server = tokio::spawn(async move {
+            listener.accept().await.expect("accept");
+        });
+        let exe = std::env::current_exe().expect("current exe");
+        let session = current_session_id();
+        let ok_path = path.clone();
+        let ok_exe = exe.clone();
+        let client = tokio::task::spawn_blocking(move || {
+            crate::transport::BlockingControlClient::connect_user_with_timeout(
+                &ok_path,
+                &ok_exe,
+                session,
+                Duration::from_secs(2),
+            )
+            .map(|_client| ())
+        })
+        .await
+        .expect("blocking task");
+        assert!(client.is_ok());
+        server.await.expect("server");
+
+        let path = unique_pipe();
+        let mut listener = bind_current_user(&path).await.expect("bind");
+        let server = tokio::spawn(async move {
+            listener.accept().await.expect("accept");
+        });
+        let wrong = exe.with_file_name("limina-node.exe");
+        let error = tokio::task::spawn_blocking(move || {
+            crate::transport::BlockingControlClient::connect_user_with_timeout(
+                &path,
+                &wrong,
+                session,
+                Duration::from_secs(2),
+            )
+            .map(|_client| ())
+            .expect_err("wrong image must be rejected")
+        })
+        .await
+        .expect("blocking task");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         server.abort();
     }

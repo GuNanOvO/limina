@@ -44,8 +44,8 @@ use windows::{BlockingStream, connect_stream, connect_user_stream};
 #[cfg(windows)]
 pub use windows::{
     ControlListener, HelperJob, SessionHelper, active_session_id, active_sessions,
-    bind_current_user, current_session_id, process_alive, session_locked, spawn_session_helper,
-    terminate_process, verify_authenticode,
+    bind_current_user, current_session_id, process_alive, session_locked, spawn_portable_helper,
+    spawn_session_helper, terminate_process, verify_authenticode,
 };
 
 #[cfg(not(any(unix, windows)))]
@@ -68,6 +68,12 @@ pub const fn windows_control_pipe_path(service: bool) -> &'static str {
     } else {
         WINDOWS_USER_PIPE_PATH
     }
+}
+
+/// Named pipe for a portable node's self-launched input helper. The node PID
+/// keeps concurrent/restarted nodes from sharing a helper endpoint.
+pub fn portable_helper_pipe_path(pid: u32) -> PathBuf {
+    PathBuf::from(format!(r"\\.\pipe\limina-helper-user-{pid}"))
 }
 
 /// Timeout used by [`BlockingControlClient::connect`] when the caller does
@@ -324,11 +330,44 @@ impl BlockingControlClient {
     /// rejected.
     pub fn connect_with_timeout(path: &Path, timeout: Duration) -> io::Result<Self> {
         validate_timeout(timeout)?;
-        Ok(Self {
-            stream: BlockingStream::connect(path, timeout)?,
+        Ok(Self::from_stream(connect_blocking_stream(path, timeout)?))
+    }
+
+    fn from_stream(stream: BlockingStream) -> Self {
+        Self {
+            stream,
             buffer: Vec::new(),
             eof: false,
-        })
+        }
+    }
+
+    /// Connect to the Windows default control endpoint: first the verified
+    /// LocalSystem service pipe, then the verified per-user portable pipe when
+    /// the service pipe is unavailable.
+    #[cfg(windows)]
+    pub fn connect_default() -> io::Result<Self> {
+        Self::connect_default_with_timeout(DEFAULT_BLOCKING_TIMEOUT)
+    }
+
+    #[cfg(windows)]
+    pub fn connect_default_with_timeout(timeout: Duration) -> io::Result<Self> {
+        validate_timeout(timeout)?;
+        let (_, stream) = connect_default_stream_with_timeout(timeout)?;
+        Ok(Self::from_stream(stream))
+    }
+
+    /// Connect to a portable per-user pipe after verifying its server image
+    /// and current Windows session.
+    #[cfg(windows)]
+    pub fn connect_user_with_timeout(
+        path: &Path,
+        expected_exe: &Path,
+        expected_session: Option<u32>,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        validate_timeout(timeout)?;
+        let stream = BlockingStream::connect_user(path, expected_exe, expected_session, timeout)?;
+        Ok(Self::from_stream(stream))
     }
 
     /// Change the read/write timeout of an established connection.
@@ -402,6 +441,90 @@ impl BlockingControlClient {
     }
 }
 
+fn connect_blocking_stream(path: &Path, timeout: Duration) -> io::Result<BlockingStream> {
+    #[cfg(windows)]
+    {
+        if windows_pipe_name_matches(path, WINDOWS_USER_PIPE_PATH) {
+            return connect_blocking_portable(path, timeout);
+        }
+        if !windows_pipe_name_matches(path, WINDOWS_PIPE_PATH) {
+            let expected_exe = portable_node_exe()?;
+            let session = current_session_id();
+            return BlockingStream::connect_verified(path, &expected_exe, session, timeout);
+        }
+    }
+    BlockingStream::connect(path, timeout)
+}
+
+#[cfg(windows)]
+fn windows_pipe_name_matches(path: &Path, expected: &str) -> bool {
+    path.as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(expected)
+}
+
+#[cfg(windows)]
+fn connect_blocking_portable(path: &Path, timeout: Duration) -> io::Result<BlockingStream> {
+    let expected_exe = portable_node_exe()?;
+    let session = current_session_id().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "current Windows session unavailable",
+        )
+    })?;
+    BlockingStream::connect_user(path, &expected_exe, Some(session), timeout)
+}
+
+#[cfg(windows)]
+fn portable_node_exe() -> io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    exe.parent()
+        .map(|directory| directory.join("limina-node.exe"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "cannot resolve limina-node.exe"))
+}
+
+#[cfg(windows)]
+fn service_control_unavailable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::TimedOut
+    )
+}
+
+#[cfg(windows)]
+fn connect_default_stream_with_timeout(timeout: Duration) -> io::Result<(PathBuf, BlockingStream)> {
+    let service_path = Path::new(WINDOWS_PIPE_PATH);
+    match BlockingStream::connect(service_path, timeout) {
+        Ok(stream) => Ok((service_path.to_path_buf(), stream)),
+        Err(service_error) if service_control_unavailable(&service_error) => {
+            let user_path = PathBuf::from(WINDOWS_USER_PIPE_PATH);
+            match connect_blocking_portable(&user_path, timeout) {
+                Ok(stream) => Ok((user_path, stream)),
+                Err(user_error) => Err(io::Error::new(
+                    user_error.kind(),
+                    format!(
+                        "service control pipe {WINDOWS_PIPE_PATH} unavailable ({service_error}); \
+                         portable control pipe {WINDOWS_USER_PIPE_PATH} failed: {user_error}"
+                    ),
+                )),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Resolve and verify the Windows default blocking control endpoint. Used by
+/// the CLI before it reconnects with the selected path; explicit paths never
+/// call this resolver and therefore never fall back.
+#[cfg(windows)]
+pub fn resolve_default_control_socket() -> io::Result<PathBuf> {
+    connect_default_stream_with_timeout(DEFAULT_BLOCKING_TIMEOUT).map(|(path, _stream)| path)
+}
+
 fn validate_timeout(timeout: Duration) -> io::Result<()> {
     if timeout.is_zero() {
         return Err(io::Error::new(
@@ -421,6 +544,61 @@ mod tests {
         assert_eq!(windows_control_pipe_path(true), WINDOWS_PIPE_PATH);
         assert_eq!(windows_control_pipe_path(false), WINDOWS_USER_PIPE_PATH);
         assert_ne!(WINDOWS_PIPE_PATH, WINDOWS_USER_PIPE_PATH);
+    }
+
+    #[test]
+    fn portable_helper_pipe_is_scoped_to_the_node_pid() {
+        assert_eq!(
+            portable_helper_pipe_path(42),
+            PathBuf::from(r"\\.\pipe\limina-helper-user-42")
+        );
+        assert_ne!(portable_helper_pipe_path(42), portable_helper_pipe_path(43));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn blocking_default_falls_back_only_when_service_is_unavailable() {
+        assert!(service_control_unavailable(&io::Error::new(
+            io::ErrorKind::NotFound,
+            "missing pipe",
+        )));
+        assert!(service_control_unavailable(&io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "refused",
+        )));
+        assert!(service_control_unavailable(&io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "broken pipe",
+        )));
+        assert!(service_control_unavailable(&io::Error::new(
+            io::ErrorKind::NotConnected,
+            "not connected",
+        )));
+        assert!(service_control_unavailable(&io::Error::new(
+            io::ErrorKind::TimedOut,
+            "busy pipe",
+        )));
+        assert!(!service_control_unavailable(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "untrusted service server",
+        )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pipe_names_match_case_insensitively() {
+        assert!(windows_pipe_name_matches(
+            Path::new(r"\\.\pipe\LIMINA-CONTROL"),
+            WINDOWS_PIPE_PATH
+        ));
+        assert!(windows_pipe_name_matches(
+            Path::new(r"\\.\pipe\Limina-Control-User"),
+            WINDOWS_USER_PIPE_PATH
+        ));
+        assert!(!windows_pipe_name_matches(
+            Path::new(r"\\.\pipe\limina-custom"),
+            WINDOWS_PIPE_PATH
+        ));
     }
 
     #[cfg(unix)]

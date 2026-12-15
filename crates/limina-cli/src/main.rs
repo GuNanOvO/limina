@@ -35,9 +35,7 @@ async fn main() -> ExitCode {
             Err(err) => fail_for(json, err),
         },
         CommandLine::Diag { json } => {
-            let socket = cli
-                .control_socket
-                .or_else(limina_ipc::default_control_socket);
+            let socket = resolve_socket(cli.control_socket).ok();
             diag::diag_command(socket.as_deref(), json)
         }
         command => run_control(cli.control_socket, command),

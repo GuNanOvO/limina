@@ -14,12 +14,13 @@ pub use capabilities::{CAPABILITY_MATRIX, CapabilityRow, Platform, Support, capa
 pub use transport::{
     BlockingControlClient, ControlClient, ControlConnection, ControlListener, ControlReadHalf,
     ControlWriteHalf, DEFAULT_BLOCKING_TIMEOUT, PeerIdentity, WINDOWS_PIPE_PATH,
-    WINDOWS_USER_PIPE_PATH, bind, connect, windows_control_pipe_path,
+    WINDOWS_USER_PIPE_PATH, bind, connect, portable_helper_pipe_path, windows_control_pipe_path,
 };
 #[cfg(windows)]
 pub use transport::{
     HelperJob, SessionHelper, active_session_id, active_sessions, bind_current_user,
-    current_session_id, process_alive, session_locked, spawn_session_helper, terminate_process,
+    current_session_id, process_alive, resolve_default_control_socket, session_locked,
+    spawn_portable_helper, spawn_session_helper, terminate_process,
 };
 #[cfg(windows)]
 pub use transport::{connect_user, verify_authenticode};

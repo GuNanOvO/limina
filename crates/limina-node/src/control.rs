@@ -152,8 +152,15 @@ pub(crate) async fn serve_control(
         // canonicalize paths; both block, so keep them off the accept loop.
         let allowlist = allowlist.clone();
         let require_signature = mode.require_signature;
+        let current_user_control = mode.current_user;
         let authorized = match tokio::task::spawn_blocking(move || {
-            authorize_connection(&peer, allowed_uid, require_signature, allowlist.as_slice())
+            authorize_connection(
+                &peer,
+                allowed_uid,
+                current_user_control,
+                require_signature,
+                allowlist.as_slice(),
+            )
         })
         .await
         {

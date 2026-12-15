@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use limina_ipc::{BlockingControlClient, Command, LeaseView, Reply, Status};
 use limina_proto::PeerId;
 
+#[cfg(any(not(windows), test))]
 pub(crate) fn missing_control_socket_error() -> String {
     "no control socket is configured (XDG_RUNTIME_DIR is not set and no system Limina socket was found). Start the Limina service or run `limina setup`, or pass `--control-socket <PATH>` / set `LIMINA_CONTROL_SOCKET` to the daemon's control socket, then check `limina diag`.".to_owned()
 }
@@ -32,9 +33,25 @@ pub(crate) fn control_connection_error(socket: &Path, err: &io::Error) -> String
 }
 
 pub(crate) fn resolve_socket(socket: Option<PathBuf>) -> Result<PathBuf, String> {
-    socket
-        .or_else(limina_ipc::default_control_socket)
-        .ok_or_else(missing_control_socket_error)
+    if let Some(socket) = socket {
+        return Ok(socket);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(path) = std::env::var_os("LIMINA_CONTROL_SOCKET") {
+            Ok(PathBuf::from(path))
+        } else {
+            limina_ipc::resolve_default_control_socket().map_err(|err| {
+                format!(
+                    "cannot connect to the Limina service or portable daemon: {err}\n  Start the Limina service or a portable daemon, or pass `--control-socket <PATH>` / set `LIMINA_CONTROL_SOCKET`, then check `limina diag` for details."
+                )
+            })
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        limina_ipc::default_control_socket().ok_or_else(missing_control_socket_error)
+    }
 }
 
 pub(crate) fn send_to_socket(control_socket: Option<PathBuf>, command: &Command) -> ExitCode {
@@ -793,6 +810,15 @@ mod tests {
         assert_eq!(emergency_shortcut_label(&status), "F12");
         status.emergency_shortcut = "RShift".to_owned();
         assert_eq!(emergency_shortcut_label(&status), "RShift");
+    }
+
+    #[test]
+    fn explicit_control_socket_is_never_resolved_or_fallen_back() {
+        let path = PathBuf::from(r"\\.\pipe\limina-control-explicit-missing");
+        assert_eq!(
+            resolve_socket(Some(path.clone())).expect("explicit path"),
+            path
+        );
     }
 
     fn peer_view(byte: u8, name: &str) -> PeerView {
