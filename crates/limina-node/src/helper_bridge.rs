@@ -30,6 +30,7 @@ pub(crate) enum HelperCommand {
     ReleaseLocalAck(oneshot::Sender<bool>),
     PrepareLocal,
     GrabLocal,
+    ClipboardWrite(String),
     Shutdown,
     Warp {
         side: String,
@@ -285,6 +286,7 @@ pub(crate) async fn helper_loop(
     pipe_prefix: Option<String>,
     session_source: HelperSessionSource,
     portable_helper: Option<PortableHelperHandle>,
+    clipboard_enabled: bool,
     input_tx: mpsc::Sender<InputEvent>,
     mut commands: mpsc::Receiver<HelperCommand>,
     mut critical: mpsc::UnboundedReceiver<HelperCommand>,
@@ -331,7 +333,7 @@ pub(crate) async fn helper_loop(
                 continue;
             }
         };
-        let mut session = HelperSession::new(helper, capture_requested);
+        let mut session = HelperSession::new(helper, capture_requested, clipboard_enabled);
         match session.start(&node_events).await {
             Ok(()) => {}
             Err(StartFailure::Retry) => {
@@ -1045,6 +1047,9 @@ mod helper_loop_ordering_tests {
                         Request::Warmup => ("warmup", None),
                         Request::MonitorLocal => ("monitor_local", None),
                         Request::MonitorStop => ("monitor_stop", None),
+                        Request::ClipboardStart => ("clipboard_start", None),
+                        Request::ClipboardStop => ("clipboard_stop", None),
+                        Request::ClipboardWrite { .. } => ("clipboard_write", None),
                         Request::Prepare => ("prepare", None),
                         Request::Grab => ("grab", None),
                         Request::Release => ("release", None),
@@ -1132,6 +1137,7 @@ mod helper_loop_ordering_tests {
             None,
             super::HelperSessionSource::Active,
             None,
+            false,
             input_tx,
             commands_rx,
             critical_rx,
@@ -1640,6 +1646,20 @@ mod helper_loop_ordering_tests {
                 },
             ]
         );
+        let rest = shutdown(fixture).await;
+        assert!(rest.iter().all(|item| item.kind == "shutdown"));
+    }
+
+    #[tokio::test]
+    async fn clipboard_text_event_reaches_node_events() {
+        let mut fixture = start().await;
+        fixture.script(WireMessage::ClipboardText {
+            text: "from helper".to_owned(),
+        });
+        assert!(matches!(
+            next_node_event(&mut fixture.node_events).await,
+            Event::HelperClipboardText { text } if text == "from helper"
+        ));
         let rest = shutdown(fixture).await;
         assert!(rest.iter().all(|item| item.kind == "shutdown"));
     }

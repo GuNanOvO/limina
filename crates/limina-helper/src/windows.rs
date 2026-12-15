@@ -25,6 +25,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::serve::{self, ClientSlot, LineReader, RequestReader, Session, Step};
+use crate::windows_clipboard::WindowsClipboard;
 
 /// Pointer activity frames are coalesced to this interval. A 1000 Hz mouse
 /// otherwise emits thousands of high-priority local frames per second and can
@@ -457,6 +458,8 @@ struct WindowsState {
     edge_tick: tokio::time::Interval,
     mouse_keys: MouseKeysActivation,
     pending_input: VecDeque<InputEvent>,
+    clipboard: Option<WindowsClipboard>,
+    clipboard_events: Option<mpsc::UnboundedReceiver<String>>,
 }
 
 impl WindowsState {
@@ -700,6 +703,38 @@ impl HelperBackend for WindowsState {
         Reply::ok("ok")
     }
 
+    async fn clipboard_start(&mut self) -> Reply {
+        if self.clipboard.is_some() {
+            return Reply::ok("clipboard started");
+        }
+        match WindowsClipboard::start() {
+            Ok((clipboard, events)) => {
+                self.clipboard = Some(clipboard);
+                self.clipboard_events = Some(events);
+                Reply::ok("clipboard started")
+            }
+            Err(err) => Reply::error(err.to_string()),
+        }
+    }
+
+    async fn clipboard_stop(&mut self) -> Reply {
+        self.clipboard_events = None;
+        if let Some(mut clipboard) = self.clipboard.take() {
+            clipboard.stop();
+        }
+        Reply::ok("clipboard stopped")
+    }
+
+    async fn clipboard_write(&mut self, text: &str) -> Reply {
+        let Some(clipboard) = self.clipboard.as_ref() else {
+            return Reply::error("clipboard not started");
+        };
+        match clipboard.write_text(text) {
+            Ok(()) => Reply::ok("clipboard written"),
+            Err(err) => Reply::error(err.to_string()),
+        }
+    }
+
     async fn apply(&mut self, batch: &InputBatch) -> Reply {
         if batch_resets_edge_latch(batch) {
             self.reset_edge_latch();
@@ -806,6 +841,9 @@ impl HelperBackend for WindowsState {
 
 impl Drop for WindowsState {
     fn drop(&mut self) {
+        if let Some(mut clipboard) = self.clipboard.take() {
+            clipboard.stop();
+        }
         if let Some(capture) = self.capture.as_mut() {
             capture.restore_cursor();
         }
@@ -850,6 +888,21 @@ impl Session for WindowsState {
                 match event {
                     Some(event) => self.forward_input(event).await?,
                     None => return Ok(Step::Stop),
+                }
+            }
+            clipboard = async {
+                match self.clipboard_events.as_mut() {
+                    Some(events) => events.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match clipboard {
+                    Some(text) => {
+                        self.write.send(WireMessage::ClipboardText { text }).await?;
+                    }
+                    None => {
+                        self.clipboard_events = None;
+                    }
                 }
             }
             local = self.local_events.recv() => {
@@ -897,6 +950,10 @@ impl Session for WindowsState {
     }
 
     async fn finish(&mut self) {
+        self.clipboard_events = None;
+        if let Some(mut clipboard) = self.clipboard.take() {
+            clipboard.stop();
+        }
         if let Some(capture) = self.capture.as_mut() {
             capture.restore_cursor();
         }
@@ -995,6 +1052,8 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
         edge_tick,
         mouse_keys: MouseKeysActivation::default(),
         pending_input: VecDeque::new(),
+        clipboard: None,
+        clipboard_events: None,
     };
     send_outputs(&mut state.write, &state.monitors).await?;
     state.update_security(true).await?;

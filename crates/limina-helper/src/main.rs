@@ -15,6 +15,8 @@ mod serve;
 mod unix;
 #[cfg(windows)]
 mod windows;
+#[cfg(any(windows, test))]
+mod windows_clipboard;
 #[cfg(windows)]
 mod windows_main;
 

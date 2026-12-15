@@ -24,7 +24,11 @@ x11rb.workspace = true
 sd-notify.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_UI_HiDpi"] }
+windows-sys = { workspace = true, features = [
+  "Win32_UI_HiDpi",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
+] }
 
 [build-dependencies]
 embed-resource.workspace = true

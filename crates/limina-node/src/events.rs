@@ -32,6 +32,9 @@ pub(crate) enum Event {
     ClipboardLocal {
         message: ClipboardMessage,
     },
+    HelperClipboardText {
+        text: String,
+    },
     WarpStarted {
         generation: u32,
     },

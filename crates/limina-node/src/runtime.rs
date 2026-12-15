@@ -789,6 +789,7 @@ struct Runtime {
     clipboard_tx: broadcast::Sender<ClipboardMessage>,
     clipboard_dedupe: ClipboardDedupe,
     clipboard_active: HashMap<[u8; 16], PeerId>,
+    clipboard_incoming: HashMap<[u8; 16], clipboard::PendingRemoteClipboard>,
     shutdown_requested: bool,
     shutdown: Option<Arc<AtomicBool>>,
     drained: Option<Arc<AtomicBool>>,
@@ -1318,6 +1319,9 @@ impl Runtime {
                 }
             }
             Event::ClipboardLocal { message } => self.on_clipboard_local(message).await,
+            Event::HelperClipboardText { text } => {
+                let _ = self.on_helper_clipboard_text(text).await;
+            }
             Event::WarpStarted { generation } => self.on_warp_started(generation),
             Event::WarpCompleted { generation } => self.on_warp_completed(generation).await,
             Event::Edge {
@@ -2092,6 +2096,7 @@ mod runtime_event_tests {
             clipboard_tx,
             clipboard_dedupe: ClipboardDedupe::default(),
             clipboard_active: HashMap::new(),
+            clipboard_incoming: HashMap::new(),
             shutdown_requested: false,
             shutdown: None,
             drained: None,
@@ -7214,6 +7219,103 @@ mod runtime_event_tests {
                 .count(),
             63
         );
+    }
+
+    fn clipboard_text_offer(id: [u8; 16], origin: PeerId, text: &str) -> ClipboardMessage {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(text.as_bytes());
+        let sha256: [u8; 32] = hasher.finalize().into();
+        ClipboardMessage::Offer(limina_proto::ClipboardOffer {
+            transfer_id: id,
+            origin,
+            kind: limina_proto::ClipboardKind::Text,
+            mime: "text/plain;charset=utf-8".to_owned(),
+            mimes: vec![
+                "text/plain;charset=utf-8".to_owned(),
+                "UTF8_STRING".to_owned(),
+                "text/plain".to_owned(),
+            ],
+            total: text.len() as u32,
+            sha256,
+            files: Vec::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn helper_clipboard_text_forwarding_honors_enabled_and_dedupe() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let text = "hello from helper".to_owned();
+
+        assert!(
+            !runtime.on_helper_clipboard_text(text.clone()).await,
+            "disabled clipboard must drop helper text"
+        );
+        runtime.clipboard_enabled = true;
+        assert!(
+            runtime.on_helper_clipboard_text(text.clone()).await,
+            "enabled clipboard must forward helper text"
+        );
+        assert!(
+            !runtime.on_helper_clipboard_text(text).await,
+            "the hash latch must suppress a repeated helper text"
+        );
+        assert!(!runtime.on_helper_clipboard_text(String::new()).await);
+        assert!(!runtime.on_helper_clipboard_text("\0bad".to_owned()).await);
+        assert!(
+            !runtime
+                .on_helper_clipboard_text("x".repeat(limina_proto::CLIPBOARD_MAX_BYTES + 1))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_clipboard_text_reaches_helper_only_when_enabled() {
+        let FakeHelper {
+            handle,
+            mut critical,
+            ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        let peer = PeerId([0xf1; 16]);
+        let text = "remote clipboard text".to_owned();
+
+        for (enabled, id) in [(false, [6; 16]), (true, [7; 16])] {
+            runtime.clipboard_enabled = enabled;
+            runtime
+                .on_remote_clipboard(peer, clipboard_text_offer(id, peer, &text))
+                .await;
+            runtime
+                .on_remote_clipboard(
+                    peer,
+                    ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
+                        transfer_id: id,
+                        offset: 0,
+                        data: text.as_bytes().to_vec(),
+                    }),
+                )
+                .await;
+            runtime
+                .on_remote_clipboard(peer, ClipboardMessage::Complete { transfer_id: id })
+                .await;
+            if enabled {
+                assert!(
+                    matches!(
+                        critical.try_recv(),
+                        Ok(HelperCommand::ClipboardWrite(received)) if received == text
+                    ),
+                    "enabled remote text must be written to the helper"
+                );
+            } else {
+                assert!(
+                    critical.try_recv().is_err(),
+                    "disabled clipboard must not write remote text to the helper"
+                );
+            }
+        }
     }
 
     #[tokio::test]

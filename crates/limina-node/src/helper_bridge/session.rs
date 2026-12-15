@@ -55,13 +55,18 @@ pub(crate) struct HelperSession {
     pending_apply: Vec<InputEvent>,
     pub(super) release_deadline: Option<tokio::time::Instant>,
     pub(super) monitor_available: bool,
+    clipboard_enabled: bool,
 }
 
 impl HelperSession {
     /// Wrap a freshly connected client. Building the session before the
     /// handshake keeps the connection and its receivers alive through a retry
     /// backoff, matching the pre-extraction inline locals.
-    pub(crate) fn new(client: HelperClient, capture_requested: bool) -> Self {
+    pub(crate) fn new(
+        client: HelperClient,
+        capture_requested: bool,
+        clipboard_enabled: bool,
+    ) -> Self {
         Self {
             client,
             captured: false,
@@ -71,6 +76,7 @@ impl HelperSession {
             pending_apply: Vec::new(),
             release_deadline: None,
             monitor_available: false,
+            clipboard_enabled,
         }
     }
 
@@ -121,6 +127,11 @@ impl HelperSession {
                 available: self.monitor_available,
             })
             .await;
+        if self.clipboard_enabled {
+            if let Err(err) = self.client.clipboard_start().await {
+                tracing::debug!(%err, "helper clipboard start unavailable");
+            }
+        }
         // Capture is opt-in: at boot/login the daemon and helper may be
         // running before any GUI exists. A reconnect must, however, restore a
         // capture the user already requested.
@@ -288,6 +299,12 @@ impl HelperSession {
                             GrabOutcome::Prewarming => Flow::Continue,
                             GrabOutcome::Failed(_) => Flow::Reconnect,
                         }
+                    }
+                    HelperCommand::ClipboardWrite(text) => {
+                        if let Err(err) = self.client.clipboard_write(&text).await {
+                            tracing::debug!(%err, "helper clipboard write failed");
+                        }
+                        Flow::Continue
                     }
                     HelperCommand::Shutdown => {
                         let _ = self.client.shutdown().await;
@@ -545,6 +562,9 @@ impl HelperSession {
             }
             HelperEvent::EdgeCancel => {
                 let _ = node_events.send(Event::EdgeCancel).await;
+            }
+            HelperEvent::ClipboardText { text } => {
+                let _ = node_events.send(Event::HelperClipboardText { text }).await;
             }
         }
         Flow::Continue
