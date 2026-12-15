@@ -196,13 +196,7 @@ fn peer_outputs_for(status: &Status, peer: PeerId) -> Option<&[OutputAnnounce]> 
         .map(|view| view.outputs.as_slice())
 }
 
-fn move_topology_node(
-    socket: &Path,
-    name_or_id: &str,
-    x: i32,
-    y: i32,
-    json: bool,
-) -> ExitCode {
+fn move_topology_node(socket: &Path, name_or_id: &str, x: i32, y: i32, json: bool) -> ExitCode {
     let status = match fetch_status_detailed(socket) {
         Ok(status) => status,
         Err(err) => return err.exit(json),

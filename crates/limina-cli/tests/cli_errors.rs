@@ -489,7 +489,10 @@ fn remote_unlock_grace_json_patches_only_supplied_grace() {
     assert_eq!(reply["ok"], true);
     assert_eq!(captured[0]["cmd"], "update_settings");
     assert_eq!(captured[0]["patch"]["remote_unlock"], true);
-    assert_eq!(captured[0]["patch"]["remote_unlock_keep_after_unlock"], true);
+    assert_eq!(
+        captured[0]["patch"]["remote_unlock_keep_after_unlock"],
+        true
+    );
     assert_eq!(captured[0]["patch"]["remote_unlock_grace_ms"], 60000);
 
     let path = temp_socket("remote-unlock-no-grace");
@@ -507,7 +510,10 @@ fn remote_unlock_grace_json_patches_only_supplied_grace() {
     assert!(output.status.success());
     assert_eq!(captured[0]["cmd"], "update_settings");
     assert!(captured[0]["patch"].get("remote_unlock_grace_ms").is_none());
-    assert_eq!(captured[0]["patch"]["remote_unlock_keep_after_unlock"], false);
+    assert_eq!(
+        captured[0]["patch"]["remote_unlock_keep_after_unlock"],
+        false
+    );
 }
 
 #[test]
@@ -672,14 +678,7 @@ fn every_json_command_emits_one_json_document_on_stdout() {
         ],
         &["topology", "unlink", "desk", "--side", "right", "--json"],
         &[
-            "topology",
-            "move",
-            "desk",
-            "--x",
-            "3000",
-            "--y",
-            "-240",
-            "--json",
+            "topology", "move", "desk", "--x", "3000", "--y", "-240", "--json",
         ],
         &["reconnect", "--json"],
         &["block", "list", "--json"],
@@ -776,14 +775,7 @@ fn failed_json_replies_write_one_json_document_to_stderr() {
         &["topology", "link", "desk", "--side", "right", "--json"],
         &["topology", "unlink", "desk", "--side", "right", "--json"],
         &[
-            "topology",
-            "move",
-            "desk",
-            "--x",
-            "3000",
-            "--y",
-            "-240",
-            "--json",
+            "topology", "move", "desk", "--x", "3000", "--y", "-240", "--json",
         ],
         &["block", "list", "--json"],
         &["block", "add", "Super+L", "--json"],

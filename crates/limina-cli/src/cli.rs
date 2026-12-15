@@ -911,14 +911,9 @@ mod tests {
                 json: true
             }
         ));
-        assert!(Cli::try_parse_from([
-            "limina",
-            "remote-unlock",
-            "on",
-            "--grace-ms",
-            "-1"
-        ])
-        .is_err());
+        assert!(
+            Cli::try_parse_from(["limina", "remote-unlock", "on", "--grace-ms", "-1"]).is_err()
+        );
         assert!(matches!(
             parse_cli(&["limina", "shutdown"]),
             CommandLine::Shutdown {
@@ -1302,22 +1297,15 @@ mod tests {
     #[test]
     fn topology_move_parses_coordinates_and_rejects_invalid_geometry() {
         let CommandLine::Topology {
-            action: TopologyCommand::Move {
-                name_or_id,
-                x,
-                y,
-                json,
-            },
+            action:
+                TopologyCommand::Move {
+                    name_or_id,
+                    x,
+                    y,
+                    json,
+                },
         } = parse_cli(&[
-            "limina",
-            "topology",
-            "move",
-            "Desk",
-            "--x",
-            "1920",
-            "--y",
-            "-1080",
-            "--json",
+            "limina", "topology", "move", "Desk", "--x", "1920", "--y", "-1080", "--json",
         ])
         else {
             panic!("topology move");
@@ -1326,14 +1314,18 @@ mod tests {
         assert_eq!(x, 1920);
         assert_eq!(y, -1080);
         assert!(json);
-        assert!(!parse_cli(&[
-            "limina", "topology", "move", "desk", "--x", "-1", "--y", "-2"
-        ])
-        .json_requested());
+        assert!(
+            !parse_cli(&[
+                "limina", "topology", "move", "desk", "--x", "-1", "--y", "-2"
+            ])
+            .json_requested()
+        );
         for invalid in [
             vec!["limina", "topology", "move", "desk", "--x", "0"],
             vec!["limina", "topology", "move", "desk", "--y", "0"],
-            vec!["limina", "topology", "move", "desk", "--x", "nope", "--y", "0"],
+            vec![
+                "limina", "topology", "move", "desk", "--x", "nope", "--y", "0",
+            ],
             vec![
                 "limina",
                 "topology",
