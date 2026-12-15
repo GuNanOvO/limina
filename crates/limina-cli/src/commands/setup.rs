@@ -21,7 +21,7 @@ const SUDO_ARGV: &[&str] = &[SETUP_SCRIPT];
 pub(crate) fn windows_setup_guidance() -> &'static str {
     "Limina setup on Windows\n\
   Portable mode: keep limina.exe, limina-node.exe, limina-helper.exe, and limina-agent.exe in the same folder, then start limina-node.exe. No administrator setup is required.\n\
-  Service mode: install LiminaNode with the Windows installer or run packaging/windows/install-service.ps1 from an elevated PowerShell, then verify with `sc query LiminaNode`.\n\
+  Service mode: install LiminaNode with the Windows installer, or from an elevated PowerShell run `scripts\\install-service.ps1 -Binary \"<install folder>\"` using the scripts folder shipped beside limina.exe, then verify with `sc query LiminaNode`.\n\
   Check the selected endpoint with `limina status` and `limina diag`."
 }
 
@@ -111,6 +111,7 @@ mod tests {
         assert!(message.contains("limina-node.exe"));
         assert!(message.contains("LiminaNode"));
         assert!(message.contains("limina diag"));
+        assert!(message.contains(r"scripts\install-service.ps1 -Binary"));
         assert!(!message.contains("/proc"));
         assert!(!message.contains("sudo"));
         assert!(!message.contains("systemctl"));
