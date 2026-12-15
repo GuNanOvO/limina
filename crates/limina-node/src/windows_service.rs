@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use windows_service::service::{
-    ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
-    ServiceType, SessionChangeReason,
+    PowerEventParam, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
+    ServiceStatus, ServiceType, SessionChangeReason,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::{define_windows_service, service_dispatcher};
@@ -43,6 +43,9 @@ const HELPER_EXIT_GRACE: Duration = Duration::from_secs(3);
 /// Bound for waiting on a terminated helper, and for the old process in a
 /// restart, before moving on.
 const HELPER_KILL_WAIT: Duration = Duration::from_secs(1);
+/// Bound the SCM power-control callback wait for the runtime to finish its
+/// suspend cleanup before Windows is allowed to enter sleep.
+const POWER_EVENT_ACK_WAIT: Duration = Duration::from_secs(2);
 
 /// The command line is parsed by `main` before the SCM dispatcher starts.
 /// `ServiceMain` does not receive the ImagePath arguments, so retain the parsed
@@ -83,12 +86,31 @@ fn session_change_action(reason: SessionChangeReason) -> SessionChangeAction {
     kind.action()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PowerAction {
+    Suspend,
+    Resume,
+}
+
+fn power_event_action(param: PowerEventParam) -> Option<PowerAction> {
+    match param {
+        PowerEventParam::Suspend => Some(PowerAction::Suspend),
+        PowerEventParam::ResumeSuspend | PowerEventParam::ResumeAutomatic => {
+            Some(PowerAction::Resume)
+        }
+        _ => None,
+    }
+}
+
 fn run_service(
     initial_args: Option<Args>,
     arguments: Vec<OsString>,
 ) -> windows_service::Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let reconcile = Arc::new(AtomicBool::new(true));
+    let (power_tx, power_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(bool, std::sync::mpsc::SyncSender<()>)>();
+    let handler_power = power_tx.clone();
     let handler_stop = Arc::clone(&stop);
     let handler_reconcile = Arc::clone(&reconcile);
     let event_handler = move |control| -> ServiceControlHandlerResult {
@@ -101,6 +123,22 @@ fn run_service(
             ServiceControl::SessionChange(change) => {
                 if session_change_action(change.reason) == SessionChangeAction::Reconcile {
                     handler_reconcile.store(true, Ordering::Release);
+                }
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::PowerEvent(param) => {
+                if let Some(action) = power_event_action(param) {
+                    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+                    if handler_power
+                        .send((action == PowerAction::Suspend, done_tx))
+                        .is_ok()
+                        && done_rx.recv_timeout(POWER_EVENT_ACK_WAIT).is_err()
+                    {
+                        tracing::warn!(
+                            action = ?action,
+                            "Windows power event cleanup acknowledgement timed out"
+                        );
+                    }
                 }
                 ServiceControlHandlerResult::NoError
             }
@@ -194,7 +232,8 @@ fn run_service(
         current_state: ServiceState::Running,
         controls_accepted: ServiceControlAccept::STOP
             | ServiceControlAccept::SHUTDOWN
-            | ServiceControlAccept::SESSION_CHANGE,
+            | ServiceControlAccept::SESSION_CHANGE
+            | ServiceControlAccept::POWER_EVENT,
         exit_code: ServiceExitCode::Win32(0),
         checkpoint: 0,
         wait_hint: Duration::default(),
@@ -236,6 +275,7 @@ fn run_service(
         args,
         Arc::clone(&stop),
         Arc::clone(&drained),
+        Some(power_rx),
     ));
     stop.store(true, Ordering::Release);
     // The supervisor waits for this flag before starting its helper-exit
@@ -473,5 +513,30 @@ fn start_helper(
         Err(err) => {
             tracing::error!(%err, session, "could not start Windows helper");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PowerAction, power_event_action};
+    use windows_service::service::PowerEventParam;
+
+    #[test]
+    fn power_event_mapping_handles_suspend_resume_and_unknown_codes() {
+        assert_eq!(
+            power_event_action(PowerEventParam::Suspend),
+            Some(PowerAction::Suspend)
+        );
+        assert_eq!(
+            power_event_action(PowerEventParam::ResumeSuspend),
+            Some(PowerAction::Resume)
+        );
+        assert_eq!(
+            power_event_action(PowerEventParam::ResumeAutomatic),
+            Some(PowerAction::Resume)
+        );
+        assert_eq!(power_event_action(PowerEventParam::PowerStatusChange), None);
+        assert_eq!(power_event_action(PowerEventParam::QuerySuspend), None);
+        assert_eq!(power_event_action(PowerEventParam::BatteryLow), None);
     }
 }

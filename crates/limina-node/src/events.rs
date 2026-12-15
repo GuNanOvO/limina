@@ -18,7 +18,10 @@ pub(crate) enum Event {
     },
     InputDevicesUnavailable,
     LogindState(LogindState),
-    PrepareForSleep(bool),
+    PrepareForSleep {
+        sleeping: bool,
+        ack: Option<std::sync::mpsc::SyncSender<()>>,
+    },
     ClipboardLocal {
         message: ClipboardMessage,
     },

@@ -10,6 +10,7 @@ pub(super) async fn run_inner(
     args: Args,
     shutdown: Option<Arc<AtomicBool>>,
     drained: Option<Arc<AtomicBool>>,
+    power_events: Option<mpsc::UnboundedReceiver<(bool, std::sync::mpsc::SyncSender<()>)>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let paths = match (&args.config_dir, &args.runtime_dir) {
         (Some(config), Some(runtime)) => Paths::from_dirs(config, runtime),
@@ -203,6 +204,26 @@ pub(super) async fn run_inner(
         pairing_peer_fingerprint: None,
     }));
     let (events_tx, events_rx) = mpsc::channel::<Event>(CONTROL_CHANNEL);
+    #[cfg(windows)]
+    if let Some(mut power_events) = power_events {
+        let events_tx = events_tx.clone();
+        tokio::spawn(async move {
+            while let Some((sleeping, done)) = power_events.recv().await {
+                if events_tx
+                    .send(Event::PrepareForSleep {
+                        sleeping,
+                        ack: Some(done),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = power_events;
     let (clipboard_tx, _) = broadcast::channel::<ClipboardMessage>(1024);
     let mut peer_outputs: HashMap<PeerId, (u64, Vec<OutputAnnounce>)> = HashMap::new();
     {

@@ -315,7 +315,14 @@ async fn monitor_prepare_for_sleep(
                         continue;
                     }
                 };
-                if events.send(Event::PrepareForSleep(sleeping)).await.is_err() {
+                if events
+                    .send(Event::PrepareForSleep {
+                        sleeping,
+                        ack: None,
+                    })
+                    .await
+                    .is_err()
+                {
                     return Err(MonitorStop::ChannelClosed);
                 }
             }
@@ -620,6 +627,13 @@ fn session_logind_state(
 }
 
 #[cfg(windows)]
+fn windows_power_session_state(target_uid: u32) -> Option<LogindState> {
+    let session = limina_ipc::active_session_id()?;
+    let locked = limina_ipc::session_locked(session);
+    Some(session_logind_state(Some(session), locked, target_uid))
+}
+
+#[cfg(windows)]
 async fn windows_session_monitor(events: mpsc::Sender<Event>, target_uid: u32) {
     let mut last = None;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -640,7 +654,7 @@ async fn windows_session_monitor(events: mpsc::Sender<Event>, target_uid: u32) {
 }
 
 pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    run_inner(args, None, None).await
+    run_inner(args, None, None, None).await
 }
 
 #[cfg(windows)]
@@ -648,8 +662,9 @@ pub(crate) async fn run_with_shutdown(
     args: Args,
     shutdown: Arc<AtomicBool>,
     drained: Arc<AtomicBool>,
+    power_events: Option<mpsc::UnboundedReceiver<(bool, std::sync::mpsc::SyncSender<()>)>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    run_inner(args, Some(shutdown), Some(drained)).await
+    run_inner(args, Some(shutdown), Some(drained), power_events).await
 }
 
 fn in_corner_deadzone(along: u16, extent: i32, deadzone_px: u16) -> bool {
@@ -1282,7 +1297,12 @@ impl Runtime {
             Event::LocalKey { event } => self.on_local_key(event).await,
             Event::InputDevicesUnavailable => self.on_input_devices_unavailable(),
             Event::LogindState(state) => self.on_logind_state(state).await,
-            Event::PrepareForSleep(sleeping) => self.on_prepare_for_sleep(sleeping).await,
+            Event::PrepareForSleep { sleeping, ack } => {
+                self.on_prepare_for_sleep(sleeping).await;
+                if let Some(ack) = ack {
+                    let _ = ack.send(());
+                }
+            }
             Event::ClipboardLocal { message } => self.on_clipboard_local(message).await,
             Event::WarpStarted { generation } => self.on_warp_started(generation),
             Event::WarpCompleted { generation } => self.on_warp_completed(generation).await,
@@ -2142,6 +2162,216 @@ mod runtime_event_tests {
         assert_eq!(runtime.session.platform_session, PlatformSession::Allowed);
         assert!(runtime.session.session_enabled(NetworkPresence::Active));
         assert_eq!(runtime.session.capture_intent, CaptureIntent::On);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_power_suspend_releases_leases_capture_and_pending_state() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let target = PeerId([0xcc; 16]);
+        let source = PeerId([0xdd; 16]);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .begin_outbound(target, 4, now, LEASE_TTL_MS)
+            .expect("outbound lease");
+        runtime
+            .leases
+            .activate_outbound(target, 4, now, LEASE_TTL_MS)
+            .expect("active outbound lease");
+        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.focus = target;
+        runtime.local_capture = true;
+        runtime.pending_handoff_source = Some(source);
+        runtime.pending.push(InputEvent {
+            kind: 1,
+            code: 30,
+            value: 1,
+        });
+        runtime.deferred_pointer.push(InputEvent {
+            kind: 2,
+            code: 0,
+            value: 1,
+        });
+        runtime.early_pointer.push((
+            1,
+            source,
+            std::time::Instant::now(),
+            vec![InputEvent {
+                kind: 1,
+                code: 30,
+                value: 0,
+            }],
+        ));
+        runtime.handoff.buffer.push(InputEvent {
+            kind: 1,
+            code: 31,
+            value: 1,
+        });
+
+        runtime.on_windows_power_suspend().await;
+
+        assert!(runtime.leases.outbound().is_none());
+        assert!(runtime.leases.inbound().is_none());
+        assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
+        assert!(!runtime.local_capture);
+        assert!(runtime.pending.is_empty());
+        assert!(runtime.deferred_pointer.is_empty());
+        assert!(runtime.early_pointer.is_empty());
+        assert!(runtime.handoff.buffer.is_empty());
+        assert!(runtime.pending_handoff_source.is_none());
+        assert!(runtime.pending_input_ack.is_none());
+        assert!(runtime.pending_lease.is_none());
+        assert!(runtime.session.logind_lockdown);
+        assert!(!runtime.session.session_enabled(NetworkPresence::Active));
+        {
+            let status = runtime.shared_status.lock().expect("status mutex");
+            assert!(!status.enabled);
+            assert!(!status.capture_effective);
+        }
+
+        // Inbound leases are also released on Windows power suspend.
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let local = runtime.local;
+        let source = PeerId([0xdd; 16]);
+        runtime
+            .leases
+            .accept_claim(local, source, 3, now, LEASE_TTL_MS)
+            .expect("inbound lease");
+        runtime.on_windows_power_suspend().await;
+        assert!(runtime.leases.inbound().is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_power_event_ack_and_sleep_lockdown_survive_background_session_updates() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let target = PeerId([0xcc; 16]);
+        runtime.focus = target;
+        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.local_capture = true;
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        runtime
+            .on_control_event(Event::PrepareForSleep {
+                sleeping: true,
+                ack: Some(ack_tx),
+            })
+            .await;
+        assert!(ack_rx.try_recv().is_ok());
+        assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
+        assert!(runtime.session.logind_lockdown);
+        assert!(!runtime.session.session_enabled(NetworkPresence::Active));
+
+        let allowed = LogindState {
+            locked: Some(false),
+            active: Some(true),
+            active_uid: Some(0),
+        };
+        runtime.on_control_event(Event::LogindState(allowed)).await;
+        assert!(runtime.session.logind_lockdown);
+        assert!(!runtime.session.session_enabled(NetworkPresence::Active));
+        assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
+
+        runtime.focus = target;
+        runtime.on_windows_power_resume_with(Some(allowed)).await;
+        assert!(runtime.session.session_enabled(NetworkPresence::Active));
+        assert_eq!(runtime.session.capture_intent, CaptureIntent::On);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_power_resume_restores_capture_only_when_session_allowed() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let target = PeerId([0xcc; 16]);
+        runtime.focus = target;
+        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.local_capture = true;
+        runtime.connected.insert(target);
+        runtime.on_windows_power_suspend().await;
+        // Lease release projects focus back to the local node; re-establish
+        // remote focus to exercise the local-capture restore path.
+        runtime.focus = target;
+
+        let allowed = LogindState {
+            locked: Some(false),
+            active: Some(true),
+            active_uid: Some(0),
+        };
+        runtime.on_windows_power_resume_with(Some(allowed)).await;
+        assert_eq!(runtime.session.capture_intent, CaptureIntent::On);
+        assert!(runtime.local_capture);
+        assert!(runtime.connected.is_empty());
+        assert!(runtime.session.session_enabled(NetworkPresence::Active));
+        let status = runtime.shared_status.lock().expect("status mutex");
+        assert!(status.enabled);
+        assert!(status.capture_effective);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_power_resume_locked_or_unknown_session_stays_fail_closed() {
+        let cases = [
+            None,
+            Some(LogindState {
+                locked: Some(true),
+                active: Some(true),
+                active_uid: Some(0),
+            }),
+            Some(LogindState {
+                locked: None,
+                active: Some(true),
+                active_uid: Some(0),
+            }),
+        ];
+        for fresh in cases {
+            let mut node = test_node(None).await;
+            let runtime = &mut node.runtime;
+            allow_session(runtime);
+            let target = PeerId([0xcc; 16]);
+            runtime.focus = target;
+            runtime.session.capture_intent = CaptureIntent::On;
+            runtime.local_capture = true;
+            runtime.on_windows_power_suspend().await;
+            runtime.on_windows_power_resume_with(fresh).await;
+            assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
+            assert!(!runtime.local_capture);
+            assert!(!runtime.session.session_enabled(NetworkPresence::Active));
+            let status = runtime.shared_status.lock().expect("status mutex");
+            assert!(!status.enabled);
+            assert!(!status.capture_effective);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_power_resume_keeps_capture_off_when_it_was_disabled_before_suspend() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let target = PeerId([0xcc; 16]);
+        runtime.focus = target;
+        runtime.session.capture_intent = CaptureIntent::Off;
+        runtime.local_capture = false;
+        runtime.on_windows_power_suspend().await;
+        let allowed = LogindState {
+            locked: Some(false),
+            active: Some(true),
+            active_uid: Some(0),
+        };
+        runtime.on_windows_power_resume_with(Some(allowed)).await;
+        assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
+        assert!(!runtime.local_capture);
+        let status = runtime.shared_status.lock().expect("status mutex");
+        assert!(!status.enabled);
+        assert!(!status.capture_effective);
     }
 
     #[tokio::test]

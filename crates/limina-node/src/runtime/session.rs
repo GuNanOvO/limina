@@ -22,6 +22,12 @@ pub(super) fn capture_on_refusal_reply(refusal: CaptureRefusal) -> Reply {
 
 impl Runtime {
     pub(super) async fn on_logind_state(&mut self, state: LogindState) {
+        #[cfg(windows)]
+        if self.session.sleeping() {
+            self.session.last_logind = Some(state);
+            tracing::debug!("ignoring Windows session state while sleep latch is active");
+            return;
+        }
         self.session.last_logind = Some(state);
         let label = lock_status_label(state.locked);
         if let Ok(mut status) = self.shared_status.lock() {
@@ -170,6 +176,7 @@ impl Runtime {
     /// waking. Sleep is a hard stop; a wake restores only what was explicitly
     /// enabled before sleep, and only while the latest logind snapshot still
     /// allows input. Repeated sleep notifications keep the first saved state.
+    #[cfg(not(windows))]
     pub(super) async fn on_prepare_for_sleep(&mut self, sleeping: bool) {
         if sleeping {
             let first = self
@@ -209,8 +216,6 @@ impl Runtime {
         } else {
             None
         };
-        #[cfg(windows)]
-        let fresh = None;
         if let Some(state) = fresh {
             self.on_logind_state(state).await;
         }
@@ -247,6 +252,136 @@ impl Runtime {
             status.enabled = self.session.capture_intent == CaptureIntent::On;
         }
         tracing::info!("sleep ended; capture restored");
+    }
+
+    #[cfg(windows)]
+    pub(super) async fn on_prepare_for_sleep(&mut self, sleeping: bool) {
+        if sleeping {
+            self.on_windows_power_suspend().await;
+        } else {
+            let fresh = super::windows_power_session_state(self.target_uid);
+            self.on_windows_power_resume_with(fresh).await;
+        }
+    }
+
+    /// Windows service suspend: release every lease, helper-held input and
+    /// local capture before the machine sleeps, and stay fail-closed until a
+    /// fresh post-wake session check confirms an unlocked target session.
+    #[cfg(windows)]
+    pub(super) async fn on_windows_power_suspend(&mut self) {
+        let first = self
+            .session
+            .enter_sleep(self.network_presence, self.local_capture);
+        let (restore_session, restore_capture) = self.session.sleep_restore_state();
+        if first {
+            tracing::info!(
+                restore_session,
+                restore_capture,
+                "Windows power suspend; releasing leases, helper input, and capture"
+            );
+        }
+        self.session.capture_intent = CaptureIntent::Off;
+        self.session.logind_lockdown = true;
+        if self.session.platform_session != PlatformSession::Blocked {
+            self.session.platform_session = PlatformSession::Unknown;
+        }
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.enabled = false;
+            status.capture_effective = false;
+        }
+        self.cancel_pending_edge();
+        self.release_all_leases(RejectReason::SessionUnavailable)
+            .await;
+        self.pending.clear();
+        self.deferred_pointer.clear();
+        self.early_pointer.clear();
+        self.warp_pending = false;
+        self.pending_input_ack = None;
+        self.pending_handoff_source = None;
+        self.handoff.target.reject("system suspended");
+        self.shortcut_filter.reset();
+        self.clear_entry_edge();
+        self.reset_emergency_gesture();
+        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+        if self.helper.is_some() {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            send_helper(&self.helper, HelperCommand::ReleaseLocalAck(ack_tx)).await;
+            let _ = tokio::time::timeout(Duration::from_millis(250), ack_rx).await;
+        } else {
+            send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
+        }
+        self.local_capture = false;
+        self.refresh_runtime_status();
+    }
+
+    #[cfg(windows)]
+    pub(super) async fn on_windows_power_resume_with(&mut self, fresh: Option<LogindState>) {
+        let Some((restore_session, restore_capture, restore_intent)) = self.session.leave_sleep()
+        else {
+            return;
+        };
+        // Refresh the mesh and local output projection before deciding whether
+        // capture may come back. Displays may have changed while suspended.
+        self.connected.clear();
+        self.last_input.clear();
+        self.mesh.reconnect();
+        refresh_network_status(
+            &self.shared_status,
+            &self.network_state,
+            &self.peer_store,
+            &self.connected,
+        );
+        self.on_outputs_tick().await;
+        if let Some(state) = fresh {
+            // The sleep latch was consumed above, so this state is now a
+            // post-wake snapshot rather than a concurrent monitor sample.
+            self.on_logind_state(state).await;
+        } else {
+            self.session.logind_lockdown = true;
+            if self.session.platform_session != PlatformSession::Blocked {
+                self.session.platform_session = PlatformSession::Unknown;
+            }
+        }
+        let restore = sleep_wake_restores(
+            restore_session,
+            self.session.logind_lockdown,
+            fresh.as_ref(),
+            self.target_uid,
+        );
+        if !restore {
+            self.session.capture_intent = CaptureIntent::Off;
+            if let Ok(mut status) = self.shared_status.lock() {
+                status.enabled = false;
+                status.capture_effective = false;
+            }
+            self.apply_capture(false).await;
+            self.local_capture = false;
+            self.refresh_runtime_status();
+            tracing::info!(
+                restore_session,
+                restore_capture,
+                restore_intent = ?restore_intent,
+                logind_state = ?fresh,
+                "Windows resume: session not confirmed unlocked/allowed; capture remains suspended"
+            );
+            return;
+        }
+        self.session.capture_intent = restore_intent;
+        self.reset_emergency_gesture();
+        let desired = restore_capture
+            && self.focus != self.local
+            && self.session.capture_intent == CaptureIntent::On;
+        self.apply_capture(desired).await;
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.enabled = self.session.capture_intent == CaptureIntent::On;
+            status.capture_effective = self.local_capture;
+        }
+        self.refresh_runtime_status();
+        tracing::info!(
+            restore_session,
+            restore_capture,
+            "Windows resume: session allowed; capture restored"
+        );
     }
 
     pub(super) async fn expire_unlock_grace(&mut self) {
