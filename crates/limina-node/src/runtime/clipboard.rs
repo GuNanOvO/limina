@@ -1,6 +1,19 @@
 use super::*;
 
+const CLIPBOARD_ACTIVE_LIMIT: usize = 64;
+
 impl Runtime {
+    fn remember_clipboard_transfer(&mut self, transfer_id: [u8; 16], owner: PeerId) {
+        if !self.clipboard_active.contains_key(&transfer_id)
+            && self.clipboard_active.len() >= CLIPBOARD_ACTIVE_LIMIT
+        {
+            if let Some(oldest) = self.clipboard_active.keys().next().copied() {
+                self.clipboard_active.remove(&oldest);
+            }
+        }
+        self.clipboard_active.insert(transfer_id, owner);
+    }
+
     pub(super) async fn on_clipboard_local(&mut self, mut message: ClipboardMessage) {
         if !self.clipboard_enabled {
             return;
@@ -22,12 +35,7 @@ impl Runtime {
                 if !self.clipboard_dedupe.observe(offer) {
                     return;
                 }
-                if self.clipboard_active.len() >= 64 {
-                    if let Some(oldest) = self.clipboard_active.keys().next().copied() {
-                        self.clipboard_active.remove(&oldest);
-                    }
-                }
-                self.clipboard_active.insert(offer.transfer_id, self.local);
+                self.remember_clipboard_transfer(offer.transfer_id, self.local);
             }
             ClipboardMessage::Chunk(chunk)
                 if self.clipboard_active.get(&chunk.transfer_id) != Some(&self.local) =>
@@ -59,25 +67,32 @@ impl Runtime {
                     || limina_proto::is_sensitive_clipboard_mime(&offer.mime)
                 {
                     tracing::warn!(target: "limina_node::runtime", peer = %hex(&peer.0), "dropping invalid clipboard offer");
-                    self.clipboard_active.remove(&offer.transfer_id);
+                    if self.clipboard_active.get(&offer.transfer_id) == Some(&peer) {
+                        self.clipboard_active.remove(&offer.transfer_id);
+                    }
+                    return;
+                }
+                if self
+                    .clipboard_active
+                    .get(&offer.transfer_id)
+                    .is_some_and(|owner| *owner != peer)
+                {
+                    tracing::warn!(target: "limina_node::runtime", peer = %hex(&peer.0), "dropping clipboard offer for another peer's transfer");
                     return;
                 }
                 if !self.clipboard_dedupe.observe(offer) {
                     return;
                 }
-                if self.clipboard_active.len() >= 64 {
-                    self.clipboard_active.clear();
-                }
-                self.clipboard_active.insert(offer.transfer_id, self.local);
+                self.remember_clipboard_transfer(offer.transfer_id, peer);
             }
             ClipboardMessage::Chunk(chunk)
-                if self.clipboard_active.get(&chunk.transfer_id) != Some(&self.local) =>
+                if self.clipboard_active.get(&chunk.transfer_id) != Some(&peer) =>
             {
                 return;
             }
             ClipboardMessage::Complete { transfer_id }
             | ClipboardMessage::Cancel { transfer_id, .. }
-                if self.clipboard_active.get(transfer_id) == Some(&self.local) =>
+                if self.clipboard_active.get(transfer_id) == Some(&peer) =>
             {
                 self.clipboard_active.remove(transfer_id);
             }

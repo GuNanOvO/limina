@@ -1,5 +1,15 @@
 use super::*;
 
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+
+async fn read_discarded_line<R>(reader: &mut R, discard: &mut String) -> io::Result<usize>
+where
+    R: AsyncBufRead + Unpin,
+{
+    discard.clear();
+    reader.read_line(discard).await
+}
+
 pub(super) async fn clipboard_subscription(
     mut connection: ControlConnection,
     clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
@@ -25,7 +35,7 @@ pub(super) async fn clipboard_subscription(
                     Err(broadcast::error::RecvError::Closed) => return Ok(()),
                 }
             }
-            line = reader.read_line(&mut discard) => {
+            line = read_discarded_line(&mut reader, &mut discard) => {
                 // Subscription connections are push-only after the ack; drain
                 // any stale command and exit on EOF.
                 if line? == 0 {
@@ -33,5 +43,38 @@ pub(super) async fn clipboard_subscription(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_discarded_line;
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn discarded_subscription_lines_clear_the_previous_buffer() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer
+            .write_all(b"first-stale-line\nsecond-line\n")
+            .await
+            .expect("write subscription input");
+        drop(writer);
+        let mut reader = BufReader::new(reader);
+        let mut discard = "already huge stale command data".to_owned();
+
+        assert_eq!(
+            read_discarded_line(&mut reader, &mut discard)
+                .await
+                .expect("first line"),
+            17
+        );
+        assert_eq!(discard, "first-stale-line\n");
+        assert_eq!(
+            read_discarded_line(&mut reader, &mut discard)
+                .await
+                .expect("second line"),
+            12
+        );
+        assert_eq!(discard, "second-line\n");
     }
 }

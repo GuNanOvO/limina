@@ -7025,6 +7025,197 @@ mod runtime_event_tests {
         assert_eq!(runtime.watchdog_last_action, "input ack timeout");
     }
 
+    fn clipboard_offer(id: [u8; 16], origin: PeerId) -> ClipboardMessage {
+        ClipboardMessage::Offer(limina_proto::ClipboardOffer {
+            transfer_id: id,
+            origin,
+            kind: limina_proto::ClipboardKind::Text,
+            mime: "text/plain".to_owned(),
+            mimes: vec!["text/plain".to_owned()],
+            total: 4,
+            sha256: [id[0]; 32],
+            files: Vec::new(),
+        })
+    }
+
+    fn clipboard_chunk(id: [u8; 16]) -> ClipboardMessage {
+        ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
+            transfer_id: id,
+            offset: 0,
+            data: b"data".to_vec(),
+        })
+    }
+
+    #[tokio::test]
+    async fn remote_clipboard_transfers_require_originating_peer_ownership() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard_enabled = true;
+        let mut rx = runtime.clipboard_tx.subscribe();
+        let peer_a = PeerId([0xa1; 16]);
+        let peer_b = PeerId([0xb2; 16]);
+        let peer_c = PeerId([0xc3; 16]);
+        let id_a = [1; 16];
+        let id_b = [2; 16];
+
+        runtime
+            .on_remote_clipboard(peer_a, clipboard_offer(id_a, peer_a))
+            .await;
+        assert_eq!(runtime.clipboard_active.get(&id_a), Some(&peer_a));
+        assert!(matches!(
+            rx.try_recv().expect("offer delivered"),
+            ClipboardMessage::Offer(_)
+        ));
+        runtime
+            .on_remote_clipboard(peer_b, clipboard_offer(id_b, peer_b))
+            .await;
+        assert_eq!(runtime.clipboard_active.get(&id_b), Some(&peer_b));
+        let _ = rx.try_recv();
+
+        runtime
+            .on_remote_clipboard(peer_b, clipboard_chunk(id_a))
+            .await;
+        assert!(rx.try_recv().is_err(), "wrong peer chunk must be ignored");
+        runtime
+            .on_remote_clipboard(peer_c, ClipboardMessage::Complete { transfer_id: id_a })
+            .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "wrong peer complete must be ignored"
+        );
+        runtime
+            .on_remote_clipboard(
+                peer_c,
+                ClipboardMessage::Cancel {
+                    transfer_id: id_a,
+                    reason: "wrong".to_owned(),
+                },
+            )
+            .await;
+        assert!(rx.try_recv().is_err(), "wrong peer cancel must be ignored");
+        assert_eq!(runtime.clipboard_active.get(&id_a), Some(&peer_a));
+        assert_eq!(runtime.clipboard_active.get(&id_b), Some(&peer_b));
+
+        runtime
+            .on_remote_clipboard(peer_a, clipboard_chunk(id_a))
+            .await;
+        assert!(matches!(
+            rx.try_recv().expect("owner chunk delivered"),
+            ClipboardMessage::Chunk(_)
+        ));
+        runtime
+            .on_remote_clipboard(peer_a, ClipboardMessage::Complete { transfer_id: id_a })
+            .await;
+        assert!(rx.try_recv().is_ok());
+        assert!(!runtime.clipboard_active.contains_key(&id_a));
+        assert_eq!(runtime.clipboard_active.get(&id_b), Some(&peer_b));
+
+        runtime
+            .on_remote_clipboard(
+                peer_b,
+                ClipboardMessage::Cancel {
+                    transfer_id: id_b,
+                    reason: "done".to_owned(),
+                },
+            )
+            .await;
+        assert!(rx.try_recv().is_ok());
+        assert!(!runtime.clipboard_active.contains_key(&id_b));
+
+        let bogus = [3; 16];
+        runtime
+            .on_remote_clipboard(peer_a, clipboard_offer(bogus, peer_b))
+            .await;
+        assert!(!runtime.clipboard_active.contains_key(&bogus));
+
+        let owned = [4; 16];
+        runtime
+            .on_remote_clipboard(peer_a, clipboard_offer(owned, peer_a))
+            .await;
+        let _ = rx.try_recv();
+        runtime
+            .on_remote_clipboard(peer_b, clipboard_offer(owned, peer_b))
+            .await;
+        assert_eq!(runtime.clipboard_active.get(&owned), Some(&peer_a));
+        assert!(
+            rx.try_recv().is_err(),
+            "another peer's colliding offer must be ignored"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_clipboard_offers_remain_locally_owned() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard_enabled = true;
+        let mut rx = runtime.clipboard_tx.subscribe();
+        let remote = PeerId([0xd0; 16]);
+        let id = [5; 16];
+
+        runtime
+            .on_clipboard_local(clipboard_offer(id, remote))
+            .await;
+        assert_eq!(runtime.clipboard_active.get(&id), Some(&runtime.local));
+
+        runtime
+            .on_remote_clipboard(remote, clipboard_chunk(id))
+            .await;
+        assert!(rx.try_recv().is_err());
+        runtime
+            .on_remote_clipboard(remote, ClipboardMessage::Complete { transfer_id: id })
+            .await;
+        assert!(rx.try_recv().is_err());
+        assert_eq!(runtime.clipboard_active.get(&id), Some(&runtime.local));
+
+        runtime.on_clipboard_local(clipboard_chunk(id)).await;
+        assert_eq!(runtime.clipboard_active.get(&id), Some(&runtime.local));
+        runtime
+            .on_clipboard_local(ClipboardMessage::Complete { transfer_id: id })
+            .await;
+        assert!(!runtime.clipboard_active.contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn clipboard_capacity_evicts_one_transfer_and_preserves_others() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard_enabled = true;
+        let peer = PeerId([0xe0; 16]);
+        for index in 0..64u8 {
+            let mut id = [0u8; 16];
+            id[0] = index;
+            id[1] = 0x5a;
+            runtime
+                .on_remote_clipboard(peer, clipboard_offer(id, peer))
+                .await;
+        }
+        assert_eq!(runtime.clipboard_active.len(), 64);
+        let previous: Vec<_> = runtime.clipboard_active.keys().copied().collect();
+        let mut next = [0u8; 16];
+        next[0] = 0xff;
+        next[1] = 0x5a;
+        runtime
+            .on_remote_clipboard(peer, clipboard_offer(next, peer))
+            .await;
+        assert_eq!(runtime.clipboard_active.len(), 64);
+        assert_eq!(runtime.clipboard_active.get(&next), Some(&peer));
+        let removed = previous
+            .iter()
+            .filter(|id| !runtime.clipboard_active.contains_key(*id))
+            .count();
+        assert_eq!(
+            removed, 1,
+            "capacity eviction must remove only one transfer"
+        );
+        assert_eq!(
+            previous
+                .iter()
+                .filter(|id| runtime.clipboard_active.contains_key(*id))
+                .count(),
+            63
+        );
+    }
+
     #[tokio::test]
     async fn input_frames_wait_for_syn_and_forward_with_the_current_epoch() {
         let FakeHelper {
