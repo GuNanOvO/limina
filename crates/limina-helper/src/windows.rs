@@ -506,6 +506,7 @@ struct WindowsState {
     privileged: bool,
     allow_secure_desktop: bool,
     desktop_attached: bool,
+    last_desktop: Option<String>,
     pending_input: VecDeque<InputEvent>,
     clipboard: Option<WindowsClipboard>,
     clipboard_events: Option<mpsc::UnboundedReceiver<String>>,
@@ -513,10 +514,25 @@ struct WindowsState {
 
 impl WindowsState {
     fn attach_before_injection(&mut self) -> std::io::Result<()> {
-        if self.privileged {
-            security::attach_input_desktop()?;
-            self.desktop_attached = true;
+        if !self.privileged {
+            return Ok(());
         }
+        let current = security::current_input_desktop_name();
+        let changed = current.as_deref().is_some_and(|current| {
+            self.last_desktop
+                .as_deref()
+                .is_some_and(|previous| !previous.eq_ignore_ascii_case(current))
+        });
+        security::attach_input_desktop_checked(self.allow_secure_desktop)?;
+        self.desktop_attached = true;
+        if changed {
+            if let Some(injector) = self.injector.as_mut() {
+                if let Err(err) = injector.release_all() {
+                    tracing::warn!(%err, "desktop switch key release failed");
+                }
+            }
+        }
+        self.last_desktop = current;
         Ok(())
     }
 
@@ -578,6 +594,18 @@ impl WindowsState {
     /// the daemon must learn the state immediately instead of waiting for the
     /// 250 ms security tick or inferring it from silence.
     async fn update_security(&mut self, initial: bool) -> std::io::Result<()> {
+        if self.privileged {
+            let current = security::current_input_desktop_name();
+            let changed = current.as_deref().is_some_and(|current| {
+                self.last_desktop
+                    .as_deref()
+                    .is_some_and(|previous| !previous.eq_ignore_ascii_case(current))
+            });
+            if changed {
+                self.release_injected();
+            }
+            self.last_desktop = current;
+        }
         let reason = if self.privileged {
             security::capture_block_reason_privileged(self.allow_secure_desktop)
         } else {
@@ -1154,6 +1182,7 @@ async fn handle_client(
         privileged,
         allow_secure_desktop,
         desktop_attached: false,
+        last_desktop: security::current_input_desktop_name(),
         pending_input: VecDeque::new(),
         clipboard: None,
         clipboard_events: None,

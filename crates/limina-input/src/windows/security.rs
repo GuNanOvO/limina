@@ -182,8 +182,9 @@ pub fn block_reason_privileged(
 
 #[cfg(target_os = "windows")]
 pub use win32::{
-    attach_input_desktop, attach_input_desktop_for_release, capture_block_reason,
-    capture_block_reason_privileged, restore_default_desktop,
+    attach_input_desktop, attach_input_desktop_checked, attach_input_desktop_for_release,
+    capture_block_reason, capture_block_reason_privileged, current_input_desktop_name,
+    restore_default_desktop,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -463,6 +464,28 @@ mod win32 {
         // SAFETY: SetThreadDesktop does not transfer handle ownership.
         unsafe { CloseDesktop(desktop) };
         if ok == 0 { Err(error) } else { Ok(()) }
+    }
+
+    pub fn current_input_desktop_name() -> Option<String> {
+        match input_desktop_query() {
+            DesktopQuery::Named(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Attach before injection only when the current input desktop is allowed
+    /// by the secure-desktop opt-in. This closes the window between the
+    /// 250 ms security tick and a SendInput call racing a desktop switch.
+    pub fn attach_input_desktop_checked(allow_secure_desktop: bool) -> io::Result<()> {
+        if let DesktopQuery::Named(name) = input_desktop_query() {
+            if secure_desktop(&name) && !allow_secure_desktop {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("secure desktop access disabled: {name}"),
+                ));
+            }
+        }
+        attach_input_desktop()
     }
 
     /// Attach before a release when the privileged helper owns the current
