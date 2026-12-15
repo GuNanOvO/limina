@@ -3,7 +3,9 @@ use limina_ipc::SettingsPatch;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};
-use crate::model::{Action, Model, ShortcutCapture, ShortcutRow, pretty_key, shortcut_row_errors};
+use crate::model::{
+    Action, ControlBackend, Model, ShortcutCapture, ShortcutRow, pretty_key, shortcut_row_errors,
+};
 use crate::ui::AgentApp;
 use crate::ui::theme::*;
 
@@ -23,6 +25,12 @@ pub(super) fn remote_unlock_visible(_windows: bool) -> bool {
 
 pub(super) fn admin_windows_visible(windows: bool) -> bool {
     windows
+}
+
+/// Windows portable mode has no LocalSystem service to launch the privileged
+/// input mode, so do not present those controls as functional.
+pub(super) fn privileged_controls_available(windows: bool, service_backed: bool) -> bool {
+    !windows || service_backed
 }
 
 pub(super) fn conflict_and_watchdog_section(
@@ -171,53 +179,66 @@ pub(super) fn section(
             ui.add_space(6.0);
             ui.add_enabled_ui(online, |ui| {
                 let windows = cfg!(windows);
-                if admin_windows_visible(windows) {
-                    let mut allow_admin_windows = model.receiver.allow_admin_windows;
-                    if AgentApp::checkbox(
-                        ui,
-                        &mut allow_admin_windows,
-                        t(Key::SettingsAdminWindows),
-                    )
-                    .changed()
-                    {
-                        model.receiver.allow_admin_windows = allow_admin_windows;
-                        if !allow_admin_windows {
-                            model.receiver.remote_unlock = false;
+                let service_backed = model.control_backend == Some(ControlBackend::Service);
+                if !privileged_controls_available(windows, service_backed) {
+                    ui.label(muted(
+                        t(Key::SettingsWindowsPrivilegedRequiresService),
+                        SECONDARY_SIZE,
+                    ));
+                    ui.add_space(10.0);
+                } else {
+                    if admin_windows_visible(windows) {
+                        let mut allow_admin_windows = model.receiver.allow_admin_windows;
+                        if AgentApp::checkbox(
+                            ui,
+                            &mut allow_admin_windows,
+                            t(Key::SettingsAdminWindows),
+                        )
+                        .changed()
+                        {
+                            model.receiver.allow_admin_windows = allow_admin_windows;
+                            if !allow_admin_windows {
+                                model.receiver.remote_unlock = false;
+                            }
+                            let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                                allow_admin_windows: Some(allow_admin_windows),
+                                remote_unlock: (!allow_admin_windows).then_some(false),
+                                ..Default::default()
+                            }));
                         }
-                        let _ = actions.send(Action::UpdateSettings(SettingsPatch {
-                            allow_admin_windows: Some(allow_admin_windows),
-                            remote_unlock: (!allow_admin_windows).then_some(false),
-                            ..Default::default()
-                        }));
+                        ui.label(muted(t(Key::SettingsAdminWindowsHint), SECONDARY_SIZE));
+                        ui.add_space(10.0);
                     }
-                    ui.label(muted(t(Key::SettingsAdminWindowsHint), SECONDARY_SIZE));
-                    ui.add_space(10.0);
-                }
-                if remote_unlock_visible(windows) {
-                    let remote_unlock_enabled = !windows || model.receiver.allow_admin_windows;
-                    let mut remote_unlock = model.receiver.remote_unlock;
-                    let changed = ui
-                        .add_enabled_ui(remote_unlock_enabled, |ui| {
-                            AgentApp::checkbox(ui, &mut remote_unlock, t(Key::SettingsRemoteUnlock))
+                    if remote_unlock_visible(windows) {
+                        let remote_unlock_enabled = !windows || model.receiver.allow_admin_windows;
+                        let mut remote_unlock = model.receiver.remote_unlock;
+                        let changed = ui
+                            .add_enabled_ui(remote_unlock_enabled, |ui| {
+                                AgentApp::checkbox(
+                                    ui,
+                                    &mut remote_unlock,
+                                    t(Key::SettingsRemoteUnlock),
+                                )
                                 .changed()
-                        })
-                        .inner;
-                    if changed {
-                        model.receiver.remote_unlock = remote_unlock;
-                        let _ = actions.send(Action::UpdateSettings(SettingsPatch {
-                            remote_unlock: Some(remote_unlock),
-                            ..Default::default()
-                        }));
+                            })
+                            .inner;
+                        if changed {
+                            model.receiver.remote_unlock = remote_unlock;
+                            let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                                remote_unlock: Some(remote_unlock),
+                                ..Default::default()
+                            }));
+                        }
+                        if windows && !model.receiver.allow_admin_windows {
+                            ui.label(muted(
+                                t(Key::SettingsRemoteUnlockRequiresAdmin),
+                                SECONDARY_SIZE,
+                            ));
+                        } else {
+                            ui.label(muted(t(Key::SettingsRemoteUnlockHint), SECONDARY_SIZE));
+                        }
+                        ui.add_space(10.0);
                     }
-                    if windows && !model.receiver.allow_admin_windows {
-                        ui.label(muted(
-                            t(Key::SettingsRemoteUnlockRequiresAdmin),
-                            SECONDARY_SIZE,
-                        ));
-                    } else {
-                        ui.label(muted(t(Key::SettingsRemoteUnlockHint), SECONDARY_SIZE));
-                    }
-                    ui.add_space(10.0);
                 }
                 ui.label(label(t(Key::SettingsEmergencyFocus)));
                 ui.label(muted(t(Key::SettingsEmergencyHint), SECONDARY_SIZE));
@@ -604,6 +625,9 @@ mod tests {
         assert!(remote_unlock_visible(true));
         assert!(!admin_windows_visible(false));
         assert!(admin_windows_visible(true));
+        assert!(privileged_controls_available(false, false));
+        assert!(privileged_controls_available(true, true));
+        assert!(!privileged_controls_available(true, false));
     }
 
     #[test]
@@ -611,6 +635,9 @@ mod tests {
         let ctx = egui::Context::default();
         AgentApp::install_style(&ctx);
         let mut model = Model::default();
+        if cfg!(windows) {
+            model.control_backend = Some(ControlBackend::Service);
+        }
         let (actions, _receiver) = tokio::sync::mpsc::unbounded_channel::<Action>();
         let output = ctx.run(
             egui::RawInput {

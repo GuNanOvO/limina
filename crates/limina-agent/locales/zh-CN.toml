@@ -281,6 +281,7 @@ admin_windows_hint = "通过已安装的 Windows 服务操作管理员窗口；�
 remote_unlock = "锁屏时接收另一台设备的输入"
 remote_unlock_hint = "当前正在使用输入的设备可在锁屏界面输入；解锁后输入会短暂继续，随后需要本机重新接管。锁屏仍会校验密码，本机捕获保持关闭。"
 remote_unlock_requires_admin = "请先开启“允许操作管理员窗口”，再启用 Windows 锁屏输入。"
+windows_privileged_requires_service = "特权锁屏与 UAC 输入需要安装 Windows 服务后使用。"
 blocked_shortcuts = "来自其他设备的快捷键"
 blocked_shortcuts_example = "Super+L、Alt+Tab"
 blocked_shortcuts_hint = "只过滤来自其他设备的按键，不拦截本机物理键盘。"

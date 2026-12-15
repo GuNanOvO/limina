@@ -281,6 +281,7 @@ admin_windows_hint = "Uses the installed Windows service to control elevated win
 remote_unlock = "Accept input from another device while locked"
 remote_unlock_hint = "The device currently using input may type on the lock screen. After unlock, input continues for a short time, then this device must take control again. The lock screen still verifies your password and local capture stays off."
 remote_unlock_requires_admin = "Turn on administrator-window access first to use locked-screen input on Windows."
+windows_privileged_requires_service = "Privileged lock-screen and UAC input require the installed Windows service."
 blocked_shortcuts = "SHORTCUTS FROM OTHER DEVICES"
 blocked_shortcuts_example = "Super+L, Alt+Tab"
 blocked_shortcuts_hint = "Only keys from other devices are filtered. Local physical input is never blocked."
