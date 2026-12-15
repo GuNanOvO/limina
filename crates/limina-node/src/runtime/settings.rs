@@ -270,6 +270,7 @@ impl Runtime {
         if let Ok(mut status) = self.shared_status.lock() {
             status.remote_unlock = settings.remote_unlock;
             status.remote_unlock_keep_after_unlock = settings.remote_unlock_keep_after_unlock;
+            status.remote_unlock_grace_ms = settings.remote_unlock_grace_ms;
             status.allow_admin_windows = settings.allow_admin_windows;
         }
         if !settings.remote_unlock {

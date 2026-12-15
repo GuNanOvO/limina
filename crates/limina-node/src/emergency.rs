@@ -9,7 +9,6 @@ use limina_config::{EmergencyTriggerMode, LocalSettings};
 use limina_input::shortcuts::{Shortcut, is_modifier_key, parse_shortcut};
 use limina_proto::InputEvent;
 
-use crate::escape::RightShiftEscape;
 use crate::input_state::{NetworkPresence, PlatformSession};
 
 const EVENT_KEY: u16 = 1;
@@ -24,7 +23,6 @@ pub struct EmergencyConfig {
     pub hold: Duration,
     pub double_tap: Duration,
     pub allow_inactive: bool,
-    pub legacy_right_shift: bool,
 }
 
 impl EmergencyConfig {
@@ -52,9 +50,6 @@ impl EmergencyConfig {
             hold: Duration::from_millis(settings.emergency_hold_ms),
             double_tap: Duration::from_millis(settings.emergency_double_tap_ms),
             allow_inactive: settings.emergency_allow_inactive,
-            legacy_right_shift: fallback
-                && !settings.emergency_single_key
-                && settings.emergency_trigger_mode.is_none(),
         })
     }
 
@@ -76,7 +71,6 @@ pub struct EmergencyGesture {
     last_press: Option<Instant>,
     tap_progress: u32,
     fired: bool,
-    right_shift: RightShiftEscape,
 }
 
 impl EmergencyGesture {
@@ -89,7 +83,6 @@ impl EmergencyGesture {
             last_press: None,
             tap_progress: 0,
             fired: false,
-            right_shift: RightShiftEscape::default(),
         }
     }
 
@@ -120,18 +113,9 @@ impl EmergencyGesture {
     }
 
     fn chord_matches(&self) -> bool {
-        self.held.contains(&self.config.shortcut.key)
-            && (self
-                .config
-                .shortcut
-                .matches(self.config.shortcut.key, |code| self.held.contains(&code))
-                || (self.config.shortcut.keys.len() > 1
-                    && self
-                        .config
-                        .shortcut
-                        .keys
-                        .iter()
-                        .all(|code| self.held.contains(code))))
+        self.config
+            .shortcut
+            .matches_held(|code| self.held.contains(&code))
     }
 
     fn fire(&mut self) -> bool {
@@ -165,11 +149,6 @@ impl EmergencyGesture {
     pub fn observe(&mut self, event: InputEvent, now: Instant) -> bool {
         if event.kind != EVENT_KEY {
             return false;
-        }
-        if self.config.legacy_right_shift
-            && self.right_shift.observe(std::slice::from_ref(&event), now)
-        {
-            return true;
         }
         let pressed = event.value != 0;
         if !pressed {
@@ -257,9 +236,6 @@ impl EmergencyGesture {
         if self.fired {
             return false;
         }
-        if self.config.legacy_right_shift && self.right_shift.check(now) {
-            return true;
-        }
         let Some(started) = self.chord_started else {
             return false;
         };
@@ -280,7 +256,6 @@ impl EmergencyGesture {
         self.last_press = None;
         self.tap_progress = 0;
         self.fired = false;
-        self.right_shift.reset();
     }
 }
 
@@ -464,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn default_fallback_keeps_chord_press_and_right_shift_hold() {
+    fn default_fallback_keeps_chord_press_without_implicit_right_shift() {
         let mut gesture = EmergencyGesture::new(
             EmergencyConfig::from_settings(&LocalSettings::default()).expect("config"),
         );
@@ -475,7 +450,31 @@ mod tests {
         assert!(gesture.observe(key(88, 1), now));
         gesture.reset();
         assert!(!gesture.observe(key(54, 1), now));
-        assert!(gesture.check(now + Duration::from_secs(3)));
+        assert!(!gesture.check(now + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn modifier_only_chord_multi_tap_requires_both_modifiers() {
+        let mut local = settings("Ctrl+Shift");
+        local.emergency_trigger_mode = Some(EmergencyTriggerMode::MultiTap);
+        local.emergency_tap_count = 2;
+        local.emergency_hold_ms = 0;
+        local.emergency_double_tap_ms = 350;
+        let mut gesture =
+            EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
+        let now = Instant::now();
+        assert!(!gesture.observe(key(29, 1), now));
+        assert!(!gesture.observe(key(29, 0), now));
+        assert!(!gesture.observe(key(29, 1), now + Duration::from_millis(30)));
+        assert!(!gesture.observe(key(29, 0), now + Duration::from_millis(40)));
+        assert!(!gesture.observe(key(29, 1), now + Duration::from_millis(50)));
+        assert!(!gesture.observe(key(42, 1), now + Duration::from_millis(60)));
+        assert!(!gesture.observe(key(42, 0), now + Duration::from_millis(70)));
+        assert!(!gesture.observe(key(29, 0), now + Duration::from_millis(80)));
+        assert!(!gesture.observe(key(29, 1), now + Duration::from_millis(90)));
+        assert!(!gesture.observe(key(29, 0), now + Duration::from_millis(95)));
+        assert!(!gesture.observe(key(29, 1), now + Duration::from_millis(100)));
+        assert!(gesture.observe(key(42, 1), now + Duration::from_millis(150)));
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use limina_ipc::{BlockingControlClient, Command, LeaseView, Reply, Status};
+use limina_ipc::{BlockingControlClient, Command, LeaseView, Reply, ReplyCode, Status};
 use limina_proto::PeerId;
 
 #[cfg(any(not(windows), test))]
@@ -79,7 +79,9 @@ pub(crate) fn send_reply(socket: &Path, command: &Command, json: bool) -> ExitCo
     match send(socket, command) {
         Ok(reply) => {
             if json {
-                match serde_json::to_string_pretty(&reply) {
+                match reply_json_value(&reply)
+                    .and_then(|value| serde_json::to_string_pretty(&value))
+                {
                     Ok(text) => {
                         if reply.ok {
                             println!("{text}");
@@ -141,9 +143,23 @@ pub(crate) fn fail_for(json: bool, message: impl std::fmt::Display) -> ExitCode 
     }
 }
 
+fn reply_json_value(reply: &Reply) -> serde_json::Result<serde_json::Value> {
+    let mut value = serde_json::to_value(reply)?;
+    if !reply.ok
+        && let Some(hint) = reply_next_step(reply)
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert(
+            "hint".to_owned(),
+            serde_json::Value::String(hint.to_owned()),
+        );
+    }
+    Ok(value)
+}
+
 pub(crate) fn fail_reply_for(reply: &Reply, json: bool) -> ExitCode {
     if json {
-        match serde_json::to_value(reply) {
+        match reply_json_value(reply) {
             Ok(value) => fail_json_value(&value),
             Err(err) => fail_json(format!("json reply: {err}")),
         }
@@ -473,22 +489,27 @@ pub(crate) fn operate_request(
     Ok(Command::Operate { target })
 }
 
-pub(crate) fn operate_command(socket: &Path, target: Option<&str>, release: bool) -> ExitCode {
+pub(crate) fn operate_command(
+    socket: &Path,
+    target: Option<&str>,
+    release: bool,
+    json: bool,
+) -> ExitCode {
     if release {
-        return send_and_print(socket, &Command::ReleaseTarget);
+        return send_reply(socket, &Command::ReleaseTarget, json);
     }
     let Some(target) = target else {
-        return fail("operate requires a device name or ID, or --release");
+        return fail_for(json, "operate requires a device name or ID, or --release");
     };
     let status = match fetch_status(socket) {
         Ok(status) => status,
-        Err(err) => return fail(err),
+        Err(err) => return fail_for(json, err),
     };
     let command = match operate_request(Some(&status), Some(target), false) {
         Ok(command) => command,
-        Err(err) => return fail(err),
+        Err(err) => return fail_for(json, err),
     };
-    send_and_print(socket, &command)
+    send_reply(socket, &command, json)
 }
 
 pub(crate) fn fetch_status(socket: &Path) -> Result<Status, String> {
@@ -516,6 +537,35 @@ pub(crate) fn fail(message: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
+fn reply_next_step(reply: &Reply) -> Option<&'static str> {
+    match reply.code? {
+        ReplyCode::NoActiveNetwork => {
+            Some("Add a device with `limina pair start`, or check `limina network list`.")
+        }
+        ReplyCode::NetworkNotActive => Some(
+            "Check `limina network list`, then activate the network with `limina network activate <NAME>`.",
+        ),
+        ReplyCode::PairingCodeInvalid | ReplyCode::PairingCooldown => {
+            Some("Generate a new one-time code with `limina pair start`.")
+        }
+        ReplyCode::PairingExpired | ReplyCode::PairingCancelled => Some(
+            "Start pairing again with `limina pair start`, or join with `limina pair join <ADDRESS> <CODE>`.",
+        ),
+        ReplyCode::CaptureSuspended => Some("Resume local capture with `limina capture on`."),
+        ReplyCode::FocusLocked => Some("Allow edge handoff again with `limina unlock`."),
+        ReplyCode::DaemonStopped => {
+            Some("Start the Limina service (or run `limina setup`), then try again.")
+        }
+        ReplyCode::SettingsRejected | ReplyCode::InvalidSettings => {
+            Some("Check the value and retry; run `limina diag` if the problem persists.")
+        }
+        ReplyCode::NotImplemented => {
+            Some("Run `limina diag` to check platform support for this feature.")
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn print_reply(reply: &Reply) {
     if reply.ok {
         println!("{}", reply.message);
@@ -524,6 +574,9 @@ pub(crate) fn print_reply(reply: &Reply) {
         }
     } else {
         eprintln!("limina: {}", reply.message);
+        if let Some(hint) = reply_next_step(reply) {
+            eprintln!("  Next: {hint}");
+        }
     }
 }
 
@@ -804,6 +857,24 @@ pub(crate) fn yes_no(value: bool) -> &'static str {
 mod tests {
     use super::*;
     use limina_ipc::PeerView;
+
+    #[test]
+    fn coded_replies_expose_actionable_next_steps() {
+        let reply = Reply::coded(ReplyCode::NoActiveNetwork, "no active network");
+        assert!(
+            reply_next_step(&reply)
+                .expect("hint")
+                .contains("limina pair start")
+        );
+        let value = reply_json_value(&reply).expect("json reply");
+        assert!(
+            value["hint"]
+                .as_str()
+                .expect("json hint")
+                .contains("limina network list")
+        );
+        assert!(reply_next_step(&Reply::error("plain")).is_none());
+    }
 
     #[test]
     fn emergency_shortcut_label_tracks_effective_shortcut() {

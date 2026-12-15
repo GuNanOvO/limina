@@ -365,14 +365,12 @@ pub(super) async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                         model.notice = Some(
                             match (
                                 model.status.pairing_peer_name.as_deref(),
-                                model.status.pairing_peer_fingerprint.as_deref(),
                                 model.status.local_name.as_deref(),
                             ) {
-                                (Some(peer), Some(fingerprint), Some(local)) => i18n::format(
+                                (Some(peer), Some(local)) => i18n::format(
                                     Key::NoticePairingCompletedDetail,
                                     &[
                                         ("peer", i18n::display_device_name(peer)),
-                                        ("fingerprint", fingerprint),
                                         ("local", i18n::display_device_name(local)),
                                     ],
                                 ),

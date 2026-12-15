@@ -450,6 +450,10 @@ pub struct RejectView {
     pub reason: String,
 }
 
+fn default_remote_unlock_grace_ms() -> u64 {
+    60_000
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub role: String,
@@ -480,6 +484,9 @@ pub struct Status {
     /// Whether the authenticated remote-unlock source continues after unlock.
     #[serde(default)]
     pub remote_unlock_keep_after_unlock: bool,
+    /// Post-unlock continuation duration in milliseconds.
+    #[serde(default = "default_remote_unlock_grace_ms")]
+    pub remote_unlock_grace_ms: u64,
     /// Whether the Windows service may launch its privileged helper.
     #[serde(default)]
     pub allow_admin_windows: bool,
@@ -886,6 +893,7 @@ mod tests {
                 auto_enable: true,
                 remote_unlock: true,
                 remote_unlock_keep_after_unlock: true,
+                remote_unlock_grace_ms: 60_000,
                 allow_admin_windows: true,
                 require_arm: true,
                 seat: "seat0".to_owned(),
@@ -1087,6 +1095,7 @@ mod tests {
             enabled: true,
             connected: true,
             pointer_scale_milli: 1000,
+            remote_unlock_grace_ms: 60_000,
             ..Status::default()
         };
         round_trip_json(
@@ -1095,7 +1104,7 @@ mod tests {
                 r#"{"ok":true,"message":"running","status":{"role":"node","local_peer_id":"","#,
                 r#""mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"#,
                 r#""armed":false,"arm_required":false,"auto_enable":false,"remote_unlock":false,"#,
-                r#""remote_unlock_keep_after_unlock":false,"allow_admin_windows":false,"#,
+                r#""remote_unlock_keep_after_unlock":false,"remote_unlock_grace_ms":60000,"allow_admin_windows":false,"#,
                 r#""require_arm":false,"seat":"","peers":[],"networks":[],"peer_outputs":[],"#,
                 r#""pairing_active":false,"blocked_shortcuts":[],"corner_deadzone_px":0,"#,
                 r#""edge_dwell_ms":0,"pointer_scale_milli":1000,"focus_lock":false,"#,

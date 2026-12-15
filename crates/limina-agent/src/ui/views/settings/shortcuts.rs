@@ -217,6 +217,23 @@ fn shortcut_candidate_names(filter: &str) -> Vec<&'static str> {
         .collect()
 }
 
+fn candidate_choice(captured: &[String], name: &str) -> Vec<String> {
+    let mut choice = captured.to_vec();
+    if let Some(family) = modifier_family(name) {
+        if let Some(existing) = choice
+            .iter_mut()
+            .find(|slot| modifier_family(slot) == Some(family))
+        {
+            *existing = name.to_owned();
+        } else {
+            choice.push(name.to_owned());
+        }
+    } else if !choice.iter().any(|slot| slot.eq_ignore_ascii_case(name)) {
+        choice.push(name.to_owned());
+    }
+    choice
+}
+
 fn capture_widget(
     ui: &mut egui::Ui,
     capture: &mut ShortcutCapture,
@@ -340,7 +357,7 @@ fn capture_widget(
                                 )
                                 .clicked()
                                 {
-                                    chosen = Some(vec![name.to_owned()]);
+                                    chosen = Some(candidate_choice(&capture.captured, name));
                                     finish = true;
                                 }
                             }
@@ -378,6 +395,16 @@ pub(super) fn capture_panel(ui: &mut egui::Ui, model: &mut Model) {
     }
 }
 
+fn apply_emergency_capture(model: &mut Model, slot: usize, keys: &[String]) {
+    if slot < model.receiver.emergency_shortcut.slots.len() {
+        model.receiver.emergency_shortcut.apply_capture(slot, keys);
+    } else {
+        model.receiver.emergency_shortcut = crate::model::ShortcutRow::from_chord(&keys.join("+"));
+    }
+    model.receiver.emergency_single_key =
+        crate::model::shortcut_is_single_key(&model.receiver.emergency_shortcut.chord());
+}
+
 pub(super) fn emergency_capture_panel(ui: &mut egui::Ui, model: &mut Model) -> bool {
     let Some(mut capture) = model.emergency_capture.take() else {
         return false;
@@ -385,9 +412,7 @@ pub(super) fn emergency_capture_panel(ui: &mut egui::Ui, model: &mut Model) -> b
     let (chosen, finish) = capture_widget(ui, &mut capture, "emergency-shortcut");
     let mut changed = false;
     if let Some(keys) = chosen {
-        model.receiver.emergency_shortcut = crate::model::ShortcutRow::from_chord(&keys.join("+"));
-        model.receiver.emergency_single_key =
-            crate::model::shortcut_is_single_key(&model.receiver.emergency_shortcut.chord());
+        apply_emergency_capture(model, capture.slot, &keys);
         changed = true;
     }
     if !finish {
@@ -553,6 +578,30 @@ mod tests {
         assert!(model.shortcut_capture.is_none());
         assert_eq!(model.receiver.blocked_shortcuts[0].slots[0], "leftctrl");
         assert_eq!(model.receiver.blocked_shortcuts[0].chord(), "leftctrl");
+    }
+
+    #[test]
+    fn emergency_capture_edits_only_the_selected_slot() {
+        let mut model = Model::default();
+        model.receiver.emergency_shortcut = crate::model::ShortcutRow::from_chord("Ctrl+Alt+F12");
+        apply_emergency_capture(&mut model, 1, &["Shift".to_owned()]);
+        assert_eq!(model.receiver.emergency_shortcut.chord(), "Ctrl+Shift+F12");
+    }
+
+    #[test]
+    fn candidate_choice_preserves_captured_modifiers_and_deduplicates_families() {
+        assert_eq!(
+            candidate_choice(&["Ctrl".to_owned()], "a"),
+            vec!["Ctrl".to_owned(), "a".to_owned()]
+        );
+        assert_eq!(
+            candidate_choice(&["Ctrl".to_owned()], "rctrl"),
+            vec!["rctrl".to_owned()]
+        );
+        assert_eq!(
+            candidate_choice(&["Ctrl".to_owned(), "a".to_owned()], "b"),
+            vec!["Ctrl".to_owned(), "a".to_owned(), "b".to_owned()]
+        );
     }
 
     #[test]

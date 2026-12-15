@@ -30,7 +30,9 @@ impl AgentApp {
             egui::FontId::new(LABEL_SIZE, display_family()),
             INK,
         );
-        let mode = if model.status.capture != "on" {
+        let mode = if !crate::model::service_online(model) {
+            t(Key::TitleServiceOffline)
+        } else if model.status.capture != "on" {
             t(Key::TitleCapturePaused)
         } else {
             t(Key::TitleSessionActive)

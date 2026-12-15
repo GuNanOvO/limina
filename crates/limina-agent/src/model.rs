@@ -345,6 +345,8 @@ pub struct ReceiverSettings {
     pub focus_lock: bool,
     pub allow_admin_windows: bool,
     pub remote_unlock: bool,
+    pub remote_unlock_keep_after_unlock: bool,
+    pub remote_unlock_grace_ms: u64,
     pub conflict_mode: String,
     pub conflict_cooldown_ms: u64,
     pub conflict_pointer_preempts: bool,
@@ -444,6 +446,8 @@ impl Default for ReceiverSettings {
             focus_lock: false,
             allow_admin_windows: false,
             remote_unlock: false,
+            remote_unlock_keep_after_unlock: false,
+            remote_unlock_grace_ms: 60_000,
             conflict_mode: "exclusive".to_owned(),
             conflict_cooldown_ms: 1500,
             conflict_pointer_preempts: false,
@@ -481,6 +485,8 @@ impl ReceiverSettings {
             focus_lock: status.focus_lock,
             allow_admin_windows: status.allow_admin_windows,
             remote_unlock: status.remote_unlock,
+            remote_unlock_keep_after_unlock: status.remote_unlock_keep_after_unlock,
+            remote_unlock_grace_ms: status.remote_unlock_grace_ms,
             conflict_mode: effective_conflict_mode(status).to_owned(),
             conflict_cooldown_ms: status.conflict_cooldown_ms,
             conflict_pointer_preempts: status.conflict_pointer_preempts,
@@ -676,6 +682,18 @@ impl ReceiverSettings {
             .is_some_and(|value| self.remote_unlock == value)
         {
             self.remote_unlock = fresh.remote_unlock;
+        }
+        if patch
+            .remote_unlock_keep_after_unlock
+            .is_some_and(|value| self.remote_unlock_keep_after_unlock == value)
+        {
+            self.remote_unlock_keep_after_unlock = fresh.remote_unlock_keep_after_unlock;
+        }
+        if patch
+            .remote_unlock_grace_ms
+            .is_some_and(|value| self.remote_unlock_grace_ms == value)
+        {
+            self.remote_unlock_grace_ms = fresh.remote_unlock_grace_ms;
         }
         if self.emergency_matches_patch(patch) {
             self.emergency_shortcut = fresh.emergency_shortcut;

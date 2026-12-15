@@ -6,7 +6,6 @@
 #![forbid(unsafe_code)]
 
 pub mod emergency;
-pub mod escape;
 pub mod focus;
 pub mod input_state;
 pub mod naming;

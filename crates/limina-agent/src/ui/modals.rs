@@ -7,7 +7,7 @@ use crate::platform;
 
 use super::views::status::{
     capture_label, effective_label, inbound_label, legacy_lease_label, lock_access_label,
-    outbound_label, reject_label, session_label, unlock_grace_label,
+    outbound_label, participation_label, reject_label, session_label, unlock_grace_label,
 };
 
 use super::AgentApp;
@@ -166,10 +166,9 @@ fn diagnostics_fields(
             format!("Limina {VERSION}"),
         ),
         (t(Key::DiagnosticsConnectionDetails).to_owned(), connection),
-        (t(Key::DiagnosticsRole).to_owned(), status.role.clone()),
         (
             t(Key::DiagnosticsPresence).to_owned(),
-            status.presence.clone(),
+            participation_label(&status.presence).to_owned(),
         ),
         (t(Key::DiagnosticsNetwork).to_owned(), network),
         (
@@ -618,8 +617,15 @@ mod tests {
                 .expect("unlock window")
                 .contains("30")
         );
-        assert!(summary.lines().any(|line| line.ends_with(": local")));
-        assert!(summary.lines().any(|line| line.ends_with(": active")));
+        let active_labels = [
+            crate::i18n::text(Lang::En, Key::StatusParticipatingActive),
+            crate::i18n::text(Lang::Zh, Key::StatusParticipatingActive),
+        ];
+        assert!(summary.lines().any(|line| {
+            active_labels
+                .iter()
+                .any(|label| line.ends_with(&format!(": {label}")))
+        }));
         assert!(summary.lines().any(|line| line.ends_with(": Home")));
         assert!(!summary.contains("role="));
         assert!(!summary.contains("presence="));

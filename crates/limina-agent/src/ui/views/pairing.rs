@@ -379,9 +379,6 @@ impl AgentApp {
                 if let Some(requirement) = requirement {
                     ui.label(secondary(t(pairing_requirement_key(requirement))));
                 }
-                if Self::ghost_button(ui, t(Key::CommonCancel)).clicked() {
-                    let _ = actions.send(Action::Cancel);
-                }
                 if model.busy {
                     ui.spinner();
                 }

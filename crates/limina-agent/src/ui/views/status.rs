@@ -111,7 +111,7 @@ fn status_sentence(model: &Model) -> String {
     }
 }
 
-fn participation_label(value: &str) -> &'static str {
+pub(crate) fn participation_label(value: &str) -> &'static str {
     match value {
         "active" => t(Key::StatusParticipatingActive),
         "away" => t(Key::StatusParticipatingAway),

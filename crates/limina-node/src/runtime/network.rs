@@ -582,6 +582,9 @@ impl Runtime {
                     away: true,
                 })
                 .await;
+            // Let the old-network presence frame leave the writer queues
+            // before set_network/reconnect tear down those sessions.
+            tokio::time::sleep(Duration::from_millis(200)).await;
             self.away_network = Some(previous);
         } else if self.away_network.as_deref() == Some(id) {
             self.away_network = None;

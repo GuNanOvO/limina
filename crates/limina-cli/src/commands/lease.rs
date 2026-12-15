@@ -3,14 +3,14 @@ use std::process::ExitCode;
 
 use limina_ipc::Status;
 
-use crate::support::{fetch_status_detailed, json_or_fail, lease_state_suffix};
+use crate::support::{device_label, fetch_status_detailed, json_or_fail, lease_state_suffix};
 
 fn lease_lines(status: &Status) -> Vec<String> {
     let mut lines = Vec::new();
     match status.outbound.as_ref() {
         Some(lease) => lines.push(format!(
             "outbound: {} epoch {} ({} ms, {}{})",
-            lease.target,
+            device_label(status, &lease.target),
             lease.epoch,
             lease.remaining_ms,
             lease.policy,
@@ -21,7 +21,7 @@ fn lease_lines(status: &Status) -> Vec<String> {
     match status.inbound.as_ref() {
         Some(lease) => lines.push(format!(
             "inbound: {} epoch {} ({} ms, {}{})",
-            lease.source,
+            device_label(status, &lease.source),
             lease.epoch,
             lease.remaining_ms,
             lease.policy,
@@ -32,7 +32,7 @@ fn lease_lines(status: &Status) -> Vec<String> {
     for lease in &status.inbounds {
         lines.push(format!(
             "inbounds: {} epoch {} ({} ms, {}{})",
-            lease.source,
+            device_label(status, &lease.source),
             lease.epoch,
             lease.remaining_ms,
             lease.policy,
@@ -41,8 +41,8 @@ fn lease_lines(status: &Status) -> Vec<String> {
     }
     match status.lease.as_ref() {
         Some(lease) => {
-            lines.push(format!("target: {}", lease.target));
-            lines.push(format!("source: {}", lease.source));
+            lines.push(format!("target: {}", device_label(status, &lease.target)));
+            lines.push(format!("source: {}", device_label(status, &lease.source)));
             lines.push(format!("epoch: {}", lease.epoch));
             if let Some(state) = lease.state.as_deref() {
                 lines.push(format!("state: {state}"));
@@ -55,7 +55,9 @@ fn lease_lines(status: &Status) -> Vec<String> {
     match status.reject.as_ref() {
         Some(reject) => lines.push(format!(
             "last reject: {} epoch {} ({})",
-            reject.peer, reject.epoch, reject.reason
+            device_label(status, &reject.peer),
+            reject.epoch,
+            reject.reason
         )),
         None => lines.push("last reject: none".to_owned()),
     }

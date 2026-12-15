@@ -5,7 +5,7 @@ use limina_ipc::{Command, Reply, Status};
 
 use crate::support::{
     fail, fail_for, fail_reply_for, fetch_status_detailed, json_or_fail, send, short_id,
-    status_detail_lines, status_summary_lines, yes_no,
+    status_detail_lines, status_summary_lines,
 };
 
 fn status_summary_reply_lines(reply: &Reply) -> Result<Vec<String>, String> {
@@ -100,27 +100,40 @@ fn peers_json(status: &Status) -> serde_json::Value {
     })
 }
 
+fn fit_column(value: &str, width: usize) -> String {
+    if value.chars().count() <= width {
+        value.to_owned()
+    } else {
+        let mut out: String = value.chars().take(width.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
 fn peer_lines(status: &Status) -> Vec<String> {
     let mut lines = Vec::with_capacity(status.peers.len() + 2);
     lines.push(format!(
-        "{:<16} {:<10} {:<34} {:<24} CONNECTED",
-        "NAME", "SHORT ID", "PEER ID", "ADDRESS"
+        "{:<16} {:<9} {:<8} {:<24}",
+        "NAME", "STATUS", "SHORT ID", "ADDRESS"
     ));
     lines.push(format!(
-        "{:<16} {:<10} {:<34} {:<24} yes",
-        status.local_name.as_deref().unwrap_or("Unnamed device"),
+        "{:<16} {:<9} {:<8} {:<24}",
+        fit_column(status.local_name.as_deref().unwrap_or("Unnamed device"), 16),
+        "connected",
         short_id(&status.local_peer_id),
-        status.local_peer_id,
         "-"
     ));
     for peer in &status.peers {
         lines.push(format!(
-            "{:<16} {:<10} {:<34} {:<24} {}",
-            peer.name,
+            "{:<16} {:<9} {:<8} {:<24}",
+            fit_column(&peer.name, 16),
+            if peer.connected {
+                "connected"
+            } else {
+                "offline"
+            },
             short_id(&peer.peer_id),
-            peer.peer_id,
-            peer.address.as_deref().unwrap_or("-"),
-            yes_no(peer.connected)
+            fit_column(peer.address.as_deref().unwrap_or("-"), 24)
         ));
     }
     lines
@@ -381,13 +394,15 @@ mod tests {
         };
         let lines = peer_lines(&status);
         assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|line| line.chars().count() <= 80));
         assert!(lines[1].contains("studio"));
         assert!(!lines[1].contains("local"));
-        assert!(lines[1].contains(&local_id));
+        assert!(lines[1].contains(short_id(&local_id)));
         assert!(lines[2].contains("desk"));
-        assert!(lines[2].contains(&remote_id));
+        assert!(lines[2].contains(short_id(&remote_id)));
+        assert!(!lines[2].contains(&remote_id));
         assert!(lines[2].contains("192.0.2.20:7381"));
-        assert!(lines[2].contains("yes"));
+        assert!(lines[2].contains("connected"));
 
         let unnamed = Status {
             local_peer_id: local_id,

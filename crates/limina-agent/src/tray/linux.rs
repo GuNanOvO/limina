@@ -26,7 +26,7 @@ impl Tray for AgentTray {
     }
 
     fn icon_name(&self) -> String {
-        "input-keyboard".to_owned()
+        "limina".to_owned()
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {

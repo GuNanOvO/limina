@@ -2,8 +2,32 @@ use super::*;
 
 use std::collections::VecDeque;
 
+fn network_display_name(model: &Model, id: &str) -> String {
+    model
+        .status
+        .networks
+        .iter()
+        .find(|network| network.id.eq_ignore_ascii_case(id))
+        .map(|network| i18n::display_network_name(&network.name).to_owned())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| {
+            let id = id.trim();
+            if id.chars().count() > 8 {
+                format!("{}…", id.chars().take(8).collect::<String>())
+            } else {
+                id.to_owned()
+            }
+        })
+}
+
 fn pairing_is_active(model: &Model) -> bool {
     model.busy || model.pairing.is_some() || model.pairing_expired || model.pairing_start_pending
+}
+
+fn pairing_exit_needed(model: &Model) -> bool {
+    model.pairing.is_some()
+        || model.pairing_start_pending
+        || (model.view == View::Pairing && model.busy)
 }
 
 fn cancel_pair_start(
@@ -16,6 +40,24 @@ fn cancel_pair_start(
     } else {
         false
     }
+}
+
+async fn leave_pairing_if_active(
+    socket: &Path,
+    model: &Arc<Mutex<Model>>,
+    pairing_token: &mut u64,
+    pairing_start_cancel: &mut Option<tokio::sync::oneshot::Sender<()>>,
+) -> bool {
+    let canceled_start = cancel_pair_start(pairing_token, pairing_start_cancel);
+    let active = model
+        .lock()
+        .map(|model| pairing_exit_needed(&model))
+        .unwrap_or(false);
+    if active {
+        *pairing_token = pairing_token.wrapping_add(1);
+        cancel(socket, model).await;
+    }
+    canceled_start
 }
 
 async fn run_pending_control(
@@ -138,8 +180,13 @@ pub async fn worker(
         }
         match action {
             Action::Show => {
-                let canceled_start =
-                    cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                let canceled_start = leave_pairing_if_active(
+                    &socket,
+                    &model,
+                    &mut pairing_token,
+                    &mut pairing_start_cancel,
+                )
+                .await;
                 discovery_token = discovery_token.wrapping_add(1);
                 if let Ok(mut model) = model.lock() {
                     if canceled_start {
@@ -348,17 +395,14 @@ pub async fn worker(
                 refresh(&socket, &model).await;
             }
             Action::PairingBack => {
-                let canceled_start =
-                    cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                let canceled_start = leave_pairing_if_active(
+                    &socket,
+                    &model,
+                    &mut pairing_token,
+                    &mut pairing_start_cancel,
+                )
+                .await;
                 discovery_token = discovery_token.wrapping_add(1);
-                let pairing_active = model
-                    .lock()
-                    .map(|model| pairing_is_active(&model))
-                    .unwrap_or(false);
-                if pairing_active {
-                    pairing_token = pairing_token.wrapping_add(1);
-                    cancel(&socket, &model).await;
-                }
                 if let Ok(mut model) = model.lock() {
                     if canceled_start {
                         model.busy = false;
@@ -405,8 +449,13 @@ pub async fn worker(
                 }
             }
             Action::ShowSettings => {
-                let canceled_start =
-                    cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                let canceled_start = leave_pairing_if_active(
+                    &socket,
+                    &model,
+                    &mut pairing_token,
+                    &mut pairing_start_cancel,
+                )
+                .await;
                 discovery_token = discovery_token.wrapping_add(1);
                 if let Ok(mut model) = model.lock() {
                     if canceled_start {
@@ -435,8 +484,13 @@ pub async fn worker(
                 update_settings(&socket, &model, patch).await;
             }
             Action::ShowLayout => {
-                let canceled_start =
-                    cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                let canceled_start = leave_pairing_if_active(
+                    &socket,
+                    &model,
+                    &mut pairing_token,
+                    &mut pairing_start_cancel,
+                )
+                .await;
                 discovery_token = discovery_token.wrapping_add(1);
                 if let Ok(mut model) = model.lock() {
                     if canceled_start {
@@ -499,7 +553,11 @@ pub async fn worker(
                 refresh(&socket, &model).await;
             }
             Action::NetworkActivate(id) => {
-                let notice = i18n::format(Key::NoticeNetworkActivated, &[("network", &id)]);
+                let label = model
+                    .lock()
+                    .map(|model| network_display_name(&model, &id))
+                    .unwrap_or_else(|_| id.clone());
+                let notice = i18n::format(Key::NoticeNetworkActivated, &[("network", &label)]);
                 let result = control(&socket, &Command::NetworkActivate { id }).await;
                 match result {
                     Ok(reply) if reply.ok => {
@@ -514,7 +572,11 @@ pub async fn worker(
                 refresh(&socket, &model).await;
             }
             Action::NetworkLeave(network) => {
-                let notice = i18n::format(Key::NoticeNetworkLeft, &[("network", &network)]);
+                let label = model
+                    .lock()
+                    .map(|model| network_display_name(&model, &network))
+                    .unwrap_or_else(|_| network.clone());
+                let notice = i18n::format(Key::NoticeNetworkLeft, &[("network", &label)]);
                 let result = control(&socket, &Command::NetworkLeave { network }).await;
                 match result {
                     Ok(reply) if reply.ok => {
@@ -529,7 +591,11 @@ pub async fn worker(
                 refresh(&socket, &model).await;
             }
             Action::NetworkClose(network) => {
-                let notice = i18n::format(Key::NoticeNetworkClosed, &[("network", &network)]);
+                let label = model
+                    .lock()
+                    .map(|model| network_display_name(&model, &network))
+                    .unwrap_or_else(|_| network.clone());
+                let notice = i18n::format(Key::NoticeNetworkClosed, &[("network", &label)]);
                 let result = control(&socket, &Command::NetworkClose { network }).await;
                 match result {
                     Ok(reply) if reply.ok => {
@@ -777,5 +843,88 @@ mod tests {
         model.pairing = None;
         model.busy = true;
         assert!(pairing_is_active(&model));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn leaving_pairing_view_cancels_active_pairing() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let server_commands = commands.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut line = String::new();
+                if BufReader::new(&mut stream)
+                    .read_line(&mut line)
+                    .await
+                    .unwrap_or(0)
+                    == 0
+                {
+                    continue;
+                }
+                server_commands.lock().expect("commands mutex").push(line);
+                let _ = stream
+                    .write_all(b"{\"ok\":true,\"message\":\"ok\"}\n")
+                    .await;
+            }
+        });
+        let initial = Model {
+            view: View::Pairing,
+            pairing: Some(PairingInfo {
+                code: "12345678".to_owned(),
+                address: "127.0.0.1:7382".to_owned(),
+                network_id: None,
+                network_name: None,
+                expires_at_unix_ms: None,
+                source: None,
+                single_use: true,
+            }),
+            ..Default::default()
+        };
+        let model = Arc::new(Mutex::new(initial));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker(
+            socket,
+            model.clone(),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        actions_tx
+            .send(Action::ShowSettings)
+            .expect("queue settings navigation");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ready = model
+                    .lock()
+                    .map(|model| model.view == View::Settings && model.pairing.is_none())
+                    .unwrap_or(false);
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker leaves pairing and cancels listener");
+        let commands = commands.lock().expect("commands mutex").clone();
+        assert!(
+            commands
+                .iter()
+                .any(|line| line.contains("\"cmd\":\"pair_cancel\"")),
+            "missing pair_cancel request: {commands:?}"
+        );
+        worker_handle.abort();
+        let _ = worker_handle.await;
+        server.abort();
+        let _ = server.await;
     }
 }

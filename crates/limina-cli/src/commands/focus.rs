@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use limina_ipc::Status;
 
-use crate::support::{fetch_status_detailed, json_or_fail};
+use crate::support::{device_label, fetch_status_detailed, json_or_fail};
 
 fn focus_lines(status: &Status) -> Vec<String> {
     let focus = if status.peer.is_some() {
@@ -11,9 +11,14 @@ fn focus_lines(status: &Status) -> Vec<String> {
     } else {
         "self"
     };
+    let peer = status
+        .peer
+        .as_deref()
+        .map(|peer| device_label(status, peer))
+        .unwrap_or_else(|| "none".to_owned());
     vec![
         format!("focus: {focus}"),
-        format!("peer: {}", status.peer.as_deref().unwrap_or("none")),
+        format!("peer: {peer}"),
         format!("mode: {}", status.mode),
         format!("epoch: {}", status.epoch),
         format!("presence: {}", status.presence),

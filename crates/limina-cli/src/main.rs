@@ -99,10 +99,21 @@ fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCod
             code,
             name,
         } => pair::pair_command(&socket, action, connect, code, name),
-        CommandLine::Focus { action } => match action {
-            Some(FocusCommand::Status { json }) => focus::focus_status(&socket, json),
-            Some(FocusCommand::Claim) | None => send_and_print(&socket, &Command::TakeFocus),
-        },
+        CommandLine::Focus { action, json } => {
+            let json = json
+                || match &action {
+                    Some(FocusCommand::Status { json }) | Some(FocusCommand::Claim { json }) => {
+                        *json
+                    }
+                    None => false,
+                };
+            match action {
+                Some(FocusCommand::Status { .. }) => focus::focus_status(&socket, json),
+                Some(FocusCommand::Claim { .. }) | None => {
+                    send_reply(&socket, &Command::TakeFocus, json)
+                }
+            }
+        }
         CommandLine::Lease {
             action: LeaseCommand::Status { json },
         } => lease::lease_status(&socket, json),
@@ -112,9 +123,11 @@ fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCod
         CommandLine::Watchdog { action } => settings::watchdog_command(&socket, action),
         CommandLine::Tuning { action } => settings::tuning_command(&socket, action),
         CommandLine::Reconnect { json } => send_reply(&socket, &Command::Reconnect, json),
-        CommandLine::Operate { peer, release } => {
-            support::operate_command(&socket, peer.as_deref(), release)
-        }
+        CommandLine::Operate {
+            peer,
+            release,
+            json,
+        } => support::operate_command(&socket, peer.as_deref(), release, json),
         CommandLine::Capture { action, json } => send_reply(
             &socket,
             &Command::Capture {

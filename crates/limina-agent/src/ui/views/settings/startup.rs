@@ -54,9 +54,13 @@ pub(super) fn section(
             });
             ui.add_space(12.0);
             ui.label(secondary(t(Key::SettingsAutostartNote)));
-            if let Some(error) = settings.autostart_error.as_ref() {
+            if settings.autostart_error.is_some() {
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new(error).size(SECONDARY_SIZE).color(ERROR));
+                ui.label(
+                    egui::RichText::new(t(Key::SettingsAutostartFailed))
+                        .size(SECONDARY_SIZE)
+                        .color(ERROR),
+                );
             }
         });
     changed

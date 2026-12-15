@@ -152,6 +152,7 @@ pub(super) async fn run_inner(
         auto_enable: true,
         remote_unlock: settings.remote_unlock,
         remote_unlock_keep_after_unlock: settings.remote_unlock_keep_after_unlock,
+        remote_unlock_grace_ms: settings.remote_unlock_grace_ms,
         allow_admin_windows: settings.allow_admin_windows,
         require_arm: false,
         seat: args.seat.clone(),

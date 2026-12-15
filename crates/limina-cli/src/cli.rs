@@ -115,6 +115,9 @@ pub(crate) enum CommandLine {
     Focus {
         #[command(subcommand)]
         action: Option<FocusCommand>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Show the current input connection.
     #[command(hide = true)]
@@ -174,6 +177,9 @@ pub(crate) enum CommandLine {
         /// Release the remote target instead of selecting a device.
         #[arg(long)]
         release: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Deprecated alias for `capture off`.
     #[command(hide = true)]
@@ -308,7 +314,11 @@ pub(crate) enum ToggleAction {
 #[derive(Debug, Subcommand)]
 pub(crate) enum FocusCommand {
     /// Take input on this device.
-    Claim,
+    Claim {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print input-control state.
     Status {
         /// Emit machine-readable JSON.
@@ -637,7 +647,7 @@ pub(crate) enum PairCommand {
 pub(crate) enum BlockCommand {
     /// Block a key or chord from other devices on this device.
     Add {
-        /// Key or chord to block (for example `Super+L`).
+        /// Key or chord to block (for example `Alt+Tab`).
         shortcut: String,
         /// Emit machine-readable JSON.
         #[arg(long)]
@@ -752,9 +762,15 @@ impl CommandLine {
                     | Some(PairCommand::Status { json }),
                 ..
             } => *json,
-            Self::Focus {
-                action: Some(FocusCommand::Status { json }),
-            } => *json,
+            Self::Focus { action, json } => {
+                *json
+                    || match action {
+                        Some(FocusCommand::Status { json })
+                        | Some(FocusCommand::Claim { json }) => *json,
+                        None => false,
+                    }
+            }
+            Self::Operate { json, .. } => *json,
             Self::Lease {
                 action: LeaseCommand::Status { json },
             } => *json,
@@ -861,7 +877,10 @@ mod tests {
     fn parses_simple_control_commands() {
         assert!(matches!(
             parse_cli(&["limina", "focus"]),
-            CommandLine::Focus { action: None }
+            CommandLine::Focus {
+                action: None,
+                json: false
+            }
         ));
         assert!(matches!(
             parse_cli(&["limina", "reconnect"]),
@@ -1064,15 +1083,27 @@ mod tests {
     fn parses_operate_commands() {
         assert!(matches!(
             parse_cli(&["limina", "operate", "desk"]),
-            CommandLine::Operate { peer, release: false }
-                if peer.as_deref() == Some("desk")
+            CommandLine::Operate {
+                peer,
+                release: false,
+                json: false
+            } if peer.as_deref() == Some("desk")
         ));
         assert!(matches!(
             parse_cli(&["limina", "operate", "--release"]),
             CommandLine::Operate {
                 peer: None,
-                release: true
+                release: true,
+                json: false
             }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "operate", "desk", "--json"]),
+            CommandLine::Operate {
+                peer,
+                release: false,
+                json: true
+            } if peer.as_deref() == Some("desk")
         ));
         assert!(Cli::try_parse_from(["limina", "operate"]).is_err());
         assert!(Cli::try_parse_from(["limina", "operate", "desk", "--release"]).is_err());
@@ -1083,13 +1114,29 @@ mod tests {
         assert!(matches!(
             parse_cli(&["limina", "focus", "status", "--json"]),
             CommandLine::Focus {
-                action: Some(FocusCommand::Status { json: true })
+                action: Some(FocusCommand::Status { json: true }),
+                json: false
             }
         ));
         assert!(matches!(
             parse_cli(&["limina", "focus", "claim"]),
             CommandLine::Focus {
-                action: Some(FocusCommand::Claim)
+                action: Some(FocusCommand::Claim { json: false }),
+                json: false
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "focus", "claim", "--json"]),
+            CommandLine::Focus {
+                action: Some(FocusCommand::Claim { json: true }),
+                json: false
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "focus", "--json"]),
+            CommandLine::Focus {
+                action: None,
+                json: true
             }
         ));
         assert!(matches!(

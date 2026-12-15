@@ -112,10 +112,10 @@ impl Shortcut {
             keys.push(code);
         }
         let Some(key) = terminal else {
-            if keys.len() == 1 && modifier_bit(keys[0]) != 0 {
+            if !keys.is_empty() && keys.iter().all(|code| modifier_bit(*code) != 0) {
                 return Ok(Self {
                     modifiers,
-                    key: keys[0],
+                    key: *keys.last().expect("nonempty modifier chord"),
                     keys,
                 });
             }
@@ -180,9 +180,58 @@ impl Shortcut {
         if self.keys.len() == 1 && modifier_bit(self.key) != 0 {
             return self.key == key;
         }
+        if self.keys.iter().all(|code| modifier_bit(*code) != 0) {
+            let key_bit = modifier_bit(key);
+            if key_bit == 0 || (key_bit & self.modifiers.0) == 0 {
+                return false;
+            }
+            let family_held = |mask: u8| match mask {
+                MOD_CTRL => is_held(29) || is_held(97) || key_bit == MOD_CTRL,
+                MOD_SHIFT => is_held(42) || is_held(54) || key_bit == MOD_SHIFT,
+                MOD_ALT => is_held(56) || is_held(100) || key_bit == MOD_ALT,
+                MOD_SUPER => is_held(125) || is_held(126) || key_bit == MOD_SUPER,
+                _ => false,
+            };
+            return [MOD_CTRL, MOD_SHIFT, MOD_ALT, MOD_SUPER]
+                .into_iter()
+                .filter(|mask| self.modifiers.0 & *mask != 0)
+                .all(family_held);
+        }
         modifier_bit(key) == 0
             && self.keys.iter().all(|code| {
                 *code == key
+                    || match modifier_bit(*code) {
+                        MOD_CTRL => is_held(29) || is_held(97),
+                        MOD_SHIFT => is_held(42) || is_held(54),
+                        MOD_ALT => is_held(56) || is_held(100),
+                        MOD_SUPER => is_held(125) || is_held(126),
+                        _ => is_held(*code),
+                    }
+            })
+    }
+
+    /// Match against the exact set of currently held keys. Unlike `matches`,
+    /// the key being evaluated is not implicitly treated as held.
+    pub fn matches_held(&self, is_held: impl Fn(u16) -> bool) -> bool {
+        if self.keys.len() == 1 && modifier_bit(self.key) != 0 {
+            return is_held(self.key);
+        }
+        if self.keys.iter().all(|code| modifier_bit(*code) != 0) {
+            let family_held = |mask: u8| match mask {
+                MOD_CTRL => is_held(29) || is_held(97),
+                MOD_SHIFT => is_held(42) || is_held(54),
+                MOD_ALT => is_held(56) || is_held(100),
+                MOD_SUPER => is_held(125) || is_held(126),
+                _ => false,
+            };
+            return [MOD_CTRL, MOD_SHIFT, MOD_ALT, MOD_SUPER]
+                .into_iter()
+                .filter(|mask| self.modifiers.0 & *mask != 0)
+                .all(family_held);
+        }
+        is_held(self.key)
+            && self.keys.iter().all(|code| {
+                *code == self.key
                     || match modifier_bit(*code) {
                         MOD_CTRL => is_held(29) || is_held(97),
                         MOD_SHIFT => is_held(42) || is_held(54),
@@ -485,7 +534,12 @@ mod tests {
                 keys: vec![97],
             }
         );
-        assert!(parse_shortcut("Ctrl+Shift").is_err());
+        assert_eq!(
+            parse_shortcut("Ctrl+Shift")
+                .expect("modifier chord")
+                .chord(),
+            "Ctrl+Shift"
+        );
         assert!(parse_shortcut("Ctrl+Nope").is_err());
         assert!(parse_shortcut("Ctrl++L").is_err());
     }
@@ -637,8 +691,21 @@ mod tests {
                 .reserved_reason()
                 .is_none()
         );
-        assert!(parse_shortcut("Ctrl+Shift").is_err());
+        assert!(parse_shortcut("Ctrl+Shift").is_ok());
         assert!(parse_shortcut("a+a").is_err());
+    }
+
+    #[test]
+    fn modifier_only_chords_match_both_sides_when_complete() {
+        let chord = parse_shortcut("Ctrl+Shift").expect("modifier chord");
+        assert!(!chord.matches(54, |_| false));
+        assert!(chord.matches(54, |code| code == 97));
+        assert!(chord.matches(42, |code| code == 29));
+        assert!(!chord.matches(42, |_| false));
+        assert!(!chord.matches(30, |code| code == 29 || code == 42));
+        assert!(!chord.matches_held(|code| code == 97));
+        assert!(chord.matches_held(|code| code == 97 || code == 54));
+        assert!(!chord.matches_held(|code| code == 30));
     }
 
     #[test]

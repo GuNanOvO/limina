@@ -78,7 +78,7 @@ fn legacy_pair_command(
 ) -> Result<Command, String> {
     let Some(code) = code else {
         return Err(
-            "pair requires --code or --code-stdin (or use `limina pair start` to show a code, or `limina pair join <ADDRESS> <CODE>`)"
+            "pair requires a subcommand: use `limina pair start` to show a code, or `limina pair join <ADDRESS> <CODE>`"
                 .to_owned(),
         );
     };
@@ -803,6 +803,7 @@ mod tests {
         let err = request.expect_err("missing code").to_string();
         assert!(err.contains("limina pair start"));
         assert!(err.contains("limina pair join <ADDRESS> <CODE>"));
+        assert!(!err.contains("--code-stdin"));
     }
 
     #[test]
