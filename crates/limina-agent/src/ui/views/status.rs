@@ -257,7 +257,7 @@ pub(crate) fn device_name_control(
         let mut cancel = false;
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
-            ui.label(muted(t(Key::StatusDevice), 10.0));
+            ui.label(label(t(Key::StatusDevice)));
             let response = ui.add(
                 egui::TextEdit::singleline(&mut draft)
                     .desired_width(180.0)
@@ -294,8 +294,11 @@ pub(crate) fn device_name_control(
         }
     } else {
         ui.horizontal_wrapped(|ui| {
-            ui.label(muted(t(Key::StatusDevice), 10.0));
-            ui.label(semibold(local_device_label(&model.status), 13.0));
+            ui.label(label(t(Key::StatusDevice)));
+            ui.label(semibold(
+                local_device_label(&model.status),
+                DEVICE_NAME_SIZE,
+            ));
             if AgentApp::secondary_button(ui, t(Key::CommonRename), 86.0).clicked() {
                 model.device_name_draft = Some(editable_local_device_name(&model.status));
                 model.error = None;
@@ -341,7 +344,7 @@ fn status_header(ui: &mut egui::Ui, model: &mut Model, title: &str, detail: &str
         });
     });
     ui.add_space(6.0);
-    ui.label(muted(detail, 13.0));
+    ui.label(body(detail));
 }
 
 fn inactive_network_list(ui: &mut egui::Ui, model: &Model, actions: &UnboundedSender<Action>) {
@@ -360,7 +363,10 @@ fn inactive_network_list(ui: &mut egui::Ui, model: &Model, actions: &UnboundedSe
     ui.add_space(4.0);
     for network in inactive {
         ui.horizontal(|ui| {
-            ui.label(semibold(i18n::display_network_name(&network.name), 12.0));
+            ui.label(semibold(
+                i18n::display_network_name(&network.name),
+                BODY_SIZE,
+            ));
             if AgentApp::secondary_button(ui, t(Key::CommonActivate), 86.0).clicked() {
                 let _ = actions.send(Action::NetworkActivate(network.id.clone()));
             }
@@ -447,7 +453,7 @@ fn status_controls(
 
 pub(crate) fn pending_indicator(ui: &mut egui::Ui) {
     ui.spinner();
-    ui.label(muted(t(Key::CommonWorking), 11.0));
+    ui.label(secondary(t(Key::CommonWorking)));
 }
 
 fn destructive_network_actions(
@@ -489,7 +495,7 @@ fn emergency_footer(ui: &mut egui::Ui, model: &Model) {
         ui.label(
             egui::RichText::new(emergency_summary_label(&model.status))
                 .family(semibold_family())
-                .size(10.0)
+                .size(SECONDARY_SIZE)
                 .color(MUTED),
         );
     });
@@ -600,10 +606,10 @@ fn multi_device_status_view(
     if model.status.session == "blocked" {
         if let Some(reason) = model.status.capture_block_reason.as_deref() {
             ui.add_space(4.0);
-            ui.label(muted(
-                i18n::format(Key::StatusBlockedReason, &[("reason", reason)]),
-                12.0,
-            ));
+            ui.label(body(i18n::format(
+                Key::StatusBlockedReason,
+                &[("reason", reason)],
+            )));
         }
     }
     ui.add_space(12.0);
@@ -722,7 +728,7 @@ impl AgentApp {
             egui::pos2(rect.left() + 24.0, rect.top() + 16.0),
             egui::Align2::LEFT_TOP,
             t(caption),
-            egui::FontId::new(10.0, semibold_family()),
+            egui::FontId::new(LABEL_SIZE, semibold_family()),
             MUTED,
         );
         // Keep the active node visibly alive without a decorative glow.
@@ -756,14 +762,14 @@ impl AgentApp {
             egui::pos2(rect.left() + 10.0, rect.top() + 9.0),
             egui::Align2::LEFT_TOP,
             eyebrow,
-            egui::FontId::new(10.0, semibold_family()),
+            egui::FontId::new(LABEL_SIZE, semibold_family()),
             if active { INK } else { MUTED },
         );
         painter.text(
             egui::pos2(rect.left() + 10.0, rect.top() + 28.0),
             egui::Align2::LEFT_TOP,
             value,
-            egui::FontId::new(14.0, semibold_family()),
+            egui::FontId::new(DEVICE_NAME_SIZE, semibold_family()),
             text,
         );
     }
@@ -1118,13 +1124,14 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| {
+            let output = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         AgentApp::status_view(ui, &mut model, &actions);
                     });
                 });
             });
+            crate::ui::assert_text_fits_horizontally(&output, "narrow home status");
         }
     }
 }

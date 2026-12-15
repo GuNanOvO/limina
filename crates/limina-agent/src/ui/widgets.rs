@@ -6,7 +6,8 @@ use crate::model::{Action, Model, View};
 
 use super::AgentApp;
 use super::theme::{
-    ACCENT, ACCENT_DARK, CANVAS, INK, MUTED, VERSION, display_family, semibold_family,
+    ACCENT, ACCENT_DARK, BODY_SIZE, CANVAS, INK, LABEL_SIZE, MUTED, SECONDARY_SIZE, VERSION,
+    display_family, semibold_family,
 };
 
 impl AgentApp {
@@ -26,7 +27,7 @@ impl AgentApp {
             egui::pos2(rect.left() + 2.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             "LIMINA",
-            egui::FontId::new(12.0, display_family()),
+            egui::FontId::new(LABEL_SIZE, display_family()),
             INK,
         );
         let mode = if model.status.capture != "on" {
@@ -38,7 +39,7 @@ impl AgentApp {
             egui::pos2(rect.left() + 64.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             mode,
-            egui::FontId::new(10.0, semibold_family()),
+            egui::FontId::new(LABEL_SIZE, semibold_family()),
             MUTED,
         );
         if response.drag_started() {
@@ -48,7 +49,7 @@ impl AgentApp {
             egui::pos2(rect.right() - 118.0, rect.center().y),
             egui::Align2::RIGHT_CENTER,
             i18n::format(Key::AppVersion, &[("version", VERSION)]),
-            egui::FontId::new(9.0, semibold_family()),
+            egui::FontId::new(SECONDARY_SIZE, semibold_family()),
             MUTED,
         );
         let button = 32.0;
@@ -158,7 +159,7 @@ impl AgentApp {
                 egui::Button::new(
                     egui::RichText::new(text)
                         .family(semibold_family())
-                        .size(14.0),
+                        .size(BODY_SIZE),
                 )
                 .corner_radius(0)
                 .min_size(egui::vec2(min_width, 40.0)),
@@ -186,7 +187,7 @@ impl AgentApp {
             egui::Button::new(
                 egui::RichText::new(text)
                     .family(semibold_family())
-                    .size(13.0),
+                    .size(BODY_SIZE),
             )
             .corner_radius(0)
             .min_size(egui::vec2(min_width, 40.0)),
@@ -218,7 +219,7 @@ impl AgentApp {
                 egui::Button::new(
                     egui::RichText::new(text)
                         .family(semibold_family())
-                        .size(12.0),
+                        .size(BODY_SIZE),
                 )
                 .corner_radius(0)
                 .min_size(egui::vec2(ui.available_width(), 40.0)),
@@ -260,7 +261,7 @@ impl AgentApp {
                 egui::Button::new(
                     egui::RichText::new(text)
                         .family(semibold_family())
-                        .size(13.0),
+                        .size(BODY_SIZE),
                 )
                 .frame(false)
                 .min_size(egui::vec2(0.0, 40.0)),
@@ -301,20 +302,20 @@ impl AgentApp {
 
     pub(crate) fn status_row(ui: &mut egui::Ui, label_text: &str, value: &str, accent: bool) {
         let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 34.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
         painter.text(
             egui::pos2(rect.left(), rect.center().y),
             egui::Align2::LEFT_CENTER,
             label_text,
-            egui::FontId::new(10.0, semibold_family()),
+            egui::FontId::new(LABEL_SIZE, semibold_family()),
             MUTED,
         );
         painter.text(
             egui::pos2(rect.right(), rect.center().y),
             egui::Align2::RIGHT_CENTER,
             value,
-            egui::FontId::new(13.0, semibold_family()),
+            egui::FontId::new(BODY_SIZE, semibold_family()),
             if accent { ACCENT_DARK } else { INK },
         );
         painter.line_segment(
@@ -343,7 +344,7 @@ impl AgentApp {
                 egui::Button::new(
                     egui::RichText::new(text)
                         .family(semibold_family())
-                        .size(11.0),
+                        .size(BODY_SIZE),
                 )
                 .frame(false)
                 .min_size(egui::vec2(width, 32.0)),
@@ -405,7 +406,7 @@ impl AgentApp {
                     } else {
                         Key::NavDaemonOffline
                     }))
-                    .size(10.0)
+                    .size(SECONDARY_SIZE)
                     .color(MUTED),
                 );
                 let dot = egui::pos2(response.rect.left() - 8.0, response.rect.center().y);

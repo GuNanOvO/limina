@@ -53,10 +53,10 @@ pub(super) fn section(
                 }
             });
             ui.add_space(12.0);
-            ui.label(muted(t(Key::SettingsAutostartNote), 10.0));
+            ui.label(secondary(t(Key::SettingsAutostartNote)));
             if let Some(error) = settings.autostart_error.as_ref() {
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new(error).size(10.0).color(ERROR));
+                ui.label(egui::RichText::new(error).size(SECONDARY_SIZE).color(ERROR));
             }
         });
     changed

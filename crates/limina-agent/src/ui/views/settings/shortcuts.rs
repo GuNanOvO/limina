@@ -236,7 +236,7 @@ fn capture_widget(
         .corner_radius(0)
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
-            ui.label(semibold(t(Key::SettingsShortcutCapture), 12.0));
+            ui.label(semibold(t(Key::SettingsShortcutCapture), BODY_SIZE));
             ui.add_space(4.0);
             let filter_response = ui.add(
                 egui::TextEdit::singleline(&mut capture.filter)
@@ -314,14 +314,14 @@ fn capture_widget(
             }
             if !capture.captured.is_empty() {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(muted(t(Key::SettingsShortcutCaptured), 10.0));
+                    ui.label(secondary(t(Key::SettingsShortcutCaptured)));
                     for name in &capture.captured {
-                        ui.label(semibold(pretty_key(name), 12.0));
+                        ui.label(semibold(pretty_key(name), BODY_SIZE));
                     }
                 });
                 ui.add_space(4.0);
             }
-            ui.label(muted(t(Key::SettingsShortcutPhysical), 9.5));
+            ui.label(secondary(t(Key::SettingsShortcutPhysical)));
             ui.add_space(6.0);
             egui::ScrollArea::vertical()
                 .max_height(128.0)
@@ -329,13 +329,13 @@ fn capture_widget(
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                     let candidates = shortcut_candidate_names(&capture.filter);
                     if candidates.is_empty() {
-                        ui.label(muted(t(Key::SettingsShortcutNoMatches), 11.0));
+                        ui.label(secondary(t(Key::SettingsShortcutNoMatches)));
                     } else {
                         ui.horizontal_wrapped(|ui| {
                             for name in candidates {
                                 if AgentApp::borderless_button(
                                     ui,
-                                    egui::RichText::new(pretty_key(name)).size(11.0),
+                                    egui::RichText::new(pretty_key(name)).size(SECONDARY_SIZE),
                                     egui::vec2(42.0, 24.0),
                                 )
                                 .clicked()

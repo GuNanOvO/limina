@@ -189,14 +189,14 @@ pub(super) fn paint_nodes(
             node_label_origin(card),
             egui::Align2::LEFT_TOP,
             topology_name(topology, node.peer),
-            egui::FontId::new(13.5, semibold_family()),
+            egui::FontId::new(BODY_SIZE, semibold_family()),
             if dimmed { MUTED } else { INK },
         );
         painter.text(
             card.left_bottom() + egui::vec2(5.0, -13.0),
             egui::Align2::LEFT_TOP,
             format!("{}×{}", shape.width, shape.height),
-            egui::FontId::new(11.5, egui::FontFamily::Monospace),
+            egui::FontId::new(SECONDARY_SIZE, egui::FontFamily::Monospace),
             MUTED,
         );
     }

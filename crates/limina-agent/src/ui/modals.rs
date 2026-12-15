@@ -12,7 +12,8 @@ use super::views::status::{
 
 use super::AgentApp;
 use super::theme::{
-    CANVAS, ERROR, INK, MUTED, VERSION, display, label, muted, semibold, semibold_family,
+    BODY_SIZE, CANVAS, ERROR, INK, MUTED, SECONDARY_SIZE, VERSION, body, display, label, secondary,
+    semibold, semibold_family,
 };
 
 pub(crate) fn danger_button(
@@ -39,7 +40,7 @@ pub(crate) fn danger_button(
             egui::Button::new(
                 egui::RichText::new(text)
                     .family(semibold_family())
-                    .size(13.0),
+                    .size(BODY_SIZE),
             )
             .corner_radius(0)
             .min_size(egui::vec2(min_width, 40.0)),
@@ -76,13 +77,13 @@ impl AgentApp {
                 } else {
                     Key::DialogQuitDetailNoTray
                 };
-                ui.label(muted(t(detail_key), 12.0));
+                ui.label(body(t(detail_key)));
                 if can_hide {
                     ui.add_space(4.0);
-                    ui.label(muted(t(Key::DialogTrayDetail), 11.0));
+                    ui.label(secondary(t(Key::DialogTrayDetail)));
                 } else if tray_available {
                     ui.add_space(4.0);
-                    ui.label(muted(t(Key::DialogWaylandDetail), 11.0));
+                    ui.label(secondary(t(Key::DialogWaylandDetail)));
                 }
                 ui.add_space(16.0);
                 ui.vertical(|ui| {
@@ -249,15 +250,15 @@ pub(crate) fn diagnostics_dialog(
             ui.set_width(440.0);
             ui.label(display(t(Key::DiagnosticsTitle), 24.0));
             ui.add_space(6.0);
-            ui.label(muted(t(Key::DiagnosticsDescription), 12.0));
+            ui.label(body(t(Key::DiagnosticsDescription)));
             ui.add_space(10.0);
             egui::Grid::new("diagnostics-summary")
                 .num_columns(2)
-                .spacing(egui::vec2(10.0, 3.0))
+                .spacing(egui::vec2(10.0, 4.0))
                 .show(ui, |ui| {
                     for (label_text, value) in &fields {
-                        ui.label(muted(label_text, 10.0));
-                        ui.label(semibold(value, 10.0));
+                        ui.label(secondary(label_text));
+                        ui.label(semibold(value, SECONDARY_SIZE));
                         ui.end_row();
                     }
                 });
@@ -273,14 +274,16 @@ pub(crate) fn diagnostics_dialog(
                         .max_height(220.0)
                         .show(ui, |ui| {
                             ui.add(
-                                egui::Label::new(egui::RichText::new(&tail).monospace().size(10.0))
-                                    .wrap(),
+                                egui::Label::new(
+                                    egui::RichText::new(&tail).monospace().size(SECONDARY_SIZE),
+                                )
+                                .wrap(),
                             );
                         });
                 });
             if let Some(error) = diagnostics_error.as_ref() {
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new(error).size(10.0).color(ERROR));
+                ui.label(egui::RichText::new(error).size(SECONDARY_SIZE).color(ERROR));
             }
             ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {
@@ -338,12 +341,15 @@ pub(crate) fn network_switcher(
             .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(semibold(i18n::display_network_name(&network.name), 12.0));
-                    let count = network.member_count().to_string();
-                    ui.label(muted(
-                        i18n::format(Key::NetworkMembersInactive, &[("count", count.as_str())]),
-                        10.0,
+                    ui.label(semibold(
+                        i18n::display_network_name(&network.name),
+                        BODY_SIZE,
                     ));
+                    let count = network.member_count().to_string();
+                    ui.label(secondary(i18n::format(
+                        Key::NetworkMembersInactive,
+                        &[("count", count.as_str())],
+                    )));
                     if AgentApp::secondary_button(ui, t(Key::CommonActivate), 86.0).clicked() {
                         let _ = actions.send(Action::NetworkActivate(network.id.clone()));
                     }
@@ -403,7 +409,7 @@ pub(crate) fn network_confirm_dialog(
             ui.add_space(6.0);
             ui.label(semibold(&name, 15.0));
             ui.add_space(4.0);
-            ui.label(muted(t(copy.detail), 12.0));
+            ui.label(body(t(copy.detail)));
             ui.add_space(16.0);
             ui.vertical(|ui| {
                 if danger_button(ui, t(copy.action), 380.0).clicked() {

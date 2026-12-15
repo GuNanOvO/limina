@@ -31,10 +31,10 @@ pub(super) fn conflict_and_watchdog_section(
             ui.label(label(t(Key::SettingsInputPolicy)));
             ui.add_space(6.0);
             ui.add_enabled_ui(online, |ui| {
-                ui.label(muted(t(Key::SettingsConflictHint), 10.0));
+                ui.label(muted(t(Key::SettingsConflictHint), SECONDARY_SIZE));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(muted(t(Key::SettingsConflictMode), 11.0));
+                    ui.label(muted(t(Key::SettingsConflictMode), SECONDARY_SIZE));
                     let mode_label = if model.receiver.conflict_mode == "blend" {
                         t(Key::SettingsConflictBlend)
                     } else {
@@ -72,9 +72,12 @@ pub(super) fn conflict_and_watchdog_section(
                     model.receiver.conflict_pointer_preempts = pointer_preempts;
                     send_conflict_watchdog_patch(model, actions);
                 }
-                ui.label(muted(t(Key::SettingsConflictPointerPreemptsHint), 10.0));
+                ui.label(muted(
+                    t(Key::SettingsConflictPointerPreemptsHint),
+                    SECONDARY_SIZE,
+                ));
                 ui.horizontal(|ui| {
-                    ui.label(muted(t(Key::SettingsConflictCooldown), 11.0));
+                    ui.label(muted(t(Key::SettingsConflictCooldown), SECONDARY_SIZE));
                     let mut cooldown = model.receiver.conflict_cooldown_ms;
                     if ui
                         .add(
@@ -89,7 +92,7 @@ pub(super) fn conflict_and_watchdog_section(
                         send_conflict_watchdog_patch(model, actions);
                     }
                 });
-                ui.label(muted(t(Key::SettingsConflictCooldownHint), 10.0));
+                ui.label(muted(t(Key::SettingsConflictCooldownHint), SECONDARY_SIZE));
                 ui.add_space(8.0);
                 let mut watchdog_enabled = model.receiver.watchdog_enabled;
                 if AgentApp::checkbox(ui, &mut watchdog_enabled, t(Key::SettingsWatchdogToggle))
@@ -98,9 +101,9 @@ pub(super) fn conflict_and_watchdog_section(
                     model.receiver.watchdog_enabled = watchdog_enabled;
                     send_conflict_watchdog_patch(model, actions);
                 }
-                ui.label(muted(t(Key::SettingsWatchdogHint), 10.0));
+                ui.label(muted(t(Key::SettingsWatchdogHint), SECONDARY_SIZE));
                 ui.horizontal(|ui| {
-                    ui.label(muted(t(Key::SettingsWatchdogTimeout), 11.0));
+                    ui.label(muted(t(Key::SettingsWatchdogTimeout), SECONDARY_SIZE));
                     let mut timeout = model.receiver.watchdog_timeout_ms;
                     if ui
                         .add(
@@ -116,7 +119,7 @@ pub(super) fn conflict_and_watchdog_section(
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(muted(t(Key::SettingsWatchdogThreshold), 11.0));
+                    ui.label(muted(t(Key::SettingsWatchdogThreshold), SECONDARY_SIZE));
                     let mut threshold = model.receiver.watchdog_threshold;
                     if ui
                         .add(
@@ -131,12 +134,12 @@ pub(super) fn conflict_and_watchdog_section(
                     }
                 });
                 if let Some(error) = model.receiver.conflict_watchdog_settings_error() {
-                    ui.label(egui::RichText::new(error).size(10.0).color(ERROR));
+                    ui.label(egui::RichText::new(error).size(SECONDARY_SIZE).color(ERROR));
                 }
             });
             if !online {
                 ui.add_space(6.0);
-                ui.label(muted(t(Key::SettingsReceiverOffline), 10.0));
+                ui.label(muted(t(Key::SettingsReceiverOffline), SECONDARY_SIZE));
             }
         });
 }
@@ -167,14 +170,14 @@ pub(super) fn section(
                         ..Default::default()
                     }));
                 }
-                ui.label(muted(t(Key::SettingsRemoteUnlockHint), 10.0));
+                ui.label(muted(t(Key::SettingsRemoteUnlockHint), SECONDARY_SIZE));
                 ui.add_space(10.0);
                 ui.label(label(t(Key::SettingsEmergencyFocus)));
-                ui.label(muted(t(Key::SettingsEmergencyHint), 10.0));
+                ui.label(muted(t(Key::SettingsEmergencyHint), SECONDARY_SIZE));
                 ui.add_space(6.0);
                 let mut start_emergency_capture: Option<usize> = None;
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(muted(t(Key::SettingsEmergencyShortcut), 11.0));
+                    ui.label(muted(t(Key::SettingsEmergencyShortcut), SECONDARY_SIZE));
                     for (slot_index, slot) in
                         model.receiver.emergency_shortcut.slots.iter().enumerate()
                     {
@@ -188,7 +191,7 @@ pub(super) fn section(
                         };
                         if ui
                             .add(
-                                egui::Button::new(egui::RichText::new(text).size(12.0))
+                                egui::Button::new(egui::RichText::new(text).size(SECONDARY_SIZE))
                                     .corner_radius(0)
                                     .min_size(egui::vec2(34.0, 28.0)),
                             )
@@ -217,7 +220,7 @@ pub(super) fn section(
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(muted(t(Key::SettingsEmergencyTriggerMode), 11.0));
+                    ui.label(muted(t(Key::SettingsEmergencyTriggerMode), SECONDARY_SIZE));
                     let mode_label = match model.receiver.emergency_trigger_mode.as_str() {
                         "hold" => t(Key::SettingsEmergencyModeHold),
                         "multi_tap" => t(Key::SettingsEmergencyModeMultiTap),
@@ -248,7 +251,7 @@ pub(super) fn section(
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(muted(t(Key::SettingsEmergencyTapCount), 11.0));
+                    ui.label(muted(t(Key::SettingsEmergencyTapCount), SECONDARY_SIZE));
                     let mut taps = model.receiver.emergency_tap_count;
                     if ui
                         .add(egui::DragValue::new(&mut taps).range(2..=5))
@@ -261,7 +264,7 @@ pub(super) fn section(
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(muted(t(Key::SettingsEmergencyHoldMs), 11.0));
+                    ui.label(muted(t(Key::SettingsEmergencyHoldMs), SECONDARY_SIZE));
                     let mut hold = model.receiver.emergency_hold_ms;
                     if ui
                         .add(
@@ -279,7 +282,7 @@ pub(super) fn section(
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(muted(t(Key::SettingsEmergencyDoubleTapMs), 11.0));
+                    ui.label(muted(t(Key::SettingsEmergencyDoubleTapMs), SECONDARY_SIZE));
                     let mut window = model.receiver.emergency_double_tap_ms;
                     if ui
                         .add(
@@ -310,12 +313,12 @@ pub(super) fn section(
                     }
                 }
                 if let Some(error) = model.receiver.emergency_settings_error() {
-                    ui.label(egui::RichText::new(error).size(10.0).color(ERROR));
+                    ui.label(egui::RichText::new(error).size(SECONDARY_SIZE).color(ERROR));
                 }
                 ui.add_space(10.0);
                 ui.label(label(t(Key::SettingsBlockedShortcuts)));
                 ui.add_space(2.0);
-                ui.label(muted(t(Key::SettingsShortcutRemoteOnly), 10.0));
+                ui.label(muted(t(Key::SettingsShortcutRemoteOnly), SECONDARY_SIZE));
                 ui.add_space(6.0);
                 let mut start_capture: Option<(usize, usize)> = None;
                 let mut remove_row: Option<usize> = None;
@@ -329,7 +332,7 @@ pub(super) fn section(
                         .inner_margin(egui::Margin::symmetric(8, 6))
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(muted(format!("{}", row_index + 1), 10.0));
+                                ui.label(muted(format!("{}", row_index + 1), SECONDARY_SIZE));
                                 for (slot_index, slot) in row.slots.iter().enumerate() {
                                     if slot_index > 0 {
                                         ui.label(semibold("+", 12.0));
@@ -341,9 +344,11 @@ pub(super) fn section(
                                     };
                                     if ui
                                         .add(
-                                            egui::Button::new(egui::RichText::new(text).size(12.0))
-                                                .corner_radius(0)
-                                                .min_size(egui::vec2(34.0, 28.0)),
+                                            egui::Button::new(
+                                                egui::RichText::new(text).size(SECONDARY_SIZE),
+                                            )
+                                            .corner_radius(0)
+                                            .min_size(egui::vec2(34.0, 28.0)),
                                         )
                                         .clicked()
                                     {
@@ -351,7 +356,7 @@ pub(super) fn section(
                                     }
                                     if AgentApp::borderless_button(
                                         ui,
-                                        egui::RichText::new("×").size(11.0),
+                                        egui::RichText::new("×").size(SECONDARY_SIZE),
                                         egui::vec2(18.0, 28.0),
                                     )
                                     .on_hover_text(t(Key::SettingsShortcutRemove))
@@ -385,7 +390,9 @@ pub(super) fn section(
                             if let Some(error) =
                                 errors.get(row_index).and_then(|error| error.as_ref())
                             {
-                                ui.label(egui::RichText::new(error).size(10.0).color(ERROR));
+                                ui.label(
+                                    egui::RichText::new(error).size(SECONDARY_SIZE).color(ERROR),
+                                );
                             }
                         });
                     ui.add_space(4.0);
@@ -432,7 +439,7 @@ pub(super) fn section(
                 let valid = errors.iter().all(Option::is_none);
                 if !valid {
                     ui.add_space(4.0);
-                    ui.label(muted(t(Key::SettingsShortcutFixBeforeSave), 10.0));
+                    ui.label(muted(t(Key::SettingsShortcutFixBeforeSave), SECONDARY_SIZE));
                 }
                 ui.add_space(6.0);
                 if AgentApp::primary_button_enabled(
@@ -456,10 +463,10 @@ pub(super) fn section(
                     }));
                 }
                 ui.add_space(6.0);
-                ui.label(muted(t(Key::SettingsBlockedShortcutsHint), 10.0));
+                ui.label(muted(t(Key::SettingsBlockedShortcutsHint), SECONDARY_SIZE));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    ui.label(muted(t(Key::SettingsCornerDeadzone), 11.0));
+                    ui.label(muted(t(Key::SettingsCornerDeadzone), SECONDARY_SIZE));
                     let mut deadzone = model.receiver.corner_deadzone_px;
                     if ui
                         .add(
@@ -477,7 +484,7 @@ pub(super) fn section(
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(muted(t(Key::SettingsEdgeDwell), 11.0));
+                    ui.label(muted(t(Key::SettingsEdgeDwell), SECONDARY_SIZE));
                     let mut dwell = model.receiver.edge_dwell_ms;
                     if ui
                         .add(
@@ -495,7 +502,7 @@ pub(super) fn section(
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(muted(t(Key::SettingsPointerScale), 11.0));
+                    ui.label(muted(t(Key::SettingsPointerScale), SECONDARY_SIZE));
                     let mut milli = model.receiver.pointer_scale_milli;
                     if ui
                         .add(
@@ -523,7 +530,7 @@ pub(super) fn section(
             });
             if !online {
                 ui.add_space(6.0);
-                ui.label(muted(t(Key::SettingsReceiverOffline), 10.0));
+                ui.label(muted(t(Key::SettingsReceiverOffline), SECONDARY_SIZE));
             }
         });
 }

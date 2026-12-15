@@ -16,7 +16,7 @@ use crate::settings::Settings;
 
 #[cfg(windows)]
 use theme::WINDOW_BORDER;
-use theme::{CANVAS, ERROR, INK, semibold};
+use theme::{BODY_SIZE, CANVAS, ERROR, INK, semibold};
 
 pub struct AgentApp {
     model: Arc<Mutex<Model>>,
@@ -73,7 +73,7 @@ impl AgentApp {
             .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new(text).size(11.0).color(color));
+                ui.label(egui::RichText::new(text).size(BODY_SIZE).color(color));
             });
         ui.add_space(4.0);
     }
@@ -192,11 +192,47 @@ impl eframe::App for AgentApp {
 }
 
 #[cfg(test)]
+pub(crate) fn assert_text_fits_horizontally(output: &egui::FullOutput, context: &str) {
+    fn visit(shape: &egui::Shape, clip: egui::Rect, context: &str) {
+        match shape {
+            egui::Shape::Text(text) => {
+                if text.galley.text().is_empty() {
+                    return;
+                }
+                for section in &text.galley.job.sections {
+                    let size = section.format.font_id.size;
+                    assert!(
+                        size >= 11.5,
+                        "{context}: text {:?} is below the readable type floor: {size}",
+                        text.galley.text()
+                    );
+                }
+                let rect = text.visual_bounding_rect();
+                assert!(
+                    rect.left() >= clip.left() - 1.0 && rect.right() <= clip.right() + 1.0,
+                    "{context}: text {:?} overflows horizontally: {rect:?} vs clip {clip:?}",
+                    text.galley.text()
+                );
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    visit(shape, clip, context);
+                }
+            }
+            _ => {}
+        }
+    }
+    for clipped in &output.shapes {
+        visit(&clipped.shape, clipped.clip_rect, context);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use limina_ipc::LeaseView;
 
-    fn run_view(ctx: &egui::Context, draw: impl FnOnce(&mut egui::Ui)) {
+    fn run_view(ctx: &egui::Context, draw: impl FnOnce(&mut egui::Ui)) -> egui::FullOutput {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -205,7 +241,7 @@ mod tests {
             ..Default::default()
         };
         let mut draw = Some(draw);
-        let _ = ctx.run(input, |ctx| {
+        ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if let Some(draw) = draw.take() {
@@ -213,7 +249,7 @@ mod tests {
                     }
                 });
             });
-        });
+        })
     }
 
     fn strip_placeholders(text: &str) -> String {
@@ -384,9 +420,10 @@ mod tests {
             policy: "local_priority".to_owned(),
             state: Some("provisional".to_owned()),
         });
-        run_view(&ctx, |ui| {
+        let output = run_view(&ctx, |ui| {
             AgentApp::status_view(ui, &mut model, &actions);
         });
+        assert_text_fits_horizontally(&output, "narrow status");
         model.receiver.blocked_shortcuts =
             vec![crate::model::ShortcutRow::from_chord("Ctrl+Alt+a+b+c")];
         model.shortcut_capture = Some(crate::model::ShortcutCapture {
@@ -396,17 +433,93 @@ mod tests {
             captured: Vec::new(),
         });
         let mut settings = Settings::default();
-        run_view(&ctx, |ui| {
+        let output = run_view(&ctx, |ui| {
             AgentApp::settings_view(ui, &mut model, &mut settings, &actions);
         });
+        assert_text_fits_horizontally(&output, "narrow settings");
         model.shortcut_capture = Some(crate::model::ShortcutCapture {
             row: 0,
             slot: 0,
             filter: "not-a-key".to_owned(),
             captured: Vec::new(),
         });
-        run_view(&ctx, |ui| {
+        let output = run_view(&ctx, |ui| {
             AgentApp::settings_view(ui, &mut model, &mut settings, &actions);
         });
+        assert_text_fits_horizontally(&output, "narrow settings capture");
+    }
+
+    #[test]
+    fn narrow_layout_pairing_and_diagnostics_text_fit() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let (actions, _rx) = tokio::sync::mpsc::unbounded_channel::<Action>();
+        let mut model = Model::default();
+        let local = limina_proto::PeerId([1; 16]);
+        let topology = limina_layout::Topology::empty(local, "Studio").announcement();
+        model.status.role = "local".to_owned();
+        model.status.local_peer_id = crate::model::peer_hex(local);
+        model.status.local_name = Some("Studio".to_owned());
+        model.status.connected = true;
+        model.status.active_network = Some("net-1".to_owned());
+        model.status.networks = vec![limina_ipc::NetworkView {
+            id: "net-1".to_owned(),
+            name: "Home Studio".to_owned(),
+            active: true,
+            closed: false,
+            membership_epoch: 1,
+            members: Vec::new(),
+            topology: Some(topology.clone()),
+        }];
+        model.status.topology = Some(topology);
+        let output = run_view(&ctx, |ui| {
+            views::layout::layout_view(ui, &mut model, &actions);
+        });
+        assert_text_fits_horizontally(&output, "narrow layout");
+
+        let mut pairing = Model::default();
+        let output = run_view(&ctx, |ui| {
+            AgentApp::pairing_view(ui, &mut pairing, &actions);
+        });
+        assert_text_fits_horizontally(&output, "narrow pairing idle");
+
+        let mut pairing = Model {
+            pairing: Some(limina_ipc::PairingInfo {
+                code: "12345678".to_owned(),
+                address: "192.0.2.200:7382".to_owned(),
+                network_id: None,
+                network_name: Some("Home Studio network".to_owned()),
+                expires_at_unix_ms: Some(u64::MAX),
+                source: Some("192.0.2.201".to_owned()),
+                single_use: true,
+            }),
+            ..Default::default()
+        };
+        let output = run_view(&ctx, |ui| {
+            AgentApp::pairing_view(ui, &mut pairing, &actions);
+        });
+        assert_text_fits_horizontally(&output, "narrow pairing active");
+
+        let mut diagnostics = Model {
+            diagnostics_open: true,
+            ..Default::default()
+        };
+        let mut diagnostics_error = None;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(540.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let log_path = std::path::Path::new("/tmp/limina.log");
+        let mut render_diagnostics = || {
+            ctx.run(input.clone(), |ctx| {
+                modals::diagnostics_dialog(log_path, &mut diagnostics_error, ctx, &mut diagnostics);
+            })
+        };
+        let _ = render_diagnostics();
+        let output = render_diagnostics();
+        assert_text_fits_horizontally(&output, "narrow diagnostics");
     }
 }

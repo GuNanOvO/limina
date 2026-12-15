@@ -22,7 +22,7 @@ impl AgentApp {
         ui.add_space(20.0);
         ui.label(display(t(Key::SettingsTitle), 29.0));
         ui.add_space(6.0);
-        ui.label(muted(t(Key::SettingsDescription), 13.0));
+        ui.label(body(t(Key::SettingsDescription)));
         ui.add_space(18.0);
 
         if startup::section(ui, settings, actions) {
@@ -36,12 +36,12 @@ impl AgentApp {
         receiver::section(ui, model, actions, online);
         if model.status.capture != "on" {
             ui.add_space(10.0);
-            ui.label(muted(t(Key::SettingsSuspendedNote), 11.0));
+            ui.label(secondary(t(Key::SettingsSuspendedNote)));
         }
         ui.add_space(10.0);
-        ui.label(muted(
-            i18n::format(Key::SettingsVersion, &[("version", VERSION)]),
-            10.0,
-        ));
+        ui.label(secondary(i18n::format(
+            Key::SettingsVersion,
+            &[("version", VERSION)],
+        )));
     }
 }

@@ -11,6 +11,18 @@ pub(crate) const ACCENT: egui::Color32 = egui::Color32::from_rgb(199, 90, 107);
 pub(crate) const ACCENT_DARK: egui::Color32 = egui::Color32::from_rgb(166, 66, 82);
 pub(crate) const ERROR: egui::Color32 = egui::Color32::from_rgb(157, 38, 44);
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Shared type scale for the agent's primary surfaces. Hierarchy comes from
+/// weight, tone, and spacing rather than shrinking text below readability.
+pub(crate) const LABEL_SIZE: f32 = 12.0;
+pub(crate) const SECONDARY_SIZE: f32 = 12.0;
+pub(crate) const BODY_SIZE: f32 = 14.0;
+pub(crate) const DEVICE_NAME_SIZE: f32 = 16.0;
+
+const _: () = assert!(LABEL_SIZE >= 12.0);
+const _: () = assert!(SECONDARY_SIZE >= 11.5);
+const _: () = assert!(BODY_SIZE >= 13.5 && BODY_SIZE <= 14.0);
+const _: () = assert!(DEVICE_NAME_SIZE > BODY_SIZE);
 /// Border drawn around the frameless window on Windows, where the desktop
 /// otherwise shows no window edge or shadow against a light background.
 #[cfg(windows)]
@@ -94,8 +106,16 @@ pub(crate) fn muted(text: impl Into<String>, size: f32) -> egui::RichText {
 pub(crate) fn label(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text)
         .family(semibold_family())
-        .size(10.0)
+        .size(LABEL_SIZE)
         .color(MUTED)
+}
+
+pub(crate) fn secondary(text: impl Into<String>) -> egui::RichText {
+    muted(text, SECONDARY_SIZE)
+}
+
+pub(crate) fn body(text: impl Into<String>) -> egui::RichText {
+    muted(text, BODY_SIZE)
 }
 
 impl AgentApp {
@@ -170,15 +190,15 @@ impl AgentApp {
             );
             style.text_styles.insert(
                 egui::TextStyle::Body,
-                egui::FontId::new(14.0, egui::FontFamily::Proportional),
+                egui::FontId::new(BODY_SIZE, egui::FontFamily::Proportional),
             );
             style.text_styles.insert(
                 egui::TextStyle::Button,
-                egui::FontId::new(14.0, semibold_family()),
+                egui::FontId::new(BODY_SIZE, semibold_family()),
             );
             style.text_styles.insert(
                 egui::TextStyle::Small,
-                egui::FontId::new(12.0, egui::FontFamily::Proportional),
+                egui::FontId::new(SECONDARY_SIZE, egui::FontFamily::Proportional),
             );
             style.text_styles.insert(
                 egui::TextStyle::Monospace,
@@ -236,8 +256,56 @@ impl AgentApp {
 
 #[cfg(test)]
 mod tests {
-    use super::windows_cjk_candidates;
+    use super::*;
     use std::path::Path;
+
+    fn rendered_font_size(rich: egui::RichText) -> f32 {
+        fn find_size(shape: &egui::Shape) -> Option<f32> {
+            match shape {
+                egui::Shape::Text(text) => text
+                    .galley
+                    .job
+                    .sections
+                    .first()
+                    .map(|section| section.format.font_id.size),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(find_size),
+                _ => None,
+            }
+        }
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label(rich.clone());
+            });
+        });
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| find_size(&clipped.shape))
+            .expect("rendered text shape")
+    }
+
+    #[test]
+    fn shared_text_helpers_meet_readability_floor() {
+        assert_eq!(rendered_font_size(label("Label")), LABEL_SIZE);
+        assert_eq!(rendered_font_size(secondary("Helper")), SECONDARY_SIZE);
+        assert_eq!(rendered_font_size(body("Description")), BODY_SIZE);
+        assert_eq!(
+            rendered_font_size(semibold("Device", DEVICE_NAME_SIZE)),
+            DEVICE_NAME_SIZE
+        );
+
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let style = ctx.style();
+        assert_eq!(style.text_styles[&egui::TextStyle::Body].size, BODY_SIZE);
+        assert_eq!(style.text_styles[&egui::TextStyle::Button].size, BODY_SIZE);
+        assert_eq!(
+            style.text_styles[&egui::TextStyle::Small].size,
+            SECONDARY_SIZE
+        );
+    }
 
     #[test]
     fn windows_cjk_fonts_prefer_microsoft_yahei() {

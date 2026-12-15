@@ -62,7 +62,7 @@ fn layout_legend(ui: &mut egui::Ui) {
         for (key, solid) in legend_entries() {
             draw_legend_swatch(ui, solid);
             ui.add_space(5.0);
-            ui.label(muted(t(key), 11.0));
+            ui.label(secondary(t(key)));
             ui.add_space(12.0);
         }
     });
@@ -132,7 +132,7 @@ fn single_device_card(
                 t(Key::CommonOffline)
             };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(muted(status, 12.0));
+                ui.label(secondary(status));
             });
         });
         ui.add_space(8.0);
@@ -223,7 +223,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             .show(ui, |ui| {
                 ui.label(semibold(t(Key::LayoutNoActiveNetwork), 16.0));
                 ui.add_space(4.0);
-                ui.label(muted(t(Key::LayoutNoActiveNetworkDetail), 12.0));
+                ui.label(body(t(Key::LayoutNoActiveNetworkDetail)));
                 ui.add_space(12.0);
                 if AgentApp::primary_button(ui, t(Key::CommonAddDevice), 150.0).clicked() {
                     let _ = actions.send(Action::Pair);
@@ -245,7 +245,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
         return;
     };
     let Some(announce) = model.status.topology.clone() else {
-        ui.label(muted(t(Key::LayoutTopologyUnavailable), 12.0));
+        ui.label(body(t(Key::LayoutTopologyUnavailable)));
         return;
     };
     let topology = match limina_layout::Topology::from_announcement(announce) {
@@ -267,10 +267,10 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
         ui.add_space(3.0);
         ui.label(display(i18n::display_network_name(&network.name), 18.0));
         let count = topology.nodes().len().to_string();
-        ui.label(muted(
-            i18n::format(Key::CommonMembers, &[("count", count.as_str())]),
-            12.0,
-        ));
+        ui.label(secondary(i18n::format(
+            Key::CommonMembers,
+            &[("count", count.as_str())],
+        )));
         let reconnect_enabled = action_enabled(model, &Action::Reconnect);
         ui.horizontal_wrapped(|ui| {
             if AgentApp::secondary_button_enabled(
@@ -381,7 +381,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         let name = names.label(&full_id);
-                        ui.label(semibold(name, 16.0));
+                        ui.label(semibold(name, DEVICE_NAME_SIZE));
                         if copy_id_button(ui, &full_id) {
                             copied_id = Some(full_id.clone());
                         }
@@ -394,7 +394,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                             t(Key::CommonOffline)
                         };
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(muted(status, 12.0));
+                            ui.label(secondary(status));
                         });
                     });
                     ui.add_space(6.0);
@@ -693,6 +693,7 @@ mod tests {
                 });
             },
         );
+        crate::ui::assert_text_fits_horizontally(&output, "narrow layout legend");
         let rendered = output_text_centers(&output);
         for key in [Key::LayoutLegendConnected, Key::LayoutLegendUnplaced] {
             let labels = [

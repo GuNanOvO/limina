@@ -100,7 +100,7 @@ impl AgentApp {
                 node.center(),
                 egui::Align2::CENTER_CENTER,
                 t(title),
-                egui::FontId::new(10.0, semibold_family()),
+                egui::FontId::new(LABEL_SIZE, semibold_family()),
                 INK,
             );
         }
@@ -129,7 +129,7 @@ impl AgentApp {
     ) {
         ui.label(
             egui::RichText::new(t(Key::PairingCodeExpired))
-                .size(12.0)
+                .size(BODY_SIZE)
                 .color(ERROR),
         );
         ui.add_space(8.0);
@@ -161,7 +161,7 @@ impl AgentApp {
         ui.add_space(18.0);
         ui.label(display(t(Key::PairingTitle), 32.0));
         ui.add_space(6.0);
-        ui.label(muted(t(Key::PairingDescription), 13.0));
+        ui.label(body(t(Key::PairingDescription)));
         if model.pairing.is_none() {
             ui.add_space(14.0);
             Self::pair_map(ui);
@@ -186,7 +186,7 @@ impl AgentApp {
                                 Key::PairingNetworkName,
                                 &[("name", i18n::display_network_name(network))],
                             ))
-                            .size(10.0)
+                            .size(SECONDARY_SIZE)
                             .color(INK),
                         );
                         ui.add_space(6.0);
@@ -194,7 +194,7 @@ impl AgentApp {
                     ui.label(
                         egui::RichText::new(t(Key::PairingShowCode))
                             .family(semibold_family())
-                            .size(11.0)
+                            .size(BODY_SIZE)
                             .color(INK),
                     );
                     ui.add_space(10.0);
@@ -211,7 +211,7 @@ impl AgentApp {
                             Key::PairingListeningOn,
                             &[("address", address.as_str())],
                         ))
-                        .size(11.0)
+                        .size(SECONDARY_SIZE)
                         .color(INK),
                     );
                     if let Some(source) = pairing.source.as_deref() {
@@ -220,7 +220,7 @@ impl AgentApp {
                                 Key::PairingSource,
                                 &[("source", source)],
                             ))
-                            .size(10.0)
+                            .size(SECONDARY_SIZE)
                             .color(INK),
                         );
                     }
@@ -233,7 +233,7 @@ impl AgentApp {
                                     Key::PairingCountdown,
                                     &[("seconds", &seconds.to_string())],
                                 ))
-                                .size(10.0)
+                                .size(SECONDARY_SIZE)
                                 .color(INK),
                             );
                         }
@@ -241,7 +241,7 @@ impl AgentApp {
                     if pairing.single_use {
                         ui.label(
                             egui::RichText::new(t(Key::PairingSingleUse))
-                                .size(10.0)
+                                .size(SECONDARY_SIZE)
                                 .color(INK),
                         );
                     }
@@ -257,7 +257,7 @@ impl AgentApp {
                         let _ = actions.send(Action::Cancel);
                     }
                     ui.spinner();
-                    ui.label(muted(t(Key::PairingWaiting), 11.0));
+                    ui.label(secondary(t(Key::PairingWaiting)));
                 });
             }
         } else if model.pairing_expired {
@@ -273,7 +273,7 @@ impl AgentApp {
                 ui.spinner();
             }
             ui.add_space(18.0);
-            ui.label(semibold(t(Key::PairingConnectOther), 13.0));
+            ui.label(semibold(t(Key::PairingConnectOther), 15.0));
             ui.add_space(8.0);
             let mut scan_requested = false;
             if Self::secondary_button(ui, t(Key::PairingScanLan), 104.0).clicked() {
@@ -282,7 +282,7 @@ impl AgentApp {
             }
             if model.discovery_busy {
                 ui.spinner();
-                ui.label(muted(t(Key::PairingSearching), 11.0));
+                ui.label(secondary(t(Key::PairingSearching)));
             } else if !scan_requested
                 && pairing_discovery_empty(
                     model.discovery_busy,
@@ -290,7 +290,7 @@ impl AgentApp {
                     model.discovered.len(),
                 )
             {
-                ui.label(muted(t(Key::PairingDiscoveryEmpty), 11.0));
+                ui.label(secondary(t(Key::PairingDiscoveryEmpty)));
                 ui.add_space(6.0);
                 let address_focus_id = egui::Id::new("pairing-manual-address-focus");
                 if Self::secondary_button(ui, t(Key::PairingEnterManually), 180.0).clicked() {
@@ -377,7 +377,7 @@ impl AgentApp {
                     });
                 }
                 if let Some(requirement) = requirement {
-                    ui.label(muted(t(pairing_requirement_key(requirement)), 11.0));
+                    ui.label(secondary(t(pairing_requirement_key(requirement))));
                 }
                 if Self::ghost_button(ui, t(Key::CommonCancel)).clicked() {
                     let _ = actions.send(Action::Cancel);
