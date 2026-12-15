@@ -9,13 +9,15 @@ param(
 $ErrorActionPreference = 'Stop'
 $resolved = (Resolve-Path -LiteralPath $ScriptPath).Path
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$argumentLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $resolved + '"'
+function ConvertTo-NativeArgument([string]$Value) {
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $escaped = $Value -replace '(\\*)"', '$1$1\"'
+    $escaped = $escaped -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
+}
+$argumentLine = '-NoProfile -ExecutionPolicy Bypass -File ' + (ConvertTo-NativeArgument $resolved)
 foreach ($argument in $ScriptArguments) {
-    if ($argument -match '[\s"]') {
-        $argumentLine += ' "' + ($argument -replace '"', '\"') + '"'
-    } else {
-        $argumentLine += ' ' + $argument
-    }
+    $argumentLine += ' ' + (ConvertTo-NativeArgument $argument)
 }
 $commandLine = '"' + $powershell + '" ' + $argumentLine
 

@@ -217,7 +217,23 @@ mod tests {
 
 pub(super) fn reply_error_text(reply: &Reply) -> String {
     match reply.code {
-        Some(code) => i18n::error_text(code, &reply.params),
+        Some(code) => {
+            let localized = i18n::error_text(code, &reply.params);
+            let detail = reply.message.trim();
+            if detail.is_empty()
+                || detail == localized
+                || !matches!(
+                    code,
+                    ReplyCode::SettingsRejected
+                        | ReplyCode::InvalidSettings
+                        | ReplyCode::CaptureSuspended
+                )
+            {
+                localized
+            } else {
+                format!("{localized}: {detail}")
+            }
+        }
         None => reply.message.clone(),
     }
 }
@@ -637,6 +653,12 @@ pub(super) async fn update_settings(
             model.receiver.sync_after_patch(&status, &patch);
             model.notice = Some(t(Key::SettingsSaved).to_owned());
         }
+    } else if let Ok(mut model) = model.lock() {
+        // The view edits optimistically; restore authoritative daemon values
+        // when the daemon rejects a patch (for example an unauthorised Windows
+        // privileged opt-in).
+        let status = model.status.clone();
+        model.receiver = ReceiverSettings::from_status(&status);
     }
 }
 

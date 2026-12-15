@@ -223,13 +223,21 @@ fn read_log_tail(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    let length = file.metadata()?.len();
-    let start = length.saturating_sub(max_bytes);
-    if start > 0 {
+    let mut length = file.metadata()?.len();
+    let mut start = length.saturating_sub(max_bytes);
+    let read_bounded = |file: &mut std::fs::File, start: u64| -> std::io::Result<Vec<u8>> {
         file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::with_capacity(max_bytes.min(usize::MAX as u64) as usize);
+        (&mut *file).take(max_bytes).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let mut bytes = read_bounded(&mut file, start)?;
+    if bytes.is_empty() && start > 0 {
+        // The log may have been truncated between metadata() and the seek.
+        length = file.metadata()?.len();
+        start = length.saturating_sub(max_bytes);
+        bytes = read_bounded(&mut file, start)?;
     }
-    let mut bytes = Vec::with_capacity((length - start) as usize);
-    file.read_to_end(&mut bytes)?;
     let text = String::from_utf8_lossy(&bytes);
     let text = if start > 0 {
         text.split_once('\n').map_or("", |(_, rest)| rest)
@@ -246,7 +254,10 @@ fn tail_lines(text: &str, max_lines: usize) -> String {
 }
 
 fn privileged_windows_opt_in(patch: &SettingsPatch) -> bool {
-    patch.allow_admin_windows == Some(true) || patch.remote_unlock == Some(true)
+    patch.allow_admin_windows == Some(true)
+        || patch.remote_unlock == Some(true)
+        || patch.remote_unlock_keep_after_unlock == Some(true)
+        || patch.remote_unlock_grace_ms.is_some()
 }
 
 fn control_peer_is_elevated(peer: &PeerIdentity) -> bool {
@@ -388,14 +399,43 @@ fn daemon_stopped() -> Reply {
 
 #[cfg(test)]
 mod tests {
-    use super::{privileged_windows_opt_in, tail_lines};
+    use super::{privileged_windows_opt_in, read_log_tail, tail_lines};
     use limina_ipc::SettingsPatch;
+    use std::io::Write;
 
     #[test]
     fn tail_lines_keeps_only_the_requested_history() {
         assert_eq!(tail_lines("a\nb\nc\n", 2), "b\nc");
         assert_eq!(tail_lines("only", 10), "only");
         assert_eq!(tail_lines("", 3), "");
+    }
+
+    #[test]
+    fn read_log_tail_is_bounded_and_handles_missing_and_partial_lines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("node.log");
+        assert_eq!(read_log_tail(&path, 64, 3).expect("missing"), None);
+        let mut file = std::fs::File::create(&path).expect("create");
+        for index in 0..2000 {
+            writeln!(file, "line-{index}").expect("write");
+        }
+        drop(file);
+        let tail = read_log_tail(&path, 128, 3)
+            .expect("read")
+            .expect("present");
+        assert!(
+            tail.starts_with("line-1997\nline-1998\nline-1999"),
+            "{tail}"
+        );
+        assert!(!tail.contains("line-0\n"));
+        let mut file = std::fs::File::options()
+            .append(true)
+            .open(&path)
+            .expect("open");
+        writeln!(file, "final").expect("append");
+        drop(file);
+        let tail = read_log_tail(&path, 24, 2).expect("read").expect("present");
+        assert_eq!(tail, "line-1999\nfinal");
     }
 
     #[test]
@@ -409,9 +449,18 @@ mod tests {
             remote_unlock: Some(true),
             ..SettingsPatch::default()
         }));
+        assert!(privileged_windows_opt_in(&SettingsPatch {
+            remote_unlock_keep_after_unlock: Some(true),
+            ..SettingsPatch::default()
+        }));
+        assert!(privileged_windows_opt_in(&SettingsPatch {
+            remote_unlock_grace_ms: Some(120_000),
+            ..SettingsPatch::default()
+        }));
         assert!(!privileged_windows_opt_in(&SettingsPatch {
             allow_admin_windows: Some(false),
             remote_unlock: Some(false),
+            remote_unlock_keep_after_unlock: Some(false),
             ..SettingsPatch::default()
         }));
     }

@@ -262,7 +262,7 @@ pub(crate) fn diagnostics_dialog(
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
-                        .max_height(220.0)
+                        .max_height(150.0)
                         .show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(
@@ -275,6 +275,9 @@ pub(crate) fn diagnostics_dialog(
             ui.add_space(10.0);
             ui.label(label(t(Key::DiagnosticsServiceLog)));
             let service_tail = match model.node_log_tail.as_deref() {
+                Some(text) if text.trim().is_empty() => {
+                    t(Key::DiagnosticsServiceLogEmpty).to_owned()
+                }
                 Some(text) => text.to_owned(),
                 None if model.node_log_loading => t(Key::DiagnosticsLogLoading).to_owned(),
                 None => t(Key::DiagnosticsNoServiceLog).to_owned(),
@@ -286,7 +289,7 @@ pub(crate) fn diagnostics_dialog(
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
-                        .max_height(160.0)
+                        .max_height(110.0)
                         .show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(
