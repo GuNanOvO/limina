@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::model::Action;
+use crate::model::{Action, topology_edit_action};
 
 use super::geometry::{CanvasViewport, DeviceShape, resolve_canvas_overlaps};
 use super::state::{CanvasDrag, CanvasPending, CanvasSeen, CanvasUndo, merge_undo_topology};
@@ -229,6 +229,10 @@ pub(super) fn commit_positions(
         edges: pending_edges,
         since: std::time::Instant::now(),
     };
-    let _ = release.actions.send(Action::SetTopology(synced));
+    let _ = release.actions.send(topology_edit_action(
+        synced,
+        release.network,
+        release.topology.revision(),
+    ));
     (undo, seen, pending)
 }

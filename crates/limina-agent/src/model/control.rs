@@ -260,6 +260,14 @@ pub(super) fn set_error(model: &Arc<Mutex<Model>>, error: String) {
     }
 }
 
+pub(super) fn set_topology_error(model: &Arc<Mutex<Model>>, error: String) {
+    if let Ok(mut model) = model.lock() {
+        model.busy = false;
+        model.error = Some(error);
+        model.topology_reset_generation = model.topology_reset_generation.wrapping_add(1);
+    }
+}
+
 pub(super) fn set_visible(model: &Arc<Mutex<Model>>, visible: bool) {
     if let Ok(mut model) = model.lock() {
         model.visible = visible;
@@ -273,6 +281,10 @@ pub(super) async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                 model.control_backend = Some(backend);
                 if let Some(status) = reply.status {
                     let was_offline = model.status.role.is_empty();
+                    if model.status.active_network.as_deref() != status.active_network.as_deref() {
+                        model.topology_reset_generation =
+                            model.topology_reset_generation.wrapping_add(1);
+                    }
                     if model
                         .network_name_target
                         .as_deref()

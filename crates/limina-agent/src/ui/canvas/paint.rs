@@ -4,7 +4,7 @@ use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};
-use crate::model::Action;
+use crate::model::{Action, topology_edit_action};
 
 use super::super::theme::*;
 use super::super::views::layout::topology_name;
@@ -335,11 +335,17 @@ pub(super) fn paint_guides(
     }
 }
 
+pub(super) fn undo_action(undo: CanvasUndo, network: &str, base_revision: u64) -> Action {
+    topology_edit_action(undo.topology, network, base_revision)
+}
+
 pub(super) fn undo_button(
     ui: &mut egui::Ui,
     rect: egui::Rect,
     undo: &mut Option<CanvasUndo>,
     pending: &mut Option<CanvasPending>,
+    network: &str,
+    base_revision: u64,
     actions: &UnboundedSender<Action>,
 ) {
     let button_rect = egui::Rect::from_min_size(
@@ -360,7 +366,7 @@ pub(super) fn undo_button(
     );
     if undo_ui.add(egui::Button::new(t(Key::CommonUndo))).clicked() {
         if let Some(previous) = undo.take() {
-            let _ = actions.send(Action::SetTopology(previous.topology));
+            let _ = actions.send(undo_action(previous, network, base_revision));
         }
         *pending = None;
     }

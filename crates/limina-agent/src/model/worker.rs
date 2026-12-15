@@ -441,13 +441,17 @@ pub async fn worker(
                 wake(&repaint, true);
                 refresh(&socket, &model).await;
             }
-            Action::SetTopology(topology) => {
+            Action::SetTopology {
+                topology,
+                expected_network_id,
+                expected_revision,
+            } => {
                 let result = control(
                     &socket,
                     &Command::SetTopology {
                         topology,
-                        expected_network_id: None,
-                        expected_revision: None,
+                        expected_network_id,
+                        expected_revision,
                     },
                 )
                 .await;
@@ -458,8 +462,8 @@ pub async fn worker(
                             model.notice = Some(t(Key::NoticeTopologyUpdated).to_owned());
                         }
                     }
-                    Ok(reply) => set_error(&model, reply_error_text(&reply)),
-                    Err(err) => set_error(&model, err),
+                    Ok(reply) => set_topology_error(&model, reply_error_text(&reply)),
+                    Err(err) => set_topology_error(&model, err),
                 }
                 refresh(&socket, &model).await;
             }

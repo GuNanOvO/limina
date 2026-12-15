@@ -4,13 +4,15 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::i18n::{self, Key, t};
 use crate::model::{
     Action, DeviceDirectory, Model, action_enabled, editable_active_network_name,
-    normalized_network_name,
+    normalized_network_name, topology_edit_action,
 };
 
 pub(crate) use crate::model::peer_hex;
 
 use super::super::AgentApp;
-use super::super::canvas::{canvas_shapes, side_aligned_position, topology_canvas};
+use super::super::canvas::{
+    CanvasEpoch, canvas_shapes, side_aligned_position, topology_canvas_with_reset,
+};
 use super::super::modals::network_switcher;
 use super::super::theme::*;
 use super::status::{device_name_control, pending_indicator};
@@ -287,6 +289,56 @@ fn network_name_control(
     }
 }
 
+struct EdgeEditContext<'a> {
+    topology: &'a limina_layout::Topology,
+    nodes: &'a [limina_proto::TopologyNode],
+    peer_outputs: &'a [limina_ipc::PeerOutputs],
+    network_id: &'a str,
+}
+
+fn edge_edit_action(
+    context: &EdgeEditContext<'_>,
+    author: limina_proto::PeerId,
+    from: limina_proto::PeerId,
+    side: limina_proto::Side,
+    target: Option<limina_proto::PeerId>,
+) -> Result<Option<Action>, String> {
+    let base_revision = context.topology.revision();
+    let mut edited = context.topology.clone();
+    if let Some(to) = target {
+        let shapes = canvas_shapes(context.nodes, context.peer_outputs);
+        let from_pos = edited
+            .nodes()
+            .iter()
+            .find(|node| node.peer == from)
+            .map(|node| (node.x, node.y));
+        if let (Some(from_pos), Some(from_shape), Some(to_shape)) =
+            (from_pos, shapes.get(&from.0), shapes.get(&to.0))
+        {
+            let (x, y) = side_aligned_position(
+                from_pos,
+                (from_shape.width, from_shape.height),
+                (to_shape.width, to_shape.height),
+                side,
+            );
+            let _ = edited.set_position(author, to, x, y);
+        }
+    }
+    let result = match target {
+        Some(to) => edited.set_edge(author, from, side, to).map(Some),
+        None => edited.clear_edge(author, from, side),
+    };
+    match result {
+        Ok(Some(announce)) => Ok(Some(topology_edit_action(
+            announce,
+            context.network_id,
+            base_revision,
+        ))),
+        Ok(None) => Ok(None),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
     ui.add_space(16.0);
     ui.label(display(t(Key::LayoutTitle), 29.0));
@@ -419,10 +471,13 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             );
         }
     } else {
-        topology_canvas(
+        topology_canvas_with_reset(
             ui,
             &topology,
-            &network.id,
+            CanvasEpoch {
+                network: &network.id,
+                reset_generation: model.topology_reset_generation,
+            },
             &model.status.peer_outputs,
             local,
             actions,
@@ -571,40 +626,19 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
 
     if let Some((from, side, target)) = edit {
         let author = local.unwrap_or(from);
-        let mut edited = topology.clone();
-        if let Some(to) = target {
-            let shapes = canvas_shapes(&nodes, &model.status.peer_outputs);
-            let from_pos = edited
-                .nodes()
-                .iter()
-                .find(|node| node.peer == from)
-                .map(|node| (node.x, node.y));
-            if let (Some(from_pos), Some(from_shape), Some(to_shape)) =
-                (from_pos, shapes.get(&from.0), shapes.get(&to.0))
-            {
-                let (x, y) = side_aligned_position(
-                    from_pos,
-                    (from_shape.width, from_shape.height),
-                    (to_shape.width, to_shape.height),
-                    side,
-                );
-                let _ = edited.set_position(author, to, x, y);
-            }
-        }
-        let result = match target {
-            Some(to) => edited.set_edge(author, from, side, to).map(Some),
-            None => edited.clear_edge(author, from, side),
+        let context = EdgeEditContext {
+            topology: &topology,
+            nodes: &nodes,
+            peer_outputs: &model.status.peer_outputs,
+            network_id: &network.id,
         };
-        match result {
-            Ok(Some(announce)) => {
-                let _ = actions.send(Action::SetTopology(announce));
+        match edge_edit_action(&context, author, from, side, target) {
+            Ok(Some(action)) => {
+                let _ = actions.send(action);
             }
             Ok(None) => {}
             Err(err) => {
-                model.error = Some(i18n::format(
-                    Key::ErrorTopologyRejected,
-                    &[("error", &err.to_string())],
-                ));
+                model.error = Some(i18n::format(Key::ErrorTopologyRejected, &[("error", &err)]));
             }
         }
     }
@@ -1251,6 +1285,76 @@ mod tests {
                 .is_ok_and(|action| matches!(action, Action::NetworkRename(_))),
             "invalid network name must not dispatch rename"
         );
+    }
+
+    #[test]
+    fn edge_edit_actions_capture_network_and_base_revision() {
+        let local = limina_proto::PeerId([1; 16]);
+        let remote = limina_proto::PeerId([2; 16]);
+        let mut topology = limina_layout::Topology::empty(local, "Studio");
+        topology.upsert_node(remote, "desk").expect("remote node");
+        let link_base = topology.revision();
+        let link_context = EdgeEditContext {
+            topology: &topology,
+            nodes: topology.nodes(),
+            peer_outputs: &[],
+            network_id: "net-1",
+        };
+        let link = edge_edit_action(
+            &link_context,
+            local,
+            local,
+            limina_proto::Side::Right,
+            Some(remote),
+        )
+        .expect("link plan")
+        .expect("link action");
+        match link {
+            Action::SetTopology {
+                topology,
+                expected_network_id,
+                expected_revision,
+            } => {
+                assert_eq!(expected_network_id.as_deref(), Some("net-1"));
+                assert_eq!(expected_revision, Some(link_base));
+                assert!(topology.revision > link_base);
+                assert_eq!(topology.edges.len(), 2);
+            }
+            other => panic!("unexpected link action: {other:?}"),
+        }
+
+        let mut linked = topology.clone();
+        linked
+            .set_edge(local, local, limina_proto::Side::Right, remote)
+            .expect("linked edge");
+        let unlink_base = linked.revision();
+        let unlink_context = EdgeEditContext {
+            topology: &linked,
+            nodes: linked.nodes(),
+            peer_outputs: &[],
+            network_id: "net-1",
+        };
+        let unlink = edge_edit_action(
+            &unlink_context,
+            local,
+            local,
+            limina_proto::Side::Right,
+            None,
+        )
+        .expect("unlink plan")
+        .expect("unlink action");
+        match unlink {
+            Action::SetTopology {
+                topology,
+                expected_network_id,
+                expected_revision,
+            } => {
+                assert_eq!(expected_network_id.as_deref(), Some("net-1"));
+                assert_eq!(expected_revision, Some(unlink_base));
+                assert!(topology.edges.is_empty());
+            }
+            other => panic!("unexpected unlink action: {other:?}"),
+        }
     }
 
     #[test]

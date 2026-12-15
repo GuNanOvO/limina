@@ -8,6 +8,7 @@ use std::time::Duration;
 use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::i18n::{Key, t};
 use crate::model::Action;
 
 pub(crate) use geometry::{canvas_shapes, side_aligned_position};
@@ -16,6 +17,13 @@ use geometry::canvas_viewport;
 use interaction::{CanvasRelease, commit_positions, drag_nodes};
 use state::{CanvasState, observe_topology};
 
+#[derive(Clone, Copy)]
+pub(crate) struct CanvasEpoch<'a> {
+    pub(crate) network: &'a str,
+    pub(crate) reset_generation: u64,
+}
+
+#[cfg(test)]
 pub(crate) fn topology_canvas(
     ui: &mut egui::Ui,
     topology: &limina_layout::Topology,
@@ -25,6 +33,33 @@ pub(crate) fn topology_canvas(
     actions: &UnboundedSender<Action>,
     error: &mut Option<String>,
 ) {
+    topology_canvas_with_reset(
+        ui,
+        topology,
+        CanvasEpoch {
+            network,
+            reset_generation: 0,
+        },
+        peer_outputs,
+        local,
+        actions,
+        error,
+    );
+}
+
+pub(crate) fn topology_canvas_with_reset(
+    ui: &mut egui::Ui,
+    topology: &limina_layout::Topology,
+    epoch: CanvasEpoch<'_>,
+    peer_outputs: &[limina_ipc::PeerOutputs],
+    local: Option<limina_proto::PeerId>,
+    actions: &UnboundedSender<Action>,
+    error: &mut Option<String>,
+) {
+    let CanvasEpoch {
+        network,
+        reset_generation,
+    } = epoch;
     let nodes = topology.nodes().to_vec();
     if nodes.len() < 2 {
         return;
@@ -41,6 +76,20 @@ pub(crate) fn topology_canvas(
 
     let state_id = egui::Id::new("limina-layout-canvas-state");
     let mut state: CanvasState = ui.data(|data| data.get_temp(state_id)).unwrap_or_default();
+    let network_changed = state.network.as_deref() != Some(network);
+    let generation_changed = state.reset_generation != reset_generation;
+    if network_changed || generation_changed {
+        let stale_preview =
+            state.network.is_some() && (state.pending.is_some() || state.drag.is_some());
+        state = CanvasState {
+            network: Some(network.to_owned()),
+            reset_generation,
+            ..Default::default()
+        };
+        if stale_preview && (network_changed || error.is_none()) {
+            *error = Some(t(Key::ErrorTopologyChanged).to_owned());
+        }
+    }
     let mut positions = std::mem::take(&mut state.positions);
     let mut drag = state.drag.take();
     let mut pending = state.pending.take();
@@ -156,13 +205,23 @@ pub(crate) fn topology_canvas(
     paint::paint_seams(&painter, &seams, &positions, &shapes, &viewport);
     paint::paint_guides(&painter, rect, &viewport, outcome.guide_x, outcome.guide_y);
     if drag.is_none() && undo_after.is_some() {
-        paint::undo_button(ui, rect, &mut undo_after, &mut pending, actions);
+        paint::undo_button(
+            ui,
+            rect,
+            &mut undo_after,
+            &mut pending,
+            network,
+            topology.revision(),
+            actions,
+        );
     }
 
     ui.data_mut(|data| {
         data.insert_temp(
             state_id,
             CanvasState {
+                network: Some(network.to_owned()),
+                reset_generation,
                 positions,
                 drag,
                 pending,
@@ -241,7 +300,9 @@ mod canvas_tests {
 
 #[cfg(test)]
 mod canvas_drag_tests {
-    use super::state::observe_topology;
+    use std::collections::BTreeMap;
+
+    use super::state::{CanvasPending, CanvasState, CanvasUndo, observe_topology};
     use super::*;
     use crate::ui::AgentApp;
     use limina_ipc::PeerOutputs;
@@ -266,6 +327,7 @@ mod canvas_drag_tests {
         let remote = PeerId([2; 16]);
         let mut topology = limina_layout::Topology::empty(local, "portrait");
         topology.upsert_node(remote, "landscape").expect("remote");
+        let base_revision = topology.revision();
         let peer_outputs = vec![
             PeerOutputs {
                 peer_id: "01".repeat(16),
@@ -336,18 +398,130 @@ mod canvas_drag_tests {
         assert!(error.is_none(), "canvas error: {error:?}");
         let mut announcements = Vec::new();
         while let Ok(action) = received.try_recv() {
-            if let crate::model::Action::SetTopology(announce) = action {
-                announcements.push(announce);
+            if let crate::model::Action::SetTopology {
+                topology: announce,
+                expected_network_id,
+                expected_revision,
+            } = action
+            {
+                announcements.push((announce, expected_network_id, expected_revision));
             }
         }
         assert!(!announcements.is_empty(), "drag did not commit");
-        let announce = announcements.last().unwrap();
+        let (announce, network, revision) = announcements.last().unwrap();
+        assert_eq!(network.as_deref(), Some("test"));
+        assert_eq!(*revision, Some(base_revision));
         assert_eq!(announce.nodes.len(), 2);
         assert!(
             announce.edges.len() >= 2,
             "rearranged cards did not derive an edge: {:?}",
             announce.edges
         );
+    }
+
+    #[test]
+    fn undo_action_uses_current_network_and_base_revision() {
+        let local = PeerId([1; 16]);
+        let topology = limina_layout::Topology::empty(local, "portrait").announcement();
+        let undo = CanvasUndo {
+            topology,
+            network: "home".to_owned(),
+            revision: 4,
+            nodes: Vec::new(),
+        };
+        match paint::undo_action(undo, "home", 7) {
+            crate::model::Action::SetTopology {
+                expected_network_id,
+                expected_revision,
+                ..
+            } => {
+                assert_eq!(expected_network_id.as_deref(), Some("home"));
+                assert_eq!(expected_revision, Some(7));
+            }
+            _ => panic!("undo action was not a topology edit"),
+        }
+    }
+
+    #[test]
+    fn network_switch_and_rejection_clear_stale_canvas_preview() {
+        let local = PeerId([1; 16]);
+        let remote = PeerId([2; 16]);
+        let mut topology = limina_layout::Topology::empty(local, "local");
+        topology.upsert_node(remote, "remote").expect("remote");
+        let (actions, _received) = unbounded_channel();
+        let mut error = None;
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let state_id = egui::Id::new("limina-layout-canvas-state");
+        let run = |network: &str, reset_generation: u64, error: &mut Option<String>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        topology_canvas_with_reset(
+                            ui,
+                            &topology,
+                            CanvasEpoch {
+                                network,
+                                reset_generation,
+                            },
+                            &[],
+                            Some(local),
+                            &actions,
+                            error,
+                        );
+                    });
+                },
+            )
+        };
+        run("home", 0, &mut error);
+        let mut state: CanvasState = ctx
+            .data(|data| data.get_temp(state_id))
+            .expect("canvas state");
+        state.pending = Some(CanvasPending {
+            revision: topology.revision().saturating_add(1),
+            positions: BTreeMap::new(),
+            edges: Vec::new(),
+            since: std::time::Instant::now(),
+        });
+        state.undo = Some(CanvasUndo {
+            topology: topology.announcement(),
+            network: "home".to_owned(),
+            revision: topology.revision(),
+            nodes: Vec::new(),
+        });
+        ctx.data_mut(|data| data.insert_temp(state_id, state));
+
+        error = None;
+        run("office", 0, &mut error);
+        let state: CanvasState = ctx
+            .data(|data| data.get_temp(state_id))
+            .expect("switched canvas state");
+        assert!(state.pending.is_none());
+        assert!(state.undo.is_none());
+        assert!(state.drag.is_none());
+        assert_eq!(state.network.as_deref(), Some("office"));
+        assert_eq!(error.as_deref(), Some(t(Key::ErrorTopologyChanged)));
+
+        let mut state = state;
+        state.pending = Some(CanvasPending {
+            revision: topology.revision().saturating_add(1),
+            positions: BTreeMap::new(),
+            edges: Vec::new(),
+            since: std::time::Instant::now(),
+        });
+        ctx.data_mut(|data| data.insert_temp(state_id, state));
+        error = Some("localized rejection".to_owned());
+        run("office", 1, &mut error);
+        let state: CanvasState = ctx
+            .data(|data| data.get_temp(state_id))
+            .expect("rejected canvas state");
+        assert!(state.pending.is_none());
+        assert_eq!(error.as_deref(), Some("localized rejection"));
     }
 
     #[test]

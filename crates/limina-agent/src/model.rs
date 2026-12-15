@@ -118,6 +118,7 @@ pub struct Model {
     pub device_name_draft: Option<String>,
     pub network_name_draft: Option<String>,
     pub network_name_target: Option<String>,
+    pub topology_reset_generation: u64,
 }
 
 pub(crate) fn pretty_key(name: &str) -> String {
@@ -786,6 +787,7 @@ impl Default for Model {
             device_name_draft: None,
             network_name_draft: None,
             network_name_target: None,
+            topology_reset_generation: 0,
         }
     }
 }
@@ -818,7 +820,11 @@ pub enum Action {
     ShowSettings,
     SetDeviceName(String),
     UpdateSettings(SettingsPatch),
-    SetTopology(limina_proto::TopologyAnnounce),
+    SetTopology {
+        topology: limina_proto::TopologyAnnounce,
+        expected_network_id: Option<String>,
+        expected_revision: Option<u64>,
+    },
     NetworkCreate,
     NetworkActivate(String),
     NetworkLeave(String),
@@ -840,6 +846,18 @@ pub enum Action {
     },
     Quit,
     RequestQuit,
+}
+
+pub fn topology_edit_action(
+    topology: limina_proto::TopologyAnnounce,
+    network_id: &str,
+    base_revision: u64,
+) -> Action {
+    Action::SetTopology {
+        topology,
+        expected_network_id: Some(network_id.to_owned()),
+        expected_revision: Some(base_revision),
+    }
 }
 
 pub fn grouped_code(code: &str) -> String {
@@ -1753,6 +1771,254 @@ mod tests {
         );
         assert!(model.network_name_draft.is_none());
         assert!(model.network_name_target.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_sends_guarded_topology_and_preserves_preview_generation() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let local = PeerId([1; 16]);
+        let topology = limina_layout::Topology::empty(local, "Studio").announcement();
+        let status_topology = topology.clone();
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept set topology");
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .await
+                .expect("read set topology request");
+            let request: serde_json::Value =
+                serde_json::from_str(line.trim()).expect("decode set topology");
+            assert_eq!(request["cmd"], "set_topology");
+            assert_eq!(request["expected_network_id"], "net-1");
+            assert_eq!(request["expected_revision"], 3);
+            let reply = serde_json::to_string(&Reply::ok("topology updated", None))
+                .expect("serialize topology reply")
+                + "\n";
+            stream
+                .write_all(reply.as_bytes())
+                .await
+                .expect("write topology reply");
+
+            let (mut stream, _) = listener.accept().await.expect("accept status");
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .await
+                .expect("read status request");
+            assert_eq!(line, "{\"cmd\":\"status\"}\n");
+            let status = Status {
+                active_network: Some("net-1".to_owned()),
+                topology: Some(status_topology),
+                ..Default::default()
+            };
+            let reply = serde_json::to_string(&Reply::ok("status", Some(status)))
+                .expect("serialize status reply")
+                + "\n";
+            stream
+                .write_all(reply.as_bytes())
+                .await
+                .expect("write status reply");
+        });
+        let model = Arc::new(Mutex::new(Model {
+            status: Status {
+                active_network: Some("net-1".to_owned()),
+                ..Default::default()
+            },
+            topology_reset_generation: 0,
+            ..Default::default()
+        }));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker(
+            socket,
+            model.clone(),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        actions_tx
+            .send(Action::SetTopology {
+                topology,
+                expected_network_id: Some("net-1".to_owned()),
+                expected_revision: Some(3),
+            })
+            .expect("queue topology edit");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("control server completes")
+            .expect("control server");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let notices = [
+                i18n::text(i18n::Lang::En, Key::NoticeTopologyUpdated),
+                i18n::text(i18n::Lang::Zh, Key::NoticeTopologyUpdated),
+            ];
+            loop {
+                let done = model
+                    .lock()
+                    .map(|model| {
+                        model
+                            .notice
+                            .as_deref()
+                            .is_some_and(|notice| notices.contains(&notice))
+                            && model.status.topology.is_some()
+                    })
+                    .unwrap_or(false);
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker completes topology update");
+        worker_handle.abort();
+        let _ = worker_handle.await;
+        let model = model.lock().expect("model mutex");
+        assert!(model.error.is_none());
+        assert_eq!(model.topology_reset_generation, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_topology_rejection_resets_preview_with_localized_error() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let local = PeerId([1; 16]);
+        let initial = limina_layout::Topology::empty(local, "Studio").announcement();
+        let mut graph = limina_layout::Topology::empty(local, "Studio");
+        graph
+            .upsert_node(PeerId([2; 16]), "desk")
+            .expect("remote node");
+        let current = graph.announcement();
+        let server_current = current.clone();
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept set topology");
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .await
+                .expect("read set topology request");
+            let request: serde_json::Value =
+                serde_json::from_str(line.trim()).expect("decode set topology");
+            assert_eq!(request["expected_network_id"], "net-1");
+            assert_eq!(request["expected_revision"], 1);
+            let reply = serde_json::to_string(
+                &Reply::coded(
+                    ReplyCode::TopologyRejected,
+                    "stale topology revision: topology changed since it was read",
+                )
+                .with_param("network", "net-1"),
+            )
+            .expect("serialize topology rejection")
+                + "\n";
+            stream
+                .write_all(reply.as_bytes())
+                .await
+                .expect("write topology rejection");
+
+            let (mut stream, _) = listener.accept().await.expect("accept status");
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .await
+                .expect("read status request");
+            assert_eq!(line, "{\"cmd\":\"status\"}\n");
+            let status = Status {
+                active_network: Some("net-1".to_owned()),
+                topology: Some(server_current),
+                ..Default::default()
+            };
+            let reply = serde_json::to_string(&Reply::ok("status", Some(status)))
+                .expect("serialize status reply")
+                + "\n";
+            stream
+                .write_all(reply.as_bytes())
+                .await
+                .expect("write status reply");
+        });
+        let model = Arc::new(Mutex::new(Model {
+            status: Status {
+                active_network: Some("net-1".to_owned()),
+                topology: Some(initial.clone()),
+                ..Default::default()
+            },
+            topology_reset_generation: 0,
+            ..Default::default()
+        }));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker(
+            socket,
+            model.clone(),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        actions_tx
+            .send(Action::SetTopology {
+                topology: initial,
+                expected_network_id: Some("net-1".to_owned()),
+                expected_revision: Some(1),
+            })
+            .expect("queue stale topology edit");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("control server completes")
+            .expect("control server");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let done = model
+                    .lock()
+                    .map(|model| {
+                        model.topology_reset_generation == 1
+                            && model
+                                .status
+                                .topology
+                                .as_ref()
+                                .is_some_and(|topology| topology.revision == current.revision)
+                    })
+                    .unwrap_or(false);
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker handles topology rejection");
+        worker_handle.abort();
+        let _ = worker_handle.await;
+        let expected_errors = [
+            i18n::text(i18n::Lang::En, Key::ErrorCodeTopologyRejected)
+                .replace("{network}", "net-1"),
+            i18n::text(i18n::Lang::Zh, Key::ErrorCodeTopologyRejected)
+                .replace("{network}", "net-1"),
+        ];
+        let model = model.lock().expect("model mutex");
+        assert_eq!(model.topology_reset_generation, 1);
+        assert!(
+            model
+                .error
+                .as_deref()
+                .is_some_and(|error| expected_errors.iter().any(|expected| expected == error)),
+            "unexpected localized topology error: {:?}",
+            model.error
+        );
+        assert_eq!(
+            model
+                .status
+                .topology
+                .as_ref()
+                .map(|topology| topology.revision),
+            Some(current.revision)
+        );
+        assert!(!model.busy);
     }
 
     #[cfg(unix)]
