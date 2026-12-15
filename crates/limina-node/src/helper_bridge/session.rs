@@ -19,6 +19,11 @@ use super::{
     helper_has_no_devices, helper_is_prewarming, helper_warp,
 };
 
+fn helper_is_blocked(err: &io::Error) -> bool {
+    err.to_string()
+        .contains("capture blocked by the Windows integrity boundary")
+}
+
 /// What the connection loop must do after delegating work to the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Flow {
@@ -43,6 +48,7 @@ enum GrabOutcome {
     NoStream,
     NoDevices,
     Prewarming,
+    Blocked,
     Failed(io::Error),
 }
 
@@ -147,6 +153,9 @@ impl HelperSession {
                 }
                 GrabOutcome::Prewarming => {
                     tracing::info!("helper reconnect is prewarming capture");
+                }
+                GrabOutcome::Blocked => {
+                    tracing::info!("helper reconnect capture is blocked at an integrity boundary");
                 }
                 GrabOutcome::Failed(err) => {
                     // A lost or slow grab reply means this connection is no
@@ -296,7 +305,7 @@ impl HelperSession {
                                 let _ = node_events.send(Event::InputDevicesUnavailable).await;
                                 Flow::Continue
                             }
-                            GrabOutcome::Prewarming => Flow::Continue,
+                            GrabOutcome::Prewarming | GrabOutcome::Blocked => Flow::Continue,
                             GrabOutcome::Failed(_) => Flow::Reconnect,
                         }
                     }
@@ -595,7 +604,7 @@ impl HelperSession {
                 let _ = node_events.send(Event::InputDevicesUnavailable).await;
                 Flow::Continue
             }
-            GrabOutcome::Prewarming => Flow::Continue,
+            GrabOutcome::Prewarming | GrabOutcome::Blocked => Flow::Continue,
             GrabOutcome::Failed(err) => {
                 tracing::warn!(%err, "helper re-grab failed");
                 Flow::Continue
@@ -623,6 +632,10 @@ impl HelperSession {
             Err(err) if helper_is_prewarming(&err) => {
                 self.captured = false;
                 GrabOutcome::Prewarming
+            }
+            Err(err) if helper_is_blocked(&err) => {
+                self.captured = false;
+                GrabOutcome::Blocked
             }
             Err(err) => GrabOutcome::Failed(err),
         }

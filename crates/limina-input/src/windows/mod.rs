@@ -12,6 +12,8 @@ mod capture;
 mod hook;
 #[cfg(target_os = "windows")]
 mod inject;
+#[cfg(target_os = "windows")]
+mod presence;
 
 #[cfg(target_os = "windows")]
 pub use capture::Capture;
@@ -19,3 +21,5 @@ pub use capture::Capture;
 pub use hook::{Backend, WindowsBackend, WindowsMonitorEvent};
 #[cfg(target_os = "windows")]
 pub use inject::Injector;
+#[cfg(target_os = "windows")]
+pub use presence::local_input_present;

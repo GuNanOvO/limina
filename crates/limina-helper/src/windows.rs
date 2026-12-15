@@ -16,6 +16,7 @@ use limina_helper::dispatch::{HelperBackend, Reply};
 use limina_helper::session::authorized_client;
 use limina_helper::{EdgeCandidate, WireMessage};
 use limina_input::windows::display::{self, DisplayEdge, DisplayMonitor};
+use limina_input::windows::local_input_present;
 use limina_input::windows::security;
 use limina_input::windows::{Capture, Injector, WindowsMonitorEvent};
 use limina_input::{EV_ABS, EV_REL};
@@ -510,6 +511,7 @@ struct WindowsState {
     pending_input: VecDeque<InputEvent>,
     clipboard: Option<WindowsClipboard>,
     clipboard_events: Option<mpsc::UnboundedReceiver<String>>,
+    input_presence: Option<bool>,
 }
 
 impl WindowsState {
@@ -785,7 +787,15 @@ impl HelperBackend for WindowsState {
     }
 
     async fn monitor_local(&mut self) -> Reply {
-        Reply::ok("monitoring local input")
+        match local_input_present() {
+            Ok(present) => {
+                self.input_presence = Some(present);
+                Reply::ok("monitoring local input")
+                    .with_follow_up(WireMessage::MonitorReady)
+                    .with_follow_up(WireMessage::InputPresence { present })
+            }
+            Err(err) => Reply::error(format!("monitor failed: {err}")),
+        }
     }
 
     async fn monitor_stop(&mut self) -> Reply {
@@ -971,6 +981,15 @@ impl Session for WindowsState {
         }
         tokio::select! {
             _ = self.display_tick.tick() => {
+                if let Ok(present) = local_input_present()
+                    && self.input_presence != Some(present)
+                {
+                    self.input_presence = Some(present);
+                    self.write.send(WireMessage::MonitorReady).await?;
+                    self.write
+                        .send(WireMessage::InputPresence { present })
+                        .await?;
+                }
                 if self
                     .capture
                     .as_ref()
@@ -1169,6 +1188,7 @@ async fn handle_client(
         pending_input: VecDeque::new(),
         clipboard: None,
         clipboard_events: None,
+        input_presence: None,
     };
     send_outputs(&mut state.write, &state.monitors).await?;
     state.update_security(true).await?;
