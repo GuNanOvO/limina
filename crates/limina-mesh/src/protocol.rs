@@ -6,6 +6,10 @@ use std::io;
 use limina_proto::{ClipboardMessage, InputEvent, OutputAnnounce, PeerId, TopologyAnnounce};
 use serde::{Deserialize, Serialize};
 
+fn u16_is_zero(value: &u16) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MemberInfo {
     pub peer_id: String,
@@ -75,6 +79,12 @@ pub enum MeshMessage {
         target: String,
         source: String,
         epoch: u64,
+        /// The target-side edge the pointer crossed when returning control.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        side: Option<String>,
+        /// Normalized 0..=1000 position along the return edge.
+        #[serde(default, skip_serializing_if = "u16_is_zero")]
+        along: u16,
     },
     /// The current target asks the source to retarget its session to `to`.
     LeaseHandoff {
@@ -355,6 +365,50 @@ mod wire_golden_tests {
                 r#""source":"02020202020202020202020202020202","epoch":7,"side":"right","#,
                 r#""along":500,"to_output":0,"global_x":960,"global_y":540,"aligned":false}"#,
             ),
+        );
+    }
+
+    #[test]
+    fn lease_release_json_matches_golden_with_coordinates() {
+        round_trip_json(
+            &MeshMessage::LeaseRelease {
+                target: peer(3),
+                source: peer(2),
+                epoch: 7,
+                side: Some("left".to_owned()),
+                along: 500,
+            },
+            concat!(
+                r#"{"cmd":"lease_release","target":"03030303030303030303030303030303","#,
+                r#""source":"02020202020202020202020202020202","epoch":7,"side":"left","along":500}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn legacy_lease_release_defaults_coordinates_and_omits_them_when_absent() {
+        let legacy = serde_json::from_str::<MeshMessage>(concat!(
+            r#"{"cmd":"lease_release","target":"03030303030303030303030303030303","#,
+            r#""source":"02020202020202020202020202020202","epoch":7}"#,
+        ))
+        .expect("legacy lease release decode");
+        assert_eq!(
+            legacy,
+            MeshMessage::LeaseRelease {
+                target: peer(3),
+                source: peer(2),
+                epoch: 7,
+                side: None,
+                along: 0,
+            }
+        );
+        let encoded = serde_json::to_string(&legacy).expect("encode legacy lease release");
+        assert_eq!(
+            encoded,
+            concat!(
+                r#"{"cmd":"lease_release","target":"03030303030303030303030303030303","#,
+                r#""source":"02020202020202020202020202020202","epoch":7}"#,
+            )
         );
     }
 

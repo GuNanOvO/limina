@@ -675,6 +675,16 @@ fn in_corner_deadzone(along: u16, extent: i32, deadzone_px: u16) -> bool {
     along < threshold || along > 1000u16.saturating_sub(threshold)
 }
 
+/// A return-edge warp needs both a parseable target exit side and a
+/// normalized position. Old, manual, teardown, or malformed releases omit
+/// these fields and must keep their existing no-warp behavior.
+fn validated_return_warp_side(side: Option<&str>, along: u16) -> Option<Side> {
+    if along > 1000 {
+        return None;
+    }
+    side.and_then(Side::parse)
+}
+
 #[derive(Debug)]
 struct InboundShortcutFilter {
     rules: Vec<Shortcut>,
@@ -1525,6 +1535,8 @@ impl Runtime {
                         target: hex(&lease.target.0),
                         source: hex(&self.local.0),
                         epoch: lease.epoch,
+                        side: None,
+                        along: 0,
                     },
                 )
                 .await;
@@ -4930,7 +4942,7 @@ mod runtime_event_tests {
         assert!(runtime.last_input_reject.is_some());
 
         runtime
-            .on_lease_release(peer_a, local.clone(), source_a, 10)
+            .on_lease_release(peer_a, local.clone(), source_a, 10, None, 0)
             .await;
         assert!(runtime.leases.inbound_for(peer_a).is_none());
         assert!(runtime.leases.inbound_for(peer_b).is_some());
@@ -5066,7 +5078,7 @@ mod runtime_event_tests {
         assert!(apply.try_recv().is_ok());
 
         runtime
-            .on_lease_release(peer_a, local.clone(), source_a, 10)
+            .on_lease_release(peer_a, local.clone(), source_a, 10, None, 0)
             .await;
         let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
             panic!("departed source's held key must be released");
@@ -5124,7 +5136,7 @@ mod runtime_event_tests {
             .expect("A claim");
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime
-            .return_to_source(peer_a, Side::Right, reply_tx)
+            .return_to_source(peer_a, Side::Right, 500, reply_tx)
             .await;
         let reply = reply_rx.await.expect("return reply");
         assert!(reply.ok);
@@ -5352,7 +5364,7 @@ mod runtime_event_tests {
             .await;
         assert!(apply.try_recv().is_ok());
         runtime
-            .on_lease_release(peer_a, local, hex(&peer_a.0), 10)
+            .on_lease_release(peer_a, local, hex(&peer_a.0), 10, None, 0)
             .await;
         while apply.try_recv().is_ok() {}
         runtime
@@ -5965,7 +5977,7 @@ mod runtime_event_tests {
             handle,
             apply: _apply,
             critical,
-            warp: _warp,
+            mut warp,
         } = fake_helper();
         let mut critical = critical;
         let mut node = test_node(Some(handle)).await;
@@ -6004,10 +6016,21 @@ mod runtime_event_tests {
         );
 
         node.runtime
-            .on_lease_release(peer, target.clone(), source.clone(), 7)
+            .on_lease_release(
+                peer,
+                target.clone(),
+                source.clone(),
+                7,
+                Some("left".to_owned()),
+                500,
+            )
             .await;
         assert!(matches!(critical.try_recv(), Ok(HelperCommand::ReleaseAll)));
         assert!(critical.try_recv().is_err());
+        assert!(
+            warp.try_recv().is_err(),
+            "an inbound release must never warp the target"
+        );
         node.runtime.refresh_runtime_status();
         {
             let status = node.runtime.shared_status.lock().expect("status mutex");
@@ -6016,8 +6039,336 @@ mod runtime_event_tests {
         }
 
         // A stale/duplicate release cannot release the helper again.
-        node.runtime.on_lease_release(peer, target, source, 7).await;
+        node.runtime
+            .on_lease_release(peer, target, source, 7, None, 0)
+            .await;
         assert!(critical.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn matching_return_release_warps_source_to_opposite_edge() {
+        let target = PeerId([0xaa; 16]);
+        let fake = fake_helper();
+        let FakeHelper {
+            handle,
+            critical: _critical,
+            mut warp,
+            ..
+        } = fake;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        manual_ready(runtime, target);
+        let _reply = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("pending claim").epoch;
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        let local = hex(&runtime.local.0);
+        let target_id = hex(&target.0);
+        let generation = runtime.generation as u32;
+        runtime
+            .on_lease_release(
+                target,
+                target_id,
+                local,
+                epoch,
+                Some("left".to_owned()),
+                750,
+            )
+            .await;
+        let Some(HelperCommand::Warp {
+            side,
+            along,
+            generation: warp_generation,
+            output,
+            workspace,
+            entry,
+        }) = warp.try_recv().ok()
+        else {
+            panic!("matching return release did not queue a warp");
+        };
+        assert_eq!(side, "left");
+        assert_eq!(along, 750);
+        assert_eq!(warp_generation, generation);
+        assert_eq!(output, workspace);
+        assert_eq!(entry, None);
+        assert!(runtime.warp_pending);
+        assert!(runtime.last_warp.is_some());
+        assert!(runtime.edge_suppressed_until.is_some());
+        runtime.edge_suppressed_until = None;
+        runtime.on_warp_started(generation);
+        assert!(
+            runtime.edge_suppressed_until.is_some(),
+            "delayed helper warp start must re-arm synthetic edge suppression"
+        );
+        assert!(runtime.leases.outbound().is_none());
+        assert_eq!(runtime.focus, runtime.local);
+    }
+
+    #[tokio::test]
+    async fn return_warp_targets_source_output_facing_target() {
+        let target = PeerId([0xdf; 16]);
+        let fake = fake_helper();
+        let FakeHelper {
+            handle,
+            critical: _critical,
+            mut warp,
+            ..
+        } = fake;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        manual_ready(runtime, target);
+        let _reply = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("pending claim").epoch;
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        runtime
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![
+                    OutputAnnounce {
+                        id: 0,
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                        scale_milli: 1000,
+                        seat: "seat-test".to_owned(),
+                    },
+                    OutputAnnounce {
+                        id: 1,
+                        x: 0,
+                        y: 1080,
+                        width: 1920,
+                        height: 1080,
+                        scale_milli: 1000,
+                        seat: "seat-test".to_owned(),
+                    },
+                ],
+                vec![limina_proto::LayoutEdge {
+                    from_output: 1,
+                    side: Side::Right,
+                    to_peer: target,
+                    to_output: 0,
+                }],
+            )
+            .expect("layout");
+        runtime
+            .on_lease_release(
+                target,
+                hex(&target.0),
+                hex(&runtime.local.0),
+                epoch,
+                Some("left".to_owned()),
+                250,
+            )
+            .await;
+        let Some(HelperCommand::Warp {
+            side,
+            along,
+            output,
+            workspace,
+            entry,
+            ..
+        }) = warp.try_recv().ok()
+        else {
+            panic!("return release did not queue a warp");
+        };
+        assert_eq!(side, "left");
+        assert_eq!(along, 250);
+        assert_eq!(output, (0, 1080, 1920, 1080));
+        assert_eq!(workspace, (0, 0, 1920, 2160));
+        assert_eq!(entry, None);
+    }
+
+    #[tokio::test]
+    async fn return_release_racing_handoff_does_not_warp() {
+        let target = PeerId([0xd1; 16]);
+        let next = PeerId([0xd2; 16]);
+        let fake = fake_helper();
+        let FakeHelper {
+            handle,
+            critical: _critical,
+            mut warp,
+            ..
+        } = fake;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        manual_ready(runtime, target);
+        let _reply = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("pending claim").epoch;
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        runtime.handoff.pending = Some(PendingHandoff {
+            from: target,
+            from_epoch: epoch,
+            next,
+            next_epoch: epoch.saturating_add(1),
+            handoff_id: 1,
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+        runtime.last_remote_pointer_at = Some(Instant::now());
+        runtime
+            .on_lease_release(
+                target,
+                hex(&target.0),
+                hex(&runtime.local.0),
+                epoch,
+                Some("left".to_owned()),
+                500,
+            )
+            .await;
+        assert!(runtime.handoff.pending.is_none());
+        assert!(runtime.leases.outbound().is_none());
+        assert!(warp.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn manual_release_does_not_warp() {
+        let target = PeerId([0xd3; 16]);
+        let fake = fake_helper();
+        let FakeHelper {
+            handle,
+            critical: _critical,
+            mut warp,
+            ..
+        } = fake;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        manual_ready(runtime, target);
+        let _reply = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("pending claim").epoch;
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        let reply = release_target(runtime).await;
+        assert!(reply.ok);
+        assert!(runtime.leases.outbound().is_none());
+        assert!(warp.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn invalid_or_stale_return_coordinates_do_not_warp() {
+        for (side, along, matching_epoch) in [
+            (None, 0, true),
+            (Some("sideways".to_owned()), 500, true),
+            (Some("right".to_owned()), 1001, true),
+            (Some("right".to_owned()), 500, false),
+        ] {
+            let target = PeerId([0xbb; 16]);
+            let fake = fake_helper();
+            let FakeHelper {
+                handle,
+                critical: _critical,
+                mut warp,
+                ..
+            } = fake;
+            let mut node = test_node(Some(handle)).await;
+            let runtime = &mut node.runtime;
+            manual_ready(runtime, target);
+            let _reply = operate(runtime, target).await;
+            let epoch = runtime.pending_lease.as_ref().expect("pending claim").epoch;
+            runtime
+                .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+                .await;
+            let mut release_epoch = epoch;
+            if !matching_epoch {
+                release_epoch = epoch.saturating_sub(1);
+            }
+            runtime
+                .on_lease_release(
+                    target,
+                    hex(&target.0),
+                    hex(&runtime.local.0),
+                    release_epoch,
+                    side,
+                    along,
+                )
+                .await;
+            assert!(
+                warp.try_recv().is_err(),
+                "invalid or stale return must not warp"
+            );
+            if matching_epoch {
+                assert!(runtime.leases.outbound().is_none());
+            } else {
+                assert!(runtime.leases.outbound().is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn non_matching_return_release_does_not_warp_or_clear_lease() {
+        let target = PeerId([0xdd; 16]);
+        let other = PeerId([0xee; 16]);
+        let fake = fake_helper();
+        let FakeHelper {
+            handle,
+            critical: _critical,
+            mut warp,
+            ..
+        } = fake;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        manual_ready(runtime, target);
+        let _reply = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("pending claim").epoch;
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        runtime
+            .on_lease_release(
+                target,
+                hex(&other.0),
+                hex(&runtime.local.0),
+                epoch,
+                Some("left".to_owned()),
+                500,
+            )
+            .await;
+        assert!(warp.try_recv().is_err());
+        assert!(runtime.leases.outbound().is_some());
+        assert_eq!(
+            runtime.leases.outbound().map(|lease| lease.target),
+            Some(target)
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_lease_release_never_warps() {
+        let target = PeerId([0xcc; 16]);
+        let fake = fake_helper();
+        let FakeHelper {
+            handle,
+            critical: _critical,
+            mut warp,
+            ..
+        } = fake;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        manual_ready(runtime, target);
+        let reply = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("pending claim").epoch;
+        runtime
+            .on_lease_release(
+                target,
+                hex(&target.0),
+                hex(&runtime.local.0),
+                epoch,
+                Some("left".to_owned()),
+                500,
+            )
+            .await;
+        let reply = reply.await.expect("pending release reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.message, "target released the pending input lease");
+        assert!(runtime.pending_lease.is_none());
+        assert!(runtime.leases.outbound().is_none());
+        assert!(warp.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -6188,7 +6539,9 @@ mod runtime_event_tests {
             )
             .await;
         assert_eq!(runtime.watchdog_last_action, "");
-        runtime.on_lease_release(peer, local, source, 7).await;
+        runtime
+            .on_lease_release(peer, local, source, 7, None, 0)
+            .await;
         runtime.flush_focus_recovery().await;
 
         assert_eq!(runtime.watchdog_last_action, "focus ping-pong");

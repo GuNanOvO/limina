@@ -109,6 +109,48 @@ impl Runtime {
         tracing::debug!(target: "limina_node::runtime", peer = %hex(&source.0), side, "inbound warp queued");
     }
 
+    /// Reposition the local cursor when a target returns control through a
+    /// real edge. The helper's existing warp path places the cursor on the
+    /// edge opposite the supplied exit side using the normalized along value.
+    pub(super) async fn warp_local_return(&mut self, target: PeerId, side: Side, along: u16) {
+        let workspace = workspace_geometry(&self.layout);
+        let source_side = side.opposite();
+        let output = {
+            let layout = self.layout.lock().expect("layout mutex");
+            layout
+                .outputs()
+                .iter()
+                .find(|output| {
+                    layout
+                        .resolve(output.id, source_side)
+                        .is_some_and(|(peer, _)| peer == target)
+                })
+                .map(|output| (output.x, output.y, output.width, output.height))
+        }
+        .unwrap_or(workspace);
+        self.deferred_pointer.clear();
+        self.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
+        let side = side.as_str().to_owned();
+        let queued = send_helper(
+            &self.helper,
+            HelperCommand::Warp {
+                side: side.clone(),
+                along: along.min(1000),
+                generation: self.generation as u32,
+                output,
+                workspace,
+                entry: None,
+            },
+        )
+        .await;
+        self.warp_pending = queued;
+        if queued {
+            self.last_warp = Some((Instant::now(), side));
+        } else {
+            tracing::warn!(target: "limina_node::runtime", "return warp not queued; cursor stays on the source edge");
+        }
+    }
+
     /// Global workspace position of the pointer on `output`, plus whether the
     /// topology is aligned enough for the target to place the entry precisely.
     pub(super) fn edge_geometry(&self, output: u16, along: u16) -> (i32, i32, bool) {
@@ -250,9 +292,10 @@ impl Runtime {
         // compositor may report the perpendicular edge first, so suppressing
         // only the side opposite the source is not enough. The entry-edge
         // arming rule then decides when a real return is allowed.
-        if (self.entry_edge.is_some() || !self.entry_edges.is_empty())
-            && warp_generation == self.generation as u32
-        {
+        if warp_generation == self.generation as u32 {
+            // Re-arm on the actual helper start as well as queue time: a
+            // delayed or reconnected helper can otherwise execute the warp
+            // after the initial 80 ms guard has expired.
             self.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
         }
     }

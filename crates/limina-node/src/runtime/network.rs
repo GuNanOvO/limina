@@ -1547,7 +1547,12 @@ impl Runtime {
                 target,
                 source,
                 epoch,
-            } => self.on_lease_release(peer, target, source, epoch).await,
+                side,
+                along,
+            } => {
+                self.on_lease_release(peer, target, source, epoch, side, along)
+                    .await
+            }
             MeshMessage::LeaseHandoff {
                 owner,
                 from,

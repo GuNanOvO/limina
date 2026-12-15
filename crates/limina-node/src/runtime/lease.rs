@@ -4,6 +4,22 @@
 
 use super::*;
 
+fn lease_release_message(
+    target: PeerId,
+    source: PeerId,
+    epoch: u64,
+    side: Option<Side>,
+    along: u16,
+) -> MeshMessage {
+    MeshMessage::LeaseRelease {
+        target: hex(&target.0),
+        source: hex(&source.0),
+        epoch,
+        side: side.map(|side| side.as_str().to_owned()),
+        along: along.min(1000),
+    }
+}
+
 /// Flat state owned by the lease and handoff handlers.
 #[derive(Default)]
 pub(super) struct HandoffState {
@@ -72,6 +88,8 @@ impl Runtime {
                         target: hex(&lease.target.0),
                         source: hex(&self.local.0),
                         epoch: lease.epoch,
+                        side: None,
+                        along: 0,
                     },
                 )
                 .await;
@@ -104,6 +122,8 @@ impl Runtime {
                         target: hex(&lease.target.0),
                         source: hex(&self.local.0),
                         epoch: lease.epoch,
+                        side: None,
+                        along: 0,
                     },
                 )
                 .await;
@@ -134,6 +154,8 @@ impl Runtime {
                         target: hex(&pending.target.0),
                         source: hex(&self.local.0),
                         epoch: pending.epoch,
+                        side: None,
+                        along: 0,
                     },
                 )
                 .await;
@@ -164,6 +186,8 @@ impl Runtime {
                         target: hex(&pending.target.0),
                         source: hex(&self.local.0),
                         epoch: pending.epoch,
+                        side: None,
+                        along: 0,
                     },
                 )
                 .await;
@@ -204,6 +228,7 @@ impl Runtime {
         &mut self,
         target: PeerId,
         side: Side,
+        along: u16,
         reply: oneshot::Sender<Reply>,
     ) {
         let Some(lease) = self.leases.inbound_for(target) else {
@@ -238,14 +263,10 @@ impl Runtime {
         self.mesh
             .send(
                 target,
-                MeshMessage::LeaseRelease {
-                    target: hex(&self.local.0),
-                    source: hex(&target.0),
-                    epoch: lease.epoch,
-                },
+                lease_release_message(self.local, target, lease.epoch, Some(side), along),
             )
             .await;
-        tracing::info!(target: "limina_node::runtime", peer = %hex(&target.0), side = side.as_str(), "input lease returned");
+        tracing::info!(target: "limina_node::runtime", peer = %hex(&target.0), side = side.as_str(), along = along.min(1000), "input lease returned");
         let _ = reply.send(Reply::ok("focus returned", None));
     }
 
@@ -572,6 +593,8 @@ impl Runtime {
                                 target: hex(&handoff.from.0),
                                 source: hex(&self.local.0),
                                 epoch: previous.epoch,
+                                side: None,
+                                along: 0,
                             },
                         )
                         .await;
@@ -584,6 +607,8 @@ impl Runtime {
                             target: hex(&handoff.from.0),
                             source: hex(&self.local.0),
                             epoch: previous.epoch,
+                            side: None,
+                            along: 0,
                         },
                     )
                     .await;
@@ -621,6 +646,8 @@ impl Runtime {
                             target: hex(&handoff.next.0),
                             source: hex(&self.local.0),
                             epoch: handoff.next_epoch,
+                            side: None,
+                            along: 0,
                         },
                     )
                     .await;
@@ -657,6 +684,8 @@ impl Runtime {
                     target: hex(&handoff.next.0),
                     source: hex(&self.local.0),
                     epoch: handoff.next_epoch,
+                    side: None,
+                    along: 0,
                 },
             )
             .await;
@@ -847,6 +876,8 @@ impl Runtime {
                             target: hex(&cancelled.target.0),
                             source: hex(&self.local.0),
                             epoch: cancelled.epoch,
+                            side: None,
+                            along: 0,
                         },
                     )
                     .await;
@@ -940,6 +971,8 @@ impl Runtime {
                         target: hex(&peer.0),
                         source: hex(&self.local.0),
                         epoch,
+                        side: None,
+                        along: 0,
                     },
                 )
                 .await;
@@ -1014,6 +1047,8 @@ impl Runtime {
                     target: hex(&peer.0),
                     source: hex(&self.local.0),
                     epoch,
+                    side: None,
+                    along: 0,
                 },
             )
             .await;
@@ -1025,6 +1060,8 @@ impl Runtime {
         target: String,
         source: String,
         epoch: u64,
+        side: Option<String>,
+        along: u16,
     ) {
         let Some(target) = parse_peer(&target) else {
             return;
@@ -1074,6 +1111,13 @@ impl Runtime {
             return;
         }
         if source == self.local && target == peer {
+            let now_ms = Self::now_ms();
+            let mut warp_candidate = self.leases.outbound().is_some_and(|lease| {
+                lease.target == peer
+                    && lease.epoch == epoch
+                    && lease.state == OutboundState::Active
+                    && !lease.is_expired(now_ms)
+            });
             if handoff_candidate_matches(
                 self.handoff
                     .pending
@@ -1093,9 +1137,11 @@ impl Runtime {
                 .is_some_and(|handoff| handoff.from == peer && handoff.from_epoch == epoch)
             {
                 // The old target preempted or returned while a retarget was in
-                // flight: drop the candidate and stay local.
+                // flight: drop the candidate and stay local. A release that
+                // raced a handoff must not also reposition the local cursor.
                 self.abort_handoff("target released the session", false)
                     .await;
+                warp_candidate = false;
             }
             let matching_pending = self
                 .pending_lease
@@ -1108,6 +1154,7 @@ impl Runtime {
                         "target released the pending input lease",
                     ));
                 }
+                warp_candidate = false;
             }
             let released = self.leases.clear_outbound_if(peer, epoch);
             if released.is_none() {
@@ -1121,6 +1168,10 @@ impl Runtime {
             send_helper(&self.helper, HelperCommand::ReleaseAll).await;
             let desired = self.session.capture_desired(self.focus, self.local);
             self.apply_capture(desired).await;
+            if warp_candidate && let Some(side) = validated_return_warp_side(side.as_deref(), along)
+            {
+                self.warp_local_return(peer, side, along).await;
+            }
             tracing::info!(target: "limina_node::runtime", peer = %hex(&peer.0), epoch, "outbound lease released by target");
         }
     }
@@ -1186,5 +1237,36 @@ impl Runtime {
             "target rejected input; releasing the outbound lease and staying local"
         );
         self.stop_outbound().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn return_release_carries_normalized_exit_coordinates() {
+        let target = PeerId([1; 16]);
+        let source = PeerId([2; 16]);
+        assert_eq!(
+            lease_release_message(target, source, 7, Some(Side::Left), 1_250),
+            MeshMessage::LeaseRelease {
+                target: hex(&target.0),
+                source: hex(&source.0),
+                epoch: 7,
+                side: Some("left".to_owned()),
+                along: 1000,
+            }
+        );
+        assert_eq!(
+            lease_release_message(target, source, 8, None, 0),
+            MeshMessage::LeaseRelease {
+                target: hex(&target.0),
+                source: hex(&source.0),
+                epoch: 8,
+                side: None,
+                along: 0,
+            }
+        );
     }
 }
