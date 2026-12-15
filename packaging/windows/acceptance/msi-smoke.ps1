@@ -23,9 +23,17 @@ function Wait-Until([scriptblock]$Condition, [int]$Seconds, [string]$Description
     throw "timed out waiting for $Description"
 }
 
+function ConvertTo-NativeArgument([string]$Value) {
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $escaped = $Value -replace '(\\*)"', '$1$1\"'
+    $escaped = $escaped -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
+}
+
 function Invoke-Msiexec([string[]]$Arguments, [string]$LogPath) {
     $allArgs = $Arguments + @('/qn', '/norestart', '/L*v', $LogPath)
-    $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList $allArgs -Wait -PassThru
+    $argumentLine = ($allArgs | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
+    $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList $argumentLine -Wait -PassThru
     if ($process.ExitCode -notin @(0, 3010)) {
         $tail = if (Test-Path $LogPath) {
             (Get-Content -LiteralPath $LogPath -Tail 40 -ErrorAction SilentlyContinue | Out-String)
