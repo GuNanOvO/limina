@@ -196,18 +196,20 @@ mod win32 {
     use std::io;
     use std::ptr::null_mut;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GENERIC_ALL, HANDLE, HWND,
+    };
     use windows_sys::Win32::Security::{
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
         TOKEN_QUERY, TokenIntegrityLevel, TokenUIAccess,
     };
     use windows_sys::Win32::System::StationsAndDesktops::{
-        CloseDesktop, DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP, DESKTOP_WRITEOBJECTS,
-        GetUserObjectInformationW, HDESK, OpenDesktopW, OpenInputDesktop, SetThreadDesktop,
-        UOI_NAME,
+        CloseDesktop, DESKTOP_READOBJECTS, GetThreadDesktop, GetUserObjectInformationW, HDESK,
+        OpenDesktopW, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowThreadProcessId,
@@ -346,21 +348,13 @@ mod win32 {
         }
     }
 
-    fn input_desktop_name() -> io::Result<String> {
-        // SAFETY: DESKTOP_READOBJECTS is the minimum access needed to read
-        // the desktop object name.
-        let desktop: HDESK = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
-        if desktop.is_null() {
-            return Err(io::Error::last_os_error());
-        }
+    fn desktop_name(desktop: HDESK) -> io::Result<String> {
         let mut needed = 0u32;
         // SAFETY: first call queries the name buffer length.
         unsafe {
             GetUserObjectInformationW(desktop, UOI_NAME, null_mut(), 0, &mut needed);
         }
         if needed == 0 {
-            // SAFETY: the desktop handle came from OpenInputDesktop.
-            unsafe { CloseDesktop(desktop) };
             return Err(io::Error::last_os_error());
         }
         let mut buffer = vec![0u16; (needed as usize).div_ceil(2)];
@@ -374,8 +368,6 @@ mod win32 {
                 &mut needed,
             )
         };
-        // SAFETY: the desktop handle came from OpenInputDesktop.
-        unsafe { CloseDesktop(desktop) };
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -384,6 +376,19 @@ mod win32 {
             .position(|unit| *unit == 0)
             .unwrap_or(buffer.len());
         Ok(String::from_utf16_lossy(&buffer[..length]))
+    }
+
+    fn input_desktop_name() -> io::Result<String> {
+        // SAFETY: DESKTOP_READOBJECTS is the minimum access needed to read
+        // the desktop object name.
+        let desktop: HDESK = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
+        if desktop.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let name = desktop_name(desktop);
+        // SAFETY: the desktop handle came from OpenInputDesktop.
+        unsafe { CloseDesktop(desktop) };
+        name
     }
 
     fn input_desktop_query() -> DesktopQuery {
@@ -428,17 +433,29 @@ mod win32 {
         )
     }
 
-    const DESKTOP_ACCESS: u32 = DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP;
+    const DESKTOP_ACCESS: u32 = GENERIC_ALL;
 
-    /// Attach the calling thread to the current input desktop (including
-    /// Winlogon/UAC when the privileged helper is opted in). On failure no
-    /// SendInput call is attempted.
+    /// Attach the calling thread to the current input desktop when it differs
+    /// from the thread's desktop (Default <-> Winlogon/UAC). Staying on the
+    /// already-current desktop avoids a redundant switch before every frame.
+    /// Failure is returned so callers skip SendInput and fail closed.
     pub fn attach_input_desktop() -> io::Result<()> {
-        // SAFETY: the access mask contains only desktop rights and the handle
-        // is closed on both success and failure paths.
+        // SAFETY: GENERIC_ALL is requested for the current input desktop and
+        // the handle is closed on every exit path.
         let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_ACCESS) };
         if desktop.is_null() {
             return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both handles are live desktop handles.
+        let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+        let same = match (desktop_name(desktop), desktop_name(current)) {
+            (Ok(input), Ok(current)) => input.eq_ignore_ascii_case(&current),
+            _ => false,
+        };
+        if same {
+            // SAFETY: the handle came from OpenInputDesktop.
+            unsafe { CloseDesktop(desktop) };
+            return Ok(());
         }
         // SAFETY: `desktop` is a live desktop handle.
         let ok = unsafe { SetThreadDesktop(desktop) };
