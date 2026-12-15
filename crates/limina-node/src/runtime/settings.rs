@@ -36,9 +36,18 @@ pub(super) fn apply_settings_patch(
     }
     if let Some(remote_unlock) = patch.remote_unlock {
         settings.remote_unlock = remote_unlock;
+        if !remote_unlock {
+            settings.remote_unlock_keep_after_unlock = false;
+        }
     }
     if let Some(grace_ms) = patch.remote_unlock_grace_ms {
         settings.remote_unlock_grace_ms = grace_ms;
+    }
+    if let Some(keep_after_unlock) = patch.remote_unlock_keep_after_unlock {
+        if keep_after_unlock && !settings.remote_unlock {
+            return Err("remote_unlock_keep_after_unlock requires remote_unlock".to_owned());
+        }
+        settings.remote_unlock_keep_after_unlock = keep_after_unlock;
     }
     if let Some(shortcut) = patch.emergency_shortcut.clone() {
         settings.emergency_shortcut = shortcut;
@@ -228,9 +237,12 @@ impl Runtime {
         });
         if let Ok(mut status) = self.shared_status.lock() {
             status.remote_unlock = settings.remote_unlock;
+            status.remote_unlock_keep_after_unlock = settings.remote_unlock_keep_after_unlock;
         }
         if !settings.remote_unlock {
             self.session.recover_unlock_from_explicit_command();
+        } else if !settings.remote_unlock_keep_after_unlock {
+            self.session.clear_kept_continuity();
         }
         if !self.session.remote_lock_allowed && self.session.logind_lockdown {
             // Turning the opt-in off while locked must not leave synthetic

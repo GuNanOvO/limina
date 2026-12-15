@@ -50,6 +50,7 @@ impl Runtime {
     }
 
     pub(super) async fn clear_leases_and_reject_inbounds(&mut self, reason: RejectReason) {
+        self.session.clear_kept_continuity();
         let inbounds = self.leases.clear_inbounds();
         self.leases.clear_leases();
         self.inbound_held.clear();

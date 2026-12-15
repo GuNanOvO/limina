@@ -83,6 +83,10 @@ pub struct LocalSettings {
     /// session becomes unlocked. Zero requires local recovery immediately.
     #[serde(default = "default_remote_unlock_grace_ms")]
     pub remote_unlock_grace_ms: u64,
+    /// Keep the authenticated remote-unlock source's continuity after unlock
+    /// instead of using the bounded grace window. Off by default.
+    #[serde(default)]
+    pub remote_unlock_keep_after_unlock: bool,
     #[serde(default)]
     pub emergency_shortcut: String,
     #[serde(default)]
@@ -203,6 +207,7 @@ impl Default for LocalSettings {
             device_name: None,
             remote_unlock: false,
             remote_unlock_grace_ms: default_remote_unlock_grace_ms(),
+            remote_unlock_keep_after_unlock: false,
             emergency_shortcut: String::new(),
             emergency_single_key: false,
             emergency_hold_ms: default_emergency_hold_ms(),
@@ -280,6 +285,11 @@ impl LocalSettings {
         if self.remote_unlock_grace_ms > 300_000 {
             return Err(ConfigError::InvalidSettings(
                 "remote_unlock_grace_ms must be <= 300000".to_owned(),
+            ));
+        }
+        if self.remote_unlock_keep_after_unlock && !self.remote_unlock {
+            return Err(ConfigError::InvalidSettings(
+                "remote_unlock_keep_after_unlock requires remote_unlock".to_owned(),
             ));
         }
         let shortcut = self.emergency_shortcut.trim();

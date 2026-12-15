@@ -137,6 +137,7 @@ impl Runtime {
         }
         self.clear_discovery_announcement_network();
         self.release_all_leases(RejectReason::Unreachable).await;
+        self.session.clear_kept_continuity();
         self.clear_rejection();
         self.network_presence = NetworkPresence::Closed;
         self.away_network = None;
@@ -1912,6 +1913,7 @@ impl Runtime {
             return;
         }
         self.release_all_leases(RejectReason::Away).await;
+        self.session.clear_kept_continuity();
         self.clear_rejection();
         self.network_presence = NetworkPresence::Away;
         self.local_capture = false;

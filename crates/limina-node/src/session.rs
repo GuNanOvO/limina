@@ -382,6 +382,12 @@ impl SessionGate {
         self.remote_unlock_source = None;
     }
 
+    /// Clear an indefinite kept continuity without altering bounded grace
+    /// state used when keep-after-unlock is disabled.
+    pub fn clear_kept_continuity(&mut self) {
+        self.unlock_continuity.clear_kept();
+    }
+
     /// Enter a sleep cycle, returning true only for the first notification.
     pub fn enter_sleep(&mut self, presence: NetworkPresence, local_capture: bool) -> bool {
         self.sleep_latch.enter_with_intent(

@@ -63,6 +63,7 @@ impl Runtime {
             UnlockContinuity::Grace { expires_at_ms, .. } => {
                 ("grace", Some(expires_at_ms.saturating_sub(now)))
             }
+            UnlockContinuity::Kept { .. } => ("kept", None),
             UnlockContinuity::Expired => ("expired", None),
         };
         if let Ok(mut status) = self.shared_status.lock() {
@@ -81,6 +82,8 @@ impl Runtime {
             status.inbound = inbound;
             status.inbounds = inbounds;
             status.reject = reject;
+            status.remote_unlock = self.settings.remote_unlock;
+            status.remote_unlock_keep_after_unlock = self.settings.remote_unlock_keep_after_unlock;
             status.remote_lock_allowed = self.session.remote_lock_allowed;
             status.lock_grant = self.session.remote_lock_allowed;
             status.unlock_grace = unlock_grace.to_owned();

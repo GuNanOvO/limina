@@ -230,3 +230,55 @@ fn lock_transition_clears_a_pending_grace() {
         Err(RejectReason::Locked)
     );
 }
+
+#[test]
+fn kept_continuity_stays_source_scoped_and_does_not_expire() {
+    let mut continuity = UnlockContinuity::Normal;
+    continuity.keep_after_unlock(A);
+    assert_eq!(continuity, UnlockContinuity::Kept { source: A });
+    assert!(!continuity.expire_if_due(u64::MAX));
+    assert_eq!(
+        inbound(PlatformSession::Allowed, false, continuity, A, u64::MAX),
+        Ok(())
+    );
+    assert_eq!(
+        inbound(PlatformSession::Allowed, false, continuity, B, u64::MAX),
+        Err(RejectReason::NotTarget)
+    );
+    assert_eq!(
+        inbound(PlatformSession::Locked, false, continuity, A, 1),
+        Err(RejectReason::Locked)
+    );
+    assert_eq!(
+        inbound(PlatformSession::Unknown, false, continuity, A, 1),
+        Err(RejectReason::SessionUnavailable)
+    );
+    continuity.on_lock();
+    assert_eq!(continuity, UnlockContinuity::Normal);
+    assert_eq!(
+        inbound(PlatformSession::Locked, false, continuity, A, 1),
+        Err(RejectReason::Locked)
+    );
+}
+
+#[test]
+fn clear_kept_preserves_bounded_grace_and_expired_semantics() {
+    let mut kept = UnlockContinuity::Kept { source: A };
+    kept.clear_kept();
+    assert_eq!(kept, UnlockContinuity::Normal);
+    let mut grace = UnlockContinuity::Grace {
+        source: A,
+        expires_at_ms: 70_000,
+    };
+    grace.clear_kept();
+    assert_eq!(
+        grace,
+        UnlockContinuity::Grace {
+            source: A,
+            expires_at_ms: 70_000
+        }
+    );
+    let mut expired = UnlockContinuity::Expired;
+    expired.clear_kept();
+    assert_eq!(expired, UnlockContinuity::Expired);
+}

@@ -377,6 +377,7 @@ mod tests {
     fn local_settings_remote_unlock_defaults_off() {
         let defaults = LocalSettings::default();
         assert!(!defaults.remote_unlock);
+        assert!(!defaults.remote_unlock_keep_after_unlock);
         assert_eq!(defaults.remote_unlock_grace_ms, 60_000);
         assert!(defaults.emergency_shortcut.is_empty());
         assert!(!defaults.emergency_single_key);
@@ -398,6 +399,7 @@ mod tests {
         std::fs::write(&path, "remote_unlock = true\n").expect("write");
         let settings = LocalSettings::load(&path).expect("load");
         assert_eq!(settings.remote_unlock_grace_ms, 60_000);
+        assert!(!settings.remote_unlock_keep_after_unlock);
     }
 
     #[test]
@@ -502,6 +504,7 @@ mod tests {
             device_name: Some("Desk".to_owned()),
             remote_unlock: true,
             remote_unlock_grace_ms: 60_000,
+            remote_unlock_keep_after_unlock: true,
             emergency_shortcut: "Ctrl+Alt+Shift+F12".to_owned(),
             emergency_single_key: false,
             emergency_hold_ms: 1200,
@@ -521,6 +524,14 @@ mod tests {
 
         let invalid = LocalSettings {
             pointer_scale: 0.0,
+            ..LocalSettings::default()
+        };
+        assert!(matches!(
+            invalid.validate(),
+            Err(ConfigError::InvalidSettings(_))
+        ));
+        let invalid = LocalSettings {
+            remote_unlock_keep_after_unlock: true,
             ..LocalSettings::default()
         };
         assert!(matches!(

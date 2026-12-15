@@ -145,6 +145,7 @@ pub(super) async fn run_inner(
         session_target: None,
         auto_enable: true,
         remote_unlock: settings.remote_unlock,
+        remote_unlock_keep_after_unlock: settings.remote_unlock_keep_after_unlock,
         require_arm: false,
         seat: args.seat.clone(),
         emergency_allow_inactive: settings.emergency_allow_inactive,

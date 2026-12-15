@@ -132,9 +132,16 @@ fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCod
         }
         CommandLine::Away { json } => send_reply(&socket, &Command::Away, json),
         CommandLine::ResumeNetwork { json } => send_reply(&socket, &Command::ResumeNetwork, json),
-        CommandLine::RemoteUnlock { action, json } => {
-            settings::update_remote_unlock(&socket, matches!(action, ToggleAction::On), json)
-        }
+        CommandLine::RemoteUnlock {
+            action,
+            keep_after_unlock,
+            json,
+        } => settings::update_remote_unlock(
+            &socket,
+            matches!(action, ToggleAction::On),
+            keep_after_unlock,
+            json,
+        ),
         CommandLine::Block { action } => settings::block_command(&socket, action),
         CommandLine::Lock { json } => settings::update_focus_lock(&socket, true, json),
         CommandLine::Unlock { json } => settings::update_focus_lock(&socket, false, json),

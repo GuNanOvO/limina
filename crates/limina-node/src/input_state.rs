@@ -1045,6 +1045,9 @@ pub enum UnlockContinuity {
     Normal,
     /// The current target source may continue briefly after unlock.
     Grace { source: PeerId, expires_at_ms: u64 },
+    /// The authenticated remote-unlock source continues after unlock until a
+    /// lock/session/network/teardown reset clears it.
+    Kept { source: PeerId },
     /// Grace expired; local recovery is required before remote input resumes.
     Expired,
 }
@@ -1067,6 +1070,19 @@ impl UnlockContinuity {
             Some(_) => Self::Expired,
             None => Self::Normal,
         };
+    }
+
+    /// Keep the authenticated remote-unlock source after unlock without a
+    /// timeout until an explicit lock/session/network/teardown reset.
+    pub fn keep_after_unlock(&mut self, source: PeerId) {
+        *self = Self::Kept { source };
+    }
+
+    /// Clear only a kept continuity, preserving bounded Grace/Expired state.
+    pub fn clear_kept(&mut self) {
+        if matches!(self, Self::Kept { .. }) {
+            *self = Self::Normal;
+        }
     }
 
     /// Returns true when the grace just expired.
@@ -1125,6 +1141,13 @@ pub fn inbound_allowed_with_continuity(
                 if now_ms >= expires_at_ms {
                     Err(RejectReason::UnlockGraceExpired)
                 } else if source == allowed {
+                    Ok(())
+                } else {
+                    Err(RejectReason::NotTarget)
+                }
+            }
+            UnlockContinuity::Kept { source: allowed } => {
+                if source == allowed {
                     Ok(())
                 } else {
                     Err(RejectReason::NotTarget)

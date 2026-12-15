@@ -26,7 +26,8 @@ DAILY CONTROL
   limina operate --release      Release the remote target
   limina reconnect              Reconnect to the network
   limina network pause|resume   Pause or resume the active network
-  limina remote-unlock on|off   Accept input while locked
+  limina remote-unlock on|off [--keep-after-unlock]
+                                Accept input while locked
 
 LOCAL SETTINGS
   limina name show|set          Show or change this device's name
@@ -195,6 +196,9 @@ pub(crate) enum CommandLine {
         /// Accept (`on`) or refuse (`off`) input while locked.
         #[arg(value_enum)]
         action: ToggleAction,
+        /// Keep the authenticated remote input source after unlock (valid with `on`).
+        #[arg(long)]
+        keep_after_unlock: bool,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -836,6 +840,15 @@ mod tests {
             parse_cli(&["limina", "remote-unlock", "on"]),
             CommandLine::RemoteUnlock {
                 action: ToggleAction::On,
+                keep_after_unlock: false,
+                json: false
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "remote-unlock", "on", "--keep-after-unlock"]),
+            CommandLine::RemoteUnlock {
+                action: ToggleAction::On,
+                keep_after_unlock: true,
                 json: false
             }
         ));
@@ -843,6 +856,7 @@ mod tests {
             parse_cli(&["limina", "remote-unlock", "off"]),
             CommandLine::RemoteUnlock {
                 action: ToggleAction::Off,
+                keep_after_unlock: false,
                 json: false
             }
         ));

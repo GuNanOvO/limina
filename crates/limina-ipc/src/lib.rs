@@ -217,6 +217,9 @@ pub struct SettingsPatch {
     /// Bounded continuation after remote unlock, in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_unlock_grace_ms: Option<u64>,
+    /// Keep the authenticated remote-unlock source after unlock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_unlock_keep_after_unlock: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emergency_shortcut: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -437,6 +440,9 @@ pub struct Status {
     /// Whether this daemon permits remote unlock.
     #[serde(default)]
     pub remote_unlock: bool,
+    /// Whether the authenticated remote-unlock source continues after unlock.
+    #[serde(default)]
+    pub remote_unlock_keep_after_unlock: bool,
     /// Retained for older status readers; the symmetric node does not use it.
     #[serde(default)]
     pub require_arm: bool,
@@ -839,6 +845,7 @@ mod tests {
                 session_target: Some("192.0.2.20:7381".to_owned()),
                 auto_enable: true,
                 remote_unlock: true,
+                remote_unlock_keep_after_unlock: true,
                 require_arm: true,
                 seat: "seat0".to_owned(),
                 peers: vec![PeerView {
@@ -1023,6 +1030,7 @@ mod tests {
                 r#"{"ok":true,"message":"running","status":{"role":"node","local_peer_id":"","#,
                 r#""mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"#,
                 r#""armed":false,"arm_required":false,"auto_enable":false,"remote_unlock":false,"#,
+                r#""remote_unlock_keep_after_unlock":false,"#,
                 r#""require_arm":false,"seat":"","peers":[],"networks":[],"peer_outputs":[],"#,
                 r#""pairing_active":false,"blocked_shortcuts":[],"corner_deadzone_px":0,"#,
                 r#""edge_dwell_ms":0,"pointer_scale_milli":1000,"focus_lock":false,"#,
@@ -1051,6 +1059,7 @@ mod tests {
                 focus_lock: Some(true),
                 remote_unlock: Some(true),
                 remote_unlock_grace_ms: Some(60_000),
+                remote_unlock_keep_after_unlock: Some(true),
                 emergency_shortcut: Some("Ctrl+Alt+Shift+F12".to_owned()),
                 emergency_single_key: Some(false),
                 emergency_hold_ms: Some(1200),
@@ -1068,7 +1077,7 @@ mod tests {
         };
         round_trip_json(
             &command,
-            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"pointer_scale_milli":1250,"focus_lock":true,"remote_unlock":true,"remote_unlock_grace_ms":60000,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false,"conflict_mode":"blend"}}"#,
+            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"pointer_scale_milli":1250,"focus_lock":true,"remote_unlock":true,"remote_unlock_grace_ms":60000,"remote_unlock_keep_after_unlock":true,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false,"conflict_mode":"blend"}}"#,
         );
         let minimal: Command = serde_json::from_str(r#"{"cmd":"update_settings","patch":{}}"#)
             .expect("empty settings patch");
@@ -1179,6 +1188,7 @@ mod tests {
         assert_eq!(status.session_target, None);
         assert!(!status.auto_enable);
         assert!(!status.remote_unlock);
+        assert!(!status.remote_unlock_keep_after_unlock);
         assert!(!status.require_arm);
         assert_eq!(status.seat, "");
         assert!(status.peers.is_empty());

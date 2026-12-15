@@ -414,6 +414,7 @@ fn every_json_command_emits_one_json_document_on_stdout() {
         &["away", "--json"],
         &["resume-network", "--json"],
         &["remote-unlock", "on", "--json"],
+        &["remote-unlock", "on", "--keep-after-unlock", "--json"],
         &["name", "show", "--json"],
         &["name", "set", "Studio", "--json"],
         &["conflict", "get", "--json"],

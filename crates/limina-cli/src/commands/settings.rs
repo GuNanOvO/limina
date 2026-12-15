@@ -124,17 +124,28 @@ pub(crate) fn update_focus_lock(socket: &Path, locked: bool, json: bool) -> Exit
     )
 }
 
-pub(crate) fn update_remote_unlock(socket: &Path, enabled: bool, json: bool) -> ExitCode {
-    send_reply(
-        socket,
-        &Command::UpdateSettings {
-            patch: SettingsPatch {
-                remote_unlock: Some(enabled),
-                ..SettingsPatch::default()
-            },
-        },
-        json,
-    )
+fn remote_unlock_patch(enabled: bool, keep_after_unlock: bool) -> Result<SettingsPatch, String> {
+    if !enabled && keep_after_unlock {
+        return Err("--keep-after-unlock is only valid with `remote-unlock on`".to_owned());
+    }
+    Ok(SettingsPatch {
+        remote_unlock: Some(enabled),
+        remote_unlock_keep_after_unlock: Some(enabled && keep_after_unlock),
+        ..SettingsPatch::default()
+    })
+}
+
+pub(crate) fn update_remote_unlock(
+    socket: &Path,
+    enabled: bool,
+    keep_after_unlock: bool,
+    json: bool,
+) -> ExitCode {
+    let patch = match remote_unlock_patch(enabled, keep_after_unlock) {
+        Ok(patch) => patch,
+        Err(err) => return fail_for(json, err),
+    };
+    send_reply(socket, &Command::UpdateSettings { patch }, json)
 }
 
 pub(crate) fn name_command(socket: &Path, action: NameCommand) -> ExitCode {
@@ -470,6 +481,18 @@ mod tests {
                 .join("\n")
                 .contains("behavior:   active")
         );
+    }
+
+    #[test]
+    fn remote_unlock_patch_round_trips_keep_after_unlock_and_rejects_off_flag() {
+        let patch = remote_unlock_patch(true, true).expect("keep enabled");
+        assert_eq!(patch.remote_unlock, Some(true));
+        assert_eq!(patch.remote_unlock_keep_after_unlock, Some(true));
+        let patch = remote_unlock_patch(false, false).expect("off path");
+        assert_eq!(patch.remote_unlock, Some(false));
+        assert_eq!(patch.remote_unlock_keep_after_unlock, Some(false));
+        let error = remote_unlock_patch(false, true).expect_err("off with keep flag");
+        assert!(error.contains("--keep-after-unlock"));
     }
 
     #[test]

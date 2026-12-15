@@ -60,24 +60,32 @@ impl Runtime {
                         .take()
                         .filter(|_| self.settings.remote_unlock);
                     if let Some(source) = source {
-                        let now = Self::now_ms();
-                        self.session.unlock_continuity.on_unlock(
-                            Some(source),
-                            now,
-                            self.settings.remote_unlock_grace_ms,
-                        );
-                        match self.session.unlock_continuity {
-                            UnlockContinuity::Grace { expires_at_ms, .. } => tracing::info!(
+                        if self.settings.remote_unlock_keep_after_unlock {
+                            self.session.unlock_continuity.keep_after_unlock(source);
+                            tracing::info!(
                                 source = hex(&source.0),
-                                grace_ms = self.settings.remote_unlock_grace_ms,
-                                expires_at_ms,
-                                "remote unlock ended; starting bounded input grace"
-                            ),
-                            UnlockContinuity::Expired => tracing::info!(
-                                source = hex(&source.0),
-                                "remote unlock ended; no grace configured, local recovery required"
-                            ),
-                            UnlockContinuity::Normal => {}
+                                "remote unlock ended; keeping authenticated remote input continuity"
+                            );
+                        } else {
+                            let now = Self::now_ms();
+                            self.session.unlock_continuity.on_unlock(
+                                Some(source),
+                                now,
+                                self.settings.remote_unlock_grace_ms,
+                            );
+                            match self.session.unlock_continuity {
+                                UnlockContinuity::Grace { expires_at_ms, .. } => tracing::info!(
+                                    source = hex(&source.0),
+                                    grace_ms = self.settings.remote_unlock_grace_ms,
+                                    expires_at_ms,
+                                    "remote unlock ended; starting bounded input grace"
+                                ),
+                                UnlockContinuity::Expired => tracing::info!(
+                                    source = hex(&source.0),
+                                    "remote unlock ended; no grace configured, local recovery required"
+                                ),
+                                UnlockContinuity::Kept { .. } | UnlockContinuity::Normal => {}
+                            }
                         }
                     }
                 }
@@ -89,6 +97,7 @@ impl Runtime {
                 }
             }
             LogindPolicy::Locked => {
+                self.session.clear_kept_continuity();
                 if previous_session != PlatformSession::Locked {
                     self.session.unlock_continuity.on_lock();
                     self.session.remote_unlock_source = None;
@@ -99,6 +108,7 @@ impl Runtime {
                 self.fail_closed_for_logind().await;
             }
             LogindPolicy::Inactive => {
+                self.session.clear_kept_continuity();
                 self.session.unlock_continuity.on_lock();
                 self.session.remote_unlock_source = None;
                 if !self.session.logind_lockdown {
@@ -107,6 +117,7 @@ impl Runtime {
                 self.fail_closed_for_logind().await;
             }
             LogindPolicy::Unknown => {
+                self.session.clear_kept_continuity();
                 // Keep a locked-to-unlocked source across a transient unknown
                 // snapshot so the bounded grace can begin once logind
                 // confirms the target session.
@@ -116,6 +127,7 @@ impl Runtime {
                 self.fail_closed_for_logind().await;
             }
             LogindPolicy::UserMismatch { uid } => {
+                self.session.clear_kept_continuity();
                 self.session.unlock_continuity.on_lock();
                 self.session.remote_unlock_source = None;
                 if !self.session.logind_lockdown {
@@ -135,6 +147,7 @@ impl Runtime {
     /// command. Focus is deliberately left unchanged so peers are not
     /// redirected into a locked or foreign session.
     async fn release_for_stop(&mut self, reason: RejectReason) {
+        self.session.clear_kept_continuity();
         self.abort_handoff("capture released", false).await;
         let inbounds = self.leases.clear_inbounds();
         self.inbound_held.clear();
@@ -282,6 +295,8 @@ impl Runtime {
         }
         self.session.capture_intent = CaptureIntent::Off;
         self.session.logind_lockdown = true;
+        self.session.clear_kept_continuity();
+        self.session.remote_unlock_source = None;
         if self.session.platform_session != PlatformSession::Blocked {
             self.session.platform_session = PlatformSession::Unknown;
         }
@@ -429,6 +444,7 @@ pub(super) async fn helper_capture_blocked(runtime: &mut Runtime, reason: String
         return;
     }
     runtime.capture_block_reason = Some(reason.clone());
+    runtime.session.clear_kept_continuity();
     tracing::warn!(
         reason,
         generation,

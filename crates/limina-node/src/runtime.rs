@@ -1411,6 +1411,7 @@ impl Runtime {
                         self.network_presence,
                         NetworkPresence::Left | NetworkPresence::Closed
                     ) {
+                        self.session.clear_kept_continuity();
                         self.network_presence = NetworkPresence::Active;
                         let _ = self
                             .network_state
@@ -1484,6 +1485,7 @@ impl Runtime {
 
     async fn on_capture_off(&mut self, reply: oneshot::Sender<Reply>) {
         self.session.forget_sleep();
+        self.session.clear_kept_continuity();
         // Capture-off is a teardown: never replay input that was buffered
         // while a target handoff was waiting for its candidate ack.
         self.abort_handoff("capture suspended", false).await;
@@ -1568,6 +1570,7 @@ impl Runtime {
     /// so before the service terminates leftovers. Unlike an explicit
     /// `Shutdown` control command there is no reply to send.
     async fn shutdown_for_service(&mut self) {
+        self.session.clear_kept_continuity();
         self.release_all_leases(RejectReason::NotTarget).await;
         self.clear_rejection();
         self.session.capture_intent = CaptureIntent::Off;
@@ -1580,6 +1583,7 @@ impl Runtime {
     }
 
     async fn on_shutdown(&mut self, reply: oneshot::Sender<Reply>) {
+        self.session.clear_kept_continuity();
         self.release_all_leases(RejectReason::NotTarget).await;
         self.clear_rejection();
         self.session.capture_intent = CaptureIntent::Off;
@@ -1628,6 +1632,7 @@ mod session_gate_runtime_tests {
                 source: SOURCE,
                 expires_at_ms: 500,
             },
+            UnlockContinuity::Kept { source: SOURCE },
             UnlockContinuity::Expired,
         ];
         for presence in presences {
@@ -1829,6 +1834,7 @@ mod local_settings_tests {
             focus_lock: Some(true),
             remote_unlock: Some(true),
             remote_unlock_grace_ms: Some(60_000),
+            remote_unlock_keep_after_unlock: None,
             emergency_shortcut: Some("Ctrl+Alt+Shift+F12".to_owned()),
             emergency_single_key: Some(true),
             emergency_hold_ms: Some(1200),
@@ -2098,6 +2104,140 @@ mod runtime_event_tests {
             .expect("active manual network");
         runtime.connected.insert(target);
         runtime.session.capture_intent = CaptureIntent::On;
+    }
+
+    async fn establish_remote_unlock_kept(runtime: &mut Runtime, source: PeerId) {
+        runtime.settings.remote_unlock = true;
+        runtime.settings.remote_unlock_keep_after_unlock = true;
+        runtime.network_presence = NetworkPresence::Active;
+        let locked = LogindState {
+            locked: Some(true),
+            active: Some(true),
+            active_uid: Some(0),
+        };
+        let allowed = LogindState {
+            locked: Some(false),
+            active: Some(true),
+            active_uid: Some(0),
+        };
+        runtime.on_logind_state(locked).await;
+        runtime.session.note_remote_unlock_source(source);
+        runtime.on_logind_state(allowed).await;
+        assert_eq!(
+            runtime.session.unlock_continuity,
+            UnlockContinuity::Kept { source }
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_unlock_keep_remains_usable_past_grace_until_real_lock() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.settings.remote_unlock_grace_ms = 0;
+        let source = PeerId([0xaa; 16]);
+        let other = PeerId([0xbb; 16]);
+        establish_remote_unlock_kept(runtime, source).await;
+
+        assert!(
+            runtime
+                .session
+                .inbound_allowed(NetworkPresence::Active, source, u64::MAX)
+        );
+        assert!(
+            !runtime
+                .session
+                .inbound_allowed(NetworkPresence::Active, other, 100)
+        );
+        runtime.expire_unlock_grace().await;
+        assert_eq!(
+            runtime.session.unlock_continuity,
+            UnlockContinuity::Kept { source }
+        );
+
+        runtime
+            .on_logind_state(LogindState {
+                locked: Some(true),
+                active: Some(true),
+                active_uid: Some(0),
+            })
+            .await;
+        assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Normal);
+        assert!(runtime.session.logind_lockdown);
+        assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
+    }
+
+    #[tokio::test]
+    async fn remote_unlock_without_keep_still_expires_without_grace() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.settings.remote_unlock = true;
+        runtime.settings.remote_unlock_keep_after_unlock = false;
+        runtime.settings.remote_unlock_grace_ms = 0;
+        runtime.network_presence = NetworkPresence::Active;
+        let source = PeerId([0xaa; 16]);
+        runtime
+            .on_logind_state(LogindState {
+                locked: Some(true),
+                active: Some(true),
+                active_uid: Some(0),
+            })
+            .await;
+        runtime.session.note_remote_unlock_source(source);
+        runtime
+            .on_logind_state(LogindState {
+                locked: Some(false),
+                active: Some(true),
+                active_uid: Some(0),
+            })
+            .await;
+        assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Expired);
+        assert!(
+            !runtime
+                .session
+                .inbound_allowed(NetworkPresence::Active, source, 100)
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_unlock_disable_away_and_capture_teardown_clear_kept_state() {
+        let source = PeerId([0xaa; 16]);
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        establish_remote_unlock_kept(runtime, source).await;
+        let (reply, _reply_rx) = oneshot::channel();
+        runtime
+            .on_update_settings(
+                SettingsPatch {
+                    remote_unlock: Some(false),
+                    ..SettingsPatch::default()
+                },
+                reply,
+            )
+            .await;
+        assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Normal);
+        assert!(!runtime.settings.remote_unlock);
+        assert!(!runtime.settings.remote_unlock_keep_after_unlock);
+
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        establish_remote_unlock_kept(runtime, source).await;
+        runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .create_active("manual-network")
+            .expect("active manual network");
+        let (reply, _reply_rx) = oneshot::channel();
+        runtime.on_away(reply).await;
+        assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Normal);
+        assert_eq!(runtime.network_presence, NetworkPresence::Away);
+
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        establish_remote_unlock_kept(runtime, source).await;
+        let (reply, _reply_rx) = oneshot::channel();
+        runtime.on_capture_off(reply).await;
+        assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Normal);
     }
 
     async fn operate(runtime: &mut Runtime, target: PeerId) -> oneshot::Receiver<Reply> {
