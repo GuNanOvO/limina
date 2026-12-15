@@ -673,6 +673,7 @@ pub(crate) fn status_detail_lines(status: &Status) -> Vec<String> {
             status.remote_lock_allowed,
             status.remote_unlock_keep_after_unlock
         ),
+        format!("admin windows: {}", status.allow_admin_windows),
     ];
     match status.outbound.as_ref() {
         Some(lease) => lines.push(format!(

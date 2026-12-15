@@ -181,6 +181,18 @@ pub struct CaptureUpdate {
     pub message: String,
 }
 
+#[cfg(windows)]
+fn resolve_windows_helper_exe(expected: Option<&Path>) -> io::Result<std::path::PathBuf> {
+    expected
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("limina-helper.exe")))
+        })
+        .ok_or_else(|| io::Error::other("cannot resolve helper executable"))
+}
+
 pub struct HelperClient {
     writer: ControlWriteHalf,
     replies: mpsc::Receiver<WireMessage>,
@@ -200,25 +212,47 @@ impl HelperClient {
         expected_session: Option<u32>,
     ) -> io::Result<Self> {
         #[cfg(unix)]
-        let (mut read, write) = connect(path.as_ref()).await?.into_split();
+        let (read, write) = connect(path.as_ref()).await?.into_split();
         #[cfg(windows)]
-        let (mut read, write) = {
-            let exe = _expected_exe
-                .map(Path::to_path_buf)
-                .or_else(|| {
-                    std::env::current_exe()
-                        .ok()
-                        .and_then(|exe| exe.parent().map(|dir| dir.join("limina-helper.exe")))
-                })
-                .ok_or_else(|| io::Error::other("cannot resolve helper executable"))?;
+        let (read, write) = {
+            let exe = resolve_windows_helper_exe(_expected_exe)?;
             limina_ipc::connect_user(path.as_ref(), &exe, expected_session)
                 .await?
                 .into_split()
         };
         #[cfg(not(any(unix, windows)))]
-        let (mut read, write) = return Err(io::Error::other("unsupported platform"));
+        let (read, write) = return Err(io::Error::other("unsupported platform"));
         #[cfg(not(windows))]
         let _ = expected_session;
+        Self::from_split(read, write)
+    }
+
+    /// Connect to a SYSTEM-only privileged helper pipe. Both the pipe server
+    /// and the client are LocalSystem; the image, session, and (when required)
+    /// Authenticode signature are verified before the connection is used.
+    #[cfg(windows)]
+    pub async fn connect_privileged_with_expected(
+        path: impl AsRef<Path>,
+        expected_exe: Option<&Path>,
+        expected_session: Option<u32>,
+        require_signature: bool,
+    ) -> io::Result<Self> {
+        let exe = resolve_windows_helper_exe(expected_exe)?;
+        let (read, write) = limina_ipc::connect_privileged(
+            path.as_ref(),
+            &exe,
+            expected_session,
+            require_signature,
+        )
+        .await?
+        .into_split();
+        Self::from_split(read, write)
+    }
+
+    fn from_split(
+        mut read: limina_ipc::ControlReadHalf,
+        write: ControlWriteHalf,
+    ) -> io::Result<Self> {
         let (reply_tx, replies) = mpsc::channel(64);
         let (event_tx, events) = mpsc::channel(1024);
         let (control_tx, control) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);

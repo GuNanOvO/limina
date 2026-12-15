@@ -6,6 +6,25 @@ use limina_proto::{ClipboardMessage, LayoutAnnounce, OutputAnnounce, Side, Topol
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Prefix of the named pipes served by the installed service's privileged
+/// per-session helpers. Only LocalSystem may connect.
+pub const WINDOWS_PRIVILEGED_HELPER_PIPE_PREFIX: &str = r"\\.\pipe\limina-privileged-helper-";
+
+static PRIVILEGED_HELPER_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the in-process Windows service supervisor currently runs its
+/// privileged helper mode. Always false for a portable daemon.
+pub fn privileged_helper_enabled() -> bool {
+    PRIVILEGED_HELPER_ENABLED.load(Ordering::Acquire)
+}
+
+/// Updated only by the Windows service supervisor after it has stopped any
+/// previous helper generation.
+pub fn set_privileged_helper_enabled(enabled: bool) {
+    PRIVILEGED_HELPER_ENABLED.store(enabled, Ordering::Release);
+}
 
 mod capabilities;
 mod transport;
@@ -19,11 +38,12 @@ pub use transport::{
 #[cfg(windows)]
 pub use transport::{
     HelperJob, SessionHelper, active_session_id, active_sessions, bind_current_user,
-    current_session_id, process_alive, resolve_default_control_socket, session_locked,
-    spawn_portable_helper, spawn_session_helper, terminate_process,
+    bind_system_only, current_session_id, process_alive, process_is_local_system,
+    resolve_default_control_socket, session_locked, spawn_portable_helper,
+    spawn_privileged_session_helper, spawn_session_helper, terminate_process,
 };
 #[cfg(windows)]
-pub use transport::{connect_user, verify_authenticode};
+pub use transport::{connect_privileged, connect_user, verify_authenticode};
 
 /// Resolve the daemon control endpoint. `LIMINA_CONTROL_SOCKET` overrides
 /// everything. On Unix a root-owned system daemon uses
@@ -229,6 +249,9 @@ pub struct SettingsPatch {
     /// Keep the authenticated remote-unlock source after unlock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_unlock_keep_after_unlock: Option<bool>,
+    /// Allow the Windows service to launch its privileged helper. Local-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_admin_windows: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emergency_shortcut: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -452,6 +475,9 @@ pub struct Status {
     /// Whether the authenticated remote-unlock source continues after unlock.
     #[serde(default)]
     pub remote_unlock_keep_after_unlock: bool,
+    /// Whether the Windows service may launch its privileged helper.
+    #[serde(default)]
+    pub allow_admin_windows: bool,
     /// Retained for older status readers; the symmetric node does not use it.
     #[serde(default)]
     pub require_arm: bool,
@@ -855,6 +881,7 @@ mod tests {
                 auto_enable: true,
                 remote_unlock: true,
                 remote_unlock_keep_after_unlock: true,
+                allow_admin_windows: true,
                 require_arm: true,
                 seat: "seat0".to_owned(),
                 peers: vec![PeerView {
@@ -1063,7 +1090,7 @@ mod tests {
                 r#"{"ok":true,"message":"running","status":{"role":"node","local_peer_id":"","#,
                 r#""mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"#,
                 r#""armed":false,"arm_required":false,"auto_enable":false,"remote_unlock":false,"#,
-                r#""remote_unlock_keep_after_unlock":false,"#,
+                r#""remote_unlock_keep_after_unlock":false,"allow_admin_windows":false,"#,
                 r#""require_arm":false,"seat":"","peers":[],"networks":[],"peer_outputs":[],"#,
                 r#""pairing_active":false,"blocked_shortcuts":[],"corner_deadzone_px":0,"#,
                 r#""edge_dwell_ms":0,"pointer_scale_milli":1000,"focus_lock":false,"#,
@@ -1093,6 +1120,7 @@ mod tests {
                 remote_unlock: Some(true),
                 remote_unlock_grace_ms: Some(60_000),
                 remote_unlock_keep_after_unlock: Some(true),
+                allow_admin_windows: Some(false),
                 emergency_shortcut: Some("Ctrl+Alt+Shift+F12".to_owned()),
                 emergency_single_key: Some(false),
                 emergency_hold_ms: Some(1200),
@@ -1110,7 +1138,7 @@ mod tests {
         };
         round_trip_json(
             &command,
-            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"pointer_scale_milli":1250,"focus_lock":true,"remote_unlock":true,"remote_unlock_grace_ms":60000,"remote_unlock_keep_after_unlock":true,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false,"conflict_mode":"blend"}}"#,
+            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"pointer_scale_milli":1250,"focus_lock":true,"remote_unlock":true,"remote_unlock_grace_ms":60000,"remote_unlock_keep_after_unlock":true,"allow_admin_windows":false,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false,"conflict_mode":"blend"}}"#,
         );
         let minimal: Command = serde_json::from_str(r#"{"cmd":"update_settings","patch":{}}"#)
             .expect("empty settings patch");

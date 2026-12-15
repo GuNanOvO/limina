@@ -146,6 +146,7 @@ pub(super) async fn run_inner(
         auto_enable: true,
         remote_unlock: settings.remote_unlock,
         remote_unlock_keep_after_unlock: settings.remote_unlock_keep_after_unlock,
+        allow_admin_windows: settings.allow_admin_windows,
         require_arm: false,
         seat: args.seat.clone(),
         emergency_allow_inactive: settings.emergency_allow_inactive,
@@ -342,10 +343,15 @@ pub(super) async fn run_inner(
         let helper_pipe_prefix = args.helper_pipe_prefix.clone();
         #[cfg(not(windows))]
         let helper_pipe_prefix = None;
+        #[cfg(windows)]
+        let require_signature = args.require_signature;
+        #[cfg(not(windows))]
+        let require_signature = false;
         tokio::spawn(helper_loop(
             path,
             helper_exe,
             helper_pipe_prefix,
+            require_signature,
             HelperSessionSource::Active,
             None,
             args.clipboard,
@@ -399,6 +405,7 @@ pub(super) async fn run_inner(
                     path,
                     helper_exe,
                     None,
+                    false,
                     HelperSessionSource::Current,
                     Some(portable),
                     args.clipboard,

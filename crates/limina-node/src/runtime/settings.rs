@@ -49,6 +49,9 @@ pub(super) fn apply_settings_patch(
         }
         settings.remote_unlock_keep_after_unlock = keep_after_unlock;
     }
+    if let Some(allow_admin_windows) = patch.allow_admin_windows {
+        settings.allow_admin_windows = allow_admin_windows;
+    }
     if let Some(shortcut) = patch.emergency_shortcut.clone() {
         settings.emergency_shortcut = shortcut;
     }
@@ -238,6 +241,7 @@ impl Runtime {
         if let Ok(mut status) = self.shared_status.lock() {
             status.remote_unlock = settings.remote_unlock;
             status.remote_unlock_keep_after_unlock = settings.remote_unlock_keep_after_unlock;
+            status.allow_admin_windows = settings.allow_admin_windows;
         }
         if !settings.remote_unlock {
             self.session.recover_unlock_from_explicit_command();

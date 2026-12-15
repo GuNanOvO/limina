@@ -84,6 +84,7 @@ impl Runtime {
             status.reject = reject;
             status.remote_unlock = self.settings.remote_unlock;
             status.remote_unlock_keep_after_unlock = self.settings.remote_unlock_keep_after_unlock;
+            status.allow_admin_windows = self.settings.allow_admin_windows;
             status.remote_lock_allowed = self.session.remote_lock_allowed;
             status.lock_grant = self.session.remote_lock_allowed;
             status.unlock_grace = unlock_grace.to_owned();

@@ -40,12 +40,13 @@ mod sddl;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-use windows::{BlockingStream, connect_stream, connect_user_stream};
+use windows::{BlockingStream, connect_privileged_stream, connect_stream, connect_user_stream};
 #[cfg(windows)]
 pub use windows::{
     ControlListener, HelperJob, SessionHelper, active_session_id, active_sessions,
-    bind_current_user, current_session_id, process_alive, session_locked, spawn_portable_helper,
-    spawn_session_helper, terminate_process, verify_authenticode,
+    bind_current_user, bind_system_only, current_session_id, process_alive,
+    process_is_local_system, session_locked, spawn_portable_helper,
+    spawn_privileged_session_helper, spawn_session_helper, terminate_process, verify_authenticode,
 };
 
 #[cfg(not(any(unix, windows)))]
@@ -134,6 +135,20 @@ pub async fn connect_user(
     expected_session: Option<u32>,
 ) -> io::Result<ControlClient> {
     let stream = connect_user_stream(path, expected_exe, expected_session).await?;
+    Ok(ControlClient::new(stream))
+}
+
+/// Connect to a privileged helper pipe, verifying LocalSystem identity,
+/// session, expected helper image, and (when requested) its signature.
+#[cfg(windows)]
+pub async fn connect_privileged(
+    path: &Path,
+    expected_exe: &Path,
+    expected_session: Option<u32>,
+    require_signature: bool,
+) -> io::Result<ControlClient> {
+    let stream =
+        connect_privileged_stream(path, expected_exe, expected_session, require_signature).await?;
     Ok(ControlClient::new(stream))
 }
 

@@ -145,8 +145,46 @@ pub fn block_reason(
     }
 }
 
+/// Policy for the explicitly privileged Windows helper. A secure desktop is
+/// allowed only when the node opted in via remote unlock, the helper token is
+/// System, and the foreground integrity query is known (fail closed).
+pub fn block_reason_privileged(
+    desktop: DesktopQuery,
+    own: Option<Integrity>,
+    foreground: ForegroundQuery,
+    allow_secure_desktop: bool,
+) -> Option<String> {
+    match &desktop {
+        DesktopQuery::Named(name) if secure_desktop(name) => {
+            if !allow_secure_desktop {
+                return Some(format!("secure desktop: {name}"));
+            }
+            if own != Some(Integrity::System) {
+                return Some("privileged helper is not LocalSystem".to_owned());
+            }
+            match foreground {
+                ForegroundQuery::NoWindow => None,
+                ForegroundQuery::AccessDenied => {
+                    Some("foreground window is inaccessible or protected".to_owned())
+                }
+                ForegroundQuery::Unavailable => {
+                    Some("foreground window integrity unavailable".to_owned())
+                }
+                ForegroundQuery::Known(foreground) if blocks_capture(own, Some(foreground)) => {
+                    Some("foreground window has higher integrity".to_owned())
+                }
+                ForegroundQuery::Known(_) => None,
+            }
+        }
+        _ => block_reason(desktop, own, foreground),
+    }
+}
+
 #[cfg(target_os = "windows")]
-pub use win32::capture_block_reason;
+pub use win32::{
+    attach_input_desktop, capture_block_reason, capture_block_reason_privileged,
+    restore_default_desktop,
+};
 
 #[cfg(not(target_os = "windows"))]
 pub fn capture_block_reason() -> Option<String> {
@@ -164,7 +202,8 @@ mod win32 {
         TOKEN_QUERY, TokenIntegrityLevel, TokenUIAccess,
     };
     use windows_sys::Win32::System::StationsAndDesktops::{
-        CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, HDESK, OpenInputDesktop,
+        CloseDesktop, DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP, DESKTOP_WRITEOBJECTS,
+        GetUserObjectInformationW, HDESK, OpenDesktopW, OpenInputDesktop, SetThreadDesktop,
         UOI_NAME,
     };
     use windows_sys::Win32::System::Threading::{
@@ -175,7 +214,8 @@ mod win32 {
     };
 
     use super::{
-        DesktopQuery, ForegroundQuery, Integrity, block_reason, integrity_from_rid, secure_desktop,
+        DesktopQuery, ForegroundQuery, Integrity, block_reason, block_reason_privileged,
+        integrity_from_rid, secure_desktop,
     };
 
     fn access_denied(err: &io::Error) -> bool {
@@ -365,14 +405,116 @@ mod win32 {
         }
         block_reason(desktop, current_integrity(), foreground_query())
     }
+
+    pub fn capture_block_reason_privileged(allow_secure_desktop: bool) -> Option<String> {
+        let desktop = input_desktop_query();
+        let secure = matches!(&desktop, DesktopQuery::Named(name) if secure_desktop(name));
+        if secure && !allow_secure_desktop {
+            return block_reason(desktop, None, ForegroundQuery::NoWindow);
+        }
+        // Foreground-window queries are per-desktop. On an opted-in secure
+        // desktop, attach the runtime thread first so the integrity check sees
+        // the actual Winlogon/UAC foreground; failure stays fail-closed.
+        if secure || allow_secure_desktop {
+            if let Err(err) = attach_input_desktop() {
+                return Some(format!("input desktop unavailable: {err}"));
+            }
+        }
+        block_reason_privileged(
+            desktop,
+            current_integrity(),
+            foreground_query(),
+            allow_secure_desktop,
+        )
+    }
+
+    const DESKTOP_ACCESS: u32 = DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP;
+
+    /// Attach the calling thread to the current input desktop (including
+    /// Winlogon/UAC when the privileged helper is opted in). On failure no
+    /// SendInput call is attempted.
+    pub fn attach_input_desktop() -> io::Result<()> {
+        // SAFETY: the access mask contains only desktop rights and the handle
+        // is closed on both success and failure paths.
+        let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_ACCESS) };
+        if desktop.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `desktop` is a live desktop handle.
+        let ok = unsafe { SetThreadDesktop(desktop) };
+        let error = io::Error::last_os_error();
+        // SAFETY: SetThreadDesktop does not transfer handle ownership.
+        unsafe { CloseDesktop(desktop) };
+        if ok == 0 { Err(error) } else { Ok(()) }
+    }
+
+    /// Best-effort restore of the interactive default desktop on helper
+    /// teardown. The caller ignores failure because the process is exiting or
+    /// about to rebind and the next privileged injection revalidates.
+    pub fn restore_default_desktop() -> io::Result<()> {
+        let name: Vec<u16> = "Default\0".encode_utf16().collect();
+        // SAFETY: `name` is NUL-terminated and the access mask is desktop
+        // rights only.
+        let desktop = unsafe { OpenDesktopW(name.as_ptr(), 0, 0, DESKTOP_ACCESS) };
+        if desktop.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `desktop` is a live desktop handle.
+        let ok = unsafe { SetThreadDesktop(desktop) };
+        let error = io::Error::last_os_error();
+        // SAFETY: SetThreadDesktop does not transfer handle ownership.
+        unsafe { CloseDesktop(desktop) };
+        if ok == 0 { Err(error) } else { Ok(()) }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        DesktopQuery, ForegroundQuery, Integrity, block_reason, blocks_capture, integrity_from_rid,
-        secure_desktop,
+        DesktopQuery, ForegroundQuery, Integrity, block_reason, block_reason_privileged,
+        blocks_capture, integrity_from_rid, secure_desktop,
     };
+
+    #[test]
+    fn privileged_secure_desktop_requires_opt_in_and_system_integrity() {
+        let secure = || DesktopQuery::Named("Winlogon".to_owned());
+        assert_eq!(
+            block_reason_privileged(
+                secure(),
+                Some(Integrity::System),
+                ForegroundQuery::Known(Integrity::System),
+                false
+            ),
+            Some("secure desktop: Winlogon".to_owned())
+        );
+        assert_eq!(
+            block_reason_privileged(
+                secure(),
+                Some(Integrity::High),
+                ForegroundQuery::Known(Integrity::System),
+                true
+            ),
+            Some("privileged helper is not LocalSystem".to_owned())
+        );
+        assert!(
+            block_reason_privileged(
+                secure(),
+                Some(Integrity::System),
+                ForegroundQuery::AccessDenied,
+                true
+            )
+            .is_some()
+        );
+        assert_eq!(
+            block_reason_privileged(
+                secure(),
+                Some(Integrity::System),
+                ForegroundQuery::Known(Integrity::System),
+                true
+            ),
+            None
+        );
+    }
 
     #[test]
     fn higher_foreground_integrity_blocks_capture() {

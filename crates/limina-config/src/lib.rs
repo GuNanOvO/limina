@@ -378,6 +378,7 @@ mod tests {
         let defaults = LocalSettings::default();
         assert!(!defaults.remote_unlock);
         assert!(!defaults.remote_unlock_keep_after_unlock);
+        assert!(!defaults.allow_admin_windows);
         assert_eq!(defaults.remote_unlock_grace_ms, 60_000);
         assert!(defaults.emergency_shortcut.is_empty());
         assert!(!defaults.emergency_single_key);
@@ -400,6 +401,7 @@ mod tests {
         let settings = LocalSettings::load(&path).expect("load");
         assert_eq!(settings.remote_unlock_grace_ms, 60_000);
         assert!(!settings.remote_unlock_keep_after_unlock);
+        assert!(!settings.allow_admin_windows);
     }
 
     #[test]
@@ -505,6 +507,7 @@ mod tests {
             remote_unlock: true,
             remote_unlock_grace_ms: 60_000,
             remote_unlock_keep_after_unlock: true,
+            allow_admin_windows: true,
             emergency_shortcut: "Ctrl+Alt+Shift+F12".to_owned(),
             emergency_single_key: false,
             emergency_hold_ms: 1200,

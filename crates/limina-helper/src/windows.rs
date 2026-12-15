@@ -19,7 +19,10 @@ use limina_input::windows::display::{self, DisplayEdge, DisplayMonitor};
 use limina_input::windows::security;
 use limina_input::windows::{Capture, Injector, WindowsMonitorEvent};
 use limina_input::{EV_ABS, EV_REL};
-use limina_ipc::{ControlConnection, ControlReadHalf, ControlWriteHalf, bind_current_user};
+use limina_ipc::{
+    ControlConnection, ControlReadHalf, ControlWriteHalf, bind_current_user, bind_system_only,
+    process_is_local_system,
+};
 use limina_proto::{InputBatch, InputEvent};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -293,6 +296,13 @@ struct Args {
     session: Option<u32>,
     #[arg(long)]
     require_signature: bool,
+    /// Run as the LocalSystem service's privileged session helper.
+    #[arg(long)]
+    privileged: bool,
+    /// Allow injection on Winlogon/UAC secure desktops (requires --privileged
+    /// and is passed by the service only when remote unlock is enabled).
+    #[arg(long)]
+    allow_secure_desktop: bool,
     /// Diagnostic log; defaults to %LOCALAPPDATA%\limina\helper-<session>.log.
     #[arg(long)]
     log_file: Option<PathBuf>,
@@ -340,6 +350,7 @@ fn init_logging(path: Option<&std::path::Path>) {
 
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    validate_privileged_args(&args)?;
     let log_file = args
         .log_file
         .clone()
@@ -354,6 +365,30 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
     runtime.block_on(accept_clients(args))?;
+    Ok(())
+}
+
+fn validate_privileged_args(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+    if args.allow_secure_desktop && !args.privileged {
+        return Err("--allow-secure-desktop requires --privileged".into());
+    }
+    if !args.privileged {
+        return Ok(());
+    }
+    if !process_is_local_system() {
+        return Err("--privileged helper must run as LocalSystem".into());
+    }
+    if args.session.is_none() {
+        return Err("--privileged helper requires --session".into());
+    }
+    if args.require_pid.is_none() || args.require_exe.is_none() {
+        return Err("--privileged helper requires client --require-pid and --require-exe".into());
+    }
+    if args.require_signature {
+        let exe = std::env::current_exe()?;
+        limina_ipc::verify_authenticode(&exe)
+            .map_err(|err| format!("privileged helper signature verification failed: {err}"))?;
+    }
     Ok(())
 }
 
@@ -396,8 +431,17 @@ async fn accept_clients(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
     }
-    let mut listener = bind_current_user(&args.pipe).await?;
-    tracing::info!(pipe = %args.pipe.display(), "Windows session helper listening");
+    let mut listener = if args.privileged {
+        bind_system_only(&args.pipe).await?
+    } else {
+        bind_current_user(&args.pipe).await?
+    };
+    tracing::info!(
+        pipe = %args.pipe.display(),
+        privileged = args.privileged,
+        allow_secure_desktop = args.allow_secure_desktop,
+        "Windows session helper listening"
+    );
     let client_slot = Arc::new(ClientSlot::new());
     loop {
         let mut connection = match listener.accept().await {
@@ -432,9 +476,11 @@ async fn accept_clients(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 .await;
             continue;
         };
+        let privileged = args.privileged;
+        let allow_secure_desktop = args.allow_secure_desktop;
         tokio::spawn(async move {
             let _slot = slot;
-            if let Err(err) = handle_client(connection).await {
+            if let Err(err) = handle_client(connection, privileged, allow_secure_desktop).await {
                 tracing::debug!(%err, "helper client disconnected");
             }
         });
@@ -457,6 +503,9 @@ struct WindowsState {
     security_tick: tokio::time::Interval,
     edge_tick: tokio::time::Interval,
     mouse_keys: MouseKeysActivation,
+    privileged: bool,
+    allow_secure_desktop: bool,
+    desktop_attached: bool,
     pending_input: VecDeque<InputEvent>,
     clipboard: Option<WindowsClipboard>,
     clipboard_events: Option<mpsc::UnboundedReceiver<String>>,
@@ -507,7 +556,11 @@ impl WindowsState {
     /// the daemon must learn the state immediately instead of waiting for the
     /// 250 ms security tick or inferring it from silence.
     async fn update_security(&mut self, initial: bool) -> std::io::Result<()> {
-        let reason = security::capture_block_reason();
+        let reason = if self.privileged {
+            security::capture_block_reason_privileged(self.allow_secure_desktop)
+        } else {
+            security::capture_block_reason()
+        };
         if !initial && reason.is_some() == self.blocked {
             return Ok(());
         }
@@ -755,6 +808,13 @@ impl HelperBackend for WindowsState {
         if batch_is_warp(batch) {
             self.reset_edge_latch();
         }
+        if self.privileged {
+            if let Err(err) = security::attach_input_desktop() {
+                self.release_injected();
+                return Reply::error(format!("input desktop unavailable: {err}"));
+            }
+            self.desktop_attached = true;
+        }
         if self.injector.is_none() {
             match Injector::new() {
                 Ok(value) => self.injector = Some(value),
@@ -799,6 +859,14 @@ impl HelperBackend for WindowsState {
         }
         if batch_is_warp(batch) {
             self.reset_edge_latch();
+        }
+        if self.privileged {
+            if let Err(err) = security::attach_input_desktop() {
+                self.release_injected();
+                tracing::warn!(%err, "fast apply skipped: input desktop unavailable");
+                return None;
+            }
+            self.desktop_attached = true;
         }
         if self.injector.is_none() {
             if let Ok(value) = Injector::new() {
@@ -848,6 +916,12 @@ impl Drop for WindowsState {
             capture.restore_cursor();
         }
         self.restore_mouse_keys();
+        if self.privileged && self.desktop_attached {
+            if let Err(err) = security::restore_default_desktop() {
+                tracing::warn!(%err, "restoring default desktop on helper teardown failed");
+            }
+            self.desktop_attached = false;
+        }
     }
 }
 
@@ -1001,7 +1075,11 @@ async fn send_outputs(write: &mut Outbox, monitors: &[DisplayMonitor]) -> std::i
         .await
 }
 
-async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
+async fn handle_client(
+    connection: ControlConnection,
+    privileged: bool,
+    allow_secure_desktop: bool,
+) -> std::io::Result<()> {
     let (read, write) = connection.into_split();
     let mut read = LineReader::spawn(read);
     let mut capture = tokio::task::spawn_blocking(Capture::start)
@@ -1051,6 +1129,9 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
         security_tick,
         edge_tick,
         mouse_keys: MouseKeysActivation::default(),
+        privileged,
+        allow_secure_desktop,
+        desktop_attached: false,
         pending_input: VecDeque::new(),
         clipboard: None,
         clipboard_events: None,

@@ -144,6 +144,9 @@ fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCod
             grace_ms,
             json,
         ),
+        CommandLine::AdminWindows { action, json } => {
+            settings::update_admin_windows(&socket, matches!(action, ToggleAction::On), json)
+        }
         CommandLine::Block { action } => settings::block_command(&socket, action),
         CommandLine::Lock { json } => settings::update_focus_lock(&socket, true, json),
         CommandLine::Unlock { json } => settings::update_focus_lock(&socket, false, json),

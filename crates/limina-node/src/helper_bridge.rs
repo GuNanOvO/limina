@@ -300,7 +300,12 @@ pub(crate) fn helper_path(base: &std::path::Path, prefix: Option<&str>) -> PathB
     #[cfg(windows)]
     if let Some(prefix) = prefix {
         if let Some(session) = limina_ipc::active_session_id() {
-            return PathBuf::from(format!("{prefix}{session}"));
+            let effective = if limina_ipc::privileged_helper_enabled() {
+                limina_ipc::WINDOWS_PRIVILEGED_HELPER_PIPE_PREFIX
+            } else {
+                prefix
+            };
+            return PathBuf::from(format!("{effective}{session}"));
         }
     }
     let _ = prefix;
@@ -312,6 +317,7 @@ pub(crate) async fn helper_loop(
     path: PathBuf,
     expected_exe: Option<PathBuf>,
     pipe_prefix: Option<String>,
+    require_signature: bool,
     session_source: HelperSessionSource,
     portable_helper: Option<PortableHelperHandle>,
     clipboard_enabled: bool,
@@ -323,7 +329,7 @@ pub(crate) async fn helper_loop(
     node_events: mpsc::Sender<Event>,
 ) {
     #[cfg(not(windows))]
-    let _ = &portable_helper;
+    let _ = (&portable_helper, require_signature);
     let mut capture_requested = false;
     loop {
         #[cfg(windows)]
@@ -346,13 +352,31 @@ pub(crate) async fn helper_loop(
             None
         };
         let active_path = helper_path(&path, pipe_prefix.as_deref());
-        let helper = match HelperClient::connect_with_expected(
+        #[cfg(windows)]
+        let connect_result = if limina_ipc::privileged_helper_enabled() {
+            HelperClient::connect_privileged_with_expected(
+                &active_path,
+                expected_exe.as_deref(),
+                active_session,
+                require_signature,
+            )
+            .await
+        } else {
+            HelperClient::connect_with_expected(
+                &active_path,
+                expected_exe.as_deref(),
+                active_session,
+            )
+            .await
+        };
+        #[cfg(not(windows))]
+        let connect_result = HelperClient::connect_with_expected(
             &active_path,
             expected_exe.as_deref(),
             active_session,
         )
-        .await
-        {
+        .await;
+        let helper = match connect_result {
             Ok(helper) => helper,
             Err(err) => {
                 tracing::warn!(%err, "helper connect failed; retrying");
@@ -1225,6 +1249,7 @@ mod helper_loop_ordering_tests {
             path,
             None,
             None,
+            false,
             super::HelperSessionSource::Active,
             None,
             false,

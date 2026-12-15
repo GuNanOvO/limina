@@ -160,6 +160,19 @@ pub(crate) fn update_remote_unlock(
     send_reply(socket, &Command::UpdateSettings { patch }, json)
 }
 
+pub(crate) fn update_admin_windows(socket: &Path, enabled: bool, json: bool) -> ExitCode {
+    send_reply(
+        socket,
+        &Command::UpdateSettings {
+            patch: SettingsPatch {
+                allow_admin_windows: Some(enabled),
+                ..SettingsPatch::default()
+            },
+        },
+        json,
+    )
+}
+
 pub(crate) fn name_command(socket: &Path, action: NameCommand) -> ExitCode {
     match action {
         NameCommand::Show { json } => match fetch_status_detailed(socket) {

@@ -213,6 +213,7 @@ fn run_service(
         .clone()
         .unwrap_or_else(|| HELPER_PIPE_PREFIX.to_owned());
     let require_signature = args.require_signature;
+    let helper_settings_path = config_dir.join("settings.toml");
     let supervisor = std::thread::Builder::new()
         .name("limina-session-helpers".to_owned())
         .spawn(move || {
@@ -223,6 +224,7 @@ fn run_service(
                 helper_pipe_prefix,
                 helper_drained,
                 require_signature,
+                helper_settings_path,
             )
         })
         .map_err(windows_service::Error::Winapi)?;
@@ -344,6 +346,27 @@ fn finish(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct HelperMode {
+    privileged: bool,
+    allow_secure_desktop: bool,
+}
+
+/// The service is the only component that reads local settings for helper
+/// launch policy. The helper itself receives only command-line flags.
+fn current_helper_mode(settings_path: &Path) -> HelperMode {
+    match limina_config::LocalSettings::load(settings_path) {
+        Ok(settings) => HelperMode {
+            privileged: settings.allow_admin_windows,
+            allow_secure_desktop: settings.allow_admin_windows && settings.remote_unlock,
+        },
+        Err(err) => {
+            tracing::warn!(%err, "cannot read local settings for helper mode; using standard helper");
+            HelperMode::default()
+        }
+    }
+}
+
 fn supervise_helpers(
     stop: Arc<AtomicBool>,
     reconcile: Arc<AtomicBool>,
@@ -351,6 +374,7 @@ fn supervise_helpers(
     helper_pipe_prefix: String,
     drained: Arc<AtomicBool>,
     require_signature: bool,
+    settings_path: PathBuf,
 ) {
     let node_exe = std::env::current_exe().ok();
     let Some(node_exe) = node_exe else {
@@ -374,9 +398,40 @@ fn supervise_helpers(
     };
     let pipe_prefix = helper_pipe_prefix.as_str();
     let mut helpers: BTreeMap<u32, SessionHelper> = BTreeMap::new();
+    let mut retiring: Vec<SessionHelper> = Vec::new();
+    let mut mode = current_helper_mode(&settings_path);
+    limina_ipc::set_privileged_helper_enabled(mode.privileged);
     loop {
         if stop.load(Ordering::Acquire) {
             break;
+        }
+        let next_mode = current_helper_mode(&settings_path);
+        if next_mode != mode {
+            if !retiring.is_empty() {
+                for old in &retiring {
+                    old.terminate();
+                }
+                retiring.retain(|old| !old.wait_for_exit(HELPER_KILL_WAIT));
+                std::thread::sleep(HELPER_SLEEP_STEP);
+                continue;
+            }
+            if !helpers.is_empty() {
+                // Never overlap two helper generations on one desktop. Kill
+                // and reap every old helper before advertising the new mode.
+                retiring.extend(std::mem::take(&mut helpers).into_values());
+                for old in &retiring {
+                    old.terminate();
+                }
+                continue;
+            }
+            limina_ipc::set_privileged_helper_enabled(false);
+            mode = next_mode;
+            limina_ipc::set_privileged_helper_enabled(mode.privileged);
+            tracing::info!(
+                privileged = mode.privileged,
+                allow_secure_desktop = mode.allow_secure_desktop,
+                "Windows helper mode changed"
+            );
         }
         // A session change only requests an immediate rescan; it never forces
         // a healthy helper to restart.
@@ -414,6 +469,7 @@ fn supervise_helpers(
                         session,
                         &node_exe,
                         require_signature,
+                        mode,
                         &mut helpers,
                     );
                 }
@@ -425,6 +481,7 @@ fn supervise_helpers(
                         session,
                         &node_exe,
                         require_signature,
+                        mode,
                         &mut helpers,
                     );
                 }
@@ -441,6 +498,7 @@ fn supervise_helpers(
             slept += HELPER_SLEEP_STEP;
         }
     }
+    limina_ipc::set_privileged_helper_enabled(false);
     stop_helpers(&mut helpers, &drained);
 }
 
@@ -493,25 +551,51 @@ fn start_helper(
     session: u32,
     node_exe: &Path,
     require_signature: bool,
+    mode: HelperMode,
     helpers: &mut BTreeMap<u32, SessionHelper>,
 ) {
-    let pipe = PathBuf::from(format!("{pipe_prefix}{session}"));
-    match limina_ipc::spawn_session_helper(
-        job,
-        helper_exe,
-        &pipe,
-        session,
-        Some(node_exe),
-        Some(std::process::id()),
-        require_signature,
-    ) {
+    let effective_prefix = if mode.privileged {
+        limina_ipc::WINDOWS_PRIVILEGED_HELPER_PIPE_PREFIX
+    } else {
+        pipe_prefix
+    };
+    let pipe = PathBuf::from(format!("{effective_prefix}{session}"));
+    let result = if mode.privileged {
+        limina_ipc::spawn_privileged_session_helper(
+            job,
+            helper_exe,
+            &pipe,
+            session,
+            Some(node_exe),
+            Some(std::process::id()),
+            require_signature,
+            mode.allow_secure_desktop,
+        )
+    } else {
+        limina_ipc::spawn_session_helper(
+            job,
+            helper_exe,
+            &pipe,
+            session,
+            Some(node_exe),
+            Some(std::process::id()),
+            require_signature,
+        )
+    };
+    match result {
         Ok(helper) => {
             let pid = helper.pid();
             helpers.insert(session, helper);
-            tracing::info!(session, pid, "started per-session Windows helper");
+            tracing::info!(
+                session,
+                pid,
+                privileged = mode.privileged,
+                allow_secure_desktop = mode.allow_secure_desktop,
+                "started per-session Windows helper"
+            );
         }
         Err(err) => {
-            tracing::error!(%err, session, "could not start Windows helper");
+            tracing::error!(%err, session, privileged = mode.privileged, "could not start Windows helper");
         }
     }
 }

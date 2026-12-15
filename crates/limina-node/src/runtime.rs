@@ -1884,6 +1884,7 @@ mod local_settings_tests {
             remote_unlock: Some(true),
             remote_unlock_grace_ms: Some(60_000),
             remote_unlock_keep_after_unlock: None,
+            allow_admin_windows: None,
             emergency_shortcut: Some("Ctrl+Alt+Shift+F12".to_owned()),
             emergency_single_key: Some(true),
             emergency_hold_ms: Some(1200),

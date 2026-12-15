@@ -40,10 +40,11 @@ use windows_sys::Win32::Security::WinTrust::{
     WinVerifyTrust,
 };
 use windows_sys::Win32::Security::{
-    ACL, CreateWellKnownSid, EqualSid, GetTokenInformation, InitializeSecurityDescriptor,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-    SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER,
-    TokenUser, WinLocalSystemSid,
+    ACL, CreateWellKnownSid, DuplicateTokenEx, EqualSid, GetTokenInformation,
+    InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SecurityImpersonation,
+    SetSecurityDescriptorDacl, SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_QUERY,
+    TOKEN_USER, TokenPrimary, TokenSessionId, TokenUser, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_APPEND_DATA, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
@@ -92,6 +93,8 @@ const CLIENT_ACCESS: u32 = FILE_GENERIC_READ | (FILE_GENERIC_WRITE & !FILE_APPEN
 // (included in GENERIC_WRITE).
 const SERVER_ACCESS: u32 = GENERIC_READ | GENERIC_WRITE;
 const SECURITY_DESCRIPTOR_REVISION_1: u32 = 1;
+/// Owner LocalSystem; only LocalSystem may connect or create pipe instances.
+const PRIVILEGED_HELPER_SDDL: &str = "O:SYD:(A;;GA;;;SY)";
 
 /// Listening control endpoint backed by a Windows named pipe.
 pub struct ControlListener {
@@ -142,6 +145,17 @@ pub async fn bind_current_user(path: &Path) -> io::Result<ControlListener> {
         path: path.to_path_buf(),
         pending: Some(pending),
         audience: PipeAudience::CurrentUser,
+    })
+}
+
+/// Bind the privileged helper endpoint; only LocalSystem may connect or create
+/// additional instances (owner `SY`, DACL `(A;;GA;;;SY)`).
+pub async fn bind_system_only(path: &Path) -> io::Result<ControlListener> {
+    let pending = create_pipe_instance(path, true, PipeAudience::SystemOnly)?;
+    Ok(ControlListener {
+        path: path.to_path_buf(),
+        pending: Some(pending),
+        audience: PipeAudience::SystemOnly,
     })
 }
 
@@ -253,13 +267,42 @@ pub(super) async fn connect_user_stream(
     expected_exe: &Path,
     expected_session: Option<u32>,
 ) -> io::Result<BoxStream> {
+    connect_verified_stream(path, expected_exe, expected_session, false, false).await
+}
+
+/// Connect to a privileged helper pipe. The server must run with a LocalSystem
+/// token, in the requested interactive session, from the expected helper image
+/// (and carry a valid Authenticode signature when the service requires one).
+pub(super) async fn connect_privileged_stream(
+    path: &Path,
+    expected_exe: &Path,
+    expected_session: Option<u32>,
+    require_signature: bool,
+) -> io::Result<BoxStream> {
+    connect_verified_stream(
+        path,
+        expected_exe,
+        expected_session,
+        true,
+        require_signature,
+    )
+    .await
+}
+
+async fn connect_verified_stream(
+    path: &Path,
+    expected_exe: &Path,
+    expected_session: Option<u32>,
+    require_system: bool,
+    require_signature: bool,
+) -> io::Result<BoxStream> {
     let name = wide(path.as_os_str());
     let deadline = Instant::now()
         .checked_add(CONNECT_BUSY_TIMEOUT)
         .unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
     loop {
         // SAFETY: same arguments as connect_stream; this client intentionally
-        // does not require a LocalSystem server.
+        // does not require a LocalSystem server unless `require_system`.
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
@@ -274,11 +317,14 @@ pub(super) async fn connect_user_stream(
         if handle != INVALID_HANDLE_VALUE {
             // SAFETY: CreateFileW returned a fresh overlapped pipe handle.
             let client = unsafe { NamedPipeClient::from_raw_handle(handle as RawHandle) }?;
-            verify_server_image(
-                client.as_raw_handle() as HANDLE,
-                expected_exe,
-                expected_session,
-            )?;
+            let raw = client.as_raw_handle() as HANDLE;
+            if require_system {
+                verify_server_is_local_system(raw)?;
+            }
+            verify_server_image(raw, expected_exe, expected_session)?;
+            if require_signature {
+                verify_authenticode(expected_exe)?;
+            }
             return Ok(Box::new(client));
         }
         let err = io::Error::last_os_error();
@@ -384,6 +430,8 @@ enum PipeAudience {
     Interactive,
     /// Per-user endpoint: only the server's own user and SYSTEM.
     CurrentUser,
+    /// Privileged helper endpoint: LocalSystem only.
+    SystemOnly,
 }
 
 /// DACL and security descriptor granting the configured audience client
@@ -408,18 +456,30 @@ impl PipeSecurity {
 
         // SAFETY: both SIDs are valid and alive for this call.
         let running_as_system = unsafe { EqualSid(own_user.sid(), system_sid_ptr) } != 0;
-        if matches!(audience, PipeAudience::Interactive) && running_as_system {
-            // Build the service-control DACL from SDDL. The ACL API rejected
-            // the interactive well-known group on some Windows builds with
-            // ERROR_INVALID_PARAMETER, even with the group trustee type.
-            // 0x12019B is CLIENT_ACCESS: generic read/write without
-            // FILE_CREATE_PIPE_INSTANCE. SYSTEM gets full control, and O:SY
-            // pins the owner so clients denied access to the service process
-            // can still identify it through the pipe owner.
-            let sddl: Vec<u16> = SERVICE_CONTROL_SDDL
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+        if matches!(audience, PipeAudience::SystemOnly) && !running_as_system {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "privileged helper pipe requires a LocalSystem process",
+            ));
+        }
+        if matches!(
+            audience,
+            PipeAudience::Interactive | PipeAudience::SystemOnly
+        ) && running_as_system
+        {
+            // Build the service-control/privileged-helper DACL from SDDL. The
+            // ACL API rejected the interactive well-known group on some
+            // Windows builds with ERROR_INVALID_PARAMETER, even with the group
+            // trustee type. 0x12019B is CLIENT_ACCESS: generic read/write
+            // without FILE_CREATE_PIPE_INSTANCE. SYSTEM gets full control, and
+            // O:SY pins the owner so clients denied access to the service
+            // process can still identify it through the pipe owner.
+            let sddl = if matches!(audience, PipeAudience::SystemOnly) {
+                PRIVILEGED_HELPER_SDDL
+            } else {
+                SERVICE_CONTROL_SDDL
+            };
+            let sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
             let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
             // SAFETY: the SDDL is NUL-terminated and the out pointer is valid.
             let ok = unsafe {
@@ -600,8 +660,7 @@ fn process_token() -> io::Result<OwnedHandle> {
 }
 
 /// Whether this process's token user is LocalSystem.
-#[cfg(test)]
-fn process_is_local_system() -> bool {
+pub fn process_is_local_system() -> bool {
     let token = match process_token() {
         Ok(token) => token,
         Err(_) => return false,
@@ -915,6 +974,8 @@ fn helper_command_line(
     require_exe: Option<&Path>,
     require_pid: Option<u32>,
     require_signature: bool,
+    privileged: bool,
+    allow_secure_desktop: bool,
 ) -> Vec<u16> {
     let mut arguments: Vec<OsString> = vec![
         helper.as_os_str().to_owned(),
@@ -935,6 +996,12 @@ fn helper_command_line(
     }
     if require_signature {
         arguments.push(OsString::from("--require-signature"));
+    }
+    if privileged {
+        arguments.push(OsString::from("--privileged"));
+        if allow_secure_desktop {
+            arguments.push(OsString::from("--allow-secure-desktop"));
+        }
     }
     let mut command: Vec<u16> = Vec::new();
     for (index, argument) in arguments.iter().enumerate() {
@@ -1037,6 +1104,8 @@ pub fn spawn_session_helper(
         require_exe,
         require_pid,
         require_signature,
+        false,
+        false,
     );
     let application = wide(helper.as_os_str());
     let desktop = wide(OsStr::new(r"winsta0\default"));
@@ -1072,6 +1141,126 @@ pub fn spawn_session_helper(
     attach_helper_to_job(job, process_info, "session")
 }
 
+/// Start the privileged per-session helper from the LocalSystem service. The
+/// service token is duplicated as a primary token, assigned to `session`, and
+/// used with `CreateProcessAsUserW`; the helper listens on a SYSTEM-only pipe.
+/// The process starts suspended, joins the kill-on-close job, then resumes.
+pub fn spawn_privileged_session_helper(
+    job: &HelperJob,
+    helper: &Path,
+    pipe: &Path,
+    session: u32,
+    require_exe: Option<&Path>,
+    require_pid: Option<u32>,
+    require_signature: bool,
+    allow_secure_desktop: bool,
+) -> io::Result<SessionHelper> {
+    if session == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "privileged helper must run in an interactive session",
+        ));
+    }
+    if !process_is_local_system() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "privileged helper launch requires a LocalSystem service",
+        ));
+    }
+    let mut own_token = null_mut();
+    // SAFETY: the current process pseudo-handle is valid and `own_token` is a
+    // writable HANDLE slot.
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut own_token,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let own_token = OwnedHandle::new(own_token)?;
+    let mut primary = null_mut();
+    // SAFETY: `own_token` is a live process token; the duplicate is returned in
+    // `primary` and owned below.
+    if unsafe {
+        DuplicateTokenEx(
+            own_token.raw(),
+            TOKEN_ALL_ACCESS,
+            null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let primary = OwnedHandle::new(primary)?;
+    let session_value = session;
+    // SAFETY: TokenSessionId reads one DWORD from `session_value`.
+    if unsafe {
+        SetTokenInformation(
+            primary.raw(),
+            TokenSessionId,
+            (&session_value as *const u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut environment = null_mut();
+    // SAFETY: `primary` is a primary token; the returned block is released by
+    // EnvironmentBlock.
+    if unsafe { CreateEnvironmentBlock(&mut environment, primary.raw(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let environment = EnvironmentBlock(environment);
+    let mut command = helper_command_line(
+        helper,
+        pipe,
+        Some(session),
+        require_exe,
+        require_pid,
+        require_signature,
+        true,
+        allow_secure_desktop,
+    );
+    let application = wide(helper.as_os_str());
+    let desktop = wide(OsStr::new(r"winsta0\default"));
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: desktop.as_ptr() as *mut u16,
+        ..STARTUPINFOW::default()
+    };
+    let mut process_info = PROCESS_INFORMATION::default();
+    // SAFETY: all buffers are NUL-terminated and live for the call; the
+    // returned process/thread handles are owned or closed below.
+    let created = unsafe {
+        CreateProcessAsUserW(
+            primary.raw(),
+            application.as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
+            environment.0 as *const c_void,
+            null(),
+            &startup,
+            &mut process_info,
+        )
+    };
+    let create_error = io::Error::last_os_error();
+    drop(environment);
+    if created == 0 {
+        return Err(create_error);
+    }
+    attach_helper_to_job(job, process_info, "privileged session")
+}
+
 /// Start a sibling helper for a portable node running in the current
 /// interactive user session. The caller owns `job`; dropping it terminates the
 /// helper if the node exits or fails.
@@ -1101,6 +1290,8 @@ pub fn spawn_portable_helper(
         require_exe,
         require_pid,
         require_signature,
+        false,
+        false,
     );
     let application = wide(helper.as_os_str());
     let desktop = wide(OsStr::new(r"winsta0\default"));

@@ -28,6 +28,8 @@ DAILY CONTROL
   limina network pause|resume   Pause or resume the active network
   limina remote-unlock on|off [--keep-after-unlock] [--grace-ms MS]
                                 Accept input while locked (grace 0..=300000ms)
+  limina admin-windows on|off [--json]
+                                Enable the Windows service privileged helper
 
 LOCAL SETTINGS
   limina name show|set          Show or change this device's name
@@ -204,6 +206,15 @@ pub(crate) enum CommandLine {
         /// Remote-unlock grace in milliseconds (0..=300000, valid with `on`).
         #[arg(long, value_name = "MS")]
         grace_ms: Option<u64>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable the installed Windows service's privileged helper for lock/UAC.
+    AdminWindows {
+        /// Accept (`on`) or refuse (`off`) privileged helper mode.
+        #[arg(value_enum)]
+        action: ToggleAction,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -710,6 +721,7 @@ impl CommandLine {
             | Self::Away { json }
             | Self::ResumeNetwork { json }
             | Self::RemoteUnlock { json, .. }
+            | Self::AdminWindows { json, .. }
             | Self::Lock { json }
             | Self::Unlock { json }
             | Self::Diag { json }
@@ -866,6 +878,20 @@ mod tests {
         assert!(matches!(
             parse_cli(&["limina", "resume"]),
             CommandLine::Resume
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "admin-windows", "on", "--json"]),
+            CommandLine::AdminWindows {
+                action: ToggleAction::On,
+                json: true
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "admin-windows", "off"]),
+            CommandLine::AdminWindows {
+                action: ToggleAction::Off,
+                json: false
+            }
         ));
         assert!(matches!(
             parse_cli(&["limina", "remote-unlock", "on"]),

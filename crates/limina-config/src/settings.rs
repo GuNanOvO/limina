@@ -87,6 +87,10 @@ pub struct LocalSettings {
     /// instead of using the bounded grace window. Off by default.
     #[serde(default)]
     pub remote_unlock_keep_after_unlock: bool,
+    /// Allow the installed LocalSystem service to launch its privileged helper
+    /// for Windows lock/UAC desktops. Local-only and off by default.
+    #[serde(default)]
+    pub allow_admin_windows: bool,
     #[serde(default)]
     pub emergency_shortcut: String,
     #[serde(default)]
@@ -208,6 +212,7 @@ impl Default for LocalSettings {
             remote_unlock: false,
             remote_unlock_grace_ms: default_remote_unlock_grace_ms(),
             remote_unlock_keep_after_unlock: false,
+            allow_admin_windows: false,
             emergency_shortcut: String::new(),
             emergency_single_key: false,
             emergency_hold_ms: default_emergency_hold_ms(),
