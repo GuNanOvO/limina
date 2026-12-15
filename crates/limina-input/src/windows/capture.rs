@@ -20,6 +20,34 @@ pub struct Capture {
     paused: bool,
 }
 
+fn signal_stop(shared: &Shared) {
+    shared.paused.store(true, Ordering::Release);
+    shared.stop.store(true, Ordering::SeqCst);
+    let hwnd = shared.hwnd.load(Ordering::SeqCst) as HWND;
+    let thread_id = shared.thread_id.load(Ordering::SeqCst);
+    let mut posted = 0;
+    if thread_id != 0 {
+        // SAFETY: posting WM_QUIT to a live thread is safe.
+        posted = unsafe { PostThreadMessageW(thread_id, WM_QUIT, 0, 0) };
+    }
+    if posted == 0 && !hwnd.is_null() {
+        // SAFETY: the captured window handle is valid until the hook thread
+        // tears it down; WM_CLOSE posts a quit message.
+        unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+    }
+}
+
+fn abort_start(shared: &Shared, thread: std::thread::JoinHandle<()>) -> io::Error {
+    signal_stop(shared);
+    // Reclaim the thread handle even when the hook installation is racing a
+    // timeout. The thread checks `stop` after installation and posts quit.
+    let _ = thread.join();
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "Windows input hook thread did not start",
+    )
+}
+
 impl Capture {
     pub fn start() -> io::Result<Self> {
         let (sender, events) = tokio::sync::mpsc::channel(EVENT_CHANNEL_CAPACITY);
@@ -36,26 +64,13 @@ impl Capture {
                 local_events: Some(local_events),
                 shared,
                 thread: Some(thread),
-                paused: false,
+                paused: true,
             }),
             Ok(Err(error)) => {
                 let _ = thread.join();
                 Err(error)
             }
-            Err(_) => {
-                shared.stop.store(true, Ordering::Release);
-                let thread_id = shared.thread_id.load(Ordering::Acquire);
-                if thread_id != 0 {
-                    // SAFETY: posting WM_QUIT to a live thread is safe.
-                    unsafe {
-                        PostThreadMessageW(thread_id, WM_QUIT, 0, 0);
-                    }
-                }
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Windows input hook thread did not start",
-                ))
-            }
+            Err(_) => Err(abort_start(&shared, thread)),
         }
     }
 
@@ -102,21 +117,8 @@ impl Capture {
         let Some(thread) = self.thread.take() else {
             return;
         };
-        self.shared.paused.store(true, Ordering::Release);
-        self.shared.stop.store(true, Ordering::Release);
-        let thread_id = self.shared.thread_id.load(Ordering::Acquire);
-        if thread_id != 0 {
-            // SAFETY: posting WM_QUIT to the hook thread is safe.
-            let posted = unsafe { PostThreadMessageW(thread_id, WM_QUIT, 0, 0) };
-            if posted == 0 {
-                let hwnd = self.shared.hwnd.load(Ordering::Acquire) as HWND;
-                if !hwnd.is_null() {
-                    // SAFETY: the captured window handle is valid until the
-                    // hook thread tears it down.
-                    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
-                }
-            }
-        }
+        signal_stop(&self.shared);
+        self.paused = true;
         let _ = thread.join();
         self.events.take();
     }
@@ -160,5 +162,57 @@ impl InputCapture for Capture {
 
     async fn stop_and_drain(&mut self) {
         Capture::stop_and_drain(self).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn capture_starts_paused_until_resumed() {
+        let shared = Shared::new();
+        assert!(shared.paused.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn start_timeout_reclaims_and_joins_thread_handle() {
+        let shared = Arc::new(Shared::new());
+        let observed = Arc::clone(&shared);
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_thread = Arc::clone(&finished);
+        let thread = std::thread::spawn(move || {
+            while !observed.stop.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            finished_thread.store(true, Ordering::Release);
+        });
+        let error = abort_start(&shared, thread);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(finished.load(Ordering::Acquire));
+        assert!(shared.stop.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn stop_joins_thread_and_clears_handle() {
+        let shared = Arc::new(Shared::new());
+        let observed = Arc::clone(&shared);
+        let thread = std::thread::spawn(move || {
+            while !observed.stop.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+        });
+        let mut capture = Capture {
+            events: None,
+            local_events: None,
+            shared,
+            thread: Some(thread),
+            paused: false,
+        };
+        capture.stop();
+        assert!(capture.thread.is_none());
+        assert!(capture.paused);
+        capture.stop();
     }
 }

@@ -174,6 +174,36 @@ pub fn needs_mouse_keys(mouse_present: bool) -> bool {
     !mouse_present
 }
 
+/// Win32 `MOUSEKEYS` (winuser.h) is exactly seven `DWORD`s = 28 bytes. The
+/// field order matches the SDK; do not add or reorder fields.
+#[cfg(any(target_os = "windows", test))]
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct MouseKeys {
+    cb_size: u32,
+    dw_flags: u32,
+    i_max_speed: u32,
+    i_time_to_max_speed: u32,
+    i_ctrl_speed: u32,
+    dw_reserved1: u32,
+    dw_reserved2: u32,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl Default for MouseKeys {
+    fn default() -> Self {
+        Self {
+            cb_size: std::mem::size_of::<Self>() as u32,
+            dw_flags: 0,
+            i_max_speed: 10,
+            i_time_to_max_speed: 100,
+            i_ctrl_speed: 1,
+            dw_reserved1: 0,
+            dw_reserved2: 0,
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win32 {
     use std::ffi::OsString;
@@ -185,34 +215,12 @@ mod win32 {
     };
     use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        ClipCursor, GetCursorPos, GetSystemMetrics, SM_MOUSEPRESENT, SPI_GETMOUSEKEYS,
-        SPI_SETMOUSEKEYS, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        ClipCursor, GetCursorPos, GetSystemMetrics, MKF_MOUSEKEYSON, SM_MOUSEPRESENT,
+        SPI_GETMOUSEKEYS, SPI_SETMOUSEKEYS, SPIF_SENDCHANGE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
         SystemParametersInfoW,
     };
 
-    use super::{DisplayMonitor, dpi_to_scale_milli, sort_monitors};
-
-    #[repr(C)]
-    #[derive(Debug, Clone, Copy)]
-    struct MouseKeys {
-        cb_size: u32,
-        dw_flags: u32,
-        i_max_speed: u32,
-        i_time_to_max: u32,
-        i_time_to_min: u32,
-    }
-
-    impl Default for MouseKeys {
-        fn default() -> Self {
-            Self {
-                cb_size: std::mem::size_of::<Self>() as u32,
-                dw_flags: 0,
-                i_max_speed: 10,
-                i_time_to_max: 100,
-                i_time_to_min: 400,
-            }
-        }
-    }
+    use super::{DisplayMonitor, MouseKeys, dpi_to_scale_milli, sort_monitors};
 
     /// Enumerate active monitors with effective DPI.
     pub fn monitors() -> Vec<DisplayMonitor> {
@@ -317,16 +325,19 @@ mod win32 {
                 0,
             )
         };
-        ok != 0 && keys.dw_flags & 0x1 != 0
+        ok != 0 && keys.dw_flags & MKF_MOUSEKEYSON != 0
     }
 
-    /// Enable or disable the native Mouse Keys accessibility feature.
+    /// Enable or disable the native Mouse Keys accessibility feature for the
+    /// current session only. `SPIF_UPDATEINIFILE` is intentionally omitted:
+    /// the helper restores the user's setting when inbound operation ends.
     pub fn set_mouse_keys(enabled: bool) -> bool {
         let mut keys = MouseKeys::default();
         // SPI_SETMOUSEKEYS replaces the whole structure. Read the user's current
-        // timing/speed values first and change only the enable bit.
+        // timing/speed values first and change only the enable bit. If the
+        // read fails, do not overwrite the user's settings with defaults.
         // SAFETY: keys is a valid MOUSEKEYS output buffer.
-        let _ = unsafe {
+        let read = unsafe {
             SystemParametersInfoW(
                 SPI_GETMOUSEKEYS,
                 keys.cb_size,
@@ -334,27 +345,23 @@ mod win32 {
                 0,
             )
         };
-        keys.dw_flags = (keys.dw_flags & !0x1) | u32::from(enabled);
-        // SAFETY: keys is a valid MOUSEKEYS buffer; flags are standard SPIF values.
+        if read == 0 {
+            return false;
+        }
+        keys.dw_flags = if enabled {
+            keys.dw_flags | MKF_MOUSEKEYSON
+        } else {
+            keys.dw_flags & !MKF_MOUSEKEYSON
+        };
+        // SAFETY: keys is a valid 28-byte MOUSEKEYS buffer; flags are standard
+        // SPIF values. Omitting SPIF_UPDATEINIFILE avoids registry persistence.
         unsafe {
             SystemParametersInfoW(
                 SPI_SETMOUSEKEYS,
                 keys.cb_size,
                 &mut keys as *mut MouseKeys as *mut _,
-                (SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) as SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+                SPIF_SENDCHANGE as SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
             ) != 0
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::MouseKeys;
-
-        #[test]
-        fn mouse_keys_layout_is_nonzero_and_flag_backed() {
-            let keys = MouseKeys::default();
-            assert!(keys.cb_size >= 20);
-            assert_eq!(keys.dw_flags, 0);
         }
     }
 }
@@ -429,5 +436,18 @@ mod tests {
     fn mouse_keys_are_needed_only_without_a_pointer_device() {
         assert!(!needs_mouse_keys(true));
         assert!(needs_mouse_keys(false));
+    }
+
+    #[test]
+    fn mouse_keys_layout_matches_windows_sdk() {
+        assert_eq!(std::mem::size_of::<MouseKeys>(), 28);
+        let keys = MouseKeys::default();
+        assert_eq!(keys.cb_size, 28);
+        assert_eq!(keys.dw_flags, 0);
+        assert_eq!(keys.i_max_speed, 10);
+        assert_eq!(keys.i_time_to_max_speed, 100);
+        assert_eq!(keys.i_ctrl_speed, 1);
+        assert_eq!(keys.dw_reserved1, 0);
+        assert_eq!(keys.dw_reserved2, 0);
     }
 }

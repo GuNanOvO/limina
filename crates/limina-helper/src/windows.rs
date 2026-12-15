@@ -4,8 +4,11 @@
 //! `SendInput`. It never runs in Session 0 and never accepts a client from a
 //! different session.
 
+use std::collections::VecDeque;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -18,6 +21,7 @@ use limina_input::windows::{Capture, Injector, WindowsMonitorEvent};
 use limina_ipc::{ControlConnection, ControlReadHalf, ControlWriteHalf, bind_current_user};
 use limina_proto::{InputBatch, InputEvent};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use crate::serve::{self, ClientSlot, LineReader, RequestReader, Session, Step};
 
@@ -25,6 +29,12 @@ use crate::serve::{self, ClientSlot, LineReader, RequestReader, Session, Step};
 /// otherwise emits thousands of high-priority local frames per second and can
 /// crowd edge/state updates out of the bounded control channel.
 const LOCAL_POINTER_ACTIVITY_INTERVAL: Duration = Duration::from_millis(40);
+/// Maximum number of capture events carried by one `WireMessage::Events`.
+const INPUT_BATCH_LIMIT: usize = 64;
+/// A stalled control pipe must never hold injection or process teardown
+/// indefinitely.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const OUTPUT_QUEUE_CAPACITY: usize = 512;
 
 fn local_pointer_activity_due(last: Option<Instant>, now: Instant) -> bool {
     match last {
@@ -32,6 +42,153 @@ fn local_pointer_activity_due(last: Option<Instant>, now: Instant) -> bool {
         Some(last) => now
             .checked_duration_since(last)
             .is_none_or(|elapsed| elapsed >= LOCAL_POINTER_ACTIVITY_INTERVAL),
+    }
+}
+
+fn fill_input_batch(receiver: &mut mpsc::Receiver<InputEvent>, pending: &mut VecDeque<InputEvent>) {
+    while pending.len() < INPUT_BATCH_LIMIT {
+        match receiver.try_recv() {
+            Ok(event) => pending.push_back(event),
+            Err(_) => break,
+        }
+    }
+}
+
+trait MessageWriter: Send + 'static {
+    fn write_message(
+        &mut self,
+        message: &WireMessage,
+    ) -> impl Future<Output = std::io::Result<()>> + Send;
+}
+
+#[allow(clippy::manual_async_fn)]
+impl MessageWriter for ControlWriteHalf {
+    fn write_message(
+        &mut self,
+        message: &WireMessage,
+    ) -> impl Future<Output = std::io::Result<()>> + Send {
+        async move { self.write_json_line(message).await }
+    }
+}
+
+/// Independent pipe writer with a bounded outbox and a bounded per-frame
+/// write time. Callers only enqueue frames, so injection and edge/state work
+/// never waits on the named-pipe write syscall.
+struct Outbox {
+    sender: Option<mpsc::Sender<WireMessage>>,
+    failed: Arc<AtomicBool>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Outbox {
+    fn spawn(writer: ControlWriteHalf) -> Self {
+        Self::spawn_with_timeout(writer, WRITE_TIMEOUT)
+    }
+
+    fn spawn_with_timeout<W: MessageWriter>(mut writer: W, timeout: Duration) -> Self {
+        let (sender, mut receiver) = mpsc::channel::<WireMessage>(OUTPUT_QUEUE_CAPACITY);
+        let failed = Arc::new(AtomicBool::new(false));
+        let task_failed = Arc::clone(&failed);
+        let task = tokio::spawn(async move {
+            while let Some(message) = receiver.recv().await {
+                match tokio::time::timeout(timeout, writer.write_message(&message)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(%err, "helper output write failed");
+                        task_failed.store(true, Ordering::Release);
+                        break;
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            timeout_ms = timeout.as_millis(),
+                            "helper output write timed out"
+                        );
+                        task_failed.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            sender: Some(sender),
+            failed,
+            task: Some(task),
+        }
+    }
+
+    async fn send(&mut self, message: WireMessage) -> std::io::Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "helper output writer failed",
+            ));
+        }
+        let Some(sender) = self.sender.as_ref() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "helper output closed",
+            ));
+        };
+        match tokio::time::timeout(WRITE_TIMEOUT, sender.send(message)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "helper output writer stopped",
+            )),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "helper output send timed out",
+            )),
+        }
+    }
+
+    fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    async fn close(&mut self) {
+        self.sender.take();
+        if let Some(mut task) = self.task.take() {
+            if tokio::time::timeout(WRITE_TIMEOUT, &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
+}
+
+impl Drop for Outbox {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+#[derive(Default)]
+struct MouseKeysActivation {
+    temporary: bool,
+}
+
+impl MouseKeysActivation {
+    /// Return the session-only MouseKeys enable needed for inbound input.
+    /// Once enabled, keep it until an explicit restore: enabling MouseKeys
+    /// itself makes Windows report a simulated mouse, so re-checking presence
+    /// would otherwise flap the setting on every batch. `None` leaves a
+    /// user's existing preference untouched.
+    fn desired(&self, mouse_present: bool, already_enabled: bool) -> Option<bool> {
+        if self.temporary {
+            return None;
+        }
+        (display::needs_mouse_keys(mouse_present) && !already_enabled).then_some(true)
+    }
+
+    fn set_temporary(&mut self, temporary: bool) {
+        self.temporary = temporary;
     }
 }
 
@@ -200,7 +357,7 @@ struct WindowsState {
     local_events: mpsc::Receiver<WindowsMonitorEvent>,
     events: mpsc::Receiver<InputEvent>,
     injector: Option<Injector>,
-    write: ControlWriteHalf,
+    write: Outbox,
     stopping: bool,
     monitors: Vec<DisplayMonitor>,
     last_edge: Option<(u16, &'static str)>,
@@ -210,12 +367,35 @@ struct WindowsState {
     display_tick: tokio::time::Interval,
     security_tick: tokio::time::Interval,
     edge_tick: tokio::time::Interval,
+    mouse_keys: MouseKeysActivation,
+    pending_input: VecDeque<InputEvent>,
 }
 
 impl WindowsState {
     fn release_injected(&mut self) {
         if let Some(injector) = self.injector.as_mut() {
             let _ = injector.release_all();
+        }
+    }
+
+    fn sync_mouse_keys_for_inbound(&mut self) {
+        if self.mouse_keys.temporary {
+            return;
+        }
+        let mouse_present = display::mouse_present();
+        let already_enabled = !mouse_present && display::mouse_keys_enabled();
+        if let Some(enabled) = self.mouse_keys.desired(mouse_present, already_enabled) {
+            if display::set_mouse_keys(enabled) {
+                self.mouse_keys.set_temporary(enabled);
+            } else {
+                tracing::warn!(enabled, "Windows MouseKeys update failed");
+            }
+        }
+    }
+
+    fn restore_mouse_keys(&mut self) {
+        if self.mouse_keys.temporary && display::set_mouse_keys(false) {
+            self.mouse_keys.set_temporary(false);
         }
     }
 
@@ -237,7 +417,7 @@ impl WindowsState {
         match reason {
             Some(reason) => {
                 self.write
-                    .write_json_line(&WireMessage::CaptureBlocked {
+                    .send(WireMessage::CaptureBlocked {
                         reason,
                         generation: self.block_generation,
                     })
@@ -245,7 +425,7 @@ impl WindowsState {
             }
             None => {
                 self.write
-                    .write_json_line(&WireMessage::CaptureReady {
+                    .send(WireMessage::CaptureReady {
                         generation: self.block_generation,
                     })
                     .await?;
@@ -254,16 +434,28 @@ impl WindowsState {
         Ok(())
     }
 
-    async fn forward_input(&mut self, event: InputEvent) -> std::io::Result<()> {
-        self.write
-            .write_json_line(&WireMessage::Events {
-                events: vec![event],
-            })
-            .await?;
-        if event.kind == 0 {
+    async fn flush_pending_input(&mut self) -> std::io::Result<()> {
+        let batch_len = self.pending_input.len().min(INPUT_BATCH_LIMIT);
+        if batch_len == 0 {
+            return Ok(());
+        }
+        let events: Vec<InputEvent> = self.pending_input.iter().copied().take(batch_len).collect();
+        let saw_sync = events.iter().any(|event| event.kind == 0);
+        // Keep the events in `pending_input` until the send succeeds: if
+        // `next_event` is cancelled by `tokio::select!` while this write is
+        // pending, the next call retries the same batch instead of losing keys.
+        self.write.send(WireMessage::Events { events }).await?;
+        self.pending_input.drain(..batch_len);
+        if saw_sync {
             self.report_cursor_edge().await?;
         }
         Ok(())
+    }
+
+    async fn forward_input(&mut self, event: InputEvent) -> std::io::Result<()> {
+        self.pending_input.push_back(event);
+        fill_input_batch(&mut self.events, &mut self.pending_input);
+        self.flush_pending_input().await
     }
 
     async fn report_cursor_edge(&mut self) -> std::io::Result<()> {
@@ -278,7 +470,7 @@ impl WindowsState {
         let left_edge = self.last_edge.is_some() && key.is_none();
         self.last_edge = key;
         if left_edge {
-            self.write.write_json_line(&WireMessage::EdgeCancel).await?;
+            self.write.send(WireMessage::EdgeCancel).await?;
             return Ok(());
         }
         let Some(edge) = edge else {
@@ -298,7 +490,7 @@ impl WindowsState {
             0
         };
         self.write
-            .write_json_line(&WireMessage::Edge {
+            .send(WireMessage::Edge {
                 output: edge.output,
                 side: edge.side.to_owned(),
                 x: edge.x,
@@ -359,13 +551,15 @@ impl HelperBackend for WindowsState {
     }
 
     async fn release_all(&mut self) -> Reply {
-        match self.injector.as_mut() {
+        let reply = match self.injector.as_mut() {
             Some(injector) => match injector.release_all() {
                 Ok(()) => Reply::ok("released"),
                 Err(err) => Reply::error(err.to_string()),
             },
             None => Reply::ok("released"),
-        }
+        };
+        self.restore_mouse_keys();
+        reply
     }
 
     async fn monitor_local(&mut self) -> Reply {
@@ -379,6 +573,7 @@ impl HelperBackend for WindowsState {
     async fn apply(&mut self, batch: &InputBatch) -> Reply {
         if self.blocked {
             self.release_injected();
+            self.restore_mouse_keys();
             return Reply::error("capture blocked by the Windows integrity boundary");
         }
         if self.injector.is_none() {
@@ -387,6 +582,7 @@ impl HelperBackend for WindowsState {
                 Err(err) => return Reply::error(err.to_string()),
             }
         }
+        self.sync_mouse_keys_for_inbound();
         match self
             .injector
             .as_mut()
@@ -401,6 +597,7 @@ impl HelperBackend for WindowsState {
     async fn apply_fast(&mut self, batch: &InputBatch) -> Option<Reply> {
         if self.blocked {
             self.release_injected();
+            self.restore_mouse_keys();
             return None;
         }
         if self.injector.is_none() {
@@ -408,6 +605,7 @@ impl HelperBackend for WindowsState {
                 self.injector = Some(value);
             }
         }
+        self.sync_mouse_keys_for_inbound();
         if let Some(injector) = self.injector.as_mut() {
             if let Err(err) = injector.apply(&batch.events) {
                 tracing::warn!(%err, "fast input apply failed");
@@ -418,14 +616,31 @@ impl HelperBackend for WindowsState {
 
     async fn shutdown(&mut self) -> Reply {
         let reply = Reply::ok("shutdown");
-        let _ = self.write.write_json_line(&reply.clone().into_wire()).await;
+        let _ = self.write.send(reply.clone().into_wire()).await;
         self.stopping = true;
         reply
     }
 }
 
+impl Drop for WindowsState {
+    fn drop(&mut self) {
+        self.restore_mouse_keys();
+    }
+}
+
 impl Session for WindowsState {
     async fn next_event(&mut self) -> std::io::Result<Step> {
+        if self.write.failed() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "helper output writer failed",
+            ));
+        }
+        if !self.pending_input.is_empty() {
+            fill_input_batch(&mut self.events, &mut self.pending_input);
+            self.flush_pending_input().await?;
+            return Ok(Step::Continue);
+        }
         tokio::select! {
             _ = self.display_tick.tick() => {
                 if self
@@ -447,21 +662,26 @@ impl Session for WindowsState {
                 self.report_cursor_edge().await?;
             }
             event = self.events.recv() => {
-                if let Some(event) = event {
-                    self.forward_input(event).await?;
+                match event {
+                    Some(event) => self.forward_input(event).await?,
+                    None => return Ok(Step::Stop),
                 }
             }
             local = self.local_events.recv() => {
                 match local {
                     Some(WindowsMonitorEvent::Key(event)) => {
-                        self.write.write_json_line(&WireMessage::LocalActivity { key: true }).await?;
-                        self.write.write_json_line(&WireMessage::LocalKey { event }).await?;
+                        self.write
+                            .send(WireMessage::LocalActivity { key: true })
+                            .await?;
+                        self.write.send(WireMessage::LocalKey { event }).await?;
                     }
                     Some(WindowsMonitorEvent::Pointer) => {
                         let now = Instant::now();
                         if local_pointer_activity_due(self.last_local_pointer_activity, now) {
                             self.last_local_pointer_activity = Some(now);
-                            self.write.write_json_line(&WireMessage::LocalActivity { key: false }).await?;
+                            self.write
+                                .send(WireMessage::LocalActivity { key: false })
+                                .await?;
                         }
                         // Edge detection still runs on every physical sample so
                         // a handoff is never delayed by the activity throttle.
@@ -475,12 +695,12 @@ impl Session for WindowsState {
     }
 
     async fn write_reply(&mut self, reply: Reply) -> std::io::Result<()> {
-        self.write.write_json_line(&reply.into_wire()).await
+        self.write.send(reply.into_wire()).await
     }
 
     async fn write_invalid_request(&mut self, err: &serde_json::Error) -> std::io::Result<()> {
         self.write
-            .write_json_line(&WireMessage::Reply {
+            .send(WireMessage::Reply {
                 ok: false,
                 message: format!("invalid request: {err}"),
             })
@@ -503,6 +723,8 @@ impl Session for WindowsState {
         if let Some(injector) = self.injector.as_mut() {
             let _ = injector.release_all();
         }
+        self.restore_mouse_keys();
+        self.write.close().await;
     }
 }
 
@@ -526,12 +748,9 @@ fn current_monitors() -> Vec<DisplayMonitor> {
     monitors
 }
 
-async fn send_outputs(
-    write: &mut ControlWriteHalf,
-    monitors: &[DisplayMonitor],
-) -> std::io::Result<()> {
+async fn send_outputs(write: &mut Outbox, monitors: &[DisplayMonitor]) -> std::io::Result<()> {
     write
-        .write_json_line(&WireMessage::Outputs {
+        .send(WireMessage::Outputs {
             outputs: display::output_announces(monitors),
         })
         .await
@@ -540,7 +759,11 @@ async fn send_outputs(
 async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
     let (read, write) = connection.into_split();
     let mut read = LineReader::spawn(read);
-    let mut capture = Capture::start()?;
+    let mut capture = tokio::task::spawn_blocking(Capture::start)
+        .await
+        .map_err(|error| {
+            std::io::Error::other(format!("Windows input hook task failed: {error}"))
+        })??;
     capture.pause().await?;
     let local_events = capture
         .take_local_activity()
@@ -572,7 +795,7 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
         local_events,
         events,
         injector: None,
-        write,
+        write: Outbox::spawn(write),
         stopping: false,
         monitors: current_monitors(),
         last_edge: None,
@@ -582,6 +805,8 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
         display_tick,
         security_tick,
         edge_tick,
+        mouse_keys: MouseKeysActivation::default(),
+        pending_input: VecDeque::new(),
     };
     send_outputs(&mut state.write, &state.monitors).await?;
     state.update_security(true).await?;
@@ -597,10 +822,162 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        LOCAL_POINTER_ACTIVITY_INTERVAL, local_pointer_activity_due, pipe_matches_session,
+        INPUT_BATCH_LIMIT, LOCAL_POINTER_ACTIVITY_INTERVAL, MessageWriter, MouseKeysActivation,
+        Outbox, fill_input_batch, local_pointer_activity_due, pipe_matches_session,
     };
+    use limina_helper::WireMessage;
+    use limina_proto::InputEvent;
     use std::path::Path;
     use std::time::{Duration, Instant};
+    use tokio::sync::mpsc;
+
+    fn event(value: i32) -> InputEvent {
+        InputEvent {
+            kind: 2,
+            code: 0,
+            value,
+        }
+    }
+
+    struct FailingWriter;
+
+    #[allow(clippy::manual_async_fn)]
+    impl MessageWriter for FailingWriter {
+        fn write_message(
+            &mut self,
+            _message: &WireMessage,
+        ) -> impl Future<Output = std::io::Result<()>> + Send {
+            async {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "write failed",
+                ))
+            }
+        }
+    }
+
+    struct HangingWriter;
+
+    #[allow(clippy::manual_async_fn)]
+    impl MessageWriter for HangingWriter {
+        fn write_message(
+            &mut self,
+            _message: &WireMessage,
+        ) -> impl Future<Output = std::io::Result<()>> + Send {
+            async {
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn wait_until_failed(outbox: &Outbox) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !outbox.failed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("writer failure observed");
+    }
+
+    #[test]
+    fn input_batches_are_capped_at_64_events() {
+        let (sender, mut receiver) = mpsc::channel(128);
+        for value in 0..100 {
+            sender.try_send(event(value)).expect("queued");
+        }
+        let mut pending = std::collections::VecDeque::new();
+        pending.push_back(receiver.try_recv().expect("first event"));
+        fill_input_batch(&mut receiver, &mut pending);
+        assert_eq!(pending.len(), INPUT_BATCH_LIMIT);
+        assert_eq!(pending[0].value, 0);
+        assert_eq!(pending[INPUT_BATCH_LIMIT - 1].value, 63);
+        pending.clear();
+        pending.push_back(receiver.try_recv().expect("next event"));
+        fill_input_batch(&mut receiver, &mut pending);
+        assert_eq!(pending.len(), 36);
+        assert_eq!(pending[0].value, 64);
+        assert_eq!(pending[35].value, 99);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn outbox_reports_write_failure() {
+        let mut outbox = Outbox::spawn_with_timeout(FailingWriter, Duration::from_secs(1));
+        outbox
+            .send(WireMessage::LocalActivity { key: true })
+            .await
+            .expect("queued");
+        wait_until_failed(&outbox).await;
+        let error = outbox
+            .send(WireMessage::LocalActivity { key: true })
+            .await
+            .expect_err("failed writer rejects further frames");
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn outbox_bounds_a_stalled_write() {
+        let mut outbox = Outbox::spawn_with_timeout(HangingWriter, Duration::from_millis(20));
+        outbox
+            .send(WireMessage::LocalActivity { key: true })
+            .await
+            .expect("queued");
+        wait_until_failed(&outbox).await;
+        let error = outbox
+            .send(WireMessage::LocalActivity { key: true })
+            .await
+            .expect_err("timed-out writer rejects further frames");
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    struct CountingWriter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    #[allow(clippy::manual_async_fn)]
+    impl MessageWriter for CountingWriter {
+        fn write_message(
+            &mut self,
+            _message: &WireMessage,
+        ) -> impl Future<Output = std::io::Result<()>> + Send {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            async { Ok(()) }
+        }
+    }
+
+    #[tokio::test]
+    async fn outbox_close_drains_queued_frames() {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut outbox = Outbox::spawn_with_timeout(
+            CountingWriter(std::sync::Arc::clone(&count)),
+            Duration::from_secs(1),
+        );
+        outbox
+            .send(WireMessage::LocalActivity { key: true })
+            .await
+            .expect("first queued");
+        outbox
+            .send(WireMessage::LocalActivity { key: false })
+            .await
+            .expect("second queued");
+        outbox.close().await;
+        assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn mouse_keys_activation_is_temporary_and_restorable() {
+        let mut activation = MouseKeysActivation::default();
+        assert_eq!(activation.desired(true, false), None);
+        assert_eq!(activation.desired(false, true), None);
+        assert_eq!(activation.desired(false, false), Some(true));
+        activation.set_temporary(true);
+        assert_eq!(activation.desired(false, false), None);
+        // Enabling MouseKeys makes Windows report a simulated mouse. That
+        // feedback must not toggle the temporary setting back off mid-lease.
+        assert_eq!(activation.desired(true, false), None);
+        activation.set_temporary(false);
+        assert_eq!(activation.desired(false, true), None);
+    }
 
     #[test]
     fn helper_pipe_must_end_with_its_session() {

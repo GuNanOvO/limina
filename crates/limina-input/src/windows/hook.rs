@@ -1,19 +1,20 @@
 //! Windows input backend: low-level keyboard/mouse hooks, Raw Input, and
 //! `SendInput` injection.
 //! Capture consumes local input while active and enqueues canonical wire
-//! events; pausing releases the hooks' suppression. The hook callbacks are deliberately
-//! allocation-free and lock-free: mapping is pure table lookup and the only
-//! shared operation is a bounded `ArrayQueue` push. A dedicated message-loop
-//! thread owns the hooks, the raw-input window, and the queue drain into the
-//! async channel.
+//! events; pausing releases the hooks' suppression. The hook callbacks keep
+//! their critical section short: mapping is pure table lookup and the only
+//! shared operation is a bounded queue operation. Wakeups are coalesced into
+//! a single `PostMessageW(WM_APP_DRAIN)` so the message loop sleeps completely
+//! while idle and drains immediately when input arrives.
 
+use std::collections::VecDeque;
 use std::io;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, Ordering,
 };
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crossbeam_queue::ArrayQueue;
 use limina_proto::InputEvent as WireEvent;
@@ -31,12 +32,12 @@ use windows_sys::Win32::UI::Input::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
-    LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PostQuitMessage, RegisterClassW,
-    SPI_SETWORKAREA, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETTINGCHANGE,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_TOOLWINDOW,
+    HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
+    LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PostMessageW, PostQuitMessage,
+    RegisterClassW, SPI_SETWORKAREA, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 
 use super::capture::Capture;
@@ -46,17 +47,117 @@ use crate::windows_convert::{
     is_synthetic_modifier, key_event, mouse_button_event, raw_mouse_motion,
     wheel_events_accumulated,
 };
-use crate::{DeviceClass, DeviceInfo, InputBackend};
+use crate::{DeviceClass, DeviceInfo, EV_REL, EV_SYN, InputBackend};
 
 const EVENT_QUEUE_CAPACITY: usize = 4096;
+const REL_COALESCE_THRESHOLD: usize = EVENT_QUEUE_CAPACITY * 3 / 4;
+const MAX_COALESCED_FRAME_EVENTS: usize = 16;
+const WM_APP_DRAIN: u32 = WM_APP + 1;
 pub(super) const EVENT_CHANNEL_CAPACITY: usize = 2048;
-const TIMER_ID: usize = 1;
 pub(super) const INJECT_TAG: usize = 0x4C49_4D4E;
 const SYN_REPORT_EVENT: WireEvent = WireEvent {
     kind: 0,
     code: 0,
     value: 0,
 };
+
+fn is_sync(event: WireEvent) -> bool {
+    event.kind == EV_SYN && event.code == 0
+}
+
+/// Bounded event queue with frame-aware backpressure. When the queue nears its
+/// capacity, adjacent frames that contain only relative motion are merged
+/// into one frame. Key and button frames are never discarded or coalesced.
+struct EventQueue {
+    events: VecDeque<WireEvent>,
+}
+
+impl EventQueue {
+    fn new() -> Self {
+        Self {
+            events: VecDeque::with_capacity(EVENT_QUEUE_CAPACITY),
+        }
+    }
+
+    fn push_event(&mut self, event: WireEvent) {
+        if self.events.len() >= EVENT_QUEUE_CAPACITY && event.kind == EV_REL {
+            // Coalesce is normally done at frame completion; this is the hard
+            // last resort that may drop motion but never a key/button event.
+            self.coalesce_last_two_rel_frames();
+            if self.events.len() >= EVENT_QUEUE_CAPACITY {
+                return;
+            }
+        }
+        self.events.push_back(event);
+    }
+
+    fn finish_frame(&mut self) {
+        self.events.push_back(SYN_REPORT_EVENT);
+        if self.events.len() >= REL_COALESCE_THRESHOLD {
+            self.coalesce_last_two_rel_frames();
+        }
+    }
+
+    fn pop(&mut self) -> Option<WireEvent> {
+        self.events.pop_front()
+    }
+
+    /// Merge the last two complete frames when both contain only `EV_REL`
+    /// events. Their values are summed by axis, preserving order relative to
+    /// every key/button frame around them.
+    fn coalesce_last_two_rel_frames(&mut self) -> bool {
+        let len = self.events.len();
+        if len < 4 || !is_sync(self.events[len - 1]) {
+            return false;
+        }
+        let Some(prev_syn) = (0..len - 1).rev().find(|&i| is_sync(self.events[i])) else {
+            return false;
+        };
+        let last_start = prev_syn + 1;
+        let last_syn = len - 1;
+        if last_start >= last_syn {
+            return false;
+        }
+        let prev_start = (0..prev_syn)
+            .rev()
+            .find(|&i| is_sync(self.events[i]))
+            .map_or(0, |i| i + 1);
+        if prev_start >= prev_syn {
+            return false;
+        }
+        if !(last_start..last_syn).all(|i| self.events[i].kind == EV_REL)
+            || !(prev_start..prev_syn).all(|i| self.events[i].kind == EV_REL)
+        {
+            return false;
+        }
+        let last_count = last_syn - last_start;
+        if last_count > MAX_COALESCED_FRAME_EVENTS {
+            return false;
+        }
+        let mut pending = [SYN_REPORT_EVENT; MAX_COALESCED_FRAME_EVENTS];
+        for (slot, index) in pending.iter_mut().zip(last_start..last_syn) {
+            *slot = self.events[index];
+        }
+        let _ = self.events.pop_back();
+        for _ in 0..last_count {
+            let _ = self.events.pop_back();
+        }
+        let mut syn_index = self.events.len() - 1;
+        for event in &pending[..last_count] {
+            if let Some(index) =
+                (prev_start..syn_index).find(|&i| self.events[i].code == event.code)
+            {
+                if let Some(slot) = self.events.get_mut(index) {
+                    slot.value = slot.value.saturating_add(event.value);
+                }
+            } else {
+                self.events.insert(syn_index, *event);
+                syn_index += 1;
+            }
+        }
+        true
+    }
+}
 
 /// Pointer to the single active hook state. Callbacks only perform one
 /// acquire load; the queue drainer and the hook thread share the `Arc`.
@@ -73,7 +174,7 @@ const PRESSED_WORDS: usize = 16;
 const PRESSED_BITS: u16 = (PRESSED_WORDS * 64) as u16;
 
 pub(super) struct Shared {
-    pub(super) queue: ArrayQueue<WireEvent>,
+    queue: Mutex<EventQueue>,
     pub(super) local: ArrayQueue<WindowsMonitorEvent>,
     pub(super) paused: AtomicBool,
     pub(super) stop: AtomicBool,
@@ -82,6 +183,9 @@ pub(super) struct Shared {
     pub(super) display_changed: AtomicBool,
     pub(super) wheel_v: AtomicI32,
     pub(super) wheel_h: AtomicI32,
+    /// Set while a `WM_APP_DRAIN` wakeup is in flight so a burst of hook
+    /// records posts at most one message.
+    wake_pending: AtomicBool,
     /// Physical keys currently held. Windows reports auto-repeat as another
     /// key-down; the wire protocol uses `value = 2` for repeats so Linux
     /// targets repeat the key and the emergency gesture does not mistake a
@@ -92,15 +196,19 @@ pub(super) struct Shared {
 impl Shared {
     pub(super) fn new() -> Self {
         Self {
-            queue: ArrayQueue::new(EVENT_QUEUE_CAPACITY),
+            queue: Mutex::new(EventQueue::new()),
             local: ArrayQueue::new(EVENT_QUEUE_CAPACITY),
-            paused: AtomicBool::new(false),
+            // Startup is paused until the helper explicitly resumes capture.
+            // This closes the window where hooks are installed but the owner
+            // has not yet selected a focus target.
+            paused: AtomicBool::new(true),
             stop: AtomicBool::new(false),
             thread_id: AtomicU32::new(0),
             hwnd: AtomicIsize::new(0),
             display_changed: AtomicBool::new(false),
             wheel_v: AtomicI32::new(0),
             wheel_h: AtomicI32::new(0),
+            wake_pending: AtomicBool::new(false),
             pressed: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -131,20 +239,48 @@ fn hook_shared() -> Option<&'static Shared> {
     unsafe { pointer.as_ref() }
 }
 
-/// Hot-path enqueue: no allocation, no locking, bounded by the queue size.
+fn queue_lock(shared: &Shared) -> MutexGuard<'_, EventQueue> {
+    shared
+        .queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Wake the hook thread without flooding its message queue. If a wakeup is
+/// already pending, the existing `WM_APP_DRAIN` will observe this event too.
+fn signal_drain(shared: &Shared) {
+    if shared.wake_pending.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let hwnd = shared.hwnd.load(Ordering::Acquire) as HWND;
+    if hwnd.is_null() {
+        shared.wake_pending.store(false, Ordering::Release);
+        return;
+    }
+    // SAFETY: hwnd is the hidden window created and kept alive by the hook
+    // thread until release() destroys it; PostMessageW only queues a message.
+    if unsafe { PostMessageW(hwnd, WM_APP_DRAIN, 0, 0) } == 0 {
+        shared.wake_pending.store(false, Ordering::Release);
+    }
+}
+
+/// Hot-path enqueue: no allocation, bounded queue, short critical section.
 fn enqueue(shared: &Shared, event: WireEvent) {
     if shared.paused.load(Ordering::Relaxed) {
         return;
     }
-    let _ = shared.queue.push(event);
+    queue_lock(shared).push_event(event);
+    signal_drain(shared);
 }
 
 fn finish_frame(shared: &Shared) {
-    let _ = shared.queue.push(SYN_REPORT_EVENT);
+    queue_lock(shared).finish_frame();
+    signal_drain(shared);
 }
 
 fn enqueue_local(shared: &Shared, event: WindowsMonitorEvent) {
     let _ = shared.local.push(event);
+    signal_drain(shared);
 }
 
 /// Where one physical key event must be delivered. A captured key travels
@@ -268,6 +404,15 @@ unsafe extern "system" fn raw_window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        WM_APP_DRAIN => {
+            if let Some(shared) = hook_shared() {
+                // Clear before the message loop drains so events arriving
+                // during the drain schedule another wakeup instead of being
+                // stranded behind a stale flag.
+                shared.wake_pending.store(false, Ordering::Release);
+            }
+            0
+        }
         WM_INPUT => {
             handle_raw_input(lparam);
             // MSDN requires DefWindowProcW for WM_INPUT so the system can
@@ -362,7 +507,6 @@ struct HookSetup {
     hwnd: HWND,
     keyboard: HHOOK,
     mouse: HHOOK,
-    timer: usize,
     module: HINSTANCE,
     class_name: Vec<u16>,
     class_registered: bool,
@@ -381,7 +525,6 @@ impl HookSetup {
             hwnd: null_mut(),
             keyboard: null_mut(),
             mouse: null_mut(),
-            timer: 0,
             module,
             class_name: wide("LiminaInputHook"),
             class_registered: false,
@@ -447,8 +590,11 @@ unsafe fn install_parts(shared: &Arc<Shared>, setup: &mut HookSetup) -> io::Resu
     setup.hwnd = hwnd;
     // SAFETY: GetCurrentThreadId has no preconditions.
     let thread_id = unsafe { GetCurrentThreadId() };
-    shared.thread_id.store(thread_id, Ordering::Release);
-    shared.hwnd.store(hwnd as isize, Ordering::Release);
+    // Publish hwnd before thread_id: a concurrent stop that sees no thread id
+    // can still post WM_CLOSE to the window. SeqCst pairs with signal_stop's
+    // stop store/load handshake so a timeout cannot miss the wakeup.
+    shared.hwnd.store(hwnd as isize, Ordering::SeqCst);
+    shared.thread_id.store(thread_id, Ordering::SeqCst);
 
     // Claim the process-wide hook state before registering raw input so a
     // second capture cannot replace the first registration.
@@ -494,19 +640,10 @@ unsafe fn install_parts(shared: &Arc<Shared>, setup: &mut HookSetup) -> io::Resu
         return Err(io::Error::last_os_error());
     }
     setup.mouse = mouse;
-
-    // The timer is only a latency bound when no hook or raw-input message
-    // wakes the message loop; failure is not fatal.
-    // SAFETY: the window handle and timer id are valid for this thread.
-    setup.timer = unsafe { SetTimer(hwnd, TIMER_ID, 1, None) };
     Ok(())
 }
 
 unsafe fn release(setup: &HookSetup) {
-    if setup.timer != 0 {
-        // SAFETY: the timer belongs to this window.
-        unsafe { KillTimer(setup.hwnd, setup.timer) };
-    }
     if !setup.mouse.is_null() {
         // SAFETY: the hook was installed by this thread.
         unsafe { UnhookWindowsHookEx(setup.mouse) };
@@ -552,7 +689,8 @@ fn drain_local(shared: &Shared, sender: &tokio::sync::mpsc::Sender<WindowsMonito
 }
 
 fn drain_queue(shared: &Shared, sender: &tokio::sync::mpsc::Sender<WireEvent>) {
-    while let Some(event) = shared.queue.pop() {
+    let mut queue = queue_lock(shared);
+    while let Some(event) = queue.pop() {
         if shared.paused.load(Ordering::Relaxed) {
             continue;
         }
@@ -581,22 +719,26 @@ pub(super) fn run_hook_thread(
     let _ = ready.send(Ok(()));
 
     let mut message = MSG::default();
-    loop {
-        // SAFETY: `message` is a valid MSG; a null HWND retrieves both thread
-        // and window messages for this thread.
-        let result = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
-        if result <= 0 {
-            break;
-        }
-        // SAFETY: GetMessageW filled `message`.
-        unsafe {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-        drain_queue(&shared, &sender);
-        drain_local(&shared, &local_sender);
-        if shared.stop.load(Ordering::Acquire) {
-            break;
+    // A start timeout can set `stop` before installation finishes; in that
+    // case the thread must exit without entering GetMessageW.
+    if !shared.stop.load(Ordering::SeqCst) {
+        loop {
+            // SAFETY: `message` is a valid MSG; a null HWND retrieves both
+            // thread and window messages for this thread.
+            let result = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
+            if result <= 0 {
+                break;
+            }
+            // SAFETY: GetMessageW filled `message`.
+            unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            drain_queue(&shared, &sender);
+            drain_local(&shared, &local_sender);
+            if shared.stop.load(Ordering::SeqCst) {
+                break;
+            }
         }
     }
     drain_queue(&shared, &sender);
@@ -649,13 +791,114 @@ impl InputBackend for Backend {
 #[cfg(test)]
 mod tests {
     use super::{
-        INJECT_TAG, KeyDestination, PRESSED_WORDS, key_destination, note_pressed,
-        raw_input_is_physical,
+        EV_REL, EV_SYN, EventQueue, INJECT_TAG, KeyDestination, PRESSED_WORDS, Shared,
+        key_destination, note_pressed, raw_input_is_physical,
     };
+    use crate::EV_KEY;
+    use crate::windows_convert::{BTN_LEFT, REL_X, REL_Y};
+    use limina_proto::InputEvent as WireEvent;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn physical_handle() -> windows_sys::Win32::Foundation::HANDLE {
         1usize as windows_sys::Win32::Foundation::HANDLE
+    }
+
+    fn event(kind: u16, code: u16, value: i32) -> WireEvent {
+        WireEvent { kind, code, value }
+    }
+
+    fn push_frame(queue: &mut EventQueue, events: &[WireEvent]) {
+        for event in events {
+            queue.push_event(*event);
+        }
+        queue.finish_frame();
+    }
+
+    #[test]
+    fn shared_starts_paused() {
+        assert!(Shared::new().paused.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn queue_coalesces_motion_without_dropping_keys_or_buttons() {
+        let mut queue = EventQueue::new();
+        let mut expected_keys = Vec::new();
+        let mut expected_x = 0i32;
+        let mut expected_y = 0i32;
+
+        // Fill past the coalescing threshold while interleaving key frames.
+        for i in 0..2000u16 {
+            push_frame(&mut queue, &[event(EV_REL, REL_X, 1)]);
+            expected_x += 1;
+            if i % 250 == 0 {
+                let code = if i == 0 { 30 } else { 31 + i / 250 };
+                push_frame(&mut queue, &[event(EV_KEY, code, 1)]);
+                expected_keys.push((code, 1));
+            }
+        }
+
+        push_frame(&mut queue, &[event(EV_KEY, BTN_LEFT, 1)]);
+        expected_keys.push((BTN_LEFT, 1));
+        // Two adjacent relative frames at the tail must merge into one frame.
+        push_frame(
+            &mut queue,
+            &[event(EV_REL, REL_X, 5), event(EV_REL, REL_Y, 7)],
+        );
+        expected_x += 5;
+        expected_y += 7;
+        push_frame(
+            &mut queue,
+            &[event(EV_REL, REL_X, 2), event(EV_REL, REL_Y, 3)],
+        );
+        expected_x += 2;
+        expected_y += 3;
+        push_frame(&mut queue, &[event(EV_KEY, BTN_LEFT, 0)]);
+        expected_keys.push((BTN_LEFT, 0));
+
+        let events: Vec<WireEvent> = std::iter::from_fn(|| queue.pop()).collect();
+        let keys: Vec<(u16, i32)> = events
+            .iter()
+            .filter(|event| event.kind == EV_KEY)
+            .map(|event| (event.code, event.value))
+            .collect();
+        assert_eq!(keys, expected_keys);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == EV_REL && event.code == REL_X)
+                .map(|event| event.value)
+                .sum::<i32>(),
+            expected_x
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == EV_REL && event.code == REL_Y)
+                .map(|event| event.value)
+                .sum::<i32>(),
+            expected_y
+        );
+
+        let down = events
+            .iter()
+            .position(|event| event.kind == EV_KEY && event.code == BTN_LEFT && event.value == 1)
+            .expect("button down");
+        let up = events
+            .iter()
+            .position(|event| event.kind == EV_KEY && event.code == BTN_LEFT && event.value == 0)
+            .expect("button up");
+        let between = &events[down + 1..up];
+        assert_eq!(
+            between.iter().filter(|event| event.kind == EV_SYN).count(),
+            2,
+            "button frame sync plus one merged motion frame sync"
+        );
+        let motion: Vec<(u16, i32)> = between
+            .iter()
+            .filter(|event| event.kind == EV_REL)
+            .map(|event| (event.code, event.value))
+            .collect();
+        assert_eq!(motion, vec![(REL_X, 7), (REL_Y, 10)]);
     }
 
     #[test]
