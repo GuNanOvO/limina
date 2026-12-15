@@ -111,8 +111,8 @@ mod windows_backend {
     use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::DataExchange::{
         AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-        GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW,
-        RemoveClipboardFormatListener, SetClipboardData,
+        GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Memory::{
@@ -204,9 +204,10 @@ mod windows_backend {
     fn clipboard_is_excluded() -> io::Result<bool> {
         let (exclude_format, history_format, cloud_format) = exclusion_formats()?;
         // SAFETY: the caller holds the clipboard open on this thread and the
-        // exclusion format was registered by exclusion_formats.
-        let marker = unsafe { GetClipboardData(exclude_format) };
-        if !marker.is_null() {
+        // exclusion format was registered by exclusion_formats. Checking
+        // availability also catches a marker published with a null handle.
+        let marker_present = unsafe { IsClipboardFormatAvailable(exclude_format) } != 0;
+        if marker_present {
             return Ok(clipboard_exclusion_flags_exclude(true, None, None));
         }
         let history = optional_clipboard_flag(history_format)?;

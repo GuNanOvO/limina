@@ -419,20 +419,6 @@ pub(crate) async fn helper_loop(
                         .handle_command(command, true, &mut commands, &node_events)
                         .await
                 }
-                _ = clipboard.notify.notified() => {
-                    if let Some(text) = clipboard.take() {
-                        session
-                            .handle_command(
-                                HelperCommand::ClipboardWrite(text),
-                                false,
-                                &mut commands,
-                                &node_events,
-                            )
-                            .await
-                    } else {
-                        Flow::Continue
-                    }
-                }
                 event = async {
                     match session.events.as_mut() {
                         Some(events) => events.recv().await,
@@ -459,6 +445,20 @@ pub(crate) async fn helper_loop(
                     Some(event) => session.handle_control_event(event, &node_events).await,
                     None => Flow::Reconnect,
                 },
+                _ = clipboard.notify.notified() => {
+                    if let Some(text) = clipboard.take() {
+                        session
+                            .handle_command(
+                                HelperCommand::ClipboardWrite(text),
+                                false,
+                                &mut commands,
+                                &node_events,
+                            )
+                            .await
+                    } else {
+                        Flow::Continue
+                    }
+                }
                 _ = async {
                     match session.release_deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -1182,6 +1182,7 @@ mod helper_loop_ordering_tests {
         commands: mpsc::Sender<HelperCommand>,
         critical: mpsc::UnboundedSender<HelperCommand>,
         warps: mpsc::Sender<HelperCommand>,
+        clipboard: Arc<ClipboardSlot>,
         scripted: mpsc::UnboundedSender<WireMessage>,
         observed: mpsc::UnboundedReceiver<Observed>,
         node_events: mpsc::Receiver<Event>,
@@ -1231,7 +1232,7 @@ mod helper_loop_ordering_tests {
             commands_rx,
             critical_rx,
             warp_rx,
-            clipboard,
+            Arc::clone(&clipboard),
             node_tx,
         ));
 
@@ -1239,6 +1240,7 @@ mod helper_loop_ordering_tests {
             commands,
             critical,
             warps,
+            clipboard,
             scripted,
             observed,
             node_events: node_rx,
@@ -1752,6 +1754,51 @@ mod helper_loop_ordering_tests {
         ));
         let rest = shutdown(fixture).await;
         assert!(rest.iter().all(|item| item.kind == "shutdown"));
+    }
+
+    #[tokio::test]
+    async fn clipboard_writes_do_not_starve_helper_events() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut fixture = start().await;
+        let clipboard = Arc::clone(&fixture.clipboard);
+        let stop = Arc::new(AtomicBool::new(false));
+        let spam_stop = Arc::clone(&stop);
+        let spam = tokio::spawn(async move {
+            let mut index = 0usize;
+            while !spam_stop.load(Ordering::Relaxed) {
+                clipboard.store(format!("clipboard-{index}"));
+                index = index.wrapping_add(1);
+                tokio::task::yield_now().await;
+            }
+        });
+        fixture.script(WireMessage::ClipboardText {
+            text: "must-drain".to_owned(),
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut seen = false;
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(
+                Duration::from_millis(100),
+                next_node_event(&mut fixture.node_events),
+            )
+            .await
+            {
+                Ok(Event::HelperClipboardText { text }) if text == "must-drain" => {
+                    seen = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = spam.await;
+        assert!(
+            seen,
+            "helper control events must drain while clipboard writes are pending"
+        );
+        let rest = shutdown(fixture).await;
+        assert!(rest.iter().any(|item| item.kind == "shutdown"));
     }
 
     #[tokio::test]
