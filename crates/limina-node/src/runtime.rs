@@ -833,7 +833,7 @@ struct PendingEdge {
 
 struct PendingInputAck {
     peer: PeerId,
-    epoch: u32,
+    epoch: u64,
     seq: u32,
     deadline: Instant,
 }
@@ -6892,6 +6892,135 @@ mod runtime_event_tests {
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
         runtime.on_focus_tick().await;
+        assert!(runtime.leases.outbound().is_none());
+        assert_eq!(runtime.watchdog_last_action, "input ack timeout");
+    }
+
+    #[tokio::test]
+    async fn high_epoch_input_applied_clears_the_pending_ack() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let target = PeerId([0xd6; 16]);
+        manual_ready(runtime, target);
+        runtime.settings.watchdog_enabled = true;
+        runtime.settings.watchdog_timeout_ms = 20;
+        runtime.focus_watchdog.configure(true, 1_000, 10);
+
+        let reply_rx = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("pending").epoch;
+        assert!(epoch > u64::from(u32::MAX));
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        assert!(reply_rx.await.expect("ack reply").ok);
+
+        runtime
+            .send_handoff_batch(
+                target,
+                epoch,
+                vec![InputEvent {
+                    kind: 1,
+                    code: 30,
+                    value: 1,
+                }],
+            )
+            .await;
+        let pending = runtime
+            .pending_input_ack
+            .as_ref()
+            .expect("keyboard TCP input arms the ack watchdog");
+        assert_eq!(pending.epoch, epoch);
+        let seq = pending.seq;
+        runtime
+            .on_input_applied(target, hex(&target.0), hex(&runtime.local.0), epoch, seq)
+            .await;
+        assert!(
+            runtime.pending_input_ack.is_none(),
+            "matching InputApplied must clear the watchdog for timestamp-sized epochs"
+        );
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        runtime.on_focus_tick().await;
+        assert!(
+            runtime.leases.outbound().is_some(),
+            "an acknowledged input must not release the outbound lease"
+        );
+        assert_ne!(runtime.watchdog_last_action, "input ack timeout");
+    }
+
+    #[tokio::test]
+    async fn mismatched_input_applied_keeps_the_watchdog_pending() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let target = PeerId([0xd7; 16]);
+        let other = PeerId([0xd8; 16]);
+        manual_ready(runtime, target);
+        runtime.settings.watchdog_enabled = true;
+        runtime.settings.watchdog_timeout_ms = 20;
+        runtime.focus_watchdog.configure(true, 1_000, 10);
+
+        let reply_rx = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("pending").epoch;
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        assert!(reply_rx.await.expect("ack reply").ok);
+        runtime
+            .send_handoff_batch(
+                target,
+                epoch,
+                vec![InputEvent {
+                    kind: 1,
+                    code: 30,
+                    value: 1,
+                }],
+            )
+            .await;
+        let pending = runtime
+            .pending_input_ack
+            .as_ref()
+            .expect("keyboard TCP input arms the ack watchdog");
+        let seq = pending.seq;
+        assert!(seq > 0);
+        let stale_seq = seq.checked_sub(1).expect("fresh sequence is nonzero");
+        let keep_pending = |runtime: &Runtime| {
+            runtime.pending_input_ack.as_ref().is_some_and(|pending| {
+                pending.peer == target && pending.epoch == epoch && pending.seq == seq
+            })
+        };
+
+        runtime
+            .on_input_applied(other, hex(&other.0), hex(&runtime.local.0), epoch, seq)
+            .await;
+        assert!(keep_pending(runtime), "mismatched peer must not clear ack");
+        runtime
+            .on_input_applied(
+                target,
+                hex(&target.0),
+                hex(&runtime.local.0),
+                epoch + 1,
+                seq,
+            )
+            .await;
+        assert!(keep_pending(runtime), "mismatched epoch must not clear ack");
+        runtime
+            .on_input_applied(
+                target,
+                hex(&target.0),
+                hex(&runtime.local.0),
+                epoch,
+                stale_seq,
+            )
+            .await;
+        assert!(keep_pending(runtime), "stale sequence must not clear ack");
+
+        runtime
+            .pending_input_ack
+            .as_mut()
+            .expect("pending ack")
+            .deadline = Instant::now() - Duration::from_millis(1);
+        runtime.on_focus_tick().await;
+        assert!(runtime.pending_input_ack.is_none());
         assert!(runtime.leases.outbound().is_none());
         assert_eq!(runtime.watchdog_last_action, "input ack timeout");
     }

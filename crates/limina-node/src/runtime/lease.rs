@@ -753,7 +753,7 @@ impl Runtime {
         let seq = self.seq;
         let pointer_only = pointer_only_events(&events);
         if !pointer_only {
-            self.note_outbound_input(target, epoch as u32, seq);
+            self.note_outbound_input(target, epoch, seq);
         }
         if pointer_only {
             self.mesh

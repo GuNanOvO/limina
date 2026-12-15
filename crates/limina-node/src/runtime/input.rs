@@ -198,7 +198,7 @@ impl Runtime {
         self.leases
             .refresh_outbound(peer, epoch, Self::now_ms(), LEASE_TTL_MS);
         if self.pending_input_ack.as_ref().is_some_and(|pending| {
-            pending.peer == peer && u64::from(pending.epoch) == epoch && pending.seq <= seq
+            pending.peer == peer && pending.epoch == epoch && pending.seq <= seq
         }) {
             self.pending_input_ack = None;
         }
@@ -687,7 +687,7 @@ impl Runtime {
                 .refresh_outbound(lease.target, lease.epoch, Self::now_ms(), LEASE_TTL_MS);
             let pointer_only = pointer_only_events(&events);
             if !pointer_only && !events.is_empty() {
-                self.note_outbound_input(lease.target, lease.epoch as u32, self.seq);
+                self.note_outbound_input(lease.target, lease.epoch, self.seq);
             }
             if pointer_only {
                 self.mesh
@@ -728,7 +728,7 @@ impl Runtime {
         .await;
     }
 
-    pub(super) fn note_outbound_input(&mut self, peer: PeerId, epoch: u32, seq: u32) {
+    pub(super) fn note_outbound_input(&mut self, peer: PeerId, epoch: u64, seq: u32) {
         if !self.settings.watchdog_enabled || !self.session.session_enabled(self.network_presence) {
             self.pending_input_ack = None;
             return;
