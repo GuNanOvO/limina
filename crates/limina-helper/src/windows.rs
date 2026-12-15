@@ -517,38 +517,27 @@ impl WindowsState {
         if !self.privileged {
             return Ok(());
         }
-        let current = security::current_input_desktop_name();
-        let changed = current.as_deref().is_some_and(|current| {
-            self.last_desktop
+        let allow_secure_desktop = self.allow_secure_desktop;
+        let previous = self.last_desktop.clone();
+        let injector = &mut self.injector;
+        let name = security::attach_input_desktop_checked_with(allow_secure_desktop, |next| {
+            if previous
                 .as_deref()
-                .is_some_and(|previous| !previous.eq_ignore_ascii_case(current))
-        });
-        security::attach_input_desktop_checked(self.allow_secure_desktop)?;
-        self.desktop_attached = true;
-        if changed {
-            if let Some(injector) = self.injector.as_mut() {
-                if let Err(err) = injector.release_all() {
-                    tracing::warn!(%err, "desktop switch key release failed");
+                .is_some_and(|previous| !previous.eq_ignore_ascii_case(next))
+            {
+                if let Some(injector) = injector.as_mut() {
+                    if let Err(err) = injector.release_all() {
+                        tracing::warn!(%err, "desktop switch key release failed");
+                    }
                 }
             }
-        }
-        self.last_desktop = current;
+        })?;
+        self.last_desktop = Some(name);
+        self.desktop_attached = true;
         Ok(())
     }
 
-    fn attach_before_release(&mut self) {
-        if self.privileged {
-            match security::attach_input_desktop_for_release(self.allow_secure_desktop) {
-                Ok(()) => self.desktop_attached = true,
-                Err(err) => {
-                    tracing::warn!(%err, "input desktop unavailable before key release");
-                }
-            }
-        }
-    }
-
     fn release_injected(&mut self) {
-        self.attach_before_release();
         if let Some(injector) = self.injector.as_mut() {
             if let Err(err) = injector.release_all() {
                 tracing::warn!(%err, "releasing injected input failed");
@@ -594,23 +583,20 @@ impl WindowsState {
     /// the daemon must learn the state immediately instead of waiting for the
     /// 250 ms security tick or inferring it from silence.
     async fn update_security(&mut self, initial: bool) -> std::io::Result<()> {
-        if self.privileged {
-            let current = security::current_input_desktop_name();
-            let changed = current.as_deref().is_some_and(|current| {
-                self.last_desktop
-                    .as_deref()
-                    .is_some_and(|previous| !previous.eq_ignore_ascii_case(current))
-            });
-            if changed {
-                self.release_injected();
-            }
-            self.last_desktop = current;
-        }
+        let attach_error = if self.privileged {
+            self.attach_before_injection().err()
+        } else {
+            None
+        };
         let reason = if self.privileged {
             security::capture_block_reason_privileged(self.allow_secure_desktop)
+                .or_else(|| attach_error.map(|err| format!("input desktop unavailable: {err}")))
         } else {
             security::capture_block_reason()
         };
+        if reason.is_some() {
+            self.release_injected();
+        }
         if !initial && reason.is_some() == self.blocked {
             return Ok(());
         }
@@ -770,7 +756,6 @@ impl HelperBackend for WindowsState {
         if let Err(err) = pause_result {
             return Reply::error(err.to_string());
         }
-        self.attach_before_release();
         match self.injector.as_mut() {
             Some(injector) => match injector.release_all() {
                 Ok(()) => Reply::ok("released"),
@@ -788,7 +773,6 @@ impl HelperBackend for WindowsState {
         if restored {
             self.note_restored_cursor();
         }
-        self.attach_before_release();
         let reply = match self.injector.as_mut() {
             Some(injector) => match injector.release_all() {
                 Ok(()) => Reply::ok("released"),
@@ -1086,7 +1070,6 @@ impl Session for WindowsState {
             // closed channel before the process or connection teardown.
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        self.attach_before_release();
         if let Some(injector) = self.injector.as_mut() {
             if let Err(err) = injector.release_all() {
                 tracing::warn!(%err, "finish key release failed");
@@ -1182,7 +1165,7 @@ async fn handle_client(
         privileged,
         allow_secure_desktop,
         desktop_attached: false,
-        last_desktop: security::current_input_desktop_name(),
+        last_desktop: None,
         pending_input: VecDeque::new(),
         clipboard: None,
         clipboard_events: None,

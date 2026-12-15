@@ -182,8 +182,7 @@ pub fn block_reason_privileged(
 
 #[cfg(target_os = "windows")]
 pub use win32::{
-    attach_input_desktop, attach_input_desktop_checked, attach_input_desktop_for_release,
-    capture_block_reason, capture_block_reason_privileged, current_input_desktop_name,
+    attach_input_desktop_checked_with, capture_block_reason, capture_block_reason_privileged,
     restore_default_desktop,
 };
 
@@ -413,19 +412,10 @@ mod win32 {
     }
 
     pub fn capture_block_reason_privileged(allow_secure_desktop: bool) -> Option<String> {
+        // The helper attaches to the current input desktop before calling this
+        // check, so the foreground query below runs on the same desktop named
+        // by this single OpenInputDesktop handle.
         let desktop = input_desktop_query();
-        let secure = matches!(&desktop, DesktopQuery::Named(name) if secure_desktop(name));
-        if secure && !allow_secure_desktop {
-            return block_reason(desktop, None, ForegroundQuery::NoWindow);
-        }
-        // Foreground-window queries are per-desktop. On an opted-in secure
-        // desktop, attach the runtime thread first so the integrity check sees
-        // the actual Winlogon/UAC foreground; failure stays fail-closed.
-        if secure || allow_secure_desktop {
-            if let Err(err) = attach_input_desktop() {
-                return Some(format!("input desktop unavailable: {err}"));
-            }
-        }
         block_reason_privileged(
             desktop,
             current_integrity(),
@@ -436,71 +426,54 @@ mod win32 {
 
     const DESKTOP_ACCESS: u32 = GENERIC_ALL;
 
-    /// Attach the calling thread to the current input desktop when it differs
-    /// from the thread's desktop (Default <-> Winlogon/UAC). Staying on the
-    /// already-current desktop avoids a redundant switch before every frame.
-    /// Failure is returned so callers skip SendInput and fail closed.
-    pub fn attach_input_desktop() -> io::Result<()> {
+    /// Open the input desktop once, validate its policy, optionally release
+    /// state on the old desktop through `before_switch`, then attach the same
+    /// handle to the calling thread. Checking the name and switching on the
+    /// same handle removes the query/reopen race at a desktop transition.
+    pub fn attach_input_desktop_checked_with<F: FnOnce(&str)>(
+        allow_secure_desktop: bool,
+        before_switch: F,
+    ) -> io::Result<String> {
         // SAFETY: GENERIC_ALL is requested for the current input desktop and
         // the handle is closed on every exit path.
         let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_ACCESS) };
         if desktop.is_null() {
             return Err(io::Error::last_os_error());
         }
+        let name = match desktop_name(desktop) {
+            Ok(name) => name,
+            Err(err) => {
+                // SAFETY: the handle came from OpenInputDesktop.
+                unsafe { CloseDesktop(desktop) };
+                return Err(err);
+            }
+        };
+        if secure_desktop(&name) && !allow_secure_desktop {
+            // SAFETY: the handle came from OpenInputDesktop.
+            unsafe { CloseDesktop(desktop) };
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("secure desktop access disabled: {name}"),
+            ));
+        }
         // SAFETY: both handles are live desktop handles.
         let current = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
-        let same = match (desktop_name(desktop), desktop_name(current)) {
-            (Ok(input), Ok(current)) => input.eq_ignore_ascii_case(&current),
-            _ => false,
-        };
+        let same = desktop_name(current)
+            .map(|current| current.eq_ignore_ascii_case(&name))
+            .unwrap_or(false);
         if same {
             // SAFETY: the handle came from OpenInputDesktop.
             unsafe { CloseDesktop(desktop) };
-            return Ok(());
+            return Ok(name);
         }
-        // SAFETY: `desktop` is a live desktop handle.
+        before_switch(&name);
+        // SAFETY: `desktop` is a live desktop handle; SetThreadDesktop does
+        // not transfer ownership.
         let ok = unsafe { SetThreadDesktop(desktop) };
         let error = io::Error::last_os_error();
-        // SAFETY: SetThreadDesktop does not transfer handle ownership.
+        // SAFETY: the handle came from OpenInputDesktop.
         unsafe { CloseDesktop(desktop) };
-        if ok == 0 { Err(error) } else { Ok(()) }
-    }
-
-    pub fn current_input_desktop_name() -> Option<String> {
-        match input_desktop_query() {
-            DesktopQuery::Named(name) => Some(name),
-            _ => None,
-        }
-    }
-
-    /// Attach before injection only when the current input desktop is allowed
-    /// by the secure-desktop opt-in. This closes the window between the
-    /// 250 ms security tick and a SendInput call racing a desktop switch.
-    pub fn attach_input_desktop_checked(allow_secure_desktop: bool) -> io::Result<()> {
-        if let DesktopQuery::Named(name) = input_desktop_query() {
-            if secure_desktop(&name) && !allow_secure_desktop {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("secure desktop access disabled: {name}"),
-                ));
-            }
-        }
-        attach_input_desktop()
-    }
-
-    /// Attach before a release when the privileged helper owns the current
-    /// input desktop. When secure-desktop injection is disabled, keep the
-    /// thread on the desktop where the keys/buttons were originally injected
-    /// instead of sending a stray release onto Winlogon/UAC.
-    pub fn attach_input_desktop_for_release(allow_secure_desktop: bool) -> io::Result<()> {
-        if !allow_secure_desktop {
-            if let DesktopQuery::Named(name) = input_desktop_query() {
-                if secure_desktop(&name) {
-                    return Ok(());
-                }
-            }
-        }
-        attach_input_desktop()
+        if ok == 0 { Err(error) } else { Ok(name) }
     }
 
     /// Best-effort restore of the interactive default desktop on helper
