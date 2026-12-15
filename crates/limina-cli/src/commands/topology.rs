@@ -207,9 +207,9 @@ fn move_topology_node(
         Ok(status) => status,
         Err(err) => return err.exit(json),
     };
-    if status.active_network.is_none() {
+    let Some(network) = status.active_network.clone() else {
         return fail_for(json, "no active network");
-    }
+    };
     let local = match parse_peer_id(&status.local_peer_id) {
         Some(peer) => peer,
         None => {
@@ -225,6 +225,7 @@ fn move_topology_node(
     let Some(topology) = status.topology.as_ref() else {
         return fail_for(json, "active network has no topology");
     };
+    let base_revision = topology.revision;
     let target = match resolve_node(topology, name_or_id) {
         Ok(node) => node.peer,
         Err(err) => return fail_for(json, err),
@@ -233,7 +234,15 @@ fn move_topology_node(
         Ok(topology) => topology,
         Err(err) => return fail_for(json, err),
     };
-    send_reply(socket, &Command::SetTopology { topology: updated }, json)
+    send_reply(
+        socket,
+        &Command::SetTopology {
+            topology: updated,
+            expected_network_id: Some(network),
+            expected_revision: Some(base_revision),
+        },
+        json,
+    )
 }
 
 fn plan_topology_move(
@@ -271,9 +280,9 @@ fn edit_topology(
         Ok(status) => status,
         Err(err) => return err.exit(json),
     };
-    if status.active_network.is_none() {
+    let Some(network) = status.active_network.clone() else {
         return fail_for(json, "no active network");
-    }
+    };
     let local = match parse_peer_id(&status.local_peer_id) {
         Some(peer) => peer,
         None => {
@@ -289,6 +298,7 @@ fn edit_topology(
     let Some(topology) = status.topology.as_ref() else {
         return fail_for(json, "active network has no topology");
     };
+    let base_revision = topology.revision;
     let target = match resolve_node(topology, name_or_id) {
         Ok(node) => node.peer,
         Err(err) => return fail_for(json, err),
@@ -312,7 +322,11 @@ fn edit_topology(
         Ok(plan) => plan,
         Err(err) => return fail_for(json, err),
     };
-    let command = Command::SetTopology { topology };
+    let command = Command::SetTopology {
+        topology,
+        expected_network_id: Some(network),
+        expected_revision: Some(base_revision),
+    };
     let Some(layout) = hinted else {
         return send_reply(socket, &command, json);
     };

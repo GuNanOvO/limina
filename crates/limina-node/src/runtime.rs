@@ -1487,7 +1487,15 @@ impl Runtime {
             Event::SetDeviceName { name, reply } => self.on_set_device_name(name, reply).await,
             Event::Away { reply } => self.on_away(reply).await,
             Event::ResumeNetwork { reply } => self.on_resume_network(reply).await,
-            Event::SetTopology { topology, reply } => self.on_set_topology(topology, reply).await,
+            Event::SetTopology {
+                topology,
+                expected_network_id,
+                expected_revision,
+                reply,
+            } => {
+                self.on_set_topology(topology, expected_network_id, expected_revision, reply)
+                    .await
+            }
             Event::Reconnect { reply } => self.on_reconnect(reply).await,
             Event::Capture {
                 enabled: false,
@@ -7615,5 +7623,147 @@ mod runtime_event_tests {
             code: 0,
             value: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn guarded_topology_edits_check_network_and_revision_atomically() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let local = runtime.local;
+        allow_session(runtime);
+        let network = create_active_network(runtime, "home");
+        let base = runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .topology()
+            .expect("base topology")
+            .announcement();
+        let mut graph =
+            limina_layout::Topology::from_announcement(base.clone()).expect("base graph");
+        let updated = graph
+            .set_position(local, local, 120, 40)
+            .expect("move")
+            .expect("changed");
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_set_topology(
+                updated.clone(),
+                Some(network.clone()),
+                Some(base.revision),
+                reply_tx,
+            )
+            .await;
+        let reply = reply_rx.await.expect("guarded apply reply");
+        assert!(reply.ok, "{reply:?}");
+        let before = {
+            let state = runtime.network_state.lock().expect("network state mutex");
+            let applied = state.topology().expect("applied topology").announcement();
+            assert!(applied.revision > base.revision);
+            assert_eq!(applied.author, local);
+            let local_node = applied
+                .nodes
+                .iter()
+                .find(|node| node.peer == local)
+                .expect("local node");
+            assert_eq!((local_node.x, local_node.y), (120, 40));
+            assert_eq!(local_node.presence, NodePresence::Active);
+            applied
+        };
+
+        let mut stale_graph =
+            limina_layout::Topology::from_announcement(before.clone()).expect("current graph");
+        let stale_update = stale_graph
+            .set_position(local, local, 999, 999)
+            .expect("move")
+            .expect("changed");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_set_topology(
+                stale_update,
+                Some(network.clone()),
+                Some(base.revision),
+                reply_tx,
+            )
+            .await;
+        let reply = reply_rx.await.expect("stale revision reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ReplyCode::TopologyRejected));
+        assert!(reply.message.contains("revision"));
+        assert_eq!(
+            runtime
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .topology()
+                .expect("topology")
+                .announcement(),
+            before
+        );
+
+        let other = create_active_network(runtime, "office");
+        let office_base = runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .topology()
+            .expect("office topology")
+            .announcement();
+        let mut office_graph =
+            limina_layout::Topology::from_announcement(office_base.clone()).expect("office graph");
+        let office_update = office_graph
+            .set_position(local, local, 10, 20)
+            .expect("move")
+            .expect("changed");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_set_topology(
+                office_update,
+                Some(network.clone()),
+                Some(office_base.revision),
+                reply_tx,
+            )
+            .await;
+        let reply = reply_rx.await.expect("network mismatch reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ReplyCode::TopologyRejected));
+        assert!(reply.message.contains("network"));
+        {
+            let state = runtime.network_state.lock().expect("network state mutex");
+            assert_eq!(state.active(), Some(other.as_str()));
+            assert_eq!(
+                state.topology().expect("office topology").announcement(),
+                office_base
+            );
+        }
+
+        runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .leave_active()
+            .expect("leave active");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_set_topology(
+                office_base.clone(),
+                Some(other),
+                Some(office_base.revision),
+                reply_tx,
+            )
+            .await;
+        let reply = reply_rx.await.expect("missing active network reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ReplyCode::TopologyRejected));
+        assert!(reply.message.contains("network"));
+        assert!(
+            runtime
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .topology()
+                .is_none()
+        );
     }
 }

@@ -344,6 +344,11 @@ fn topology_move_sends_set_topology_preserving_links_and_emits_json() {
     assert_eq!(captured.len(), 2);
     assert_eq!(captured[0]["cmd"], "status");
     assert_eq!(captured[1]["cmd"], "set_topology");
+    assert_eq!(
+        captured[1]["expected_network_id"],
+        "0123456789abcdef0123456789abcdef"
+    );
+    assert_eq!(captured[1]["expected_revision"], 1);
     let topology = &captured[1]["topology"];
     assert_eq!(topology["nodes"].as_array().expect("nodes").len(), 2);
     assert_eq!(topology["edges"].as_array().expect("edges").len(), 2);
@@ -386,6 +391,80 @@ fn network_rename_resolves_name_and_emits_json() {
     assert_eq!(captured[1]["cmd"], "network_rename");
     assert_eq!(captured[1]["id"], "0123456789abcdef0123456789abcdef");
     assert_eq!(captured[1]["name"], " Office ");
+}
+
+#[test]
+fn topology_link_and_unlink_send_guard_payloads() {
+    for verb in ["link", "unlink"] {
+        let path = temp_socket(&format!("topology-{verb}"));
+        let path_text = path.to_string_lossy().into_owned();
+        let server = capture_requests_server(path.clone(), 2, true);
+        let command: Vec<&str> = if verb == "link" {
+            vec!["topology", "link", "desk", "--side", "right", "--json"]
+        } else {
+            vec!["topology", "unlink", "desk", "--side", "right", "--json"]
+        };
+        let output = run_owned(&socket_args(&path_text, &command));
+        let captured = server.join().expect("join capture server");
+        let _ = fs::remove_file(&path);
+        assert!(
+            output.status.success(),
+            "topology {verb} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0]["cmd"], "status");
+        assert_eq!(captured[1]["cmd"], "set_topology");
+        assert_eq!(
+            captured[1]["expected_network_id"],
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(captured[1]["expected_revision"], 1);
+    }
+}
+
+#[test]
+fn topology_guarded_edit_rejection_is_structured_json() {
+    let path = temp_socket("topology-guard-rejection");
+    let handle = scripted_server(
+        path.clone(),
+        vec![
+            Some(Reply::ok("status", Some(base_status()))),
+            Some(
+                limina_ipc::Reply::coded(
+                    limina_ipc::ReplyCode::TopologyRejected,
+                    "topology revision changed since it was read",
+                )
+                .with_param("network", "0123456789abcdef0123456789abcdef"),
+            ),
+        ],
+    );
+    let path_text = path.to_string_lossy().into_owned();
+    let output = run_limina(&[
+        "--control-socket",
+        &path_text,
+        "topology",
+        "move",
+        "DESK",
+        "--x",
+        "3000",
+        "--y",
+        "-240",
+        "--json",
+    ]);
+    handle.join().expect("join guarded topology reply server");
+    let _ = fs::remove_file(&path);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let value = parse_single_json(&String::from_utf8_lossy(&output.stderr));
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["code"], "topology_rejected");
+    assert!(
+        value["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("revision"))
+    );
 }
 
 #[test]

@@ -442,7 +442,15 @@ pub async fn worker(
                 refresh(&socket, &model).await;
             }
             Action::SetTopology(topology) => {
-                let result = control(&socket, &Command::SetTopology { topology }).await;
+                let result = control(
+                    &socket,
+                    &Command::SetTopology {
+                        topology,
+                        expected_network_id: None,
+                        expected_revision: None,
+                    },
+                )
+                .await;
                 match result {
                     Ok(reply) if reply.ok => {
                         if let Ok(mut model) = model.lock() {

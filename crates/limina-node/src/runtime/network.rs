@@ -922,21 +922,62 @@ impl Runtime {
     pub(super) async fn on_set_topology(
         &mut self,
         topology: TopologyAnnounce,
+        expected_network_id: Option<String>,
+        expected_revision: Option<u64>,
         reply: oneshot::Sender<Reply>,
     ) {
-        let active = self
-            .network_state
-            .lock()
-            .expect("network state mutex")
-            .active()
-            .map(ToOwned::to_owned);
+        let guarded = expected_network_id.is_some() || expected_revision.is_some();
+        let (active, active_revision) = {
+            let state = self.network_state.lock().expect("network state mutex");
+            (
+                state.active().map(ToOwned::to_owned),
+                state.topology().map(|graph| graph.revision()).unwrap_or(0),
+            )
+        };
         let Some(network) = active else {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::NoActiveNetwork,
-                "no active network",
-            ));
+            if guarded {
+                let _ = reply.send(
+                    Reply::coded(
+                        ReplyCode::TopologyRejected,
+                        "stale topology: active network changed since it was read",
+                    )
+                    .with_param(
+                        "network",
+                        expected_network_id.as_deref().unwrap_or("active"),
+                    ),
+                );
+            } else {
+                let _ = reply.send(Reply::coded(
+                    ReplyCode::NoActiveNetwork,
+                    "no active network",
+                ));
+            }
             return;
         };
+        if let Some(expected) = expected_network_id.as_deref() {
+            if expected != network.as_str() {
+                let _ = reply.send(
+                    Reply::coded(
+                        ReplyCode::TopologyRejected,
+                        "stale topology: active network changed since it was read",
+                    )
+                    .with_param("network", expected),
+                );
+                return;
+            }
+        }
+        if let Some(expected) = expected_revision {
+            if active_revision != expected {
+                let _ = reply.send(
+                    Reply::coded(
+                        ReplyCode::TopologyRejected,
+                        "stale topology revision: topology changed since it was read",
+                    )
+                    .with_param("network", network.as_str()),
+                );
+                return;
+            }
+        }
         let allowed: std::collections::HashSet<PeerId> = {
             let store = self.peer_store.lock().expect("peer store mutex");
             std::iter::once(self.local)
@@ -965,18 +1006,39 @@ impl Runtime {
                 NodePresence::Active
             };
         }
-        let current_revision = self
-            .network_state
-            .lock()
-            .expect("network state mutex")
-            .topology()
-            .map(|graph| graph.revision())
-            .unwrap_or(0);
-        if topology.revision <= current_revision {
-            topology.revision = current_revision.saturating_add(1);
-        }
         let stored = {
             let mut state = self.network_state.lock().expect("network state mutex");
+            if guarded {
+                let expected_id = expected_network_id.as_deref().unwrap_or(network.as_str());
+                if state.active() != Some(expected_id) {
+                    drop(state);
+                    let _ = reply.send(
+                        Reply::coded(
+                            ReplyCode::TopologyRejected,
+                            "stale topology: active network changed since it was read",
+                        )
+                        .with_param("network", expected_id),
+                    );
+                    return;
+                }
+            }
+            let current_revision = state.topology().map(|graph| graph.revision()).unwrap_or(0);
+            if let Some(expected) = expected_revision {
+                if current_revision != expected {
+                    drop(state);
+                    let _ = reply.send(
+                        Reply::coded(
+                            ReplyCode::TopologyRejected,
+                            "stale topology revision: topology changed since it was read",
+                        )
+                        .with_param("network", network.as_str()),
+                    );
+                    return;
+                }
+            }
+            if topology.revision <= current_revision {
+                topology.revision = current_revision.saturating_add(1);
+            }
             state.replace_topology(topology.clone())
         };
         match stored {

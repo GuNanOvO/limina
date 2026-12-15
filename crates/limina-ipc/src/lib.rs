@@ -130,6 +130,10 @@ pub enum Command {
     /// Replace the active network's topology. The daemon stamps the author.
     SetTopology {
         topology: TopologyAnnounce,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_network_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
     },
     /// Current monitor topology reported by the compositor.
     ReportOutputs {
@@ -999,6 +1003,8 @@ mod tests {
             (
                 Command::SetTopology {
                     topology: sample_topology(),
+                    expected_network_id: None,
+                    expected_revision: None,
                 },
                 concat!(
                     r#"{"cmd":"set_topology","topology":{"revision":1,"#,
@@ -1006,6 +1012,21 @@ mod tests {
                     r#""nodes":[{"peer":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"name":"desk","x":0,"y":0}],"#,
                     r#""edges":[{"from":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"side":"Right","#,
                     r#""to":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2]}],"aligned":false}}"#,
+                ),
+            ),
+            (
+                Command::SetTopology {
+                    topology: sample_topology(),
+                    expected_network_id: Some("net-1".to_owned()),
+                    expected_revision: Some(7),
+                },
+                concat!(
+                    r#"{"cmd":"set_topology","topology":{"revision":1,"#,
+                    r#""author":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"#,
+                    r#""nodes":[{"peer":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"name":"desk","x":0,"y":0}],"#,
+                    r#""edges":[{"from":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"side":"Right","#,
+                    r#""to":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2]}],"aligned":false},"#,
+                    r#""expected_network_id":"net-1","expected_revision":7}"#,
                 ),
             ),
         ];
@@ -1234,6 +1255,38 @@ mod tests {
                 .expect("legacy pairing decode");
         assert_eq!(pairing.network_id, None);
         assert_eq!(pairing.network_name, None);
+    }
+
+    #[test]
+    fn set_topology_guard_fields_are_optional_and_round_trip() {
+        let topology = sample_topology();
+        let legacy_json = serde_json::json!({"cmd": "set_topology", "topology": &topology});
+        let legacy: Command =
+            serde_json::from_value(legacy_json).expect("legacy set_topology decode");
+        assert_eq!(
+            legacy,
+            Command::SetTopology {
+                topology: topology.clone(),
+                expected_network_id: None,
+                expected_revision: None,
+            }
+        );
+        let guarded_json = serde_json::json!({
+            "cmd": "set_topology",
+            "topology": &topology,
+            "expected_network_id": "net-1",
+            "expected_revision": 7,
+        });
+        let guarded: Command =
+            serde_json::from_value(guarded_json).expect("guarded set_topology decode");
+        assert_eq!(
+            guarded,
+            Command::SetTopology {
+                topology,
+                expected_network_id: Some("net-1".to_owned()),
+                expected_revision: Some(7),
+            }
+        );
     }
 
     #[test]

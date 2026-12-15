@@ -100,9 +100,15 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
             })
             .await,
         ),
-        Command::SetTopology { topology } => Outcome::Reply(
+        Command::SetTopology {
+            topology,
+            expected_network_id,
+            expected_revision,
+        } => Outcome::Reply(
             request(&context.events, |reply| Event::SetTopology {
                 topology,
+                expected_network_id,
+                expected_revision,
                 reply,
             })
             .await,
