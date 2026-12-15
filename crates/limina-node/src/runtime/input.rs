@@ -392,6 +392,22 @@ impl Runtime {
         }
     }
 
+    /// A rebound cancel applies to an active dwell, or to a manual/nonzero-dwell
+    /// pending lease. A zero-dwell edge claim is already in the network
+    /// handshake and must not be torn down by the physical edge bounce.
+    pub(super) async fn on_edge_cancel(&mut self) {
+        if self.pending_edge.is_some() {
+            self.cancel_pending_edge();
+        }
+        if self
+            .pending_lease
+            .as_ref()
+            .is_some_and(|pending| pending.cancel_on_edge_cancel)
+        {
+            self.cancel_pending_lease("edge cancelled").await;
+        }
+    }
+
     pub(super) async fn on_warp_completed(&mut self, warp_generation: u32) {
         if warp_generation != self.generation as u32 {
             return;

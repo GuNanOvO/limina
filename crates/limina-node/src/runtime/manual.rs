@@ -100,6 +100,7 @@ impl Runtime {
             target,
             epoch,
             side: None,
+            cancel_on_edge_cancel: true,
             deadline: Instant::now() + LEASE_ACK_TIMEOUT,
             reply,
         });

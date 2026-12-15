@@ -18,6 +18,7 @@ use limina_helper::session::authorized_client;
 use limina_input::windows::display::{self, DisplayMonitor};
 use limina_input::windows::security;
 use limina_input::windows::{Capture, Injector, WindowsMonitorEvent};
+use limina_input::{EV_ABS, EV_REL};
 use limina_ipc::{ControlConnection, ControlReadHalf, ControlWriteHalf, bind_current_user};
 use limina_proto::{InputBatch, InputEvent};
 use tokio::sync::mpsc;
@@ -50,6 +51,67 @@ fn fill_input_batch(receiver: &mut mpsc::Receiver<InputEvent>, pending: &mut Vec
         match receiver.try_recv() {
             Ok(event) => pending.push_back(event),
             Err(_) => break,
+        }
+    }
+}
+
+fn batch_has_pointer_motion(batch: &InputBatch) -> bool {
+    batch
+        .events
+        .iter()
+        .any(|event| matches!(event.kind, EV_REL | EV_ABS))
+}
+
+fn batch_is_warp(batch: &InputBatch) -> bool {
+    batch.events.iter().any(|event| event.kind == EV_ABS)
+}
+
+/// An empty Apply/ApplyFast batch is the node's side-effect-free signal that
+/// an edge report was rejected as a corner deadzone. Reset the edge latch
+/// without touching the injector.
+fn batch_resets_edge_latch(batch: &InputBatch) -> bool {
+    batch.events.is_empty()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeTransition {
+    None,
+    Enter,
+    Cancel,
+}
+
+#[derive(Debug, Default)]
+struct EdgeLatch {
+    last_edge: Option<(u16, &'static str)>,
+}
+
+impl EdgeLatch {
+    fn reset(&mut self) {
+        self.last_edge = None;
+    }
+
+    /// Clear the latch only if the cursor is no longer on the same edge. A
+    /// capture release can leave the cursor parked on the crossed edge;
+    /// forgetting that edge would immediately report it again as a fresh
+    /// crossing and bounce focus back to the peer.
+    fn reset_when_departed(&mut self, current: Option<(u16, &'static str)>) {
+        if current != self.last_edge {
+            self.last_edge = None;
+        }
+    }
+
+    fn update(&mut self, current: Option<(u16, &'static str)>) -> EdgeTransition {
+        if current == self.last_edge {
+            return EdgeTransition::None;
+        }
+        let left_edge = self.last_edge.is_some() && current.is_none();
+        self.last_edge = current;
+        if left_edge {
+            EdgeTransition::Cancel
+        } else if current.is_some() {
+            EdgeTransition::Enter
+        } else {
+            EdgeTransition::None
         }
     }
 }
@@ -360,7 +422,7 @@ struct WindowsState {
     write: Outbox,
     stopping: bool,
     monitors: Vec<DisplayMonitor>,
-    last_edge: Option<(u16, &'static str)>,
+    edge_latch: EdgeLatch,
     last_local_pointer_activity: Option<Instant>,
     blocked: bool,
     block_generation: u32,
@@ -397,6 +459,17 @@ impl WindowsState {
         if self.mouse_keys.temporary && display::set_mouse_keys(false) {
             self.mouse_keys.set_temporary(false);
         }
+    }
+
+    fn reset_edge_latch(&mut self) {
+        self.edge_latch.reset();
+    }
+
+    fn reset_edge_latch_when_departed(&mut self) {
+        let current = display::cursor_position()
+            .and_then(|(x, y)| display::edge_at(&self.monitors, x, y, 1))
+            .map(|edge| (edge.output, edge.side));
+        self.edge_latch.reset_when_departed(current);
     }
 
     /// Report the current integrity state. `initial` starts a new connection
@@ -464,14 +537,13 @@ impl WindowsState {
         };
         let edge = display::edge_at(&self.monitors, x, y, 1);
         let key = edge.as_ref().map(|edge| (edge.output, edge.side));
-        if key == self.last_edge {
-            return Ok(());
-        }
-        let left_edge = self.last_edge.is_some() && key.is_none();
-        self.last_edge = key;
-        if left_edge {
-            self.write.send(WireMessage::EdgeCancel).await?;
-            return Ok(());
+        match self.edge_latch.update(key) {
+            EdgeTransition::None => return Ok(()),
+            EdgeTransition::Cancel => {
+                self.write.send(WireMessage::EdgeCancel).await?;
+                return Ok(());
+            }
+            EdgeTransition::Enter => {}
         }
         let Some(edge) = edge else {
             return Ok(());
@@ -530,12 +602,16 @@ impl HelperBackend for WindowsState {
             return Reply::error("capture stopped");
         };
         match capture.resume().await {
-            Ok(()) => Reply::ok("grabbed"),
+            Ok(()) => {
+                self.reset_edge_latch();
+                Reply::ok("grabbed")
+            }
             Err(err) => Reply::error(err.to_string()),
         }
     }
 
     async fn release(&mut self) -> Reply {
+        self.reset_edge_latch_when_departed();
         if let Some(capture) = self.capture.as_mut() {
             if let Err(err) = capture.pause().await {
                 return Reply::error(err.to_string());
@@ -551,6 +627,7 @@ impl HelperBackend for WindowsState {
     }
 
     async fn release_all(&mut self) -> Reply {
+        self.reset_edge_latch_when_departed();
         let reply = match self.injector.as_mut() {
             Some(injector) => match injector.release_all() {
                 Ok(()) => Reply::ok("released"),
@@ -571,10 +648,17 @@ impl HelperBackend for WindowsState {
     }
 
     async fn apply(&mut self, batch: &InputBatch) -> Reply {
+        if batch_resets_edge_latch(batch) {
+            self.reset_edge_latch();
+            return Reply::ok("applied");
+        }
         if self.blocked {
             self.release_injected();
             self.restore_mouse_keys();
             return Reply::error("capture blocked by the Windows integrity boundary");
+        }
+        if batch_is_warp(batch) {
+            self.reset_edge_latch();
         }
         if self.injector.is_none() {
             match Injector::new() {
@@ -588,17 +672,31 @@ impl HelperBackend for WindowsState {
             .as_mut()
             .map(|injector| injector.apply(&batch.events))
         {
-            Some(Ok(())) => Reply::ok("applied"),
+            Some(Ok(())) => {
+                if batch_has_pointer_motion(batch) {
+                    if let Err(err) = self.report_cursor_edge().await {
+                        tracing::warn!(%err, "immediate edge report failed after apply");
+                    }
+                }
+                Reply::ok("applied")
+            }
             Some(Err(err)) => Reply::error(err.to_string()),
             None => Reply::error("injector unavailable"),
         }
     }
 
     async fn apply_fast(&mut self, batch: &InputBatch) -> Option<Reply> {
+        if batch_resets_edge_latch(batch) {
+            self.reset_edge_latch();
+            return None;
+        }
         if self.blocked {
             self.release_injected();
             self.restore_mouse_keys();
             return None;
+        }
+        if batch_is_warp(batch) {
+            self.reset_edge_latch();
         }
         if self.injector.is_none() {
             if let Ok(value) = Injector::new() {
@@ -606,9 +704,16 @@ impl HelperBackend for WindowsState {
             }
         }
         self.sync_mouse_keys_for_inbound();
+        let mut injected = false;
         if let Some(injector) = self.injector.as_mut() {
-            if let Err(err) = injector.apply(&batch.events) {
-                tracing::warn!(%err, "fast input apply failed");
+            match injector.apply(&batch.events) {
+                Ok(()) => injected = true,
+                Err(err) => tracing::warn!(%err, "fast input apply failed"),
+            }
+        }
+        if injected && batch_has_pointer_motion(batch) {
+            if let Err(err) = self.report_cursor_edge().await {
+                tracing::warn!(%err, "immediate edge report failed after fast apply");
             }
         }
         None
@@ -649,7 +754,7 @@ impl Session for WindowsState {
                     .is_some_and(|capture| capture.take_display_change())
                 {
                     self.monitors = current_monitors();
-                    self.last_edge = None;
+                    self.reset_edge_latch();
                     send_outputs(&mut self.write, &self.monitors).await?;
                 }
             }
@@ -798,7 +903,7 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
         write: Outbox::spawn(write),
         stopping: false,
         monitors: current_monitors(),
-        last_edge: None,
+        edge_latch: EdgeLatch::default(),
         last_local_pointer_activity: None,
         blocked: false,
         block_generation: 0,
@@ -822,11 +927,14 @@ async fn handle_client(connection: ControlConnection) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        INPUT_BATCH_LIMIT, LOCAL_POINTER_ACTIVITY_INTERVAL, MessageWriter, MouseKeysActivation,
-        Outbox, fill_input_batch, local_pointer_activity_due, pipe_matches_session,
+        EdgeLatch, EdgeTransition, INPUT_BATCH_LIMIT, LOCAL_POINTER_ACTIVITY_INTERVAL,
+        MessageWriter, MouseKeysActivation, Outbox, batch_has_pointer_motion, batch_is_warp,
+        batch_resets_edge_latch, fill_input_batch, local_pointer_activity_due,
+        pipe_matches_session,
     };
     use limina_helper::WireMessage;
-    use limina_proto::InputEvent;
+    use limina_input::{EV_ABS, EV_REL};
+    use limina_proto::{InputBatch, InputEvent};
     use std::path::Path;
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc;
@@ -879,6 +987,76 @@ mod tests {
         })
         .await
         .expect("writer failure observed");
+    }
+
+    #[test]
+    fn edge_reset_and_warp_batches_are_classified() {
+        let empty = InputBatch {
+            epoch: 0,
+            seq: 0,
+            events: Vec::new(),
+        };
+        assert!(batch_resets_edge_latch(&empty));
+        let relative = InputBatch {
+            epoch: 0,
+            seq: 0,
+            events: vec![InputEvent {
+                kind: EV_REL,
+                code: 0,
+                value: 4,
+            }],
+        };
+        assert!(batch_has_pointer_motion(&relative));
+        assert!(!batch_is_warp(&relative));
+        let absolute = InputBatch {
+            epoch: 0,
+            seq: 0,
+            events: vec![InputEvent {
+                kind: EV_ABS,
+                code: 0,
+                value: 100,
+            }],
+        };
+        assert!(batch_has_pointer_motion(&absolute));
+        assert!(batch_is_warp(&absolute));
+        let key = InputBatch {
+            epoch: 0,
+            seq: 0,
+            events: vec![InputEvent {
+                kind: 1,
+                code: 30,
+                value: 1,
+            }],
+        };
+        assert!(!batch_has_pointer_motion(&key));
+        assert!(!batch_is_warp(&key));
+        assert!(!batch_resets_edge_latch(&key));
+    }
+
+    #[test]
+    fn edge_latch_tracks_enters_cancels_and_parked_release() {
+        let edge = Some((0, "right"));
+        let mut latch = EdgeLatch::default();
+        assert_eq!(latch.update(edge), EdgeTransition::Enter);
+        assert_eq!(latch.update(edge), EdgeTransition::None);
+        latch.reset();
+        assert_eq!(latch.update(edge), EdgeTransition::Enter);
+        latch.reset_when_departed(edge);
+        assert_eq!(
+            latch.update(edge),
+            EdgeTransition::None,
+            "a release with the cursor parked on the edge must not re-report it"
+        );
+        assert_eq!(latch.update(None), EdgeTransition::Cancel);
+        assert_eq!(latch.update(edge), EdgeTransition::Enter);
+        latch.reset_when_departed(None);
+        assert_eq!(latch.update(edge), EdgeTransition::Enter);
+        latch.reset();
+        assert_eq!(
+            latch.update(None),
+            EdgeTransition::None,
+            "warp/reset to an interior point is silent"
+        );
     }
 
     #[test]

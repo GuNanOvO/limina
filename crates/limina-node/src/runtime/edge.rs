@@ -30,6 +30,18 @@ impl Runtime {
             return;
         }
         if self.corner_deadzone_hit(output, side, along) {
+            // The Windows helper latches an edge until it leaves the edge. An
+            // empty ApplyFast batch is a side-effect-free reset so the same
+            // edge can report again after sliding out of the corner deadzone.
+            send_helper(
+                &self.helper,
+                HelperCommand::ApplyNow(InputBatch {
+                    epoch: 0,
+                    seq: 0,
+                    events: Vec::new(),
+                }),
+            )
+            .await;
             let _ = reply.send(Reply::coded(
                 ReplyCode::EdgeDeadzone,
                 "edge crossing is inside a corner deadzone",
@@ -273,6 +285,7 @@ impl Runtime {
             target,
             epoch,
             side: Some(side),
+            cancel_on_edge_cancel: !allow_dwell || self.settings.edge_dwell_ms > 0,
             deadline: Instant::now() + LEASE_ACK_TIMEOUT,
             reply,
         };

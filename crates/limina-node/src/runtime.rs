@@ -814,6 +814,9 @@ struct PendingLease {
     epoch: u64,
     /// The edge a claim crossed, or `None` for a manual target switch.
     side: Option<Side>,
+    /// A zero-dwell edge handshake must survive a transient rebound
+    /// `EdgeCancel`; manual and nonzero-dwell claims still cancel promptly.
+    cancel_on_edge_cancel: bool,
     deadline: Instant,
     reply: oneshot::Sender<Reply>,
 }
@@ -1347,10 +1350,7 @@ impl Runtime {
             }
             Event::UpdateSettings { patch, reply } => self.on_update_settings(patch, reply).await,
             Event::EdgeDwell { token } => self.on_edge_dwell(token).await,
-            Event::EdgeCancel => {
-                self.cancel_pending_edge();
-                self.cancel_pending_lease("edge cancelled").await;
-            }
+            Event::EdgeCancel => self.on_edge_cancel().await,
             Event::OutputsReported { revision, outputs } => {
                 self.peer_outputs
                     .insert(self.local, (revision, outputs.clone()));
@@ -2495,6 +2495,186 @@ mod runtime_event_tests {
         ));
         runtime.handoff.target.reject("test cleanup");
         runtime.pending_handoff_source = None;
+    }
+
+    #[tokio::test]
+    async fn edge_cancel_preserves_zero_dwell_claim_but_cancels_dwell_and_manual() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.session.capture_intent = CaptureIntent::On;
+        runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .create_active("edge-cancel-network")
+            .expect("active edge network");
+        let target = PeerId([0xe3; 16]);
+        runtime.connected.insert(target);
+        runtime
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 1000,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+                vec![limina_proto::LayoutEdge {
+                    from_output: 0,
+                    side: Side::Right,
+                    to_peer: target,
+                    to_output: 0,
+                }],
+            )
+            .expect("layout");
+
+        runtime.settings.edge_dwell_ms = 0;
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        runtime
+            .on_control_event(Event::Edge {
+                output: 0,
+                side: Side::Right,
+                along: 500,
+                reply: reply_tx,
+            })
+            .await;
+        let pending = runtime
+            .pending_lease
+            .as_ref()
+            .expect("zero-dwell edge claim pending");
+        assert_eq!(pending.side, Some(Side::Right));
+        assert!(!pending.cancel_on_edge_cancel);
+        assert!(matches!(
+            reply_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        // The policy is fixed at claim creation; a later settings change must
+        // not turn this zero-dwell handshake into a cancellable one.
+        runtime.settings.edge_dwell_ms = 250;
+        runtime.on_control_event(Event::EdgeCancel).await;
+        assert!(
+            runtime.pending_lease.is_some(),
+            "zero-dwell edge claim must survive a rebound EdgeCancel"
+        );
+        assert!(matches!(
+            reply_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let epoch = runtime.pending_lease.as_ref().expect("pending").epoch;
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        assert!(reply_rx.await.expect("ack reply").ok);
+        runtime.release_all_leases(RejectReason::LocalInput).await;
+
+        runtime.settings.edge_dwell_ms = 250;
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        runtime
+            .on_control_event(Event::Edge {
+                output: 0,
+                side: Side::Right,
+                along: 500,
+                reply: reply_tx,
+            })
+            .await;
+        let reply = reply_rx.try_recv().expect("dwell acknowledgement");
+        assert_eq!(reply.message, "edge dwell pending");
+        assert!(runtime.pending_edge.is_some());
+        runtime.on_control_event(Event::EdgeCancel).await;
+        assert!(
+            runtime.pending_edge.is_none(),
+            "EdgeCancel cancels an active dwell"
+        );
+        assert!(runtime.pending_lease.is_none());
+
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        runtime
+            .on_control_event(Event::Edge {
+                output: 0,
+                side: Side::Right,
+                along: 500,
+                reply: reply_tx,
+            })
+            .await;
+        let token = runtime.pending_edge.as_ref().expect("dwell pending").token;
+        runtime.on_edge_dwell(token).await;
+        assert!(
+            runtime
+                .pending_lease
+                .as_ref()
+                .is_some_and(|pending| pending.cancel_on_edge_cancel),
+            "nonzero-dwell claim remains cancellable"
+        );
+        runtime.on_control_event(Event::EdgeCancel).await;
+        assert!(runtime.pending_lease.is_none());
+        assert!(runtime.leases.outbound().is_none());
+
+        runtime.settings.edge_dwell_ms = 0;
+        let manual_rx = operate(runtime, target).await;
+        assert!(
+            runtime
+                .pending_lease
+                .as_ref()
+                .is_some_and(|pending| pending.side.is_none())
+        );
+        runtime.on_control_event(Event::EdgeCancel).await;
+        assert!(runtime.pending_lease.is_none());
+        let reply = manual_rx.await.expect("manual cancel reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.message, "edge cancelled");
+    }
+
+    #[tokio::test]
+    async fn corner_deadzone_resets_helper_edge_latch() {
+        let FakeHelper {
+            handle,
+            apply: _apply,
+            critical,
+            warp: _warp,
+        } = fake_helper();
+        let mut critical = critical;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 1000,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+                Vec::new(),
+            )
+            .expect("layout");
+        runtime.settings.corner_deadzone_px = 24;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_control_event(Event::Edge {
+                output: 0,
+                side: Side::Right,
+                along: 0,
+                reply: reply_tx,
+            })
+            .await;
+        let reply = reply_rx.await.expect("deadzone reply");
+        assert_eq!(reply.code, Some(ReplyCode::EdgeDeadzone));
+        assert!(matches!(
+            critical.try_recv(),
+            Ok(HelperCommand::ApplyNow(batch)) if batch.events.is_empty()
+        ));
     }
 
     #[tokio::test]
