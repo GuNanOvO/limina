@@ -216,7 +216,7 @@ New-ItemProperty -Path $serviceKey -Name Environment -PropertyType MultiString `
 
 & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/none/0 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "could not configure the service restart policy" }
-& sc.exe description $ServiceName "Limina privileged input service (ordinary interactive desktop only)" | Out-Null
+& sc.exe description $ServiceName "Limina input service (opt-in lock/UAC secure-desktop input)" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "could not set the service description" }
 
 Set-LiminaFirewallRules
@@ -233,4 +233,4 @@ Write-Output "runtime: $runtimeDir"
 Write-Output "log:     $logFile"
 Write-Output "firewall: inbound TCP 7381/7382 and UDP 7383/7384 on Domain + Private only"
 Write-Output "clipboard: $(if ($Clipboard) { 'enabled (opt-in)' } else { 'disabled (opt-in with -Clipboard)' })"
-Write-Output "UAC, secure desktop, and lock-screen injection are intentionally not supported."
+Write-Output "lock-screen/UAC input: opt-in via 'limina admin-windows on' and 'limina remote-unlock on' (installed service only)"

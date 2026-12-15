@@ -13,8 +13,8 @@ or machine.
 | Edge/approach bridge | KWin script | GNOME Shell extension + bridge | XRandR/XCB bridge | service/helper backend; no desktop-edge bridge claim | unsupported |
 | Physical input capture | Linux helper (`evdev`) | Linux helper (`evdev`) | Linux helper (`evdev`) | per-session helper (low-level hooks/Raw Input) | unsupported |
 | Input injection | Linux helper (`uinput`) | Linux helper (`uinput`) | Linux helper (`uinput`) | `SendInput`; UIPI boundary applies | unsupported |
-| Lock-screen input | Linux only, explicit opt-in, bounded grace; hardware unverified | not supported as a verified path; lock screen not assumed | not verified | **unsupported** | **unsupported** |
-| UAC / secure desktop | not applicable | not applicable | not applicable | **unsupported** | not applicable |
+| Lock-screen input | Linux only, explicit opt-in, bounded grace; hardware unverified | not supported as a verified path; lock screen not assumed | not verified | installed service only, explicit `admin-windows` + `remote_unlock` opt-in; QEMU-unlocked, physical hardware unverified | **unsupported** |
+| UAC / secure desktop | not applicable | not applicable | not applicable | installed service only, same explicit opt-ins; secure-desktop path QEMU-tested, UAC consent unverified | not applicable |
 | Multi-monitor / per-output topology | implemented in layout/bridge; hardware unverified | implemented in layout/bridge; hardware unverified | implemented in X11 bridge/layout; hardware unverified | display geometry code exists; hardware unverified | unsupported |
 | SSH / no-keyboard CLI configuration | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI named-pipe path implemented; Windows host/CI unverified | not applicable |
 | Signed production package | Linux packaging separate | Linux packaging separate | Linux packaging separate | unsigned development package only; no signed release or Windows run | no |
@@ -63,19 +63,26 @@ Status: implemented XRandR/XCB bridge; physical hardware verification pending.
 
 ## Windows
 
-Status: normal interactive desktop implementation only; **hardware and CI
-unverified**.
+Status: ordinary interactive desktop implemented; opt-in lock-screen/secure
+desktop input available in installed service mode; physical hardware
+verification pending.
 
 - The LocalSystem service owns mesh/state/control; one helper runs per active
   WTS session on an independent named pipe.
 - The helper owns low-level hooks, Raw Input, `SendInput`, and read-only local
-  key monitoring for emergency focus.
+  key monitoring for emergency focus. Ordinary mode runs as the interactive
+  user and pauses fail-closed at UIPI/secure-desktop boundaries.
+- With local opt-ins `allow_admin_windows` (`limina admin-windows on`) and
+  `remote_unlock` (`limina remote-unlock on`), the service launches a SYSTEM
+  privileged helper in the active session on a SYSTEM-only pipe and attaches
+  to the current input desktop before injection. Portable mode stays on the
+  ordinary-user helper.
 - Control/helper pipes use DACL, executable identity, session checks, and an
   optional Authenticode requirement; node/helper protocol and package versions
   must match.
-- **Explicitly unsupported:** UAC elevation prompts, the secure desktop,
-  lock-screen input, remote unlock, and any promise that other same-user
-  programs cannot read or inject input.
+- **Explicitly unsupported:** isolation from other same-user programs, and
+  claiming UAC/SendSAS/physical-hardware acceptance before those checks are
+  recorded.
 - Windows physical hardware, clean install/uninstall/upgrade, ordinary-user
   behavior, UIPI outcomes, and simultaneous console/RDP operation remain
   unverified. The CI workflow and unsigned development package exist; no

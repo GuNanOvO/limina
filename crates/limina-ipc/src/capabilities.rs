@@ -44,8 +44,8 @@ pub const CAPABILITY_MATRIX: [CapabilityRow; 3] = [
     CapabilityRow {
         platform: Platform::Windows,
         ordinary_desktop: Support::Available,
-        lock_screen: Support::Unsupported,
-        uac_secure_desktop: Support::Unsupported,
+        lock_screen: Support::Limited,
+        uac_secure_desktop: Support::Limited,
         hardware_verified: false,
     },
     CapabilityRow {
@@ -73,11 +73,11 @@ mod tests {
     }
 
     #[test]
-    fn windows_is_ordinary_desktop_only() {
+    fn windows_has_opt_in_secure_desktop_support() {
         let windows = windows();
         assert_eq!(windows.ordinary_desktop, Support::Available);
-        assert_eq!(windows.lock_screen, Support::Unsupported);
-        assert_eq!(windows.uac_secure_desktop, Support::Unsupported);
+        assert_eq!(windows.lock_screen, Support::Limited);
+        assert_eq!(windows.uac_secure_desktop, Support::Limited);
         assert!(!windows.hardware_verified);
     }
 

@@ -98,9 +98,14 @@ pass-through local-key monitor used by emergency focus. The service starts one
 helper per active WTS session on an independent per-session pipe and replaces
 helpers on session changes.
 
-Ordinary interactive desktops are implemented; hardware verification is still
-pending. UAC prompts, the secure desktop, lock-screen injection, and isolation
-from other same-user programs are explicitly outside the Windows support claim.
+Ordinary interactive desktops are implemented. Lock-screen and UAC/secure
+desktop input are limited to the installed LocalSystem service's privileged
+helper, which is launched only when both local settings `allow_admin_windows`
+(`limina admin-windows on`) and `remote_unlock` (`limina remote-unlock on`)
+are enabled. Portable mode continues to use the ordinary-user helper and
+pauses at secure desktops. Lock-screen unlock is QEMU-verified; UAC consent
+and physical-hardware verification remain pending, and isolation from other
+same-user programs is unsupported.
 No template contains a workstation path, username, private key, or real pairing
 code. Replace `__VERSION__`, `UpgradeCode`, `ServiceComponentGuid`, and hashes
 in CI; repository URLs point at GuNanOvO/limina.

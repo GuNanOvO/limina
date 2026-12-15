@@ -318,7 +318,7 @@ pub(crate) fn capability_lines() -> Vec<String> {
         ));
     }
     lines.push(
-        "  Windows normal desktop only; UAC, secure desktop, lock-screen input, and same-user isolation are unsupported."
+        "  Windows ordinary desktop is available; lock-screen and UAC/secure-desktop input are limited to the installed service with admin-windows + remote-unlock opt-ins; same-user isolation is unsupported."
             .to_owned(),
     );
     lines

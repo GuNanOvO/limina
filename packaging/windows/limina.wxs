@@ -134,7 +134,7 @@
       <ServiceInstall Id="LiminaNodeService"
                       Name="LiminaNode"
                       DisplayName="Limina Node"
-                      Description="Limina privileged input service (ordinary interactive desktop only)"
+                      Description="Limina input service (opt-in lock/UAC secure-desktop input)"
                       Type="ownProcess"
                       Start="auto"
                       ErrorControl="normal"
