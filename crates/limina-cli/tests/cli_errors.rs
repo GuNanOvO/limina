@@ -5,8 +5,15 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use limina_ipc::{NetworkView, PairingInfo, PeerOutputs, Reply, Status};
+use limina_proto::{
+    LayoutAnnounce, OutputAnnounce, PeerId, Side, TopologyAnnounce, TopologyEdge, TopologyNode,
+};
 
 static NEXT_SOCKET: AtomicUsize = AtomicUsize::new(0);
 
@@ -62,6 +69,214 @@ fn assert_rejected_without_connection(output: &Output, expected: &[&str]) {
         !stderr.contains("cannot connect to the Limina control socket"),
         "destructive command reached the control socket:\n{stderr}"
     );
+}
+
+fn base_status() -> Status {
+    let local = PeerId([1; 16]);
+    let desk = PeerId([2; 16]);
+    let network_id = "0123456789abcdef0123456789abcdef".to_owned();
+    let output = OutputAnnounce {
+        id: 0,
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        scale_milli: 1000,
+        seat: "seat0".to_owned(),
+    };
+    let topology = TopologyAnnounce {
+        revision: 1,
+        author: local,
+        nodes: vec![
+            TopologyNode {
+                peer: local,
+                name: "Studio".to_owned(),
+                x: 0,
+                y: 0,
+                presence: Default::default(),
+            },
+            TopologyNode {
+                peer: desk,
+                name: "desk".to_owned(),
+                x: 1920,
+                y: 0,
+                presence: Default::default(),
+            },
+        ],
+        edges: vec![
+            TopologyEdge {
+                from: local,
+                side: Side::Right,
+                to: desk,
+                from_output: 0,
+                to_output: 0,
+            },
+            TopologyEdge {
+                from: desk,
+                side: Side::Left,
+                to: local,
+                from_output: 0,
+                to_output: 0,
+            },
+        ],
+        aligned: true,
+    };
+    Status {
+        role: "local".to_owned(),
+        local_peer_id: "01".repeat(16),
+        local_name: Some("Studio".to_owned()),
+        mode: "Focus: self".to_owned(),
+        presence: "active".to_owned(),
+        capture: "on".to_owned(),
+        capture_effective: true,
+        connected: true,
+        enabled: true,
+        active_network: Some(network_id.clone()),
+        networks: vec![NetworkView {
+            id: network_id,
+            name: "Home".to_owned(),
+            active: true,
+            closed: false,
+            membership_epoch: 1,
+            members: Vec::new(),
+            topology: Some(topology.clone()),
+        }],
+        topology: Some(topology),
+        layout: Some(LayoutAnnounce {
+            revision: 1,
+            outputs: vec![output.clone()],
+            edges: Vec::new(),
+        }),
+        peer_outputs: vec![PeerOutputs {
+            peer_id: "02".repeat(16),
+            revision: 1,
+            outputs: vec![output],
+        }],
+        pairing_active: false,
+        pairing_result: Some("Device added".to_owned()),
+        ..Status::default()
+    }
+}
+
+fn pair_start_status() -> Status {
+    let mut status = base_status();
+    status.pairing_active = true;
+    status.pairing_result = None;
+    status.pairing = Some(PairingInfo {
+        code: "12345678".to_owned(),
+        address: "127.0.0.1:7382".to_owned(),
+        network_id: Some("0123456789abcdef0123456789abcdef".to_owned()),
+        network_name: Some("Home".to_owned()),
+        expires_at_unix_ms: None,
+        source: None,
+        single_use: true,
+    });
+    status
+}
+
+fn mock_control_server(
+    path: PathBuf,
+    base: Status,
+    start: Status,
+    pair_wait: Option<Status>,
+    error_reply: Option<String>,
+) -> (Arc<AtomicBool>, JoinHandle<()>) {
+    let listener = UnixListener::bind(&path).expect("bind mock control socket");
+    listener
+        .set_nonblocking(true)
+        .expect("make mock socket nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let handle = thread::spawn(move || {
+        let mut waiting_for_pair = false;
+        while !stop_thread.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone mock stream"));
+                    let mut request = String::new();
+                    if reader.read_line(&mut request).is_err() {
+                        continue;
+                    }
+                    let command: serde_json::Value =
+                        serde_json::from_str(request.trim()).unwrap_or_default();
+                    let cmd = command
+                        .get("cmd")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let reply = if let Some(message) = error_reply.as_ref() {
+                        Reply::error(message.clone())
+                    } else if cmd == "pair_start" {
+                        waiting_for_pair = true;
+                        Reply::ok("pairing code 12345678", Some(start.clone()))
+                    } else if cmd == "status" && waiting_for_pair {
+                        waiting_for_pair = false;
+                        Reply::ok(
+                            "status",
+                            Some(pair_wait.clone().unwrap_or_else(|| base.clone())),
+                        )
+                    } else {
+                        if cmd != "status" {
+                            waiting_for_pair = false;
+                        }
+                        Reply::ok("ok", Some(base.clone()))
+                    };
+                    let text = serde_json::to_string(&reply).expect("encode mock reply");
+                    stream.write_all(text.as_bytes()).expect("write mock reply");
+                    stream.write_all(b"\n").expect("write mock newline");
+                    stream.flush().expect("flush mock reply");
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (stop, handle)
+}
+
+fn scripted_server(path: PathBuf, replies: Vec<Option<Reply>>) -> JoinHandle<()> {
+    let listener = UnixListener::bind(&path).expect("bind scripted mock socket");
+    thread::spawn(move || {
+        for reply in replies {
+            let (mut stream, _) = listener.accept().expect("accept scripted client");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone scripted stream"));
+            let mut request = String::new();
+            reader
+                .read_line(&mut request)
+                .expect("read scripted request");
+            if let Some(reply) = reply {
+                let text = serde_json::to_string(&reply).expect("encode scripted reply");
+                stream
+                    .write_all(text.as_bytes())
+                    .expect("write scripted reply");
+                stream.write_all(b"\n").expect("write scripted newline");
+                stream.flush().expect("flush scripted reply");
+            }
+        }
+    })
+}
+
+fn socket_args(path: &str, command: &[&str]) -> Vec<String> {
+    let mut args = vec!["--control-socket".to_owned(), path.to_owned()];
+    args.extend(command.iter().map(|arg| (*arg).to_owned()));
+    args
+}
+
+fn run_owned(args: &[String]) -> Output {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_limina(&args)
+}
+
+fn parse_single_json(text: &str) -> serde_json::Value {
+    serde_json::from_str(text.trim())
+        .unwrap_or_else(|err| panic!("expected one JSON document: {err}\n{text}"))
+}
+
+fn stop_server(path: &PathBuf, stop: Arc<AtomicBool>, handle: JoinHandle<()>) {
+    stop.store(true, Ordering::Relaxed);
+    handle.join().expect("join mock server");
+    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -153,5 +368,510 @@ fn layout_without_edges_never_clears_the_layout() {
             "layout requires at least one --edge",
             "refusing to clear all layout edges",
         ],
+    );
+}
+
+#[test]
+fn every_json_command_emits_one_json_document_on_stdout() {
+    let path = temp_socket("json-matrix");
+    let (stop, handle) =
+        mock_control_server(path.clone(), base_status(), pair_start_status(), None, None);
+    let path_text = path.to_string_lossy().into_owned();
+    let cases: &[&[&str]] = &[
+        &["status", "--json"],
+        &["peers", "--json"],
+        &["network", "list", "--json"],
+        &["network", "create", "--json"],
+        &["network", "activate", "home", "--json"],
+        &["network", "leave", "--yes", "--json"],
+        &["network", "close", "--yes", "--json"],
+        &["network", "pause", "--json"],
+        &["network", "resume", "--json"],
+        &["topology", "show", "--json"],
+        &["topology", "link", "desk", "--side", "right", "--json"],
+        &[
+            "topology",
+            "link",
+            "desk",
+            "--side",
+            "left",
+            "--from-output",
+            "0",
+            "--to-output",
+            "0",
+            "--json",
+        ],
+        &["topology", "unlink", "desk", "--side", "right", "--json"],
+        &["reconnect", "--json"],
+        &["block", "list", "--json"],
+        &["block", "add", "Super+L", "--json"],
+        &["block", "remove", "Super+L", "--json"],
+        &["lock", "--json"],
+        &["unlock", "--json"],
+        &["shutdown", "--yes", "--json"],
+        &["capture", "on", "--json"],
+        &["away", "--json"],
+        &["resume-network", "--json"],
+        &["remote-unlock", "on", "--json"],
+        &["name", "show", "--json"],
+        &["name", "set", "Studio", "--json"],
+        &["conflict", "get", "--json"],
+        &["conflict", "set", "--mode", "blend", "--json"],
+        &["emergency", "get", "--json"],
+        &[
+            "emergency",
+            "set",
+            "--shortcut",
+            "Ctrl+Alt+Shift+F12",
+            "--json",
+        ],
+        &["watchdog", "get", "--json"],
+        &["watchdog", "set", "--enabled", "true", "--json"],
+        &["focus", "status", "--json"],
+        &["lease", "status", "--json"],
+        &["pair", "status", "--json"],
+        &["pair", "start", "--json"],
+        &["pair", "start", "--wait", "--json"],
+        &["pair", "cancel", "--json"],
+        &[
+            "pair",
+            "connect",
+            "--connect",
+            "192.0.2.20:7382",
+            "--code",
+            "12345678",
+            "--json",
+        ],
+        &["pair", "join", "192.0.2.20", "12345678", "--json"],
+        &["diag", "--json"],
+    ];
+    for command in cases {
+        let args = socket_args(&path_text, command);
+        let output = run_owned(&args);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{command:?} failed:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        let _ = parse_single_json(&stdout);
+    }
+    stop_server(&path, stop, handle);
+}
+
+#[test]
+fn failed_json_replies_write_one_json_document_to_stderr() {
+    let path = temp_socket("json-errors");
+    let (stop, handle) = mock_control_server(
+        path.clone(),
+        base_status(),
+        pair_start_status(),
+        None,
+        Some("command rejected: test failure".to_owned()),
+    );
+    let path_text = path.to_string_lossy().into_owned();
+    let cases: &[&[&str]] = &[
+        &["status", "--json"],
+        &["peers", "--json"],
+        &["reconnect", "--json"],
+        &["network", "list", "--json"],
+        &["network", "create", "--json"],
+        &["network", "activate", "home", "--json"],
+        &["network", "leave", "--yes", "--json"],
+        &["network", "close", "--yes", "--json"],
+        &["network", "pause", "--json"],
+        &["network", "resume", "--json"],
+        &["topology", "show", "--json"],
+        &["topology", "link", "desk", "--side", "right", "--json"],
+        &["topology", "unlink", "desk", "--side", "right", "--json"],
+        &["block", "list", "--json"],
+        &["block", "add", "Super+L", "--json"],
+        &["block", "remove", "Super+L", "--json"],
+        &["lock", "--json"],
+        &["unlock", "--json"],
+        &["shutdown", "--yes", "--json"],
+        &["pair", "status", "--json"],
+        &["pair", "start", "--json"],
+        &["pair", "start", "--wait", "--json"],
+        &["pair", "cancel", "--json"],
+        &[
+            "pair",
+            "connect",
+            "--connect",
+            "192.0.2.20:7382",
+            "--code",
+            "12345678",
+            "--json",
+        ],
+        &["pair", "join", "192.0.2.20", "12345678", "--json"],
+        &["focus", "status", "--json"],
+        &["lease", "status", "--json"],
+        &["name", "show", "--json"],
+        &["name", "set", "Studio", "--json"],
+        &["conflict", "get", "--json"],
+        &["conflict", "set", "--mode", "blend", "--json"],
+        &["emergency", "get", "--json"],
+        &[
+            "emergency",
+            "set",
+            "--shortcut",
+            "Ctrl+Alt+Shift+F12",
+            "--json",
+        ],
+        &["watchdog", "get", "--json"],
+        &["watchdog", "set", "--enabled", "true", "--json"],
+        &["capture", "on", "--json"],
+        &["resume-network", "--json"],
+        &["remote-unlock", "on", "--json"],
+    ];
+    for command in cases {
+        let args = socket_args(&path_text, command);
+        let output = run_owned(&args);
+        assert!(
+            !output.status.success(),
+            "{command:?} unexpectedly succeeded"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "{command:?} wrote mixed stdout on failure: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let value = parse_single_json(&stderr);
+        assert_eq!(value["ok"], false, "{command:?} error JSON: {value}");
+        assert!(
+            value["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty()),
+            "{command:?} error JSON missing message: {value}"
+        );
+    }
+    stop_server(&path, stop, handle);
+}
+
+#[test]
+fn pair_start_wait_json_combines_start_and_final_outcome() {
+    let path = temp_socket("pair-wait-json");
+    let (stop, handle) = mock_control_server(
+        path.clone(),
+        base_status(),
+        pair_start_status(),
+        Some(base_status()),
+        None,
+    );
+    let path_text = path.to_string_lossy().into_owned();
+    let output = run_owned(&socket_args(
+        &path_text,
+        &["pair", "start", "--wait", "--json"],
+    ));
+    stop_server(&path, stop, handle);
+    assert!(
+        output.status.success(),
+        "pair start wait failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = parse_single_json(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["start"]["ok"], true);
+    assert_eq!(value["start"]["status"]["pairing_active"], true);
+    assert_eq!(value["pairing"]["code"], "12345678");
+    assert_eq!(value["result"], "Device added");
+    assert!(value["error"].is_null());
+    assert_eq!(value["status"]["pairing_result"], "Device added");
+}
+
+#[test]
+fn pair_start_without_wait_keeps_the_plain_reply_json() {
+    let path = temp_socket("pair-start-json");
+    let (stop, handle) =
+        mock_control_server(path.clone(), base_status(), pair_start_status(), None, None);
+    let path_text = path.to_string_lossy().into_owned();
+    let output = run_owned(&socket_args(&path_text, &["pair", "start", "--json"]));
+    stop_server(&path, stop, handle);
+    assert!(
+        output.status.success(),
+        "pair start JSON failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = parse_single_json(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["status"]["pairing_active"], true);
+    assert!(value.get("start").is_none());
+    assert!(value.get("result").is_none());
+}
+
+#[test]
+fn pair_start_wait_json_failure_keeps_start_and_uses_stderr() {
+    let path = temp_socket("pair-wait-json-failure");
+    let mut failed_status = base_status();
+    failed_status.pairing_result = None;
+    failed_status.pairing_error = Some("pairing code expired".to_owned());
+    let (stop, handle) = mock_control_server(
+        path.clone(),
+        base_status(),
+        pair_start_status(),
+        Some(failed_status),
+        None,
+    );
+    let path_text = path.to_string_lossy().into_owned();
+    let output = run_owned(&socket_args(
+        &path_text,
+        &["pair", "start", "--wait", "--json"],
+    ));
+    stop_server(&path, stop, handle);
+    assert!(!output.status.success());
+    assert!(
+        output.stdout.is_empty(),
+        "failed pair wait wrote stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let value = parse_single_json(&String::from_utf8_lossy(&output.stderr));
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["start"]["ok"], true);
+    assert_eq!(value["start"]["status"]["pairing_active"], true);
+    assert_eq!(value["error"], "pairing code expired");
+    assert!(value["result"].is_null());
+    assert_eq!(value["status"]["pairing_error"], "pairing code expired");
+}
+
+#[test]
+fn discover_json_emits_one_document_without_socket() {
+    let output = run_limina(&[
+        "discover",
+        "--timeout",
+        "0",
+        "--target",
+        "127.0.0.1:9",
+        "--json",
+    ]);
+    assert!(
+        output.status.success(),
+        "discover --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = parse_single_json(&String::from_utf8_lossy(&output.stdout));
+    assert!(value["peers"].as_array().is_some());
+}
+
+#[test]
+fn json_local_errors_are_structured_on_stderr() {
+    let path = temp_socket("json-local-errors");
+    let path_text = path.to_string_lossy().into_owned();
+    let cases: &[&[&str]] = &[
+        &["peers", "--json"],
+        &["shutdown", "--json"],
+        &["network", "leave", "--json"],
+        &["conflict", "set", "--json"],
+        &["pair", "join", "--json"],
+    ];
+    for command in cases {
+        let output = run_owned(&socket_args(&path_text, command));
+        assert!(
+            !output.status.success(),
+            "{command:?} unexpectedly succeeded"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "{command:?} wrote stdout on local failure: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let value = parse_single_json(&String::from_utf8_lossy(&output.stderr));
+        assert_eq!(value["ok"], false, "{command:?} error JSON: {value}");
+        assert!(
+            value["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty()),
+            "{command:?} error JSON missing message: {value}"
+        );
+    }
+}
+
+#[test]
+fn hinted_topology_json_failures_use_stderr_only() {
+    let hint_link = [
+        "topology",
+        "link",
+        "desk",
+        "--side",
+        "left",
+        "--from-output",
+        "0",
+        "--to-output",
+        "0",
+        "--json",
+    ];
+    let base = base_status();
+
+    let path = temp_socket("hinted-layout-failure");
+    let handle = scripted_server(
+        path.clone(),
+        vec![
+            Some(Reply::ok("status", Some(base.clone()))),
+            Some(Reply::ok("topology updated", Some(base.clone()))),
+            Some(Reply::error("layout rejected: stale revision")),
+        ],
+    );
+    let path_text = path.to_string_lossy().into_owned();
+    let output = run_owned(&socket_args(&path_text, &hint_link));
+    handle.join().expect("join hinted layout failure server");
+    let _ = fs::remove_file(&path);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let value = parse_single_json(&String::from_utf8_lossy(&output.stderr));
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["topology"]["ok"], true);
+    assert_eq!(value["layout"]["ok"], false);
+    assert!(
+        value["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("layout update failed"))
+    );
+
+    let path = temp_socket("hinted-layout-transport");
+    let handle = scripted_server(
+        path.clone(),
+        vec![
+            Some(Reply::ok("status", Some(base.clone()))),
+            Some(Reply::ok("topology updated", Some(base.clone()))),
+            None,
+        ],
+    );
+    let path_text = path.to_string_lossy().into_owned();
+    let output = run_owned(&socket_args(&path_text, &hint_link));
+    handle
+        .join()
+        .expect("join hinted layout transport failure server");
+    let _ = fs::remove_file(&path);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let value = parse_single_json(&String::from_utf8_lossy(&output.stderr));
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["topology"]["ok"], true);
+    assert!(
+        value["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("layout update failed"))
+    );
+
+    let path = temp_socket("topology-reply-failure");
+    let handle = scripted_server(
+        path.clone(),
+        vec![
+            Some(Reply::ok("status", Some(base))),
+            Some(Reply::error("topology rejected: stale revision")),
+        ],
+    );
+    let path_text = path.to_string_lossy().into_owned();
+    let output = run_owned(&socket_args(&path_text, &hint_link));
+    handle.join().expect("join topology reply failure server");
+    let _ = fs::remove_file(&path);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let value = parse_single_json(&String::from_utf8_lossy(&output.stderr));
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["message"], "topology rejected: stale revision");
+}
+
+#[test]
+fn pair_wait_json_polling_failures_keep_start_on_stderr() {
+    let path = temp_socket("pair-poll-failure");
+    let handle = scripted_server(
+        path.clone(),
+        vec![
+            Some(Reply::ok(
+                "pairing code 12345678",
+                Some(pair_start_status()),
+            )),
+            Some(Reply::error("status rejected: test failure")),
+        ],
+    );
+    let path_text = path.to_string_lossy().into_owned();
+    let output = run_owned(&socket_args(
+        &path_text,
+        &["pair", "start", "--wait", "--json"],
+    ));
+    handle.join().expect("join pair poll failure server");
+    let _ = fs::remove_file(&path);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let value = parse_single_json(&String::from_utf8_lossy(&output.stderr));
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["start"]["ok"], true);
+    assert_eq!(value["error"], "status rejected: test failure");
+    assert_eq!(value["status_reply"]["ok"], false);
+
+    let path = temp_socket("pair-poll-missing-status");
+    let handle = scripted_server(
+        path.clone(),
+        vec![
+            Some(Reply::ok(
+                "pairing code 12345678",
+                Some(pair_start_status()),
+            )),
+            Some(Reply::ok("status", None)),
+        ],
+    );
+    let path_text = path.to_string_lossy().into_owned();
+    let output = run_owned(&socket_args(
+        &path_text,
+        &["pair", "start", "--wait", "--json"],
+    ));
+    handle.join().expect("join pair poll missing status server");
+    let _ = fs::remove_file(&path);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let value = parse_single_json(&String::from_utf8_lossy(&output.stderr));
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["start"]["ok"], true);
+    assert_eq!(value["error"], "daemon returned no status");
+}
+
+#[test]
+fn json_resolution_and_discovery_errors_are_structured() {
+    let path = temp_socket("json-resolution-errors");
+    let (stop, handle) =
+        mock_control_server(path.clone(), base_status(), pair_start_status(), None, None);
+    let path_text = path.to_string_lossy().into_owned();
+    for command in [
+        &["network", "activate", "missing", "--json"][..],
+        &["network", "leave", "missing", "--yes", "--json"][..],
+        &["topology", "link", "missing", "--side", "right", "--json"][..],
+    ] {
+        let output = run_owned(&socket_args(&path_text, command));
+        assert!(
+            !output.status.success(),
+            "{command:?} unexpectedly succeeded"
+        );
+        assert!(output.stdout.is_empty(), "{command:?} wrote stdout");
+        let value = parse_single_json(&String::from_utf8_lossy(&output.stderr));
+        assert_eq!(value["ok"], false, "{command:?} error JSON: {value}");
+        assert!(
+            value["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty()),
+            "{command:?} error JSON missing message: {value}"
+        );
+    }
+    stop_server(&path, stop, handle);
+
+    let output = run_limina(&[
+        "discover",
+        "--target",
+        "[::1]:9",
+        "--timeout",
+        "0",
+        "--json",
+    ]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let value = parse_single_json(&String::from_utf8_lossy(&output.stderr));
+    assert_eq!(value["ok"], false);
+    assert!(
+        value["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("IPv4"))
     );
 }

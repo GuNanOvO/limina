@@ -7,7 +7,8 @@ use limina_ipc::{Command, Reply};
 
 use crate::cli::PairCommand;
 use crate::support::{
-    fail, fetch_status, json_or_fail, print_reply, send, send_and_print, send_reply,
+    fail, fail_for, fail_json, fail_json_value, fail_reply_for, fetch_status,
+    fetch_status_detailed, json_or_fail, send, send_and_print, send_reply,
 };
 
 pub(crate) fn pair_command(
@@ -40,7 +41,7 @@ pub(crate) fn pair_command(
                 },
                 json,
             ),
-            Err(err) => fail(err),
+            Err(err) => fail_for(json, err),
         },
         Some(PairCommand::Join {
             address,
@@ -60,7 +61,7 @@ pub(crate) fn pair_command(
                 },
                 json,
             ),
-            Err(err) => fail(err),
+            Err(err) => fail_for(json, err),
         },
         Some(PairCommand::Cancel { json }) => send_reply(socket, &Command::PairCancel, json),
         None => match legacy_pair_command(connect, code, name) {
@@ -170,9 +171,9 @@ fn resolve_pair_code(code: Option<String>, code_stdin: bool) -> Result<String, S
 }
 
 fn pair_status(socket: &Path, json: bool) -> ExitCode {
-    let status = match fetch_status(socket) {
+    let status = match fetch_status_detailed(socket) {
         Ok(status) => status,
-        Err(err) => return fail(err),
+        Err(err) => return err.exit(json),
     };
     if json {
         return json_or_fail(&serde_json::json!({
@@ -205,64 +206,166 @@ fn pair_status(socket: &Path, json: bool) -> ExitCode {
 }
 
 fn send_pair_start(socket: &Path, command: &Command, wait: bool, json: bool) -> ExitCode {
-    match send(socket, command) {
-        Ok(reply) if reply.ok => {
-            if json {
-                match serde_json::to_string_pretty(&reply) {
-                    Ok(text) => println!("{text}"),
-                    Err(err) => return fail(format!("json reply: {err}")),
+    let reply = match send(socket, command) {
+        Ok(reply) if reply.ok => reply,
+        Ok(reply) => return fail_reply_for(&reply, json),
+        Err(err) => return fail_for(json, err),
+    };
+    if json {
+        if !wait {
+            return match serde_json::to_string_pretty(&reply) {
+                Ok(text) => {
+                    println!("{text}");
+                    ExitCode::SUCCESS
                 }
-            } else {
-                match pair_start_lines(&reply) {
-                    Ok(lines) => {
-                        for line in lines {
-                            println!("{line}");
-                        }
-                    }
-                    Err(err) => return fail(err),
-                }
-            }
-            if wait {
-                wait_for_pairing(socket, json)
-            } else {
-                ExitCode::SUCCESS
+                Err(err) => fail_json(format!("json reply: {err}")),
+            };
+        }
+        let start = match serde_json::to_value(&reply) {
+            Ok(value) => value,
+            Err(err) => return fail_json(format!("json reply: {err}")),
+        };
+        let pairing = reply
+            .status
+            .as_ref()
+            .and_then(|status| status.pairing.clone());
+        return wait_for_pairing_json(socket, &start, &pairing);
+    }
+    match pair_start_lines(&reply) {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
             }
         }
-        Ok(reply) => {
-            if json {
-                match serde_json::to_string_pretty(&reply) {
-                    Ok(text) => eprintln!("{text}"),
-                    Err(err) => return fail(format!("json reply: {err}")),
-                }
-            } else {
-                print_reply(&reply);
-            }
-            ExitCode::FAILURE
-        }
-        Err(err) => fail(err),
+        Err(err) => return fail(err),
+    }
+    if wait {
+        wait_for_pairing(socket)
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
-fn wait_for_pairing(socket: &Path, json: bool) -> ExitCode {
+fn pair_wait_success_value(
+    start: &serde_json::Value,
+    pairing: &Option<limina_ipc::PairingInfo>,
+    result: &str,
+    status: &limina_ipc::Status,
+) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "start": start,
+        "pairing": pairing,
+        "result": result,
+        "error": null,
+        "status": status,
+    })
+}
+
+fn pair_wait_failure_value(
+    start: &serde_json::Value,
+    pairing: &Option<limina_ipc::PairingInfo>,
+    error: &str,
+    status: Option<&limina_ipc::Status>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "start": start,
+        "pairing": pairing,
+        "result": null,
+        "error": error,
+        "message": error,
+        "status": status,
+    })
+}
+
+fn wait_for_pairing_json(
+    socket: &Path,
+    start: &serde_json::Value,
+    pairing: &Option<limina_ipc::PairingInfo>,
+) -> ExitCode {
+    let deadline = Instant::now() + Duration::from_secs(150);
+    let mut last_status: Option<limina_ipc::Status> = None;
+    loop {
+        match send(socket, &Command::Status) {
+            Ok(reply) if reply.ok => {
+                let Some(status) = reply.status else {
+                    return fail_json_value(&pair_wait_failure_value(
+                        start,
+                        pairing,
+                        "daemon returned no status",
+                        last_status.as_ref(),
+                    ));
+                };
+                if !status.pairing_active {
+                    if let Some(result) = status.pairing_result.as_deref() {
+                        return json_or_fail(&pair_wait_success_value(
+                            start, pairing, result, &status,
+                        ));
+                    }
+                    if let Some(error) = status.pairing_error.as_deref() {
+                        return fail_json_value(&pair_wait_failure_value(
+                            start,
+                            pairing,
+                            error,
+                            Some(&status),
+                        ));
+                    }
+                    return fail_json_value(&pair_wait_failure_value(
+                        start,
+                        pairing,
+                        "pairing ended without a result",
+                        Some(&status),
+                    ));
+                }
+                last_status = Some(status);
+            }
+            Ok(reply) => {
+                let message = if reply.message.is_empty() {
+                    "status request failed".to_owned()
+                } else {
+                    reply.message.clone()
+                };
+                let mut value =
+                    pair_wait_failure_value(start, pairing, &message, last_status.as_ref());
+                if let Some(object) = value.as_object_mut() {
+                    if let Ok(reply_value) = serde_json::to_value(&reply) {
+                        object.insert("status_reply".to_owned(), reply_value);
+                    }
+                }
+                return fail_json_value(&value);
+            }
+            Err(err) => {
+                return fail_json_value(&pair_wait_failure_value(
+                    start,
+                    pairing,
+                    &err,
+                    last_status.as_ref(),
+                ));
+            }
+        }
+        if Instant::now() >= deadline {
+            return fail_json_value(&pair_wait_failure_value(
+                start,
+                pairing,
+                "timed out waiting for pairing result",
+                last_status.as_ref(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn wait_for_pairing(socket: &Path) -> ExitCode {
     let deadline = Instant::now() + Duration::from_secs(150);
     loop {
         match fetch_status(socket) {
             Ok(status) if !status.pairing_active => {
-                let result = status.pairing_result.clone();
-                let error = status.pairing_error.clone();
-                if let Some(result) = result.as_deref() {
-                    if json {
-                        let _ = serde_json::to_string_pretty(&serde_json::json!({
-                            "ok": true,
-                            "result": result,
-                        }))
-                        .map(|text| println!("{text}"));
-                    } else {
-                        println!("result: {result}");
-                    }
+                if let Some(result) = status.pairing_result.as_deref() {
+                    println!("result: {result}");
                     return ExitCode::SUCCESS;
                 }
-                if let Some(error) = error.as_deref() {
+                if let Some(error) = status.pairing_error.as_deref() {
                     return fail(error);
                 }
                 return fail("pairing ended without a result");
@@ -832,5 +935,48 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("limina pair join [2001:db8::1] 12345678"))
         );
+    }
+
+    #[test]
+    fn pair_wait_json_values_combine_start_and_outcome() {
+        let start = serde_json::json!({
+            "ok": true,
+            "message": "pairing code 12345678",
+            "status": {
+                "pairing_active": true,
+                "pairing": { "code": "12345678", "address": "127.0.0.1:7382" }
+            }
+        });
+        let pairing = Some(PairingInfo {
+            code: "12345678".to_owned(),
+            address: "127.0.0.1:7382".to_owned(),
+            network_id: None,
+            network_name: None,
+            expires_at_unix_ms: None,
+            source: None,
+            single_use: true,
+        });
+        let status = Status {
+            pairing_active: false,
+            pairing_result: Some("Device added".to_owned()),
+            ..Status::default()
+        };
+        let success = pair_wait_success_value(&start, &pairing, "Device added", &status);
+        assert_eq!(success["ok"], true);
+        assert_eq!(success["start"], start);
+        assert_eq!(success["pairing"]["code"], "12345678");
+        assert_eq!(success["result"], "Device added");
+        assert!(success["error"].is_null());
+        assert_eq!(success["status"]["pairing_result"], "Device added");
+
+        let failure =
+            pair_wait_failure_value(&start, &pairing, "pairing code expired", Some(&status));
+        assert_eq!(failure["ok"], false);
+        assert_eq!(failure["start"], start);
+        assert_eq!(failure["pairing"]["code"], "12345678");
+        assert!(failure["result"].is_null());
+        assert_eq!(failure["error"], "pairing code expired");
+        assert_eq!(failure["message"], "pairing code expired");
+        assert_eq!(failure["status"]["pairing_result"], "Device added");
     }
 }

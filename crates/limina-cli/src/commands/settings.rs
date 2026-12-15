@@ -5,17 +5,27 @@ use limina_ipc::{Command, SettingsPatch};
 
 use crate::cli::{BlockCommand, ConflictCommand, EmergencyCommand, NameCommand, WatchdogCommand};
 use crate::support::{
-    emergency_shortcut_label, fail, fetch_status, json_or_fail, send_and_print, send_reply,
+    emergency_shortcut_label, fail_for, fetch_status_detailed, json_or_fail, send_reply,
 };
 
 pub(crate) fn block_command(socket: &Path, action: BlockCommand) -> ExitCode {
-    let mut status = match fetch_status(socket) {
+    let json = match &action {
+        BlockCommand::List { json }
+        | BlockCommand::Add { json, .. }
+        | BlockCommand::Remove { json, .. } => *json,
+    };
+    let mut status = match fetch_status_detailed(socket) {
         Ok(status) => status,
-        Err(err) => return fail(err),
+        Err(err) => return err.exit(json),
     };
     let shortcuts = &mut status.blocked_shortcuts;
     match action {
-        BlockCommand::List => {
+        BlockCommand::List { .. } => {
+            if json {
+                return json_or_fail(&serde_json::json!({
+                    "blocked_shortcuts": shortcuts,
+                }));
+            }
             if shortcuts.is_empty() {
                 println!("No blocked shortcuts.");
             } else {
@@ -25,26 +35,26 @@ pub(crate) fn block_command(socket: &Path, action: BlockCommand) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        BlockCommand::Add { shortcut } => {
+        BlockCommand::Add { shortcut, .. } => {
             let shortcut = shortcut.trim();
             if shortcut.is_empty() {
-                return fail("shortcut must not be empty");
+                return fail_for(json, "shortcut must not be empty");
             }
             if !shortcuts.iter().any(|existing| existing == shortcut) {
                 shortcuts.push(shortcut.to_owned());
             }
-            send_settings(socket, shortcuts.clone())
+            send_settings(socket, shortcuts.clone(), json)
         }
-        BlockCommand::Remove { shortcut } => {
+        BlockCommand::Remove { shortcut, .. } => {
             let shortcut = shortcut.trim();
             shortcuts.retain(|existing| existing != shortcut);
-            send_settings(socket, shortcuts.clone())
+            send_settings(socket, shortcuts.clone(), json)
         }
     }
 }
 
-fn send_settings(socket: &Path, shortcuts: Vec<String>) -> ExitCode {
-    send_and_print(
+fn send_settings(socket: &Path, shortcuts: Vec<String>, json: bool) -> ExitCode {
+    send_reply(
         socket,
         &Command::UpdateSettings {
             patch: SettingsPatch {
@@ -52,11 +62,12 @@ fn send_settings(socket: &Path, shortcuts: Vec<String>) -> ExitCode {
                 ..SettingsPatch::default()
             },
         },
+        json,
     )
 }
 
-pub(crate) fn update_focus_lock(socket: &Path, locked: bool) -> ExitCode {
-    send_and_print(
+pub(crate) fn update_focus_lock(socket: &Path, locked: bool, json: bool) -> ExitCode {
+    send_reply(
         socket,
         &Command::UpdateSettings {
             patch: SettingsPatch {
@@ -64,6 +75,7 @@ pub(crate) fn update_focus_lock(socket: &Path, locked: bool) -> ExitCode {
                 ..SettingsPatch::default()
             },
         },
+        json,
     )
 }
 
@@ -82,7 +94,7 @@ pub(crate) fn update_remote_unlock(socket: &Path, enabled: bool, json: bool) -> 
 
 pub(crate) fn name_command(socket: &Path, action: NameCommand) -> ExitCode {
     match action {
-        NameCommand::Show { json } => match fetch_status(socket) {
+        NameCommand::Show { json } => match fetch_status_detailed(socket) {
             Ok(status) => {
                 let name = status
                     .local_name
@@ -94,7 +106,7 @@ pub(crate) fn name_command(socket: &Path, action: NameCommand) -> ExitCode {
                     ExitCode::SUCCESS
                 }
             }
-            Err(err) => fail(err),
+            Err(err) => err.exit(json),
         },
         NameCommand::Set { name, json } => {
             let command = Command::SetDeviceName { name };
@@ -113,7 +125,7 @@ fn conflict_json(status: &limina_ipc::Status) -> serde_json::Value {
 
 pub(crate) fn conflict_command(socket: &Path, action: ConflictCommand) -> ExitCode {
     match action {
-        ConflictCommand::Get { json } => match fetch_status(socket) {
+        ConflictCommand::Get { json } => match fetch_status_detailed(socket) {
             Ok(status) => {
                 let value = conflict_json(&status);
                 if json {
@@ -125,7 +137,7 @@ pub(crate) fn conflict_command(socket: &Path, action: ConflictCommand) -> ExitCo
                     ExitCode::SUCCESS
                 }
             }
-            Err(err) => fail(err),
+            Err(err) => err.exit(json),
         },
         ConflictCommand::Set {
             mode,
@@ -134,7 +146,10 @@ pub(crate) fn conflict_command(socket: &Path, action: ConflictCommand) -> ExitCo
             json,
         } => {
             if mode.is_none() && cooldown_ms.is_none() && pointer_preempts.is_none() {
-                return fail("conflict set requires --mode, --cooldown-ms, or --pointer-preempts");
+                return fail_for(
+                    json,
+                    "conflict set requires --mode, --cooldown-ms, or --pointer-preempts",
+                );
             }
             let command = Command::UpdateSettings {
                 patch: SettingsPatch {
@@ -151,7 +166,7 @@ pub(crate) fn conflict_command(socket: &Path, action: ConflictCommand) -> ExitCo
 
 pub(crate) fn emergency_command(socket: &Path, action: EmergencyCommand) -> ExitCode {
     match action {
-        EmergencyCommand::Get { json } => match fetch_status(socket) {
+        EmergencyCommand::Get { json } => match fetch_status_detailed(socket) {
             Ok(status) => {
                 let value = serde_json::json!({
                     "shortcut": status.emergency_shortcut,
@@ -178,7 +193,7 @@ pub(crate) fn emergency_command(socket: &Path, action: EmergencyCommand) -> Exit
                     ExitCode::SUCCESS
                 }
             }
-            Err(err) => fail(err),
+            Err(err) => err.exit(json),
         },
         EmergencyCommand::Set {
             shortcut,
@@ -198,7 +213,7 @@ pub(crate) fn emergency_command(socket: &Path, action: EmergencyCommand) -> Exit
                 && tap_count.is_none()
                 && allow_inactive.is_none()
             {
-                return fail("emergency set requires at least one field");
+                return fail_for(json, "emergency set requires at least one field");
             }
             send_reply(
                 socket,
@@ -250,7 +265,7 @@ fn watchdog_lines(status: &limina_ipc::Status) -> Vec<String> {
 
 pub(crate) fn watchdog_command(socket: &Path, action: WatchdogCommand) -> ExitCode {
     match action {
-        WatchdogCommand::Get { json } => match fetch_status(socket) {
+        WatchdogCommand::Get { json } => match fetch_status_detailed(socket) {
             Ok(status) => {
                 if json {
                     json_or_fail(&watchdog_json(&status))
@@ -261,7 +276,7 @@ pub(crate) fn watchdog_command(socket: &Path, action: WatchdogCommand) -> ExitCo
                     ExitCode::SUCCESS
                 }
             }
-            Err(err) => fail(err),
+            Err(err) => err.exit(json),
         },
         WatchdogCommand::Set {
             enabled,
@@ -270,7 +285,7 @@ pub(crate) fn watchdog_command(socket: &Path, action: WatchdogCommand) -> ExitCo
             json,
         } => {
             if enabled.is_none() && timeout_ms.is_none() && threshold.is_none() {
-                return fail("watchdog set requires at least one field");
+                return fail_for(json, "watchdog set requires at least one field");
             }
             send_reply(
                 socket,

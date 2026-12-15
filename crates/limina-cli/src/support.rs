@@ -70,7 +70,7 @@ pub(crate) fn send_reply(socket: &Path, command: &Command, json: bool) -> ExitCo
                             eprintln!("{text}");
                         }
                     }
-                    Err(err) => return fail(format!("json reply: {err}")),
+                    Err(err) => return fail_for(json, format!("json reply: {err}")),
                 }
             } else {
                 print_reply(&reply);
@@ -81,7 +81,7 @@ pub(crate) fn send_reply(socket: &Path, command: &Command, json: bool) -> ExitCo
                 ExitCode::FAILURE
             }
         }
-        Err(err) => fail(err),
+        Err(err) => fail_for(json, err),
     }
 }
 
@@ -91,8 +91,85 @@ pub(crate) fn json_or_fail(value: &serde_json::Value) -> ExitCode {
             println!("{text}");
             ExitCode::SUCCESS
         }
-        Err(err) => fail(format!("json output: {err}")),
+        Err(err) => fail_json(format!("json output: {err}")),
     }
+}
+
+pub(crate) fn json_failure_message(message: impl Into<String>) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "message": message.into(),
+    })
+}
+
+pub(crate) fn fail_json_value(value: &serde_json::Value) -> ExitCode {
+    match serde_json::to_string_pretty(value) {
+        Ok(text) => {
+            eprintln!("{text}");
+            ExitCode::FAILURE
+        }
+        Err(err) => fail(format!("json error output: {err}")),
+    }
+}
+
+pub(crate) fn fail_json(message: impl std::fmt::Display) -> ExitCode {
+    fail_json_value(&json_failure_message(message.to_string()))
+}
+
+pub(crate) fn fail_for(json: bool, message: impl std::fmt::Display) -> ExitCode {
+    if json {
+        fail_json(message)
+    } else {
+        fail(message)
+    }
+}
+
+pub(crate) fn fail_reply_for(reply: &Reply, json: bool) -> ExitCode {
+    if json {
+        match serde_json::to_value(reply) {
+            Ok(value) => fail_json_value(&value),
+            Err(err) => fail_json(format!("json reply: {err}")),
+        }
+    } else {
+        print_reply(reply);
+        ExitCode::FAILURE
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum StatusFailure {
+    Reply(Box<Reply>),
+    Message(String),
+}
+
+impl StatusFailure {
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Reply(reply) => reply.message.clone(),
+            Self::Message(message) => message.clone(),
+        }
+    }
+
+    pub(crate) fn exit(self, json: bool) -> ExitCode {
+        if json {
+            match self {
+                Self::Reply(reply) => fail_reply_for(reply.as_ref(), true),
+                Self::Message(message) => fail_json(message),
+            }
+        } else {
+            fail(self.message())
+        }
+    }
+}
+
+pub(crate) fn fetch_status_detailed(socket: &Path) -> Result<Status, StatusFailure> {
+    let reply = send(socket, &Command::Status).map_err(StatusFailure::Message)?;
+    if !reply.ok {
+        return Err(StatusFailure::Reply(Box::new(reply)));
+    }
+    reply
+        .status
+        .ok_or_else(|| StatusFailure::Message("daemon returned no status".to_owned()))
 }
 
 pub(crate) fn confirmation_prompt(action: &str, target: &str, consequence: &str) -> String {
@@ -398,13 +475,7 @@ pub(crate) fn operate_command(socket: &Path, target: Option<&str>, release: bool
 }
 
 pub(crate) fn fetch_status(socket: &Path) -> Result<Status, String> {
-    let reply = send(socket, &Command::Status)?;
-    if !reply.ok {
-        return Err(reply.message);
-    }
-    reply
-        .status
-        .ok_or_else(|| "daemon returned no status".to_owned())
+    fetch_status_detailed(socket).map_err(|failure| failure.message())
 }
 
 pub(crate) fn send(socket: &Path, command: &Command) -> Result<Reply, String> {

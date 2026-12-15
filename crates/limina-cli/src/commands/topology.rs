@@ -9,7 +9,8 @@ use limina_proto::{
 
 use crate::cli::{SideArg, TopologyCommand};
 use crate::support::{
-    fail, fetch_status, hex, parse_peer_id, print_reply, send, send_and_print, short_id,
+    fail, fail_for, fail_json_value, fail_reply_for, fetch_status_detailed, hex, json_or_fail,
+    parse_peer_id, print_reply, send, send_and_print, send_reply, short_id,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,33 +38,56 @@ enum TopologyEdit {
 
 pub(crate) fn topology_command(socket: &Path, action: TopologyCommand) -> ExitCode {
     match action {
-        TopologyCommand::Show => match fetch_status(socket) {
-            Ok(status) => match print_topology(&status) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => fail(err),
-            },
-            Err(err) => fail(err),
+        TopologyCommand::Show { json } => match fetch_status_detailed(socket) {
+            Ok(status) => {
+                if json {
+                    json_or_fail(&topology_json(&status))
+                } else {
+                    match print_topology(&status) {
+                        Ok(()) => ExitCode::SUCCESS,
+                        Err(err) => fail(err),
+                    }
+                }
+            }
+            Err(err) => err.exit(json),
         },
         TopologyCommand::Link {
             name_or_id,
             side,
             from_output,
             to_output,
+            json,
         } => edit_topology(
             socket,
             &name_or_id,
             Some(side.proto()),
             TopologyEdit::Link,
             layout_hint(from_output, to_output),
+            json,
         ),
-        TopologyCommand::Unlink { name_or_id, side } => edit_topology(
+        TopologyCommand::Unlink {
+            name_or_id,
+            side,
+            json,
+        } => edit_topology(
             socket,
             &name_or_id,
             side.map(SideArg::proto),
             TopologyEdit::Unlink,
             None,
+            json,
         ),
     }
+}
+
+fn topology_json(status: &Status) -> serde_json::Value {
+    serde_json::json!({
+        "active_network": status.active_network,
+        "networks": status.networks,
+        "topology": status.topology,
+        "layout": status.layout,
+        "peer_outputs": status.peer_outputs,
+    })
 }
 
 fn print_topology(status: &Status) -> Result<(), String> {
@@ -172,53 +196,84 @@ fn edit_topology(
     side: Option<Side>,
     edit: TopologyEdit,
     hint: Option<LayoutHint>,
+    json: bool,
 ) -> ExitCode {
-    let status = match fetch_status(socket) {
+    let status = match fetch_status_detailed(socket) {
         Ok(status) => status,
-        Err(err) => return fail(err),
+        Err(err) => return err.exit(json),
     };
     if status.active_network.is_none() {
-        return fail("no active network");
+        return fail_for(json, "no active network");
     }
     let local = match parse_peer_id(&status.local_peer_id) {
         Some(peer) => peer,
         None => {
-            return fail(format!(
-                "daemon reported an invalid local peer id: {:?}",
-                status.local_peer_id
-            ));
+            return fail_for(
+                json,
+                format!(
+                    "daemon reported an invalid local peer id: {:?}",
+                    status.local_peer_id
+                ),
+            );
         }
     };
     let Some(topology) = status.topology.as_ref() else {
-        return fail("active network has no topology");
+        return fail_for(json, "active network has no topology");
     };
     let target = match resolve_node(topology, name_or_id) {
         Ok(node) => node.peer,
-        Err(err) => return fail(err),
+        Err(err) => return fail_for(json, err),
     };
     if target == local {
-        return fail("cannot edit a link from the local node to itself");
+        return fail_for(json, "cannot edit a link from the local node to itself");
     }
     let side = match side {
         Some(side) => side,
         None => match edit {
             TopologyEdit::Unlink => match unique_unlink_side(topology, local, target) {
                 Ok(side) => side,
-                Err(err) => return fail(err),
+                Err(err) => return fail_for(json, err),
             },
-            TopologyEdit::Link => return fail("--side is required for link"),
+            TopologyEdit::Link => return fail_for(json, "--side is required for link"),
         },
     };
     // Validate and build the projected local layout before changing the
     // network topology, so a bad output hint cannot leave a half-applied edit.
     let (topology, hinted) = match plan_topology_edit(&status, local, target, side, edit, hint) {
         Ok(plan) => plan,
-        Err(err) => return fail(err),
+        Err(err) => return fail_for(json, err),
     };
     let command = Command::SetTopology { topology };
     let Some(layout) = hinted else {
-        return send_and_print(socket, &command);
+        return send_reply(socket, &command, json);
     };
+    if json {
+        return match send(socket, &command) {
+            Ok(reply) if reply.ok => match send(socket, &Command::Layout { announce: layout }) {
+                Ok(layout_reply) if layout_reply.ok => json_or_fail(&serde_json::json!({
+                    "ok": true,
+                    "topology": reply,
+                    "layout": layout_reply,
+                })),
+                Ok(layout_reply) => fail_json_value(&serde_json::json!({
+                    "ok": false,
+                    "message": format!(
+                        "topology updated, but layout update failed: {}",
+                        layout_reply.message
+                    ),
+                    "topology": reply,
+                    "layout": layout_reply,
+                })),
+                Err(err) => fail_json_value(&serde_json::json!({
+                    "ok": false,
+                    "message": format!("topology updated, but layout update failed: {err}"),
+                    "topology": reply,
+                })),
+            },
+            Ok(reply) => fail_reply_for(&reply, true),
+            Err(err) => fail_for(true, format!("set topology failed: {err}")),
+        };
+    }
     match send(socket, &command) {
         Ok(reply) if reply.ok => {
             print_reply(&reply);
@@ -643,7 +698,13 @@ mod tests {
         assert!(matches!(
             parse_cli(&["limina", "topology", "show"]),
             CommandLine::Topology {
-                action: TopologyCommand::Show
+                action: TopologyCommand::Show { json: false }
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "topology", "show", "--json"]),
+            CommandLine::Topology {
+                action: TopologyCommand::Show { json: true }
             }
         ));
         let CommandLine::Topology {
@@ -653,6 +714,7 @@ mod tests {
                     side,
                     from_output,
                     to_output,
+                    json: false,
                 },
         } = parse_cli(&[
             "limina",
@@ -684,13 +746,19 @@ mod tests {
             }
         ));
         let CommandLine::Topology {
-            action: TopologyCommand::Unlink { name_or_id, side },
+            action:
+                TopologyCommand::Unlink {
+                    name_or_id,
+                    side,
+                    json,
+                },
         } = parse_cli(&["limina", "topology", "unlink", "desk", "--side", "bottom"])
         else {
             panic!("topology unlink");
         };
         assert_eq!(name_or_id, "desk");
         assert_eq!(side, Some(SideArg::Bottom));
+        assert!(!json);
         assert!(matches!(
             parse_cli(&["limina", "topology", "unlink", "desk"]),
             CommandLine::Topology {

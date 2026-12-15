@@ -7,7 +7,8 @@ pub(crate) async fn discover_peers(
     interface: Vec<String>,
     exclude_interface: Vec<String>,
     target: Option<SocketAddr>,
-) -> Result<(), limina_discovery::DiscoveryError> {
+    json: bool,
+) -> Result<(), String> {
     let filter = if interface.is_empty() && exclude_interface.is_empty() {
         limina_discovery::InterfaceFilter::from_env()
     } else {
@@ -22,11 +23,35 @@ pub(crate) async fn discover_peers(
         filter,
     })
     .await
-    .map_err(limina_discovery::DiscoveryError::Io)?;
-    for line in discover_lines(&peers) {
-        println!("{line}");
+    .map_err(|err| err.to_string())?;
+    if json {
+        let value = discover_json_value(&peers)?;
+        let text =
+            serde_json::to_string_pretty(&value).map_err(|err| format!("discovery JSON: {err}"))?;
+        println!("{text}");
+    } else {
+        for line in discover_lines(&peers) {
+            println!("{line}");
+        }
     }
     Ok(())
+}
+
+fn discover_json_value(
+    peers: &[limina_discovery::Discovered],
+) -> Result<serde_json::Value, String> {
+    let mut entries = Vec::with_capacity(peers.len());
+    for peer in peers {
+        entries.push(serde_json::json!({
+            "announcement": serde_json::to_value(&peer.announcement)
+                .map_err(|err| format!("discovery JSON: {err}"))?,
+            "address": SocketAddr::new(peer.address.ip(), peer.announcement.port).to_string(),
+            "pair_address": SocketAddr::new(peer.address.ip(), peer.announcement.pair_port)
+                .to_string(),
+            "source": peer.address.to_string(),
+        }));
+    }
+    Ok(serde_json::json!({ "peers": entries }))
 }
 
 fn discover_lines(peers: &[limina_discovery::Discovered]) -> Vec<String> {
@@ -96,6 +121,7 @@ mod tests {
                 interface,
                 exclude_interface,
                 target,
+                json: false,
             } if interface == vec!["tailscale*".to_owned(), "eth0".to_owned()]
                 && exclude_interface == vec!["eth1".to_owned()]
                 && target == Some(SocketAddr::from(([192, 0, 2, 10], 7384)))
@@ -128,5 +154,31 @@ mod tests {
         assert_eq!(lines[0], "no Limina peers found");
         assert!(lines[1].contains("make sure Limina is running"));
         assert!(lines[1].contains("limina discover"));
+    }
+
+    #[test]
+    fn discover_json_value_serializes_peers_without_loss() {
+        let announcement = limina_discovery::Announcement::node(peer(2), "desk", 7381)
+            .with_pair_port(7382)
+            .with_network(Some("0123456789abcdef0123456789abcdef"), Some("Home"));
+        let discovered = limina_discovery::Discovered {
+            announcement,
+            address: "192.0.2.20:7384".parse().expect("discovery address"),
+        };
+        let value = discover_json_value(&[discovered]).expect("discover json");
+        assert_eq!(value["peers"][0]["address"], "192.0.2.20:7381");
+        assert_eq!(value["peers"][0]["pair_address"], "192.0.2.20:7382");
+        assert_eq!(value["peers"][0]["source"], "192.0.2.20:7384");
+        assert_eq!(value["peers"][0]["announcement"]["name"], "desk");
+        assert_eq!(value["peers"][0]["announcement"]["pair_port"], 7382);
+        assert_eq!(
+            serde_json::to_string(&value)
+                .expect("json text")
+                .matches("\"peers\"")
+                .count(),
+            1
+        );
+        let empty = discover_json_value(&[]).expect("empty discover json");
+        assert!(empty["peers"].as_array().is_some_and(Vec::is_empty));
     }
 }

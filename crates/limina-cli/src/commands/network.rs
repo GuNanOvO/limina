@@ -5,8 +5,9 @@ use limina_ipc::{Command, Status};
 
 use crate::cli::NetworkCommand;
 use crate::support::{
-    fail, fetch_status, noninteractive_confirmation_error, require_confirmation, resolve_network,
-    resolve_network_target, send_and_print, send_reply, short_id, stdin_is_terminal, yes_no,
+    fail_for, fetch_status_detailed, json_or_fail, noninteractive_confirmation_error,
+    require_confirmation, resolve_network, resolve_network_target, send_reply, short_id,
+    stdin_is_terminal, yes_no,
 };
 
 const LEAVE_CONSEQUENCE: &str =
@@ -37,44 +38,60 @@ fn network_target_label(status: &Status, network_id: &str) -> String {
 }
 
 pub(crate) fn network_command(socket: &Path, action: NetworkCommand) -> ExitCode {
+    let json = match &action {
+        NetworkCommand::List { json }
+        | NetworkCommand::Create { json, .. }
+        | NetworkCommand::Activate { json, .. }
+        | NetworkCommand::Leave { json, .. }
+        | NetworkCommand::Close { json, .. }
+        | NetworkCommand::Pause { json }
+        | NetworkCommand::Resume { json } => *json,
+    };
     let command = match action {
-        NetworkCommand::List => {
-            return match fetch_status(socket) {
+        NetworkCommand::List { .. } => {
+            return match fetch_status_detailed(socket) {
                 Ok(status) => {
-                    for line in network_lines(&status) {
-                        println!("{line}");
+                    if json {
+                        json_or_fail(&serde_json::json!({ "networks": status.networks }))
+                    } else {
+                        for line in network_lines(&status) {
+                            println!("{line}");
+                        }
+                        ExitCode::SUCCESS
                     }
-                    ExitCode::SUCCESS
                 }
-                Err(err) => fail(err),
+                Err(err) => err.exit(json),
             };
         }
-        NetworkCommand::Create { name } => Command::NetworkCreate { name },
-        NetworkCommand::Activate { id } => {
-            let status = match fetch_status(socket) {
+        NetworkCommand::Create { name, .. } => Command::NetworkCreate { name },
+        NetworkCommand::Activate { id, .. } => {
+            let status = match fetch_status_detailed(socket) {
                 Ok(status) => status,
-                Err(err) => return fail(err),
+                Err(err) => return err.exit(json),
             };
             match resolve_network(&status, &id) {
                 Ok(id) => Command::NetworkActivate { id },
-                Err(err) => return fail(err),
+                Err(err) => return fail_for(json, err),
             }
         }
-        NetworkCommand::Leave { id, yes } => {
+        NetworkCommand::Leave { id, yes, .. } => {
             if !yes && !stdin_is_terminal() {
-                return fail(noninteractive_confirmation_error(
-                    "Leave",
-                    &confirmation_target(id.as_deref()),
-                    LEAVE_CONSEQUENCE,
-                ));
+                return fail_for(
+                    json,
+                    noninteractive_confirmation_error(
+                        "Leave",
+                        &confirmation_target(id.as_deref()),
+                        LEAVE_CONSEQUENCE,
+                    ),
+                );
             }
-            let status = match fetch_status(socket) {
+            let status = match fetch_status_detailed(socket) {
                 Ok(status) => status,
-                Err(err) => return fail(err),
+                Err(err) => return err.exit(json),
             };
             let network = match resolve_network_target(&status, id.as_deref()) {
                 Ok(network) => network,
-                Err(err) => return fail(err),
+                Err(err) => return fail_for(json, err),
             };
             if let Err(err) = require_confirmation(
                 "Leave",
@@ -82,25 +99,28 @@ pub(crate) fn network_command(socket: &Path, action: NetworkCommand) -> ExitCode
                 LEAVE_CONSEQUENCE,
                 yes,
             ) {
-                return fail(err);
+                return fail_for(json, err);
             }
             Command::NetworkLeave { network }
         }
-        NetworkCommand::Close { id, yes } => {
+        NetworkCommand::Close { id, yes, .. } => {
             if !yes && !stdin_is_terminal() {
-                return fail(noninteractive_confirmation_error(
-                    "Close",
-                    &confirmation_target(id.as_deref()),
-                    CLOSE_CONSEQUENCE,
-                ));
+                return fail_for(
+                    json,
+                    noninteractive_confirmation_error(
+                        "Close",
+                        &confirmation_target(id.as_deref()),
+                        CLOSE_CONSEQUENCE,
+                    ),
+                );
             }
-            let status = match fetch_status(socket) {
+            let status = match fetch_status_detailed(socket) {
                 Ok(status) => status,
-                Err(err) => return fail(err),
+                Err(err) => return err.exit(json),
             };
             let network = match resolve_network_target(&status, id.as_deref()) {
                 Ok(network) => network,
-                Err(err) => return fail(err),
+                Err(err) => return fail_for(json, err),
             };
             if let Err(err) = require_confirmation(
                 "Close",
@@ -108,18 +128,14 @@ pub(crate) fn network_command(socket: &Path, action: NetworkCommand) -> ExitCode
                 CLOSE_CONSEQUENCE,
                 yes,
             ) {
-                return fail(err);
+                return fail_for(json, err);
             }
             Command::NetworkClose { network }
         }
-        NetworkCommand::Pause { json } => {
-            return send_reply(socket, &Command::Away, json);
-        }
-        NetworkCommand::Resume { json } => {
-            return send_reply(socket, &Command::ResumeNetwork, json);
-        }
+        NetworkCommand::Pause { .. } => return send_reply(socket, &Command::Away, json),
+        NetworkCommand::Resume { .. } => return send_reply(socket, &Command::ResumeNetwork, json),
     };
-    send_and_print(socket, &command)
+    send_reply(socket, &command, json)
 }
 
 fn network_lines(status: &Status) -> Vec<String> {
@@ -160,37 +176,54 @@ mod tests {
         assert!(matches!(
             parse_cli(&["limina", "network", "list"]),
             CommandLine::Network {
-                action: NetworkCommand::List
+                action: NetworkCommand::List { json: false }
             }
         ));
         assert!(matches!(
             parse_cli(&["limina", "network", "create"]),
             CommandLine::Network {
-                action: NetworkCommand::Create { name: None }
+                action: NetworkCommand::Create {
+                    name: None,
+                    json: false
+                }
             }
         ));
         assert!(matches!(
             parse_cli(&["limina", "network", "create", "--name", "home"]),
             CommandLine::Network {
-                action: NetworkCommand::Create { name: Some(name) }
+                action: NetworkCommand::Create {
+                    name: Some(name),
+                    json: false
+                }
             } if name == "home"
         ));
         assert!(matches!(
             parse_cli(&["limina", "network", "activate", "alpha"]),
             CommandLine::Network {
-                action: NetworkCommand::Activate { id }
+                action: NetworkCommand::Activate {
+                    id,
+                    json: false
+                }
             } if id == "alpha"
         ));
         assert!(matches!(
             parse_cli(&["limina", "network", "leave", "beta"]),
             CommandLine::Network {
-                action: NetworkCommand::Leave { id, yes: false }
+                action: NetworkCommand::Leave {
+                    id,
+                    yes: false,
+                    json: false
+                }
             } if id.as_deref() == Some("beta")
         ));
         assert!(matches!(
             parse_cli(&["limina", "network", "close", "gamma"]),
             CommandLine::Network {
-                action: NetworkCommand::Close { id, yes: false }
+                action: NetworkCommand::Close {
+                    id,
+                    yes: false,
+                    json: false
+                }
             } if id.as_deref() == Some("gamma")
         ));
         assert!(matches!(
@@ -198,7 +231,8 @@ mod tests {
             CommandLine::Network {
                 action: NetworkCommand::Leave {
                     id: None,
-                    yes: false
+                    yes: false,
+                    json: false
                 }
             }
         ));
@@ -207,14 +241,19 @@ mod tests {
             CommandLine::Network {
                 action: NetworkCommand::Close {
                     id: None,
-                    yes: false
+                    yes: false,
+                    json: false
                 }
             }
         ));
         assert!(matches!(
             parse_cli(&["limina", "network", "leave", "beta", "--yes"]),
             CommandLine::Network {
-                action: NetworkCommand::Leave { id, yes: true }
+                action: NetworkCommand::Leave {
+                    id,
+                    yes: true,
+                    json: false
+                }
             } if id.as_deref() == Some("beta")
         ));
         assert!(matches!(
@@ -222,7 +261,8 @@ mod tests {
             CommandLine::Network {
                 action: NetworkCommand::Close {
                     id: None,
-                    yes: true
+                    yes: true,
+                    json: false
                 }
             }
         ));

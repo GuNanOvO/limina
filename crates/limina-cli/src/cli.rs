@@ -74,7 +74,11 @@ pub(crate) enum CommandLine {
         verbose: bool,
     },
     /// List this device's ID and known devices.
-    Peers,
+    Peers {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show or edit the active network layout.
     Topology {
         #[command(subcommand)]
@@ -133,7 +137,11 @@ pub(crate) enum CommandLine {
         action: WatchdogCommand,
     },
     /// Reconnect to the network.
-    Reconnect,
+    Reconnect {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Turn local capture on or off.
     Capture {
         /// Turn capture on or off.
@@ -191,9 +199,17 @@ pub(crate) enum CommandLine {
         action: BlockCommand,
     },
     /// Block this machine from edge handoff until `limina unlock`.
-    Lock,
+    Lock {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Allow edge handoff again.
-    Unlock,
+    Unlock {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print a redacted local diagnostics report.
     Diag {
         /// Emit machine-readable JSON.
@@ -205,6 +221,9 @@ pub(crate) enum CommandLine {
         /// Confirm the shutdown without prompting.
         #[arg(short = 'y', long = "yes")]
         yes: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Report a synthetic outer-edge hint (normally sent by KWin).
     #[command(hide = true)]
@@ -243,6 +262,9 @@ pub(crate) enum CommandLine {
         /// Send the query directly to IP:PORT instead of broadcasting.
         #[arg(long, value_name = "IP:PORT")]
         target: Option<SocketAddr>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -408,17 +430,27 @@ pub(crate) enum WatchdogCommand {
 #[derive(Debug, Subcommand)]
 pub(crate) enum NetworkCommand {
     /// List stored networks, including closed networks.
-    List,
+    List {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Create a network. It becomes active only when none is active.
     Create {
         /// Display name. Limina generates one when omitted.
         #[arg(long)]
         name: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Make a stored network active.
     Activate {
         /// Network name, full ID, or unique ID prefix.
         id: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Leave a network and delete its local memberships.
     Leave {
@@ -427,6 +459,9 @@ pub(crate) enum NetworkCommand {
         /// Confirm leaving without prompting.
         #[arg(short = 'y', long = "yes")]
         yes: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Dissolve a network for every device.
     Close {
@@ -435,6 +470,9 @@ pub(crate) enum NetworkCommand {
         /// Confirm closing the network without prompting.
         #[arg(short = 'y', long = "yes")]
         yes: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Temporarily pause the active network without leaving it.
     Pause {
@@ -527,20 +565,34 @@ pub(crate) enum BlockCommand {
     Add {
         /// Key or chord to block (for example `Super+L`).
         shortcut: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Remove a blocked key or chord.
     Remove {
         /// Key or chord to stop blocking.
         shortcut: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Print blocked shortcuts.
-    List,
+    List {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum TopologyCommand {
     /// Print the active network layout and its devices.
-    Show,
+    Show {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Link a device on one side of this device.
     Link {
         /// Device name, full ID, or unique ID prefix.
@@ -554,6 +606,9 @@ pub(crate) enum TopologyCommand {
         /// Output ID on the linked device (defaults to 0 when any hint is given).
         #[arg(long)]
         to_output: Option<u16>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Remove the reciprocal link between this device and another device.
     Unlink {
@@ -562,7 +617,76 @@ pub(crate) enum TopologyCommand {
         /// Side of this device to unlink; optional when only one link exists.
         #[arg(long, value_enum)]
         side: Option<SideArg>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
+}
+
+impl CommandLine {
+    pub(crate) fn json_requested(&self) -> bool {
+        match self {
+            Self::Status { json, .. }
+            | Self::Peers { json }
+            | Self::Reconnect { json }
+            | Self::Capture { json, .. }
+            | Self::Away { json }
+            | Self::ResumeNetwork { json }
+            | Self::RemoteUnlock { json, .. }
+            | Self::Lock { json }
+            | Self::Unlock { json }
+            | Self::Diag { json }
+            | Self::Shutdown { json, .. }
+            | Self::Discover { json, .. } => *json,
+            Self::Topology { action } => match action {
+                TopologyCommand::Show { json }
+                | TopologyCommand::Link { json, .. }
+                | TopologyCommand::Unlink { json, .. } => *json,
+            },
+            Self::Network { action } => match action {
+                NetworkCommand::List { json }
+                | NetworkCommand::Create { json, .. }
+                | NetworkCommand::Activate { json, .. }
+                | NetworkCommand::Leave { json, .. }
+                | NetworkCommand::Close { json, .. }
+                | NetworkCommand::Pause { json }
+                | NetworkCommand::Resume { json } => *json,
+            },
+            Self::Pair {
+                action:
+                    Some(PairCommand::Start { json, .. })
+                    | Some(PairCommand::Connect { json, .. })
+                    | Some(PairCommand::Join { json, .. })
+                    | Some(PairCommand::Cancel { json })
+                    | Some(PairCommand::Status { json }),
+                ..
+            } => *json,
+            Self::Focus {
+                action: Some(FocusCommand::Status { json }),
+            } => *json,
+            Self::Lease {
+                action: LeaseCommand::Status { json },
+            } => *json,
+            Self::Name { action } => match action {
+                NameCommand::Show { json } | NameCommand::Set { json, .. } => *json,
+            },
+            Self::Conflict { action } => match action {
+                ConflictCommand::Get { json } | ConflictCommand::Set { json, .. } => *json,
+            },
+            Self::Emergency { action } => match action {
+                EmergencyCommand::Get { json } | EmergencyCommand::Set { json, .. } => *json,
+            },
+            Self::Watchdog { action } => match action {
+                WatchdogCommand::Get { json } | WatchdogCommand::Set { json, .. } => *json,
+            },
+            Self::Block { action } => match action {
+                BlockCommand::List { json }
+                | BlockCommand::Add { json, .. }
+                | BlockCommand::Remove { json, .. } => *json,
+            },
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -631,7 +755,11 @@ mod tests {
         assert!(Cli::try_parse_from(["limina", "status", "--json", "--verbose"]).is_err());
         assert!(matches!(
             parse_cli(&["limina", "peers"]),
-            CommandLine::Peers
+            CommandLine::Peers { json: false }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "peers", "--json"]),
+            CommandLine::Peers { json: true }
         ));
     }
 
@@ -643,7 +771,11 @@ mod tests {
         ));
         assert!(matches!(
             parse_cli(&["limina", "reconnect"]),
-            CommandLine::Reconnect
+            CommandLine::Reconnect { json: false }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "reconnect", "--json"]),
+            CommandLine::Reconnect { json: true }
         ));
         assert!(matches!(
             parse_cli(&["limina", "suspend"]),
@@ -669,24 +801,43 @@ mod tests {
         ));
         assert!(matches!(
             parse_cli(&["limina", "shutdown"]),
-            CommandLine::Shutdown { yes: false }
+            CommandLine::Shutdown {
+                yes: false,
+                json: false
+            }
         ));
         assert!(matches!(
             parse_cli(&["limina", "shutdown", "--yes"]),
-            CommandLine::Shutdown { yes: true }
+            CommandLine::Shutdown {
+                yes: true,
+                json: false
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "shutdown", "--yes", "--json"]),
+            CommandLine::Shutdown {
+                yes: true,
+                json: true
+            }
         ));
         assert!(matches!(
             parse_cli(&["limina", "shutdown", "-y"]),
-            CommandLine::Shutdown { yes: true }
+            CommandLine::Shutdown {
+                yes: true,
+                json: false
+            }
         ));
         assert!(matches!(
             parse_cli(&["limina", "setup"]),
             CommandLine::Setup
         ));
-        assert!(matches!(parse_cli(&["limina", "lock"]), CommandLine::Lock));
         assert!(matches!(
-            parse_cli(&["limina", "unlock"]),
-            CommandLine::Unlock
+            parse_cli(&["limina", "lock"]),
+            CommandLine::Lock { json: false }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "unlock", "--json"]),
+            CommandLine::Unlock { json: true }
         ));
         assert!(matches!(
             parse_cli(&["limina", "diag", "--json"]),
@@ -701,7 +852,7 @@ mod tests {
         assert!(matches!(
             parse_cli(&["limina", "block", "list"]),
             CommandLine::Block {
-                action: BlockCommand::List
+                action: BlockCommand::List { json: false }
             }
         ));
     }
@@ -964,6 +1115,44 @@ mod tests {
             parse_cli(&["limina", "away", "--json"]),
             CommandLine::Away { json: true }
         ));
+    }
+
+    #[test]
+    fn remaining_json_flags_parse_and_are_detected() {
+        let cases: &[&[&str]] = &[
+            &["limina", "peers", "--json"],
+            &["limina", "discover", "--json"],
+            &["limina", "network", "list", "--json"],
+            &["limina", "network", "create", "--json"],
+            &["limina", "network", "activate", "home", "--json"],
+            &["limina", "network", "leave", "--yes", "--json"],
+            &["limina", "network", "close", "--yes", "--json"],
+            &["limina", "network", "pause", "--json"],
+            &["limina", "network", "resume", "--json"],
+            &["limina", "topology", "show", "--json"],
+            &[
+                "limina", "topology", "link", "desk", "--side", "right", "--json",
+            ],
+            &[
+                "limina", "topology", "unlink", "desk", "--side", "right", "--json",
+            ],
+            &["limina", "reconnect", "--json"],
+            &["limina", "block", "list", "--json"],
+            &["limina", "block", "add", "Super+L", "--json"],
+            &["limina", "block", "remove", "Super+L", "--json"],
+            &["limina", "lock", "--json"],
+            &["limina", "unlock", "--json"],
+            &["limina", "shutdown", "--yes", "--json"],
+        ];
+        for args in cases {
+            let command = parse_cli(args);
+            assert!(
+                command.json_requested(),
+                "json_requested() false for {args:?}"
+            );
+        }
+        assert!(!parse_cli(&["limina", "peers"]).json_requested());
+        assert!(!parse_cli(&["limina", "network", "list"]).json_requested());
     }
 
     #[test]

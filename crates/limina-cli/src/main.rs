@@ -15,7 +15,7 @@ use cli::{Cli, CommandLine, FocusCommand, LeaseCommand, ToggleAction};
 use commands::{
     diag, discover, focus, layout, lease, network, pair, settings, setup, status, topology,
 };
-use support::{fail, resolve_socket, send_and_print, send_reply, send_to_socket};
+use support::{fail, fail_for, resolve_socket, send_and_print, send_reply, send_to_socket};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -27,9 +27,12 @@ async fn main() -> ExitCode {
             interface,
             exclude_interface,
             target,
-        } => match discover::discover_peers(timeout, interface, exclude_interface, target).await {
+            json,
+        } => match discover::discover_peers(timeout, interface, exclude_interface, target, json)
+            .await
+        {
             Ok(()) => ExitCode::SUCCESS,
-            Err(err) => fail(err),
+            Err(err) => fail_for(json, err),
         },
         CommandLine::Diag { json } => {
             let socket = cli
@@ -62,26 +65,30 @@ fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCod
             }
             return send_to_socket(control_socket, &command);
         }
-        CommandLine::Shutdown { yes } => {
+        CommandLine::Shutdown { yes, json } => {
             if let Err(err) = support::require_confirmation(
                 "Shut down Limina",
                 "on this device",
                 "This stops capture and exits the service.",
                 yes,
             ) {
-                return fail(err);
+                return fail_for(json, err);
             }
-            return send_to_socket(control_socket, &Command::Shutdown);
+            let socket = match resolve_socket(control_socket) {
+                Ok(socket) => socket,
+                Err(err) => return fail_for(json, err),
+            };
+            return send_reply(&socket, &Command::Shutdown, json);
         }
         command => command,
     };
     let socket = match resolve_socket(control_socket) {
         Ok(socket) => socket,
-        Err(err) => return fail(err),
+        Err(err) => return fail_for(command.json_requested(), err),
     };
     match command {
         CommandLine::Status { json, verbose } => status::status_command(&socket, json, verbose),
-        CommandLine::Peers => status::peers_command(&socket),
+        CommandLine::Peers { json } => status::peers_command(&socket, json),
         CommandLine::Topology { action } => topology::topology_command(&socket, action),
         CommandLine::Network { action } => network::network_command(&socket, action),
         CommandLine::Pair {
@@ -101,7 +108,7 @@ fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCod
         CommandLine::Conflict { action } => settings::conflict_command(&socket, action),
         CommandLine::Emergency { action } => settings::emergency_command(&socket, action),
         CommandLine::Watchdog { action } => settings::watchdog_command(&socket, action),
-        CommandLine::Reconnect => send_and_print(&socket, &Command::Reconnect),
+        CommandLine::Reconnect { json } => send_reply(&socket, &Command::Reconnect, json),
         CommandLine::Operate { peer, release } => {
             support::operate_command(&socket, peer.as_deref(), release)
         }
@@ -126,8 +133,8 @@ fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCod
             settings::update_remote_unlock(&socket, matches!(action, ToggleAction::On), json)
         }
         CommandLine::Block { action } => settings::block_command(&socket, action),
-        CommandLine::Lock => settings::update_focus_lock(&socket, true),
-        CommandLine::Unlock => settings::update_focus_lock(&socket, false),
+        CommandLine::Lock { json } => settings::update_focus_lock(&socket, true, json),
+        CommandLine::Unlock { json } => settings::update_focus_lock(&socket, false, json),
         CommandLine::Diag { json } => diag::diag_command(Some(&socket), json),
         CommandLine::Edge { side, along } => topology::edge_command(&socket, side, along),
         CommandLine::Layout { .. }

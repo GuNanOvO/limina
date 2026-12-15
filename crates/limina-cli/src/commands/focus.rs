@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use limina_ipc::Status;
 
-use crate::support::{fail, fetch_status, json_or_fail};
+use crate::support::{fetch_status_detailed, json_or_fail};
 
 fn focus_lines(status: &Status) -> Vec<String> {
     let focus = if status.peer.is_some() {
@@ -22,9 +22,9 @@ fn focus_lines(status: &Status) -> Vec<String> {
 }
 
 pub(crate) fn focus_status(socket: &Path, json: bool) -> ExitCode {
-    let status = match fetch_status(socket) {
+    let status = match fetch_status_detailed(socket) {
         Ok(status) => status,
-        Err(err) => return fail(err),
+        Err(err) => return err.exit(json),
     };
     let focus = status.peer.as_deref().map_or("self", |_| "remote");
     if json {

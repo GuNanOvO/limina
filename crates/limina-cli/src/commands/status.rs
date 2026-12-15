@@ -4,7 +4,8 @@ use std::process::ExitCode;
 use limina_ipc::{Command, Reply, Status};
 
 use crate::support::{
-    fail, fetch_status, send, short_id, status_detail_lines, status_summary_lines, yes_no,
+    fail, fail_for, fail_reply_for, fetch_status_detailed, json_or_fail, send, short_id,
+    status_detail_lines, status_summary_lines, yes_no,
 };
 
 fn status_summary_reply_lines(reply: &Reply) -> Result<Vec<String>, String> {
@@ -26,21 +27,21 @@ fn status_verbose_reply_lines(reply: &Reply) -> Vec<String> {
 pub(crate) fn status_command(socket: &Path, json: bool, verbose: bool) -> ExitCode {
     let reply = match send(socket, &Command::Status) {
         Ok(reply) => reply,
-        Err(err) => return fail(err),
+        Err(err) => return fail_for(json, err),
     };
     if !reply.ok {
-        return fail(reply.message);
+        return fail_reply_for(&reply, json);
     }
     if json {
         let Some(status) = reply.status.as_ref() else {
-            return fail("daemon returned no status");
+            return fail_for(json, "daemon returned no status");
         };
         return match status_json(status) {
             Ok(text) => {
                 println!("{text}");
                 ExitCode::SUCCESS
             }
-            Err(err) => fail(format!("status JSON: {err}")),
+            Err(err) => fail_for(json, format!("status JSON: {err}")),
         };
     }
     if verbose {
@@ -71,16 +72,32 @@ fn status_json(status: &Status) -> Result<String, serde_json::Error> {
     serde_json::to_string_pretty(&value)
 }
 
-pub(crate) fn peers_command(socket: &Path) -> ExitCode {
-    match fetch_status(socket) {
-        Ok(status) => {
-            for line in peer_lines(&status) {
-                println!("{line}");
-            }
-            ExitCode::SUCCESS
-        }
-        Err(err) => fail(err),
+pub(crate) fn peers_command(socket: &Path, json: bool) -> ExitCode {
+    let status = match fetch_status_detailed(socket) {
+        Ok(status) => status,
+        Err(err) => return err.exit(json),
+    };
+    if json {
+        return json_or_fail(&peers_json(&status));
     }
+    for line in peer_lines(&status) {
+        println!("{line}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn peers_json(status: &Status) -> serde_json::Value {
+    serde_json::json!({
+        "local": {
+            "peer_id": status.local_peer_id,
+            "name": status
+                .local_name
+                .as_deref()
+                .unwrap_or("Unnamed device"),
+            "connected": true,
+        },
+        "peers": status.peers,
+    })
 }
 
 fn peer_lines(status: &Status) -> Vec<String> {
@@ -377,5 +394,29 @@ mod tests {
             ..Status::default()
         };
         assert!(peer_lines(&unnamed)[1].contains("Unnamed device"));
+    }
+
+    #[test]
+    fn peers_json_contains_local_device_and_peer_records() {
+        let local_id = hex(&peer(1).0);
+        let remote_id = hex(&peer(2).0);
+        let status = Status {
+            local_peer_id: local_id.clone(),
+            local_name: None,
+            peers: vec![PeerView {
+                peer_id: remote_id.clone(),
+                name: "desk".to_owned(),
+                address: Some("192.0.2.20:7381".to_owned()),
+                connected: true,
+            }],
+            ..Status::default()
+        };
+        let value = peers_json(&status);
+        assert_eq!(value["local"]["peer_id"], local_id);
+        assert_eq!(value["local"]["name"], "Unnamed device");
+        assert_eq!(value["local"]["connected"], true);
+        assert_eq!(value["peers"][0]["peer_id"], remote_id);
+        assert_eq!(value["peers"][0]["name"], "desk");
+        assert_eq!(value["peers"][0]["connected"], true);
     }
 }
