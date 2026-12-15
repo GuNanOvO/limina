@@ -65,27 +65,6 @@ pub fn entry_motion_arms(edge: Side, events: &[InputEvent]) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LeasePolicy {
-    LocalPriority,
-    Shared,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TargetLease {
-    pub target: PeerId,
-    pub source: PeerId,
-    pub epoch: u64,
-    pub expires_at_ms: u64,
-    pub policy: LeasePolicy,
-}
-
-impl TargetLease {
-    pub fn is_expired(self, now_ms: u64) -> bool {
-        now_ms >= self.expires_at_ms
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
     Away,
     Locked,
@@ -111,105 +90,6 @@ pub enum InputDisposition {
     ConsumeLocally,
     ForwardTo(PeerId),
     Reject(RejectReason),
-}
-
-#[derive(Debug)]
-pub struct TargetLeaseState {
-    lease: Option<TargetLease>,
-    cooldown_until_ms: Option<u64>,
-    policy: LeasePolicy,
-}
-
-impl TargetLeaseState {
-    pub fn new(policy: LeasePolicy) -> Self {
-        Self {
-            lease: None,
-            cooldown_until_ms: None,
-            policy,
-        }
-    }
-
-    pub fn lease(&self) -> Option<TargetLease> {
-        self.lease
-    }
-
-    pub fn is_active(&self, now_ms: u64) -> bool {
-        self.lease.is_some_and(|lease| !lease.is_expired(now_ms))
-    }
-
-    pub fn clear(&mut self) {
-        self.lease = None;
-        self.cooldown_until_ms = None;
-    }
-
-    pub fn cooldown_until_ms(&self) -> Option<u64> {
-        self.cooldown_until_ms
-    }
-
-    pub fn try_acquire(
-        &mut self,
-        target: PeerId,
-        source: PeerId,
-        epoch: u64,
-        now_ms: u64,
-        ttl_ms: u64,
-    ) -> Result<TargetLease, RejectReason> {
-        if let Some(until) = self.cooldown_until_ms {
-            if now_ms < until {
-                return Err(RejectReason::Cooldown);
-            }
-            self.cooldown_until_ms = None;
-        }
-        if let Some(current) = self.lease {
-            if current.is_expired(now_ms) {
-                self.lease = None;
-            } else if current.source != source {
-                return Err(RejectReason::LeaseBusy);
-            }
-        }
-        let lease = TargetLease {
-            target,
-            source,
-            epoch,
-            expires_at_ms: now_ms.saturating_add(ttl_ms),
-            policy: self.policy,
-        };
-        self.lease = Some(lease);
-        Ok(lease)
-    }
-
-    pub fn release(&mut self, source: PeerId, epoch: u64) -> bool {
-        if self
-            .lease
-            .is_some_and(|lease| lease.source == source && lease.epoch == epoch)
-        {
-            self.lease = None;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn revoke_for_local_input(&mut self, now_ms: u64, cooldown_ms: u64) -> Option<TargetLease> {
-        let lease = self.lease.take()?;
-        if cooldown_ms > 0 {
-            self.cooldown_until_ms = Some(now_ms.saturating_add(cooldown_ms));
-        }
-        Some(lease)
-    }
-
-    pub fn inbound(&self, source: PeerId, now_ms: u64) -> Result<TargetLease, RejectReason> {
-        let Some(lease) = self.lease else {
-            return Err(RejectReason::NoLease);
-        };
-        if lease.is_expired(now_ms) {
-            return Err(RejectReason::LeaseExpired);
-        }
-        if lease.source != source {
-            return Err(RejectReason::SourceMismatch);
-        }
-        Ok(lease)
-    }
 }
 
 /// Whether this node is currently sending its physical input somewhere.
@@ -1248,30 +1128,6 @@ pub fn route_local_input(
     InputDisposition::ForwardTo(focus.expect("focus checked above"))
 }
 
-pub fn route_remote_input(
-    presence: NetworkPresence,
-    session: PlatformSession,
-    state: &TargetLeaseState,
-    source: PeerId,
-    now_ms: u64,
-) -> Result<TargetLease, RejectReason> {
-    if presence != NetworkPresence::Active {
-        return Err(match presence {
-            NetworkPresence::Away => RejectReason::Away,
-            NetworkPresence::Left | NetworkPresence::Closed => RejectReason::Unreachable,
-            NetworkPresence::Active => unreachable!(),
-        });
-    }
-    match session {
-        PlatformSession::Allowed => {}
-        PlatformSession::Locked => return Err(RejectReason::Locked),
-        PlatformSession::Inactive | PlatformSession::Unknown | PlatformSession::Blocked => {
-            return Err(RejectReason::SessionUnavailable);
-        }
-    }
-    state.inbound(source, now_ms)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1280,85 +1136,43 @@ mod tests {
     const B: PeerId = PeerId([0xbb; 16]);
     const C: PeerId = PeerId([0xcc; 16]);
 
-    fn state() -> TargetLeaseState {
-        TargetLeaseState::new(LeasePolicy::LocalPriority)
-    }
-
     #[test]
-    fn presence_allows_inbound_only_when_active() {
-        let allowed = PlatformSession::Allowed;
-        let mut lease_state = state();
-        lease_state.try_acquire(B, A, 1, 100, 100).expect("lease");
-
-        assert!(route_remote_input(NetworkPresence::Active, allowed, &lease_state, A, 110).is_ok());
+    fn presence_and_session_allow_inbound_only_when_active_and_allowed() {
+        let normal = UnlockContinuity::Normal;
+        let allowed = |presence, session| {
+            inbound_allowed_with_continuity(presence, session, false, normal, A, 110)
+        };
         assert_eq!(
-            route_remote_input(NetworkPresence::Away, allowed, &lease_state, A, 110),
+            allowed(NetworkPresence::Active, PlatformSession::Allowed),
+            Ok(())
+        );
+        assert_eq!(
+            allowed(NetworkPresence::Away, PlatformSession::Allowed),
             Err(RejectReason::Away)
         );
         assert_eq!(
-            route_remote_input(NetworkPresence::Left, allowed, &lease_state, A, 110),
+            allowed(NetworkPresence::Left, PlatformSession::Allowed),
             Err(RejectReason::Unreachable)
         );
         assert_eq!(
-            route_remote_input(NetworkPresence::Closed, allowed, &lease_state, A, 110),
+            allowed(NetworkPresence::Closed, PlatformSession::Allowed),
             Err(RejectReason::Unreachable)
         );
-    }
-
-    #[test]
-    fn platform_session_is_independent_of_capture() {
-        let mut lease_state = state();
-        lease_state.try_acquire(B, A, 1, 100, 100).expect("lease");
-
         assert_eq!(
-            route_remote_input(
-                NetworkPresence::Active,
-                PlatformSession::Locked,
-                &lease_state,
-                A,
-                110
-            ),
+            allowed(NetworkPresence::Active, PlatformSession::Locked),
             Err(RejectReason::Locked)
         );
         assert_eq!(
-            route_remote_input(
-                NetworkPresence::Active,
-                PlatformSession::Inactive,
-                &lease_state,
-                A,
-                110
-            ),
+            allowed(NetworkPresence::Active, PlatformSession::Inactive),
             Err(RejectReason::SessionUnavailable)
         );
         assert_eq!(
-            route_remote_input(
-                NetworkPresence::Active,
-                PlatformSession::Unknown,
-                &lease_state,
-                A,
-                110
-            ),
+            allowed(NetworkPresence::Active, PlatformSession::Unknown),
             Err(RejectReason::SessionUnavailable)
         );
         assert_eq!(
-            route_remote_input(
-                NetworkPresence::Active,
-                PlatformSession::Blocked,
-                &lease_state,
-                A,
-                110
-            ),
+            allowed(NetworkPresence::Active, PlatformSession::Blocked),
             Err(RejectReason::SessionUnavailable)
-        );
-        assert!(
-            route_remote_input(
-                NetworkPresence::Active,
-                PlatformSession::Allowed,
-                &lease_state,
-                A,
-                110
-            )
-            .is_ok()
         );
     }
 
@@ -1415,96 +1229,42 @@ mod tests {
     }
 
     #[test]
-    fn target_accepts_one_source_and_rejects_busy() {
-        let mut lease_state = state();
-        let lease = lease_state.try_acquire(B, A, 7, 100, 50).expect("first");
-        assert_eq!(lease.target, B);
-        assert_eq!(lease.source, A);
-        assert_eq!(lease.epoch, 7);
-        assert_eq!(lease.expires_at_ms, 150);
-        assert_eq!(lease.policy, LeasePolicy::LocalPriority);
-
-        assert_eq!(
-            lease_state.try_acquire(B, C, 8, 120, 50),
-            Err(RejectReason::LeaseBusy)
-        );
-        let refreshed = lease_state.try_acquire(B, A, 8, 120, 50).expect("refresh");
-        assert_eq!(refreshed.epoch, 8);
-        assert_eq!(refreshed.expires_at_ms, 170);
-    }
-
-    #[test]
-    fn expired_lease_is_rejected_and_can_be_replaced() {
-        let mut lease_state = state();
-        lease_state.try_acquire(B, A, 1, 100, 10).expect("lease");
-        assert_eq!(
-            route_remote_input(
-                NetworkPresence::Active,
-                PlatformSession::Allowed,
-                &lease_state,
-                A,
-                110
-            ),
-            Err(RejectReason::LeaseExpired)
-        );
-        let replacement = lease_state
-            .try_acquire(B, C, 2, 110, 10)
-            .expect("replacement");
-        assert_eq!(replacement.source, C);
-    }
-
-    #[test]
     fn inbound_rejects_missing_and_wrong_source() {
-        let lease_state = state();
-        assert_eq!(
-            route_remote_input(
-                NetworkPresence::Active,
-                PlatformSession::Allowed,
-                &lease_state,
-                A,
-                1
-            ),
-            Err(RejectReason::NoLease)
-        );
+        let book = LeaseBook::new();
+        assert_eq!(book.inbound_allows(A, 1, 1), Err(RejectReason::NoLease));
 
-        let mut lease_state = state();
-        lease_state.try_acquire(B, A, 1, 0, 100).expect("lease");
+        let mut book = LeaseBook::new();
+        book.accept_claim(B, A, 1, 0, 100).expect("lease");
         assert_eq!(
-            route_remote_input(
-                NetworkPresence::Active,
-                PlatformSession::Allowed,
-                &lease_state,
-                C,
-                1
-            ),
+            book.inbound_allows(C, 1, 1),
             Err(RejectReason::SourceMismatch)
         );
     }
 
     #[test]
     fn local_input_revokes_and_sets_cooldown() {
-        let mut lease_state = state();
-        lease_state.try_acquire(B, A, 1, 100, 100).expect("lease");
-        let revoked = lease_state
-            .revoke_for_local_input(120, 50)
+        let mut book = LeaseBook::new();
+        book.accept_claim(B, A, 1, 100, 100).expect("lease");
+        let revoked = book
+            .revoke_inbound_for_local_input(120, 50)
             .expect("revoked");
         assert_eq!(revoked.source, A);
-        assert_eq!(lease_state.cooldown_until_ms(), Some(170));
+        assert_eq!(book.cooldown_until_ms(), Some(170));
         assert_eq!(
-            lease_state.try_acquire(B, A, 2, 130, 100),
+            book.accept_claim(B, A, 2, 130, 100),
             Err(RejectReason::Cooldown)
         );
-        assert!(lease_state.try_acquire(B, A, 2, 170, 100).is_ok());
+        assert!(book.accept_claim(B, A, 2, 170, 100).is_ok());
     }
 
     #[test]
     fn release_requires_matching_source_and_epoch() {
-        let mut lease_state = state();
-        lease_state.try_acquire(B, A, 4, 0, 100).expect("lease");
-        assert!(!lease_state.release(A, 3));
-        assert!(lease_state.release(A, 4));
-        assert!(lease_state.lease().is_none());
-        assert!(!lease_state.release(A, 4));
+        let mut book = LeaseBook::new();
+        book.accept_claim(B, A, 4, 0, 100).expect("lease");
+        assert!(book.clear_inbound_if(A, 3).is_none());
+        assert!(book.clear_inbound_if(A, 4).is_some());
+        assert!(book.inbound().is_none());
+        assert!(book.clear_inbound_if(A, 4).is_none());
     }
 
     #[test]
@@ -1693,13 +1453,13 @@ mod tests {
 
     #[test]
     fn lease_active_tracks_expiry_and_clear() {
-        let mut lease = TargetLeaseState::new(LeasePolicy::LocalPriority);
-        assert!(!lease.is_active(0));
-        lease.try_acquire(B, A, 1, 10, 5).expect("lease");
-        assert!(lease.is_active(14));
-        assert!(!lease.is_active(15));
-        lease.clear();
-        assert!(lease.lease().is_none());
+        let mut book = LeaseBook::new();
+        assert!(!book.has_active_inbound(0));
+        book.accept_claim(B, A, 1, 10, 5).expect("lease");
+        assert!(book.has_active_inbound(14));
+        assert!(!book.has_active_inbound(15));
+        book.clear_leases();
+        assert!(book.inbound().is_none());
     }
 
     #[test]
@@ -1733,6 +1493,7 @@ mod tests {
         let mut book = LeaseBook::new();
         let accepted = book.accept_claim(B, A, 4, 100, 50).expect("claim");
         assert_eq!(accepted.inbound.source, A);
+        assert_eq!(accepted.inbound.expires_at_ms, 150);
         assert!(accepted.cancelled_outbound.is_none());
         assert_eq!(
             book.accept_claim(B, C, 5, 110, 50),
@@ -1740,11 +1501,17 @@ mod tests {
         );
         let refreshed = book.accept_claim(B, A, 5, 120, 50).expect("refresh");
         assert_eq!(refreshed.inbound.epoch, 5);
+        assert_eq!(refreshed.inbound.expires_at_ms, 170);
         assert_eq!(book.inbound_allows(A, 5, 130), Ok(refreshed.inbound));
         assert_eq!(
             book.inbound_allows(A, 5, 170),
             Err(RejectReason::LeaseExpired)
         );
+        let replacement = book
+            .accept_claim(B, C, 2, 170, 10)
+            .expect("replace expired inbound");
+        assert_eq!(replacement.inbound.source, C);
+        assert!(replacement.cancelled_outbound.is_none());
     }
 
     #[test]

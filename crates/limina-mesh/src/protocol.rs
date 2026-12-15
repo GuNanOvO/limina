@@ -149,13 +149,6 @@ pub enum MeshMessage {
         from: String,
         side: String,
     },
-    /// A member admitted a new node. Only members may attest joins.
-    NetworkMemberJoined {
-        network: String,
-        epoch: u64,
-        inviter: String,
-        member: MemberInfo,
-    },
     /// The named peer is temporarily away but remains a member.
     NetworkMemberPresence {
         network: String,

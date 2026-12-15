@@ -60,7 +60,6 @@ pub(crate) fn reliable_message(message: &MeshMessage) -> bool {
         | MeshMessage::NetworkClosed { .. }
         | MeshMessage::NetworkMemberPresence { .. }
         | MeshMessage::NetworkMemberLeft { .. }
-        | MeshMessage::NetworkMemberJoined { .. }
         | MeshMessage::NetworkSnapshot { .. }
         | MeshMessage::Topology { .. }
         | MeshMessage::Clipboard { .. } => true,

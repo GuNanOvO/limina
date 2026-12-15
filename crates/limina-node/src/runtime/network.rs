@@ -1740,15 +1740,6 @@ impl Runtime {
                 self.on_network_snapshot(peer, network, epoch, members, topology)
                     .await
             }
-            MeshMessage::NetworkMemberJoined {
-                network,
-                epoch,
-                inviter,
-                member,
-            } => {
-                self.on_member_joined(peer, network, epoch, inviter, member)
-                    .await
-            }
             MeshMessage::NetworkMemberPresence {
                 network,
                 epoch,
@@ -1951,74 +1942,6 @@ impl Runtime {
             &self.connected,
         );
         let _ = reply.send(Reply::ok("network active", None));
-    }
-
-    pub(super) async fn on_member_joined(
-        &mut self,
-        peer: PeerId,
-        network: String,
-        epoch: u64,
-        inviter: String,
-        member: MemberInfo,
-    ) {
-        let active = self
-            .network_state
-            .lock()
-            .expect("network state mutex")
-            .active()
-            .map(ToOwned::to_owned);
-        if active.as_deref() != Some(network.as_str()) {
-            return;
-        }
-        let sender = parse_peer(&inviter);
-        if sender != Some(peer) {
-            return;
-        }
-        {
-            let state = self.network_state.lock().expect("network state mutex");
-            if epoch < state.membership_epoch() {
-                return;
-            }
-        }
-        let inviter_is_member = self
-            .peer_store
-            .lock()
-            .expect("peer store mutex")
-            .contains_in(&network, peer);
-        if !inviter_is_member {
-            return;
-        }
-        if member.peer_id == hex(&self.local.0) {
-            return;
-        }
-        let Some(record) = member_record(&member, &network) else {
-            return;
-        };
-        {
-            let mut store = self.peer_store.lock().expect("peer store mutex");
-            if store.contains_in(&network, record.peer_id) {
-                return;
-            }
-            let _ = store.insert_if_absent(record);
-        }
-        {
-            let mut state = self.network_state.lock().expect("network state mutex");
-            let _ = state.add_member(parse_peer(&member.peer_id).unwrap_or(peer), &member.name);
-        }
-        refresh_network_status(
-            &self.shared_status,
-            &self.network_state,
-            &self.peer_store,
-            &self.connected,
-        );
-        sync_layout_from_topology(
-            &self.network_state,
-            &self.layout,
-            &self.layout_path,
-            &self.shared_status,
-            self.local,
-        );
-        self.mesh.reload();
     }
 
     pub(super) async fn on_away(&mut self, reply: oneshot::Sender<Reply>) {

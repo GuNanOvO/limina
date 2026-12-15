@@ -1,7 +1,6 @@
 use limina_node::input_state::{
-    CaptureIntent, InputDisposition, InputOrigin, LeasePolicy, NetworkPresence, PlatformSession,
-    RejectReason, TargetLeaseState, edge_allowed, inbound_allowed, origin_allowed,
-    route_local_input,
+    CaptureIntent, InputDisposition, InputOrigin, LeaseBook, NetworkPresence, PlatformSession,
+    RejectReason, edge_allowed, inbound_allowed, origin_allowed, route_local_input,
 };
 use limina_proto::PeerId;
 
@@ -102,16 +101,19 @@ fn unreachable_target_stays_local_instead_of_being_dropped() {
 
 #[test]
 fn lease_rejection_reasons_are_available_to_the_source() {
-    let mut lease = TargetLeaseState::new(LeasePolicy::LocalPriority);
+    let mut lease = LeaseBook::new();
     assert_eq!(
         lease
-            .try_acquire(B, A, 1, 100, 10)
-            .map(|lease| lease.source),
+            .accept_claim(B, A, 1, 100, 10)
+            .map(|accepted| accepted.inbound.source),
         Ok(A)
     );
     assert_eq!(
-        lease.try_acquire(B, PeerId([0xcc; 16]), 2, 105, 10),
+        lease.accept_claim(B, PeerId([0xcc; 16]), 2, 105, 10),
         Err(RejectReason::LeaseBusy)
     );
-    assert_eq!(lease.inbound(A, 111), Err(RejectReason::LeaseExpired));
+    assert_eq!(
+        lease.inbound_allows(A, 1, 111),
+        Err(RejectReason::LeaseExpired)
+    );
 }
