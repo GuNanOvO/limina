@@ -512,9 +512,31 @@ struct WindowsState {
 }
 
 impl WindowsState {
+    fn attach_before_injection(&mut self) -> std::io::Result<()> {
+        if self.privileged {
+            security::attach_input_desktop()?;
+            self.desktop_attached = true;
+        }
+        Ok(())
+    }
+
+    fn attach_before_release(&mut self) {
+        if self.privileged {
+            match security::attach_input_desktop_for_release(self.allow_secure_desktop) {
+                Ok(()) => self.desktop_attached = true,
+                Err(err) => {
+                    tracing::warn!(%err, "input desktop unavailable before key release");
+                }
+            }
+        }
+    }
+
     fn release_injected(&mut self) {
+        self.attach_before_release();
         if let Some(injector) = self.injector.as_mut() {
-            let _ = injector.release_all();
+            if let Err(err) = injector.release_all() {
+                tracing::warn!(%err, "releasing injected input failed");
+            }
         }
     }
 
@@ -720,6 +742,7 @@ impl HelperBackend for WindowsState {
         if let Err(err) = pause_result {
             return Reply::error(err.to_string());
         }
+        self.attach_before_release();
         match self.injector.as_mut() {
             Some(injector) => match injector.release_all() {
                 Ok(()) => Reply::ok("released"),
@@ -737,6 +760,7 @@ impl HelperBackend for WindowsState {
         if restored {
             self.note_restored_cursor();
         }
+        self.attach_before_release();
         let reply = match self.injector.as_mut() {
             Some(injector) => match injector.release_all() {
                 Ok(()) => Reply::ok("released"),
@@ -808,12 +832,9 @@ impl HelperBackend for WindowsState {
         if batch_is_warp(batch) {
             self.reset_edge_latch();
         }
-        if self.privileged {
-            if let Err(err) = security::attach_input_desktop() {
-                self.release_injected();
-                return Reply::error(format!("input desktop unavailable: {err}"));
-            }
-            self.desktop_attached = true;
+        if let Err(err) = self.attach_before_injection() {
+            self.release_injected();
+            return Reply::error(format!("input desktop unavailable: {err}"));
         }
         if self.injector.is_none() {
             match Injector::new() {
@@ -860,13 +881,10 @@ impl HelperBackend for WindowsState {
         if batch_is_warp(batch) {
             self.reset_edge_latch();
         }
-        if self.privileged {
-            if let Err(err) = security::attach_input_desktop() {
-                self.release_injected();
-                tracing::warn!(%err, "fast apply skipped: input desktop unavailable");
-                return None;
-            }
-            self.desktop_attached = true;
+        if let Err(err) = self.attach_before_injection() {
+            self.release_injected();
+            tracing::warn!(%err, "fast apply skipped: input desktop unavailable");
+            return None;
         }
         if self.injector.is_none() {
             if let Ok(value) = Injector::new() {
@@ -915,6 +933,7 @@ impl Drop for WindowsState {
         if let Some(capture) = self.capture.as_mut() {
             capture.restore_cursor();
         }
+        self.release_injected();
         self.restore_mouse_keys();
         if self.privileged && self.desktop_attached {
             if let Err(err) = security::restore_default_desktop() {
@@ -1039,8 +1058,11 @@ impl Session for WindowsState {
             // closed channel before the process or connection teardown.
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+        self.attach_before_release();
         if let Some(injector) = self.injector.as_mut() {
-            let _ = injector.release_all();
+            if let Err(err) = injector.release_all() {
+                tracing::warn!(%err, "finish key release failed");
+            }
         }
         self.restore_mouse_keys();
         self.write.close().await;

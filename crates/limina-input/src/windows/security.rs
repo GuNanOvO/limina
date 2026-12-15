@@ -182,8 +182,8 @@ pub fn block_reason_privileged(
 
 #[cfg(target_os = "windows")]
 pub use win32::{
-    attach_input_desktop, capture_block_reason, capture_block_reason_privileged,
-    restore_default_desktop,
+    attach_input_desktop, attach_input_desktop_for_release, capture_block_reason,
+    capture_block_reason_privileged, restore_default_desktop,
 };
 
 #[cfg(not(target_os = "windows"))]
@@ -463,6 +463,21 @@ mod win32 {
         // SAFETY: SetThreadDesktop does not transfer handle ownership.
         unsafe { CloseDesktop(desktop) };
         if ok == 0 { Err(error) } else { Ok(()) }
+    }
+
+    /// Attach before a release when the privileged helper owns the current
+    /// input desktop. When secure-desktop injection is disabled, keep the
+    /// thread on the desktop where the keys/buttons were originally injected
+    /// instead of sending a stray release onto Winlogon/UAC.
+    pub fn attach_input_desktop_for_release(allow_secure_desktop: bool) -> io::Result<()> {
+        if !allow_secure_desktop {
+            if let DesktopQuery::Named(name) = input_desktop_query() {
+                if secure_desktop(&name) {
+                    return Ok(());
+                }
+            }
+        }
+        attach_input_desktop()
     }
 
     /// Best-effort restore of the interactive default desktop on helper
