@@ -199,6 +199,11 @@ pub(crate) mod autostart {
         set_at(&path, enabled)
     }
 
+    pub(crate) fn is_enabled() -> io::Result<bool> {
+        let path = path().ok_or_else(|| io::Error::other("no home directory"))?;
+        Ok(path.exists())
+    }
+
     fn path_from(base: &Path) -> PathBuf {
         base.join("autostart/limina.desktop")
     }

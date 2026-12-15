@@ -13,6 +13,7 @@ pub enum Integrity {
     MediumPlus,
     High,
     System,
+    Protected,
 }
 
 // Windows SDK integrity boundaries. The Windows target uses the canonical
@@ -32,6 +33,9 @@ mod rid {
     /// `SECURITY_MANDATORY_SYSTEM_RID`.
     pub const SYSTEM: u32 =
         windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_SYSTEM_RID as u32;
+    /// `SECURITY_MANDATORY_PROTECTED_PROCESS_RID`.
+    pub const PROTECTED: u32 =
+        windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_PROTECTED_PROCESS_RID as u32;
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -41,9 +45,10 @@ mod rid {
     pub const MEDIUM: u32 = 0x2000;
     pub const HIGH: u32 = 0x3000;
     pub const SYSTEM: u32 = 0x4000;
+    pub const PROTECTED: u32 = 0x5000;
 }
 
-use rid::{HIGH, LOW, MEDIUM, SYSTEM};
+use rid::{HIGH, LOW, MEDIUM, PROTECTED, SYSTEM};
 
 /// Map a token integrity RID onto the policy level.
 ///
@@ -65,8 +70,10 @@ pub fn integrity_from_rid(rid: u32, ui_access: bool) -> Integrity {
         }
     } else if rid < SYSTEM {
         Integrity::High
-    } else {
+    } else if rid < PROTECTED {
         Integrity::System
+    } else {
+        Integrity::Protected
     }
 }
 
@@ -592,7 +599,8 @@ mod tests {
             (0x3000, false, Integrity::High),
             (0x3fff, false, Integrity::High),
             (0x4000, false, Integrity::System),
-            (0x5000, false, Integrity::System),
+            (0x5000, false, Integrity::Protected),
+            (0x5000, true, Integrity::Protected),
         ] {
             assert_eq!(
                 integrity_from_rid(rid, ui_access),

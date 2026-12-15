@@ -217,6 +217,12 @@ jobs:
             @sign
           if (-not (Test-Path $msi -PathType Leaf)) { throw "Windows MSI missing: $msi" }
           Write-Output "windows package signed: $($sign.Count -gt 0)"
+      - name: Smoke-test Windows MSI
+        shell: pwsh
+        run: |
+          $msi = Get-ChildItem dist/windows/*-windows-x86_64*.msi | Select-Object -First 1
+          if (-not $msi) { throw "Windows MSI missing for smoke test" }
+          ./packaging/windows/acceptance/msi-smoke.ps1 -MsiPath $msi.FullName
       - name: Upload Windows packages
         uses: actions/upload-artifact@v4
         with:

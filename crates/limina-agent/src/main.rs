@@ -150,9 +150,14 @@ fn main() -> eframe::Result<()> {
     }
     let mut settings = Settings::load();
     settings.apply_language();
-    // Keep the user's autostart choice and the user autostart file in sync;
-    // packages no longer install one by default.
-    let _ = settings.set_autostart(settings.autostart);
+    // Never delete an existing package-created autostart entry on launch. If
+    // the platform entry exists but the settings file does not record it yet
+    // (for example an MSI Autostart feature), adopt it; if settings request
+    // autostart, ensure the entry exists.
+    let autostart = settings.autostart || crate::platform::autostart::is_enabled().unwrap_or(false);
+    if autostart {
+        let _ = settings.set_autostart(true);
+    }
     let start_view = match args.view {
         Some(StartView::Status) | None => View::Status,
         Some(StartView::Pair) => View::Pairing,

@@ -102,7 +102,7 @@ const VK_LCONTROL: u16 = 0xA2;
 /// leaves a phantom Shift latched, so the hook filters the raw records.
 pub fn is_synthetic_modifier(scan: u32, vk: u16) -> bool {
     (vk == VK_LCONTROL && scan == 0x021D)
-        || (matches!(vk, VK_LSHIFT | VK_RSHIFT) && matches!(scan, 0x02A | 0x036))
+        || (matches!(vk, VK_LSHIFT | VK_RSHIFT) && matches!(scan, 0x022A | 0x0236))
 }
 
 /// Translate a low-level keyboard hook record to a canonical key event.
@@ -509,9 +509,11 @@ mod tests {
     fn synthetic_altgr_and_keypad_shift_are_recognized() {
         assert!(is_synthetic_modifier(0x021D, 0xA2));
         assert!(!is_synthetic_modifier(0x01D, 0xA2));
-        assert!(is_synthetic_modifier(0x02A, 0xA0));
-        assert!(is_synthetic_modifier(0x036, 0xA1));
-        assert!(!is_synthetic_modifier(0x02A, 0x10));
+        assert!(is_synthetic_modifier(0x022A, 0xA0));
+        assert!(is_synthetic_modifier(0x0236, 0xA1));
+        assert!(!is_synthetic_modifier(0x02A, 0xA0));
+        assert!(!is_synthetic_modifier(0x036, 0xA1));
+        assert!(!is_synthetic_modifier(0x022A, 0x10));
     }
 
     #[test]

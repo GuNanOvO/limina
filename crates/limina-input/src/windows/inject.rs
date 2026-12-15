@@ -76,12 +76,14 @@ impl Injector {
             }
             match event.kind {
                 EV_KEY if is_button(event.code) => {
+                    self.flush(&mut pending)?;
                     if let Some(input) = button_input(event.code, event.value != 0) {
                         self.held.observe(event);
                         self.send(&[input])?;
                     }
                 }
                 EV_KEY => {
+                    self.flush(&mut pending)?;
                     if let Some(input) = key_input(event.code, event.value != 0) {
                         self.held.observe(event);
                         self.send(&[input])?;

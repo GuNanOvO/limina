@@ -130,14 +130,53 @@ pub(crate) mod autostart {
     use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     #[cfg(windows)]
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
-        RegOpenKeyExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey,
+        RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
 
     #[cfg(windows)]
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     #[cfg(windows)]
     const VALUE_NAME: &str = "Limina";
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn is_enabled() -> io::Result<bool> {
+        #[cfg(windows)]
+        {
+            let key = open_run_key(KEY_QUERY_VALUE)?;
+            let name = wide(VALUE_NAME);
+            let mut kind = 0u32;
+            let mut size = 0u32;
+            // SAFETY: `key` is open for KEY_QUERY_VALUE and `name` is
+            // NUL-terminated; null data with a zero size is a size query.
+            let status = unsafe {
+                RegQueryValueExW(
+                    key,
+                    name.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut kind,
+                    std::ptr::null_mut(),
+                    &mut size,
+                )
+            };
+            // SAFETY: `key` came from RegOpenKeyExW and is closed exactly once.
+            unsafe { RegCloseKey(key) };
+            if status == 0 {
+                Ok(true)
+            } else if status == ERROR_FILE_NOT_FOUND {
+                Ok(false)
+            } else {
+                Err(io::Error::from_raw_os_error(status as i32))
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                crate::i18n::t(crate::i18n::Key::CapabilitiesUnsupported),
+            ))
+        }
+    }
 
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn set(enabled: bool) -> io::Result<()> {
@@ -171,19 +210,12 @@ pub(crate) mod autostart {
     }
 
     #[cfg(windows)]
-    fn open_run_key() -> io::Result<HKEY> {
+    fn open_run_key(access: u32) -> io::Result<HKEY> {
         let key_name = wide(RUN_KEY);
         let mut key: HKEY = std::ptr::null_mut();
         // SAFETY: the key name is NUL-terminated and `key` is writable.
-        let status = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                key_name.as_ptr(),
-                0,
-                KEY_SET_VALUE,
-                &mut key,
-            )
-        };
+        let status =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key_name.as_ptr(), 0, access, &mut key) };
         if status == 0 {
             Ok(key)
         } else {
@@ -193,7 +225,7 @@ pub(crate) mod autostart {
 
     #[cfg(windows)]
     fn set_run_value(value: &str) -> io::Result<()> {
-        let key = open_run_key()?;
+        let key = open_run_key(KEY_SET_VALUE)?;
         let name = wide(VALUE_NAME);
         let data: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: `key` is open for KEY_SET_VALUE, `name` is NUL-terminated,
@@ -219,7 +251,7 @@ pub(crate) mod autostart {
 
     #[cfg(windows)]
     fn delete_run_value() -> io::Result<()> {
-        let key = open_run_key()?;
+        let key = open_run_key(KEY_SET_VALUE)?;
         let name = wide(VALUE_NAME);
         // SAFETY: `key` is open for KEY_SET_VALUE and `name` is terminated.
         let status = unsafe { RegDeleteValueW(key, name.as_ptr()) };

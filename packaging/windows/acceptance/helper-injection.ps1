@@ -19,6 +19,12 @@ if ($LockTest -and $Password -eq '') {
 $resolvedHelper = (Resolve-Path -LiteralPath $HelperExe).Path
 $session = (Get-Process -Id $PID).SessionId
 $exe = (Get-Process -Id $PID).Path
+$pipeName = $Pipe -replace '^\\\\\.\\pipe\\', ''
+if ($pipeName -notmatch ('[^0-9]' + $session + '$')) {
+    if ($pipeName -match '[0-9]$') { $pipeName += '-' }
+    $pipeName += $session
+}
+$Pipe = '\\.\pipe\' + $pipeName
 $lines = New-Object System.Collections.Generic.List[string]
 function Log([string]$Message) {
     $lines.Add($Message)
