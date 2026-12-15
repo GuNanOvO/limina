@@ -83,24 +83,35 @@ enum EdgeTransition {
 #[derive(Debug, Default)]
 struct EdgeLatch {
     last_edge: Option<(u16, &'static str)>,
+    restored_edge: Option<(u16, &'static str)>,
 }
 
 impl EdgeLatch {
     fn reset(&mut self) {
         self.last_edge = None;
+        self.restored_edge = None;
     }
 
-    /// Clear the latch only if the cursor is no longer on the same edge. A
-    /// capture release can leave the cursor parked on the crossed edge;
-    /// forgetting that edge would immediately report it again as a fresh
-    /// crossing and bounce focus back to the peer.
-    fn reset_when_departed(&mut self, current: Option<(u16, &'static str)>) {
-        if current != self.last_edge {
-            self.last_edge = None;
-        }
+    /// A release restores the cursor to the position saved at capture start,
+    /// which is normally the outer edge that triggered the crossing. Ignore
+    /// that edge until the cursor departs, and suppress the departure cancel:
+    /// the restored pixel is state from before the capture, not a new crossing.
+    fn suppress_restored(&mut self, current: Option<(u16, &'static str)>) {
+        self.last_edge = current;
+        self.restored_edge = current;
     }
 
     fn update(&mut self, current: Option<(u16, &'static str)>) -> EdgeTransition {
+        if let Some(restored) = self.restored_edge {
+            if current == Some(restored) {
+                return EdgeTransition::None;
+            }
+            self.restored_edge = None;
+            self.last_edge = None;
+            if current.is_none() {
+                return EdgeTransition::None;
+            }
+        }
         if current == self.last_edge {
             return EdgeTransition::None;
         }
@@ -323,6 +334,11 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         .clone()
         .or_else(|| default_log_path(args.session));
     init_logging(log_file.as_deref());
+    // A previously killed helper could leave system cursors replaced. A fresh
+    // helper always heals that state before accepting input.
+    if !display::restore_cursor_visibility() {
+        tracing::warn!("restoring system cursors at helper startup failed");
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -465,11 +481,11 @@ impl WindowsState {
         self.edge_latch.reset();
     }
 
-    fn reset_edge_latch_when_departed(&mut self) {
+    fn note_restored_cursor(&mut self) {
         let current = display::cursor_position()
             .and_then(|(x, y)| display::edge_at(&self.monitors, x, y, 1))
             .map(|edge| (edge.output, edge.side));
-        self.edge_latch.reset_when_departed(current);
+        self.edge_latch.suppress_restored(current);
     }
 
     /// Report the current integrity state. `initial` starts a new connection
@@ -611,11 +627,19 @@ impl HelperBackend for WindowsState {
     }
 
     async fn release(&mut self) -> Reply {
-        self.reset_edge_latch_when_departed();
-        if let Some(capture) = self.capture.as_mut() {
-            if let Err(err) = capture.pause().await {
-                return Reply::error(err.to_string());
-            }
+        let cursor_managed = self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.cursor_managed());
+        let pause_result = match self.capture.as_mut() {
+            Some(capture) => capture.pause().await,
+            None => Ok(()),
+        };
+        if cursor_managed {
+            self.note_restored_cursor();
+        }
+        if let Err(err) = pause_result {
+            return Reply::error(err.to_string());
         }
         match self.injector.as_mut() {
             Some(injector) => match injector.release_all() {
@@ -627,7 +651,13 @@ impl HelperBackend for WindowsState {
     }
 
     async fn release_all(&mut self) -> Reply {
-        self.reset_edge_latch_when_departed();
+        let restored = self
+            .capture
+            .as_mut()
+            .is_some_and(|capture| capture.restore_cursor());
+        if restored {
+            self.note_restored_cursor();
+        }
         let reply = match self.injector.as_mut() {
             Some(injector) => match injector.release_all() {
                 Ok(()) => Reply::ok("released"),
@@ -654,6 +684,13 @@ impl HelperBackend for WindowsState {
         }
         if self.blocked {
             self.release_injected();
+            let restored = self
+                .capture
+                .as_mut()
+                .is_some_and(|capture| capture.restore_cursor());
+            if restored {
+                self.note_restored_cursor();
+            }
             self.restore_mouse_keys();
             return Reply::error("capture blocked by the Windows integrity boundary");
         }
@@ -692,6 +729,13 @@ impl HelperBackend for WindowsState {
         }
         if self.blocked {
             self.release_injected();
+            let restored = self
+                .capture
+                .as_mut()
+                .is_some_and(|capture| capture.restore_cursor());
+            if restored {
+                self.note_restored_cursor();
+            }
             self.restore_mouse_keys();
             return None;
         }
@@ -720,6 +764,16 @@ impl HelperBackend for WindowsState {
     }
 
     async fn shutdown(&mut self) -> Reply {
+        let cursor_managed = self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.cursor_managed());
+        if let Some(capture) = self.capture.as_mut() {
+            let _ = capture.pause().await;
+        }
+        if cursor_managed {
+            self.note_restored_cursor();
+        }
         let reply = Reply::ok("shutdown");
         let _ = self.write.send(reply.clone().into_wire()).await;
         self.stopping = true;
@@ -729,6 +783,9 @@ impl HelperBackend for WindowsState {
 
 impl Drop for WindowsState {
     fn drop(&mut self) {
+        if let Some(capture) = self.capture.as_mut() {
+            capture.restore_cursor();
+        }
         self.restore_mouse_keys();
     }
 }
@@ -817,6 +874,9 @@ impl Session for WindowsState {
     }
 
     async fn finish(&mut self) {
+        if let Some(capture) = self.capture.as_mut() {
+            capture.restore_cursor();
+        }
         if let Some(mut capture) = self.capture.take() {
             // Stopping joins the hook thread; never block the helper's
             // runtime on it.
@@ -1034,22 +1094,32 @@ mod tests {
     }
 
     #[test]
-    fn edge_latch_tracks_enters_cancels_and_parked_release() {
+    fn edge_latch_suppresses_restored_edge_until_departure() {
         let edge = Some((0, "right"));
         let mut latch = EdgeLatch::default();
         assert_eq!(latch.update(edge), EdgeTransition::Enter);
         assert_eq!(latch.update(edge), EdgeTransition::None);
         latch.reset();
         assert_eq!(latch.update(edge), EdgeTransition::Enter);
-        latch.reset_when_departed(edge);
+
+        latch.suppress_restored(edge);
         assert_eq!(
             latch.update(edge),
             EdgeTransition::None,
-            "a release with the cursor parked on the edge must not re-report it"
+            "a restored cursor on the edge must not report a new crossing"
         );
-        assert_eq!(latch.update(None), EdgeTransition::Cancel);
-        assert_eq!(latch.update(edge), EdgeTransition::Enter);
-        latch.reset_when_departed(None);
+        assert_eq!(
+            latch.update(None),
+            EdgeTransition::None,
+            "leaving the restored edge must not emit a stale cancel"
+        );
+        assert_eq!(
+            latch.update(edge),
+            EdgeTransition::Enter,
+            "a genuinely new crossing after departure still reports"
+        );
+
+        latch.suppress_restored(None);
         assert_eq!(latch.update(edge), EdgeTransition::Enter);
         latch.reset();
         assert_eq!(

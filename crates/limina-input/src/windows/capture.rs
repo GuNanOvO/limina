@@ -8,7 +8,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostThreadMessageW, WM_CLOSE, WM_QUIT,
 };
 
-use super::hook::{EVENT_CHANNEL_CAPACITY, Shared, WindowsMonitorEvent, run_hook_thread};
+use super::display::{CursorPark, SystemCursor};
+use super::hook::{
+    EVENT_CHANNEL_CAPACITY, Shared, WindowsMonitorEvent, clear_preheld, resume_capture,
+    run_hook_thread,
+};
 use crate::InputCapture;
 use limina_proto::InputEvent as WireEvent;
 
@@ -18,6 +22,7 @@ pub struct Capture {
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
     paused: bool,
+    cursor: CursorPark<SystemCursor>,
 }
 
 fn signal_stop(shared: &Shared) {
@@ -65,6 +70,7 @@ impl Capture {
                 shared,
                 thread: Some(thread),
                 paused: true,
+                cursor: CursorPark::new(SystemCursor),
             }),
             Ok(Err(error)) => {
                 let _ = thread.join();
@@ -102,23 +108,49 @@ impl Capture {
     }
 
     pub async fn pause(&mut self) -> io::Result<()> {
-        self.paused = true;
         self.shared.paused.store(true, Ordering::Release);
+        self.paused = true;
+        clear_preheld(&self.shared);
+        self.cursor.restore();
         Ok(())
     }
 
     pub async fn resume(&mut self) -> io::Result<()> {
+        if !self.paused {
+            return Ok(());
+        }
+        // Park while hooks are still paused so synthetic parking motion cannot
+        // be treated as capture. The hook thread snapshots held keys and
+        // clears paused atomically in one message, closing the resume race.
+        let _ = self.cursor.begin();
+        if let Err(err) = resume_capture(&self.shared) {
+            self.cursor.restore();
+            return Err(err);
+        }
         self.paused = false;
-        self.shared.paused.store(false, Ordering::Release);
         Ok(())
     }
 
+    /// Restore the cursor without changing capture state. Used by release_all
+    /// and error/teardown paths that must not leave the pointer hidden or
+    /// parked on an edge.
+    pub fn restore_cursor(&mut self) -> bool {
+        self.cursor.restore()
+    }
+
+    pub fn cursor_managed(&self) -> bool {
+        self.cursor.is_active()
+    }
+
     pub fn stop(&mut self) {
+        self.shared.paused.store(true, Ordering::Release);
+        self.paused = true;
+        clear_preheld(&self.shared);
+        self.cursor.restore();
         let Some(thread) = self.thread.take() else {
             return;
         };
         signal_stop(&self.shared);
-        self.paused = true;
         let _ = thread.join();
         self.events.take();
     }
@@ -209,6 +241,7 @@ mod tests {
             shared,
             thread: Some(thread),
             paused: false,
+            cursor: CursorPark::new(SystemCursor),
         };
         capture.stop();
         assert!(capture.thread.is_none());

@@ -174,6 +174,150 @@ pub fn needs_mouse_keys(mouse_present: bool) -> bool {
     !mouse_present
 }
 
+/// Choose an interior point on the first usable monitor. Callers hide the
+/// cursor as well; keeping the parked point away from outer edges prevents
+/// edge detection or taskbar hover from treating the parked cursor as a real
+/// crossing.
+pub fn safe_park_point(monitors: &[DisplayMonitor]) -> Option<(i32, i32)> {
+    monitors
+        .iter()
+        .find(|monitor| monitor.width >= 3 && monitor.height >= 3)
+        .map(|monitor| {
+            (
+                monitor.x + monitor.width / 2,
+                monitor.y + monitor.height / 2,
+            )
+        })
+}
+
+pub(crate) trait CursorControl {
+    fn position(&mut self) -> Option<(i32, i32)>;
+    fn visible(&mut self) -> Option<bool>;
+    fn hide(&mut self) -> bool;
+    fn restore_visibility(&mut self) -> bool;
+    fn park_point(&self) -> Option<(i32, i32)>;
+    fn move_to(&mut self, x: i32, y: i32) -> bool;
+}
+
+struct SavedCursor {
+    original_position: Option<(i32, i32)>,
+    position_pending: bool,
+    visibility_pending: bool,
+}
+
+/// Saves the cursor position/visibility on capture entry and restores both on
+/// every exit path. Re-entering while already active is a no-op so a repeated
+/// grab cannot overwrite the original coordinates with the parked point.
+pub(crate) struct CursorPark<C: CursorControl> {
+    control: C,
+    saved: Option<SavedCursor>,
+    restore_pending: bool,
+}
+
+impl<C: CursorControl> CursorPark<C> {
+    pub(crate) fn new(control: C) -> Self {
+        Self {
+            control,
+            saved: None,
+            restore_pending: false,
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.saved.is_some()
+    }
+
+    pub(crate) fn begin(&mut self) -> bool {
+        if self.is_active() {
+            if !self.restore_pending {
+                return true;
+            }
+            self.restore();
+            if self.is_active() {
+                self.rearm_active();
+                return true;
+            }
+        }
+        let original_position = self.control.position();
+        let visible = self.control.visible();
+        let hidden_visibility = visible == Some(true) && self.control.hide();
+        let mut saved_position = None;
+        if original_position.is_some() {
+            if let Some((x, y)) = self.control.park_point() {
+                if self.control.move_to(x, y) {
+                    saved_position = original_position;
+                }
+            }
+        }
+        if hidden_visibility || saved_position.is_some() {
+            self.saved = Some(SavedCursor {
+                original_position: saved_position,
+                position_pending: saved_position.is_some(),
+                visibility_pending: hidden_visibility,
+            });
+            self.restore_pending = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A previous restore failed partway. Keep the saved original state, but
+    /// make sure the newly active capture is still hidden and parked.
+    fn rearm_active(&mut self) {
+        let Some(saved) = self.saved.as_mut() else {
+            return;
+        };
+        if !saved.visibility_pending {
+            let visible = self.control.visible();
+            if visible == Some(true) && self.control.hide() {
+                saved.visibility_pending = true;
+            }
+        }
+        let park_point = self.control.park_point();
+        if saved.position_pending {
+            if let Some((x, y)) = park_point {
+                let _ = self.control.move_to(x, y);
+            }
+        } else {
+            if saved.original_position.is_none() {
+                saved.original_position = self.control.position();
+            }
+            if let Some((x, y)) = park_point {
+                if self.control.move_to(x, y) {
+                    saved.position_pending = saved.original_position.is_some();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn restore(&mut self) -> bool {
+        let Some(saved) = self.saved.as_mut() else {
+            return false;
+        };
+        if saved.position_pending {
+            if let Some((x, y)) = saved.original_position {
+                if self.control.move_to(x, y) {
+                    saved.position_pending = false;
+                }
+            } else {
+                saved.position_pending = false;
+            }
+        }
+        if saved.visibility_pending && self.control.restore_visibility() {
+            saved.visibility_pending = false;
+        }
+        let restored = !saved.position_pending && !saved.visibility_pending;
+        if restored {
+            self.saved = None;
+            self.restore_pending = false;
+        } else {
+            self.restore_pending = true;
+        }
+        true
+    }
+}
+
 /// Win32 `MOUSEKEYS` (winuser.h) is exactly seven `DWORD`s = 28 bytes. The
 /// field order matches the SDK; do not add or reorder fields.
 #[cfg(any(target_os = "windows", test))]
@@ -209,17 +353,28 @@ mod win32 {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
 
-    use windows_sys::Win32::Foundation::{LPARAM, POINT, RECT};
+    use windows_sys::Win32::Foundation::{LPARAM, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
     };
     use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        ClipCursor, GetCursorPos, GetSystemMetrics, MKF_MOUSEKEYSON, SM_MOUSEPRESENT,
-        SPI_GETMOUSEKEYS, SPI_SETMOUSEKEYS, SPIF_SENDCHANGE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-        SystemParametersInfoW,
+        CURSOR_SHOWING, CURSORINFO, ClipCursor, CreateCursor, DestroyCursor, GetCursorInfo,
+        GetCursorPos, GetSystemMetrics, HTCLIENT, MKF_MOUSEKEYSON, OCR_APPSTARTING, OCR_CROSS,
+        OCR_HAND, OCR_HELP, OCR_IBEAM, OCR_NO, OCR_NORMAL, OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS,
+        OCR_SIZENWSE, OCR_SIZEWE, OCR_UP, OCR_WAIT, SM_CXCURSOR, SM_CXVIRTUALSCREEN, SM_CYCURSOR,
+        SM_CYVIRTUALSCREEN, SM_MOUSEPRESENT, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SMTO_ABORTIFHUNG, SMTO_BLOCK, SPI_GETMOUSEKEYS, SPI_SETCURSORS, SPI_SETMOUSEKEYS,
+        SPIF_SENDCHANGE, SYSTEM_CURSOR_ID, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        SendMessageTimeoutW, SetSystemCursor, SystemParametersInfoW, WM_MOUSEMOVE, WM_NCHITTEST,
+        WM_SETCURSOR, WindowFromPoint,
     };
 
+    use super::super::hook::INJECT_TAG;
     use super::{DisplayMonitor, MouseKeys, dpi_to_scale_milli, sort_monitors};
 
     /// Enumerate active monitors with effective DPI.
@@ -289,6 +444,171 @@ mod win32 {
         let mut point = POINT { x: 0, y: 0 };
         // SAFETY: point is a valid output buffer.
         (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
+    }
+
+    pub fn cursor_visible() -> Option<bool> {
+        let mut info = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..CURSORINFO::default()
+        };
+        // SAFETY: info is a writable CURSORINFO with cbSize initialized.
+        (unsafe { GetCursorInfo(&mut info) } != 0).then_some(info.flags & CURSOR_SHOWING != 0)
+    }
+
+    const SYSTEM_CURSOR_IDS: [SYSTEM_CURSOR_ID; 14] = [
+        OCR_NORMAL,
+        OCR_IBEAM,
+        OCR_WAIT,
+        OCR_CROSS,
+        OCR_UP,
+        OCR_SIZENWSE,
+        OCR_SIZENESW,
+        OCR_SIZEWE,
+        OCR_SIZENS,
+        OCR_SIZEALL,
+        OCR_NO,
+        OCR_HAND,
+        OCR_APPSTARTING,
+        OCR_HELP,
+    ];
+
+    fn create_transparent_cursor() -> windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR {
+        // SAFETY: GetSystemMetrics has no pointer arguments.
+        let (width, height) =
+            unsafe { (GetSystemMetrics(SM_CXCURSOR), GetSystemMetrics(SM_CYCURSOR)) };
+        if width <= 0 || height <= 0 {
+            return std::ptr::null_mut();
+        }
+        let bytes_per_scanline = ((width as usize).div_ceil(16)) * 2;
+        let mask_size = bytes_per_scanline.saturating_mul(height as usize);
+        let and_mask = vec![0xffu8; mask_size];
+        let xor_mask = vec![0u8; mask_size];
+        // SAFETY: both masks contain mask_size initialized bytes for the
+        // requested monochrome cursor dimensions.
+        unsafe {
+            CreateCursor(
+                std::ptr::null_mut(),
+                0,
+                0,
+                width,
+                height,
+                and_mask.as_ptr().cast(),
+                xor_mask.as_ptr().cast(),
+            )
+        }
+    }
+
+    fn refresh_current_cursor() {
+        let Some((x, y)) = cursor_position() else {
+            return;
+        };
+        let point = POINT { x, y };
+        // SAFETY: WindowFromPoint is a pure query taking a POINT value.
+        let hwnd = unsafe { WindowFromPoint(point) };
+        if hwnd.is_null() {
+            return;
+        }
+        let mut hit_test = HTCLIENT as usize;
+        let lparam = (((y as u32 & 0xffff) << 16) | (x as u32 & 0xffff)) as LPARAM;
+        // SAFETY: hwnd is a live window handle returned by WindowFromPoint;
+        // SendMessageTimeoutW bounds the wait and writes to a live local.
+        unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_NCHITTEST,
+                0,
+                lparam,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                100,
+                &mut hit_test,
+            );
+        }
+        let lparam = (((WM_MOUSEMOVE & 0xffff) << 16) | (hit_test as u32 & 0xffff)) as LPARAM;
+        // SAFETY: same hwnd; SendMessageTimeoutW bounds the wait.
+        unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_SETCURSOR,
+                hwnd as WPARAM,
+                lparam,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                100,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    fn restore_system_cursors() -> bool {
+        // SAFETY: SPI_SETCURSORS reloads the user's configured cursor scheme
+        // and ignores pvParam (null is allowed).
+        let ok = unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, std::ptr::null_mut(), 0) } != 0;
+        refresh_current_cursor();
+        ok
+    }
+
+    /// Replace all standard system cursors with a transparent cursor. This is
+    /// the cross-process/thread supported path; per-thread `ShowCursor` cannot
+    /// hide the cursor of another application's window.
+    pub fn hide_cursor() -> bool {
+        for id in SYSTEM_CURSOR_IDS {
+            let cursor = create_transparent_cursor();
+            if cursor.is_null() {
+                restore_system_cursors();
+                return false;
+            }
+            // SAFETY: cursor is a freshly created owned cursor. SetSystemCursor
+            // destroys it on success; on failure we destroy it ourselves.
+            let replaced = unsafe { SetSystemCursor(cursor, id) } != 0;
+            if !replaced {
+                // SAFETY: SetSystemCursor failed, so ownership stays here.
+                unsafe {
+                    DestroyCursor(cursor);
+                }
+                restore_system_cursors();
+                return false;
+            }
+        }
+        refresh_current_cursor();
+        true
+    }
+
+    pub fn restore_cursor_visibility() -> bool {
+        restore_system_cursors()
+    }
+
+    /// Move the cursor with a tagged synthetic event so the capture hooks
+    /// ignore the motion as local physical input.
+    pub fn move_cursor(x: i32, y: i32) -> bool {
+        // SAFETY: GetSystemMetrics is a side-effect-free query with no pointers.
+        let (left, top, width, height) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        let Some((nx, ny)) =
+            super::absolute_normalized(x, y, left, top, left + width, top + height)
+        else {
+            return false;
+        };
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: i32::from(nx),
+                    dy: i32::from(ny),
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dwExtraInfo: INJECT_TAG,
+                },
+            },
+        };
+        // SAFETY: input is a fully initialized INPUT; SendInput reads it
+        // synchronously and the extra info marks it as Limina synthetic input.
+        unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 }
     }
 
     /// Lock the cursor into a virtual-desktop rectangle; `None` releases it.
@@ -368,8 +688,39 @@ mod win32 {
 
 #[cfg(target_os = "windows")]
 pub use win32::{
-    clip_cursor, cursor_position, monitors, mouse_keys_enabled, mouse_present, set_mouse_keys,
+    clip_cursor, cursor_position, cursor_visible, hide_cursor, monitors, mouse_keys_enabled,
+    mouse_present, move_cursor, restore_cursor_visibility, set_mouse_keys,
 };
+
+#[cfg(target_os = "windows")]
+pub(crate) struct SystemCursor;
+
+#[cfg(target_os = "windows")]
+impl CursorControl for SystemCursor {
+    fn position(&mut self) -> Option<(i32, i32)> {
+        cursor_position()
+    }
+
+    fn visible(&mut self) -> Option<bool> {
+        cursor_visible()
+    }
+
+    fn hide(&mut self) -> bool {
+        hide_cursor()
+    }
+
+    fn restore_visibility(&mut self) -> bool {
+        restore_cursor_visibility()
+    }
+
+    fn park_point(&self) -> Option<(i32, i32)> {
+        safe_park_point(&monitors())
+    }
+
+    fn move_to(&mut self, x: i32, y: i32) -> bool {
+        move_cursor(x, y)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -449,5 +800,345 @@ mod tests {
         assert_eq!(keys.i_ctrl_speed, 1);
         assert_eq!(keys.dw_reserved1, 0);
         assert_eq!(keys.dw_reserved2, 0);
+    }
+
+    #[derive(Default)]
+    struct FakeCursor {
+        position: Option<(i32, i32)>,
+        visible: Option<bool>,
+        park_point: Option<(i32, i32)>,
+        hide_result: bool,
+        fail_restore_visibility: bool,
+        fail_move: bool,
+        fail_next_move: bool,
+        hide_calls: u32,
+        restore_visibility_calls: u32,
+        move_calls: Vec<((i32, i32), bool)>,
+    }
+
+    impl CursorControl for FakeCursor {
+        fn position(&mut self) -> Option<(i32, i32)> {
+            self.position
+        }
+
+        fn visible(&mut self) -> Option<bool> {
+            self.visible
+        }
+
+        fn hide(&mut self) -> bool {
+            self.hide_calls += 1;
+            self.hide_result
+        }
+
+        fn restore_visibility(&mut self) -> bool {
+            self.restore_visibility_calls += 1;
+            !self.fail_restore_visibility
+        }
+
+        fn park_point(&self) -> Option<(i32, i32)> {
+            self.park_point
+        }
+
+        fn move_to(&mut self, x: i32, y: i32) -> bool {
+            let failed = self.fail_move || self.fail_next_move;
+            if self.fail_next_move {
+                self.fail_next_move = false;
+            }
+            self.move_calls.push(((x, y), !failed));
+            if !failed {
+                self.position = Some((x, y));
+            }
+            !failed
+        }
+    }
+
+    #[test]
+    fn safe_park_point_uses_an_interior_point_of_a_usable_monitor() {
+        let monitors = vec![
+            monitor("tiny", 0, 0, 2, 2),
+            monitor("left", -1920, 0, 1920, 1080),
+        ];
+        assert_eq!(safe_park_point(&monitors), Some((-960, 540)));
+        assert_eq!(safe_park_point(&[monitor("tiny", 0, 0, 2, 2)]), None);
+    }
+
+    #[test]
+    fn cursor_park_hides_parks_and_restores_once() {
+        let cursor = FakeCursor {
+            position: Some((100, 200)),
+            visible: Some(true),
+            park_point: Some((50, 60)),
+            hide_result: true,
+            ..FakeCursor::default()
+        };
+        let mut park = CursorPark::new(cursor);
+        assert!(park.begin());
+        assert!(park.is_active());
+        assert_eq!(park.control.hide_calls, 1);
+        assert_eq!(park.control.move_calls, vec![((50, 60), true)]);
+        assert_eq!(park.control.position, Some((50, 60)));
+
+        // Re-entering must not overwrite the saved original state.
+        assert!(park.begin());
+        assert_eq!(park.control.hide_calls, 1);
+        assert_eq!(park.control.move_calls.len(), 1);
+
+        park.restore();
+        assert!(!park.is_active());
+        assert_eq!(park.control.position, Some((100, 200)));
+        assert_eq!(park.control.restore_visibility_calls, 1);
+        assert_eq!(
+            park.control.move_calls,
+            vec![((50, 60), true), ((100, 200), true)]
+        );
+
+        park.restore();
+        assert_eq!(park.control.restore_visibility_calls, 1);
+        assert_eq!(park.control.move_calls.len(), 2);
+    }
+
+    #[test]
+    fn cursor_park_preserves_an_already_hidden_cursor() {
+        let cursor = FakeCursor {
+            position: Some((10, 20)),
+            visible: Some(false),
+            park_point: Some((50, 60)),
+            hide_result: true,
+            ..FakeCursor::default()
+        };
+        let mut park = CursorPark::new(cursor);
+        assert!(park.begin());
+        assert_eq!(park.control.hide_calls, 0);
+        assert_eq!(park.control.move_calls, vec![((50, 60), true)]);
+
+        park.restore();
+        assert_eq!(park.control.position, Some((10, 20)));
+        assert_eq!(park.control.restore_visibility_calls, 0);
+    }
+
+    #[test]
+    fn cursor_park_skips_visibility_when_it_cannot_be_queried() {
+        let cursor = FakeCursor {
+            position: Some((10, 20)),
+            visible: None,
+            park_point: Some((50, 60)),
+            hide_result: true,
+            ..FakeCursor::default()
+        };
+        let mut park = CursorPark::new(cursor);
+        assert!(park.begin());
+        assert_eq!(park.control.hide_calls, 0);
+        park.restore();
+        assert_eq!(park.control.position, Some((10, 20)));
+        assert_eq!(park.control.restore_visibility_calls, 0);
+    }
+
+    #[test]
+    fn cursor_park_handles_unknown_position_and_visibility() {
+        let cursor = FakeCursor {
+            position: None,
+            visible: Some(true),
+            park_point: Some((50, 60)),
+            hide_result: true,
+            ..FakeCursor::default()
+        };
+        let mut park = CursorPark::new(cursor);
+        assert!(park.begin());
+        assert!(park.control.move_calls.is_empty());
+        park.restore();
+        assert_eq!(park.control.restore_visibility_calls, 1);
+        assert!(park.control.move_calls.is_empty());
+        assert!(!park.is_active());
+
+        let cursor = FakeCursor {
+            position: None,
+            visible: Some(false),
+            park_point: Some((50, 60)),
+            hide_result: true,
+            ..FakeCursor::default()
+        };
+        let mut park = CursorPark::new(cursor);
+        assert!(!park.begin());
+        park.restore();
+        assert_eq!(park.control.hide_calls, 0);
+        assert!(park.control.move_calls.is_empty());
+        assert_eq!(park.control.restore_visibility_calls, 0);
+    }
+
+    #[test]
+    fn cursor_park_handles_failed_move_and_hide() {
+        let cursor = FakeCursor {
+            position: Some((10, 20)),
+            visible: Some(true),
+            park_point: Some((50, 60)),
+            hide_result: true,
+            fail_move: true,
+            ..FakeCursor::default()
+        };
+        let mut park = CursorPark::new(cursor);
+        assert!(park.begin());
+        assert_eq!(park.control.move_calls, vec![((50, 60), false)]);
+        park.restore();
+        assert_eq!(park.control.position, Some((10, 20)));
+        assert_eq!(park.control.restore_visibility_calls, 1);
+        assert!(!park.is_active());
+
+        let cursor = FakeCursor {
+            position: Some((10, 20)),
+            visible: Some(true),
+            park_point: Some((50, 60)),
+            hide_result: false,
+            fail_move: true,
+            ..FakeCursor::default()
+        };
+        let mut park = CursorPark::new(cursor);
+        assert!(!park.begin());
+        assert!(!park.is_active());
+        park.restore();
+        assert_eq!(park.control.restore_visibility_calls, 0);
+        assert_eq!(park.control.move_calls, vec![((50, 60), false)]);
+    }
+
+    #[test]
+    fn cursor_park_handles_hide_failure_with_position_park() {
+        let cursor = FakeCursor {
+            position: Some((10, 20)),
+            visible: Some(true),
+            park_point: Some((50, 60)),
+            hide_result: false,
+            ..FakeCursor::default()
+        };
+        let mut park = CursorPark::new(cursor);
+        assert!(park.begin());
+        park.restore();
+        assert_eq!(park.control.position, Some((10, 20)));
+        assert_eq!(park.control.restore_visibility_calls, 0);
+        assert!(!park.is_active());
+    }
+
+    #[test]
+    fn cursor_park_retries_failed_position_restore_without_rehiding() {
+        let cursor = FakeCursor {
+            position: Some((10, 20)),
+            visible: Some(true),
+            park_point: Some((50, 60)),
+            hide_result: true,
+            ..FakeCursor::default()
+        };
+        let mut park = CursorPark::new(cursor);
+        assert!(park.begin());
+        park.control.fail_next_move = true;
+        park.restore();
+        assert_eq!(park.control.restore_visibility_calls, 1);
+        assert_eq!(park.control.position, Some((50, 60)));
+        assert!(park.is_active());
+
+        park.restore();
+        assert_eq!(park.control.position, Some((10, 20)));
+        assert_eq!(park.control.restore_visibility_calls, 1);
+        assert!(!park.is_active());
+    }
+
+    #[test]
+    fn cursor_park_retries_failed_visibility_restore() {
+        let cursor = FakeCursor {
+            position: Some((10, 20)),
+            visible: Some(true),
+            park_point: Some((50, 60)),
+            hide_result: true,
+            fail_restore_visibility: true,
+            ..FakeCursor::default()
+        };
+        let mut park = CursorPark::new(cursor);
+        assert!(park.begin());
+        park.restore();
+        assert_eq!(park.control.position, Some((10, 20)));
+        assert_eq!(park.control.restore_visibility_calls, 1);
+        assert!(park.is_active());
+
+        park.control.fail_restore_visibility = false;
+        park.restore();
+        assert_eq!(park.control.restore_visibility_calls, 2);
+        assert_eq!(park.control.move_calls.len(), 2);
+        assert!(!park.is_active());
+    }
+
+    #[test]
+    fn cursor_park_begin_handles_a_failed_position_restore() {
+        let cursor = FakeCursor {
+            position: Some((10, 20)),
+            visible: Some(true),
+            park_point: Some((50, 60)),
+            hide_result: true,
+            ..FakeCursor::default()
+        };
+        let mut park = CursorPark::new(cursor);
+        assert!(park.begin());
+        park.control.fail_next_move = true;
+        park.restore();
+        assert!(park.is_active());
+
+        // begin retries the restore first; the one-shot failure is gone, so
+        // it completes that restore and starts a fresh parked capture.
+        assert!(park.begin());
+        assert!(park.is_active());
+        assert_eq!(park.control.position, Some((50, 60)));
+        assert_eq!(park.control.hide_calls, 2);
+        assert_eq!(park.control.restore_visibility_calls, 1);
+    }
+
+    #[test]
+    fn cursor_park_begin_rearms_during_persistent_restore_failure() {
+        let cursor = FakeCursor {
+            position: Some((10, 20)),
+            visible: Some(true),
+            park_point: Some((50, 60)),
+            hide_result: true,
+            ..FakeCursor::default()
+        };
+        let mut park = CursorPark::new(cursor);
+        assert!(park.begin());
+        park.control.fail_move = true;
+        park.restore();
+        assert!(park.is_active());
+
+        assert!(park.begin());
+        assert!(park.is_active());
+        assert_eq!(park.control.hide_calls, 2);
+        assert_eq!(park.control.restore_visibility_calls, 1);
+
+        park.control.fail_move = false;
+        park.restore();
+        assert!(!park.is_active());
+        assert_eq!(park.control.position, Some((10, 20)));
+        assert_eq!(park.control.restore_visibility_calls, 2);
+    }
+
+    #[test]
+    fn cursor_park_begin_reparks_after_visibility_restore_failure() {
+        let cursor = FakeCursor {
+            position: Some((10, 20)),
+            visible: Some(true),
+            park_point: Some((50, 60)),
+            hide_result: true,
+            fail_restore_visibility: true,
+            ..FakeCursor::default()
+        };
+        let mut park = CursorPark::new(cursor);
+        assert!(park.begin());
+        park.restore();
+        assert!(park.is_active());
+
+        assert!(park.begin());
+        assert!(park.is_active());
+        assert_eq!(park.control.position, Some((50, 60)));
+        assert_eq!(park.control.hide_calls, 1);
+        assert_eq!(park.control.restore_visibility_calls, 2);
+
+        park.control.fail_restore_visibility = false;
+        park.restore();
+        assert!(!park.is_active());
+        assert_eq!(park.control.position, Some((10, 20)));
+        assert_eq!(park.control.restore_visibility_calls, 3);
     }
 }
