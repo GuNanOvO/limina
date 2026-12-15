@@ -44,8 +44,8 @@ use windows_sys::Win32::Security::{
     InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SecurityImpersonation,
     SetSecurityDescriptorDacl, SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE,
-    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenPrimary, TokenSessionId,
-    TokenUser, WinLocalSystemSid,
+    TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenGroups,
+    TokenPrimary, TokenSessionId, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_APPEND_DATA, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
@@ -69,6 +69,7 @@ use windows_sys::Win32::System::RemoteDesktop::{
     WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
     WTSQueryUserToken, WTSSessionInfoEx,
 };
+use windows_sys::Win32::System::SystemServices::{SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW,
     CreateProcessAsUserW, CreateProcessW, GetCurrentProcess, OpenProcess, OpenProcessToken,
@@ -713,6 +714,12 @@ pub fn process_is_elevated(pid: u32) -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     let token = OwnedHandle::new(token)?;
+    let user = TokenUserSid::from_token(token.raw())?;
+    let system_sid = local_system_sid()?;
+    // SAFETY: both SIDs are valid for the duration of the call.
+    if unsafe { EqualSid(user.sid(), system_sid.as_ptr().cast_mut().cast()) } != 0 {
+        return Ok(true);
+    }
     let mut elevation = TOKEN_ELEVATION::default();
     let mut length = 0u32;
     // SAFETY: the caller-owned token is live and the output buffer is sized
@@ -729,7 +736,45 @@ pub fn process_is_elevated(pid: u32) -> io::Result<bool> {
     {
         return Err(io::Error::last_os_error());
     }
-    Ok(elevation.TokenIsElevated != 0)
+    let admin_sid = well_known_sid(WinBuiltinAdministratorsSid)?;
+    let admin_sid_ptr: PSID = admin_sid.as_ptr().cast_mut().cast();
+    let mut groups_length = 0u32;
+    // SAFETY: first call only queries the required buffer length.
+    unsafe { GetTokenInformation(token.raw(), TokenGroups, null_mut(), 0, &mut groups_length) };
+    if groups_length == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut groups_buffer = vec![0usize; (groups_length as usize).div_ceil(size_of::<usize>())];
+    // SAFETY: the buffer is at least `groups_length` bytes and word aligned;
+    // GetTokenInformation writes a TOKEN_GROUPS into it on success.
+    if unsafe {
+        GetTokenInformation(
+            token.raw(),
+            TokenGroups,
+            groups_buffer.as_mut_ptr().cast(),
+            groups_length,
+            &mut groups_length,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if groups_buffer.len() < size_of::<TOKEN_GROUPS>().div_ceil(size_of::<usize>()) {
+        return Err(io::Error::other("token groups buffer is too small"));
+    }
+    // SAFETY: the buffer holds a TOKEN_GROUPS header and GroupCount SID
+    // entries for the duration of this block.
+    let groups = groups_buffer.as_ptr().cast::<TOKEN_GROUPS>();
+    let enabled_admin = unsafe {
+        let group_count = (*groups).GroupCount as usize;
+        (0..group_count).any(|index| {
+            let group = &*(*groups).Groups.as_ptr().add(index);
+            EqualSid(group.Sid, admin_sid_ptr) != 0
+                && (group.Attributes & SE_GROUP_ENABLED as u32) != 0
+                && (group.Attributes & SE_GROUP_USE_FOR_DENY_ONLY as u32) == 0
+        })
+    };
+    Ok(elevation.TokenIsElevated != 0 && enabled_admin)
 }
 
 /// Whether the process token for `pid` belongs to LocalSystem.
