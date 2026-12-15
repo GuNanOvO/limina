@@ -83,9 +83,40 @@ jobs:
           fail_on_unmatched_files: true
           generate_release_notes: true
 
+  windows-check:
+    name: Test Windows crates
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      WINDOWS_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        shell: pwsh
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        shell: pwsh
+        run: >
+          cargo clippy --locked --target $env:WINDOWS_TARGET
+          -p limina-proto -p limina-pair -p limina-config -p limina-input
+          -p limina-layout -p limina-discovery -p limina-mesh -p limina-node
+          -p limina-ipc -p limina-helper -p limina-tls -p limina-agent -p limina-cli
+          --all-targets -- -D warnings
+      - name: Test
+        shell: pwsh
+        run: >
+          cargo test --locked --target $env:WINDOWS_TARGET --all-targets
+          -p limina-proto -p limina-pair -p limina-config -p limina-input
+          -p limina-layout -p limina-discovery -p limina-mesh -p limina-node
+          -p limina-ipc -p limina-helper -p limina-tls -p limina-agent -p limina-cli
+
   windows-packages:
     name: Build Windows packages
-    needs: packages
+    needs: [packages, windows-check]
     runs-on: windows-latest
     env:
       LIMINA_MSI_UPGRADE_CODE: E4C4B5B0-5B7D-4D0A-9E0E-3F0D1D0D2A10

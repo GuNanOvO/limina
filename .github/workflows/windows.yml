@@ -67,7 +67,7 @@ jobs:
         shell: pwsh
         run: |
           $failed = $false
-          Get-ChildItem packaging/windows -Filter *.ps1 | ForEach-Object {
+          Get-ChildItem packaging/windows -Recurse -Filter *.ps1 | ForEach-Object {
             $tokens = $null
             $errors = $null
             [System.Management.Automation.Language.Parser]::ParseFile(
@@ -89,7 +89,7 @@ jobs:
             }
           }
           if (Get-Module -ListAvailable PSScriptAnalyzer) {
-            $issues = Invoke-ScriptAnalyzer -Path packaging/windows -Severity Error
+            $issues = Invoke-ScriptAnalyzer -Path packaging/windows -Recurse -Severity Error
             if ($issues) {
               $issues | Format-Table -AutoSize | Out-String | Write-Host
               throw "PSScriptAnalyzer reported errors"
@@ -127,6 +127,13 @@ jobs:
             -UpgradeCode $env:LIMINA_MSI_UPGRADE_CODE `
             -ServiceComponentGuid $env:LIMINA_MSI_SERVICE_COMPONENT_GUID
           if (-not (Test-Path $msi -PathType Leaf)) { throw "MSI validation output missing: $msi" }
+      - name: Smoke-test MSI install and uninstall
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $msi = "dist/windows-ci/limina-$($env:VERSION)-windows-x86_64-unsigned.msi"
+          ./packaging/windows/acceptance/msi-smoke.ps1 -MsiPath $msi
       - name: Upload unsigned package, MSI, and binaries
         uses: actions/upload-artifact@v4
         with:

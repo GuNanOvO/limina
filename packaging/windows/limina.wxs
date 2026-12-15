@@ -21,6 +21,14 @@
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
     <Property Id="ApplicationFolderName" Value="Limina" />
     <Property Id="WixAppFolder" Value="WixPerMachineFolder" />
+    <!-- WixUI_Advanced defaults its per-machine folder to 32-bit
+         ProgramFilesFolder even for x64 packages. Override before its
+         WixSetPerMachineFolder action so 64-bit binaries install under
+         Program Files, not Program Files (x86). -->
+    <CustomAction Id="LiminaSetPerMachineFolder"
+                  Property="WixPerMachineFolder"
+                  Value="[ProgramFiles64Folder][ApplicationFolderName]"
+                  Execute="immediate" />
     <!-- Private property (mixed case, not command-line overridable) and both
          branches execute before InstallServices so the feature alone gates the flag. -->
     <Property Id="LiminaClipboardArgs" Value=" " />
@@ -111,9 +119,13 @@
     <!-- Interactive installs launch the tray after files are in place. -->
     <CustomAction Id="LaunchAgent" FileRef="AgentExe" ExeCommand="" Impersonate="yes" Return="asyncNoWait" />
     <InstallExecuteSequence>
+      <Custom Action="LiminaSetPerMachineFolder" Before="WixSetPerMachineFolder" />
       <Custom Action="LaunchAgent" After="InstallFinalize"
               Condition="NOT Installed AND NOT REMOVE AND UILevel &gt;= 4" />
     </InstallExecuteSequence>
+    <InstallUISequence>
+      <Custom Action="LiminaSetPerMachineFolder" Before="WixSetPerMachineFolder" />
+    </InstallUISequence>
   </Package>
 
   <Fragment>

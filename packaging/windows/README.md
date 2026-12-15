@@ -106,6 +106,22 @@ are enabled. Portable mode continues to use the ordinary-user helper and
 pauses at secure desktops. Lock-screen unlock is QEMU-verified; UAC consent
 and physical-hardware verification remain pending, and isolation from other
 same-user programs is unsupported.
+
+## Acceptance
+
+On a clean elevated Windows runner, after building the unsigned development
+MSI, run:
+
+```powershell
+./packaging/windows/acceptance/msi-smoke.ps1 -MsiPath dist/windows/limina.msi
+```
+
+The script installs silently, asserts the service, binaries, data directories,
+and Domain/Private firewall rules, then uninstalls and asserts their removal.
+It refuses to run when a Limina service or firewall rules already exist. The
+Windows CI workflow runs this smoke test and the release workflow gates
+Windows packages on the Windows format, clippy, and test job.
+
 No template contains a workstation path, username, private key, or real pairing
 code. Replace `__VERSION__`, `UpgradeCode`, `ServiceComponentGuid`, and hashes
 in CI; repository URLs point at GuNanOvO/limina.
