@@ -172,7 +172,17 @@ impl AgentApp {
         text: impl Into<String>,
         min_width: f32,
     ) -> egui::Response {
-        ui.add(
+        Self::secondary_button_enabled(ui, text, min_width, true)
+    }
+
+    pub(crate) fn secondary_button_enabled(
+        ui: &mut egui::Ui,
+        text: impl Into<String>,
+        min_width: f32,
+        enabled: bool,
+    ) -> egui::Response {
+        ui.add_enabled(
+            enabled,
             egui::Button::new(
                 egui::RichText::new(text)
                     .family(semibold_family())
@@ -463,6 +473,35 @@ fn combo_visuals(mut visuals: egui::Visuals) -> egui::Visuals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secondary_button_enabled_reflects_enabled_flag() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let mut enabled = None;
+        let mut disabled = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(240.0, 120.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    enabled = Some(
+                        AgentApp::secondary_button_enabled(ui, "Enabled", 80.0, true).enabled(),
+                    );
+                    disabled = Some(
+                        AgentApp::secondary_button_enabled(ui, "Disabled", 80.0, false).enabled(),
+                    );
+                });
+            },
+        );
+        assert_eq!(enabled, Some(true));
+        assert_eq!(disabled, Some(false));
+    }
 
     #[test]
     fn borderless_and_combo_hover_visuals_stay_contrasting() {

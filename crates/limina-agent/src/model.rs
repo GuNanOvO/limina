@@ -26,6 +26,15 @@ pub enum View {
     Settings,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingAction {
+    Away,
+    ResumeNetwork,
+    Reconnect,
+    Operate(String),
+    ReleaseTarget,
+}
+
 #[derive(Debug, Clone)]
 pub struct Model {
     pub visible: bool,
@@ -34,6 +43,7 @@ pub struct Model {
     pub pairing: Option<PairingInfo>,
     pub pairing_expired: bool,
     pub pairing_start_pending: bool,
+    pub pending_action: Option<PendingAction>,
     pub busy: bool,
     pub error: Option<String>,
     pub notice: Option<String>,
@@ -698,6 +708,7 @@ impl Default for Model {
             pairing: None,
             pairing_expired: false,
             pairing_start_pending: false,
+            pending_action: None,
             busy: false,
             error: None,
             notice: None,
@@ -973,6 +984,43 @@ pub fn feedback_banner(model: &Model) -> Option<FeedbackBanner> {
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(|notice| FeedbackBanner::Notice(notice.to_owned()))
+}
+
+pub fn pending_action_for(action: &Action) -> Option<PendingAction> {
+    match action {
+        Action::Away => Some(PendingAction::Away),
+        Action::ResumeNetwork => Some(PendingAction::ResumeNetwork),
+        Action::Reconnect => Some(PendingAction::Reconnect),
+        Action::Operate(target) => Some(PendingAction::Operate(target.clone())),
+        Action::ReleaseTarget => Some(PendingAction::ReleaseTarget),
+        _ => None,
+    }
+}
+
+pub fn action_pending(model: &Model, action: &Action) -> bool {
+    match (&model.pending_action, action) {
+        (Some(PendingAction::Operate(pending)), Action::Operate(target)) => pending == target,
+        (Some(pending), action) => pending_action_for(action).as_ref() == Some(pending),
+        _ => false,
+    }
+}
+
+pub fn action_enabled(model: &Model, action: &Action) -> bool {
+    !action_pending(model, action)
+}
+
+pub fn pending_action_success_notice(pending: &PendingAction, status: &Status) -> String {
+    match pending {
+        PendingAction::Away => t(Key::NoticeNetworkPaused).to_owned(),
+        PendingAction::ResumeNetwork => t(Key::NoticeNetworkResumed).to_owned(),
+        PendingAction::Reconnect => t(Key::NoticeReconnected).to_owned(),
+        PendingAction::Operate(target) => {
+            let names = DeviceDirectory::from_status(status);
+            let device = names.label(target);
+            i18n::format(Key::NoticeNowControlling, &[("device", &device)])
+        }
+        PendingAction::ReleaseTarget => t(Key::NoticeReturnedLocal).to_owned(),
+    }
 }
 
 pub fn begin_action(model: &mut Model) {
@@ -1517,6 +1565,399 @@ mod tests {
         .expect("worker opens pairing discovery view");
         worker_handle.abort();
         let _ = worker_handle.await;
+    }
+
+    #[test]
+    fn pending_action_helpers_scope_enablement_to_the_inflight_action() {
+        let cases = [
+            (Action::Away, PendingAction::Away),
+            (Action::ResumeNetwork, PendingAction::ResumeNetwork),
+            (Action::Reconnect, PendingAction::Reconnect),
+            (
+                Action::Operate("00112233445566778899aabbccddeeff".to_owned()),
+                PendingAction::Operate("00112233445566778899aabbccddeeff".to_owned()),
+            ),
+            (Action::ReleaseTarget, PendingAction::ReleaseTarget),
+        ];
+        for (action, pending) in &cases {
+            assert_eq!(pending_action_for(action).as_ref(), Some(pending));
+            let model = Model {
+                pending_action: Some(pending.clone()),
+                ..Default::default()
+            };
+            assert!(action_pending(&model, action));
+            assert!(!action_enabled(&model, action));
+            for (other, other_pending) in &cases {
+                if pending != other_pending {
+                    assert!(
+                        action_enabled(&model, other),
+                        "unrelated action {other:?} should stay enabled while {pending:?} pends"
+                    );
+                }
+            }
+        }
+        let first = "00112233445566778899aabbccddeeff".to_owned();
+        let second = "ffeeddccbbaa99887766554433221100".to_owned();
+        let target_scoped = Model {
+            pending_action: Some(PendingAction::Operate(first.clone())),
+            ..Default::default()
+        };
+        assert!(!action_enabled(
+            &target_scoped,
+            &Action::Operate(first.clone())
+        ));
+        assert!(action_enabled(
+            &target_scoped,
+            &Action::Operate(second.clone())
+        ));
+        let idle = Model::default();
+        assert!(action_enabled(&idle, &Action::Away));
+        assert!(action_enabled(&idle, &Action::Show));
+        assert_eq!(pending_action_for(&Action::Show), None);
+        assert_eq!(pending_action_for(&Action::Refresh), None);
+    }
+
+    #[test]
+    fn pending_action_success_notices_are_localized() {
+        let remote = "02".repeat(16);
+        let status = Status {
+            local_peer_id: "01".repeat(16),
+            local_name: Some("Studio".to_owned()),
+            peers: vec![limina_ipc::PeerView {
+                peer_id: remote.clone(),
+                name: "Desk".to_owned(),
+                address: None,
+                connected: true,
+            }],
+            ..Status::default()
+        };
+        for lang in [Lang::En, Lang::Zh] {
+            set_lang(lang);
+            assert_eq!(
+                pending_action_success_notice(&PendingAction::Away, &status),
+                i18n::text(lang, Key::NoticeNetworkPaused)
+            );
+            assert_eq!(
+                pending_action_success_notice(&PendingAction::ResumeNetwork, &status),
+                i18n::text(lang, Key::NoticeNetworkResumed)
+            );
+            assert_eq!(
+                pending_action_success_notice(&PendingAction::Reconnect, &status),
+                i18n::text(lang, Key::NoticeReconnected)
+            );
+            assert_eq!(
+                pending_action_success_notice(&PendingAction::ReleaseTarget, &status),
+                i18n::text(lang, Key::NoticeReturnedLocal)
+            );
+            let controlling =
+                i18n::text(lang, Key::NoticeNowControlling).replace("{device}", "Desk");
+            assert_eq!(
+                pending_action_success_notice(&PendingAction::Operate(remote.clone()), &status),
+                controlling
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    struct MockControl {
+        requests:
+            tokio::sync::mpsc::UnboundedReceiver<(String, tokio::sync::oneshot::Sender<Reply>)>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    #[cfg(unix)]
+    impl MockControl {
+        fn spawn(socket: &Path) -> Self {
+            let listener =
+                tokio::net::UnixListener::bind(socket).expect("bind mock control socket");
+            let (tx, requests) = tokio::sync::mpsc::unbounded_channel();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+                        let mut reader = BufReader::new(&mut stream);
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.is_err() {
+                            return;
+                        }
+                        drop(reader);
+                        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                        if tx.send((line, reply_tx)).is_err() {
+                            return;
+                        }
+                        if let Ok(reply) = reply_rx.await
+                            && let Ok(text) = serde_json::to_string(&reply)
+                        {
+                            let _ = stream.write_all(text.as_bytes()).await;
+                            let _ = stream.write_all(b"\n").await;
+                            let _ = stream.flush().await;
+                        }
+                    });
+                }
+            });
+            Self { requests, task }
+        }
+
+        async fn next(&mut self) -> (String, tokio::sync::oneshot::Sender<Reply>) {
+            tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
+                .await
+                .expect("mock control request timeout")
+                .expect("mock control request")
+        }
+
+        async fn expect_status(&mut self) {
+            let (line, reply_tx) = self.next().await;
+            assert!(
+                line.contains("\"cmd\":\"status\""),
+                "expected status refresh: {line}"
+            );
+            let _ = reply_tx.send(Reply::ok("status", Some(Status::default())));
+        }
+    }
+
+    #[cfg(unix)]
+    async fn exercise_pending_action(action: Action, pending: PendingAction, success: bool) {
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let mut server = MockControl::spawn(&socket);
+        let status = Status {
+            local_peer_id: "01".repeat(16),
+            local_name: Some("Studio".to_owned()),
+            peers: vec![limina_ipc::PeerView {
+                peer_id: "02".repeat(16),
+                name: "Desk".to_owned(),
+                address: None,
+                connected: true,
+            }],
+            ..Status::default()
+        };
+        let model = Arc::new(Mutex::new(Model {
+            status,
+            notice: Some("stale notice".to_owned()),
+            ..Default::default()
+        }));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker(
+            socket,
+            model.clone(),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        actions_tx
+            .send(action.clone())
+            .expect("queue pending action");
+        let (line, reply_tx) = server.next().await;
+        assert!(
+            line.contains(&match pending {
+                PendingAction::Away => "\"cmd\":\"away\"".to_owned(),
+                PendingAction::ResumeNetwork => "\"cmd\":\"resume_network\"".to_owned(),
+                PendingAction::Reconnect => "\"cmd\":\"reconnect\"".to_owned(),
+                PendingAction::Operate(_) => "\"cmd\":\"operate\"".to_owned(),
+                PendingAction::ReleaseTarget => "\"cmd\":\"release_target\"".to_owned(),
+            }),
+            "unexpected request {line:?}"
+        );
+        assert_eq!(
+            model.lock().expect("model mutex").pending_action.as_ref(),
+            Some(&pending),
+            "pending state must be set before awaiting the control reply"
+        );
+        let reply = if success {
+            Reply::ok("ok", None)
+        } else {
+            Reply::coded(ReplyCode::NoActiveNetwork, "no active network")
+        };
+        let _ = reply_tx.send(reply);
+        server.expect_status().await;
+        {
+            let model = model.lock().expect("model mutex");
+            assert_eq!(model.pending_action, None);
+            if success {
+                let notice = model.notice.as_deref().expect("success notice");
+                let expected = match &pending {
+                    PendingAction::Away => [
+                        i18n::text(Lang::En, Key::NoticeNetworkPaused).to_owned(),
+                        i18n::text(Lang::Zh, Key::NoticeNetworkPaused).to_owned(),
+                    ],
+                    PendingAction::ResumeNetwork => [
+                        i18n::text(Lang::En, Key::NoticeNetworkResumed).to_owned(),
+                        i18n::text(Lang::Zh, Key::NoticeNetworkResumed).to_owned(),
+                    ],
+                    PendingAction::Reconnect => [
+                        i18n::text(Lang::En, Key::NoticeReconnected).to_owned(),
+                        i18n::text(Lang::Zh, Key::NoticeReconnected).to_owned(),
+                    ],
+                    PendingAction::Operate(_) => [
+                        i18n::text(Lang::En, Key::NoticeNowControlling).replace("{device}", "Desk"),
+                        i18n::text(Lang::Zh, Key::NoticeNowControlling).replace("{device}", "Desk"),
+                    ],
+                    PendingAction::ReleaseTarget => [
+                        i18n::text(Lang::En, Key::NoticeReturnedLocal).to_owned(),
+                        i18n::text(Lang::Zh, Key::NoticeReturnedLocal).to_owned(),
+                    ],
+                };
+                assert!(expected.iter().any(|value| value == notice));
+                assert!(model.error.is_none());
+            } else {
+                let error = model.error.as_deref().expect("localized error");
+                let expected = [
+                    i18n::text(Lang::En, Key::ErrorCodeNoActiveNetwork).to_owned(),
+                    i18n::text(Lang::Zh, Key::ErrorCodeNoActiveNetwork).to_owned(),
+                ];
+                assert!(expected.iter().any(|value| value == error));
+                assert!(model.notice.is_none());
+            }
+        }
+        worker_handle.abort();
+        let _ = worker_handle.await;
+        server.task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_actions_set_and_clear_for_each_success_and_failure() {
+        let cases = [
+            (Action::Away, PendingAction::Away),
+            (Action::ResumeNetwork, PendingAction::ResumeNetwork),
+            (Action::Reconnect, PendingAction::Reconnect),
+            (
+                Action::Operate("02".repeat(16)),
+                PendingAction::Operate("02".repeat(16)),
+            ),
+            (Action::ReleaseTarget, PendingAction::ReleaseTarget),
+        ];
+        for (action, pending) in cases {
+            exercise_pending_action(action.clone(), pending.clone(), true).await;
+            exercise_pending_action(action, pending, false).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_actions_drop_duplicates_and_keep_unrelated_actions_usable() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let (request_tx, mut request_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(String, tokio::sync::oneshot::Sender<Reply>)>();
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let request_tx = request_tx.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.is_err() {
+                        return;
+                    }
+                    drop(reader);
+                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                    if request_tx.send((line, reply_tx)).is_err() {
+                        return;
+                    }
+                    if let Ok(reply) = reply_rx.await
+                        && let Ok(text) = serde_json::to_string(&reply)
+                    {
+                        let _ = stream.write_all(text.as_bytes()).await;
+                        let _ = stream.write_all(b"\n").await;
+                        let _ = stream.flush().await;
+                    }
+                });
+            }
+        });
+        let model = Arc::new(Mutex::new(Model::default()));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker(
+            socket,
+            model.clone(),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        actions_tx.send(Action::Reconnect).expect("queue reconnect");
+        let (line, reply_tx) = tokio::time::timeout(Duration::from_secs(5), request_rx.recv())
+            .await
+            .expect("reconnect request timeout")
+            .expect("reconnect request");
+        assert!(line.contains("\"cmd\":\"reconnect\""), "{line}");
+        assert_eq!(
+            model.lock().expect("model mutex").pending_action,
+            Some(PendingAction::Reconnect)
+        );
+
+        actions_tx.send(Action::Reconnect).expect("queue duplicate");
+        actions_tx
+            .send(Action::Away)
+            .expect("queue unrelated action");
+        actions_tx
+            .send(Action::Away)
+            .expect("queue duplicate unrelated action");
+        let duplicate_or_unrelated =
+            tokio::time::timeout(Duration::from_millis(150), request_rx.recv()).await;
+        assert!(
+            duplicate_or_unrelated.is_err(),
+            "duplicate or unrelated action dispatched before the pending action completed"
+        );
+
+        let _ = reply_tx.send(Reply::ok("ok", None));
+        let (line, status_reply) = tokio::time::timeout(Duration::from_secs(5), request_rx.recv())
+            .await
+            .expect("status refresh timeout")
+            .expect("status refresh");
+        assert!(line.contains("\"cmd\":\"status\""), "{line}");
+        let _ = status_reply.send(Reply::ok("status", Some(Status::default())));
+
+        let (line, away_reply) = tokio::time::timeout(Duration::from_secs(5), request_rx.recv())
+            .await
+            .expect("unrelated action timeout")
+            .expect("unrelated action");
+        assert!(line.contains("\"cmd\":\"away\""), "{line}");
+        assert_eq!(
+            model.lock().expect("model mutex").pending_action,
+            Some(PendingAction::Away)
+        );
+        let _ = away_reply.send(Reply::ok("ok", None));
+        let (line, final_status) = tokio::time::timeout(Duration::from_secs(5), request_rx.recv())
+            .await
+            .expect("final status timeout")
+            .expect("final status");
+        assert!(line.contains("\"cmd\":\"status\""), "{line}");
+        let _ = final_status.send(Reply::ok("status", Some(Status::default())));
+        {
+            let model = model.lock().expect("model mutex");
+            assert_eq!(model.pending_action, None);
+            let expected = [
+                i18n::text(Lang::En, Key::NoticeNetworkPaused),
+                i18n::text(Lang::Zh, Key::NoticeNetworkPaused),
+            ];
+            assert!(
+                model
+                    .notice
+                    .as_deref()
+                    .is_some_and(|notice| expected.contains(&notice))
+            );
+        }
+        if let Ok(Some((line, extra_reply))) =
+            tokio::time::timeout(Duration::from_millis(150), request_rx.recv()).await
+        {
+            assert!(
+                line.contains("\"cmd\":\"status\""),
+                "queued duplicate action was dispatched after the unrelated action completed: {line}"
+            );
+            let _ = extra_reply.send(Reply::ok("status", Some(Status::default())));
+        }
+        worker_handle.abort();
+        let _ = worker_handle.await;
+        server_task.abort();
     }
 
     #[test]

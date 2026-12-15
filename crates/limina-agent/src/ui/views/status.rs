@@ -3,7 +3,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
 use crate::model::{
-    Action, DeviceDirectory, Model, OfflinePrimaryAction, StatusHomeState,
+    Action, DeviceDirectory, Model, OfflinePrimaryAction, StatusHomeState, action_enabled,
     editable_local_device_name, emergency_summary_label, local_device_label,
     normalized_device_name, offline_primary_action, paired_device_count, status_home_state,
 };
@@ -394,27 +394,60 @@ fn status_controls(
         {
             let _ = actions.send(Action::Resume);
         }
-        if show_return_local
-            && model.status.outbound.is_some()
-            && AgentApp::secondary_button(ui, t(Key::CommonReturnLocal), 130.0).clicked()
-        {
-            let _ = actions.send(Action::ReleaseTarget);
+        if show_return_local && model.status.outbound.is_some() {
+            let enabled = action_enabled(model, &Action::ReleaseTarget);
+            if AgentApp::secondary_button_enabled(ui, t(Key::CommonReturnLocal), 130.0, enabled)
+                .clicked()
+            {
+                let _ = actions.send(Action::ReleaseTarget);
+            }
+            if !enabled {
+                pending_indicator(ui);
+            }
         }
         if has_network {
             if model.status.presence == "away" {
-                if AgentApp::secondary_button(ui, t(Key::StatusResumeNetwork), 124.0).clicked() {
+                let enabled = action_enabled(model, &Action::ResumeNetwork);
+                if AgentApp::secondary_button_enabled(
+                    ui,
+                    t(Key::StatusResumeNetwork),
+                    124.0,
+                    enabled,
+                )
+                .clicked()
+                {
                     let _ = actions.send(Action::ResumeNetwork);
                 }
-            } else if model.status.presence == "active"
-                && AgentApp::secondary_button(ui, t(Key::StatusAway), 118.0).clicked()
-            {
-                let _ = actions.send(Action::Away);
+                if !enabled {
+                    pending_indicator(ui);
+                }
+            } else if model.status.presence == "active" {
+                let enabled = action_enabled(model, &Action::Away);
+                if AgentApp::secondary_button_enabled(ui, t(Key::StatusAway), 118.0, enabled)
+                    .clicked()
+                {
+                    let _ = actions.send(Action::Away);
+                }
+                if !enabled {
+                    pending_indicator(ui);
+                }
             }
-            if AgentApp::secondary_button(ui, t(Key::CommonReconnect), 112.0).clicked() {
+            let enabled = action_enabled(model, &Action::Reconnect);
+            if AgentApp::secondary_button_enabled(ui, t(Key::CommonReconnect), 112.0, enabled)
+                .clicked()
+            {
                 let _ = actions.send(Action::Reconnect);
+            }
+            if !enabled {
+                pending_indicator(ui);
             }
         }
     });
+}
+
+pub(crate) fn pending_indicator(ui: &mut egui::Ui) {
+    ui.spinner();
+    ui.label(muted(t(Key::CommonWorking), 11.0));
 }
 
 fn destructive_network_actions(
@@ -753,6 +786,155 @@ impl AgentApp {
 mod tests {
     use super::*;
     use crate::i18n::{Lang, set_lang};
+
+    fn collect_text_centers(shape: &egui::Shape, texts: &mut Vec<(String, egui::Pos2)>) {
+        match shape {
+            egui::Shape::Text(text) => texts.push((
+                text.galley.text().to_owned(),
+                text.pos + text.galley.size() / 2.0,
+            )),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text_centers(shape, texts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn status_frame(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        model: &mut Model,
+        actions: &UnboundedSender<Action>,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        AgentApp::status_view(ui, model, actions);
+                    });
+                });
+            },
+        )
+    }
+
+    fn click_status_control(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        model: &mut Model,
+        actions: &UnboundedSender<Action>,
+        pos: egui::Pos2,
+    ) {
+        let modifiers = egui::Modifiers::default();
+        let _ = status_frame(
+            ctx,
+            screen,
+            model,
+            actions,
+            vec![egui::Event::PointerMoved(pos)],
+        );
+        let _ = status_frame(
+            ctx,
+            screen,
+            model,
+            actions,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+        );
+        let _ = status_frame(
+            ctx,
+            screen,
+            model,
+            actions,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+        );
+    }
+
+    #[test]
+    fn pending_reconnect_disables_status_reconnect_and_keeps_away_usable() {
+        let mut model = online_multi_model();
+        model.pending_action = Some(crate::model::PendingAction::Reconnect);
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        let working = [
+            i18n::text(Lang::En, Key::CommonWorking),
+            i18n::text(Lang::Zh, Key::CommonWorking),
+        ];
+        let reconnect = [
+            i18n::text(Lang::En, Key::CommonReconnect),
+            i18n::text(Lang::Zh, Key::CommonReconnect),
+        ];
+        let away = [
+            i18n::text(Lang::En, Key::StatusAway),
+            i18n::text(Lang::Zh, Key::StatusAway),
+        ];
+        let mut centers = Vec::new();
+        for _ in 0..2 {
+            let output = status_frame(&ctx, screen, &mut model, &actions, Vec::new());
+            centers.clear();
+            for clipped in &output.shapes {
+                collect_text_centers(&clipped.shape, &mut centers);
+            }
+        }
+        assert!(
+            centers
+                .iter()
+                .any(|(text, _)| working.contains(&text.as_str())),
+            "pending Reconnect should render the working indicator: {centers:?}"
+        );
+        let reconnect_pos = centers
+            .iter()
+            .filter(|(text, _)| reconnect.contains(&text.as_str()))
+            .map(|(_, center)| *center)
+            .next()
+            .expect("status Reconnect control missing");
+        click_status_control(&ctx, screen, &mut model, &actions, reconnect_pos);
+        let mut seen = Vec::new();
+        while let Ok(action) = received.try_recv() {
+            seen.push(action);
+        }
+        assert!(
+            !seen
+                .iter()
+                .any(|action| matches!(action, Action::Reconnect)),
+            "pending Reconnect button dispatched a duplicate"
+        );
+        let away_pos = centers
+            .iter()
+            .filter(|(text, _)| away.contains(&text.as_str()))
+            .map(|(_, center)| *center)
+            .next()
+            .expect("status Away control missing");
+        click_status_control(&ctx, screen, &mut model, &actions, away_pos);
+        let mut away_sent = false;
+        while let Ok(action) = received.try_recv() {
+            if matches!(action, Action::Away) {
+                away_sent = true;
+            }
+        }
+        assert!(
+            away_sent,
+            "unrelated Away action was disabled by pending Reconnect"
+        );
+    }
 
     #[test]
     fn blocked_session_is_labeled_like_the_daemon_state() {

@@ -2,7 +2,7 @@ use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
-use crate::model::{Action, DeviceDirectory, Model};
+use crate::model::{Action, DeviceDirectory, Model, action_enabled};
 
 pub(crate) use crate::model::peer_hex;
 
@@ -10,7 +10,7 @@ use super::super::AgentApp;
 use super::super::canvas::{canvas_shapes, side_aligned_position, topology_canvas};
 use super::super::modals::network_switcher;
 use super::super::theme::*;
-use super::status::device_name_control;
+use super::status::{device_name_control, pending_indicator};
 
 pub(crate) fn is_single_device_network(
     nodes: &[limina_proto::TopologyNode],
@@ -271,9 +271,22 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             i18n::format(Key::CommonMembers, &[("count", count.as_str())]),
             12.0,
         ));
-        if AgentApp::secondary_button(ui, t(Key::CommonReconnect), 100.0).clicked() {
-            let _ = actions.send(Action::Reconnect);
-        }
+        let reconnect_enabled = action_enabled(model, &Action::Reconnect);
+        ui.horizontal_wrapped(|ui| {
+            if AgentApp::secondary_button_enabled(
+                ui,
+                t(Key::CommonReconnect),
+                100.0,
+                reconnect_enabled,
+            )
+            .clicked()
+            {
+                let _ = actions.send(Action::Reconnect);
+            }
+            if !reconnect_enabled {
+                pending_indicator(ui);
+            }
+        });
     });
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
@@ -462,8 +475,12 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                         } else {
                             t(Key::CommonControlDevice)
                         };
-                        if AgentApp::secondary_button(ui, label, 168.0).clicked() {
+                        let enabled = action_enabled(model, &action);
+                        if AgentApp::secondary_button_enabled(ui, label, 168.0, enabled).clicked() {
                             let _ = actions.send(action);
+                        }
+                        if !enabled {
+                            pending_indicator(ui);
                         }
                     }
                 });
@@ -821,6 +838,85 @@ mod tests {
         assert!(
             texts.iter().any(|text| rename.contains(&text.as_str())),
             "single-device rename path missing: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn pending_reconnect_disables_layout_reconnect_and_keeps_add_device_usable() {
+        let (mut model, _) = single_device_model();
+        model.pending_action = Some(crate::model::PendingAction::Reconnect);
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        let working = [
+            i18n::text(i18n::Lang::En, Key::CommonWorking),
+            i18n::text(i18n::Lang::Zh, Key::CommonWorking),
+        ];
+        let reconnect = [
+            i18n::text(i18n::Lang::En, Key::CommonReconnect),
+            i18n::text(i18n::Lang::Zh, Key::CommonReconnect),
+        ];
+        let only_device = [
+            i18n::text(i18n::Lang::En, Key::LayoutOnlyThisDevice),
+            i18n::text(i18n::Lang::Zh, Key::LayoutOnlyThisDevice),
+        ];
+        let add_device = [
+            i18n::text(i18n::Lang::En, Key::CommonAddDevice),
+            i18n::text(i18n::Lang::Zh, Key::CommonAddDevice),
+        ];
+        let mut centers = Vec::new();
+        for _ in 0..2 {
+            let output = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
+            centers = output_text_centers(&output);
+        }
+        assert!(
+            centers
+                .iter()
+                .any(|(text, _)| working.contains(&text.as_str())),
+            "pending Reconnect should render the working indicator: {centers:?}"
+        );
+        let reconnect_pos = centers
+            .iter()
+            .filter(|(text, _)| reconnect.contains(&text.as_str()))
+            .map(|(_, center)| *center)
+            .next()
+            .expect("layout Reconnect control missing");
+        let _ = click_at(&ctx, screen, &mut model, &actions, reconnect_pos);
+        let mut actions_seen = Vec::new();
+        while let Ok(action) = received.try_recv() {
+            actions_seen.push(action);
+        }
+        assert!(
+            !actions_seen
+                .iter()
+                .any(|action| matches!(action, Action::Reconnect)),
+            "pending Reconnect button dispatched a duplicate"
+        );
+        let title_y = centers
+            .iter()
+            .filter(|(text, _)| only_device.contains(&text.as_str()))
+            .map(|(_, center)| center.y)
+            .max_by(f32::total_cmp)
+            .expect("single-device card title missing");
+        let add_pos = centers
+            .iter()
+            .filter(|(text, center)| {
+                add_device.contains(&text.as_str()) && center.y > title_y + 40.0
+            })
+            .map(|(_, center)| *center)
+            .max_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("single-device Add device action missing");
+        let _ = click_at(&ctx, screen, &mut model, &actions, add_pos);
+        let mut paired = false;
+        while let Ok(action) = received.try_recv() {
+            if matches!(action, Action::Pair) {
+                paired = true;
+            }
+        }
+        assert!(
+            paired,
+            "unrelated Add device action was disabled by pending Reconnect"
         );
     }
 

@@ -1,5 +1,7 @@
 use super::*;
 
+use std::collections::VecDeque;
+
 fn pairing_is_active(model: &Model) -> bool {
     model.busy || model.pairing.is_some() || model.pairing_expired || model.pairing_start_pending
 }
@@ -16,6 +18,62 @@ fn cancel_pair_start(
     }
 }
 
+async fn run_pending_control(
+    socket: &Path,
+    model: &Arc<Mutex<Model>>,
+    actions: &mut UnboundedReceiver<Action>,
+    queued: &mut VecDeque<Action>,
+    repaint: &Arc<Mutex<Option<eframe::egui::Context>>>,
+    pending: PendingAction,
+    command: Command,
+) {
+    if let Ok(mut model) = model.lock() {
+        model.pending_action = Some(pending.clone());
+        model.error = None;
+    }
+    wake(repaint, false);
+    let control_future = control(socket, &command);
+    tokio::pin!(control_future);
+    let result = loop {
+        tokio::select! {
+            result = &mut control_future => break result,
+            incoming = actions.recv() => {
+                let incoming = incoming.expect("worker action channel stays open");
+                let incoming_pending = pending_action_for(&incoming);
+                if incoming_pending.as_ref() == Some(&pending) {
+                    continue;
+                }
+                if let Some(incoming_pending) = incoming_pending
+                    && queued.iter().any(|queued_action| {
+                        pending_action_for(queued_action).as_ref() == Some(&incoming_pending)
+                    })
+                {
+                    continue;
+                }
+                queued.push_back(incoming);
+            }
+        }
+    };
+    if let Ok(mut model) = model.lock() {
+        model.pending_action = None;
+        match result {
+            Ok(reply) if reply.ok => {
+                let status = reply.status.as_ref().unwrap_or(&model.status);
+                let notice = pending_action_success_notice(&pending, status);
+                model.error = None;
+                model.notice = Some(notice);
+            }
+            Ok(reply) => {
+                model.error = Some(reply_error_text(&reply));
+            }
+            Err(err) => {
+                model.error = Some(err);
+            }
+        }
+    }
+    wake(repaint, false);
+}
+
 pub async fn worker(
     socket: PathBuf,
     model: Arc<Mutex<Model>>,
@@ -29,564 +87,576 @@ pub async fn worker(
     let mut pairing_token = 0u64;
     let mut discovery_token = 0u64;
     let mut pairing_start_cancel: Option<tokio::sync::oneshot::Sender<()>> = None;
+    let mut queued_actions: VecDeque<Action> = VecDeque::new();
     loop {
-        tokio::select! {
-            action = actions.recv() => {
-                let Some(action) = action else { break; };
-                if action_clears_notice(&action) {
-                    if let Ok(mut model) = model.lock() {
-                        begin_action(&mut model);
-                    }
+        let action = if let Some(action) = queued_actions.pop_front() {
+            action
+        } else {
+            tokio::select! {
+                action = actions.recv() => {
+                    let Some(action) = action else { break; };
+                    action
                 }
-                match action {
-                    Action::Show => {
-                        let canceled_start =
-                            cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
-                        discovery_token = discovery_token.wrapping_add(1);
-                        if let Ok(mut model) = model.lock() {
-                            if canceled_start {
-                                model.busy = false;
-                                model.pairing_start_pending = false;
-                            }
-                            model.visible = true;
-                            set_view(&mut model, View::Status);
-                            model.error = None;
-                            reset_discovery(&mut model);
-                        }
-                        wake(&repaint, true);
-                        refresh(&socket, &model).await;
-                    }
-                    Action::RequestQuit => {
-                        if let Ok(mut model) = model.lock() {
-                            model.visible = true;
-                            model.close_request = true;
-                            model.error = None;
-                        }
-                        wake(&repaint, true);
-                    }
-                    Action::Minimize => {
-                        // Windows minimizes to the taskbar; hiding to the tray
-                        // is the close button's job. Other platforms keep the
-                        // existing hide/minimize transition.
-                        #[cfg(windows)]
-                        minimize(&repaint);
-                        #[cfg(not(windows))]
-                        set_visible(&model, false);
-                    }
-                    Action::Hide => {
-                        if !model.lock().map(|model| model.tray_available).unwrap_or(false) {
-                            if let Ok(mut model) = model.lock() {
-                                model.visible = true;
-                                model.close_request = true;
-                            }
-                        } else {
-                            set_visible(&model, false);
-                            hide(&repaint);
-                        }
-                    }
-                    Action::Refresh => refresh(&socket, &model).await,
-                    Action::Away => {
-                        let result = control(&socket, &Command::Away).await;
-                        if let Ok(mut model) = model.lock() {
-                            match result {
-                                Ok(reply) if reply.ok => model.error = None,
-                                Ok(reply) => model.error = Some(reply_error_text(&reply)),
-                                Err(err) => model.error = Some(err),
-                            }
-                        }
-                        refresh(&socket, &model).await;
-                    }
-                    Action::ResumeNetwork => {
-                        let result = control(&socket, &Command::ResumeNetwork).await;
-                        if let Ok(mut model) = model.lock() {
-                            match result {
-                                Ok(reply) if reply.ok => model.error = None,
-                                Ok(reply) => model.error = Some(reply_error_text(&reply)),
-                                Err(err) => model.error = Some(err),
-                            }
-                        }
-                        refresh(&socket, &model).await;
-                    }
-                    Action::Reconnect => {
-                        let result = control(&socket, &Command::Reconnect).await;
-                        if let Ok(mut model) = model.lock() {
-                            match result {
-                                Ok(reply) if reply.ok => model.error = None,
-                                Ok(reply) => model.error = Some(reply_error_text(&reply)),
-                                Err(err) => model.error = Some(err),
-                            }
-                        }
-                        refresh(&socket, &model).await;
-                    }
-                    Action::Operate(target) => {
-                        let result = control(&socket, &Command::Operate { target }).await;
-                        if let Ok(mut model) = model.lock() {
-                            match result {
-                                Ok(reply) if reply.ok => model.error = None,
-                                Ok(reply) => model.error = Some(reply_error_text(&reply)),
-                                Err(err) => model.error = Some(err),
-                            }
-                        }
-                        refresh(&socket, &model).await;
-                    }
-                    Action::ReleaseTarget => {
-                        let result = control(&socket, &Command::ReleaseTarget).await;
-                        if let Ok(mut model) = model.lock() {
-                            match result {
-                                Ok(reply) if reply.ok => model.error = None,
-                                Ok(reply) => model.error = Some(reply_error_text(&reply)),
-                                Err(err) => model.error = Some(err),
-                            }
-                        }
-                        refresh(&socket, &model).await;
-                    }
-                    Action::Suspend => {
-                        if let Ok(mut model) = model.lock() {
-                            model.auto_resume_pending = false;
-                        }
-                        let result = control(&socket, &Command::Capture { enabled: false }).await;
-                        if let Ok(mut model) = model.lock() {
-                            match result {
-                                Ok(reply) if reply.ok => model.error = None,
-                                Ok(reply) => model.error = Some(reply_error_text(&reply)),
-                                Err(err) => model.error = Some(err),
-                            }
-                        }
-                        refresh(&socket, &model).await;
-                    }
-                    Action::AutoResume => {
-                        if let Ok(mut model) = model.lock() {
-                            model.auto_resume_pending = true;
-                        }
-                        attempt_resume(&socket, &model).await;
-                        refresh(&socket, &model).await;
-                    }
-                    Action::Resume => {
-                        if let Ok(mut model) = model.lock() {
-                            model.auto_resume_pending = false;
-                        }
-                        attempt_resume(&socket, &model).await;
-                        refresh(&socket, &model).await;
-                    }
-                    Action::Initialize => {
-                        if let Ok(mut model) = model.lock() {
-                            model.busy = true;
-                            model.error = None;
-                        }
-                        let actions_tx = actions_tx.clone();
-                        tokio::spawn(async move {
-                            let result = match crate::platform::setup::run().await {
-                                Ok(message) => Ok(message),
-                                Err(error) => Err(setup_error_text(error)),
-                            };
-                            let _ = actions_tx.send(Action::Initialized(result));
-                        });
-                    }
-                    Action::Initialized(result) => {
-                        cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
-                        if let Ok(mut model) = model.lock() {
-                            discovery_token = discovery_token.wrapping_add(1);
-                            model.busy = false;
-                            model.pairing_start_pending = false;
-                            set_view(&mut model, View::Status);
-                            reset_discovery(&mut model);
-                            match result {
-                                Ok(message) => {
-                                    model.error = None;
-                                    model.notice = Some(if message.is_empty() {
-                                        t(Key::SetupDaemonInitialized).to_owned()
-                                    } else {
-                                        message
-                                    });
-                                }
-                                Err(message) => {
-                                    model.error = Some(if message.is_empty() {
-                                        t(Key::SetupFailed).to_owned()
-                                    } else {
-                                        message
-                                    });
-                                }
-                            }
-                        }
-                        refresh(&socket, &model).await;
-                    }
-                    Action::Pair => {
-                        let canceled_start =
-                            cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
-                        discovery_token = discovery_token.wrapping_add(1);
-                        if canceled_start {
-                            if let Ok(mut model) = model.lock() {
-                                model.busy = false;
-                                model.pairing_start_pending = false;
-                            }
-                        }
-                        show_pair(&model);
-                        wake(&repaint, true);
-                        refresh(&socket, &model).await;
-                    }
-                    Action::PairingBack => {
-                        let canceled_start =
-                            cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
-                        discovery_token = discovery_token.wrapping_add(1);
-                        let pairing_active = model
-                            .lock()
-                            .map(|model| pairing_is_active(&model))
-                            .unwrap_or(false);
-                        if pairing_active {
-                            pairing_token = pairing_token.wrapping_add(1);
-                            cancel(&socket, &model).await;
-                        }
-                        if let Ok(mut model) = model.lock() {
-                            if canceled_start {
-                                model.busy = false;
-                            }
-                            let return_view = model.pairing_return;
-                            set_view(&mut model, return_view);
-                            model.visible = true;
-                            model.error = None;
-                            model.pairing_expired = false;
-                            model.pairing_start_pending = false;
-                            reset_discovery(&mut model);
-                        }
-                        wake(&repaint, true);
-                        refresh(&socket, &model).await;
-                    }
-                    Action::LanguageChanged => {
-                        if let Some(tray) = tray.as_ref() {
-                            tray.update().await;
-                        }
-                    }
-                    Action::StartPairing => {
-                        cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
-                        discovery_token = discovery_token.wrapping_add(1);
-                        pairing_token = pairing_token.wrapping_add(1);
-                        let token = pairing_token;
-                        begin_pairing_start(&model);
-                        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-                        pairing_start_cancel = Some(cancel_tx);
-                        let socket = socket.clone();
-                        let actions_tx = actions_tx.clone();
-                        tokio::spawn(async move {
-                            if let Some(result) = pair_start(&socket, cancel_rx).await {
-                                let _ = actions_tx.send(Action::PairStartResult {
-                                    token,
-                                    result: Box::new(result),
-                                });
-                            }
-                        });
-                    }
-                    Action::PairStartResult { token, result } => {
-                        if token == pairing_token {
-                            pairing_start_cancel = None;
-                            apply_pair_start_result(&model, *result);
-                        }
-                    }
-                    Action::ShowSettings => {
-                        let canceled_start =
-                            cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
-                        discovery_token = discovery_token.wrapping_add(1);
-                        if let Ok(mut model) = model.lock() {
-                            if canceled_start {
-                                model.busy = false;
-                                model.pairing_start_pending = false;
-                            }
-                            model.visible = true;
-                            set_view(&mut model, View::Settings);
-                            model.error = None;
-                            reset_discovery(&mut model);
-                            model.shortcut_capture = None;
-                            model.emergency_capture = None;
-                        }
-                        wake(&repaint, true);
-                        refresh(&socket, &model).await;
-                        if let Ok(mut model) = model.lock() {
-                            if !model.status.role.is_empty() {
-                                model.receiver = ReceiverSettings::from_status(&model.status);
-                            }
-                        }
-                    }
-                    Action::SetDeviceName(name) => {
-                        set_device_name(&socket, &model, name).await;
-                    }
-                    Action::UpdateSettings(patch) => {
-                        update_settings(&socket, &model, patch).await;
-                    }
-                    Action::ShowLayout => {
-                        let canceled_start =
-                            cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
-                        discovery_token = discovery_token.wrapping_add(1);
-                        if let Ok(mut model) = model.lock() {
-                            if canceled_start {
-                                model.busy = false;
-                                model.pairing_start_pending = false;
-                            }
-                            model.visible = true;
-                            set_view(&mut model, View::Layout);
-                            model.error = None;
-                            reset_discovery(&mut model);
-                        }
-                        wake(&repaint, true);
-                        refresh(&socket, &model).await;
-                    }
-                    Action::SetTopology(topology) => {
-                        let result = control(&socket, &Command::SetTopology { topology }).await;
-                        match result {
-                            Ok(reply) if reply.ok => {
-                                if let Ok(mut model) = model.lock() {
-                                    model.error = None;
-                                    model.notice = Some(t(Key::NoticeTopologyUpdated).to_owned());
-                                }
-                            }
-                            Ok(reply) => set_error(&model, reply_error_text(&reply)),
-                            Err(err) => set_error(&model, err),
-                        }
-                        refresh(&socket, &model).await;
-                    }
-                    Action::NetworkCreate => {
-                        let result = control(
-                            &socket,
-                            &Command::NetworkCreate { name: None },
-                        )
-                        .await;
-                        match result {
-                            Ok(reply) if reply.ok => {
-                                if let Ok(mut model) = model.lock() {
-                                    model.error = None;
-                                    model.notice = Some(t(Key::NoticeNetworkCreated).to_owned());
-                                }
-                            }
-                            Ok(reply) => set_error(&model, reply_error_text(&reply)),
-                            Err(err) => set_error(&model, err),
-                        }
-                        refresh(&socket, &model).await;
-                    }
-                    Action::NetworkActivate(id) => {
-                        let notice =
-                            i18n::format(Key::NoticeNetworkActivated, &[("network", &id)]);
-                        let result = control(&socket, &Command::NetworkActivate { id }).await;
-                        match result {
-                            Ok(reply) if reply.ok => {
-                                if let Ok(mut model) = model.lock() {
-                                    model.error = None;
-                                    model.notice = Some(notice);
-                                }
-                            }
-                            Ok(reply) => set_error(&model, reply_error_text(&reply)),
-                            Err(err) => set_error(&model, err),
-                        }
-                        refresh(&socket, &model).await;
-                    }
-                    Action::NetworkLeave(network) => {
-                        let notice = i18n::format(Key::NoticeNetworkLeft, &[("network", &network)]);
-                        let result =
-                            control(&socket, &Command::NetworkLeave { network }).await;
-                        match result {
-                            Ok(reply) if reply.ok => {
-                                if let Ok(mut model) = model.lock() {
-                                    model.error = None;
-                                    model.notice = Some(notice);
-                                }
-                            }
-                            Ok(reply) => set_error(&model, reply_error_text(&reply)),
-                            Err(err) => set_error(&model, err),
-                        }
-                        refresh(&socket, &model).await;
-                    }
-                    Action::NetworkClose(network) => {
-                        let notice =
-                            i18n::format(Key::NoticeNetworkClosed, &[("network", &network)]);
-                        let result =
-                            control(&socket, &Command::NetworkClose { network }).await;
-                        match result {
-                            Ok(reply) if reply.ok => {
-                                if let Ok(mut model) = model.lock() {
-                                    model.error = None;
-                                    model.notice = Some(notice);
-                                }
-                            }
-                            Ok(reply) => set_error(&model, reply_error_text(&reply)),
-                            Err(err) => set_error(&model, err),
-                        }
-                        refresh(&socket, &model).await;
-                    }
-                    Action::Discover => {
-                        discovery_token = discovery_token.wrapping_add(1);
-                        let token = discovery_token;
-                        show_pair(&model);
-                        wake(&repaint, true);
-                        if let Ok(mut model) = model.lock() {
-                            reset_discovery(&mut model);
-                            model.discovery_busy = true;
-                            model.error = None;
-                        }
-                        let actions_tx = actions_tx.clone();
-                        tokio::spawn(async move {
-                            let result = limina_discovery::discover(
-                                Duration::from_secs(2),
-                                None,
-                            )
-                            .await
-                            .map_err(|err| {
-                                i18n::format(
-                                    Key::ErrorDiscoveryFailed,
-                                    &[("error", &err.to_string())],
-                                )
-                            });
-                            let _ = actions_tx.send(Action::Discovered { token, result });
-                        });
-                    }
-                    Action::Discovered { token, result } => {
-                        if token == discovery_token
-                            && let Ok(mut model) = model.lock()
-                            && model.view == View::Pairing
-                        {
-                            model.discovery_busy = false;
-                            match result {
-                                Ok(peers) => {
-                                    let local = model.status.local_peer_id.clone();
-                                    model.discovered = peers
-                                        .into_iter()
-                                        .filter(|peer| {
-                                            local.is_empty()
-                                                || hex(&peer.announcement.peer_id.0) != local
-                                        })
-                                        .collect();
-                                    model.discovery_completed = true;
-                                }
-                                Err(err) => {
-                                    model.discovery_completed = false;
-                                    model.error = Some(err);
-                                }
-                            }
-                        }
-                    }
-                    Action::Cancel => {
-                        let canceled_start =
-                            cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
-                        discovery_token = discovery_token.wrapping_add(1);
-                        if model
-                            .lock()
-                            .map(|model| pairing_is_active(&model))
-                            .unwrap_or(false)
-                        {
-                            pairing_token = pairing_token.wrapping_add(1);
-                            cancel(&socket, &model).await;
-                        } else if let Ok(mut model) = model.lock() {
-                            if canceled_start {
-                                model.busy = false;
-                                model.pairing_start_pending = false;
-                            }
-                            reset_discovery(&mut model);
-                        }
-                    }
-                    Action::Submit { address, code } => {
-                        cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
-                        discovery_token = discovery_token.wrapping_add(1);
-                        if let Ok(mut model) = model.lock() {
-                            model.busy = true;
-                            model.pairing_start_pending = false;
-                            model.error = None;
-                            reset_discovery(&mut model);
-                        }
-                        pairing_token = pairing_token.wrapping_add(1);
-                        let token = pairing_token;
-                        let socket = socket.clone();
-                        let actions_tx = actions_tx.clone();
-                        tokio::spawn(async move {
-                            let result = control(
-                                &socket,
-                                &Command::PairConnect {
-                                    connect: address,
-                                    code,
-                                    name: None,
-                                },
-                            )
-                            .await;
-                            let _ = actions_tx.send(Action::PairConnectResult {
-                                token,
-                                result: Box::new(result),
-                            });
-                        });
-                    }
-                    Action::PairConnectResult { token, result } => {
-                        if token == pairing_token {
-                            match *result {
-                                Ok(reply) => {
-                                    if reply.code == Some(ReplyCode::PairingCancelled) {
-                                        if let Ok(mut model) = model.lock() {
-                                            model.busy = false;
-                                            model.notice =
-                                                Some(t(Key::NoticePairingCancelled).to_owned());
-                                        }
-                                    } else {
-                                        let ok = reply.ok;
-                                        apply_reply(&model, reply);
-                                        if ok {
-                                            if let Ok(mut model) = model.lock() {
-                                                let return_view = model.pairing_return;
-                                                set_view(&mut model, return_view);
-                                                model.code.clear();
-                                                model.pairing_expired = false;
-                                                model.notice =
-                                                    Some(t(Key::NoticePairingJoined).to_owned());
-                                                reset_discovery(&mut model);
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    if let Ok(mut model) = model.lock() {
-                                        model.busy = false;
-                                        model.error = Some(err);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Action::Quit => {
-                        // A tray Quit stops capture and tears down the daemon
-                        // and helper, so no privileged process is left behind.
-                        let _ = control(&socket, &Command::Shutdown).await;
-                        let _ = crate::platform::service::stop_bridge();
-                        // Drop the tray before process::exit skips destructors;
-                        // the handle's drop removes the icon and joins its
-                        // thread with a bounded wait.
-                        drop(tray.take());
-                        std::process::exit(0);
-                    }
-                }
-                if let Some(tray) = tray.as_ref() {
-                    tray.update().await;
-                }
-                // Background work only repaints; explicit reveal actions
-                // already sent their focus request above.
-                wake(&repaint, false);
-            }
-            _ = tick.tick() => {
-                refresh(&socket, &model).await;
-                let retry_resume = model
-                    .lock()
-                    .map(|model| {
-                        model.auto_resume_pending
-                            && !model.status.enabled
-                            && model.link_error.is_none()
-                            && !model.status.role.is_empty()
-                    })
-                    .unwrap_or(false);
-                if retry_resume {
-                    attempt_resume(&socket, &model).await;
+                _ = tick.tick() => {
                     refresh(&socket, &model).await;
-                }
-                if let Some(tray) = tray.as_ref() {
-                    tray.update().await;
-                }
-                if let Ok(ctx) = repaint.lock() {
-                    if let Some(ctx) = ctx.as_ref() {
-                        ctx.request_repaint_after(Duration::from_millis(900));
+                    let retry_resume = model
+                        .lock()
+                        .map(|model| {
+                            model.auto_resume_pending
+                                && !model.status.enabled
+                                && model.link_error.is_none()
+                                && !model.status.role.is_empty()
+                        })
+                        .unwrap_or(false);
+                    if retry_resume {
+                        attempt_resume(&socket, &model).await;
+                        refresh(&socket, &model).await;
                     }
+                    if let Some(tray) = tray.as_ref() {
+                        tray.update().await;
+                    }
+                    if let Ok(ctx) = repaint.lock() {
+                        if let Some(ctx) = ctx.as_ref() {
+                            ctx.request_repaint_after(Duration::from_millis(900));
+                        }
+                    }
+                    continue;
                 }
+            }
+        };
+        if action_clears_notice(&action) {
+            if let Ok(mut model) = model.lock() {
+                begin_action(&mut model);
             }
         }
+        let duplicate = model
+            .lock()
+            .map(|model| action_pending(&model, &action))
+            .unwrap_or(false);
+        if duplicate {
+            continue;
+        }
+        match action {
+            Action::Show => {
+                let canceled_start =
+                    cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                discovery_token = discovery_token.wrapping_add(1);
+                if let Ok(mut model) = model.lock() {
+                    if canceled_start {
+                        model.busy = false;
+                        model.pairing_start_pending = false;
+                    }
+                    model.visible = true;
+                    set_view(&mut model, View::Status);
+                    model.error = None;
+                    reset_discovery(&mut model);
+                }
+                wake(&repaint, true);
+                refresh(&socket, &model).await;
+            }
+            Action::RequestQuit => {
+                if let Ok(mut model) = model.lock() {
+                    model.visible = true;
+                    model.close_request = true;
+                    model.error = None;
+                }
+                wake(&repaint, true);
+            }
+            Action::Minimize => {
+                // Windows minimizes to the taskbar; hiding to the tray
+                // is the close button's job. Other platforms keep the
+                // existing hide/minimize transition.
+                #[cfg(windows)]
+                minimize(&repaint);
+                #[cfg(not(windows))]
+                set_visible(&model, false);
+            }
+            Action::Hide => {
+                if !model
+                    .lock()
+                    .map(|model| model.tray_available)
+                    .unwrap_or(false)
+                {
+                    if let Ok(mut model) = model.lock() {
+                        model.visible = true;
+                        model.close_request = true;
+                    }
+                } else {
+                    set_visible(&model, false);
+                    hide(&repaint);
+                }
+            }
+            Action::Refresh => refresh(&socket, &model).await,
+            Action::Away => {
+                run_pending_control(
+                    &socket,
+                    &model,
+                    &mut actions,
+                    &mut queued_actions,
+                    &repaint,
+                    PendingAction::Away,
+                    Command::Away,
+                )
+                .await;
+                refresh(&socket, &model).await;
+            }
+            Action::ResumeNetwork => {
+                run_pending_control(
+                    &socket,
+                    &model,
+                    &mut actions,
+                    &mut queued_actions,
+                    &repaint,
+                    PendingAction::ResumeNetwork,
+                    Command::ResumeNetwork,
+                )
+                .await;
+                refresh(&socket, &model).await;
+            }
+            Action::Reconnect => {
+                run_pending_control(
+                    &socket,
+                    &model,
+                    &mut actions,
+                    &mut queued_actions,
+                    &repaint,
+                    PendingAction::Reconnect,
+                    Command::Reconnect,
+                )
+                .await;
+                refresh(&socket, &model).await;
+            }
+            Action::Operate(target) => {
+                let pending = PendingAction::Operate(target.clone());
+                run_pending_control(
+                    &socket,
+                    &model,
+                    &mut actions,
+                    &mut queued_actions,
+                    &repaint,
+                    pending,
+                    Command::Operate { target },
+                )
+                .await;
+                refresh(&socket, &model).await;
+            }
+            Action::ReleaseTarget => {
+                run_pending_control(
+                    &socket,
+                    &model,
+                    &mut actions,
+                    &mut queued_actions,
+                    &repaint,
+                    PendingAction::ReleaseTarget,
+                    Command::ReleaseTarget,
+                )
+                .await;
+                refresh(&socket, &model).await;
+            }
+            Action::Suspend => {
+                if let Ok(mut model) = model.lock() {
+                    model.auto_resume_pending = false;
+                }
+                let result = control(&socket, &Command::Capture { enabled: false }).await;
+                if let Ok(mut model) = model.lock() {
+                    match result {
+                        Ok(reply) if reply.ok => model.error = None,
+                        Ok(reply) => model.error = Some(reply_error_text(&reply)),
+                        Err(err) => model.error = Some(err),
+                    }
+                }
+                refresh(&socket, &model).await;
+            }
+            Action::AutoResume => {
+                if let Ok(mut model) = model.lock() {
+                    model.auto_resume_pending = true;
+                }
+                attempt_resume(&socket, &model).await;
+                refresh(&socket, &model).await;
+            }
+            Action::Resume => {
+                if let Ok(mut model) = model.lock() {
+                    model.auto_resume_pending = false;
+                }
+                attempt_resume(&socket, &model).await;
+                refresh(&socket, &model).await;
+            }
+            Action::Initialize => {
+                if let Ok(mut model) = model.lock() {
+                    model.busy = true;
+                    model.error = None;
+                }
+                let actions_tx = actions_tx.clone();
+                tokio::spawn(async move {
+                    let result = match crate::platform::setup::run().await {
+                        Ok(message) => Ok(message),
+                        Err(error) => Err(setup_error_text(error)),
+                    };
+                    let _ = actions_tx.send(Action::Initialized(result));
+                });
+            }
+            Action::Initialized(result) => {
+                cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                if let Ok(mut model) = model.lock() {
+                    discovery_token = discovery_token.wrapping_add(1);
+                    model.busy = false;
+                    model.pairing_start_pending = false;
+                    set_view(&mut model, View::Status);
+                    reset_discovery(&mut model);
+                    match result {
+                        Ok(message) => {
+                            model.error = None;
+                            model.notice = Some(if message.is_empty() {
+                                t(Key::SetupDaemonInitialized).to_owned()
+                            } else {
+                                message
+                            });
+                        }
+                        Err(message) => {
+                            model.error = Some(if message.is_empty() {
+                                t(Key::SetupFailed).to_owned()
+                            } else {
+                                message
+                            });
+                        }
+                    }
+                }
+                refresh(&socket, &model).await;
+            }
+            Action::Pair => {
+                let canceled_start =
+                    cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                discovery_token = discovery_token.wrapping_add(1);
+                if canceled_start {
+                    if let Ok(mut model) = model.lock() {
+                        model.busy = false;
+                        model.pairing_start_pending = false;
+                    }
+                }
+                show_pair(&model);
+                wake(&repaint, true);
+                refresh(&socket, &model).await;
+            }
+            Action::PairingBack => {
+                let canceled_start =
+                    cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                discovery_token = discovery_token.wrapping_add(1);
+                let pairing_active = model
+                    .lock()
+                    .map(|model| pairing_is_active(&model))
+                    .unwrap_or(false);
+                if pairing_active {
+                    pairing_token = pairing_token.wrapping_add(1);
+                    cancel(&socket, &model).await;
+                }
+                if let Ok(mut model) = model.lock() {
+                    if canceled_start {
+                        model.busy = false;
+                    }
+                    let return_view = model.pairing_return;
+                    set_view(&mut model, return_view);
+                    model.visible = true;
+                    model.error = None;
+                    model.pairing_expired = false;
+                    model.pairing_start_pending = false;
+                    reset_discovery(&mut model);
+                }
+                wake(&repaint, true);
+                refresh(&socket, &model).await;
+            }
+            Action::LanguageChanged => {
+                if let Some(tray) = tray.as_ref() {
+                    tray.update().await;
+                }
+            }
+            Action::StartPairing => {
+                cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                discovery_token = discovery_token.wrapping_add(1);
+                pairing_token = pairing_token.wrapping_add(1);
+                let token = pairing_token;
+                begin_pairing_start(&model);
+                let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                pairing_start_cancel = Some(cancel_tx);
+                let socket = socket.clone();
+                let actions_tx = actions_tx.clone();
+                tokio::spawn(async move {
+                    if let Some(result) = pair_start(&socket, cancel_rx).await {
+                        let _ = actions_tx.send(Action::PairStartResult {
+                            token,
+                            result: Box::new(result),
+                        });
+                    }
+                });
+            }
+            Action::PairStartResult { token, result } => {
+                if token == pairing_token {
+                    pairing_start_cancel = None;
+                    apply_pair_start_result(&model, *result);
+                }
+            }
+            Action::ShowSettings => {
+                let canceled_start =
+                    cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                discovery_token = discovery_token.wrapping_add(1);
+                if let Ok(mut model) = model.lock() {
+                    if canceled_start {
+                        model.busy = false;
+                        model.pairing_start_pending = false;
+                    }
+                    model.visible = true;
+                    set_view(&mut model, View::Settings);
+                    model.error = None;
+                    reset_discovery(&mut model);
+                    model.shortcut_capture = None;
+                    model.emergency_capture = None;
+                }
+                wake(&repaint, true);
+                refresh(&socket, &model).await;
+                if let Ok(mut model) = model.lock() {
+                    if !model.status.role.is_empty() {
+                        model.receiver = ReceiverSettings::from_status(&model.status);
+                    }
+                }
+            }
+            Action::SetDeviceName(name) => {
+                set_device_name(&socket, &model, name).await;
+            }
+            Action::UpdateSettings(patch) => {
+                update_settings(&socket, &model, patch).await;
+            }
+            Action::ShowLayout => {
+                let canceled_start =
+                    cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                discovery_token = discovery_token.wrapping_add(1);
+                if let Ok(mut model) = model.lock() {
+                    if canceled_start {
+                        model.busy = false;
+                        model.pairing_start_pending = false;
+                    }
+                    model.visible = true;
+                    set_view(&mut model, View::Layout);
+                    model.error = None;
+                    reset_discovery(&mut model);
+                }
+                wake(&repaint, true);
+                refresh(&socket, &model).await;
+            }
+            Action::SetTopology(topology) => {
+                let result = control(&socket, &Command::SetTopology { topology }).await;
+                match result {
+                    Ok(reply) if reply.ok => {
+                        if let Ok(mut model) = model.lock() {
+                            model.error = None;
+                            model.notice = Some(t(Key::NoticeTopologyUpdated).to_owned());
+                        }
+                    }
+                    Ok(reply) => set_error(&model, reply_error_text(&reply)),
+                    Err(err) => set_error(&model, err),
+                }
+                refresh(&socket, &model).await;
+            }
+            Action::NetworkCreate => {
+                let result = control(&socket, &Command::NetworkCreate { name: None }).await;
+                match result {
+                    Ok(reply) if reply.ok => {
+                        if let Ok(mut model) = model.lock() {
+                            model.error = None;
+                            model.notice = Some(t(Key::NoticeNetworkCreated).to_owned());
+                        }
+                    }
+                    Ok(reply) => set_error(&model, reply_error_text(&reply)),
+                    Err(err) => set_error(&model, err),
+                }
+                refresh(&socket, &model).await;
+            }
+            Action::NetworkActivate(id) => {
+                let notice = i18n::format(Key::NoticeNetworkActivated, &[("network", &id)]);
+                let result = control(&socket, &Command::NetworkActivate { id }).await;
+                match result {
+                    Ok(reply) if reply.ok => {
+                        if let Ok(mut model) = model.lock() {
+                            model.error = None;
+                            model.notice = Some(notice);
+                        }
+                    }
+                    Ok(reply) => set_error(&model, reply_error_text(&reply)),
+                    Err(err) => set_error(&model, err),
+                }
+                refresh(&socket, &model).await;
+            }
+            Action::NetworkLeave(network) => {
+                let notice = i18n::format(Key::NoticeNetworkLeft, &[("network", &network)]);
+                let result = control(&socket, &Command::NetworkLeave { network }).await;
+                match result {
+                    Ok(reply) if reply.ok => {
+                        if let Ok(mut model) = model.lock() {
+                            model.error = None;
+                            model.notice = Some(notice);
+                        }
+                    }
+                    Ok(reply) => set_error(&model, reply_error_text(&reply)),
+                    Err(err) => set_error(&model, err),
+                }
+                refresh(&socket, &model).await;
+            }
+            Action::NetworkClose(network) => {
+                let notice = i18n::format(Key::NoticeNetworkClosed, &[("network", &network)]);
+                let result = control(&socket, &Command::NetworkClose { network }).await;
+                match result {
+                    Ok(reply) if reply.ok => {
+                        if let Ok(mut model) = model.lock() {
+                            model.error = None;
+                            model.notice = Some(notice);
+                        }
+                    }
+                    Ok(reply) => set_error(&model, reply_error_text(&reply)),
+                    Err(err) => set_error(&model, err),
+                }
+                refresh(&socket, &model).await;
+            }
+            Action::Discover => {
+                discovery_token = discovery_token.wrapping_add(1);
+                let token = discovery_token;
+                show_pair(&model);
+                wake(&repaint, true);
+                if let Ok(mut model) = model.lock() {
+                    reset_discovery(&mut model);
+                    model.discovery_busy = true;
+                    model.error = None;
+                }
+                let actions_tx = actions_tx.clone();
+                tokio::spawn(async move {
+                    let result = limina_discovery::discover(Duration::from_secs(2), None)
+                        .await
+                        .map_err(|err| {
+                            i18n::format(Key::ErrorDiscoveryFailed, &[("error", &err.to_string())])
+                        });
+                    let _ = actions_tx.send(Action::Discovered { token, result });
+                });
+            }
+            Action::Discovered { token, result } => {
+                if token == discovery_token
+                    && let Ok(mut model) = model.lock()
+                    && model.view == View::Pairing
+                {
+                    model.discovery_busy = false;
+                    match result {
+                        Ok(peers) => {
+                            let local = model.status.local_peer_id.clone();
+                            model.discovered = peers
+                                .into_iter()
+                                .filter(|peer| {
+                                    local.is_empty() || hex(&peer.announcement.peer_id.0) != local
+                                })
+                                .collect();
+                            model.discovery_completed = true;
+                        }
+                        Err(err) => {
+                            model.discovery_completed = false;
+                            model.error = Some(err);
+                        }
+                    }
+                }
+            }
+            Action::Cancel => {
+                let canceled_start =
+                    cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                discovery_token = discovery_token.wrapping_add(1);
+                if model
+                    .lock()
+                    .map(|model| pairing_is_active(&model))
+                    .unwrap_or(false)
+                {
+                    pairing_token = pairing_token.wrapping_add(1);
+                    cancel(&socket, &model).await;
+                } else if let Ok(mut model) = model.lock() {
+                    if canceled_start {
+                        model.busy = false;
+                        model.pairing_start_pending = false;
+                    }
+                    reset_discovery(&mut model);
+                }
+            }
+            Action::Submit { address, code } => {
+                cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                discovery_token = discovery_token.wrapping_add(1);
+                if let Ok(mut model) = model.lock() {
+                    model.busy = true;
+                    model.pairing_start_pending = false;
+                    model.error = None;
+                    reset_discovery(&mut model);
+                }
+                pairing_token = pairing_token.wrapping_add(1);
+                let token = pairing_token;
+                let socket = socket.clone();
+                let actions_tx = actions_tx.clone();
+                tokio::spawn(async move {
+                    let result = control(
+                        &socket,
+                        &Command::PairConnect {
+                            connect: address,
+                            code,
+                            name: None,
+                        },
+                    )
+                    .await;
+                    let _ = actions_tx.send(Action::PairConnectResult {
+                        token,
+                        result: Box::new(result),
+                    });
+                });
+            }
+            Action::PairConnectResult { token, result } => {
+                if token == pairing_token {
+                    match *result {
+                        Ok(reply) => {
+                            if reply.code == Some(ReplyCode::PairingCancelled) {
+                                if let Ok(mut model) = model.lock() {
+                                    model.busy = false;
+                                    model.notice = Some(t(Key::NoticePairingCancelled).to_owned());
+                                }
+                            } else {
+                                let ok = reply.ok;
+                                apply_reply(&model, reply);
+                                if ok {
+                                    if let Ok(mut model) = model.lock() {
+                                        let return_view = model.pairing_return;
+                                        set_view(&mut model, return_view);
+                                        model.code.clear();
+                                        model.pairing_expired = false;
+                                        model.notice = Some(t(Key::NoticePairingJoined).to_owned());
+                                        reset_discovery(&mut model);
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if let Ok(mut model) = model.lock() {
+                                model.busy = false;
+                                model.error = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+            Action::Quit => {
+                // A tray Quit stops capture and tears down the daemon
+                // and helper, so no privileged process is left behind.
+                let _ = control(&socket, &Command::Shutdown).await;
+                let _ = crate::platform::service::stop_bridge();
+                // Drop the tray before process::exit skips destructors;
+                // the handle's drop removes the icon and joins its
+                // thread with a bounded wait.
+                drop(tray.take());
+                std::process::exit(0);
+            }
+        }
+        if let Some(tray) = tray.as_ref() {
+            tray.update().await;
+        }
+        // Background work only repaints; explicit reveal actions
+        // already sent their focus request above.
+        wake(&repaint, false);
     }
 }
 
