@@ -49,6 +49,24 @@ public static class LiminaAcceptDesktop {
     [DllImport("user32.dll", SetLastError=true)] static extern bool CloseDesktop(IntPtr h);
     [DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool GetUserObjectInformationW(IntPtr h, int index, StringBuilder buf, uint len, out uint needed);
     [DllImport("user32.dll", SetLastError=true)] public static extern bool LockWorkStation();
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool attach);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hwnd, int command);
+    public static void Focus(IntPtr hwnd) {
+        IntPtr foreground = GetForegroundWindow();
+        uint foregroundPid;
+        uint foregroundThread = GetWindowThreadProcessId(foreground, out foregroundPid);
+        uint currentThread = GetCurrentThreadId();
+        AttachThreadInput(currentThread, foregroundThread, true);
+        ShowWindow(hwnd, 5);
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        AttachThreadInput(currentThread, foregroundThread, false);
+    }
     public static string InputDesktop() {
         IntPtr h = OpenInputDesktop(0, false, 1);
         if (h == IntPtr.Zero) return "ERR:" + Marshal.GetLastWin32Error();
@@ -129,6 +147,7 @@ public static class LiminaAcceptDesktop {
     $box.Left = 20; $box.Top = 20; $box.Width = 380
     $form.Controls.Add($box)
     $form.Show()
+    [LiminaAcceptDesktop]::Focus($form.Handle)
     $form.Activate()
     $box.Focus()
     [System.Windows.Forms.Application]::DoEvents()
