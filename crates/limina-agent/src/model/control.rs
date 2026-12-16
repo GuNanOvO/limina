@@ -626,11 +626,62 @@ pub(super) async fn rename_network(socket: &Path, model: &Arc<Mutex<Model>>, nam
     }
 }
 
+#[cfg(windows)]
+fn elevated_settings_commands(patch: &SettingsPatch) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    if patch.allow_admin_windows == Some(true) {
+        commands.push(vec!["admin-windows".to_owned(), "on".to_owned()]);
+    }
+    if patch.remote_unlock == Some(true) || patch.remote_unlock_keep_after_unlock == Some(true) {
+        let mut args = vec!["remote-unlock".to_owned(), "on".to_owned()];
+        if patch.remote_unlock_keep_after_unlock == Some(true) {
+            args.push("--keep-after-unlock".to_owned());
+        }
+        if let Some(grace_ms) = patch.remote_unlock_grace_ms {
+            args.push("--grace-ms".to_owned());
+            args.push(grace_ms.to_string());
+        }
+        commands.push(args);
+    }
+    commands
+}
+
 pub(super) async fn update_settings(
     socket: &Path,
     model: &Arc<Mutex<Model>>,
     patch: SettingsPatch,
 ) {
+    #[cfg(windows)]
+    {
+        let commands = elevated_settings_commands(&patch);
+        if !commands.is_empty() {
+            let mut failure = None;
+            for command in commands {
+                let args: Vec<&str> = command.iter().map(String::as_str).collect();
+                if let Err(err) = crate::platform::run_elevated_cli(&args) {
+                    failure = Some(err);
+                    break;
+                }
+            }
+            refresh(socket, model).await;
+            if let Some(err) = failure {
+                set_error(
+                    model,
+                    i18n::format(Key::ErrorAdminSettingsFailed, &[("error", &err)]),
+                );
+                if let Ok(mut model) = model.lock() {
+                    let status = model.status.clone();
+                    model.receiver = ReceiverSettings::from_status(&status);
+                }
+            } else if let Ok(mut model) = model.lock() {
+                model.error = None;
+                let status = model.status.clone();
+                model.receiver.sync_after_patch(&status, &patch);
+                model.notice = Some(t(Key::SettingsSaved).to_owned());
+            }
+            return;
+        }
+    }
     let result = control(
         socket,
         &Command::UpdateSettings {

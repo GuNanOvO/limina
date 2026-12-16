@@ -143,6 +143,10 @@ impl Capture {
         self.cursor.is_active()
     }
 
+    pub fn cursor_restore_pending(&self) -> bool {
+        self.cursor.restore_pending()
+    }
+
     pub fn stop(&mut self) {
         self.shared.paused.store(true, Ordering::Release);
         self.paused = true;

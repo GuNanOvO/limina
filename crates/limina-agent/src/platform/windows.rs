@@ -1,4 +1,81 @@
 #[cfg(windows)]
+pub(crate) fn run_elevated_cli(args: &[&str]) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let agent =
+        std::env::current_exe().map_err(|err| format!("could not locate limina.exe: {err}"))?;
+    let cli = agent
+        .parent()
+        .map(|dir| dir.join("limina.exe"))
+        .ok_or_else(|| "limina-agent.exe has no parent directory".to_owned())?;
+    if !cli.is_file() {
+        return Err("limina.exe was not found beside limina-agent.exe".to_owned());
+    }
+    let wide = |value: &OsStr| {
+        value
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let verb = wide(OsStr::new("runas"));
+    let file = wide(cli.as_os_str());
+    let parameters = wide(OsStr::new(&args.join(" ")));
+    // SAFETY: SHELLEXECUTEINFOW is a plain Win32 output struct and zero is its
+    // documented initial state before cbSize is filled in.
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = parameters.as_ptr();
+    info.hwnd = null_mut();
+    info.lpDirectory = std::ptr::null();
+    info.nShow = SW_HIDE;
+    // SAFETY: all strings are NUL-terminated and live through the call; the
+    // output fields were zero-initialized above.
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(1223) {
+            return Err("administrator permission was cancelled".to_owned());
+        }
+        return Err(format!(
+            "Windows could not start the elevated command: {error}"
+        ));
+    }
+    if info.hProcess.is_null() {
+        return Err("Windows did not start the elevated command".to_owned());
+    }
+    // SAFETY: hProcess is the live process handle returned by ShellExecuteExW.
+    let wait = unsafe { WaitForSingleObject(info.hProcess, u32::MAX) };
+    let mut code = 0u32;
+    // SAFETY: hProcess is still live and code is a valid output slot.
+    let got_code = unsafe { GetExitCodeProcess(info.hProcess, &mut code) };
+    // SAFETY: the process handle is owned by this invocation.
+    unsafe { CloseHandle(info.hProcess) };
+    if wait != 0 {
+        return Err("Windows did not finish the elevated command".to_owned());
+    }
+    if got_code == 0 {
+        return Err(format!(
+            "Windows could not read the elevated command result: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if code != 0 {
+        return Err(format!("the elevated command failed (exit code {code})"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 pub(crate) fn shortcut_modifier_mask() -> u8 {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     const VKS: [i32; 8] = [0xA2, 0xA3, 0xA0, 0xA1, 0xA4, 0xA5, 0x5B, 0x5C];

@@ -612,6 +612,23 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 let extended = info.flags & LLKHF_EXTENDED != 0;
                 let event = key_event(info.scanCode as u8, extended, info.vkCode as u16, down);
                 let paused = shared.paused.load(Ordering::Relaxed);
+                // Windows handles Win+L in the shell and cannot be suppressed
+                // by WH_KEYBOARD_LL. Restore the system cursors in the hook
+                // callback before Windows switches to the lock screen; the
+                // normal security tick may only run after the desktop switch.
+                if !limina_injected
+                    && !paused
+                    && event.as_ref().is_some_and(|event| {
+                        event.code == 38
+                            && event.value != 0
+                            && unsafe {
+                                GetAsyncKeyState(0x5B) as u16 & 0x8000 != 0
+                                    || GetAsyncKeyState(0x5C) as u16 & 0x8000 != 0
+                            }
+                    })
+                {
+                    let _ = super::display::restore_cursor_visibility();
+                }
                 if !limina_injected && paused {
                     if let Some(event) = event.as_ref() {
                         track_paused_event(shared, event.code, down);

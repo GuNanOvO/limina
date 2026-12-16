@@ -852,7 +852,10 @@ mod tests {
         assert!(is_blocked_key(&event(EV_KEY, KEY_BACKSPACE, 1), &held));
         let mut held = HeldInput::default();
         held.observe(&event(EV_KEY, 125, 1));
-        assert!(is_blocked_key(&event(EV_KEY, 38, 1), &held));
+        assert!(
+            !is_blocked_key(&event(EV_KEY, 38, 1), &held),
+            "Super+L must be forwardable so the target desktop can lock"
+        );
     }
 
     #[test]

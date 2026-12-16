@@ -1894,13 +1894,7 @@ mod local_settings_tests {
 
     #[test]
     fn reserved_shortcuts_are_rejected_by_the_patch_path() {
-        for shortcut in [
-            "Power",
-            "SysRq",
-            "Ctrl+Alt+Delete",
-            "Ctrl+Alt+F1",
-            "Super+L",
-        ] {
+        for shortcut in ["Power", "SysRq", "Ctrl+Alt+Delete", "Ctrl+Alt+F1"] {
             let patch = SettingsPatch {
                 blocked_shortcuts: Some(vec![shortcut.to_owned()]),
                 ..Default::default()

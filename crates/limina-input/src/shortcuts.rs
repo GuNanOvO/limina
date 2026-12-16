@@ -163,15 +163,11 @@ impl Shortcut {
         }
         let ctrl = has(29) || has(97);
         let alt = has(56) || has(100);
-        let super_key = has(125) || has(126);
         if ctrl && alt && (has(111) || has(14)) {
             return Some("Ctrl+Alt+Delete/Backspace is reserved by the system");
         }
         if ctrl && alt && (59..=68).any(has) || ctrl && alt && (has(87) || has(88)) {
             return Some("Ctrl+Alt+F1..F12 is reserved by the system");
-        }
-        if super_key && has(38) {
-            return Some("Super+L is reserved by the desktop");
         }
         None
     }
@@ -674,7 +670,6 @@ mod tests {
             "Ctrl+Alt+F1",
             "Ctrl+Alt+F11",
             "Ctrl+Alt+F12",
-            "Super+L",
         ] {
             let shortcut = parse_shortcut(input).expect(input);
             assert!(shortcut.reserved_reason().is_some(), "{input}");

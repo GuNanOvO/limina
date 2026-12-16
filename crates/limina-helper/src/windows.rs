@@ -580,6 +580,25 @@ impl WindowsState {
         self.edge_latch.suppress_restored(current);
     }
 
+    /// A secure desktop can make the cursor restore fail or target the wrong
+    /// desktop. Retry whenever capture is blocked or a restore is pending,
+    /// including after unlock when the helper is back on the user's desktop.
+    fn restore_managed_cursor(&mut self, blocked: bool) {
+        let should_restore = self.capture.as_ref().is_some_and(|capture| {
+            capture.cursor_restore_pending() || (blocked && capture.cursor_managed())
+        });
+        if !should_restore {
+            return;
+        }
+        if self
+            .capture
+            .as_mut()
+            .is_some_and(|capture| capture.restore_cursor())
+        {
+            self.note_restored_cursor();
+        }
+    }
+
     /// Report the current integrity state. `initial` starts a new connection
     /// at generation 1 and always writes a frame, even when capture is ready;
     /// the daemon must learn the state immediately instead of waiting for the
@@ -599,6 +618,7 @@ impl WindowsState {
         if reason.is_some() {
             self.release_injected();
         }
+        self.restore_managed_cursor(reason.is_some());
         if !initial && reason.is_some() == self.blocked {
             return Ok(());
         }
@@ -752,7 +772,12 @@ impl HelperBackend for WindowsState {
             Some(capture) => capture.pause().await,
             None => Ok(()),
         };
-        if cursor_managed {
+        if cursor_managed
+            && !self
+                .capture
+                .as_ref()
+                .is_some_and(|capture| capture.cursor_managed())
+        {
             self.note_restored_cursor();
         }
         if let Err(err) = pause_result {

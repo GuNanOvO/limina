@@ -16,8 +16,8 @@ pub(crate) use unix::{
 };
 #[cfg(windows)]
 pub(crate) use windows::{
-    autostart, control, diagnostics, paths, service, setup, shortcut_modifier_mask, shutdown,
-    start_portable_node,
+    autostart, control, diagnostics, paths, run_elevated_cli, service, setup,
+    shortcut_modifier_mask, shutdown, start_portable_node,
 };
 
 pub(crate) const SHORTCUT_MODIFIER_NAMES: [&str; 8] = [

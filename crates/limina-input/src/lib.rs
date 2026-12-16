@@ -33,9 +33,6 @@ const KEY_LEFTCTRL: u16 = 29;
 const KEY_LEFTALT: u16 = 56;
 const KEY_RIGHTCTRL: u16 = 97;
 const KEY_RIGHTALT: u16 = 100;
-const KEY_LEFTMETA: u16 = 125;
-const KEY_RIGHTMETA: u16 = 126;
-const KEY_L: u16 = 38;
 const KEY_DELETE: u16 = 111;
 const KEY_BACKSPACE: u16 = 14;
 const KEY_SYSRQ: u16 = 99;
@@ -140,7 +137,9 @@ pub fn is_button(code: u16) -> bool {
 }
 
 /// Dangerous remote keys that can escape the desktop session or power off
-/// the machine. VT switches are blocked only in the Ctrl+Alt combination.
+/// the machine. VT switches and Ctrl+Alt+Delete/Backspace are blocked in the
+/// Ctrl+Alt combination. Super+L is forwarded so a source can lock a remote
+/// desktop; users who want to prevent that can add it to `blocked_shortcuts`.
 pub fn is_blocked_key(event: &WireEvent, held: &HeldInput) -> bool {
     if event.kind != EV_KEY || event.value == 0 {
         return false;
@@ -154,9 +153,7 @@ pub fn is_blocked_key(event: &WireEvent, held: &HeldInput) -> bool {
     let vt_switch = matches!(event.code, 59..=68 | 87 | 88);
     let ctrl = held.contains_key(KEY_LEFTCTRL) || held.contains_key(KEY_RIGHTCTRL);
     let alt = held.contains_key(KEY_LEFTALT) || held.contains_key(KEY_RIGHTALT);
-    let super_key = held.contains_key(KEY_LEFTMETA) || held.contains_key(KEY_RIGHTMETA);
-    (ctrl && alt && (vt_switch || matches!(event.code, KEY_DELETE | KEY_BACKSPACE)))
-        || (super_key && event.code == KEY_L)
+    ctrl && alt && (vt_switch || matches!(event.code, KEY_DELETE | KEY_BACKSPACE))
 }
 
 /// Capture side of an input backend.

@@ -760,7 +760,6 @@ fn shortcut_reason_text(reason: &str) -> String {
             Key::SettingsShortcutReasonReservedCtrlAltDel
         }
         "Ctrl+Alt+F1..F12 is reserved by the system" => Key::SettingsShortcutReasonReservedCtrlAltF,
-        "Super+L is reserved by the desktop" => Key::SettingsShortcutReasonReservedSuperL,
         _ => return reason.to_owned(),
     };
     t(key).to_owned()
@@ -3344,7 +3343,7 @@ mod tests {
                 .as_deref()
                 .is_some_and(|error| error.contains("duplicates"))
         );
-        rows[1] = ShortcutRow::from_chord("Super+L");
+        rows[1] = ShortcutRow::from_chord("Power");
         assert!(
             shortcut_row_errors(&rows)[1]
                 .as_deref()

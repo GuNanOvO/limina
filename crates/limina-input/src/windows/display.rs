@@ -248,6 +248,11 @@ impl<C: CursorControl> CursorPark<C> {
         self.saved.is_some()
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn restore_pending(&self) -> bool {
+        self.restore_pending
+    }
+
     pub(crate) fn begin(&mut self) -> bool {
         if self.is_active() {
             if !self.restore_pending {
@@ -335,7 +340,7 @@ impl<C: CursorControl> CursorPark<C> {
         } else {
             self.restore_pending = true;
         }
-        true
+        restored
     }
 }
 
