@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
 
@@ -22,6 +23,12 @@ pub const PROTOCOL_VERSION: &str = "8";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Maximum JSON line accepted from either side of the helper protocol.
 pub const MAX_HELPER_LINE_BYTES: usize = 64 * 1024;
+// `{"kind":65535,"code":65535,"value":-2147483648}` is 47 bytes. Leave one
+// byte for each separator and one for the envelope margin below.
+const MAX_ENCODED_INPUT_EVENT_BYTES: usize = 48;
+const APPLY_FAST_ENVELOPE_BYTES: usize = 96;
+const MAX_EVENTS_PER_APPLY_LINE: usize =
+    (MAX_HELPER_LINE_BYTES - APPLY_FAST_ENVELOPE_BYTES) / (MAX_ENCODED_INPUT_EVENT_BYTES + 1);
 
 pub fn wire_version() -> String {
     format!("protocol={PROTOCOL_VERSION};package={PACKAGE_VERSION}")
@@ -185,11 +192,35 @@ fn resolve_windows_helper_exe(expected: Option<&Path>) -> io::Result<std::path::
         .ok_or_else(|| io::Error::other("cannot resolve helper executable"))
 }
 
-async fn forward_input_event(
+const INPUT_PENDING_LIMIT: usize = 8192;
+const CONTROL_PENDING_LIMIT: usize = CONTROL_CHANNEL_CAPACITY;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForwardOutcome {
+    Continue,
+    Overflow,
+    Closed,
+}
+
+fn forward_ok(outcome: ForwardOutcome) -> bool {
+    match outcome {
+        ForwardOutcome::Continue => true,
+        ForwardOutcome::Overflow => {
+            eprintln!("limina-helper-client: pending event queue overflow");
+            false
+        }
+        ForwardOutcome::Closed => false,
+    }
+}
+
+fn forward_input_event(
     event_tx: &mpsc::Sender<InputEvent>,
+    pending: &mut VecDeque<InputEvent>,
     frame_has_key: &mut bool,
     event: InputEvent,
-) -> bool {
+) -> ForwardOutcome {
+    use mpsc::error::TrySendError;
+
     let is_rel = event.kind == limina_input::EV_REL;
     let is_sync = event.kind == limina_input::EV_SYN;
     let preserve = if is_sync {
@@ -203,16 +234,128 @@ async fn forward_input_event(
         true
     };
     if !preserve {
-        return !matches!(
-            event_tx.try_send(event),
-            Err(mpsc::error::TrySendError::Closed(_))
-        );
+        if pending.is_empty() {
+            match event_tx.try_send(event) {
+                Ok(()) | Err(TrySendError::Full(_)) => {}
+                Err(TrySendError::Closed(_)) => return ForwardOutcome::Closed,
+            }
+        }
+        return ForwardOutcome::Continue;
     }
-    match event_tx.try_send(event) {
-        Ok(()) => true,
-        Err(mpsc::error::TrySendError::Full(event)) => event_tx.send(event).await.is_ok(),
-        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    if pending.is_empty() {
+        match event_tx.try_send(event) {
+            Ok(()) => return ForwardOutcome::Continue,
+            Err(TrySendError::Full(event)) => {
+                if pending.len() >= INPUT_PENDING_LIMIT {
+                    return ForwardOutcome::Overflow;
+                }
+                pending.push_back(event);
+                return ForwardOutcome::Continue;
+            }
+            Err(TrySendError::Closed(_)) => return ForwardOutcome::Closed,
+        }
     }
+    if pending.len() >= INPUT_PENDING_LIMIT {
+        return ForwardOutcome::Overflow;
+    }
+    pending.push_back(event);
+    ForwardOutcome::Continue
+}
+
+fn flush_input_pending(
+    event_tx: &mpsc::Sender<InputEvent>,
+    pending: &mut VecDeque<InputEvent>,
+) -> ForwardOutcome {
+    use mpsc::error::TrySendError;
+
+    while let Some(event) = pending.pop_front() {
+        match event_tx.try_send(event) {
+            Ok(()) => {}
+            Err(TrySendError::Full(event)) => {
+                pending.push_front(event);
+                break;
+            }
+            Err(TrySendError::Closed(_)) => return ForwardOutcome::Closed,
+        }
+    }
+    ForwardOutcome::Continue
+}
+
+fn forward_control_event(
+    control_tx: &mpsc::Sender<HelperEvent>,
+    pending: &mut VecDeque<HelperEvent>,
+    event: HelperEvent,
+    droppable: bool,
+) -> ForwardOutcome {
+    use mpsc::error::TrySendError;
+
+    if droppable {
+        if pending.is_empty() && control_tx.capacity() > CONTROL_LOCAL_ACTIVITY_RESERVE {
+            match control_tx.try_send(event) {
+                Ok(()) | Err(TrySendError::Full(_)) => {}
+                Err(TrySendError::Closed(_)) => return ForwardOutcome::Closed,
+            }
+        }
+        return ForwardOutcome::Continue;
+    }
+    if pending.is_empty() {
+        match control_tx.try_send(event) {
+            Ok(()) => return ForwardOutcome::Continue,
+            Err(TrySendError::Full(event)) => {
+                if pending.len() >= CONTROL_PENDING_LIMIT {
+                    return ForwardOutcome::Overflow;
+                }
+                pending.push_back(event);
+                return ForwardOutcome::Continue;
+            }
+            Err(TrySendError::Closed(_)) => return ForwardOutcome::Closed,
+        }
+    }
+    if pending.len() >= CONTROL_PENDING_LIMIT {
+        return ForwardOutcome::Overflow;
+    }
+    pending.push_back(event);
+    ForwardOutcome::Continue
+}
+
+fn flush_control_pending(
+    control_tx: &mpsc::Sender<HelperEvent>,
+    pending: &mut VecDeque<HelperEvent>,
+) -> ForwardOutcome {
+    use mpsc::error::TrySendError;
+
+    while let Some(event) = pending.pop_front() {
+        match control_tx.try_send(event) {
+            Ok(()) => {}
+            Err(TrySendError::Full(event)) => {
+                pending.push_front(event);
+                break;
+            }
+            Err(TrySendError::Closed(_)) => return ForwardOutcome::Closed,
+        }
+    }
+    ForwardOutcome::Continue
+}
+
+fn apply_event_chunks(events: &[InputEvent]) -> Vec<(usize, usize)> {
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut last_sync_end = None;
+    for (index, event) in events.iter().enumerate() {
+        if index - start == MAX_EVENTS_PER_APPLY_LINE {
+            let end = last_sync_end.filter(|&end| end > start).unwrap_or(index);
+            chunks.push((start, end));
+            start = end;
+            last_sync_end = None;
+        }
+        if event.kind == limina_input::EV_SYN {
+            last_sync_end = Some(index + 1);
+        }
+    }
+    if start < events.len() {
+        chunks.push((start, events.len()));
+    }
+    chunks
 }
 
 pub struct HelperClient {
@@ -271,173 +414,245 @@ impl HelperClient {
         Self::from_split(read, write)
     }
 
-    fn from_split(
-        mut read: limina_ipc::ControlReadHalf,
-        write: ControlWriteHalf,
-    ) -> io::Result<Self> {
+    fn from_split(read: limina_ipc::ControlReadHalf, write: ControlWriteHalf) -> io::Result<Self> {
         let (reply_tx, replies) = mpsc::channel(64);
         let (event_tx, events) = mpsc::channel(1024);
         let (control_tx, control) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
         let reader = tokio::spawn(async move {
-            let mut line = String::new();
+            struct AbortTask(JoinHandle<()>);
+            impl Drop for AbortTask {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let (line_tx, mut line_rx) = mpsc::channel::<io::Result<Option<String>>>(8);
+            let mut read = read;
+            let line_task = tokio::spawn(async move {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let next = match read
+                        .read_line_limited(&mut line, MAX_HELPER_LINE_BYTES)
+                        .await
+                    {
+                        Ok(BoundedLine::Eof) => Ok(None),
+                        Ok(BoundedLine::Line(_)) => Ok(Some(std::mem::take(&mut line))),
+                        Ok(BoundedLine::TooLarge) => Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "helper line too large",
+                        )),
+                        Err(err) => Err(err),
+                    };
+                    let eof = matches!(next, Ok(None));
+                    if line_tx.send(next).await.is_err() || eof {
+                        return;
+                    }
+                }
+            });
+            let _line_task = AbortTask(line_task);
+            let mut pending_input = VecDeque::new();
+            let mut pending_control = VecDeque::new();
             let mut frame_has_key = false;
             loop {
-                line.clear();
-                match read
-                    .read_line_limited(&mut line, MAX_HELPER_LINE_BYTES)
-                    .await
+                if !forward_ok(flush_input_pending(&event_tx, &mut pending_input))
+                    || !forward_ok(flush_control_pending(&control_tx, &mut pending_control))
                 {
-                    Ok(BoundedLine::Eof) => break,
-                    Ok(BoundedLine::Line(_)) => match serde_json::from_str::<WireMessage>(&line) {
-                        Ok(WireMessage::Reply { ok, message }) => {
-                            if reply_tx
-                                .send(WireMessage::Reply { ok, message })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(WireMessage::Event { event }) => {
-                            if !forward_input_event(&event_tx, &mut frame_has_key, event).await {
-                                break;
-                            }
-                        }
-                        Ok(WireMessage::Events { events }) => {
-                            let mut open = true;
-                            for event in events {
-                                if !forward_input_event(&event_tx, &mut frame_has_key, event).await
-                                {
-                                    open = false;
-                                    break;
-                                }
-                            }
-                            if !open {
-                                break;
-                            }
-                        }
-                        // Control events share one bounded channel so their
-                        // wire order survives. Pointer activity is droppable;
-                        // keys, edges, and capture state are not, so those
-                        // apply backpressure to the pipe instead.
-                        Ok(WireMessage::LocalActivity { key }) => {
-                            if key {
-                                if control_tx
-                                    .send(HelperEvent::LocalActivity { key })
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            } else if control_tx.capacity() > CONTROL_LOCAL_ACTIVITY_RESERVE {
-                                let _ = control_tx.try_send(HelperEvent::LocalActivity { key });
-                            }
-                        }
-                        Ok(WireMessage::LocalKey { event }) => {
-                            if control_tx
-                                .send(HelperEvent::LocalKey { event })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(WireMessage::MonitorLost) => {
-                            if control_tx.send(HelperEvent::MonitorLost).await.is_err() {
-                                break;
-                            }
-                        }
-                        Ok(WireMessage::MonitorReady) => {
-                            if control_tx.send(HelperEvent::MonitorReady).await.is_err() {
-                                break;
-                            }
-                        }
-                        Ok(WireMessage::InputPresence { present }) => {
-                            if control_tx
-                                .send(HelperEvent::InputPresence { present })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(WireMessage::Captured { ok, message }) => {
-                            if control_tx
-                                .send(HelperEvent::CaptureUpdate(CaptureUpdate { ok, message }))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(WireMessage::Outputs { outputs }) => {
-                            if control_tx
-                                .send(HelperEvent::Outputs(outputs))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(WireMessage::Edge {
-                            output,
-                            side,
-                            x,
-                            y,
-                            width,
-                            height,
-                            candidates,
-                        }) => {
-                            if control_tx
-                                .send(HelperEvent::Edge {
-                                    output,
-                                    side,
-                                    x,
-                                    y,
-                                    width,
-                                    height,
-                                    candidates,
-                                })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(WireMessage::CaptureBlocked { reason, generation }) => {
-                            if control_tx
-                                .send(HelperEvent::CaptureBlocked { reason, generation })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(WireMessage::CaptureReady { generation }) => {
-                            if control_tx
-                                .send(HelperEvent::CaptureReady { generation })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(WireMessage::EdgeCancel) => {
-                            if control_tx.send(HelperEvent::EdgeCancel).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            eprintln!("limina-helper-client: bad line: {err}");
+                    break;
+                }
+                let line = tokio::select! {
+                    line = line_rx.recv() => match line {
+                        Some(Ok(Some(line))) => line,
+                        Some(Ok(None)) | None => break,
+                        Some(Err(err)) => {
+                            eprintln!("limina-helper-client: read failed: {err}");
                             break;
                         }
                     },
-                    Ok(BoundedLine::TooLarge) => {
-                        eprintln!("limina-helper-client: line too large");
-                        break;
+                    permit = event_tx.reserve(), if !pending_input.is_empty() => {
+                        let Ok(permit) = permit else { break; };
+                        if let Some(event) = pending_input.pop_front() {
+                            permit.send(event);
+                        }
+                        continue;
+                    }
+                    permit = control_tx.reserve(), if !pending_control.is_empty() => {
+                        let Ok(permit) = permit else { break; };
+                        if let Some(event) = pending_control.pop_front() {
+                            permit.send(event);
+                        }
+                        continue;
+                    }
+                };
+                match serde_json::from_str::<WireMessage>(&line) {
+                    Ok(WireMessage::Reply { ok, message }) => {
+                        if reply_tx
+                            .send(WireMessage::Reply { ok, message })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(WireMessage::Event { event }) => {
+                        if !forward_ok(forward_input_event(
+                            &event_tx,
+                            &mut pending_input,
+                            &mut frame_has_key,
+                            event,
+                        )) {
+                            break;
+                        }
+                    }
+                    Ok(WireMessage::Events { events }) => {
+                        let mut open = true;
+                        for event in events {
+                            if !forward_ok(forward_input_event(
+                                &event_tx,
+                                &mut pending_input,
+                                &mut frame_has_key,
+                                event,
+                            )) {
+                                open = false;
+                                break;
+                            }
+                        }
+                        if !open {
+                            break;
+                        }
+                    }
+                    // Control events share one bounded channel so their
+                    // wire order survives. Pointer activity is droppable;
+                    // keys, edges, and capture state are not, so those wait
+                    // in a bounded reader-owned queue while replies and
+                    // control frames keep draining.
+                    Ok(WireMessage::LocalActivity { key }) => {
+                        if !forward_ok(forward_control_event(
+                            &control_tx,
+                            &mut pending_control,
+                            HelperEvent::LocalActivity { key },
+                            !key,
+                        )) {
+                            break;
+                        }
+                    }
+                    Ok(WireMessage::LocalKey { event }) => {
+                        if !forward_ok(forward_control_event(
+                            &control_tx,
+                            &mut pending_control,
+                            HelperEvent::LocalKey { event },
+                            false,
+                        )) {
+                            break;
+                        }
+                    }
+                    Ok(WireMessage::MonitorLost) => {
+                        if !forward_ok(forward_control_event(
+                            &control_tx,
+                            &mut pending_control,
+                            HelperEvent::MonitorLost,
+                            false,
+                        )) {
+                            break;
+                        }
+                    }
+                    Ok(WireMessage::MonitorReady) => {
+                        if !forward_ok(forward_control_event(
+                            &control_tx,
+                            &mut pending_control,
+                            HelperEvent::MonitorReady,
+                            false,
+                        )) {
+                            break;
+                        }
+                    }
+                    Ok(WireMessage::InputPresence { present }) => {
+                        if !forward_ok(forward_control_event(
+                            &control_tx,
+                            &mut pending_control,
+                            HelperEvent::InputPresence { present },
+                            false,
+                        )) {
+                            break;
+                        }
+                    }
+                    Ok(WireMessage::Captured { ok, message }) => {
+                        if !forward_ok(forward_control_event(
+                            &control_tx,
+                            &mut pending_control,
+                            HelperEvent::CaptureUpdate(CaptureUpdate { ok, message }),
+                            false,
+                        )) {
+                            break;
+                        }
+                    }
+                    Ok(WireMessage::Outputs { outputs }) => {
+                        if !forward_ok(forward_control_event(
+                            &control_tx,
+                            &mut pending_control,
+                            HelperEvent::Outputs(outputs),
+                            false,
+                        )) {
+                            break;
+                        }
+                    }
+                    Ok(WireMessage::Edge {
+                        output,
+                        side,
+                        x,
+                        y,
+                        width,
+                        height,
+                        candidates,
+                    }) => {
+                        if !forward_ok(forward_control_event(
+                            &control_tx,
+                            &mut pending_control,
+                            HelperEvent::Edge {
+                                output,
+                                side,
+                                x,
+                                y,
+                                width,
+                                height,
+                                candidates,
+                            },
+                            false,
+                        )) {
+                            break;
+                        }
+                    }
+                    Ok(WireMessage::CaptureBlocked { reason, generation }) => {
+                        if !forward_ok(forward_control_event(
+                            &control_tx,
+                            &mut pending_control,
+                            HelperEvent::CaptureBlocked { reason, generation },
+                            false,
+                        )) {
+                            break;
+                        }
+                    }
+                    Ok(WireMessage::CaptureReady { generation }) => {
+                        if !forward_ok(forward_control_event(
+                            &control_tx,
+                            &mut pending_control,
+                            HelperEvent::CaptureReady { generation },
+                            false,
+                        )) {
+                            break;
+                        }
+                    }
+                    Ok(WireMessage::EdgeCancel) => {
+                        if !forward_ok(forward_control_event(
+                            &control_tx,
+                            &mut pending_control,
+                            HelperEvent::EdgeCancel,
+                            false,
+                        )) {
+                            break;
+                        }
                     }
                     Err(err) => {
-                        eprintln!("limina-helper-client: read failed: {err}");
+                        eprintln!("limina-helper-client: bad line: {err}");
                         break;
                     }
                 }
@@ -509,11 +724,26 @@ impl HelperClient {
     /// Queue an input batch without waiting for a helper reply. The reply
     /// round-trip is on the hot path and used to stall release/warp commands.
     pub async fn apply_fast(&mut self, batch: &InputBatch) -> io::Result<()> {
-        self.writer
-            .write_json_line(&Request::ApplyFast {
-                batch: batch.clone(),
-            })
-            .await
+        if batch.events.len() <= MAX_EVENTS_PER_APPLY_LINE {
+            return self
+                .writer
+                .write_json_line(&Request::ApplyFast {
+                    batch: batch.clone(),
+                })
+                .await;
+        }
+        for (start, end) in apply_event_chunks(&batch.events) {
+            self.writer
+                .write_json_line(&Request::ApplyFast {
+                    batch: InputBatch {
+                        epoch: batch.epoch,
+                        seq: batch.seq,
+                        events: batch.events[start..end].to_vec(),
+                    },
+                })
+                .await?;
+        }
+        Ok(())
     }
 
     pub async fn release_all(&mut self) -> io::Result<()> {
@@ -566,8 +796,37 @@ impl Drop for HelperClient {
 
 #[cfg(test)]
 mod protocol_version_tests {
-    use super::{EdgeCandidate, PACKAGE_VERSION, PROTOCOL_VERSION, WireMessage, wire_version};
-    use limina_proto::OutputAnnounce;
+    use super::{
+        EdgeCandidate, MAX_EVENTS_PER_APPLY_LINE, MAX_HELPER_LINE_BYTES, PACKAGE_VERSION,
+        PROTOCOL_VERSION, Request, WireMessage, wire_version,
+    };
+    use limina_proto::{InputBatch, InputEvent, OutputAnnounce};
+
+    #[test]
+    fn worst_case_apply_fast_chunk_fits_the_helper_line_cap() {
+        let events = vec![
+            InputEvent {
+                kind: u16::MAX,
+                code: u16::MAX,
+                value: i32::MIN,
+            };
+            MAX_EVENTS_PER_APPLY_LINE
+        ];
+        let line = serde_json::to_string(&Request::ApplyFast {
+            batch: InputBatch {
+                epoch: u32::MAX,
+                seq: u32::MAX,
+                events,
+            },
+        })
+        .expect("encode worst-case apply batch");
+        assert!(
+            line.len() < MAX_HELPER_LINE_BYTES,
+            "serialized apply line of {} bytes exceeds {}",
+            line.len() + 1,
+            MAX_HELPER_LINE_BYTES
+        );
+    }
 
     #[test]
     fn wire_version_carries_protocol_and_package_versions() {
@@ -867,8 +1126,12 @@ mod client_lifecycle_tests {
 
 #[cfg(all(test, unix))]
 mod control_reserve_tests {
-    use super::{HelperClient, HelperEvent, forward_input_event};
+    use super::{
+        ForwardOutcome, HelperClient, HelperEvent, INPUT_PENDING_LIMIT, flush_input_pending,
+        forward_input_event,
+    };
     use limina_proto::InputEvent;
+    use std::collections::VecDeque;
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
@@ -881,14 +1144,18 @@ mod control_reserve_tests {
             value: 1,
         };
         tx.try_send(initial).expect("fill input channel");
+        let mut pending = VecDeque::new();
         let mut frame_has_key = false;
         let motion = InputEvent {
             kind: 2,
             code: 0,
             value: 5,
         };
-        assert!(forward_input_event(&tx, &mut frame_has_key, motion).await);
-        assert_eq!(rx.try_recv().expect("initial event"), initial);
+        assert_eq!(
+            forward_input_event(&tx, &mut pending, &mut frame_has_key, motion),
+            ForwardOutcome::Continue
+        );
+        assert!(pending.is_empty());
 
         let key_down = InputEvent {
             kind: 1,
@@ -905,24 +1172,168 @@ mod control_reserve_tests {
             code: 30,
             value: 0,
         };
-        let sender = tx.clone();
-        let send = tokio::spawn(async move {
-            let mut frame_has_key = false;
-            for event in [key_down, sync, key_up, sync] {
-                assert!(forward_input_event(&sender, &mut frame_has_key, event).await);
-            }
-        });
-        let mut received = Vec::new();
-        for _ in 0..4 {
-            received.push(
-                tokio::time::timeout(Duration::from_secs(1), rx.recv())
-                    .await
-                    .expect("event timeout")
-                    .expect("event channel closed"),
+        for event in [key_down, sync, key_up, sync] {
+            assert_eq!(
+                forward_input_event(&tx, &mut pending, &mut frame_has_key, event),
+                ForwardOutcome::Continue
             );
         }
-        send.await.expect("sender task");
+        assert_eq!(
+            pending.iter().copied().collect::<Vec<_>>(),
+            vec![key_down, sync, key_up, sync],
+            "key down/up and their frame syncs must stay FIFO"
+        );
+        assert_eq!(rx.try_recv().expect("initial event"), initial);
+        let mut received = Vec::new();
+        while !pending.is_empty() {
+            assert_eq!(
+                flush_input_pending(&tx, &mut pending),
+                ForwardOutcome::Continue
+            );
+            received.push(rx.recv().await.expect("queued event"));
+        }
         assert_eq!(received, vec![key_down, sync, key_up, sync]);
+    }
+
+    #[test]
+    fn preserved_input_queue_overflow_fails_closed() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(InputEvent {
+            kind: 2,
+            code: 0,
+            value: 1,
+        })
+        .expect("fill input channel");
+        let mut pending = VecDeque::new();
+        let mut frame_has_key = false;
+        let key = InputEvent {
+            kind: 1,
+            code: 30,
+            value: 1,
+        };
+        for _ in 0..INPUT_PENDING_LIMIT {
+            assert_eq!(
+                forward_input_event(&tx, &mut pending, &mut frame_has_key, key),
+                ForwardOutcome::Continue
+            );
+        }
+        assert_eq!(
+            forward_input_event(&tx, &mut pending, &mut frame_has_key, key),
+            ForwardOutcome::Overflow
+        );
+    }
+
+    #[tokio::test]
+    async fn full_input_channel_does_not_block_reply_or_control_frames() {
+        let path = std::env::temp_dir().join(format!(
+            "limina-helper-reader-backlog-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind test socket");
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept test client");
+            let mut request = String::new();
+            {
+                let mut reader = tokio::io::BufReader::new(&mut stream);
+                reader.read_line(&mut request).await.expect("read request");
+            }
+            assert!(request.contains("\"cmd\":\"ping\""), "{request}");
+            let events = (0..1024u16)
+                .map(|code| InputEvent {
+                    kind: 1,
+                    code,
+                    value: 1,
+                })
+                .collect::<Vec<_>>();
+            let first = serde_json::to_string(&super::WireMessage::Events { events })
+                .expect("encode input backlog");
+            stream
+                .write_all(first.as_bytes())
+                .await
+                .expect("write input backlog");
+            stream
+                .write_all(b"\n")
+                .await
+                .expect("write input backlog terminator");
+            let overflow_key = InputEvent {
+                kind: 1,
+                code: 1024,
+                value: 1,
+            };
+            let overflow = serde_json::to_string(&super::WireMessage::Event {
+                event: overflow_key,
+            })
+            .expect("encode overflow key");
+            stream
+                .write_all(overflow.as_bytes())
+                .await
+                .expect("write overflow key");
+            stream
+                .write_all(b"\n")
+                .await
+                .expect("write overflow key terminator");
+            for message in [
+                super::WireMessage::EdgeCancel,
+                super::WireMessage::Reply {
+                    ok: true,
+                    message: "pong".to_owned(),
+                },
+            ] {
+                let line = serde_json::to_string(&message).expect("encode control frame");
+                stream
+                    .write_all(line.as_bytes())
+                    .await
+                    .expect("write control frame");
+                stream
+                    .write_all(b"\n")
+                    .await
+                    .expect("write control frame terminator");
+            }
+            stream.flush().await.expect("flush scripted frames");
+            let _ = done_rx.await;
+        });
+
+        let mut client = HelperClient::connect(&path)
+            .await
+            .expect("connect test client");
+        let mut control = client.take_control_events().expect("control channel");
+        let mut events = client.take_events().expect("event channel");
+        client
+            .ping()
+            .await
+            .expect("reply must arrive while the input channel is full");
+
+        let edge = tokio::time::timeout(Duration::from_secs(1), control.recv())
+            .await
+            .expect("control event timeout")
+            .expect("control channel closed");
+        assert_eq!(edge, HelperEvent::EdgeCancel);
+
+        let mut received = Vec::new();
+        while received.len() < 1025 {
+            let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .expect("event timeout")
+                .expect("event channel closed");
+            received.push(event);
+        }
+        let expected = (0..=1024u16)
+            .map(|code| InputEvent {
+                kind: 1,
+                code,
+                value: 1,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            received, expected,
+            "queued preserved input must stay ordered"
+        );
+
+        let _ = done_tx.send(());
+        server.await.expect("server task");
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

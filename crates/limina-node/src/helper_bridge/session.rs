@@ -59,6 +59,7 @@ pub(crate) struct HelperSession {
     pub(super) events: Option<mpsc::Receiver<InputEvent>>,
     pub(super) control_events: Option<mpsc::Receiver<HelperEvent>>,
     pending_apply: Vec<InputEvent>,
+    deferred_command: Option<HelperCommand>,
     pub(super) release_deadline: Option<tokio::time::Instant>,
     pub(super) monitor_available: bool,
 }
@@ -75,6 +76,7 @@ impl HelperSession {
             events: None,
             control_events: None,
             pending_apply: Vec::new(),
+            deferred_command: None,
             release_deadline: None,
             monitor_available: false,
         }
@@ -168,6 +170,10 @@ impl HelperSession {
         self.client.is_closed()
     }
 
+    pub(crate) fn take_deferred_command(&mut self) -> Option<HelperCommand> {
+        self.deferred_command.take()
+    }
+
     /// Flush locally queued input as one coalesced frame. A failed apply
     /// means the helper connection is unusable, matching the old inline
     /// `apply_pending` helper.
@@ -215,6 +221,7 @@ impl HelperSession {
                     }
                 }
                 if !self.apply_pending().await {
+                    self.deferred_command = deferred;
                     return Flow::Reconnect;
                 }
                 if let Some(next) = deferred {

@@ -359,15 +359,7 @@ pub(crate) struct HelperLoopChannels {
 }
 
 pub(crate) async fn helper_loop(config: HelperLoopConfig, channels: HelperLoopChannels) {
-    HelperLoopState {
-        config,
-        channels,
-        capture_requested: false,
-        pending_input: VecDeque::new(),
-        frame_has_key: false,
-    }
-    .run()
-    .await;
+    HelperLoopState::new(config, channels).run().await;
 }
 
 struct HelperLoopState {
@@ -376,9 +368,21 @@ struct HelperLoopState {
     capture_requested: bool,
     pending_input: VecDeque<InputEvent>,
     frame_has_key: bool,
+    deferred_command: Option<HelperCommand>,
 }
 
 impl HelperLoopState {
+    fn new(config: HelperLoopConfig, channels: HelperLoopChannels) -> Self {
+        Self {
+            config,
+            channels,
+            capture_requested: false,
+            pending_input: VecDeque::new(),
+            frame_has_key: false,
+            deferred_command: None,
+        }
+    }
+
     async fn run(mut self) {
         loop {
             let Some((helper, active_path)) = self.connect().await else {
@@ -412,7 +416,11 @@ impl HelperLoopState {
             {
                 return;
             }
-            match self.run_connection(&mut session, &active_path).await {
+            let flow = self.run_connection(&mut session, &active_path).await;
+            if let Some(deferred) = session.take_deferred_command() {
+                self.deferred_command = Some(deferred);
+            }
+            match flow {
                 Flow::Exit => return,
                 Flow::Reconnect | Flow::Continue => {}
             }
@@ -501,6 +509,7 @@ impl HelperLoopState {
     }
 
     async fn run_connection(&mut self, session: &mut HelperSession, active_path: &PathBuf) -> Flow {
+        let mut deferred = self.deferred_command.take();
         let HelperLoopState {
             config,
             channels,
@@ -539,96 +548,106 @@ impl HelperLoopState {
                     Err(mpsc::error::TrySendError::Closed(_)) => return Flow::Exit,
                 }
             }
-            let flow = tokio::select! {
-                biased;
-                command = warps.recv(), if critical.is_empty() => {
-                    session.handle_warp(command, false, true, node_events).await
+            let flow = if let Some(command) = deferred.take() {
+                if matches!(command, HelperCommand::Shutdown) {
+                    #[cfg(windows)]
+                    disable_portable_respawn(&config.portable_helper);
                 }
-                command = commands.recv(), if critical.is_empty() => {
-                    let Some(command) = command else { return Flow::Exit; };
-                    if matches!(command, HelperCommand::Shutdown) {
-                        #[cfg(windows)]
-                        disable_portable_respawn(&config.portable_helper);
+                session
+                    .handle_command(command, false, commands, node_events)
+                    .await
+            } else {
+                tokio::select! {
+                    biased;
+                    command = warps.recv(), if critical.is_empty() => {
+                        session.handle_warp(command, false, true, node_events).await
                     }
-                    session
-                        .handle_command(command, false, commands, node_events)
-                        .await
-                }
-                command = critical.recv() => {
-                    let Some(command) = command else { return Flow::Exit; };
-                    if matches!(command, HelperCommand::Shutdown) {
-                        #[cfg(windows)]
-                        disable_portable_respawn(&config.portable_helper);
+                    command = commands.recv(), if critical.is_empty() => {
+                        let Some(command) = command else { return Flow::Exit; };
+                        if matches!(command, HelperCommand::Shutdown) {
+                            #[cfg(windows)]
+                            disable_portable_respawn(&config.portable_helper);
+                        }
+                        session
+                            .handle_command(command, false, commands, node_events)
+                            .await
                     }
-                    session
-                        .handle_command(command, true, commands, node_events)
-                        .await
-                }
-                permit = input_tx.reserve(), if !pending_input.is_empty() => {
-                    let Ok(permit) = permit else { return Flow::Exit; };
-                    if let Some(event) = pending_input.pop_front() {
-                        permit.send(event);
+                    command = critical.recv() => {
+                        let Some(command) = command else { return Flow::Exit; };
+                        if matches!(command, HelperCommand::Shutdown) {
+                            #[cfg(windows)]
+                            disable_portable_respawn(&config.portable_helper);
+                        }
+                        session
+                            .handle_command(command, true, commands, node_events)
+                            .await
                     }
-                    Flow::Continue
-                }
-                event = async {
-                    match session.events.as_mut() {
-                        Some(events) => events.recv().await,
-                        None => std::future::pending().await,
+                    permit = input_tx.reserve(), if !pending_input.is_empty() => {
+                        let Ok(permit) = permit else { return Flow::Exit; };
+                        if let Some(event) = pending_input.pop_front() {
+                            permit.send(event);
+                        }
+                        Flow::Continue
                     }
-                } => match event {
-                    Some(event) => {
-                        match queue_input_event(
-                            pending_input,
-                            frame_has_key,
-                            input_tx,
-                            event,
-                        ) {
-                            InputQueueState::Continue => Flow::Continue,
-                            InputQueueState::Reconnect => {
-                                tracing::warn!("local key queue overflow; reconnecting helper");
-                                Flow::Reconnect
+                    event = async {
+                        match session.events.as_mut() {
+                            Some(events) => events.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => match event {
+                        Some(event) => {
+                            match queue_input_event(
+                                pending_input,
+                                frame_has_key,
+                                input_tx,
+                                event,
+                            ) {
+                                InputQueueState::Continue => Flow::Continue,
+                                InputQueueState::Reconnect => {
+                                    tracing::warn!("local key queue overflow; reconnecting helper");
+                                    Flow::Reconnect
+                                }
+                                InputQueueState::Closed => return Flow::Exit,
                             }
-                            InputQueueState::Closed => return Flow::Exit,
+                        }
+                        None => Flow::Reconnect,
+                    },
+                    event = async {
+                        match session.control_events.as_mut() {
+                            Some(control) => control.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => match event {
+                        Some(event) => session.handle_control_event(event, node_events).await,
+                        None => Flow::Reconnect,
+                    },
+                    _ = async {
+                        match session.release_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    }, if session.release_deadline.is_some() => {
+                        session.flush_release_deadline().await
+                    }
+                    _ = health.tick() => {
+                        if session.is_closed() {
+                            tracing::warn!("helper connection closed; reconnecting");
+                            Flow::Reconnect
+                        } else {
+                            Flow::Continue
                         }
                     }
-                    None => Flow::Reconnect,
-                },
-                event = async {
-                    match session.control_events.as_mut() {
-                        Some(control) => control.recv().await,
-                        None => std::future::pending().await,
+                    _ = session_tick.tick(), if cfg!(windows) => {
+                        if helper_path(&config.path, config.pipe_prefix.as_deref()) != *active_path {
+                            tracing::info!("active Windows session changed; reconnecting helper");
+                            Flow::Reconnect
+                        } else {
+                            Flow::Continue
+                        }
                     }
-                } => match event {
-                    Some(event) => session.handle_control_event(event, node_events).await,
-                    None => Flow::Reconnect,
-                },
-                _ = async {
-                    match session.release_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
+                    _ = regrab.tick(), if session.capture_requested && !session.captured => {
+                        session.regrab(node_events).await
                     }
-                }, if session.release_deadline.is_some() => {
-                    session.flush_release_deadline().await
-                }
-                _ = health.tick() => {
-                    if session.is_closed() {
-                        tracing::warn!("helper connection closed; reconnecting");
-                        Flow::Reconnect
-                    } else {
-                        Flow::Continue
-                    }
-                }
-                _ = session_tick.tick(), if cfg!(windows) => {
-                    if helper_path(&config.path, config.pipe_prefix.as_deref()) != *active_path {
-                        tracing::info!("active Windows session changed; reconnecting helper");
-                        Flow::Reconnect
-                    } else {
-                        Flow::Continue
-                    }
-                }
-                _ = regrab.tick(), if session.capture_requested && !session.captured => {
-                    session.regrab(node_events).await
                 }
             };
             match flow {
@@ -1139,7 +1158,7 @@ mod capture_release_tests {
 mod helper_loop_ordering_tests {
     use std::time::Duration;
 
-    use limina_helper::{Request, WireMessage, wire_version};
+    use limina_helper::{MAX_HELPER_LINE_BYTES, Request, WireMessage, wire_version};
     use limina_proto::{InputBatch, InputEvent, OutputAnnounce, Side};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
@@ -1154,6 +1173,7 @@ mod helper_loop_ordering_tests {
     struct Observed {
         kind: &'static str,
         batch: Option<InputBatch>,
+        line_bytes: usize,
     }
 
     fn rel(code: u16, value: i32) -> InputEvent {
@@ -1235,7 +1255,11 @@ mod helper_loop_ordering_tests {
                         Request::Apply { batch } => ("apply", Some(batch)),
                         Request::ApplyFast { batch } => ("apply_fast", Some(batch)),
                     };
-                    let _ = observed.send(Observed { kind, batch });
+                    let _ = observed.send(Observed {
+                        kind,
+                        batch,
+                        line_bytes: line.len() + 1,
+                    });
                     // ApplyFast is deliberately fire-and-forget; a reply here
                     // would be consumed by the next request instead of the
                     // matching request.
@@ -1256,6 +1280,34 @@ mod helper_loop_ordering_tests {
                     write_wire(&mut write, &message).await;
                 }
             }
+        }
+    }
+
+    async fn serve_startup_requests(
+        lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+        write: &mut tokio::net::unix::OwnedWriteHalf,
+    ) {
+        for expected in ["version", "warmup", "monitor_local", "release"] {
+            let line = lines
+                .next_line()
+                .await
+                .expect("read startup request")
+                .expect("startup request line");
+            let request: Request = serde_json::from_str(&line).expect("parse startup request");
+            let kind = match &request {
+                Request::Version => "version",
+                Request::Warmup => "warmup",
+                Request::MonitorLocal => "monitor_local",
+                Request::Release => "release",
+                other => panic!("unexpected startup request: {other:?}"),
+            };
+            assert_eq!(kind, expected, "unexpected startup request order");
+            let message = if matches!(request, Request::Version) {
+                wire_version()
+            } else {
+                String::new()
+            };
+            reply(write, &message).await;
         }
     }
 
@@ -1575,6 +1627,72 @@ mod helper_loop_ordering_tests {
             "queued applies must not produce a second frame"
         );
         assert!(rest.iter().all(|item| item.kind == "shutdown"));
+    }
+
+    #[tokio::test]
+    async fn oversized_coalesced_apply_is_split_below_helper_line_cap() {
+        let fixture = start().await;
+        let mut expected = Vec::new();
+        for batch_index in 0..2u32 {
+            let mut events = Vec::with_capacity(3000);
+            for frame in 0..1500u32 {
+                let index = batch_index * 1500 + frame;
+                events.push(InputEvent {
+                    kind: 1,
+                    code: u16::MAX - (index % 60000) as u16,
+                    value: if frame % 2 == 0 { 1 } else { 0 },
+                });
+                events.push(syn());
+            }
+            expected.extend(events.iter().copied());
+            fixture
+                .commands
+                .try_send(HelperCommand::Apply(batch(
+                    batch_index,
+                    batch_index,
+                    events,
+                )))
+                .expect("queue oversized apply");
+        }
+
+        let observed = shutdown(fixture).await;
+        let frames: Vec<_> = observed
+            .iter()
+            .filter(|item| item.kind == "apply_fast")
+            .collect();
+        assert!(!frames.is_empty(), "expected apply frames");
+        let mut delivered = Vec::new();
+        for frame in &frames {
+            assert!(
+                frame.line_bytes <= MAX_HELPER_LINE_BYTES,
+                "apply line of {} bytes exceeds helper cap {}",
+                frame.line_bytes,
+                MAX_HELPER_LINE_BYTES
+            );
+            delivered.extend(
+                frame
+                    .batch
+                    .as_ref()
+                    .expect("apply batch")
+                    .events
+                    .iter()
+                    .copied(),
+            );
+        }
+        assert!(
+            frames.len() > 1,
+            "coalesced apply must split across multiple frames"
+        );
+        assert_eq!(
+            delivered, expected,
+            "split frames must preserve event order"
+        );
+        assert!(
+            observed
+                .iter()
+                .all(|item| matches!(item.kind, "apply_fast" | "shutdown")),
+            "unexpected helper commands: {observed:?}"
+        );
     }
 
     #[tokio::test]
@@ -1928,6 +2046,149 @@ mod helper_loop_ordering_tests {
                 return;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn deferred_command_survives_apply_flush_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("helper.sock");
+        let listener = UnixListener::bind(&path).expect("bind fake helper socket");
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel::<&'static str>();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("first accept");
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            serve_startup_requests(&mut lines, &mut write).await;
+            let line = lines
+                .next_line()
+                .await
+                .expect("read first apply")
+                .expect("first apply line");
+            let request: Request = serde_json::from_str(&line).expect("parse first apply");
+            assert!(
+                matches!(request, Request::ApplyFast { .. }),
+                "expected ApplyFast, got {line}"
+            );
+            drop(lines);
+            drop(write);
+            let _ = observed_tx.send("first_apply");
+
+            let (stream, _) = listener.accept().await.expect("second accept");
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            serve_startup_requests(&mut lines, &mut write).await;
+            let _ = observed_tx.send("second_started");
+
+            let line = lines
+                .next_line()
+                .await
+                .expect("read deferred command")
+                .expect("deferred command line");
+            let request: Request = serde_json::from_str(&line).expect("parse deferred command");
+            assert!(
+                matches!(request, Request::ReleaseAll),
+                "deferred ReleaseAll was dropped; got {line}"
+            );
+            reply(&mut write, "").await;
+            let _ = observed_tx.send("release_all");
+
+            let line = lines
+                .next_line()
+                .await
+                .expect("read shutdown")
+                .expect("shutdown line");
+            let request: Request = serde_json::from_str(&line).expect("parse shutdown");
+            assert!(
+                matches!(request, Request::Shutdown),
+                "expected Shutdown, got {line}"
+            );
+            reply(&mut write, "").await;
+        });
+
+        let (input_tx, _input_rx) = mpsc::channel(8);
+        let (commands, commands_rx) = mpsc::channel(8);
+        let (_critical, critical_rx) = mpsc::unbounded_channel();
+        let (_warps, warp_rx) = mpsc::channel(4);
+        let (node_tx, mut node_events) = mpsc::channel(16);
+        let task = tokio::spawn(helper_loop(
+            super::HelperLoopConfig {
+                path,
+                expected_exe: None,
+                pipe_prefix: None,
+                require_signature: false,
+                session_source: super::HelperSessionSource::Active,
+                portable_helper: None,
+            },
+            super::HelperLoopChannels {
+                input_tx,
+                commands: commands_rx,
+                critical: critical_rx,
+                warps: warp_rx,
+                node_events: node_tx,
+            },
+        ));
+
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), node_events.recv())
+                .await
+                .expect("helper connected timeout")
+                .expect("node event channel closed");
+            if matches!(event, Event::HelperConnected) {
+                break;
+            }
+        }
+
+        let mut events = Vec::with_capacity(40000);
+        for frame in 0..20000u32 {
+            events.push(InputEvent {
+                kind: 1,
+                code: (frame % 65536) as u16,
+                value: 1,
+            });
+            events.push(syn());
+        }
+        commands
+            .try_send(HelperCommand::Apply(batch(1, 1, events)))
+            .expect("queue oversized apply");
+        commands
+            .try_send(HelperCommand::ReleaseAll)
+            .expect("queue deferred release");
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), observed_rx.recv())
+                .await
+                .expect("first apply timeout")
+                .expect("observed channel closed"),
+            "first_apply"
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(6), observed_rx.recv())
+                .await
+                .expect("reconnect timeout")
+                .expect("observed channel closed"),
+            "second_started"
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), observed_rx.recv())
+                .await
+                .expect("deferred command was dropped after apply flush failure")
+                .expect("observed channel closed"),
+            "release_all"
+        );
+
+        commands
+            .send(HelperCommand::Shutdown)
+            .await
+            .expect("queue shutdown");
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("helper loop did not exit")
+            .expect("helper task");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server did not exit")
+            .expect("server task");
     }
 
     #[tokio::test]
