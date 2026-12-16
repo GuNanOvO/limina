@@ -196,11 +196,6 @@ impl eframe::App for AgentApp {
         }
         if self.quitting || busy {
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else {
-            // The focus map is informational, not worth a continuous
-            // software-GL repaint. It updates with the 900ms status poll and
-            // with real input events.
-            ctx.request_repaint_after(Duration::from_millis(900));
         }
     }
 }
@@ -416,17 +411,17 @@ mod tests {
         ctx.set_pixels_per_point(1.5);
         let (actions, _rx) = tokio::sync::mpsc::unbounded_channel::<Action>();
         let mut model = Model::default();
-        model.status.role = "local".to_owned();
-        model.status.enabled = true;
-        model.status.connected = true;
-        model.status.presence = "active".to_owned();
-        model.status.capture = "on".to_owned();
-        model.status.capture_effective = true;
-        model.status.session = "allowed".to_owned();
-        model.status.remote_lock_allowed = true;
-        model.status.unlock_grace = "grace".to_owned();
-        model.status.unlock_grace_expires_in_ms = Some(30_000);
-        model.status.lease = Some(LeaseView {
+        model.server.status.role = "local".to_owned();
+        model.server.status.enabled = true;
+        model.server.status.connected = true;
+        model.server.status.presence = "active".to_owned();
+        model.server.status.capture = "on".to_owned();
+        model.server.status.capture_effective = true;
+        model.server.status.session = "allowed".to_owned();
+        model.server.status.remote_lock_allowed = true;
+        model.server.status.unlock_grace = "grace".to_owned();
+        model.server.status.unlock_grace_expires_in_ms = Some(30_000);
+        model.server.status.lease = Some(LeaseView {
             target: "02020202020202020202020202020202".to_owned(),
             source: "01010101010101010101010101010101".to_owned(),
             epoch: 3,
@@ -438,7 +433,7 @@ mod tests {
             AgentApp::status_view(ui, &mut model, &actions);
         });
         assert_text_fits_horizontally(&output, "narrow status");
-        model.receiver.blocked_shortcuts =
+        model.draft.receiver.blocked_shortcuts =
             vec![crate::model::ShortcutRow::from_chord("Ctrl+Alt+a+b+c")];
         model.shortcut_capture = Some(crate::model::ShortcutCapture {
             row: 0,
@@ -512,12 +507,12 @@ mod tests {
         let mut model = Model::default();
         let local = limina_proto::PeerId([1; 16]);
         let topology = limina_layout::Topology::empty(local, "Studio").announcement();
-        model.status.role = "local".to_owned();
-        model.status.local_peer_id = crate::model::peer_hex(local);
-        model.status.local_name = Some("Studio".to_owned());
-        model.status.connected = true;
-        model.status.active_network = Some("net-1".to_owned());
-        model.status.networks = vec![limina_ipc::NetworkView {
+        model.server.status.role = "local".to_owned();
+        model.server.status.local_peer_id = crate::model::peer_hex(local);
+        model.server.status.local_name = Some("Studio".to_owned());
+        model.server.status.connected = true;
+        model.server.status.active_network = Some("net-1".to_owned());
+        model.server.status.networks = vec![limina_ipc::NetworkView {
             id: "net-1".to_owned(),
             name: "Home Studio".to_owned(),
             active: true,
@@ -526,7 +521,7 @@ mod tests {
             members: Vec::new(),
             topology: Some(topology.clone()),
         }];
-        model.status.topology = Some(topology);
+        model.server.status.topology = Some(topology);
         let output = run_view(&ctx, |ui| {
             views::layout::layout_view(ui, &mut model, &actions);
         });

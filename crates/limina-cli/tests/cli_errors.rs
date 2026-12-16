@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
@@ -35,11 +35,26 @@ fn run_limina(args: &[&str]) -> Output {
         .expect("run limina")
 }
 
+fn accept_hello(stream: &mut UnixStream, reader: &mut BufReader<UnixStream>) {
+    let mut request = String::new();
+    reader.read_line(&mut request).expect("read hello");
+    let value: serde_json::Value = serde_json::from_str(request.trim()).expect("decode hello");
+    assert_eq!(value["cmd"], "hello");
+    let text =
+        serde_json::to_string(&limina_ipc::Reply::ok("hello", None)).expect("encode hello reply");
+    stream
+        .write_all(text.as_bytes())
+        .expect("write hello reply");
+    stream.write_all(b"\n").expect("write hello newline");
+    stream.flush().expect("flush hello reply");
+}
+
 fn error_reply_server(path: PathBuf) -> JoinHandle<()> {
     let listener = UnixListener::bind(&path).expect("bind test socket");
     thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept control client");
         let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+        accept_hello(&mut stream, &mut reader);
         let mut request = String::new();
         reader.read_line(&mut request).expect("read request");
         let reply =
@@ -194,6 +209,7 @@ fn mock_control_server(
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let mut reader = BufReader::new(stream.try_clone().expect("clone mock stream"));
+                    accept_hello(&mut stream, &mut reader);
                     let mut request = String::new();
                     if reader.read_line(&mut request).is_err() {
                         continue;
@@ -242,6 +258,7 @@ fn scripted_server(path: PathBuf, replies: Vec<Option<Reply>>) -> JoinHandle<()>
         for reply in replies {
             let (mut stream, _) = listener.accept().expect("accept scripted client");
             let mut reader = BufReader::new(stream.try_clone().expect("clone scripted stream"));
+            accept_hello(&mut stream, &mut reader);
             let mut request = String::new();
             reader
                 .read_line(&mut request)
@@ -291,6 +308,7 @@ fn capture_requests_server(
         for index in 0..requests {
             let (mut stream, _) = listener.accept().expect("accept capture client");
             let mut reader = BufReader::new(stream.try_clone().expect("clone capture stream"));
+            accept_hello(&mut stream, &mut reader);
             let mut request = String::new();
             reader
                 .read_line(&mut request)

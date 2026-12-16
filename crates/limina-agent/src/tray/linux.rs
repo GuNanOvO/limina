@@ -64,7 +64,7 @@ impl Tray for AgentTray {
             .map(|model| {
                 (
                     tray_status_text(&model),
-                    model.status.capture == "on",
+                    model.server.status.capture == "on",
                     service_online(&model),
                     model.control_backend,
                     tray_presence_away(&model),
@@ -235,6 +235,7 @@ pub(crate) async fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ServerState;
 
     fn tray(model: Model) -> (AgentTray, tokio::sync::mpsc::UnboundedReceiver<Action>) {
         let (actions, receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -268,10 +269,12 @@ mod tests {
 
     fn online_model(capture: &str) -> Model {
         Model {
-            status: limina_ipc::Status {
-                role: "local".to_owned(),
-                capture: capture.to_owned(),
-                ..Default::default()
+            server: ServerState {
+                status: limina_ipc::Status {
+                    role: "local".to_owned(),
+                    capture: capture.to_owned(),
+                    ..Default::default()
+                },
             },
             ..Default::default()
         }
@@ -383,8 +386,8 @@ mod tests {
 
         {
             let mut model = tray.model.lock().expect("model");
-            model.status.presence = "active".to_owned();
-            model.status.capture = "off".to_owned();
+            model.server.status.presence = "active".to_owned();
+            model.server.status.capture = "off".to_owned();
         }
         assert_eq!(Tray::icon_name(&tray), "");
         let paused = Tray::icon_pixmap(&tray);
@@ -392,7 +395,7 @@ mod tests {
 
         {
             let mut model = tray.model.lock().expect("model");
-            model.status.session = "blocked".to_owned();
+            model.server.status.session = "blocked".to_owned();
         }
         assert_eq!(Tray::icon_name(&tray), "");
         let offline = Tray::icon_pixmap(&tray);
@@ -402,8 +405,8 @@ mod tests {
     #[test]
     fn menu_presence_toggle_and_network_switch_send_expected_actions() {
         let mut model = online_model("on");
-        model.status.presence = "active".to_owned();
-        model.status.networks = vec![
+        model.server.status.presence = "active".to_owned();
+        model.server.status.networks = vec![
             limina_ipc::NetworkView {
                 id: "n1".to_owned(),
                 name: "Current".to_owned(),
@@ -430,7 +433,7 @@ mod tests {
 
         {
             let mut model = tray.model.lock().expect("model");
-            model.status.presence = "away".to_owned();
+            model.server.status.presence = "away".to_owned();
         }
         let mut items = Tray::menu(&tray);
         activate(&mut tray, &mut items, t(Key::TrayResumeNetwork));

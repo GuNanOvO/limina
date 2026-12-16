@@ -80,6 +80,7 @@ pub fn error_text(code: ReplyCode, params: &BTreeMap<String, String>) -> String 
     let key = match code {
         ReplyCode::CommandTooLarge => Key::ErrorCodeCommandTooLarge,
         ReplyCode::InvalidCommand => Key::ErrorCodeInvalidCommand,
+        ReplyCode::VersionMismatch => Key::ErrorCodeVersionMismatch,
         ReplyCode::OutputsRejected => Key::ErrorCodeOutputsRejected,
         ReplyCode::LayoutNotPersisted => Key::ErrorCodeLayoutNotPersisted,
         ReplyCode::LayoutRejected => Key::ErrorCodeLayoutRejected,

@@ -381,6 +381,25 @@ impl ControlClient {
         self.write.write_json_line(value).await
     }
 
+    /// Send the mandatory IPC version greeting and parse the daemon reply.
+    pub async fn handshake(&mut self, app_version: &str) -> io::Result<crate::Reply> {
+        self.write_json_line(&crate::hello_command(app_version))
+            .await?;
+        let mut line = String::new();
+        if self.read_line(&mut line).await? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "daemon closed the control socket during handshake",
+            ));
+        }
+        serde_json::from_str::<crate::Reply>(line.trim()).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid handshake reply: {err}"),
+            )
+        })
+    }
+
     /// Split the client into independently driveable read and write halves.
     pub fn into_split(self) -> (ControlReadHalf, ControlWriteHalf) {
         (self.read, self.write)
@@ -603,6 +622,19 @@ impl BlockingControlClient {
                 self.buffer.extend_from_slice(&chunk[..read]);
             }
         }
+    }
+
+    /// Send the mandatory IPC version greeting and parse the daemon reply.
+    pub fn handshake(&mut self, app_version: &str) -> io::Result<crate::Reply> {
+        let hello =
+            serde_json::to_string(&crate::hello_command(app_version)).map_err(io::Error::other)?;
+        let response = self.request(&hello)?;
+        serde_json::from_str::<crate::Reply>(response.trim()).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid handshake reply: {err}"),
+            )
+        })
     }
 
     /// Write one request line and read one reply line.

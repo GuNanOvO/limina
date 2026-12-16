@@ -775,7 +775,7 @@ fn dispatch_current_menu_id(id: usize) {
         .map(|model| {
             (
                 service_online(&model),
-                model.status.capture == "on",
+                model.server.status.capture == "on",
                 tray_presence_away(&model),
                 tray_inactive_networks(&model),
             )
@@ -803,7 +803,7 @@ fn show_menu(window: HWND) {
         .map(|model| {
             (
                 tray_status_text(&model),
-                model.status.capture == "on",
+                model.server.status.capture == "on",
                 service_online(&model),
                 model.control_backend,
                 tray_presence_away(&model),
@@ -1158,11 +1158,13 @@ mod tests {
     #[test]
     fn tooltip_uses_localized_status_summary() {
         let model = Model {
-            status: limina_ipc::Status {
-                role: "local".to_owned(),
-                local_name: Some("Studio".to_owned()),
-                capture: "on".to_owned(),
-                ..Default::default()
+            server: ServerState {
+                status: limina_ipc::Status {
+                    role: "local".to_owned(),
+                    local_name: Some("Studio".to_owned()),
+                    capture: "on".to_owned(),
+                    ..Default::default()
+                },
             },
             ..Default::default()
         };
@@ -1222,11 +1224,13 @@ mod tests {
         let (actions, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let context = Arc::new(TrayContext {
             model: Arc::new(Mutex::new(Model {
-                status: limina_ipc::Status {
-                    role: "local".to_owned(),
-                    capture: "on".to_owned(),
-                    presence: "active".to_owned(),
-                    ..Default::default()
+                server: ServerState {
+                    status: limina_ipc::Status {
+                        role: "local".to_owned(),
+                        capture: "on".to_owned(),
+                        presence: "active".to_owned(),
+                        ..Default::default()
+                    },
                 },
                 ..Default::default()
             })),

@@ -5,10 +5,14 @@
 //! that only reads or mutates daemon state lives here so the transport loop
 //! stays a thin dispatch.
 
+use crate::status_feed::StatusFeed;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use limina_ipc::{Command, PeerIdentity, Reply, ReplyCode, SettingsPatch, Status};
+use limina_ipc::{
+    Command, IPC_PROTOCOL_VERSION, PeerIdentity, Reply, ReplyCode, SettingsPatch,
+    version_mismatch_reply,
+};
 use limina_layout::{Layout, LayoutAnnounce};
 use limina_proto::{ClipboardMessage, OutputAnnounce};
 use tokio::sync::{mpsc, oneshot};
@@ -19,7 +23,7 @@ use crate::pairing::PairingService;
 
 /// Daemon state a control command may touch.
 pub(super) struct CommandContext {
-    pub(super) status: Arc<Mutex<Status>>,
+    pub(super) status: Arc<StatusFeed>,
     pub(super) layout: Arc<Mutex<Layout>>,
     pub(super) layout_path: PathBuf,
     pub(super) pairing: Arc<PairingService>,
@@ -36,11 +40,23 @@ pub(super) enum Outcome {
     Close(Reply),
     /// Hand the connection to the clipboard subscription stream.
     ClipboardSubscription,
+    /// Hand the connection to the authoritative status subscription stream.
+    StatusSubscription,
 }
 
 /// Dispatch one decoded command to its domain handler.
 pub(super) async fn execute(command: Command, context: &CommandContext) -> Outcome {
     match command {
+        // Protocol greeting and status streams.
+        Command::Hello {
+            ipc_version,
+            app_version,
+        } => Outcome::Reply(if ipc_version == IPC_PROTOCOL_VERSION {
+            Reply::ok(format!("hello from Limina ({app_version})"), None)
+        } else {
+            version_mismatch_reply(Some(ipc_version))
+        }),
+        Command::StatusSubscribe => Outcome::StatusSubscription,
         // Status and layout reporting.
         Command::Status => Outcome::Reply(status(context)),
         Command::ReportOutputs { outputs } => Outcome::Reply(report_outputs(context, outputs)),
@@ -475,6 +491,45 @@ mod tests {
     use super::{Command, CommandContext, Outcome, execute};
     use crate::events::Event;
     use crate::pairing::PairingService;
+    use crate::status_feed::StatusFeed;
+
+    struct RunningControl {
+        client: limina_ipc::ControlClient,
+        handler: tokio::task::JoinHandle<std::io::Result<()>>,
+        status: Arc<StatusFeed>,
+        feed: tokio::task::JoinHandle<()>,
+        _test: TestControl,
+    }
+
+    async fn spawn_control_connection(test: TestControl) -> RunningControl {
+        let socket = test._dir.path().join("control.sock");
+        let mut listener = limina_ipc::bind(&socket).await.expect("bind test control");
+        let client = limina_ipc::connect(&socket)
+            .await
+            .expect("connect test control");
+        let connection = listener.accept().await.expect("accept test control");
+        let (clipboard_tx, _) = tokio::sync::broadcast::channel(8);
+        let status = test.context.status.clone();
+        let handler = tokio::spawn(crate::control::handle_control(
+            connection,
+            status.clone(),
+            test.context.layout.clone(),
+            test.context.layout_path.clone(),
+            test.context.pairing.clone(),
+            test.context.events.clone(),
+            clipboard_tx,
+            test.context.peer.clone(),
+            false,
+        ));
+        let feed = tokio::spawn(status.clone().run());
+        RunningControl {
+            client,
+            handler,
+            status,
+            feed,
+            _test: test,
+        }
+    }
 
     struct TestControl {
         context: CommandContext,
@@ -496,7 +551,7 @@ mod tests {
             )
             .expect("network state"),
         ));
-        let status = Arc::new(Mutex::new(Status {
+        let status = Arc::new(StatusFeed::new(Status {
             clipboard_enabled,
             ..Status::default()
         }));
@@ -610,6 +665,158 @@ mod tests {
             test.events.try_recv().expect("clipboard event queued"),
             Event::ClipboardLocal { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn control_rejects_ipc_version_mismatch_with_version_code() {
+        use limina_ipc::{IPC_PROTOCOL_VERSION, Reply, ReplyCode};
+        let mut running = spawn_control_connection(control_context(false)).await;
+        running
+            .client
+            .write_json_line(&Command::Hello {
+                ipc_version: IPC_PROTOCOL_VERSION + 1,
+                app_version: "older".to_owned(),
+            })
+            .await
+            .expect("write mismatched hello");
+        let mut line = String::new();
+        assert!(
+            running
+                .client
+                .read_line(&mut line)
+                .await
+                .expect("read reply")
+                > 0
+        );
+        let reply: Reply = serde_json::from_str(line.trim()).expect("decode mismatch reply");
+        assert!(!reply.ok);
+        assert_eq!(reply.code, Some(ReplyCode::VersionMismatch));
+        assert!(reply.message.contains("version mismatch"));
+        assert_eq!(
+            reply.params.get("expected_ipc_version").map(String::as_str),
+            Some(IPC_PROTOCOL_VERSION.to_string().as_str())
+        );
+        assert_eq!(
+            reply.params.get("found_ipc_version").map(String::as_str),
+            Some((IPC_PROTOCOL_VERSION + 1).to_string().as_str())
+        );
+        line.clear();
+        assert_eq!(
+            running
+                .client
+                .read_line(&mut line)
+                .await
+                .expect("connection closes"),
+            0
+        );
+        running
+            .handler
+            .await
+            .expect("handler joins")
+            .expect("handler ok");
+        running.feed.abort();
+        let _ = running.feed.await;
+    }
+
+    #[tokio::test]
+    async fn control_requires_hello_before_operational_commands() {
+        use limina_ipc::{Reply, ReplyCode};
+        let mut running = spawn_control_connection(control_context(false)).await;
+        running
+            .client
+            .write_json_line(&Command::Status)
+            .await
+            .expect("write pre-handshake status");
+        let mut line = String::new();
+        assert!(
+            running
+                .client
+                .read_line(&mut line)
+                .await
+                .expect("read reply")
+                > 0
+        );
+        let reply: Reply = serde_json::from_str(line.trim()).expect("decode mismatch reply");
+        assert_eq!(reply.code, Some(ReplyCode::VersionMismatch));
+        line.clear();
+        assert_eq!(
+            running
+                .client
+                .read_line(&mut line)
+                .await
+                .expect("connection closes"),
+            0
+        );
+        running
+            .handler
+            .await
+            .expect("handler joins")
+            .expect("handler ok");
+        running.feed.abort();
+        let _ = running.feed.await;
+    }
+
+    #[tokio::test]
+    async fn status_subscription_pushes_changes_within_100ms_and_is_idle_silent() {
+        use limina_ipc::{Reply, Status};
+        use std::time::Instant;
+
+        let mut running = spawn_control_connection(control_context(false)).await;
+        let hello = running.client.handshake("test").await.expect("handshake");
+        assert!(hello.ok, "{}", hello.message);
+        running
+            .client
+            .write_json_line(&Command::StatusSubscribe)
+            .await
+            .expect("subscribe");
+
+        let mut line = String::new();
+        assert!(running.client.read_line(&mut line).await.expect("ack") > 0);
+        let ack: Reply = serde_json::from_str(line.trim()).expect("decode ack");
+        assert!(ack.ok, "{}", ack.message);
+        assert_eq!(
+            ack.status.as_ref().map(|status| status.connected),
+            Some(false)
+        );
+
+        let changed_at = Instant::now();
+        {
+            let mut status = running.status.lock().expect("status mutex");
+            status.connected = true;
+            status.local_name = Some("pushed".to_owned());
+        }
+        running.status.mark_dirty();
+        line.clear();
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            running.client.read_line(&mut line),
+        )
+        .await
+        .expect("status push must arrive within 100ms")
+        .expect("read pushed status");
+        assert!(
+            changed_at.elapsed() < Duration::from_millis(100),
+            "status push took {:?}",
+            changed_at.elapsed()
+        );
+        let pushed: Status = serde_json::from_str(line.trim()).expect("decode raw status");
+        assert!(pushed.connected);
+        assert_eq!(pushed.local_name.as_deref(), Some("pushed"));
+
+        let idle_at = Instant::now();
+        line.clear();
+        let idle =
+            tokio::time::timeout(Duration::from_secs(3), running.client.read_line(&mut line)).await;
+        assert!(
+            idle.is_err(),
+            "idle status stream pushed unexpectedly: {:?}",
+            idle.ok().and_then(Result::ok)
+        );
+        assert!(idle_at.elapsed() >= Duration::from_secs(3));
+        running.handler.abort();
+        let _ = running.handler.await;
+        running.feed.abort();
+        let _ = running.feed.await;
     }
 
     #[test]

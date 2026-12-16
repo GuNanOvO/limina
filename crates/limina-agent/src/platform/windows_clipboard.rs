@@ -783,7 +783,15 @@ async fn connect_control(socket: &Path) -> io::Result<limina_ipc::ControlClient>
 }
 
 async fn control_client(socket: &Path, timeout: Duration) -> io::Result<limina_ipc::ControlClient> {
-    with_timeout(timeout, connect_control(socket)).await
+    let mut client = with_timeout(timeout, connect_control(socket)).await?;
+    let hello = with_timeout(timeout, client.handshake(env!("CARGO_PKG_VERSION"))).await?;
+    if !hello.ok {
+        return Err(io::Error::other(format!(
+            "node rejected version handshake: {}",
+            hello.message
+        )));
+    }
+    Ok(client)
 }
 
 async fn query_clipboard_enabled(socket: &Path) -> io::Result<bool> {
@@ -1144,7 +1152,13 @@ mod tests {
             let server = tokio::spawn(async move {
                 let mut connection = listener.accept().await.expect("accept");
                 let mut line = String::new();
-                let _ = connection.read_line(&mut line).await.expect("read");
+                let _ = connection.read_line(&mut line).await.expect("read hello");
+                connection
+                    .write_json_line(&limina_ipc::Reply::ok("hello", None))
+                    .await
+                    .expect("write hello");
+                line.clear();
+                let _ = connection.read_line(&mut line).await.expect("read status");
                 let reply = limina_ipc::Reply::ok(
                     "status",
                     Some(limina_ipc::Status {
@@ -1175,7 +1189,13 @@ mod tests {
             for enabled in [false, true] {
                 let mut connection = listener.accept().await.expect("accept");
                 let mut line = String::new();
-                let _ = connection.read_line(&mut line).await.expect("read");
+                let _ = connection.read_line(&mut line).await.expect("read hello");
+                connection
+                    .write_json_line(&limina_ipc::Reply::ok("hello", None))
+                    .await
+                    .expect("write hello");
+                line.clear();
+                let _ = connection.read_line(&mut line).await.expect("read status");
                 let reply = limina_ipc::Reply::ok(
                     "status",
                     Some(limina_ipc::Status {

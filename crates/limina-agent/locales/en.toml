@@ -408,6 +408,7 @@ failed = "Setup failed"
 helper_missing = "Administrator permission is required to set up Limina."
 
 [notice]
+settings_changed_externally = "Settings changed elsewhere while you were editing. Your unsaved edits were kept; review or refresh the remaining fields."
 portable_started = "Portable Limina started"
 pairing_cancelled = "Adding device cancelled"
 pairing_joined = "Joined the network"
@@ -427,6 +428,7 @@ now_controlling = "Now controlling {device}"
 returned_local = "Returned to this device"
 
 [error]
+status_stream_closed = "Connection to Limina closed; retrying"
 admin_settings_failed = "Administrator settings were not changed: {error}"
 portable_start_failed = "Could not start the portable app: {error}"
 portable_not_ready = "The portable app did not become ready. Check that all portable files are together in one folder."
@@ -440,6 +442,7 @@ discovery_failed = "Could not find devices: {error}"
 topology_rejected = "Device layout rejected: {error}"
 code_command_too_large = "The request was too large."
 code_invalid_command = "Limina did not recognize the request."
+code_version_mismatch = "Program version mismatch. Restart the interface or reinstall Limina."
 code_outputs_rejected = "The display settings were rejected."
 code_layout_not_persisted = "The device layout could not be saved."
 code_layout_rejected = "The device layout was rejected."

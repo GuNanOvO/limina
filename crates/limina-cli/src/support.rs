@@ -519,6 +519,16 @@ pub(crate) fn fetch_status(socket: &Path) -> Result<Status, String> {
 pub(crate) fn send(socket: &Path, command: &Command) -> Result<Reply, String> {
     let mut client = BlockingControlClient::connect(socket)
         .map_err(|err| control_connection_error(socket, &err))?;
+    let hello = client
+        .handshake(env!("CARGO_PKG_VERSION"))
+        .map_err(|err| control_connection_error(socket, &err))?;
+    if !hello.ok {
+        return Err(if hello.code == Some(ReplyCode::VersionMismatch) {
+            hello.message
+        } else {
+            format!("Limina version handshake failed: {}", hello.message)
+        });
+    }
     let request = serde_json::to_string(command)
         .map_err(|err| format!("cannot encode Limina command: {err}"))?;
     let response = client
@@ -553,6 +563,9 @@ fn reply_next_step(reply: &Reply) -> Option<&'static str> {
         ),
         ReplyCode::CaptureSuspended => Some("Resume local capture with `limina capture on`."),
         ReplyCode::FocusLocked => Some("Allow edge handoff again with `limina unlock`."),
+        ReplyCode::VersionMismatch => {
+            Some("Restart the Limina interface or reinstall Limina so all program files match.")
+        }
         ReplyCode::DaemonStopped => {
             Some("Start the Limina service (or run `limina setup`), then try again.")
         }

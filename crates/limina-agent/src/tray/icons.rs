@@ -166,19 +166,19 @@ mod tests {
     fn tray_icon_state_tracks_online_paused_and_blocked_conditions() {
         let mut model = Model::default();
         assert_eq!(tray_icon_state(&model), TrayIconState::Offline);
-        model.status.role = "local".to_owned();
-        model.status.capture = "on".to_owned();
-        model.status.presence = "active".to_owned();
+        model.server.status.role = "local".to_owned();
+        model.server.status.capture = "on".to_owned();
+        model.server.status.presence = "active".to_owned();
         assert_eq!(tray_icon_state(&model), TrayIconState::Sharing);
-        model.status.capture = "off".to_owned();
+        model.server.status.capture = "off".to_owned();
         assert_eq!(tray_icon_state(&model), TrayIconState::Paused);
-        model.status.capture = "on".to_owned();
-        model.status.presence = "away".to_owned();
+        model.server.status.capture = "on".to_owned();
+        model.server.status.presence = "away".to_owned();
         assert_eq!(tray_icon_state(&model), TrayIconState::Paused);
-        model.status.presence = "active".to_owned();
-        model.status.session = "blocked".to_owned();
+        model.server.status.presence = "active".to_owned();
+        model.server.status.session = "blocked".to_owned();
         assert_eq!(tray_icon_state(&model), TrayIconState::Offline);
-        model.status.session = "allowed".to_owned();
+        model.server.status.session = "allowed".to_owned();
         model.link_error = Some("offline".to_owned());
         assert_eq!(tray_icon_state(&model), TrayIconState::Offline);
     }

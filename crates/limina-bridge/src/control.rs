@@ -69,7 +69,17 @@ fn connect(socket: &Path, timeout: Duration) -> Option<StatusConnection> {
     let stream = UnixStream::connect(socket).ok()?;
     stream.set_read_timeout(Some(timeout)).ok()?;
     stream.set_write_timeout(Some(timeout)).ok()?;
-    Some(BufReader::new(stream))
+    let mut reader = BufReader::new(stream);
+    let hello = crate::hello_frame().ok()?;
+    reader.get_mut().write_all(&hello).ok()?;
+    let mut line = String::new();
+    if reader.read_line(&mut line).ok()? == 0 {
+        return None;
+    }
+    if !parse_reply(&line)?.ok {
+        return None;
+    }
+    Some(reader)
 }
 
 /// Poll daemon status on a dedicated connection. `None` means the daemon was

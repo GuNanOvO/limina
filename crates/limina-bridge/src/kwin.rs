@@ -15,8 +15,8 @@ use tokio::sync::Mutex;
 
 use crate::{
     FORWARD_ATTEMPTS, STATUS_FRAME, edge_cancel_payload, edge_payload, encode_frame,
-    final_forward_attempt, parse_edge_side, parse_output_id, parse_reply, parse_screens_json,
-    screens_payload,
+    final_forward_attempt, hello_frame, parse_edge_side, parse_output_id, parse_reply,
+    parse_screens_json, screens_payload,
 };
 
 #[derive(Clone)]
@@ -82,6 +82,29 @@ impl Bridge {
     }
 }
 
+async fn handshake(stream: &mut BufReader<UnixStream>) -> std::io::Result<()> {
+    let hello =
+        hello_frame().map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    stream.get_mut().write_all(&hello).await?;
+    let mut reply = String::new();
+    if stream.read_line(&mut reply).await? == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "daemon closed during handshake",
+        ));
+    }
+    let reply = parse_reply(&reply).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid handshake reply")
+    })?;
+    if !reply.ok {
+        return Err(std::io::Error::other(format!(
+            "daemon rejected handshake: {}",
+            reply.message
+        )));
+    }
+    Ok(())
+}
+
 impl Bridge {
     async fn forward_on(
         &self,
@@ -102,11 +125,24 @@ impl Bridge {
         for attempt in 0..FORWARD_ATTEMPTS {
             let final_attempt = final_forward_attempt(attempt);
             if control.is_none() {
-                match UnixStream::connect(self.socket.as_path()).await {
-                    Ok(stream) => *control = Some(BufReader::new(stream)),
-                    Err(err) => {
+                let connected = tokio::time::timeout(Duration::from_millis(1_500), async {
+                    let stream = UnixStream::connect(self.socket.as_path()).await?;
+                    let mut reader = BufReader::new(stream);
+                    handshake(&mut reader).await?;
+                    Ok::<_, std::io::Error>(reader)
+                })
+                .await;
+                match connected {
+                    Ok(Ok(reader)) => *control = Some(reader),
+                    Ok(Err(err)) => {
                         if final_attempt {
                             eprintln!("limina-bridge: control socket unavailable: {err}");
+                        }
+                        continue;
+                    }
+                    Err(_) => {
+                        if final_attempt {
+                            eprintln!("limina-bridge: control handshake timed out");
                         }
                         continue;
                     }
@@ -239,7 +275,10 @@ async fn read_status(
 ) -> Option<Status> {
     let result = tokio::time::timeout(Duration::from_millis(100), async {
         if connection.is_none() {
-            *connection = Some(BufReader::new(UnixStream::connect(socket).await.ok()?));
+            let stream = UnixStream::connect(socket).await.ok()?;
+            let mut reader = BufReader::new(stream);
+            handshake(&mut reader).await.ok()?;
+            *connection = Some(reader);
         }
         let stream = connection.as_mut()?;
         stream.get_mut().write_all(STATUS_FRAME).await.ok()?;

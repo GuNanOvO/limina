@@ -86,11 +86,29 @@ pub enum PendingAction {
     ReleaseTarget,
 }
 
+/// Read-only authoritative daemon snapshot. It is replaced only from an IPC
+/// reply or a pushed `StatusSubscribe` update; UI code never edits it.
+#[derive(Debug, Clone, Default)]
+pub struct ServerState {
+    pub status: Status,
+}
+
+/// User-managed interaction state and unsaved form drafts. Server updates sync
+/// only fields the user has not edited, so in-progress input is never clobbered.
+#[derive(Debug, Clone, Default)]
+pub struct UiDraftState {
+    pub receiver: ReceiverSettings,
+    pub device_name_draft: Option<String>,
+    pub network_name_draft: Option<String>,
+    pub network_name_target: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Model {
+    pub server: ServerState,
+    pub draft: UiDraftState,
     pub visible: bool,
     pub view: View,
-    pub status: Status,
     pub pairing: Option<PairingInfo>,
     pub pairing_expired: bool,
     pub pairing_start_pending: bool,
@@ -111,7 +129,6 @@ pub struct Model {
     pub public_network: bool,
     pub confirm: Option<ConfirmKind>,
     pub auto_resume_pending: bool,
-    pub receiver: ReceiverSettings,
     pub pairing_return: View,
     pub diagnostics_open: bool,
     pub node_log_tail: Option<String>,
@@ -119,9 +136,6 @@ pub struct Model {
     pub close_request: bool,
     pub shortcut_capture: Option<ShortcutCapture>,
     pub emergency_capture: Option<ShortcutCapture>,
-    pub device_name_draft: Option<String>,
-    pub network_name_draft: Option<String>,
-    pub network_name_target: Option<String>,
     pub topology_reset_generation: u64,
     pub topology_reset_network: Option<String>,
     pub topology_reset_revision: Option<u64>,
@@ -744,6 +758,45 @@ impl ReceiverSettings {
             self.watchdog_threshold = fresh.watchdog_threshold;
         }
     }
+
+    /// Merge a fresh authoritative status into the editable draft. Fields the
+    /// user has not touched follow the server; fields with unsaved edits are
+    /// preserved. Returns true when an edited field also changed externally.
+    pub(crate) fn sync_from_server(&mut self, previous: &Self, fresh: &Self) -> bool {
+        let mut conflict = false;
+        macro_rules! sync {
+            ($field:ident) => {
+                if self.$field == previous.$field {
+                    self.$field = fresh.$field.clone();
+                } else if fresh.$field != previous.$field && self.$field != fresh.$field {
+                    conflict = true;
+                }
+            };
+        }
+        sync!(blocked_shortcuts);
+        sync!(emergency_shortcut);
+        sync!(emergency_single_key);
+        sync!(emergency_trigger_mode);
+        sync!(emergency_tap_count);
+        sync!(emergency_hold_ms);
+        sync!(emergency_double_tap_ms);
+        sync!(emergency_allow_inactive);
+        sync!(corner_deadzone_px);
+        sync!(edge_dwell_ms);
+        sync!(pointer_scale_milli);
+        sync!(focus_lock);
+        sync!(allow_admin_windows);
+        sync!(remote_unlock);
+        sync!(remote_unlock_keep_after_unlock);
+        sync!(remote_unlock_grace_ms);
+        sync!(conflict_mode);
+        sync!(conflict_cooldown_ms);
+        sync!(conflict_pointer_preempts);
+        sync!(watchdog_enabled);
+        sync!(watchdog_timeout_ms);
+        sync!(watchdog_threshold);
+        conflict
+    }
 }
 
 fn shortcut_reason_text(reason: &str) -> String {
@@ -811,9 +864,10 @@ pub enum ConfirmKind {
 impl Default for Model {
     fn default() -> Self {
         Self {
+            server: ServerState::default(),
+            draft: UiDraftState::default(),
             visible: false,
             view: View::Status,
-            status: Status::default(),
             pairing: None,
             pairing_expired: false,
             pairing_start_pending: false,
@@ -834,7 +888,6 @@ impl Default for Model {
             public_network: false,
             confirm: None,
             auto_resume_pending: false,
-            receiver: ReceiverSettings::default(),
             pairing_return: View::Layout,
             diagnostics_open: false,
             node_log_tail: None,
@@ -842,9 +895,6 @@ impl Default for Model {
             close_request: false,
             shortcut_capture: None,
             emergency_capture: None,
-            device_name_draft: None,
-            network_name_draft: None,
-            network_name_target: None,
             topology_reset_generation: 0,
             topology_reset_network: None,
             topology_reset_revision: None,
@@ -910,6 +960,11 @@ pub enum Action {
     Quit,
     RequestQuit,
     LoadNodeLog,
+    StatusUpdate {
+        status: Box<Status>,
+        backend: Option<ControlBackend>,
+    },
+    StatusSubscriptionError(String),
 }
 
 pub fn topology_edit_action(
@@ -1109,7 +1164,7 @@ pub fn editable_active_network_name(status: &Status) -> String {
 }
 
 pub fn service_online(model: &Model) -> bool {
-    model.link_error.is_none() && !model.status.role.is_empty()
+    model.link_error.is_none() && !model.server.status.role.is_empty()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1189,6 +1244,8 @@ pub fn action_clears_notice(action: &Action) -> bool {
             | Action::PairStartResult { .. }
             | Action::PairConnectResult { .. }
             | Action::LoadNodeLog
+            | Action::StatusUpdate { .. }
+            | Action::StatusSubscriptionError(_)
     )
 }
 
@@ -1289,10 +1346,10 @@ pub fn status_home_state(model: &Model) -> StatusHomeState {
     if !service_online(model) {
         return StatusHomeState::Offline;
     }
-    if paired_device_count(&model.status) > 0 {
+    if paired_device_count(&model.server.status) > 0 {
         return StatusHomeState::MultiDevice;
     }
-    if has_active_network(&model.status) {
+    if has_active_network(&model.server.status) {
         StatusHomeState::SingleDevice
     } else {
         StatusHomeState::Welcome
@@ -1328,11 +1385,11 @@ impl TrayIconState {
 
 pub fn tray_icon_state(model: &Model) -> TrayIconState {
     if !service_online(model)
-        || model.status.session == "blocked"
-        || matches!(model.status.presence.as_str(), "left" | "closed")
+        || model.server.status.session == "blocked"
+        || matches!(model.server.status.presence.as_str(), "left" | "closed")
     {
         TrayIconState::Offline
-    } else if model.status.capture != "on" || model.status.presence == "away" {
+    } else if model.server.status.capture != "on" || model.server.status.presence == "away" {
         TrayIconState::Paused
     } else {
         TrayIconState::Sharing
@@ -1347,6 +1404,7 @@ pub struct TrayNetwork {
 
 pub fn tray_inactive_networks(model: &Model) -> Vec<TrayNetwork> {
     model
+        .server
         .status
         .networks
         .iter()
@@ -1366,11 +1424,11 @@ pub fn tray_inactive_networks(model: &Model) -> Vec<TrayNetwork> {
 }
 
 pub fn tray_presence_away(model: &Model) -> bool {
-    model.status.presence == "away"
+    model.server.status.presence == "away"
 }
 
 pub fn tray_can_toggle_presence(model: &Model) -> bool {
-    service_online(model) && !matches!(model.status.presence.as_str(), "left" | "closed")
+    service_online(model) && !matches!(model.server.status.presence.as_str(), "left" | "closed")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1483,7 +1541,7 @@ pub fn tray_status_label(status: &Status) -> String {
 
 pub fn tray_status_text(model: &Model) -> String {
     if service_online(model) {
-        tray_status_label(&model.status)
+        tray_status_label(&model.server.status)
     } else {
         t(Key::TrayStatusOffline).to_owned()
     }
@@ -1527,6 +1585,58 @@ pub fn normalized_network_name(raw: &str) -> Result<String, String> {
     }
 }
 
+#[cfg(all(test, unix))]
+pub(crate) async fn mock_accept_command(
+    listener: &tokio::net::UnixListener,
+) -> (tokio::net::UnixStream, String) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    loop {
+        let (stream, _) = listener.accept().await.expect("accept mock client");
+        let mut reader = BufReader::new(stream);
+        loop {
+            let mut line = String::new();
+            let read = reader
+                .read_line(&mut line)
+                .await
+                .expect("read mock request");
+            assert!(read > 0, "mock client closed before a command");
+            let value: serde_json::Value =
+                serde_json::from_str(line.trim()).expect("mock request JSON");
+            match value.get("cmd").and_then(|value| value.as_str()) {
+                Some("hello") => {
+                    reader
+                        .get_mut()
+                        .write_all(b"{\"ok\":true,\"message\":\"hello\"}\n")
+                        .await
+                        .expect("write mock hello");
+                    reader.get_mut().flush().await.expect("flush mock hello");
+                }
+                Some("status_subscribe") => {
+                    let reply = serde_json::to_string(&Reply::ok("status subscribed", None))
+                        .expect("mock status ack")
+                        + "\n";
+                    reader
+                        .get_mut()
+                        .write_all(reply.as_bytes())
+                        .await
+                        .expect("write mock status ack");
+                    reader
+                        .get_mut()
+                        .flush()
+                        .await
+                        .expect("flush mock status ack");
+                    tokio::spawn(async move {
+                        let _reader = reader;
+                        std::future::pending::<()>().await;
+                    });
+                    break;
+                }
+                _ => return (reader.into_inner(), line),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1535,18 +1645,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn control_inner_keeps_the_json_line_protocol() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
 
         let dir = tempfile::tempdir().expect("temporary control directory");
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept agent");
-            let mut request = String::new();
-            BufReader::new(&mut stream)
-                .read_line(&mut request)
-                .await
-                .expect("read control request");
+            let (mut stream, request) = mock_accept_command(&listener).await;
             assert_eq!(request, "{\"cmd\":\"status\"}\n");
             stream
                 .write_all(b"{\"ok\":true,\"message\":\"ok\"}\n")
@@ -1570,18 +1675,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn refresh_records_the_connected_control_backend() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
 
         let dir = tempfile::tempdir().expect("temporary control directory");
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept agent");
-            let mut request = String::new();
-            BufReader::new(&mut stream)
-                .read_line(&mut request)
-                .await
-                .expect("read status request");
+            let (mut stream, request) = mock_accept_command(&listener).await;
             assert_eq!(request, "{\"cmd\":\"status\"}\n");
             stream
                 .write_all(b"{\"ok\":true,\"message\":\"ok\"}\n")
@@ -1655,7 +1755,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn worker_dispatches_manual_target_actions() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
 
         let dir = tempfile::tempdir().expect("temporary control directory");
         let socket = dir.path().join("control.sock");
@@ -1668,12 +1768,7 @@ mod tests {
             let mut operated = false;
             let mut released = false;
             loop {
-                let (mut stream, _) = listener.accept().await.expect("accept agent");
-                let mut line = String::new();
-                BufReader::new(&mut stream)
-                    .read_line(&mut line)
-                    .await
-                    .expect("read control request");
+                let (mut stream, line) = mock_accept_command(&listener).await;
                 if released {
                     // The worker always refreshes after a control action.
                     assert_eq!(line, status, "unexpected request after release");
@@ -1734,18 +1829,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn worker_dispatches_set_device_name_action() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
         let dir = tempfile::tempdir().expect("temporary control directory");
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
         let server = tokio::spawn(async move {
             loop {
-                let (mut stream, _) = listener.accept().await.expect("accept agent");
-                let mut line = String::new();
-                BufReader::new(&mut stream)
-                    .read_line(&mut line)
-                    .await
-                    .expect("read control request");
+                let (mut stream, line) = mock_accept_command(&listener).await;
                 if line == "{\"cmd\":\"set_device_name\",\"name\":\"Studio\"}\n" {
                     let status = Status {
                         local_name: Some("Studio".to_owned()),
@@ -1768,7 +1858,10 @@ mod tests {
             }
         });
         let model = Arc::new(Mutex::new(Model {
-            device_name_draft: Some("Studio".to_owned()),
+            draft: UiDraftState {
+                device_name_draft: Some("Studio".to_owned()),
+                ..Default::default()
+            },
             ..Default::default()
         }));
         let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1792,8 +1885,8 @@ mod tests {
                 let done = model
                     .lock()
                     .map(|model| {
-                        model.status.local_name.as_deref() == Some("Studio")
-                            && model.device_name_draft.is_none()
+                        model.server.status.local_name.as_deref() == Some("Studio")
+                            && model.draft.device_name_draft.is_none()
                     })
                     .unwrap_or(false);
                 if done {
@@ -1807,25 +1900,20 @@ mod tests {
         worker_handle.abort();
         let _ = worker_handle.await;
         let model = model.lock().expect("model mutex");
-        assert_eq!(model.status.local_name.as_deref(), Some("Studio"));
-        assert!(model.device_name_draft.is_none());
+        assert_eq!(model.server.status.local_name.as_deref(), Some("Studio"));
+        assert!(model.draft.device_name_draft.is_none());
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn worker_dispatches_network_rename_action() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
         let dir = tempfile::tempdir().expect("temporary control directory");
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
         let server = tokio::spawn(async move {
             loop {
-                let (mut stream, _) = listener.accept().await.expect("accept agent");
-                let mut line = String::new();
-                BufReader::new(&mut stream)
-                    .read_line(&mut line)
-                    .await
-                    .expect("read control request");
+                let (mut stream, line) = mock_accept_command(&listener).await;
                 let status = Status {
                     active_network: Some("net-1".to_owned()),
                     networks: vec![limina_ipc::NetworkView {
@@ -1861,21 +1949,26 @@ mod tests {
             }
         });
         let model = Arc::new(Mutex::new(Model {
-            status: Status {
-                active_network: Some("net-1".to_owned()),
-                networks: vec![limina_ipc::NetworkView {
-                    id: "net-1".to_owned(),
-                    name: "Home".to_owned(),
-                    active: true,
-                    closed: false,
-                    membership_epoch: 1,
-                    members: Vec::new(),
-                    topology: None,
-                }],
+            server: ServerState {
+                status: Status {
+                    active_network: Some("net-1".to_owned()),
+                    networks: vec![limina_ipc::NetworkView {
+                        id: "net-1".to_owned(),
+                        name: "Home".to_owned(),
+                        active: true,
+                        closed: false,
+                        membership_epoch: 1,
+                        members: Vec::new(),
+                        topology: None,
+                    }],
+                    ..Default::default()
+                },
+            },
+            draft: UiDraftState {
+                network_name_draft: Some("Office".to_owned()),
+                network_name_target: Some("net-1".to_owned()),
                 ..Default::default()
             },
-            network_name_draft: Some("Office".to_owned()),
-            network_name_target: Some("net-1".to_owned()),
             ..Default::default()
         }));
         let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1900,11 +1993,12 @@ mod tests {
                     .lock()
                     .map(|model| {
                         model
+                            .server
                             .status
                             .networks
                             .first()
                             .is_some_and(|network| network.name == "Office")
-                            && model.network_name_draft.is_none()
+                            && model.draft.network_name_draft.is_none()
                     })
                     .unwrap_or(false);
                 if done {
@@ -1920,20 +2014,21 @@ mod tests {
         let model = model.lock().expect("model mutex");
         assert_eq!(
             model
+                .server
                 .status
                 .networks
                 .first()
                 .map(|network| network.name.as_str()),
             Some("Office")
         );
-        assert!(model.network_name_draft.is_none());
-        assert!(model.network_name_target.is_none());
+        assert!(model.draft.network_name_draft.is_none());
+        assert!(model.draft.network_name_target.is_none());
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn worker_sends_guarded_topology_and_preserves_preview_generation() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
         let local = PeerId([1; 16]);
         let topology = limina_layout::Topology::empty(local, "Studio").announcement();
         let status_topology = topology.clone();
@@ -1941,12 +2036,7 @@ mod tests {
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept set topology");
-            let mut line = String::new();
-            BufReader::new(&mut stream)
-                .read_line(&mut line)
-                .await
-                .expect("read set topology request");
+            let (mut stream, line) = mock_accept_command(&listener).await;
             let request: serde_json::Value =
                 serde_json::from_str(line.trim()).expect("decode set topology");
             assert_eq!(request["cmd"], "set_topology");
@@ -1960,12 +2050,7 @@ mod tests {
                 .await
                 .expect("write topology reply");
 
-            let (mut stream, _) = listener.accept().await.expect("accept status");
-            let mut line = String::new();
-            BufReader::new(&mut stream)
-                .read_line(&mut line)
-                .await
-                .expect("read status request");
+            let (mut stream, line) = mock_accept_command(&listener).await;
             assert_eq!(line, "{\"cmd\":\"status\"}\n");
             let status = Status {
                 active_network: Some("net-1".to_owned()),
@@ -1981,9 +2066,11 @@ mod tests {
                 .expect("write status reply");
         });
         let model = Arc::new(Mutex::new(Model {
-            status: Status {
-                active_network: Some("net-1".to_owned()),
-                ..Default::default()
+            server: ServerState {
+                status: Status {
+                    active_network: Some("net-1".to_owned()),
+                    ..Default::default()
+                },
             },
             topology_reset_generation: 0,
             ..Default::default()
@@ -2021,7 +2108,7 @@ mod tests {
                             .notice
                             .as_deref()
                             .is_some_and(|notice| notices.contains(&notice))
-                            && model.status.topology.is_some()
+                            && model.server.status.topology.is_some()
                     })
                     .unwrap_or(false);
                 if done {
@@ -2042,7 +2129,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn worker_topology_rejection_resets_preview_with_localized_error() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
         let local = PeerId([1; 16]);
         let initial = limina_layout::Topology::empty(local, "Studio").announcement();
         let mut graph = limina_layout::Topology::empty(local, "Studio");
@@ -2055,12 +2142,7 @@ mod tests {
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept set topology");
-            let mut line = String::new();
-            BufReader::new(&mut stream)
-                .read_line(&mut line)
-                .await
-                .expect("read set topology request");
+            let (mut stream, line) = mock_accept_command(&listener).await;
             let request: serde_json::Value =
                 serde_json::from_str(line.trim()).expect("decode set topology");
             assert_eq!(request["expected_network_id"], "net-1");
@@ -2079,12 +2161,7 @@ mod tests {
                 .await
                 .expect("write topology rejection");
 
-            let (mut stream, _) = listener.accept().await.expect("accept status");
-            let mut line = String::new();
-            BufReader::new(&mut stream)
-                .read_line(&mut line)
-                .await
-                .expect("read status request");
+            let (mut stream, line) = mock_accept_command(&listener).await;
             assert_eq!(line, "{\"cmd\":\"status\"}\n");
             let status = Status {
                 active_network: Some("net-1".to_owned()),
@@ -2100,10 +2177,12 @@ mod tests {
                 .expect("write status reply");
         });
         let model = Arc::new(Mutex::new(Model {
-            status: Status {
-                active_network: Some("net-1".to_owned()),
-                topology: Some(initial.clone()),
-                ..Default::default()
+            server: ServerState {
+                status: Status {
+                    active_network: Some("net-1".to_owned()),
+                    topology: Some(initial.clone()),
+                    ..Default::default()
+                },
             },
             topology_reset_generation: 0,
             ..Default::default()
@@ -2135,6 +2214,7 @@ mod tests {
                     .map(|model| {
                         model.topology_reset_generation == 1
                             && model
+                                .server
                                 .status
                                 .topology
                                 .as_ref()
@@ -2171,6 +2251,7 @@ mod tests {
         );
         assert_eq!(
             model
+                .server
                 .status
                 .topology
                 .as_ref()
@@ -2183,7 +2264,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn worker_request_quit_opens_confirmation_without_shutdown() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
         let dir = tempfile::tempdir().expect("temporary control directory");
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
@@ -2191,18 +2272,7 @@ mod tests {
         let server_commands = commands.clone();
         let server = tokio::spawn(async move {
             loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut line = String::new();
-                if BufReader::new(&mut stream)
-                    .read_line(&mut line)
-                    .await
-                    .unwrap_or(0)
-                    == 0
-                {
-                    continue;
-                }
+                let (mut stream, line) = mock_accept_command(&listener).await;
                 server_commands.lock().expect("commands mutex").push(line);
                 let _ = stream
                     .write_all(b"{\"ok\":true,\"message\":\"ok\"}\n")
@@ -2386,32 +2456,20 @@ mod tests {
                 tokio::net::UnixListener::bind(socket).expect("bind mock control socket");
             let (tx, requests) = tokio::sync::mpsc::unbounded_channel();
             let task = tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
                 loop {
-                    let Ok((mut stream, _)) = listener.accept().await else {
+                    let (mut stream, line) = mock_accept_command(&listener).await;
+                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                    if tx.send((line, reply_tx)).is_err() {
                         break;
-                    };
-                    let tx = tx.clone();
-                    tokio::spawn(async move {
-                        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-                        let mut reader = BufReader::new(&mut stream);
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).await.is_err() {
-                            return;
-                        }
-                        drop(reader);
-                        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                        if tx.send((line, reply_tx)).is_err() {
-                            return;
-                        }
-                        if let Ok(reply) = reply_rx.await
-                            && let Ok(text) = serde_json::to_string(&reply)
-                        {
-                            let _ = stream.write_all(text.as_bytes()).await;
-                            let _ = stream.write_all(b"\n").await;
-                            let _ = stream.flush().await;
-                        }
-                    });
+                    }
+                    if let Ok(reply) = reply_rx.await
+                        && let Ok(text) = serde_json::to_string(&reply)
+                    {
+                        let _ = stream.write_all(text.as_bytes()).await;
+                        let _ = stream.write_all(b"\n").await;
+                        let _ = stream.flush().await;
+                    }
                 }
             });
             Self { requests, task }
@@ -2451,7 +2509,7 @@ mod tests {
             ..Status::default()
         };
         let model = Arc::new(Mutex::new(Model {
-            status,
+            server: ServerState { status },
             notice: Some("stale notice".to_owned()),
             ..Default::default()
         }));
@@ -2556,7 +2614,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn pending_actions_drop_duplicates_and_keep_unrelated_actions_usable() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
 
         let dir = tempfile::tempdir().expect("temporary control directory");
         let socket = dir.path().join("control.sock");
@@ -2564,27 +2622,19 @@ mod tests {
         let (request_tx, mut request_rx) =
             tokio::sync::mpsc::unbounded_channel::<(String, tokio::sync::oneshot::Sender<Reply>)>();
         let server_task = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let request_tx = request_tx.clone();
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(&mut stream);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).await.is_err() {
-                        return;
-                    }
-                    drop(reader);
-                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                    if request_tx.send((line, reply_tx)).is_err() {
-                        return;
-                    }
-                    if let Ok(reply) = reply_rx.await
-                        && let Ok(text) = serde_json::to_string(&reply)
-                    {
-                        let _ = stream.write_all(text.as_bytes()).await;
-                        let _ = stream.write_all(b"\n").await;
-                        let _ = stream.flush().await;
-                    }
-                });
+            loop {
+                let (mut stream, line) = mock_accept_command(&listener).await;
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                if request_tx.send((line, reply_tx)).is_err() {
+                    break;
+                }
+                if let Ok(reply) = reply_rx.await
+                    && let Ok(text) = serde_json::to_string(&reply)
+                {
+                    let _ = stream.write_all(text.as_bytes()).await;
+                    let _ = stream.write_all(b"\n").await;
+                    let _ = stream.flush().await;
+                }
             }
         });
         let model = Arc::new(Mutex::new(Model::default()));
@@ -2809,17 +2859,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn set_device_name_updates_status_and_clears_draft() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
         let dir = tempfile::tempdir().expect("temporary control directory");
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept agent");
-            let mut request = String::new();
-            BufReader::new(&mut stream)
-                .read_line(&mut request)
-                .await
-                .expect("read control request");
+            let (mut stream, request) = mock_accept_command(&listener).await;
             assert_eq!(
                 request,
                 "{\"cmd\":\"set_device_name\",\"name\":\"Studio\"}\n"
@@ -2837,7 +2882,10 @@ mod tests {
                 .expect("write rename reply");
         });
         let model = Arc::new(Mutex::new(Model {
-            device_name_draft: Some("Studio".to_owned()),
+            draft: UiDraftState {
+                device_name_draft: Some("Studio".to_owned()),
+                ..Default::default()
+            },
             error: Some("old error".to_owned()),
             ..Default::default()
         }));
@@ -2845,8 +2893,8 @@ mod tests {
         server.await.expect("control server completes");
         {
             let model = model.lock().expect("model mutex");
-            assert_eq!(model.status.local_name.as_deref(), Some("Studio"));
-            assert!(model.device_name_draft.is_none());
+            assert_eq!(model.server.status.local_name.as_deref(), Some("Studio"));
+            assert!(model.draft.device_name_draft.is_none());
             assert_eq!(
                 model.notice.as_deref(),
                 Some(t(Key::NoticeDeviceNameUpdated))
@@ -2856,7 +2904,10 @@ mod tests {
         }
 
         let invalid = Arc::new(Mutex::new(Model {
-            device_name_draft: Some("node".to_owned()),
+            draft: UiDraftState {
+                device_name_draft: Some("node".to_owned()),
+                ..Default::default()
+            },
             ..Default::default()
         }));
         set_device_name(
@@ -2870,24 +2921,19 @@ mod tests {
             invalid.error.as_deref(),
             Some(t(Key::ErrorDeviceNameInvalid))
         );
-        assert_eq!(invalid.device_name_draft.as_deref(), Some("node"));
+        assert_eq!(invalid.draft.device_name_draft.as_deref(), Some("node"));
         assert!(!invalid.busy);
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn rename_network_updates_status_and_clears_draft() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
         let dir = tempfile::tempdir().expect("temporary control directory");
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept agent");
-            let mut request = String::new();
-            BufReader::new(&mut stream)
-                .read_line(&mut request)
-                .await
-                .expect("read control request");
+            let (mut stream, request) = mock_accept_command(&listener).await;
             assert_eq!(
                 request,
                 "{\"cmd\":\"network_rename\",\"id\":\"net-1\",\"name\":\"Office\"}\n"
@@ -2914,21 +2960,26 @@ mod tests {
                 .expect("write rename reply");
         });
         let model = Arc::new(Mutex::new(Model {
-            status: Status {
-                active_network: Some("net-1".to_owned()),
-                networks: vec![limina_ipc::NetworkView {
-                    id: "net-1".to_owned(),
-                    name: "Home".to_owned(),
-                    active: true,
-                    closed: false,
-                    membership_epoch: 1,
-                    members: Vec::new(),
-                    topology: None,
-                }],
+            server: ServerState {
+                status: Status {
+                    active_network: Some("net-1".to_owned()),
+                    networks: vec![limina_ipc::NetworkView {
+                        id: "net-1".to_owned(),
+                        name: "Home".to_owned(),
+                        active: true,
+                        closed: false,
+                        membership_epoch: 1,
+                        members: Vec::new(),
+                        topology: None,
+                    }],
+                    ..Default::default()
+                },
+            },
+            draft: UiDraftState {
+                network_name_draft: Some(" Office ".to_owned()),
+                network_name_target: Some("net-1".to_owned()),
                 ..Default::default()
             },
-            network_name_draft: Some(" Office ".to_owned()),
-            network_name_target: Some("net-1".to_owned()),
             error: Some("old error".to_owned()),
             ..Default::default()
         }));
@@ -2937,14 +2988,15 @@ mod tests {
         let model = model.lock().expect("model mutex");
         assert_eq!(
             model
+                .server
                 .status
                 .networks
                 .first()
                 .map(|network| network.name.as_str()),
             Some("Office")
         );
-        assert!(model.network_name_draft.is_none());
-        assert!(model.network_name_target.is_none());
+        assert!(model.draft.network_name_draft.is_none());
+        assert!(model.draft.network_name_target.is_none());
         let expected_notice = i18n::format(Key::NoticeNetworkRenamed, &[("network", "Office")]);
         assert_eq!(model.notice.as_deref(), Some(expected_notice.as_str()));
         assert!(model.error.is_none());
@@ -2955,12 +3007,17 @@ mod tests {
     #[tokio::test]
     async fn rename_network_preserves_draft_on_local_and_daemon_errors() {
         let model = Arc::new(Mutex::new(Model {
-            status: Status {
-                active_network: Some("net-1".to_owned()),
+            server: ServerState {
+                status: Status {
+                    active_network: Some("net-1".to_owned()),
+                    ..Default::default()
+                },
+            },
+            draft: UiDraftState {
+                network_name_draft: Some("   ".to_owned()),
+                network_name_target: Some("net-1".to_owned()),
                 ..Default::default()
             },
-            network_name_draft: Some("   ".to_owned()),
-            network_name_target: Some("net-1".to_owned()),
             ..Default::default()
         }));
         rename_network(
@@ -2975,22 +3032,17 @@ mod tests {
                 model.error.as_deref(),
                 Some(t(Key::ErrorNetworkNameInvalid))
             );
-            assert_eq!(model.network_name_draft.as_deref(), Some("   "));
-            assert_eq!(model.network_name_target.as_deref(), Some("net-1"));
+            assert_eq!(model.draft.network_name_draft.as_deref(), Some("   "));
+            assert_eq!(model.draft.network_name_target.as_deref(), Some("net-1"));
             assert!(!model.busy);
         }
 
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
         let dir = tempfile::tempdir().expect("temporary control directory");
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept agent");
-            let mut request = String::new();
-            BufReader::new(&mut stream)
-                .read_line(&mut request)
-                .await
-                .expect("read control request");
+            let (mut stream, request) = mock_accept_command(&listener).await;
             assert_eq!(
                 request,
                 "{\"cmd\":\"network_rename\",\"id\":\"net-1\",\"name\":\"Bad\"}\n"
@@ -3007,12 +3059,17 @@ mod tests {
                 .expect("write rename reply");
         });
         let daemon_error = Arc::new(Mutex::new(Model {
-            status: Status {
-                active_network: Some("net-1".to_owned()),
+            server: ServerState {
+                status: Status {
+                    active_network: Some("net-1".to_owned()),
+                    ..Default::default()
+                },
+            },
+            draft: UiDraftState {
+                network_name_draft: Some(" Bad ".to_owned()),
+                network_name_target: Some("net-1".to_owned()),
                 ..Default::default()
             },
-            network_name_draft: Some(" Bad ".to_owned()),
-            network_name_target: Some("net-1".to_owned()),
             ..Default::default()
         }));
         rename_network(&socket, &daemon_error, " Bad ".to_owned()).await;
@@ -3022,25 +3079,26 @@ mod tests {
             daemon_error.error.as_deref(),
             Some(t(Key::ErrorNetworkNameInvalid))
         );
-        assert_eq!(daemon_error.network_name_draft.as_deref(), Some(" Bad "));
-        assert_eq!(daemon_error.network_name_target.as_deref(), Some("net-1"));
+        assert_eq!(
+            daemon_error.draft.network_name_draft.as_deref(),
+            Some(" Bad ")
+        );
+        assert_eq!(
+            daemon_error.draft.network_name_target.as_deref(),
+            Some("net-1")
+        );
         assert!(!daemon_error.busy);
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn refresh_preserves_network_name_draft() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
         let dir = tempfile::tempdir().expect("temporary control directory");
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept agent");
-            let mut request = String::new();
-            BufReader::new(&mut stream)
-                .read_line(&mut request)
-                .await
-                .expect("read control request");
+            let (mut stream, request) = mock_accept_command(&listener).await;
             assert_eq!(request, "{\"cmd\":\"status\"}\n");
             let status = Status {
                 active_network: Some("net-1".to_owned()),
@@ -3064,30 +3122,36 @@ mod tests {
                 .expect("write status reply");
         });
         let model = Arc::new(Mutex::new(Model {
-            status: Status {
-                active_network: Some("net-1".to_owned()),
-                networks: vec![limina_ipc::NetworkView {
-                    id: "net-1".to_owned(),
-                    name: "Home".to_owned(),
-                    active: true,
-                    closed: false,
-                    membership_epoch: 1,
-                    members: Vec::new(),
-                    topology: None,
-                }],
+            server: ServerState {
+                status: Status {
+                    active_network: Some("net-1".to_owned()),
+                    networks: vec![limina_ipc::NetworkView {
+                        id: "net-1".to_owned(),
+                        name: "Home".to_owned(),
+                        active: true,
+                        closed: false,
+                        membership_epoch: 1,
+                        members: Vec::new(),
+                        topology: None,
+                    }],
+                    ..Default::default()
+                },
+            },
+            draft: UiDraftState {
+                network_name_draft: Some("Unsaved".to_owned()),
+                network_name_target: Some("net-1".to_owned()),
                 ..Default::default()
             },
-            network_name_draft: Some("Unsaved".to_owned()),
-            network_name_target: Some("net-1".to_owned()),
             ..Default::default()
         }));
         refresh(&socket, &model).await;
         server.await.expect("status server completes");
         let model = model.lock().expect("model mutex");
-        assert_eq!(model.network_name_draft.as_deref(), Some("Unsaved"));
-        assert_eq!(model.network_name_target.as_deref(), Some("net-1"));
+        assert_eq!(model.draft.network_name_draft.as_deref(), Some("Unsaved"));
+        assert_eq!(model.draft.network_name_target.as_deref(), Some("net-1"));
         assert_eq!(
             model
+                .server
                 .status
                 .networks
                 .first()
@@ -3099,17 +3163,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn refresh_clears_stale_network_draft_when_active_changes() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
         let dir = tempfile::tempdir().expect("temporary control directory");
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept agent");
-            let mut request = String::new();
-            BufReader::new(&mut stream)
-                .read_line(&mut request)
-                .await
-                .expect("read control request");
+            let (mut stream, request) = mock_accept_command(&listener).await;
             assert_eq!(request, "{\"cmd\":\"status\"}\n");
             let status = Status {
                 active_network: Some("net-2".to_owned()),
@@ -3133,50 +3192,60 @@ mod tests {
                 .expect("write status reply");
         });
         let model = Arc::new(Mutex::new(Model {
-            status: Status {
-                active_network: Some("net-1".to_owned()),
-                networks: vec![limina_ipc::NetworkView {
-                    id: "net-1".to_owned(),
-                    name: "Home".to_owned(),
-                    active: true,
-                    closed: false,
-                    membership_epoch: 1,
-                    members: Vec::new(),
-                    topology: None,
-                }],
+            server: ServerState {
+                status: Status {
+                    active_network: Some("net-1".to_owned()),
+                    networks: vec![limina_ipc::NetworkView {
+                        id: "net-1".to_owned(),
+                        name: "Home".to_owned(),
+                        active: true,
+                        closed: false,
+                        membership_epoch: 1,
+                        members: Vec::new(),
+                        topology: None,
+                    }],
+                    ..Default::default()
+                },
+            },
+            draft: UiDraftState {
+                network_name_draft: Some("Old Home".to_owned()),
+                network_name_target: Some("net-1".to_owned()),
                 ..Default::default()
             },
-            network_name_draft: Some("Old Home".to_owned()),
-            network_name_target: Some("net-1".to_owned()),
             ..Default::default()
         }));
         refresh(&socket, &model).await;
         server.await.expect("status server completes");
         let model = model.lock().expect("model mutex");
-        assert!(model.network_name_draft.is_none());
-        assert!(model.network_name_target.is_none());
-        assert_eq!(model.status.active_network.as_deref(), Some("net-2"));
+        assert!(model.draft.network_name_draft.is_none());
+        assert!(model.draft.network_name_target.is_none());
+        assert_eq!(model.server.status.active_network.as_deref(), Some("net-2"));
     }
 
     #[tokio::test]
     async fn rename_network_rejects_stale_target_without_mutating_new_active() {
         set_lang(Lang::En);
         let model = Arc::new(Mutex::new(Model {
-            status: Status {
-                active_network: Some("net-2".to_owned()),
-                networks: vec![limina_ipc::NetworkView {
-                    id: "net-2".to_owned(),
-                    name: "Office".to_owned(),
-                    active: true,
-                    closed: false,
-                    membership_epoch: 1,
-                    members: Vec::new(),
-                    topology: None,
-                }],
+            server: ServerState {
+                status: Status {
+                    active_network: Some("net-2".to_owned()),
+                    networks: vec![limina_ipc::NetworkView {
+                        id: "net-2".to_owned(),
+                        name: "Office".to_owned(),
+                        active: true,
+                        closed: false,
+                        membership_epoch: 1,
+                        members: Vec::new(),
+                        topology: None,
+                    }],
+                    ..Default::default()
+                },
+            },
+            draft: UiDraftState {
+                network_name_draft: Some("Home 2".to_owned()),
+                network_name_target: Some("net-1".to_owned()),
                 ..Default::default()
             },
-            network_name_draft: Some("Home 2".to_owned()),
-            network_name_target: Some("net-1".to_owned()),
             ..Default::default()
         }));
         rename_network(
@@ -3187,11 +3256,12 @@ mod tests {
         .await;
         let model = model.lock().expect("model mutex");
         assert_eq!(model.error.as_deref(), Some(t(Key::ErrorNetworkChanged)));
-        assert!(model.network_name_draft.is_none());
-        assert!(model.network_name_target.is_none());
-        assert_eq!(model.status.active_network.as_deref(), Some("net-2"));
+        assert!(model.draft.network_name_draft.is_none());
+        assert!(model.draft.network_name_target.is_none());
+        assert_eq!(model.server.status.active_network.as_deref(), Some("net-2"));
         assert_eq!(
             model
+                .server
                 .status
                 .networks
                 .first()
@@ -3362,15 +3432,15 @@ mod tests {
         assert_eq!(status_home_state(&offline), StatusHomeState::Offline);
 
         let mut welcome = Model::default();
-        welcome.status.role = "local".to_owned();
+        welcome.server.status.role = "local".to_owned();
         assert_eq!(status_home_state(&welcome), StatusHomeState::Welcome);
 
         let mut single = welcome.clone();
-        single.status.active_network = Some("net-1".to_owned());
+        single.server.status.active_network = Some("net-1".to_owned());
         assert_eq!(status_home_state(&single), StatusHomeState::SingleDevice);
 
         let mut multi = single;
-        multi.status.peers = vec![limina_ipc::PeerView {
+        multi.server.status.peers = vec![limina_ipc::PeerView {
             peer_id: "02".repeat(16),
             name: "Laptop".to_owned(),
             address: None,
@@ -3719,7 +3789,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn refresh_preserves_unsent_conflict_and_watchdog_edits_in_settings() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
         let dir = tempfile::tempdir().expect("temporary control directory");
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
@@ -3738,12 +3808,7 @@ mod tests {
             .expect("serialize status reply")
             + "\n";
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept agent");
-            let mut request = String::new();
-            BufReader::new(&mut stream)
-                .read_line(&mut request)
-                .await
-                .expect("read control request");
+            let (mut stream, request) = mock_accept_command(&listener).await;
             assert_eq!(request, "{\"cmd\":\"status\"}\n");
             stream
                 .write_all(line.as_bytes())
@@ -3754,33 +3819,41 @@ mod tests {
             view: View::Settings,
             ..Default::default()
         };
-        model.status.role = "local".to_owned();
-        model.receiver.conflict_mode = "exclusive".to_owned();
-        model.receiver.conflict_cooldown_ms = 7777;
-        model.receiver.watchdog_threshold = 9;
+        model.server.status.role = "local".to_owned();
+        model.server.status.conflict_mode = "blend".to_owned();
+        model.draft.receiver.conflict_mode = "exclusive".to_owned();
+        model.draft.receiver.conflict_cooldown_ms = 7777;
+        model.draft.receiver.watchdog_threshold = 9;
         let model = Arc::new(Mutex::new(model));
         refresh(&socket, &model).await;
         server.await.expect("control server completes");
         let model = model.lock().expect("model mutex");
-        assert_eq!(model.status.conflict_mode, "blend");
-        assert_eq!(model.receiver.conflict_mode, "exclusive");
-        assert_eq!(model.receiver.conflict_cooldown_ms, 7777);
-        assert_eq!(model.receiver.watchdog_threshold, 9);
-        assert_eq!(model.receiver.watchdog_timeout_ms, 2000);
+        assert_eq!(model.server.status.conflict_mode, "blend");
+        assert_eq!(model.draft.receiver.conflict_mode, "exclusive");
+        assert_eq!(model.draft.receiver.conflict_cooldown_ms, 7777);
+        assert_eq!(model.draft.receiver.watchdog_threshold, 9);
+        assert_eq!(
+            model.draft.receiver.watchdog_timeout_ms, 3000,
+            "unedited settings must follow a fresh authoritative snapshot"
+        );
     }
 
     #[test]
     fn tray_actions_route_safely_and_gate_offline() {
         let online = Model {
-            status: Status {
-                role: "local".to_owned(),
-                ..Default::default()
+            server: ServerState {
+                status: Status {
+                    role: "local".to_owned(),
+                    ..Default::default()
+                },
             },
             ..Default::default()
         };
         let offline = Model::default();
         let disconnected = Model {
-            status: online.status.clone(),
+            server: ServerState {
+                status: online.server.status.clone(),
+            },
             link_error: Some("offline".to_owned()),
             ..Default::default()
         };
@@ -3865,12 +3938,12 @@ mod tests {
         assert_eq!(tray_status_label(&paused), "Studio · Capture paused");
         assert_eq!(tray_status_label(&Status::default()), "Limina offline");
         let model = Model {
-            status: active,
+            server: ServerState { status: active },
             ..Default::default()
         };
         assert_eq!(tray_status_text(&model), "Studio · Sharing input");
         let disconnected = Model {
-            status: paused,
+            server: ServerState { status: paused },
             link_error: Some("offline".to_owned()),
             ..Default::default()
         };

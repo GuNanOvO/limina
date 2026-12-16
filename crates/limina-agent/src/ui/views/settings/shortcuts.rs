@@ -527,14 +527,17 @@ fn capture_widget(
 
 pub(super) fn capture_panel(ui: &mut egui::Ui, model: &mut Model) {
     if let Some(mut capture) = model.shortcut_capture.take() {
-        if capture.row >= model.receiver.blocked_shortcuts.len()
-            || capture.slot >= model.receiver.blocked_shortcuts[capture.row].slots.len()
+        if capture.row >= model.draft.receiver.blocked_shortcuts.len()
+            || capture.slot
+                >= model.draft.receiver.blocked_shortcuts[capture.row]
+                    .slots
+                    .len()
         {
             return;
         }
         let (chosen, finish) = capture_widget(ui, &mut capture, "blocked-shortcut");
         if let Some(keys) = chosen {
-            if let Some(row) = model.receiver.blocked_shortcuts.get_mut(capture.row) {
+            if let Some(row) = model.draft.receiver.blocked_shortcuts.get_mut(capture.row) {
                 row.apply_capture(capture.slot, &keys);
             }
         }
@@ -545,13 +548,18 @@ pub(super) fn capture_panel(ui: &mut egui::Ui, model: &mut Model) {
 }
 
 fn apply_emergency_capture(model: &mut Model, slot: usize, keys: &[String]) {
-    if slot < model.receiver.emergency_shortcut.slots.len() {
-        model.receiver.emergency_shortcut.apply_capture(slot, keys);
+    if slot < model.draft.receiver.emergency_shortcut.slots.len() {
+        model
+            .draft
+            .receiver
+            .emergency_shortcut
+            .apply_capture(slot, keys);
     } else {
-        model.receiver.emergency_shortcut = crate::model::ShortcutRow::from_chord(&keys.join("+"));
+        model.draft.receiver.emergency_shortcut =
+            crate::model::ShortcutRow::from_chord(&keys.join("+"));
     }
-    model.receiver.emergency_single_key =
-        crate::model::shortcut_is_single_key(&model.receiver.emergency_shortcut.chord());
+    model.draft.receiver.emergency_single_key =
+        crate::model::shortcut_is_single_key(&model.draft.receiver.emergency_shortcut.chord());
 }
 
 pub(super) fn emergency_capture_panel(ui: &mut egui::Ui, model: &mut Model) -> bool {
@@ -692,7 +700,7 @@ mod tests {
         let ctx = egui::Context::default();
         AgentApp::install_style(&ctx);
         let mut model = Model::default();
-        model.receiver.blocked_shortcuts = vec![crate::model::ShortcutRow::default()];
+        model.draft.receiver.blocked_shortcuts = vec![crate::model::ShortcutRow::default()];
         model.shortcut_capture = Some(ShortcutCapture {
             row: 0,
             slot: 0,
@@ -725,16 +733,26 @@ mod tests {
         assert!(model.shortcut_capture.is_some());
         render(&mut model, egui::Modifiers::NONE);
         assert!(model.shortcut_capture.is_none());
-        assert_eq!(model.receiver.blocked_shortcuts[0].slots[0], "leftctrl");
-        assert_eq!(model.receiver.blocked_shortcuts[0].chord(), "leftctrl");
+        assert_eq!(
+            model.draft.receiver.blocked_shortcuts[0].slots[0],
+            "leftctrl"
+        );
+        assert_eq!(
+            model.draft.receiver.blocked_shortcuts[0].chord(),
+            "leftctrl"
+        );
     }
 
     #[test]
     fn emergency_capture_edits_only_the_selected_slot() {
         let mut model = Model::default();
-        model.receiver.emergency_shortcut = crate::model::ShortcutRow::from_chord("Ctrl+Alt+F12");
+        model.draft.receiver.emergency_shortcut =
+            crate::model::ShortcutRow::from_chord("Ctrl+Alt+F12");
         apply_emergency_capture(&mut model, 1, &["Shift".to_owned()]);
-        assert_eq!(model.receiver.emergency_shortcut.chord(), "Ctrl+Shift+F12");
+        assert_eq!(
+            model.draft.receiver.emergency_shortcut.chord(),
+            "Ctrl+Shift+F12"
+        );
     }
 
     #[test]

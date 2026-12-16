@@ -327,7 +327,6 @@ pub(crate) mod autostart {
 
 pub(crate) mod shutdown {
     use std::io;
-    use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -353,13 +352,16 @@ pub(crate) mod shutdown {
     }
 
     fn send(socket: &Path, command: &[u8], timeout: Duration) -> io::Result<()> {
-        use std::io::{Read, Write};
-        let mut stream = UnixStream::connect(socket)?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
-        stream.write_all(command)?;
-        let mut reply = [0u8; 1024];
-        let _ = stream.read(&mut reply);
+        let mut client = limina_ipc::BlockingControlClient::connect_with_timeout(socket, timeout)?;
+        let hello = client.handshake(env!("CARGO_PKG_VERSION"))?;
+        if !hello.ok {
+            return Err(io::Error::other(hello.message));
+        }
+        let command = std::str::from_utf8(command)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        client.write_line(command.trim_end_matches('\n'))?;
+        let mut reply = String::new();
+        let _ = client.read_line(&mut reply)?;
         Ok(())
     }
 
@@ -376,8 +378,17 @@ pub(crate) mod shutdown {
             let listener = UnixListener::bind(&socket).expect("bind control socket");
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().expect("accept control client");
+                let mut reader = BufReader::new(stream.try_clone().expect("clone control stream"));
                 let mut request = String::new();
-                BufReader::new(stream.try_clone().expect("clone control stream"))
+                reader.read_line(&mut request).expect("read hello request");
+                let hello: serde_json::Value =
+                    serde_json::from_str(request.trim()).expect("decode hello");
+                assert_eq!(hello["cmd"], "hello");
+                stream
+                    .write_all(b"{\"ok\":true,\"message\":\"hello\"}\n")
+                    .expect("write hello reply");
+                request.clear();
+                reader
                     .read_line(&mut request)
                     .expect("read control request");
                 stream

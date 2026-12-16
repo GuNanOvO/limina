@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 
 fn network_display_name(model: &Model, id: &str) -> String {
     model
+        .server
         .status
         .networks
         .iter()
@@ -104,7 +105,7 @@ async fn run_pending_control(
         model.pending_action = None;
         match result {
             Some(Ok(reply)) if reply.ok => {
-                let status = reply.status.as_ref().unwrap_or(&model.status);
+                let status = reply.status.as_ref().unwrap_or(&model.server.status);
                 let notice = pending_action_success_notice(&pending, status);
                 model.error = None;
                 model.notice = Some(notice);
@@ -130,47 +131,35 @@ pub async fn worker(
     repaint: Arc<Mutex<Option<eframe::egui::Context>>>,
     mut tray: Option<crate::tray::TrayHandle>,
 ) {
-    let mut tick = tokio::time::interval(Duration::from_millis(900));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pairing_token = 0u64;
     let mut discovery_token = 0u64;
     let mut pairing_start_cancel: Option<tokio::sync::oneshot::Sender<()>> = None;
     let mut queued_actions: VecDeque<Action> = VecDeque::new();
+    let status_actions = actions_tx.clone();
+    let status_socket = socket.clone();
+    let status_task = tokio::spawn(async move {
+        let mut last_error: Option<String> = None;
+        loop {
+            match status_subscription_once(&status_socket, &status_actions).await {
+                Ok(()) => last_error = None,
+                Err(err) => {
+                    if last_error.as_deref() != Some(err.as_str()) {
+                        let _ = status_actions.send(Action::StatusSubscriptionError(err.clone()));
+                        last_error = Some(err);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
     loop {
         let action = if let Some(action) = queued_actions.pop_front() {
             action
         } else {
-            tokio::select! {
-                action = actions.recv() => {
-                    let Some(action) = action else { break; };
-                    action
-                }
-                _ = tick.tick() => {
-                    refresh(&socket, &model).await;
-                    let retry_resume = model
-                        .lock()
-                        .map(|model| {
-                            model.auto_resume_pending
-                                && !model.status.enabled
-                                && model.link_error.is_none()
-                                && !model.status.role.is_empty()
-                        })
-                        .unwrap_or(false);
-                    if retry_resume {
-                        attempt_resume(&socket, &model).await;
-                        refresh(&socket, &model).await;
-                    }
-                    if let Some(tray) = tray.as_ref() {
-                        tray.update().await;
-                    }
-                    if let Ok(ctx) = repaint.lock() {
-                        if let Some(ctx) = ctx.as_ref() {
-                            ctx.request_repaint_after(Duration::from_millis(900));
-                        }
-                    }
-                    continue;
-                }
-            }
+            let Some(action) = actions.recv().await else {
+                break;
+            };
+            action
         };
         if action_clears_notice(&action) {
             if let Ok(mut model) = model.lock() {
@@ -556,8 +545,8 @@ pub async fn worker(
                 wake(&repaint, true);
                 refresh(&socket, &model).await;
                 if let Ok(mut model) = model.lock() {
-                    if !model.status.role.is_empty() {
-                        model.receiver = ReceiverSettings::from_status(&model.status);
+                    if !model.server.status.role.is_empty() {
+                        model.draft.receiver = ReceiverSettings::from_status(&model.server.status);
                     }
                 }
             }
@@ -728,7 +717,7 @@ pub async fn worker(
                     model.discovery_busy = false;
                     match result {
                         Ok(peers) => {
-                            let local = model.status.local_peer_id.clone();
+                            let local = model.server.status.local_peer_id.clone();
                             model.discovered = peers
                                 .into_iter()
                                 .filter(|peer| {
@@ -828,6 +817,28 @@ pub async fn worker(
                     }
                 }
             }
+            Action::StatusUpdate { status, backend } => {
+                let retry_resume = model
+                    .lock()
+                    .map(|mut model| {
+                        apply_server_status(&mut model, *status, backend);
+                        model.auto_resume_pending
+                            && !model.server.status.enabled
+                            && model.link_error.is_none()
+                            && !model.server.status.role.is_empty()
+                    })
+                    .unwrap_or(false);
+                if retry_resume {
+                    attempt_resume(&socket, &model).await;
+                }
+            }
+            Action::StatusSubscriptionError(err) => {
+                if let Ok(mut model) = model.lock() {
+                    model.link_error = Some(err);
+                    model.busy = false;
+                    model.server.status.connected = false;
+                }
+            }
             Action::Quit => quit_requested = true,
         }
         if quit_requested {
@@ -854,11 +865,13 @@ pub async fn worker(
         // already sent their focus request above.
         wake(&repaint, false);
     }
+    status_task.abort();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::mock_accept_command;
     use limina_ipc::PairingInfo;
 
     #[tokio::test]
@@ -939,7 +952,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn leaving_pairing_view_cancels_active_pairing() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
 
         let dir = tempfile::tempdir().expect("temporary control directory");
         let socket = dir.path().join("control.sock");
@@ -948,18 +961,7 @@ mod tests {
         let server_commands = commands.clone();
         let server = tokio::spawn(async move {
             loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut line = String::new();
-                if BufReader::new(&mut stream)
-                    .read_line(&mut line)
-                    .await
-                    .unwrap_or(0)
-                    == 0
-                {
-                    continue;
-                }
+                let (mut stream, line) = mock_accept_command(&listener).await;
                 server_commands.lock().expect("commands mutex").push(line);
                 let _ = stream
                     .write_all(b"{\"ok\":true,\"message\":\"ok\"}\n")
@@ -1022,18 +1024,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn quit_interrupts_inflight_pending_control_wait() {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-
         let dir = tempfile::tempdir().expect("temporary control directory");
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
         let (request_tx, request_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept pending control");
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            let _ = reader.read_line(&mut line).await;
+            let (_stream, line) = mock_accept_command(&listener).await;
             let _ = request_tx.send(line);
             let _ = release_rx.await;
         });

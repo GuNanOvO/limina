@@ -142,7 +142,7 @@ pub(super) async fn run_inner(
     } else {
         None
     };
-    let status = Arc::new(Mutex::new(Status {
+    let status = Arc::new(StatusFeed::new(Status {
         role: "node".to_owned(),
         local_peer_id: hex(&local.0),
         mode: "Focus: self".to_owned(),
@@ -219,6 +219,7 @@ pub(super) async fn run_inner(
         pairing_peer_name: None,
         pairing_peer_fingerprint: None,
     }));
+    tokio::spawn(status.clone().run());
     let (events_tx, events_rx) = mpsc::channel::<Event>(CONTROL_CHANNEL);
     #[cfg(windows)]
     if let Some(mut power_events) = power_events {

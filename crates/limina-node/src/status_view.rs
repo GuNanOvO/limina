@@ -1,10 +1,11 @@
 //! Status projections shared by the runtime, control, and pairing services.
 
+use crate::status_feed::StatusFeed;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use limina_config::{NetworkStore, PeerRecord, PeerStore};
-use limina_ipc::{NetworkView, PeerOutputs, PeerView, Status};
+use limina_ipc::{NetworkView, PeerOutputs, PeerView};
 use limina_node::hex;
 use limina_node::network::NetworkState;
 use limina_proto::{OutputAnnounce, PeerId};
@@ -64,7 +65,7 @@ pub(crate) fn network_views(
 }
 
 pub(crate) fn refresh_network_status(
-    status: &Arc<Mutex<Status>>,
+    status: &Arc<StatusFeed>,
     networks: &Arc<Mutex<NetworkState>>,
     store: &Arc<Mutex<PeerStore>>,
     connected: &HashSet<PeerId>,
@@ -109,10 +110,11 @@ pub(crate) fn refresh_network_status(
         status.peers = active_peers;
         status.connected = !active_connected.is_empty();
     }
+    status.mark_dirty();
 }
 
 pub(crate) fn publish_peer_outputs(
-    status: &Arc<Mutex<Status>>,
+    status: &Arc<StatusFeed>,
     peer_outputs: &HashMap<PeerId, (u64, Vec<OutputAnnounce>)>,
 ) {
     let mut views: Vec<PeerOutputs> = peer_outputs
@@ -127,6 +129,7 @@ pub(crate) fn publish_peer_outputs(
     if let Ok(mut status) = status.lock() {
         status.peer_outputs = views;
     }
+    status.mark_dirty();
 }
 
 #[cfg(test)]
@@ -170,7 +173,7 @@ mod tests {
                 )
                 .expect("store peer");
         }
-        let status = Arc::new(Mutex::new(Status::default()));
+        let status = Arc::new(StatusFeed::new(Status::default()));
         let networks = Arc::new(Mutex::new(networks));
         let connected = HashSet::from([peer]);
         refresh_network_status(&status, &networks, &store, &connected);

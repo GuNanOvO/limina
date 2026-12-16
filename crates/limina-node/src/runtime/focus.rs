@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) struct FocusWatchdogCoordinator {
     pub(super) local: PeerId,
-    pub(super) shared_status: Arc<Mutex<Status>>,
+    pub(super) shared_status: Arc<StatusFeed>,
     pub(super) focus: PeerId,
     pub(super) generation: u64,
     pub(super) focus_generation_path: PathBuf,
@@ -17,7 +17,7 @@ pub(super) struct FocusWatchdogCoordinator {
 impl FocusWatchdogCoordinator {
     pub(super) fn new(
         local: PeerId,
-        shared_status: Arc<Mutex<Status>>,
+        shared_status: Arc<StatusFeed>,
         generation: u64,
         focus_generation_path: PathBuf,
         focus_watchdog: FocusWatchdog,

@@ -30,11 +30,11 @@ impl AgentApp {
             let _ = settings.save();
         }
         ui.add_space(14.0);
-        let online = model.link_error.is_none() && !model.status.role.is_empty();
+        let online = model.link_error.is_none() && !model.server.status.role.is_empty();
         receiver::conflict_and_watchdog_section(ui, model, actions, online);
         ui.add_space(14.0);
         receiver::section(ui, model, actions, online);
-        if model.status.capture != "on" {
+        if model.server.status.capture != "on" {
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(secondary(t(Key::SettingsSuspendedNote)));

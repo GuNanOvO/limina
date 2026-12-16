@@ -59,7 +59,7 @@ impl AgentApp {
         );
         let mode = if !crate::model::service_online(model) {
             t(Key::TitleServiceOffline)
-        } else if model.status.capture != "on" {
+        } else if model.server.status.capture != "on" {
             t(Key::TitleCapturePaused)
         } else {
             t(Key::TitleSessionActive)
@@ -444,7 +444,7 @@ impl AgentApp {
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let ready = model.link_error.is_none() && !model.status.role.is_empty();
+                let ready = model.link_error.is_none() && !model.server.status.role.is_empty();
                 let response = ui.label(
                     egui::RichText::new(t(if ready {
                         Key::NavDaemonOnline

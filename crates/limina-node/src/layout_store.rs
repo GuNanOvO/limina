@@ -1,11 +1,11 @@
 //! Durable layout projection shared by the runtime and control service.
 
+use crate::status_feed::StatusFeed;
 use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use limina_ipc::Status;
 use limina_layout::Layout;
 use limina_node::network::NetworkState;
 use limina_proto::{LayoutAnnounce, OutputAnnounce, PeerId};
@@ -14,7 +14,7 @@ pub(crate) fn sync_layout_from_topology(
     networks: &Arc<Mutex<NetworkState>>,
     layout: &Arc<Mutex<Layout>>,
     layout_path: &Path,
-    status: &Arc<Mutex<Status>>,
+    status: &Arc<StatusFeed>,
     local: PeerId,
 ) {
     let mut graph = layout.lock().expect("layout mutex");

@@ -1,3 +1,4 @@
+use crate::status_feed::StatusFeed;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 #[cfg(unix)]
@@ -670,7 +671,7 @@ impl InboundShortcutFilter {
 struct Runtime {
     network: network_state::NetworkRuntimeState,
     local: PeerId,
-    shared_status: Arc<Mutex<Status>>,
+    shared_status: Arc<StatusFeed>,
     mesh: MeshHandle,
     helper: Option<HelperHandle>,
     events_rx: mpsc::Receiver<Event>,
@@ -883,6 +884,7 @@ impl Runtime {
             }
             focus::flush_focus_recovery(self).await;
             self.maybe_refresh_runtime_status(&mut last_status_refresh, hot_status_path);
+            self.shared_status.mark_dirty();
         }
         Ok(())
     }
@@ -1606,7 +1608,7 @@ mod runtime_event_tests {
         ));
         let layout_path = dir.path().join("layout.json");
         let layout = Arc::new(Mutex::new(load_layout(&layout_path)));
-        let status = Arc::new(Mutex::new(Status::default()));
+        let status = Arc::new(StatusFeed::new(Status::default()));
         let (events_tx, events_rx) = mpsc::channel(CONTROL_CHANNEL);
         let (mesh_tx, mesh_rx) = mpsc::channel(64);
         let mesh = start_mesh(

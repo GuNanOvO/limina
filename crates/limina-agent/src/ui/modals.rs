@@ -223,7 +223,7 @@ pub(crate) fn diagnostics_dialog(
     if !model.diagnostics_open {
         return;
     }
-    let status = &model.status;
+    let status = &model.server.status;
     let fields = diagnostics_fields(status, model.link_error.as_deref(), log_path);
     let summary = diagnostics_summary(&fields);
     let tail = read_log_tail(log_path, 64 * 1024, 160)
@@ -344,6 +344,7 @@ pub(crate) fn network_switcher(
     actions: &UnboundedSender<Action>,
 ) {
     let inactive: Vec<_> = model
+        .server
         .status
         .networks
         .iter()

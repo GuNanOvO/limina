@@ -219,14 +219,15 @@ fn network_name_control(
     actions: &UnboundedSender<Action>,
 ) {
     if model
+        .draft
         .network_name_target
         .as_deref()
         .is_some_and(|target| target != network.id)
     {
-        model.network_name_draft = None;
-        model.network_name_target = None;
+        model.draft.network_name_draft = None;
+        model.draft.network_name_target = None;
     }
-    if let Some(mut draft) = model.network_name_draft.clone() {
+    if let Some(mut draft) = model.draft.network_name_draft.clone() {
         ui.horizontal_wrapped(|ui| {
             ui.label(label(t(Key::LayoutActiveNetwork)));
         });
@@ -255,31 +256,32 @@ fn network_name_control(
             }
         });
         if changed {
-            model.network_name_draft = Some(draft.clone());
+            model.draft.network_name_draft = Some(draft.clone());
         }
         if submit {
             match normalized_network_name(&draft) {
                 Ok(name) => {
-                    model.network_name_draft = Some(draft);
+                    model.draft.network_name_draft = Some(draft);
                     model.busy = true;
                     let _ = actions.send(Action::NetworkRename(name));
                 }
                 Err(error) => {
-                    model.network_name_draft = Some(draft);
+                    model.draft.network_name_draft = Some(draft);
                     model.error = Some(error);
                 }
             }
         } else if cancel {
-            model.network_name_draft = None;
-            model.network_name_target = None;
+            model.draft.network_name_draft = None;
+            model.draft.network_name_target = None;
             model.error = None;
         }
     } else {
         ui.horizontal_wrapped(|ui| {
             ui.label(label(t(Key::LayoutActiveNetwork)));
             if !model.busy && AgentApp::secondary_button(ui, t(Key::CommonRename), 86.0).clicked() {
-                model.network_name_draft = Some(editable_active_network_name(&model.status));
-                model.network_name_target = Some(network.id.clone());
+                model.draft.network_name_draft =
+                    Some(editable_active_network_name(&model.server.status));
+                model.draft.network_name_target = Some(network.id.clone());
                 model.error = None;
             }
         });
@@ -344,7 +346,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     ui.add_space(6.0);
     layout_legend(ui);
     ui.add_space(12.0);
-    let Some(active) = model.status.active_network.clone() else {
+    let Some(active) = model.server.status.active_network.clone() else {
         egui::Frame::new()
             .fill(CANVAS)
             .stroke(egui::Stroke::new(1.5_f32, INK))
@@ -366,6 +368,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
         return;
     };
     let Some(network) = model
+        .server
         .status
         .networks
         .iter()
@@ -374,7 +377,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     else {
         return;
     };
-    let Some(announce) = model.status.topology.clone() else {
+    let Some(announce) = model.server.status.topology.clone() else {
         ui.label(body(t(Key::LayoutTopologyUnavailable)));
         return;
     };
@@ -435,8 +438,8 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     ui.label(label(t(Key::LayoutDevices)));
     ui.add_space(6.0);
 
-    let local = parse_peer_id(&model.status.local_peer_id);
-    let names = DeviceDirectory::from_status(&model.status);
+    let local = parse_peer_id(&model.server.status.local_peer_id);
+    let names = DeviceDirectory::from_status(&model.server.status);
     let single_device = is_single_device_network(topology.nodes(), local);
     let mut nodes = topology.nodes().to_vec();
     nodes.sort_by_key(|node| {
@@ -477,7 +480,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 reset_generation: model.topology_reset_generation,
                 reset_target,
             },
-            &model.status.peer_outputs,
+            &model.server.status.peer_outputs,
             local,
             actions,
             &mut model.error,
@@ -487,6 +490,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             let is_local = local == Some(node.peer);
             let connected = (is_local
                 || model
+                    .server
                     .status
                     .peers
                     .iter()
@@ -592,6 +596,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                         is_local,
                         connected,
                         model
+                            .server
                             .status
                             .outbound
                             .as_ref()
@@ -626,7 +631,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
         let context = EdgeEditContext {
             topology: &topology,
             nodes: &nodes,
-            peer_outputs: &model.status.peer_outputs,
+            peer_outputs: &model.server.status.peer_outputs,
             network_id: &network.id,
         };
         match edge_edit_action(&context, author, from, side, target) {
@@ -647,6 +652,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ServerState;
 
     fn collect_shape_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
         match shape {
@@ -885,24 +891,26 @@ mod tests {
         let topology = limina_layout::Topology::empty(local, "Studio");
         let announce = topology.announcement();
         let model = Model {
-            status: limina_ipc::Status {
-                role: "local".to_owned(),
-                local_peer_id: peer_hex(local),
-                local_name: Some("Studio".to_owned()),
-                presence: "active".to_owned(),
-                connected: true,
-                active_network: Some("net-1".to_owned()),
-                networks: vec![limina_ipc::NetworkView {
-                    id: "net-1".to_owned(),
-                    name: "Home".to_owned(),
-                    active: true,
-                    closed: false,
-                    membership_epoch: 1,
-                    members: Vec::new(),
-                    topology: Some(announce.clone()),
-                }],
-                topology: Some(announce),
-                ..Default::default()
+            server: ServerState {
+                status: limina_ipc::Status {
+                    role: "local".to_owned(),
+                    local_peer_id: peer_hex(local),
+                    local_name: Some("Studio".to_owned()),
+                    presence: "active".to_owned(),
+                    connected: true,
+                    active_network: Some("net-1".to_owned()),
+                    networks: vec![limina_ipc::NetworkView {
+                        id: "net-1".to_owned(),
+                        name: "Home".to_owned(),
+                        active: true,
+                        closed: false,
+                        membership_epoch: 1,
+                        members: Vec::new(),
+                        topology: Some(announce.clone()),
+                    }],
+                    topology: Some(announce),
+                    ..Default::default()
+                },
             },
             ..Default::default()
         };
@@ -1100,10 +1108,10 @@ mod tests {
             .expect("single-device Rename control missing");
         let _ = click_at(&ctx, screen, &mut model, &actions, rename_pos);
         assert!(
-            model.device_name_draft.is_some(),
+            model.draft.device_name_draft.is_some(),
             "Rename did not open the editor"
         );
-        model.device_name_draft = Some("Studio 2".to_owned());
+        model.draft.device_name_draft = Some("Studio 2".to_owned());
         for _ in 0..2 {
             let output = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
             centers = output_text_centers(&output);
@@ -1141,8 +1149,8 @@ mod tests {
             .set_edge(local, local, limina_proto::Side::Right, remote)
             .expect("edge");
         announce.revision = 2;
-        model.status.topology = Some(announce.clone());
-        if let Some(network) = model.status.networks.first_mut() {
+        model.server.status.topology = Some(announce.clone());
+        if let Some(network) = model.server.status.networks.first_mut() {
             network.topology = Some(announce);
         }
         model
@@ -1171,10 +1179,10 @@ mod tests {
             .min_by(|a, b| a.y.total_cmp(&b.y))
             .expect("network Rename control missing");
         let _ = click_at(&ctx, screen, &mut model, &actions, network_rename_pos);
-        assert_eq!(model.network_name_draft.as_deref(), Some("Home"));
-        assert_eq!(model.network_name_target.as_deref(), Some("net-1"));
-        assert!(model.device_name_draft.is_none());
-        model.network_name_draft = Some(" Home 2 ".to_owned());
+        assert_eq!(model.draft.network_name_draft.as_deref(), Some("Home"));
+        assert_eq!(model.draft.network_name_target.as_deref(), Some("net-1"));
+        assert!(model.draft.device_name_draft.is_none());
+        model.draft.network_name_draft = Some(" Home 2 ".to_owned());
         let save = [
             i18n::text(i18n::Lang::En, Key::CommonSave),
             i18n::text(i18n::Lang::Zh, Key::CommonSave),
@@ -1200,7 +1208,7 @@ mod tests {
             renamed,
             "network Rename save did not send trimmed Action::NetworkRename"
         );
-        assert_eq!(model.network_name_draft.as_deref(), Some(" Home 2 "));
+        assert_eq!(model.draft.network_name_draft.as_deref(), Some(" Home 2 "));
     }
 
     #[test]
@@ -1226,20 +1234,20 @@ mod tests {
             .min_by(|a, b| a.y.total_cmp(&b.y))
             .expect("multi-device network Rename control missing");
         let _ = click_at(&ctx, screen, &mut model, &actions, network_rename_pos);
-        assert_eq!(model.network_name_draft.as_deref(), Some("Home"));
-        assert_eq!(model.network_name_target.as_deref(), Some("net-1"));
-        assert!(model.device_name_draft.is_none());
+        assert_eq!(model.draft.network_name_draft.as_deref(), Some("Home"));
+        assert_eq!(model.draft.network_name_target.as_deref(), Some("net-1"));
+        assert!(model.draft.device_name_draft.is_none());
     }
 
     #[test]
     fn stale_network_draft_is_cleared_for_new_active_network() {
         let (mut model, _) = single_device_model();
-        model.network_name_draft = Some("Old Home".to_owned());
-        model.network_name_target = Some("net-old".to_owned());
+        model.draft.network_name_draft = Some("Old Home".to_owned());
+        model.draft.network_name_target = Some("net-old".to_owned());
         let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
         let texts = render_layout_texts(&mut model, &actions);
-        assert!(model.network_name_draft.is_none());
-        assert!(model.network_name_target.is_none());
+        assert!(model.draft.network_name_draft.is_none());
+        assert!(model.draft.network_name_target.is_none());
         let save = [
             i18n::text(i18n::Lang::En, Key::CommonSave),
             i18n::text(i18n::Lang::Zh, Key::CommonSave),
@@ -1254,7 +1262,7 @@ mod tests {
         let ctx = egui::Context::default();
         AgentApp::install_style(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
-        model.network_name_draft = Some("   ".to_owned());
+        model.draft.network_name_draft = Some("   ".to_owned());
         let save = [
             i18n::text(i18n::Lang::En, Key::CommonSave),
             i18n::text(i18n::Lang::Zh, Key::CommonSave),
@@ -1275,7 +1283,7 @@ mod tests {
             model.error.as_deref(),
             Some(t(Key::ErrorNetworkNameInvalid))
         );
-        assert_eq!(model.network_name_draft.as_deref(), Some("   "));
+        assert_eq!(model.draft.network_name_draft.as_deref(), Some("   "));
         assert!(
             !received
                 .try_recv()

@@ -3,7 +3,10 @@ use super::*;
 use limina_ipc::{BoundedLine, MAX_CONTROL_LINE_BYTES, read_bounded_line};
 use tokio::io::AsyncBufRead;
 
-async fn read_discarded_line<R>(reader: &mut R, discard: &mut String) -> io::Result<usize>
+pub(super) async fn read_discarded_line<R>(
+    reader: &mut R,
+    discard: &mut String,
+) -> io::Result<usize>
 where
     R: AsyncBufRead + Unpin,
 {
@@ -15,6 +18,38 @@ where
             io::ErrorKind::InvalidData,
             "control line too large",
         )),
+    }
+}
+
+pub(super) async fn status_subscription(
+    mut connection: ControlConnection,
+    status: Arc<StatusFeed>,
+) -> io::Result<()> {
+    let mut rx = status.subscribe();
+    let current = status.snapshot();
+    connection
+        .write_json_line(&Reply::ok("status subscribed", Some(current)))
+        .await?;
+    let (mut reader, mut write) = connection.into_split();
+    let _ = rx.borrow_and_update();
+    let mut discard = String::new();
+    loop {
+        tokio::select! {
+            changed = rx.changed() => {
+                match changed {
+                    Ok(()) => {
+                        let snapshot = rx.borrow_and_update().clone();
+                        write.write_json_line(&snapshot).await?;
+                    }
+                    Err(_) => return Ok(()),
+                }
+            }
+            line = read_discarded_line(&mut reader, &mut discard) => {
+                if line? == 0 {
+                    return Ok(());
+                }
+            }
+        }
     }
 }
 

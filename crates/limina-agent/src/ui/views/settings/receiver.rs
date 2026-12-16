@@ -24,7 +24,7 @@ fn shortcut_slot_button(ui: &mut egui::Ui, text: String, active: bool) -> egui::
 }
 
 fn send_conflict_watchdog_patch(model: &Model, actions: &UnboundedSender<Action>) {
-    if let Ok(patch) = model.receiver.conflict_watchdog_patch() {
+    if let Ok(patch) = model.draft.receiver.conflict_watchdog_patch() {
         let _ = actions.send(Action::UpdateSettings(patch));
     }
 }
@@ -65,12 +65,12 @@ pub(super) fn conflict_and_watchdog_section(
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsConflictMode), SECONDARY_SIZE));
-                    let mode_label = if model.receiver.conflict_mode == "blend" {
+                    let mode_label = if model.draft.receiver.conflict_mode == "blend" {
                         t(Key::SettingsConflictBlend)
                     } else {
                         t(Key::SettingsConflictExclusive)
                     };
-                    let mut selected = model.receiver.conflict_mode.clone();
+                    let mut selected = model.draft.receiver.conflict_mode.clone();
                     ui.scope(|ui| {
                         AgentApp::style_combo(ui);
                         egui::ComboBox::from_id_salt("conflict-mode")
@@ -86,12 +86,12 @@ pub(super) fn conflict_and_watchdog_section(
                                 }
                             });
                     });
-                    if selected != model.receiver.conflict_mode {
-                        model.receiver.conflict_mode = selected;
+                    if selected != model.draft.receiver.conflict_mode {
+                        model.draft.receiver.conflict_mode = selected;
                         send_conflict_watchdog_patch(model, actions);
                     }
                 });
-                let mut pointer_preempts = model.receiver.conflict_pointer_preempts;
+                let mut pointer_preempts = model.draft.receiver.conflict_pointer_preempts;
                 if AgentApp::checkbox(
                     ui,
                     &mut pointer_preempts,
@@ -99,7 +99,7 @@ pub(super) fn conflict_and_watchdog_section(
                 )
                 .changed()
                 {
-                    model.receiver.conflict_pointer_preempts = pointer_preempts;
+                    model.draft.receiver.conflict_pointer_preempts = pointer_preempts;
                     send_conflict_watchdog_patch(model, actions);
                 }
                 ui.label(muted(
@@ -108,7 +108,7 @@ pub(super) fn conflict_and_watchdog_section(
                 ));
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsConflictCooldown), SECONDARY_SIZE));
-                    let mut cooldown = model.receiver.conflict_cooldown_ms;
+                    let mut cooldown = model.draft.receiver.conflict_cooldown_ms;
                     if ui
                         .add(
                             egui::DragValue::new(&mut cooldown)
@@ -118,23 +118,23 @@ pub(super) fn conflict_and_watchdog_section(
                         )
                         .changed()
                     {
-                        model.receiver.conflict_cooldown_ms = cooldown;
+                        model.draft.receiver.conflict_cooldown_ms = cooldown;
                         send_conflict_watchdog_patch(model, actions);
                     }
                 });
                 ui.label(muted(t(Key::SettingsConflictCooldownHint), SECONDARY_SIZE));
                 ui.add_space(8.0);
-                let mut watchdog_enabled = model.receiver.watchdog_enabled;
+                let mut watchdog_enabled = model.draft.receiver.watchdog_enabled;
                 if AgentApp::checkbox(ui, &mut watchdog_enabled, t(Key::SettingsWatchdogToggle))
                     .changed()
                 {
-                    model.receiver.watchdog_enabled = watchdog_enabled;
+                    model.draft.receiver.watchdog_enabled = watchdog_enabled;
                     send_conflict_watchdog_patch(model, actions);
                 }
                 ui.label(muted(t(Key::SettingsWatchdogHint), SECONDARY_SIZE));
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsWatchdogTimeout), SECONDARY_SIZE));
-                    let mut timeout = model.receiver.watchdog_timeout_ms;
+                    let mut timeout = model.draft.receiver.watchdog_timeout_ms;
                     if ui
                         .add(
                             egui::DragValue::new(&mut timeout)
@@ -144,13 +144,13 @@ pub(super) fn conflict_and_watchdog_section(
                         )
                         .changed()
                     {
-                        model.receiver.watchdog_timeout_ms = timeout;
+                        model.draft.receiver.watchdog_timeout_ms = timeout;
                         send_conflict_watchdog_patch(model, actions);
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsWatchdogThreshold), SECONDARY_SIZE));
-                    let mut threshold = model.receiver.watchdog_threshold;
+                    let mut threshold = model.draft.receiver.watchdog_threshold;
                     if ui
                         .add(
                             egui::DragValue::new(&mut threshold)
@@ -159,11 +159,11 @@ pub(super) fn conflict_and_watchdog_section(
                         )
                         .changed()
                     {
-                        model.receiver.watchdog_threshold = threshold;
+                        model.draft.receiver.watchdog_threshold = threshold;
                         send_conflict_watchdog_patch(model, actions);
                     }
                 });
-                if let Some(error) = model.receiver.conflict_watchdog_settings_error() {
+                if let Some(error) = model.draft.receiver.conflict_watchdog_settings_error() {
                     ui.label(egui::RichText::new(error).size(SECONDARY_SIZE).color(ERROR));
                 }
             });
@@ -200,7 +200,7 @@ pub(super) fn section(
                     ui.add_space(10.0);
                 } else {
                     if admin_windows_visible(windows) {
-                        let mut allow_admin_windows = model.receiver.allow_admin_windows;
+                        let mut allow_admin_windows = model.draft.receiver.allow_admin_windows;
                         if AgentApp::checkbox(
                             ui,
                             &mut allow_admin_windows,
@@ -208,10 +208,10 @@ pub(super) fn section(
                         )
                         .changed()
                         {
-                            model.receiver.allow_admin_windows = allow_admin_windows;
+                            model.draft.receiver.allow_admin_windows = allow_admin_windows;
                             if !allow_admin_windows {
-                                model.receiver.remote_unlock = false;
-                                model.receiver.remote_unlock_keep_after_unlock = false;
+                                model.draft.receiver.remote_unlock = false;
+                                model.draft.receiver.remote_unlock_keep_after_unlock = false;
                             }
                             let _ = actions.send(Action::UpdateSettings(SettingsPatch {
                                 allow_admin_windows: Some(allow_admin_windows),
@@ -225,8 +225,9 @@ pub(super) fn section(
                         ui.add_space(10.0);
                     }
                     if remote_unlock_visible(windows) {
-                        let remote_unlock_enabled = !windows || model.receiver.allow_admin_windows;
-                        let mut remote_unlock = model.receiver.remote_unlock;
+                        let remote_unlock_enabled =
+                            !windows || model.draft.receiver.allow_admin_windows;
+                        let mut remote_unlock = model.draft.receiver.remote_unlock;
                         let changed = ui
                             .add_enabled_ui(remote_unlock_enabled, |ui| {
                                 AgentApp::checkbox(
@@ -238,18 +239,18 @@ pub(super) fn section(
                             })
                             .inner;
                         if changed {
-                            model.receiver.remote_unlock = remote_unlock;
+                            model.draft.receiver.remote_unlock = remote_unlock;
                             let mut patch = SettingsPatch {
                                 remote_unlock: Some(remote_unlock),
                                 ..Default::default()
                             };
                             if !remote_unlock {
-                                model.receiver.remote_unlock_keep_after_unlock = false;
+                                model.draft.receiver.remote_unlock_keep_after_unlock = false;
                                 patch.remote_unlock_keep_after_unlock = Some(false);
                             }
                             let _ = actions.send(Action::UpdateSettings(patch));
                         }
-                        if windows && !model.receiver.allow_admin_windows {
+                        if windows && !model.draft.receiver.allow_admin_windows {
                             ui.label(muted(
                                 t(Key::SettingsRemoteUnlockRequiresAdmin),
                                 SECONDARY_SIZE,
@@ -258,7 +259,8 @@ pub(super) fn section(
                             ui.label(muted(t(Key::SettingsRemoteUnlockHint), SECONDARY_SIZE));
                         }
                         let continuation_enabled = remote_unlock_enabled && remote_unlock;
-                        let mut keep_after_unlock = model.receiver.remote_unlock_keep_after_unlock;
+                        let mut keep_after_unlock =
+                            model.draft.receiver.remote_unlock_keep_after_unlock;
                         let keep_changed = ui
                             .add_enabled_ui(continuation_enabled, |ui| {
                                 AgentApp::checkbox(
@@ -270,13 +272,14 @@ pub(super) fn section(
                             })
                             .inner;
                         if keep_changed {
-                            model.receiver.remote_unlock_keep_after_unlock = keep_after_unlock;
+                            model.draft.receiver.remote_unlock_keep_after_unlock =
+                                keep_after_unlock;
                             let _ = actions.send(Action::UpdateSettings(SettingsPatch {
                                 remote_unlock_keep_after_unlock: Some(keep_after_unlock),
                                 ..Default::default()
                             }));
                         }
-                        let mut grace_ms = model.receiver.remote_unlock_grace_ms;
+                        let mut grace_ms = model.draft.receiver.remote_unlock_grace_ms;
                         let grace_changed = ui
                             .add_enabled_ui(continuation_enabled, |ui| {
                                 ui.horizontal(|ui| {
@@ -296,7 +299,7 @@ pub(super) fn section(
                             })
                             .inner;
                         if grace_changed {
-                            model.receiver.remote_unlock_grace_ms = grace_ms;
+                            model.draft.receiver.remote_unlock_grace_ms = grace_ms;
                             let _ = actions.send(Action::UpdateSettings(SettingsPatch {
                                 remote_unlock_grace_ms: Some(grace_ms),
                                 ..Default::default()
@@ -314,8 +317,13 @@ pub(super) fn section(
                     model.emergency_capture.as_ref().map(|capture| capture.slot);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(muted(t(Key::SettingsEmergencyShortcut), SECONDARY_SIZE));
-                    for (slot_index, slot) in
-                        model.receiver.emergency_shortcut.slots.iter().enumerate()
+                    for (slot_index, slot) in model
+                        .draft
+                        .receiver
+                        .emergency_shortcut
+                        .slots
+                        .iter()
+                        .enumerate()
                     {
                         if slot_index > 0 {
                             ui.label(semibold("+", 12.0));
@@ -345,19 +353,19 @@ pub(super) fn section(
                     });
                 }
                 if emergency_capture_panel(ui, model) {
-                    if let Ok(patch) = model.receiver.emergency_patch() {
+                    if let Ok(patch) = model.draft.receiver.emergency_patch() {
                         let _ = actions.send(Action::UpdateSettings(patch));
                     }
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsEmergencyTriggerMode), SECONDARY_SIZE));
-                    let mode_label = match model.receiver.emergency_trigger_mode.as_str() {
+                    let mode_label = match model.draft.receiver.emergency_trigger_mode.as_str() {
                         "hold" => t(Key::SettingsEmergencyModeHold),
                         "multi_tap" => t(Key::SettingsEmergencyModeMultiTap),
                         _ => t(Key::SettingsEmergencyModePress),
                     };
-                    let mut selected = model.receiver.emergency_trigger_mode.clone();
+                    let mut selected = model.draft.receiver.emergency_trigger_mode.clone();
                     ui.scope(|ui| {
                         AgentApp::style_combo(ui);
                         egui::ComboBox::from_id_salt("emergency-trigger-mode")
@@ -374,29 +382,29 @@ pub(super) fn section(
                                 }
                             });
                     });
-                    if selected != model.receiver.emergency_trigger_mode {
-                        model.receiver.emergency_trigger_mode = selected;
-                        if let Ok(patch) = model.receiver.emergency_patch() {
+                    if selected != model.draft.receiver.emergency_trigger_mode {
+                        model.draft.receiver.emergency_trigger_mode = selected;
+                        if let Ok(patch) = model.draft.receiver.emergency_patch() {
                             let _ = actions.send(Action::UpdateSettings(patch));
                         }
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsEmergencyTapCount), SECONDARY_SIZE));
-                    let mut taps = model.receiver.emergency_tap_count;
+                    let mut taps = model.draft.receiver.emergency_tap_count;
                     if ui
                         .add(egui::DragValue::new(&mut taps).range(2..=5))
                         .changed()
                     {
-                        model.receiver.emergency_tap_count = taps;
-                        if let Ok(patch) = model.receiver.emergency_patch() {
+                        model.draft.receiver.emergency_tap_count = taps;
+                        if let Ok(patch) = model.draft.receiver.emergency_patch() {
                             let _ = actions.send(Action::UpdateSettings(patch));
                         }
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsEmergencyHoldMs), SECONDARY_SIZE));
-                    let mut hold = model.receiver.emergency_hold_ms;
+                    let mut hold = model.draft.receiver.emergency_hold_ms;
                     if ui
                         .add(
                             egui::DragValue::new(&mut hold)
@@ -406,15 +414,15 @@ pub(super) fn section(
                         )
                         .changed()
                     {
-                        model.receiver.emergency_hold_ms = hold;
-                        if let Ok(patch) = model.receiver.emergency_patch() {
+                        model.draft.receiver.emergency_hold_ms = hold;
+                        if let Ok(patch) = model.draft.receiver.emergency_patch() {
                             let _ = actions.send(Action::UpdateSettings(patch));
                         }
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsEmergencyDoubleTapMs), SECONDARY_SIZE));
-                    let mut window = model.receiver.emergency_double_tap_ms;
+                    let mut window = model.draft.receiver.emergency_double_tap_ms;
                     if ui
                         .add(
                             egui::DragValue::new(&mut window)
@@ -424,13 +432,13 @@ pub(super) fn section(
                         )
                         .changed()
                     {
-                        model.receiver.emergency_double_tap_ms = window;
-                        if let Ok(patch) = model.receiver.emergency_patch() {
+                        model.draft.receiver.emergency_double_tap_ms = window;
+                        if let Ok(patch) = model.draft.receiver.emergency_patch() {
                             let _ = actions.send(Action::UpdateSettings(patch));
                         }
                     }
                 });
-                let mut allow_inactive = model.receiver.emergency_allow_inactive;
+                let mut allow_inactive = model.draft.receiver.emergency_allow_inactive;
                 if AgentApp::checkbox(
                     ui,
                     &mut allow_inactive,
@@ -438,12 +446,12 @@ pub(super) fn section(
                 )
                 .changed()
                 {
-                    model.receiver.emergency_allow_inactive = allow_inactive;
-                    if let Ok(patch) = model.receiver.emergency_patch() {
+                    model.draft.receiver.emergency_allow_inactive = allow_inactive;
+                    if let Ok(patch) = model.draft.receiver.emergency_patch() {
                         let _ = actions.send(Action::UpdateSettings(patch));
                     }
                 }
-                if let Some(error) = model.receiver.emergency_settings_error() {
+                if let Some(error) = model.draft.receiver.emergency_settings_error() {
                     ui.label(egui::RichText::new(error).size(SECONDARY_SIZE).color(ERROR));
                 }
                 ui.add_space(10.0);
@@ -458,8 +466,14 @@ pub(super) fn section(
                     .shortcut_capture
                     .as_ref()
                     .map(|capture| (capture.row, capture.slot));
-                let errors = shortcut_row_errors(&model.receiver.blocked_shortcuts);
-                for (row_index, row) in model.receiver.blocked_shortcuts.iter_mut().enumerate() {
+                let errors = shortcut_row_errors(&model.draft.receiver.blocked_shortcuts);
+                for (row_index, row) in model
+                    .draft
+                    .receiver
+                    .blocked_shortcuts
+                    .iter_mut()
+                    .enumerate()
+                {
                     egui::Frame::new()
                         .fill(CANVAS)
                         .stroke(egui::Stroke::new(1.0_f32, MUTED))
@@ -530,7 +544,7 @@ pub(super) fn section(
                     ui.add_space(4.0);
                 }
                 if let Some((row_index, slot_index)) = remove_slot {
-                    if let Some(row) = model.receiver.blocked_shortcuts.get_mut(row_index) {
+                    if let Some(row) = model.draft.receiver.blocked_shortcuts.get_mut(row_index) {
                         row.remove_slot(slot_index);
                     }
                     let mut clear_capture = false;
@@ -548,15 +562,16 @@ pub(super) fn section(
                     }
                 }
                 if let Some(index) = remove_row {
-                    model.receiver.blocked_shortcuts.remove(index);
+                    model.draft.receiver.blocked_shortcuts.remove(index);
                     model.shortcut_capture = None;
                 }
                 if AgentApp::secondary_button(ui, t(Key::SettingsShortcutAdd), 140.0).clicked() {
                     model
+                        .draft
                         .receiver
                         .blocked_shortcuts
                         .push(ShortcutRow::default());
-                    start_capture = Some((model.receiver.blocked_shortcuts.len() - 1, 0));
+                    start_capture = Some((model.draft.receiver.blocked_shortcuts.len() - 1, 0));
                 }
                 if let Some((row, slot)) = start_capture {
                     model.shortcut_capture = Some(ShortcutCapture {
@@ -567,7 +582,7 @@ pub(super) fn section(
                     });
                 }
                 capture_panel(ui, model);
-                let errors = shortcut_row_errors(&model.receiver.blocked_shortcuts);
+                let errors = shortcut_row_errors(&model.draft.receiver.blocked_shortcuts);
                 let valid = errors.iter().all(Option::is_none);
                 if !valid {
                     ui.add_space(4.0);
@@ -583,6 +598,7 @@ pub(super) fn section(
                 .clicked()
                 {
                     let shortcuts = model
+                        .draft
                         .receiver
                         .blocked_shortcuts
                         .iter()
@@ -599,7 +615,7 @@ pub(super) fn section(
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsCornerDeadzone), SECONDARY_SIZE));
-                    let mut deadzone = model.receiver.corner_deadzone_px;
+                    let mut deadzone = model.draft.receiver.corner_deadzone_px;
                     if ui
                         .add(
                             egui::DragValue::new(&mut deadzone)
@@ -608,7 +624,7 @@ pub(super) fn section(
                         )
                         .changed()
                     {
-                        model.receiver.corner_deadzone_px = deadzone;
+                        model.draft.receiver.corner_deadzone_px = deadzone;
                         let _ = actions.send(Action::UpdateSettings(SettingsPatch {
                             corner_deadzone_px: Some(deadzone),
                             ..Default::default()
@@ -617,7 +633,7 @@ pub(super) fn section(
                 });
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsEdgeDwell), SECONDARY_SIZE));
-                    let mut dwell = model.receiver.edge_dwell_ms;
+                    let mut dwell = model.draft.receiver.edge_dwell_ms;
                     if ui
                         .add(
                             egui::DragValue::new(&mut dwell)
@@ -626,7 +642,7 @@ pub(super) fn section(
                         )
                         .changed()
                     {
-                        model.receiver.edge_dwell_ms = dwell;
+                        model.draft.receiver.edge_dwell_ms = dwell;
                         let _ = actions.send(Action::UpdateSettings(SettingsPatch {
                             edge_dwell_ms: Some(dwell),
                             ..Default::default()
@@ -635,7 +651,7 @@ pub(super) fn section(
                 });
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsPointerScale), SECONDARY_SIZE));
-                    let mut milli = model.receiver.pointer_scale_milli;
+                    let mut milli = model.draft.receiver.pointer_scale_milli;
                     if ui
                         .add(
                             egui::DragValue::new(&mut milli)
@@ -652,7 +668,7 @@ pub(super) fn section(
                         )
                         .changed()
                     {
-                        model.receiver.pointer_scale_milli = milli;
+                        model.draft.receiver.pointer_scale_milli = milli;
                         let _ = actions.send(Action::UpdateSettings(SettingsPatch {
                             pointer_scale_milli: Some(milli),
                             ..Default::default()

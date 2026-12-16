@@ -10,6 +10,15 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Version of the daemon/client control protocol. Clients send
+/// [`Command::Hello`] before any operational command on every new connection.
+pub const IPC_PROTOCOL_VERSION: u16 = 1;
+
+/// Human-readable message returned when an upgraded or stale client speaks a
+/// different control protocol version.
+pub const VERSION_MISMATCH_MESSAGE: &str =
+    "program version mismatch: restart the interface or reinstall Limina";
+
 /// Prefix of the named pipes served by the installed service's privileged
 /// per-session helpers. Only LocalSystem may connect.
 pub const WINDOWS_PRIVILEGED_HELPER_PIPE_PREFIX: &str = r"\\.\pipe\limina-privileged-helper-";
@@ -134,6 +143,12 @@ impl PairingTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
+    /// First command on every control connection. `ipc_version` must equal
+    /// [`IPC_PROTOCOL_VERSION`]; `app_version` is diagnostic only.
+    Hello {
+        ipc_version: u16,
+        app_version: String,
+    },
     Status,
     /// Create a new network. It becomes active only when none is active.
     NetworkCreate {
@@ -245,6 +260,9 @@ pub enum Command {
     },
     /// Stop helper capture and exit the daemon and helper cleanly.
     Shutdown,
+    /// Stream authoritative status snapshots after the acknowledgement. The
+    /// initial snapshot is carried in the acknowledgement's `status` field.
+    StatusSubscribe,
     /// Stream remote clipboard offers/chunks to the bridge. The connection
     /// becomes a subscription after the acknowledgement.
     ClipboardSubscribe,
@@ -373,6 +391,7 @@ impl Command {
 pub enum ReplyCode {
     CommandTooLarge,
     InvalidCommand,
+    VersionMismatch,
     OutputsRejected,
     LayoutNotPersisted,
     LayoutRejected,
@@ -458,6 +477,25 @@ impl Reply {
         self.params.insert(key.into(), value.into());
         self
     }
+}
+
+/// Standard greeting command carrying this binary's IPC and app versions.
+pub fn hello_command(app_version: &str) -> Command {
+    Command::Hello {
+        ipc_version: IPC_PROTOCOL_VERSION,
+        app_version: app_version.to_owned(),
+    }
+}
+
+/// Structured refusal for an old or upgraded peer whose control protocol
+/// version does not match this daemon.
+pub fn version_mismatch_reply(found: Option<u16>) -> Reply {
+    let mut reply = Reply::coded(ReplyCode::VersionMismatch, VERSION_MISMATCH_MESSAGE)
+        .with_param("expected_ipc_version", IPC_PROTOCOL_VERSION.to_string());
+    if let Some(found) = found {
+        reply = reply.with_param("found_ipc_version", found.to_string());
+    }
+    reply
 }
 
 /// Snapshot exposed by `limina status`.

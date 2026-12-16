@@ -8,18 +8,32 @@ use limina_proto::PeerId;
 use crate::hex;
 use crate::input_state::{InboundLease, OutboundLease, OutboundState};
 
-pub fn set_focus(
-    status: &Arc<Mutex<Status>>,
+/// Minimal status-mutation abstraction shared by the binary's debounced
+/// StatusFeed and the library's plain Mutex-backed status in tests.
+pub trait FocusStatus {
+    fn update_focus_status(&self, update: impl FnOnce(&mut Status));
+}
+
+impl FocusStatus for Mutex<Status> {
+    fn update_focus_status(&self, update: impl FnOnce(&mut Status)) {
+        if let Ok(mut status) = self.lock() {
+            update(&mut status);
+        }
+    }
+}
+
+pub fn set_focus<S: FocusStatus + ?Sized>(
+    status: &Arc<S>,
     focus: PeerId,
     generation: u64,
     self_id: PeerId,
     persist: &Path,
 ) {
-    if let Ok(mut status) = status.lock() {
+    status.update_focus_status(|status| {
         status.epoch = generation as u32;
         status.peer = (focus != self_id).then(|| hex(&focus.0));
         status.mode = focus_mode(focus, self_id);
-    }
+    });
     // Persist outside the async main loop. A synchronous disk write here
     // delayed focus/input processing on the handoff path.
     persist_focus(persist.to_path_buf(), generation);

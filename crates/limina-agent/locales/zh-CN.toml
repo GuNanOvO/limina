@@ -408,6 +408,7 @@ failed = "设置失败"
 helper_missing = "设置 Limina 需要管理员权限。"
 
 [notice]
+settings_changed_externally = "你编辑期间配置在别处发生变化。已保留未保存的修改，请检查或刷新其余字段。"
 portable_started = "便携版 Limina 已启动"
 pairing_cancelled = "已取消添加设备"
 pairing_joined = "已加入网络"
@@ -427,6 +428,7 @@ now_controlling = "正在控制 {device}"
 returned_local = "已返回本机"
 
 [error]
+status_stream_closed = "与 Limina 的连接已断开，正在重试"
 admin_settings_failed = "管理员设置未更改：{error}"
 portable_start_failed = "无法启动便携版：{error}"
 portable_not_ready = "便携版未就绪，请确认所有便携版文件都在同一目录。"
@@ -440,6 +442,7 @@ discovery_failed = "查找设备失败：{error}"
 topology_rejected = "设备布局被拒绝：{error}"
 code_command_too_large = "请求内容过大。"
 code_invalid_command = "Limina 无法识别该请求。"
+code_version_mismatch = "程序版本不一致，请重启界面或重新安装 Limina。"
 code_outputs_rejected = "显示设置被拒绝。"
 code_layout_not_persisted = "设备布局无法保存。"
 code_layout_rejected = "设备布局被拒绝。"

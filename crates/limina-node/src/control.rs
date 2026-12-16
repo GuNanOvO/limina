@@ -1,3 +1,4 @@
+use crate::status_feed::StatusFeed;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use limina_ipc::{
     BoundedLine, ClipboardEvent, Command, ControlConnection, MAX_CONTROL_LINE_BYTES, PeerIdentity,
-    Reply, ReplyCode, Status, bind,
+    Reply, ReplyCode, bind, version_mismatch_reply,
 };
 use limina_layout::Layout;
 use tokio::sync::{broadcast, mpsc};
@@ -23,7 +24,7 @@ mod subscription;
 
 pub(crate) use auth::*;
 use commands::{CommandContext, Outcome};
-use subscription::clipboard_subscription;
+use subscription::{clipboard_subscription, status_subscription};
 
 /// Overrides the executable allowlist for development and integration tests.
 /// Absolute paths are merged into the built-in list; relative entries are
@@ -95,7 +96,7 @@ pub(crate) async fn serve_control(
     mode: ControlMode,
     control_group: Option<String>,
     allowed_uid: u32,
-    status: Arc<Mutex<Status>>,
+    status: Arc<StatusFeed>,
     layout: Arc<Mutex<Layout>>,
     layout_path: PathBuf,
     pairing: Arc<PairingService>,
@@ -238,7 +239,7 @@ pub(crate) async fn serve_control(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_control(
     mut connection: ControlConnection,
-    status: Arc<Mutex<Status>>,
+    status: Arc<StatusFeed>,
     layout: Arc<Mutex<Layout>>,
     layout_path: PathBuf,
     pairing: Arc<PairingService>,
@@ -259,6 +260,7 @@ pub(crate) async fn handle_control(
     // Keep the control connection alive. The desktop bridge deliberately uses
     // one long-lived socket for Approach/Edge; closing after one request made
     // every edge hint pay a reconnect.
+    let mut negotiated = false;
     loop {
         let mut line = String::new();
         match connection
@@ -279,7 +281,7 @@ pub(crate) async fn handle_control(
         }
         let command: Command = match serde_json::from_str(line.trim()) {
             Ok(command) => command,
-            Err(err) => {
+            Err(err) if negotiated => {
                 connection
                     .write_json_line(&Reply::coded(
                         ReplyCode::InvalidCommand,
@@ -288,15 +290,43 @@ pub(crate) async fn handle_control(
                     .await?;
                 return Ok(());
             }
+            Err(_) => {
+                connection
+                    .write_json_line(&version_mismatch_reply(None))
+                    .await?;
+                return Ok(());
+            }
         };
+        let is_hello = matches!(&command, Command::Hello { .. });
+        if !negotiated && !is_hello {
+            connection
+                .write_json_line(&version_mismatch_reply(None))
+                .await?;
+            return Ok(());
+        }
         match commands::execute(command, &context).await {
-            Outcome::Reply(reply) => connection.write_json_line(&reply).await?,
+            Outcome::Reply(reply) => {
+                if is_hello {
+                    if !reply.ok {
+                        connection.write_json_line(&reply).await?;
+                        return Ok(());
+                    }
+                    negotiated = true;
+                }
+                context.status.mark_dirty();
+                connection.write_json_line(&reply).await?;
+            }
             Outcome::Close(reply) => {
+                context.status.mark_dirty();
                 connection.write_json_line(&reply).await?;
                 return Ok(());
             }
             Outcome::ClipboardSubscription => {
                 return clipboard_subscription(connection, clipboard_tx).await;
+            }
+            Outcome::StatusSubscription => {
+                let status = context.status.clone();
+                return status_subscription(connection, status).await;
             }
         }
     }

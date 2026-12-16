@@ -245,6 +245,43 @@ fn subscription_loop(
     }
 }
 
+fn handshake(stream: &mut UnixStream, pending: &mut Vec<u8>) -> io::Result<()> {
+    let hello =
+        crate::hello_frame().map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    stream.write_all(&hello)?;
+    let deadline = Instant::now() + DAEMON_TIMEOUT;
+    loop {
+        match read_control_line(stream, pending, MAX_CONTROL_LINE) {
+            Ok(Some(line)) => {
+                let reply: Reply = serde_json::from_slice(&line)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                if !reply.ok {
+                    return Err(io::Error::other(format!(
+                        "daemon rejected version handshake: {}",
+                        reply.message
+                    )));
+                }
+                return Ok(());
+            }
+            Ok(None) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "daemon closed during version handshake",
+                ));
+            }
+            Err(err) if is_timeout(&err) => {
+                if Instant::now() > deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "daemon did not answer version handshake",
+                    ));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn subscribe_once(
     socket: &Path,
     tx: &calloop::channel::SyncSender<ClipboardMessage>,
@@ -253,9 +290,10 @@ fn subscribe_once(
     let mut stream = UnixStream::connect(socket)?;
     stream.set_write_timeout(Some(DAEMON_TIMEOUT))?;
     stream.set_read_timeout(Some(READ_POLL))?;
+    let mut pending = Vec::new();
+    handshake(&mut stream, &mut pending)?;
     stream.write_all(SUBSCRIBE_FRAME)?;
 
-    let mut pending = Vec::new();
     let deadline = Instant::now() + SUBSCRIBE_ACK_TIMEOUT;
     let ack = loop {
         if stop.load(Ordering::Relaxed) {
@@ -382,9 +420,11 @@ fn send_local(
     message: &ClipboardMessage,
 ) -> io::Result<()> {
     if connection.is_none() {
-        let stream = UnixStream::connect(socket)?;
+        let mut stream = UnixStream::connect(socket)?;
         stream.set_write_timeout(Some(DAEMON_TIMEOUT))?;
         stream.set_read_timeout(Some(DAEMON_TIMEOUT))?;
+        let mut pending = Vec::new();
+        handshake(&mut stream, &mut pending)?;
         *connection = Some(stream);
     }
     let Some(stream) = connection.as_mut() else {

@@ -4,7 +4,11 @@ use limina_ipc::ControlClient;
 
 pub(super) fn command_timeout(command: &Command) -> Duration {
     match command {
-        Command::Status | Command::Shutdown | Command::ReadNodeLog { .. } => Duration::from_secs(2),
+        Command::Hello { .. }
+        | Command::Status
+        | Command::StatusSubscribe
+        | Command::Shutdown
+        | Command::ReadNodeLog { .. } => Duration::from_secs(2),
         _ => Duration::from_secs(40),
     }
 }
@@ -49,15 +53,80 @@ pub(super) async fn control_with_backend(
     .map_err(|_| t(Key::ErrorDaemonTimeout).to_owned())?
 }
 
+pub(super) async fn connect_control(
+    socket: &Path,
+) -> Result<(ControlClient, ControlBackend), String> {
+    let (mut client, backend) = crate::platform::control::connect(socket)
+        .await
+        .map_err(|err| connect_error(socket, err))?;
+    let hello = client
+        .handshake(env!("CARGO_PKG_VERSION"))
+        .await
+        .map_err(|err| {
+            i18n::format(
+                Key::ErrorControlRead,
+                &[("error", &format!("version handshake failed: {err}"))],
+            )
+        })?;
+    if !hello.ok {
+        return Err(reply_error_text(&hello));
+    }
+    Ok((client, backend))
+}
+
 async fn control_inner_with_backend(
     socket: &Path,
     command: &Command,
 ) -> Result<(Reply, ControlBackend), String> {
-    let (mut client, backend) = crate::platform::control::connect(socket)
-        .await
-        .map_err(|err| connect_error(socket, err))?;
+    let (mut client, backend) = connect_control(socket).await?;
     let reply = exchange(&mut client, command).await?;
     Ok((reply, backend))
+}
+
+/// One connection of the authoritative status push stream. The reply to
+/// StatusSubscribe carries the initial snapshot; every subsequent line is a
+/// raw `Status` snapshot for an actual change.
+pub(super) async fn status_subscription_once(
+    socket: &Path,
+    actions: &tokio::sync::mpsc::UnboundedSender<Action>,
+) -> Result<(), String> {
+    let (mut client, backend) = connect_control(socket).await?;
+    let reply = tokio::time::timeout(
+        command_timeout(&Command::StatusSubscribe),
+        exchange(&mut client, &Command::StatusSubscribe),
+    )
+    .await
+    .map_err(|_| t(Key::ErrorDaemonTimeout).to_owned())??;
+    if !reply.ok {
+        return Err(reply_error_text(&reply));
+    }
+    if let Some(status) = reply.status {
+        let _ = actions.send(Action::StatusUpdate {
+            status: Box::new(status),
+            backend: Some(backend),
+        });
+    }
+    loop {
+        let mut line = String::new();
+        let read = client
+            .read_line(&mut line)
+            .await
+            .map_err(|err| i18n::format(Key::ErrorControlRead, &[("error", &err.to_string())]))?;
+        if read == 0 {
+            return Err(t(Key::ErrorStatusStreamClosed).to_owned());
+        }
+        let status: Status = serde_json::from_str(line.trim())
+            .map_err(|err| i18n::format(Key::ErrorInvalidReply, &[("error", &err.to_string())]))?;
+        if actions
+            .send(Action::StatusUpdate {
+                status: Box::new(status),
+                backend: Some(backend),
+            })
+            .is_err()
+        {
+            return Ok(());
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -96,9 +165,7 @@ pub(super) async fn shutdown_for_quit<F: FnOnce() + Send>(
         return;
     }
     let outcome = tokio::time::timeout(command_timeout(&Command::Shutdown), async {
-        let (mut client, backend) = crate::platform::control::connect(socket)
-            .await
-            .map_err(|err| connect_error(socket, err))?;
+        let (mut client, backend) = connect_control(socket).await?;
         let portable = shutdown_if_portable(&mut client, backend).await;
         Ok::<_, String>((backend, portable))
     })
@@ -186,12 +253,7 @@ mod tests {
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept quit client");
-            let mut line = String::new();
-            BufReader::new(&mut stream)
-                .read_line(&mut line)
-                .await
-                .expect("read shutdown request");
+            let (mut stream, line) = crate::model::mock_accept_command(&listener).await;
             stream
                 .write_all(b"{\"ok\":true,\"message\":\"ok\"}\n")
                 .await
@@ -254,11 +316,116 @@ pub(super) fn setup_error_text(error: SetupError) -> String {
     }
 }
 
+pub(super) fn apply_server_status(
+    model: &mut Model,
+    status: Status,
+    backend: Option<ControlBackend>,
+) {
+    if let Some(backend) = backend {
+        model.control_backend = Some(backend);
+    }
+    let previous = model.server.status.clone();
+    let was_offline = previous.role.is_empty();
+    if previous.active_network.as_deref() != status.active_network.as_deref() {
+        model.topology_reset_generation = model.topology_reset_generation.wrapping_add(1);
+        model.topology_reset_network = None;
+        model.topology_reset_revision = None;
+    }
+    if model
+        .draft
+        .network_name_target
+        .as_deref()
+        .is_some_and(|target| status.active_network.as_deref() != Some(target))
+    {
+        model.draft.network_name_draft = None;
+        model.draft.network_name_target = None;
+    }
+    let old_receiver = ReceiverSettings::from_status(&previous);
+    let fresh_receiver = ReceiverSettings::from_status(&status);
+    let mut conflict = false;
+    if was_offline {
+        model.draft.receiver = fresh_receiver;
+    } else {
+        conflict = model
+            .draft
+            .receiver
+            .sync_from_server(&old_receiver, &fresh_receiver);
+    }
+    model.server.status = status;
+    model.link_error = None;
+    let pairing = model.server.status.pairing.clone();
+    if let Some(error) = model.server.status.pairing_error.clone() {
+        if pairing_error_is_expired(&error) {
+            // The daemon clears its pairing info and starts a cooldown when a
+            // code expires. Keep the explicit expired state so the regenerate
+            // action remains available instead of replacing it with a raw
+            // one-line daemon error.
+            model.pairing_expired = true;
+            if model.error.as_deref() == Some(error.as_str()) {
+                model.error = None;
+            }
+            if !model.pairing_start_pending {
+                model.busy = false;
+            }
+            if pairing.is_some() {
+                model.pairing = pairing;
+            }
+        } else {
+            model.error = Some(error);
+            if !model.pairing_start_pending {
+                model.busy = false;
+            }
+            model.pairing = None;
+            model.pairing_expired = false;
+        }
+    } else if let Some(result) = model.server.status.pairing_result.clone() {
+        if model.last_pairing_result.as_deref() != Some(result.as_str()) {
+            if model.view == View::Pairing {
+                let return_view = model.pairing_return;
+                set_view(model, return_view);
+                reset_discovery(model);
+            }
+            model.notice = Some(
+                match (
+                    model.server.status.pairing_peer_name.as_deref(),
+                    model.server.status.local_name.as_deref(),
+                ) {
+                    (Some(peer), Some(local)) => i18n::format(
+                        Key::NoticePairingCompletedDetail,
+                        &[
+                            ("peer", i18n::display_device_name(peer)),
+                            ("local", i18n::display_device_name(local)),
+                        ],
+                    ),
+                    _ => result.clone(),
+                },
+            );
+            model.last_pairing_result = Some(result);
+        }
+        model.pairing = pairing;
+        model.pairing_expired = false;
+    } else if model.server.status.pairing_active {
+        model.pairing_expired = false;
+        if pairing.is_some() {
+            model.pairing = pairing;
+        }
+    } else {
+        if pairing.is_none() && model.pairing.is_some() {
+            model.notice = Some(t(Key::PairingEnded).to_owned());
+        }
+        model.pairing = pairing;
+        model.pairing_expired = false;
+    }
+    if conflict {
+        model.notice = Some(t(Key::NoticeSettingsChangedExternally).to_owned());
+    }
+}
+
 pub(super) fn apply_reply(model: &Arc<Mutex<Model>>, reply: Reply) {
     let error_text = (!reply.ok).then(|| reply_error_text(&reply));
     if let Ok(mut model) = model.lock() {
         if let Some(status) = reply.status {
-            model.status = status;
+            apply_server_status(&mut model, status, None);
         }
         model.busy = false;
         if reply.ok {
@@ -315,92 +482,11 @@ pub(super) async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
     match control_with_backend(socket, &Command::Status).await {
         Ok((reply, backend)) => {
             if let Ok(mut model) = model.lock() {
-                model.control_backend = Some(backend);
                 if let Some(status) = reply.status {
-                    let was_offline = model.status.role.is_empty();
-                    if model.status.active_network.as_deref() != status.active_network.as_deref() {
-                        model.topology_reset_generation =
-                            model.topology_reset_generation.wrapping_add(1);
-                        model.topology_reset_network = None;
-                        model.topology_reset_revision = None;
-                    }
-                    if model
-                        .network_name_target
-                        .as_deref()
-                        .is_some_and(|target| status.active_network.as_deref() != Some(target))
-                    {
-                        model.network_name_draft = None;
-                        model.network_name_target = None;
-                    }
-                    if model.view != View::Settings || was_offline {
-                        model.receiver = ReceiverSettings::from_status(&status);
-                    }
-                    model.status = status;
-                }
-                model.link_error = None;
-                let pairing = model.status.pairing.clone();
-                if let Some(error) = model.status.pairing_error.clone() {
-                    if pairing_error_is_expired(&error) {
-                        // The daemon clears its pairing info and starts a
-                        // cooldown when a code expires. Keep the explicit
-                        // expired state so the regenerate action remains
-                        // available instead of replacing it with a raw
-                        // one-line daemon error.
-                        model.pairing_expired = true;
-                        if model.error.as_deref() == Some(error.as_str()) {
-                            model.error = None;
-                        }
-                        if !model.pairing_start_pending {
-                            model.busy = false;
-                        }
-                        if pairing.is_some() {
-                            model.pairing = pairing;
-                        }
-                    } else {
-                        model.error = Some(error);
-                        if !model.pairing_start_pending {
-                            model.busy = false;
-                        }
-                        model.pairing = None;
-                        model.pairing_expired = false;
-                    }
-                } else if let Some(result) = model.status.pairing_result.clone() {
-                    if model.last_pairing_result.as_deref() != Some(result.as_str()) {
-                        if model.view == View::Pairing {
-                            let return_view = model.pairing_return;
-                            set_view(&mut model, return_view);
-                            reset_discovery(&mut model);
-                        }
-                        model.notice = Some(
-                            match (
-                                model.status.pairing_peer_name.as_deref(),
-                                model.status.local_name.as_deref(),
-                            ) {
-                                (Some(peer), Some(local)) => i18n::format(
-                                    Key::NoticePairingCompletedDetail,
-                                    &[
-                                        ("peer", i18n::display_device_name(peer)),
-                                        ("local", i18n::display_device_name(local)),
-                                    ],
-                                ),
-                                _ => result.clone(),
-                            },
-                        );
-                        model.last_pairing_result = Some(result);
-                    }
-                    model.pairing = pairing;
-                    model.pairing_expired = false;
-                } else if model.status.pairing_active {
-                    model.pairing_expired = false;
-                    if pairing.is_some() {
-                        model.pairing = pairing;
-                    }
+                    apply_server_status(&mut model, status, Some(backend));
                 } else {
-                    if pairing.is_none() && model.pairing.is_some() {
-                        model.notice = Some(t(Key::PairingEnded).to_owned());
-                    }
-                    model.pairing = pairing;
-                    model.pairing_expired = false;
+                    model.control_backend = Some(backend);
+                    model.link_error = None;
                 }
             }
         }
@@ -409,7 +495,7 @@ pub(super) async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
                 model.link_error = Some(err);
                 model.busy = false;
                 model.pairing = None;
-                model.status.connected = false;
+                model.server.status.connected = false;
             }
         }
     }
@@ -540,9 +626,9 @@ pub(super) async fn set_device_name(socket: &Path, model: &Arc<Mutex<Model>>, na
             apply_reply(model, reply);
             if let Ok(mut model) = model.lock() {
                 if !had_status {
-                    model.status.local_name = Some(name);
+                    model.server.status.local_name = Some(name);
                 }
-                model.device_name_draft = None;
+                model.draft.device_name_draft = None;
                 model.notice = Some(t(Key::NoticeDeviceNameUpdated).to_owned());
             }
         }
@@ -568,16 +654,16 @@ pub(super) async fn rename_network(socket: &Path, model: &Arc<Mutex<Model>>, nam
     };
     let (active_id, target_id) = if let Ok(model) = model.lock() {
         (
-            model.status.active_network.clone(),
-            model.network_name_target.clone(),
+            model.server.status.active_network.clone(),
+            model.draft.network_name_target.clone(),
         )
     } else {
         (None, None)
     };
     let Some(active_id) = active_id else {
         if let Ok(mut model) = model.lock() {
-            model.network_name_draft = None;
-            model.network_name_target = None;
+            model.draft.network_name_draft = None;
+            model.draft.network_name_target = None;
         }
         set_error(model, t(Key::ErrorCodeNoActiveNetwork).to_owned());
         return;
@@ -585,8 +671,8 @@ pub(super) async fn rename_network(socket: &Path, model: &Arc<Mutex<Model>>, nam
     let id = target_id.unwrap_or_else(|| active_id.clone());
     if id != active_id {
         if let Ok(mut model) = model.lock() {
-            model.network_name_draft = None;
-            model.network_name_target = None;
+            model.draft.network_name_draft = None;
+            model.draft.network_name_target = None;
         }
         set_error(model, t(Key::ErrorNetworkChanged).to_owned());
         return;
@@ -608,6 +694,7 @@ pub(super) async fn rename_network(socket: &Path, model: &Arc<Mutex<Model>>, nam
             apply_reply(model, reply);
             if let Ok(mut model) = model.lock() {
                 if let Some(network) = model
+                    .server
                     .status
                     .networks
                     .iter_mut()
@@ -616,12 +703,13 @@ pub(super) async fn rename_network(socket: &Path, model: &Arc<Mutex<Model>>, nam
                     network.name = name.clone();
                 }
                 if model
+                    .draft
                     .network_name_target
                     .as_deref()
                     .is_none_or(|target| target == id)
                 {
-                    model.network_name_draft = None;
-                    model.network_name_target = None;
+                    model.draft.network_name_draft = None;
+                    model.draft.network_name_target = None;
                 }
                 model.notice = Some(i18n::format(
                     Key::NoticeNetworkRenamed,
@@ -685,13 +773,13 @@ pub(super) async fn update_settings(
                     i18n::format(Key::ErrorAdminSettingsFailed, &[("error", &err)]),
                 );
                 if let Ok(mut model) = model.lock() {
-                    let status = model.status.clone();
-                    model.receiver = ReceiverSettings::from_status(&status);
+                    let status = model.server.status.clone();
+                    model.draft.receiver = ReceiverSettings::from_status(&status);
                 }
             } else if let Ok(mut model) = model.lock() {
                 model.error = None;
-                let status = model.status.clone();
-                model.receiver.sync_after_patch(&status, &patch);
+                let status = model.server.status.clone();
+                model.draft.receiver.sync_after_patch(&status, &patch);
                 model.notice = Some(t(Key::SettingsSaved).to_owned());
             }
             return;
@@ -713,16 +801,16 @@ pub(super) async fn update_settings(
     refresh(socket, model).await;
     if ok {
         if let Ok(mut model) = model.lock() {
-            let status = model.status.clone();
-            model.receiver.sync_after_patch(&status, &patch);
+            let status = model.server.status.clone();
+            model.draft.receiver.sync_after_patch(&status, &patch);
             model.notice = Some(t(Key::SettingsSaved).to_owned());
         }
     } else if let Ok(mut model) = model.lock() {
         // The view edits optimistically; restore authoritative daemon values
         // when the daemon rejects a patch (for example an unauthorised Windows
         // privileged opt-in).
-        let status = model.status.clone();
-        model.receiver = ReceiverSettings::from_status(&status);
+        let status = model.server.status.clone();
+        model.draft.receiver = ReceiverSettings::from_status(&status);
     }
 }
 

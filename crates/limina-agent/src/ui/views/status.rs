@@ -24,11 +24,11 @@ fn offline_detail_key() -> Key {
 }
 
 fn multi_focus_title(model: &Model) -> Key {
-    if model.status.session == "blocked" {
+    if model.server.status.session == "blocked" {
         Key::StatusTitleBlocked
-    } else if model.status.capture != "on" {
+    } else if model.server.status.capture != "on" {
         Key::StatusTitleCaptureOff
-    } else if model.status.peer.is_some() {
+    } else if model.server.status.peer.is_some() {
         Key::StatusTitleRemote
     } else {
         Key::StatusTitleThisScreen
@@ -36,11 +36,11 @@ fn multi_focus_title(model: &Model) -> Key {
 }
 
 fn multi_focus_detail(model: &Model) -> Key {
-    if model.status.session == "blocked" {
+    if model.server.status.session == "blocked" {
         Key::StatusBlockedDetail
-    } else if model.status.capture != "on" {
+    } else if model.server.status.capture != "on" {
         Key::StatusDetailCaptureOff
-    } else if model.status.peer.is_some() {
+    } else if model.server.status.peer.is_some() {
         Key::StatusDetailRemote
     } else {
         Key::StatusDetailThisScreen
@@ -66,11 +66,12 @@ fn focus_detail(model: &Model) -> Key {
 }
 
 fn active_network_info(model: &Model) -> Option<(String, String)> {
-    let id = model.status.active_network.as_deref()?.trim();
+    let id = model.server.status.active_network.as_deref()?.trim();
     if id.is_empty() {
         return None;
     }
     let name = model
+        .server
         .status
         .networks
         .iter()
@@ -81,7 +82,7 @@ fn active_network_info(model: &Model) -> Option<(String, String)> {
 }
 
 fn status_sentence(model: &Model) -> String {
-    let status = &model.status;
+    let status = &model.server.status;
     match status_home_state(model) {
         StatusHomeState::Offline => t(offline_detail_key()).to_owned(),
         StatusHomeState::Welcome => t(Key::StatusWelcomeDetail).to_owned(),
@@ -252,7 +253,7 @@ pub(crate) fn device_name_control(
     model: &mut Model,
     actions: &UnboundedSender<Action>,
 ) {
-    if let Some(mut draft) = model.device_name_draft.clone() {
+    if let Some(mut draft) = model.draft.device_name_draft.clone() {
         let mut submit = false;
         let mut cancel = false;
         let mut changed = false;
@@ -275,32 +276,33 @@ pub(crate) fn device_name_control(
             }
         });
         if changed {
-            model.device_name_draft = Some(draft.clone());
+            model.draft.device_name_draft = Some(draft.clone());
         }
         if submit {
             match normalized_device_name(&draft) {
                 Ok(name) => {
-                    model.device_name_draft = Some(draft);
+                    model.draft.device_name_draft = Some(draft);
                     let _ = actions.send(Action::SetDeviceName(name));
                 }
                 Err(error) => {
-                    model.device_name_draft = Some(draft);
+                    model.draft.device_name_draft = Some(draft);
                     model.error = Some(error);
                 }
             }
         } else if cancel {
-            model.device_name_draft = None;
+            model.draft.device_name_draft = None;
             model.error = None;
         }
     } else {
         ui.horizontal_wrapped(|ui| {
             ui.label(label(t(Key::StatusDevice)));
             ui.label(semibold(
-                local_device_label(&model.status),
+                local_device_label(&model.server.status),
                 DEVICE_NAME_SIZE,
             ));
             if AgentApp::secondary_button(ui, t(Key::CommonRename), 86.0).clicked() {
-                model.device_name_draft = Some(editable_local_device_name(&model.status));
+                model.draft.device_name_draft =
+                    Some(editable_local_device_name(&model.server.status));
                 model.error = None;
             }
         });
@@ -358,6 +360,7 @@ fn status_header(
 
 fn inactive_network_list(ui: &mut egui::Ui, model: &Model, actions: &UnboundedSender<Action>) {
     let inactive: Vec<_> = model
+        .server
         .status
         .networks
         .iter()
@@ -391,7 +394,7 @@ fn status_controls(
     show_return_local: bool,
     primary_resume: bool,
 ) {
-    if primary_resume && has_network && model.status.capture != "on" {
+    if primary_resume && has_network && model.server.status.capture != "on" {
         let width = ui.available_width();
         if AgentApp::primary_button(ui, t(Key::StatusResumeCapture), width).clicked() {
             let _ = actions.send(Action::Resume);
@@ -399,7 +402,7 @@ fn status_controls(
         ui.add_space(6.0);
     }
     ui.horizontal_wrapped(|ui| {
-        if model.status.capture == "on" {
+        if model.server.status.capture == "on" {
             if AgentApp::secondary_button(ui, t(Key::StatusPause), 104.0).clicked() {
                 let _ = actions.send(Action::Suspend);
             }
@@ -409,7 +412,7 @@ fn status_controls(
         {
             let _ = actions.send(Action::Resume);
         }
-        if show_return_local && model.status.outbound.is_some() {
+        if show_return_local && model.server.status.outbound.is_some() {
             let enabled = action_enabled(model, &Action::ReleaseTarget);
             if AgentApp::secondary_button_enabled(ui, t(Key::CommonReturnLocal), 130.0, enabled)
                 .clicked()
@@ -421,7 +424,7 @@ fn status_controls(
             }
         }
         if has_network {
-            if model.status.presence == "away" {
+            if model.server.status.presence == "away" {
                 let enabled = action_enabled(model, &Action::ResumeNetwork);
                 if AgentApp::secondary_button_enabled(
                     ui,
@@ -436,7 +439,7 @@ fn status_controls(
                 if !enabled {
                     pending_indicator(ui);
                 }
-            } else if model.status.presence == "active" {
+            } else if model.server.status.presence == "active" {
                 let enabled = action_enabled(model, &Action::Away);
                 if AgentApp::secondary_button_enabled(ui, t(Key::StatusAway), 118.0, enabled)
                     .clicked()
@@ -497,12 +500,12 @@ fn destructive_network_actions(
 fn emergency_footer(ui: &mut egui::Ui, model: &Model) {
     ui.add_space(12.0);
     ui.horizontal_wrapped(|ui| {
-        if model.status.capture != "on" {
+        if model.server.status.capture != "on" {
             ui.label(label(t(Key::StatusCapturePausedLabel)));
         }
         ui.label(label(t(Key::StatusEmergencyFocus)));
         ui.label(
-            egui::RichText::new(emergency_summary_label(&model.status))
+            egui::RichText::new(emergency_summary_label(&model.server.status))
                 .family(semibold_family())
                 .size(SECONDARY_SIZE)
                 .color(MUTED),
@@ -606,15 +609,15 @@ fn single_device_status_view(
         AgentApp::status_row(
             ui,
             t(Key::StatusParticipation),
-            participation_label(&model.status.presence),
-            model.status.presence == "active",
+            participation_label(&model.server.status.presence),
+            model.server.status.presence == "active",
         );
         AgentApp::status_row(ui, t(Key::StatusNetwork), &network_name, network.is_some());
         AgentApp::status_row(
             ui,
             t(Key::StatusCapture),
-            capture_label(&model.status.capture),
-            model.status.capture == "on",
+            capture_label(&model.server.status.capture),
+            model.server.status.capture == "on",
         );
         ui.add_space(12.0);
         let width = ui.available_width();
@@ -644,8 +647,8 @@ fn multi_device_status_view(
         &status_sentence(model),
         actions,
     );
-    if model.status.session == "blocked" {
-        if let Some(reason) = model.status.capture_block_reason.as_deref() {
+    if model.server.status.session == "blocked" {
+        if let Some(reason) = model.server.status.capture_block_reason.as_deref() {
             ui.add_space(4.0);
             ui.label(body(i18n::format(
                 Key::StatusBlockedReason,
@@ -656,7 +659,7 @@ fn multi_device_status_view(
     ui.add_space(12.0);
     AgentApp::focus_map(ui, model);
     ui.add_space(14.0);
-    let count = paired_device_count(&model.status).to_string();
+    let count = paired_device_count(&model.server.status).to_string();
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         device_name_control(ui, model, actions);
@@ -664,15 +667,15 @@ fn multi_device_status_view(
         AgentApp::status_row(
             ui,
             t(Key::StatusParticipation),
-            participation_label(&model.status.presence),
-            model.status.presence == "active",
+            participation_label(&model.server.status.presence),
+            model.server.status.presence == "active",
         );
         AgentApp::status_row(ui, t(Key::StatusNetwork), &network_name, network.is_some());
         AgentApp::status_row(
             ui,
             t(Key::StatusCapture),
-            capture_label(&model.status.capture),
-            model.status.capture == "on",
+            capture_label(&model.server.status.capture),
+            model.server.status.capture == "on",
         );
         AgentApp::status_row(
             ui,
@@ -700,10 +703,16 @@ impl AgentApp {
             egui::Stroke::new(1.5_f32, INK),
             egui::StrokeKind::Inside,
         );
-        let focus_peer = model.status.peer.as_deref();
+        let focus_peer = model.server.status.peer.as_deref();
         let remote_focus = focus_peer.is_some();
-        let peer =
-            focus_peer.or_else(|| model.status.peers.first().map(|peer| peer.peer_id.as_str()));
+        let peer = focus_peer.or_else(|| {
+            model
+                .server
+                .status
+                .peers
+                .first()
+                .map(|peer| peer.peer_id.as_str())
+        });
         let node_w = ((width - 112.0) / 2.0).clamp(120.0, 176.0);
         let node_h = 58.0;
         let y = rect.center().y - 2.0;
@@ -734,7 +743,7 @@ impl AgentApp {
             ));
         }
 
-        let local_label = local_device_label(&model.status);
+        let local_label = local_device_label(&model.server.status);
         Self::map_node(
             &painter,
             local,
@@ -742,7 +751,7 @@ impl AgentApp {
             t(Key::StatusLocalNode),
             &local_label,
         );
-        let names = DeviceDirectory::from_status(&model.status);
+        let names = DeviceDirectory::from_status(&model.server.status);
         let remote_label = peer
             .map(|id| names.label(id))
             .unwrap_or_else(|| t(Key::StatusNotPaired).to_owned());
@@ -758,7 +767,7 @@ impl AgentApp {
             &remote_label,
         );
 
-        let caption = if model.status.capture != "on" {
+        let caption = if model.server.status.capture != "on" {
             Key::StatusInputNotForwarded
         } else if remote_focus {
             Key::StatusInputRouted
@@ -837,6 +846,7 @@ impl AgentApp {
 mod tests {
     use super::*;
     use crate::i18n::{Lang, set_lang};
+    use crate::model::ServerState;
 
     fn collect_text_centers(shape: &egui::Shape, texts: &mut Vec<(String, egui::Pos2)>) {
         match shape {
@@ -999,30 +1009,32 @@ mod tests {
         let local = "01".repeat(16);
         let remote = "02".repeat(16);
         Model {
-            status: limina_ipc::Status {
-                role: "local".to_owned(),
-                local_peer_id: local,
-                local_name: Some("Studio".to_owned()),
-                active_network: Some("net-1".to_owned()),
-                networks: vec![limina_ipc::NetworkView {
-                    id: "net-1".to_owned(),
-                    name: "Home".to_owned(),
-                    active: true,
-                    closed: false,
-                    membership_epoch: 1,
-                    members: Vec::new(),
-                    topology: None,
-                }],
-                presence: "active".to_owned(),
-                capture: "on".to_owned(),
-                capture_effective: true,
-                peers: vec![limina_ipc::PeerView {
-                    peer_id: remote,
-                    name: "Laptop".to_owned(),
-                    address: None,
-                    connected: true,
-                }],
-                ..Default::default()
+            server: ServerState {
+                status: limina_ipc::Status {
+                    role: "local".to_owned(),
+                    local_peer_id: local,
+                    local_name: Some("Studio".to_owned()),
+                    active_network: Some("net-1".to_owned()),
+                    networks: vec![limina_ipc::NetworkView {
+                        id: "net-1".to_owned(),
+                        name: "Home".to_owned(),
+                        active: true,
+                        closed: false,
+                        membership_epoch: 1,
+                        members: Vec::new(),
+                        topology: None,
+                    }],
+                    presence: "active".to_owned(),
+                    capture: "on".to_owned(),
+                    capture_effective: true,
+                    peers: vec![limina_ipc::PeerView {
+                        peer_id: remote,
+                        name: "Laptop".to_owned(),
+                        address: None,
+                        connected: true,
+                    }],
+                    ..Default::default()
+                },
             },
             ..Default::default()
         }
@@ -1032,8 +1044,8 @@ mod tests {
     fn blocked_session_overrides_the_hero_and_surfaces_the_reason() {
         set_lang(Lang::En);
         let mut model = online_multi_model();
-        model.status.session = "blocked".to_owned();
-        model.status.capture_block_reason =
+        model.server.status.session = "blocked".to_owned();
+        model.server.status.capture_block_reason =
             Some("foreground window has higher integrity".to_owned());
         assert_eq!(focus_title(&model), Key::StatusTitleBlocked);
         assert_eq!(focus_detail(&model), Key::StatusBlockedDetail);
@@ -1100,23 +1112,23 @@ mod tests {
         assert_eq!(focus_detail(&offline), offline_detail_key());
 
         let mut welcome = Model::default();
-        welcome.status.role = "local".to_owned();
+        welcome.server.status.role = "local".to_owned();
         assert_eq!(focus_title(&welcome), Key::StatusWelcomeTitle);
         assert_eq!(focus_detail(&welcome), Key::StatusWelcomeDetail);
 
         let mut single = welcome.clone();
-        single.status.active_network = Some("net-1".to_owned());
+        single.server.status.active_network = Some("net-1".to_owned());
         assert_eq!(focus_title(&single), Key::StatusSingleDeviceTitle);
         assert_eq!(focus_detail(&single), Key::StatusSingleDeviceDetail);
 
         let mut model = online_multi_model();
         assert_eq!(focus_title(&model), Key::StatusTitleThisScreen);
         assert_eq!(focus_detail(&model), Key::StatusDetailThisScreen);
-        model.status.capture = "off".to_owned();
+        model.server.status.capture = "off".to_owned();
         assert_eq!(focus_title(&model), Key::StatusTitleCaptureOff);
         assert_eq!(focus_detail(&model), Key::StatusDetailCaptureOff);
-        model.status.capture = "on".to_owned();
-        model.status.peer = Some("02".repeat(16));
+        model.server.status.capture = "on".to_owned();
+        model.server.status.peer = Some("02".repeat(16));
         assert_eq!(focus_title(&model), Key::StatusTitleRemote);
         assert_eq!(focus_detail(&model), Key::StatusDetailRemote);
     }
@@ -1124,23 +1136,23 @@ mod tests {
     #[test]
     fn status_sentence_uses_real_device_and_network_names() {
         let mut multi = online_multi_model();
-        multi.status.peer = Some("02".repeat(16));
+        multi.server.status.peer = Some("02".repeat(16));
         let sentence = status_sentence(&multi);
         assert!(sentence.contains("Laptop"));
         assert!(sentence.contains("Studio"));
         assert!(!sentence.contains(&"02".repeat(16)));
         assert!(!sentence.contains(&"01".repeat(16)));
 
-        multi.status.peer = None;
+        multi.server.status.peer = None;
         assert!(status_sentence(&multi).contains("Studio"));
 
-        multi.status.session = "blocked".to_owned();
+        multi.server.status.session = "blocked".to_owned();
         assert!(status_sentence(&multi).contains("Studio"));
 
         let mut single = Model::default();
-        single.status.role = "local".to_owned();
-        single.status.active_network = Some("net-1".to_owned());
-        single.status.networks = vec![limina_ipc::NetworkView {
+        single.server.status.role = "local".to_owned();
+        single.server.status.active_network = Some("net-1".to_owned());
+        single.server.status.networks = vec![limina_ipc::NetworkView {
             id: "net-1".to_owned(),
             name: "Home".to_owned(),
             active: true,
@@ -1158,9 +1170,9 @@ mod tests {
         AgentApp::install_style(&ctx);
         let (actions, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut welcome = Model::default();
-        welcome.status.role = "local".to_owned();
+        welcome.server.status.role = "local".to_owned();
         let mut single = welcome.clone();
-        single.status.active_network = Some("net-1".to_owned());
+        single.server.status.active_network = Some("net-1".to_owned());
         for mut model in [Model::default(), welcome, single, online_multi_model()] {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(

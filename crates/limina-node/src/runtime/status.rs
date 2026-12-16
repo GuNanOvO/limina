@@ -143,6 +143,7 @@ impl Runtime {
             status.watchdog_threshold = self.settings.watchdog_threshold;
             status.local_name = Some(self.network.name.clone());
         }
+        self.shared_status.mark_dirty();
     }
 }
 

@@ -1,3 +1,4 @@
+use crate::status_feed::StatusFeed;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -103,7 +104,7 @@ async fn update_discovery_pairing(
 pub(crate) struct PairingService {
     pub(crate) identity: Arc<Identity>,
     pub(crate) store: Arc<Mutex<PeerStore>>,
-    pub(crate) status: Arc<Mutex<Status>>,
+    pub(crate) status: Arc<StatusFeed>,
     pub(crate) local: PeerId,
     pub(crate) default_listen: String,
     pub(crate) session_port: u16,
@@ -307,7 +308,7 @@ fn format_peer_address(ip: std::net::IpAddr, port: u16) -> String {
 /// the pairing task. Status peers are already scoped to the active network and
 /// carry the runtime's authoritative connected flags.
 fn connected_peers(
-    status: &Arc<Mutex<Status>>,
+    status: &Arc<StatusFeed>,
     networks: &Arc<Mutex<NetworkState>>,
     store: &Arc<Mutex<PeerStore>>,
 ) -> HashSet<PeerId> {
@@ -1469,7 +1470,7 @@ mod lifecycle_tests {
         PairingService {
             identity,
             store,
-            status: Arc::new(Mutex::new(Status::default())),
+            status: Arc::new(StatusFeed::new(Status::default())),
             local,
             default_listen: "127.0.0.1:0".to_owned(),
             session_port: 0,

@@ -53,6 +53,13 @@ fn encode_frame(payload: &serde_json::Value) -> Result<Vec<u8>, serde_json::Erro
 
 const STATUS_FRAME: &[u8] = b"{\"cmd\":\"status\"}\n";
 
+/// Greeting frame sent first on every control connection.
+pub(crate) fn hello_frame() -> Result<Vec<u8>, serde_json::Error> {
+    let mut line = serde_json::to_vec(&limina_ipc::hello_command(env!("CARGO_PKG_VERSION")))?;
+    line.push(b'\n');
+    Ok(line)
+}
+
 /// A hint is tried once, then retried once on a fresh connection.
 const FORWARD_ATTEMPTS: usize = 2;
 
