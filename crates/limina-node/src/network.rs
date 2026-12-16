@@ -56,11 +56,16 @@ impl NetworkState {
         self.removed_members.clone()
     }
 
+    fn lock_state(&self) -> Result<limina_config::ConfigStateLock, Box<dyn std::error::Error>> {
+        Ok(limina_config::lock_config_state(self.store.path())?)
+    }
+
     pub fn remember_removed_member(&mut self, peer: PeerId) {
         self.removed_members.insert(peer);
     }
 
     pub fn clear_removed_member(&mut self, peer: PeerId) -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         if self.removed_members.remove(&peer) {
             self.persist_removed_members()?;
         }
@@ -82,6 +87,7 @@ impl NetworkState {
     }
 
     pub fn create(&mut self, name: &str) -> Result<(String, bool), Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let id = random_network_id()?;
         let topology = Topology::empty(self.local, &self.local_name);
         let mut record = NetworkRecord::new(id.clone(), name)?;
@@ -97,6 +103,7 @@ impl NetworkState {
     }
 
     pub fn create_active(&mut self, name: &str) -> Result<String, Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let (id, _) = self.create(name)?;
         if self.store.active() != Some(id.as_str()) {
             let topology = self
@@ -118,6 +125,7 @@ impl NetworkState {
     }
 
     pub fn ensure_active(&mut self, name: &str) -> Result<String, Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         if let Some(id) = self.store.active().map(ToOwned::to_owned) {
             if self.topology.is_none() {
                 self.topology = Some(Topology::empty(self.local, &self.local_name));
@@ -138,6 +146,7 @@ impl NetworkState {
     }
 
     pub fn activate(&mut self, id: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let record = self.store.get(id).ok_or("unknown network")?;
         if record.closed {
             return Err("network is closed".into());
@@ -166,6 +175,7 @@ impl NetworkState {
         name: &str,
         topology: TopologyAnnounce,
     ) -> Result<bool, Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let existing = self.store.get(id).cloned();
         if existing.as_ref().is_some_and(|network| network.closed) {
             return Err("network is closed".into());
@@ -215,6 +225,7 @@ impl NetworkState {
     /// Remove any known non-closed network. Dormant networks do not touch the
     /// active topology; the active network clears the materialized topology.
     pub fn leave_network(&mut self, id: &str) -> Result<bool, Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let Some(record) = self.store.get(id) else {
             return Ok(false);
         };
@@ -235,6 +246,7 @@ impl NetworkState {
         id: &str,
         epoch: u64,
     ) -> Result<bool, Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let Some(record) = self.store.get(id) else {
             return Ok(false);
         };
@@ -256,6 +268,7 @@ impl NetworkState {
         id: &str,
         raw_name: &str,
     ) -> Result<String, Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         if raw_name.chars().any(char::is_control) {
             return Err("network name must be 1-128 bytes without control characters".into());
         }
@@ -279,6 +292,7 @@ impl NetworkState {
 
     /// Remove the active network from this node. Other networks stay dormant.
     pub fn leave_active(&mut self) -> Result<Option<String>, Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let Some(id) = self.store.active().map(ToOwned::to_owned) else {
             return Ok(None);
         };
@@ -292,6 +306,7 @@ impl NetworkState {
         &mut self,
         epoch: u64,
     ) -> Result<Option<String>, Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let Some(id) = self.store.active().map(ToOwned::to_owned) else {
             return Ok(None);
         };
@@ -302,6 +317,7 @@ impl NetworkState {
     }
 
     pub fn close_remote(&mut self, id: &str, epoch: u64) -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let was_active = self.store.active() == Some(id);
         self.store.mark_closed(id, epoch)?;
         if was_active {
@@ -320,6 +336,7 @@ impl NetworkState {
     }
 
     pub fn raise_membership_epoch(&mut self, epoch: u64) -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let Some(id) = self.store.active().map(ToOwned::to_owned) else {
             return Ok(());
         };
@@ -337,6 +354,7 @@ impl NetworkState {
         peer: PeerId,
         presence: NodePresence,
     ) -> Result<Option<TopologyAnnounce>, Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let Some(topology) = self.topology.as_mut() else {
             return Ok(None);
         };
@@ -365,6 +383,7 @@ impl NetworkState {
         announce: TopologyAnnounce,
         epoch: u64,
     ) -> Result<bool, Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let current = self.membership_epoch();
         if epoch < current {
             return Ok(false);
@@ -397,6 +416,7 @@ impl NetworkState {
         &mut self,
         announce: TopologyAnnounce,
     ) -> Result<bool, Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let Some(topology) = self.topology.as_mut() else {
             return Ok(false);
         };
@@ -414,6 +434,7 @@ impl NetworkState {
         &mut self,
         announcement: TopologyAnnounce,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let topology = Topology::from_announcement(announcement)?;
         let previous = self.topology.replace(topology);
         if let Err(err) = self.persist_topology() {
@@ -431,6 +452,7 @@ impl NetworkState {
         &mut self,
         peer: PeerId,
     ) -> Result<Option<TopologyAnnounce>, Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let local = self.local;
         let Some(mut topology) = self.topology.clone() else {
             return Ok(None);
@@ -531,6 +553,7 @@ impl NetworkState {
         peer: PeerId,
         name: &str,
     ) -> Result<Option<TopologyAnnounce>, Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let was_removed = self.removed_members.remove(&peer);
         let local = self.local;
         let changed = {
@@ -559,6 +582,7 @@ impl NetworkState {
         &mut self,
         peer: PeerId,
     ) -> Result<Option<TopologyAnnounce>, Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let local = self.local;
         let changed = {
             let Some(topology) = self.topology.as_mut() else {
@@ -587,6 +611,7 @@ impl NetworkState {
     /// and placeholder member names. This is a migration, not an ownership or
     /// authorization decision.
     pub fn migrate_names(&mut self, device_name: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let ids: Vec<String> = self
             .store
             .iter()
@@ -622,6 +647,7 @@ impl NetworkState {
     }
 
     pub fn set_local_name(&mut self, name: &str) {
+        let _lock = limina_config::lock_config_state(self.store.path()).ok();
         self.local_name = name.to_owned();
         let local = self.local;
         let changed = {
@@ -648,6 +674,7 @@ impl NetworkState {
         peers: &PeerStore,
         layout: Option<&limina_proto::LayoutAnnounce>,
     ) -> Result<String, Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
         let id = create_legacy_id();
         let mut topology = Topology::empty(self.local, &self.local_name);
         for peer in peers.iter() {
@@ -730,6 +757,79 @@ fn random_network_id() -> Result<String, Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use limina_config::PeerRecord;
+
+    #[test]
+    fn concurrent_peer_and_network_transactions_keep_membership_consistent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let peers_path = dir.path().join("peers.toml");
+        let networks_path = dir.path().join("networks.toml");
+        let local = PeerId([0; 16]);
+        let network = "office";
+        {
+            let mut networks = NetworkStore::load(&networks_path).expect("networks");
+            networks.ensure(network, "Office").expect("ensure");
+            let mut record = networks.get(network).expect("record").clone();
+            record.topology = Some(Topology::empty(local, "local").announcement());
+            networks.upsert(record).expect("save topology");
+            networks
+                .set_active(Some(network.to_owned()))
+                .expect("active");
+        }
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for worker in 1..=8u8 {
+            let peers_path = peers_path.clone();
+            let networks_path = networks_path.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || -> Result<(), String> {
+                barrier.wait();
+                let peer = PeerId([worker; 16]);
+                let name = format!("peer-{worker:02}");
+                for _ in 0..20 {
+                    let _lock = limina_config::lock_config_state(&peers_path)
+                        .map_err(|err| err.to_string())?;
+                    let mut peers = PeerStore::load(&peers_path).map_err(|err| err.to_string())?;
+                    let mut state = NetworkState::load(
+                        NetworkStore::load(&networks_path).map_err(|err| err.to_string())?,
+                        local,
+                    )
+                    .map_err(|err| err.to_string())?;
+                    let record = PeerRecord::new(peer, name.clone(), None)
+                        .map_err(|err| err.to_string())?
+                        .with_network(network)
+                        .map_err(|err| err.to_string())?;
+                    peers.upsert(record).map_err(|err| err.to_string())?;
+                    state
+                        .add_member(peer, &name)
+                        .map_err(|err| err.to_string())?;
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("join").expect("worker result");
+        }
+        let peers = PeerStore::load(&peers_path).expect("peers");
+        let state =
+            NetworkState::load(NetworkStore::load(&networks_path).expect("networks"), local)
+                .expect("state");
+        let members: std::collections::HashSet<PeerId> = peers
+            .iter_network(network)
+            .map(|peer| peer.peer_id)
+            .collect();
+        assert_eq!(members.len(), 8);
+        let topology_members: std::collections::HashSet<PeerId> = state
+            .topology()
+            .expect("topology")
+            .nodes()
+            .iter()
+            .map(|node| node.peer)
+            .collect();
+        let mut expected = members;
+        expected.insert(local);
+        assert_eq!(topology_members, expected);
+    }
 
     #[test]
     fn creating_and_switching_keeps_one_active() {

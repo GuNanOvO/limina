@@ -245,21 +245,41 @@ impl LocalSettings {
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        #[derive(Deserialize, Default)]
+        struct SchemaProbe {
+            #[serde(default)]
+            schema_version: u32,
+        }
         let path = path.as_ref();
+        let parent_exists = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .is_none_or(Path::exists);
+        if !parent_exists {
+            return Ok(Self::default());
+        }
+        let _lock = lock_config_state(path)?;
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(err) => return Err(ConfigError::Io(err)),
         };
+        let probe: SchemaProbe = toml::from_str(&text)?;
+        if probe.schema_version > CONFIG_SCHEMA_VERSION {
+            return Err(ConfigError::UnsupportedSchemaVersion(probe.schema_version));
+        }
         let settings: Self = toml::from_str(&text)?;
         settings.validate()?;
         Ok(settings)
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
+        let path = path.as_ref();
         self.validate()?;
-        let text = toml::to_string_pretty(self)?;
-        write_private(path.as_ref(), text.as_bytes())?;
+        let mut text = toml::to_string_pretty(self)?;
+        text = format!("schema_version = {CONFIG_SCHEMA_VERSION}\n{text}");
+        let _lock = lock_config_state(path)?;
+        write_private(path, text.as_bytes())?;
         Ok(())
     }
 

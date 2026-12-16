@@ -1,5 +1,5 @@
 use super::*;
-use crate::identity::{ensure_private_dir, hex_decode, hex_encode, write_private};
+use crate::identity::{hex_decode, hex_encode, write_private};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerRecord {
@@ -73,6 +73,8 @@ impl PeerRecord {
 #[derive(Debug, Serialize, Deserialize, Default)]
 struct StoreFile {
     #[serde(default)]
+    schema_version: u32,
+    #[serde(default)]
     peers: Vec<StoredPeer>,
 }
 
@@ -102,6 +104,17 @@ pub struct PeerStore {
 impl PeerStore {
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, ConfigError> {
         let path = path.into();
+        let parent_exists = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .is_none_or(Path::exists);
+        if !parent_exists {
+            return Ok(Self {
+                path,
+                peers: Vec::new(),
+            });
+        }
+        let _lock = lock_config_state(&path)?;
         if !path.exists() {
             return Ok(Self {
                 path,
@@ -109,6 +122,15 @@ impl PeerStore {
             });
         }
         let text = fs::read_to_string(&path)?;
+        #[derive(Deserialize, Default)]
+        struct SchemaProbe {
+            #[serde(default)]
+            schema_version: u32,
+        }
+        let probe: SchemaProbe = toml::from_str(&text)?;
+        if probe.schema_version > CONFIG_SCHEMA_VERSION {
+            return Err(ConfigError::UnsupportedSchemaVersion(probe.schema_version));
+        }
         let file: StoreFile = toml::from_str(&text)?;
         let mut peers = Vec::with_capacity(file.peers.len());
         for stored in file.peers {
@@ -284,29 +306,15 @@ impl PeerStore {
         Ok(removed)
     }
 
-    fn lock(&self) -> Result<File, ConfigError> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                ensure_private_dir(parent)?;
-            }
-        }
-        let lock_path = self.path.with_extension("lock");
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(lock_path)?;
-        file.lock_exclusive()?;
-        Ok(file)
+    fn lock(&self) -> Result<ConfigStateLock, ConfigError> {
+        lock_config_state(&self.path)
     }
 
     fn save(&self) -> Result<(), ConfigError> {
         let mut peers: Vec<&PeerRecord> = self.peers.iter().collect();
         peers.sort_by_key(|peer| peer.peer_id.0);
         let file = StoreFile {
+            schema_version: CONFIG_SCHEMA_VERSION,
             peers: peers
                 .into_iter()
                 .map(|peer| StoredPeer {
@@ -410,6 +418,8 @@ impl NetworkRecord {
 
 #[derive(Debug, Serialize, Deserialize, Default)]
 struct NetworksFile {
+    #[serde(default)]
+    schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active: Option<String>,
     #[serde(default)]
@@ -427,6 +437,18 @@ pub struct NetworkStore {
 impl NetworkStore {
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, ConfigError> {
         let path = path.into();
+        let parent_exists = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .is_none_or(Path::exists);
+        if !parent_exists {
+            return Ok(Self {
+                path,
+                active: None,
+                networks: Vec::new(),
+            });
+        }
+        let _lock = lock_config_state(&path)?;
         if !path.exists() {
             return Ok(Self {
                 path,
@@ -435,6 +457,15 @@ impl NetworkStore {
             });
         }
         let text = fs::read_to_string(&path)?;
+        #[derive(Deserialize, Default)]
+        struct SchemaProbe {
+            #[serde(default)]
+            schema_version: u32,
+        }
+        let probe: SchemaProbe = toml::from_str(&text)?;
+        if probe.schema_version > CONFIG_SCHEMA_VERSION {
+            return Err(ConfigError::UnsupportedSchemaVersion(probe.schema_version));
+        }
         let file: NetworksFile = toml::from_str(&text)?;
         let mut store = Self {
             path,
@@ -470,6 +501,7 @@ impl NetworkStore {
     }
 
     pub fn set_active(&mut self, id: Option<String>) -> Result<(), ConfigError> {
+        let _lock = lock_config_state(&self.path)?;
         if let Some(id) = id.as_deref() {
             let network = self.get(id).ok_or(ConfigError::UnknownNetwork)?;
             if network.closed {
@@ -502,6 +534,7 @@ impl NetworkStore {
     }
 
     pub fn upsert(&mut self, record: NetworkRecord) -> Result<(), ConfigError> {
+        let _lock = lock_config_state(&self.path)?;
         if record.id.is_empty() || record.id.len() > 64 || record.id == INACTIVE_NETWORK {
             return Err(ConfigError::InvalidNetworkId);
         }
@@ -526,6 +559,7 @@ impl NetworkStore {
     }
 
     pub fn remove(&mut self, id: &str) -> Result<bool, ConfigError> {
+        let _lock = lock_config_state(&self.path)?;
         let before = self.networks.len();
         self.networks.retain(|network| network.id != id);
         let removed = self.networks.len() != before;
@@ -539,6 +573,7 @@ impl NetworkStore {
     }
 
     pub fn mark_closed(&mut self, id: &str, epoch: u64) -> Result<(), ConfigError> {
+        let _lock = lock_config_state(&self.path)?;
         let index = self
             .networks
             .iter()
@@ -590,6 +625,7 @@ impl NetworkStore {
         let mut networks: Vec<&NetworkRecord> = self.networks.iter().collect();
         networks.sort_by(|left, right| left.id.cmp(&right.id));
         let file = NetworksFile {
+            schema_version: CONFIG_SCHEMA_VERSION,
             active: self.active.clone(),
             networks: networks.into_iter().cloned().collect(),
         };

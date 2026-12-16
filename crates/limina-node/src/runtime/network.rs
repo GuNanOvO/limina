@@ -163,19 +163,24 @@ impl Runtime {
                 return;
             }
             let tombstone_epoch = epoch.max(current_epoch.saturating_add(1));
-            let closed = self
-                .network
-                .network_state
-                .lock()
-                .expect("network state mutex")
-                .close_network(&network, tombstone_epoch)
-                .unwrap_or(false);
+            let closed = {
+                let mut state = self
+                    .network
+                    .network_state
+                    .lock()
+                    .expect("network state mutex");
+                let mut store = self.network.peer_store.lock().expect("peer store mutex");
+                let _config_lock = limina_config::lock_config_state(store.path());
+                let closed = state
+                    .close_network(&network, tombstone_epoch)
+                    .unwrap_or(false);
+                if closed {
+                    let _ = store.remove_network(&network);
+                }
+                closed
+            };
             if !closed {
                 return;
-            }
-            {
-                let mut store = self.network.peer_store.lock().expect("peer store mutex");
-                let _ = store.remove_network(&network);
             }
             self.network.pairing.cancel_for_network(&network).await;
             if self.network.away_network.as_deref() == Some(network.as_str()) {
@@ -207,7 +212,10 @@ impl Runtime {
                 .network_state
                 .lock()
                 .expect("network state mutex");
+            let mut store = self.network.peer_store.lock().expect("peer store mutex");
+            let _config_lock = limina_config::lock_config_state(store.path());
             let _ = state.close_remote(&network, tombstone_epoch);
+            let _ = store.remove_network(&network);
         }
         self.network.pairing.cancel_for_network(&network).await;
         self.release_all_leases(RejectReason::Unreachable).await;
@@ -234,10 +242,6 @@ impl Runtime {
             self.local,
             &self.focus_state.focus_generation_path,
         );
-        {
-            let mut store = self.network.peer_store.lock().expect("peer store mutex");
-            let _ = store.remove_network(&network);
-        }
         // Relay the durable tombstone to every connected member before the
         // mesh tears down this network. Recipients that already applied it
         // ignore duplicates.
@@ -303,6 +307,7 @@ impl Runtime {
                 .network_state
                 .lock()
                 .expect("network state mutex");
+            let _config_lock = limina_config::lock_config_state(state.store().path());
             let applied = state.apply_topology(topology).is_ok();
             if applied {
                 let local_presence = if self.network.network_presence == NetworkPresence::Away {
@@ -359,14 +364,15 @@ impl Runtime {
             return;
         }
         if !active {
-            let _ = self
-                .network
-                .network_state
-                .lock()
-                .expect("network state mutex")
-                .leave_network(&network);
             {
+                let mut state = self
+                    .network
+                    .network_state
+                    .lock()
+                    .expect("network state mutex");
                 let mut store = self.network.peer_store.lock().expect("peer store mutex");
+                let _config_lock = limina_config::lock_config_state(store.path());
+                let _ = state.leave_network(&network);
                 let _ = store.remove_network(&network);
             }
             if self.network.away_network.as_deref() == Some(network.as_str()) {
@@ -392,14 +398,20 @@ impl Runtime {
             .map(|record| record.membership_epoch)
             .unwrap_or(1);
         self.network.clear_discovery_announcement_network();
-        // Retire the durable active entry before waiting on helpers so a
-        // concurrent pairing join cannot recreate the network we are leaving.
-        let _ = self
-            .network
-            .network_state
-            .lock()
-            .expect("network state mutex")
-            .leave_active();
+        // Retire the durable active entry and its peer pins before waiting on
+        // helpers so a concurrent pairing join cannot recreate the network we
+        // are leaving.
+        {
+            let mut state = self
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
+            let mut store = self.network.peer_store.lock().expect("peer store mutex");
+            let _config_lock = limina_config::lock_config_state(store.path());
+            let _ = state.leave_active();
+            let _ = store.remove_network(&network);
+        }
         self.network.pairing.cancel_for_network(&network).await;
         self.release_all_leases(RejectReason::Unreachable).await;
         // Queued reliable control frames drain ahead of SetNetwork teardown;
@@ -438,10 +450,6 @@ impl Runtime {
             self.local,
             &self.focus_state.focus_generation_path,
         );
-        {
-            let mut store = self.network.peer_store.lock().expect("peer store mutex");
-            let _ = store.remove_network(&network);
-        }
         self.network.connected.clear();
         self.last_input.clear();
         self.mesh.set_network("__inactive__");
@@ -641,6 +649,7 @@ impl Runtime {
                 .network_state
                 .lock()
                 .expect("network state mutex");
+            let _config_lock = limina_config::lock_config_state(state.store().path());
             state.activate(id).map_err(|err| err.to_string())?;
             let _ = state.set_local_presence(NodePresence::Active);
         }
@@ -930,13 +939,20 @@ impl Runtime {
             return;
         }
         if !active {
-            let closed = self
-                .network
-                .network_state
-                .lock()
-                .expect("network state mutex")
-                .close_network(&network, epoch)
-                .unwrap_or(false);
+            let closed = {
+                let mut state = self
+                    .network
+                    .network_state
+                    .lock()
+                    .expect("network state mutex");
+                let mut store = self.network.peer_store.lock().expect("peer store mutex");
+                let _config_lock = limina_config::lock_config_state(store.path());
+                let closed = state.close_network(&network, epoch).unwrap_or(false);
+                if closed {
+                    let _ = store.remove_network(&network);
+                }
+                closed
+            };
             if !closed {
                 let _ = reply.send(
                     Reply::coded(
@@ -948,10 +964,6 @@ impl Runtime {
                 return;
             }
             self.network.pairing.cancel_for_network(&network).await;
-            {
-                let mut store = self.network.peer_store.lock().expect("peer store mutex");
-                let _ = store.remove_network(&network);
-            }
             self.mesh
                 .broadcast(MeshMessage::NetworkClosed {
                     network: network.clone(),
@@ -973,14 +985,20 @@ impl Runtime {
             return;
         }
         self.network.clear_discovery_announcement_network();
-        // Persist the tombstone before awaiting helper teardown so a
-        // concurrent pairing join cannot enter the closing network.
-        let _ = self
-            .network
-            .network_state
-            .lock()
-            .expect("network state mutex")
-            .close_active(epoch);
+        // Persist the tombstone and remove peer pins before awaiting helper
+        // teardown so a concurrent pairing join cannot enter the closing
+        // network or observe a torn membership.
+        {
+            let mut state = self
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
+            let mut store = self.network.peer_store.lock().expect("peer store mutex");
+            let _config_lock = limina_config::lock_config_state(store.path());
+            let _ = state.close_active(epoch);
+            let _ = store.remove_network(&network);
+        }
         self.network.pairing.cancel_for_network(&network).await;
         self.release_all_leases(RejectReason::Unreachable).await;
         // Reliable control frames queue ahead of SetNetwork on the mesh
@@ -1021,10 +1039,6 @@ impl Runtime {
             self.local,
             &self.focus_state.focus_generation_path,
         );
-        {
-            let mut store = self.network.peer_store.lock().expect("peer store mutex");
-            let _ = store.remove_network(&network);
-        }
         self.network.connected.clear();
         self.last_input.clear();
         self.mesh.set_network("__inactive__");
@@ -1146,10 +1160,11 @@ impl Runtime {
                 .network_state
                 .lock()
                 .expect("network state mutex");
+            let store = self.network.peer_store.lock().expect("peer store mutex");
+            let _config_lock = limina_config::lock_config_state(store.path());
             if guarded {
                 let expected_id = expected_network_id.as_deref().unwrap_or(network.as_str());
                 if state.active() != Some(expected_id) {
-                    drop(state);
                     let _ = reply.send(
                         Reply::coded(
                             ReplyCode::TopologyRejected,
@@ -1163,7 +1178,6 @@ impl Runtime {
             let current_revision = state.topology().map(|graph| graph.revision()).unwrap_or(0);
             if let Some(expected) = expected_revision {
                 if current_revision != expected {
-                    drop(state);
                     let _ = reply.send(
                         Reply::coded(
                             ReplyCode::TopologyRejected,
@@ -1174,14 +1188,10 @@ impl Runtime {
                     return;
                 }
             }
-            let allowed_now: std::collections::HashSet<PeerId> = {
-                let store = self.network.peer_store.lock().expect("peer store mutex");
-                std::iter::once(self.local)
-                    .chain(store.iter_network(&network).map(|peer| peer.peer_id))
-                    .collect()
-            };
+            let allowed_now: std::collections::HashSet<PeerId> = std::iter::once(self.local)
+                .chain(store.iter_network(&network).map(|peer| peer.peer_id))
+                .collect();
             if nodes != allowed_now {
-                drop(state);
                 let _ = reply.send(Reply::coded(
                     ReplyCode::TopologyMembersMismatch,
                     "topology must include exactly the active network members",
@@ -1434,6 +1444,8 @@ impl Runtime {
                     .network_state
                     .lock()
                     .expect("network state mutex");
+                let mut store = self.network.peer_store.lock().expect("peer store mutex");
+                let _config_lock = limina_config::lock_config_state(store.path());
                 if state.membership_epoch() != current_epoch
                     || state.topology().map(|topology| topology.announcement()) != local_topology
                 {
@@ -1445,9 +1457,6 @@ impl Runtime {
                     }
                 }
                 let _ = state.raise_membership_epoch(new_epoch);
-            }
-            {
-                let mut store = self.network.peer_store.lock().expect("peer store mutex");
                 for record in incoming_records.into_values() {
                     let _ = store.insert_if_absent(record);
                 }
@@ -1485,78 +1494,70 @@ impl Runtime {
                 .map(|node| node.peer)
                 .collect::<std::collections::HashSet<_>>()
         });
-        for (peer_id, record) in incoming_records {
-            if topology_nodes
-                .as_ref()
-                .is_some_and(|nodes| !nodes.contains(&peer_id))
-            {
-                continue;
-            }
+        {
+            let mut state = self
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
             let mut store = self.network.peer_store.lock().expect("peer store mutex");
-            if !store.contains_in(&network, record.peer_id) {
-                let _ = store.insert_if_absent(record);
-            }
-        }
-        if let Some(topology) = incoming_topology {
-            let allowed: std::collections::HashSet<PeerId> = {
-                let store = self.network.peer_store.lock().expect("peer store mutex");
-                std::iter::once(self.local)
-                    .chain(store.iter_network(&network).map(|peer| peer.peer_id))
-                    .collect()
-            };
-            let nodes: std::collections::HashSet<PeerId> =
-                topology.nodes.iter().map(|node| node.peer).collect();
-            // A snapshot from the same or an older membership epoch may add
-            // members but must not erase a node this daemon already removed.
-            // A genuinely newer epoch may shrink membership, which is how a
-            // quit/leave converges without waiting for a local timeout.
-            let membership_changed = local_topology_nodes != nodes;
-            let applied = if nodes.is_subset(&allowed)
-                && (epoch > current_epoch || (epoch == current_epoch && !membership_changed))
-            {
-                let mut state = self
-                    .network
-                    .network_state
-                    .lock()
-                    .expect("network state mutex");
-                let applied = state
-                    .apply_remote_topology(topology, epoch)
-                    .unwrap_or(false);
-                let _ = state.add_member(self.local, &self.network.name);
-                let local_presence = if self.network.network_presence == NetworkPresence::Away {
-                    NodePresence::Away
-                } else {
-                    NodePresence::Active
-                };
-                let _ = state.set_local_presence(local_presence);
-                applied
-            } else {
-                false
-            };
-            if applied && epoch > current_epoch {
+            let _config_lock = limina_config::lock_config_state(store.path());
+            for (peer_id, record) in incoming_records {
+                if topology_nodes
+                    .as_ref()
+                    .is_some_and(|nodes| !nodes.contains(&peer_id))
                 {
-                    let mut state = self
-                        .network
-                        .network_state
-                        .lock()
-                        .expect("network state mutex");
+                    continue;
+                }
+                if !store.contains_in(&network, record.peer_id) {
+                    let _ = store.insert_if_absent(record);
+                }
+            }
+            if let Some(topology) = incoming_topology {
+                let allowed: std::collections::HashSet<PeerId> = std::iter::once(self.local)
+                    .chain(store.iter_network(&network).map(|peer| peer.peer_id))
+                    .collect();
+                let nodes: std::collections::HashSet<PeerId> =
+                    topology.nodes.iter().map(|node| node.peer).collect();
+                // A snapshot from the same or an older membership epoch may add
+                // members but must not erase a node this daemon already removed.
+                // A genuinely newer epoch may shrink membership, which is how a
+                // quit/leave converges without waiting for a local timeout.
+                let membership_changed = local_topology_nodes != nodes;
+                let applied = if nodes.is_subset(&allowed)
+                    && (epoch > current_epoch || (epoch == current_epoch && !membership_changed))
+                {
+                    let applied = state
+                        .apply_remote_topology(topology, epoch)
+                        .unwrap_or(false);
+                    let _ = state.add_member(self.local, &self.network.name);
+                    let local_presence = if self.network.network_presence == NetworkPresence::Away {
+                        NodePresence::Away
+                    } else {
+                        NodePresence::Active
+                    };
+                    let _ = state.set_local_presence(local_presence);
+                    applied
+                } else {
+                    false
+                };
+                if applied && epoch > current_epoch {
                     for node in &nodes {
                         let _ = state.clear_removed_member(*node);
                     }
-                }
-                let mut store = self.network.peer_store.lock().expect("peer store mutex");
-                for record in store
-                    .iter_network(&network)
-                    .map(|record| record.peer_id)
-                    .collect::<Vec<_>>()
-                {
-                    if !nodes.contains(&record) && record != self.local {
-                        let _ = store.remove_in(&network, record);
+                    for record in store
+                        .iter_network(&network)
+                        .map(|record| record.peer_id)
+                        .collect::<Vec<_>>()
+                    {
+                        if !nodes.contains(&record) && record != self.local {
+                            let _ = store.remove_in(&network, record);
+                        }
                     }
                 }
-            }
-            if !applied && epoch < current_epoch {
-                tracing::debug!(target: "limina_node::runtime", peer=%hex(&peer.0), epoch, current_epoch, "stale snapshot topology rejected");
+                if !applied && epoch < current_epoch {
+                    tracing::debug!(target: "limina_node::runtime", peer=%hex(&peer.0), epoch, current_epoch, "stale snapshot topology rejected");
+                }
             }
         }
         refresh_network_status(
@@ -1663,6 +1664,7 @@ impl Runtime {
                 .network_state
                 .lock()
                 .expect("network state mutex");
+            let _config_lock = limina_config::lock_config_state(state.store().path());
             let added = state.add_member(peer, &peer_name);
             let active = state.set_presence(peer, NodePresence::Active);
             let placed = state.place_new_member(peer);
@@ -2269,8 +2271,12 @@ impl Runtime {
                 .network_state
                 .lock()
                 .expect("network state mutex");
+            let mut store = self.network.peer_store.lock().expect("peer store mutex");
+            let _config_lock = limina_config::lock_config_state(store.path());
             let _ = state.raise_membership_epoch(epoch);
-            state.remove_member(left)
+            let removed = state.remove_member(left);
+            let _ = store.remove_in(&network, left);
+            removed
         };
         if self
             .leases
@@ -2295,10 +2301,6 @@ impl Runtime {
             self.reject_input(left, lease.epoch as u32, 0, RejectReason::Unreachable)
                 .await;
             self.focus_state.sync_projection(&self.leases);
-        }
-        {
-            let mut store = self.network.peer_store.lock().expect("peer store mutex");
-            let _ = store.remove_in(&network, left);
         }
         if let Ok(Some(topology)) = removed {
             self.mesh

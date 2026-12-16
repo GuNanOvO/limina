@@ -6,9 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+limina-proto = { path = "../limina-proto" }
 rustls.workspace = true
 tokio-rustls.workspace = true
 rcgen.workspace = true
+ed25519-dalek.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 zeroize.workspace = true

@@ -22,6 +22,9 @@ pub const INACTIVE_NETWORK: &str = "__inactive__";
 const ENABLED_FILE: &str = "enabled";
 const TLS_CERT_FILE: &str = "tls.cert";
 const TLS_KEY_FILE: &str = "tls.key";
+const STATE_LOCK_FILE: &str = "state.lock";
+/// Current on-disk schema for peers, networks, and local settings.
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const MAX_PEER_NAME: usize = 128;
 const MAX_PEER_ADDRESS: usize = 256;
 
@@ -47,6 +50,7 @@ pub enum ConfigError {
     NetworkClosed,
     Tls(limina_tls::TlsError),
     InvalidSettings(String),
+    UnsupportedSchemaVersion(u32),
 }
 
 impl fmt::Display for ConfigError {
@@ -76,6 +80,10 @@ impl fmt::Display for ConfigError {
             Self::NetworkClosed => f.write_str("network is closed"),
             Self::Tls(err) => write!(f, "TLS setup error: {err}"),
             Self::InvalidSettings(reason) => write!(f, "invalid local settings: {reason}"),
+            Self::UnsupportedSchemaVersion(version) => write!(
+                f,
+                "unsupported config schema_version {version}; this build supports schema_version {CONFIG_SCHEMA_VERSION}"
+            ),
         }
     }
 }
@@ -173,11 +181,170 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let identity = Identity::load_or_create(dir.path()).expect("create");
         let pin = identity.tls().fingerprint();
+        let peer = identity.peer_id();
+        let public = identity.public_key();
+        let (cert_peer, cert_public) =
+            limina_tls::verify_self_signed_ed25519_cert(identity.tls().cert_der())
+                .expect("Ed25519 certificate");
+        assert_eq!(cert_peer, peer);
+        assert_eq!(cert_public, public);
         drop(identity);
         let loaded = Identity::load_or_create(dir.path()).expect("load");
         assert_eq!(loaded.tls().fingerprint(), pin);
-        assert_private_mode(&dir.path().join(TLS_KEY_FILE));
+        assert_private_mode(&dir.path().join(TLS_CERT_FILE));
+        assert!(!dir.path().join(TLS_KEY_FILE).exists());
         assert!(!loaded.tls().cert_der().is_empty());
+    }
+
+    #[test]
+    fn legacy_tls_cert_migrates_from_identity_key_without_changing_peer_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let identity = Identity::load_or_create(dir.path()).expect("create");
+        let peer = identity.peer_id();
+        let public = identity.public_key();
+        drop(identity);
+
+        let legacy = TlsIdentity::generate().expect("legacy ECDSA identity");
+        let legacy_pin = legacy.fingerprint();
+        fs::write(dir.path().join(TLS_CERT_FILE), legacy.cert_der()).expect("legacy cert");
+        fs::write(dir.path().join(TLS_KEY_FILE), legacy.key_der()).expect("legacy key");
+
+        let migrated = Identity::load_or_create(dir.path()).expect("migrate");
+        assert_eq!(migrated.peer_id(), peer);
+        assert_eq!(migrated.public_key(), public);
+        let (cert_peer, cert_public) =
+            limina_tls::verify_self_signed_ed25519_cert(migrated.tls().cert_der())
+                .expect("migrated Ed25519 certificate");
+        assert_eq!(cert_peer, peer);
+        assert_eq!(cert_public, public);
+        assert_ne!(migrated.tls().fingerprint(), legacy_pin);
+        assert!(!dir.path().join(TLS_KEY_FILE).exists());
+        assert_private_mode(&dir.path().join(TLS_CERT_FILE));
+
+        let pin = migrated.tls().fingerprint();
+        drop(migrated);
+        let reloaded = Identity::load_or_create(dir.path()).expect("reload");
+        assert_eq!(reloaded.tls().fingerprint(), pin);
+        assert_eq!(reloaded.peer_id(), peer);
+    }
+
+    #[test]
+    fn missing_schema_version_loads_as_v0_and_next_write_is_v1() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let peers_path = dir.path().join("peers.toml");
+        let peer_id = "cc".repeat(16);
+        fs::write(
+            &peers_path,
+            format!(
+                "[[peers]]\npeer_id = \"{peer_id}\"\nname = \"laptop\"\nnetwork_id = \"office\"\n"
+            ),
+        )
+        .expect("legacy peers");
+        let mut peers = PeerStore::load(&peers_path).expect("legacy peers load");
+        assert_eq!(peers.iter().count(), 1);
+        peers
+            .upsert(
+                PeerRecord::new(PeerId([1; 16]), "desktop", None)
+                    .expect("record")
+                    .with_network("office")
+                    .expect("network"),
+            )
+            .expect("upsert");
+        let text = fs::read_to_string(&peers_path).expect("peers text");
+        assert!(text.contains("schema_version = 1"), "{text}");
+
+        let networks_path = dir.path().join("networks.toml");
+        fs::write(
+            &networks_path,
+            "active = \"office\"\n[[networks]]\nid = \"office\"\nname = \"Office\"\n",
+        )
+        .expect("legacy networks");
+        let mut networks = NetworkStore::load(&networks_path).expect("legacy networks load");
+        assert_eq!(networks.active(), Some("office"));
+        networks
+            .set_active(Some("office".to_owned()))
+            .expect("save network");
+        let text = fs::read_to_string(&networks_path).expect("networks text");
+        assert!(text.contains("schema_version = 1"), "{text}");
+
+        let settings_path = dir.path().join("settings.toml");
+        fs::write(&settings_path, "remote_unlock = true\n").expect("legacy settings");
+        let settings = LocalSettings::load(&settings_path).expect("legacy settings load");
+        settings.save(&settings_path).expect("save settings");
+        let text = fs::read_to_string(&settings_path).expect("settings text");
+        assert!(text.contains("schema_version = 1"), "{text}");
+    }
+
+    #[test]
+    fn future_schema_version_is_rejected_with_a_readable_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let peers_path = dir.path().join("peers.toml");
+        fs::write(&peers_path, "schema_version = 2\npeers = []\n").expect("write peers");
+        let peers = PeerStore::load(&peers_path)
+            .err()
+            .expect("future peer schema");
+        assert_eq!(peers, ConfigError::UnsupportedSchemaVersion(2));
+        assert!(peers.to_string().contains("schema_version"));
+
+        let networks_path = dir.path().join("networks.toml");
+        fs::write(&networks_path, "schema_version = 2\nnetworks = []\n").expect("write networks");
+        let networks = NetworkStore::load(&networks_path)
+            .err()
+            .expect("future network schema");
+        assert_eq!(networks, ConfigError::UnsupportedSchemaVersion(2));
+        assert!(networks.to_string().contains("schema_version"));
+
+        let settings_path = dir.path().join("settings.toml");
+        fs::write(&settings_path, "schema_version = 2\nremote_unlock = true\n")
+            .expect("write settings");
+        let settings = LocalSettings::load(&settings_path).expect_err("future settings schema");
+        assert_eq!(settings, ConfigError::UnsupportedSchemaVersion(2));
+        assert!(settings.to_string().contains("schema_version"));
+    }
+
+    #[test]
+    fn concurrent_peer_and_network_transactions_never_tear_or_corrupt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let peers_path = dir.path().join("peers.toml");
+        let networks_path = dir.path().join("networks.toml");
+        let network = "office";
+        {
+            let mut networks = NetworkStore::load(&networks_path).expect("networks");
+            networks.ensure(network, "Office").expect("ensure");
+            let record = networks.get(network).expect("record").clone();
+            networks.upsert(record).expect("save");
+        }
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for worker in 0..8u8 {
+            let peers_path = peers_path.clone();
+            let networks_path = networks_path.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || -> Result<(), ConfigError> {
+                barrier.wait();
+                for iteration in 0..25u8 {
+                    let _lock = lock_config_state(&peers_path)?;
+                    let mut peers = PeerStore::load(&peers_path)?;
+                    let peer = PeerId([worker; 16]);
+                    let record = PeerRecord::new(peer, format!("worker-{worker}"), None)?
+                        .with_network(network)?;
+                    peers.upsert(record)?;
+                    let mut networks = NetworkStore::load(&networks_path)?;
+                    let mut network_record = networks.get(network).expect("network").clone();
+                    network_record.name = format!("Office-{worker}-{iteration}");
+                    networks.upsert(network_record)?;
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("worker join").expect("worker result");
+        }
+        let peers = PeerStore::load(&peers_path).expect("final peers");
+        let networks = NetworkStore::load(&networks_path).expect("final networks");
+        assert_eq!(peers.iter_network(network).count(), 8);
+        assert!(networks.get(network).is_some());
     }
 
     #[test]

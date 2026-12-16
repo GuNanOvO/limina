@@ -419,34 +419,39 @@ impl PairingService {
                             });
                             match record {
                                 Ok(record) => {
-                                    let pinned = {
+                                    let pinned: Result<(), String> = {
                                         let mut state =
                                             networks.lock().expect("network state mutex");
-                                        let open = state
-                                            .store()
-                                            .get(&network_id_for_task)
-                                            .is_some_and(|network| !network.closed);
-                                        if !open {
-                                            Err("network is closed".to_owned())
-                                        } else {
-                                            let result = {
-                                                let mut store =
-                                                    store.lock().expect("peer store mutex");
-                                                let result = store.upsert_reloading(record);
-                                                if result.is_ok() {
-                                                    refresh_peer_views(&status, &store);
+                                        let mut peer_store =
+                                            store.lock().expect("peer store mutex");
+                                        match limina_config::lock_config_state(peer_store.path()) {
+                                            Err(err) => Err(err.to_string()),
+                                            Ok(_config_lock) => {
+                                                let open = state
+                                                    .store()
+                                                    .get(&network_id_for_task)
+                                                    .is_some_and(|network| !network.closed);
+                                                if !open {
+                                                    Err("network is closed".to_owned())
+                                                } else {
+                                                    let result = peer_store
+                                                        .upsert_reloading(record)
+                                                        .map_err(|err| err.to_string());
+                                                    if result.is_ok() {
+                                                        refresh_peer_views(&status, &peer_store);
+                                                    }
+                                                    if result.is_ok()
+                                                        && state.active()
+                                                            == Some(network_id_for_task.as_str())
+                                                    {
+                                                        let _ = state
+                                                            .add_member(paired.peer_id, &peer_name);
+                                                        let _ =
+                                                            state.place_new_member(paired.peer_id);
+                                                    }
+                                                    result
                                                 }
-                                                result.map_err(|err| err.to_string())
-                                            };
-                                            if result.is_ok()
-                                                && state.active()
-                                                    == Some(network_id_for_task.as_str())
-                                            {
-                                                let _ =
-                                                    state.add_member(paired.peer_id, &peer_name);
-                                                let _ = state.place_new_member(paired.peer_id);
                                             }
-                                            result
                                         }
                                     };
                                     match pinned {
@@ -646,48 +651,50 @@ impl PairingService {
                     Ok(record) => {
                         let installed: Result<(), (ReplyCode, String)> = {
                             let mut state = self.networks.lock().expect("network state mutex");
-                            if state
-                                .store()
-                                .get(&network_id)
-                                .is_some_and(|network| network.closed)
-                            {
-                                Err((
+                            let mut peer_store = self.store.lock().expect("peer store mutex");
+                            match limina_config::lock_config_state(peer_store.path()) {
+                                Err(err) => Err((
                                     ReplyCode::NetworkJoinFailed,
-                                    "network join failed: network is closed".to_owned(),
-                                ))
-                            } else {
-                                let mut topology =
-                                    limina_layout::Topology::empty(self.local, &local_name);
-                                let _ = topology.upsert_node(paired.peer_id, &peer_name);
-                                let (already_pinned, pinned) = {
-                                    let mut store = self.store.lock().expect("peer store mutex");
-                                    let already = store.contains_in(&network_id, paired.peer_id);
-                                    let pinned = store.upsert_reloading(record);
-                                    (already, pinned)
-                                };
-                                if let Err(err) = pinned {
-                                    Err((
-                                        ReplyCode::PeerStoreFailed,
-                                        format!("peer record failed: {err}"),
-                                    ))
-                                } else {
-                                    match state.join(
-                                        &network_id,
-                                        &network_name,
-                                        topology.announcement(),
-                                    ) {
-                                        Ok(_) => Ok(()),
-                                        Err(err) => {
-                                            if !already_pinned {
-                                                let mut store =
-                                                    self.store.lock().expect("peer store mutex");
-                                                let _ =
-                                                    store.remove_in(&network_id, paired.peer_id);
-                                            }
-                                            Err((
-                                                ReplyCode::NetworkJoinFailed,
-                                                format!("network join failed: {err}"),
-                                            ))
+                                    format!("network join failed: {err}"),
+                                )),
+                                Ok(_config_lock) => {
+                                    if state
+                                        .store()
+                                        .get(&network_id)
+                                        .is_some_and(|network| network.closed)
+                                    {
+                                        Err((
+                                            ReplyCode::NetworkJoinFailed,
+                                            "network join failed: network is closed".to_owned(),
+                                        ))
+                                    } else {
+                                        let mut topology =
+                                            limina_layout::Topology::empty(self.local, &local_name);
+                                        let _ = topology.upsert_node(paired.peer_id, &peer_name);
+                                        let already_pinned =
+                                            peer_store.contains_in(&network_id, paired.peer_id);
+                                        match peer_store.upsert_reloading(record) {
+                                            Err(err) => Err((
+                                                ReplyCode::PeerStoreFailed,
+                                                format!("peer record failed: {err}"),
+                                            )),
+                                            Ok(()) => match state.join(
+                                                &network_id,
+                                                &network_name,
+                                                topology.announcement(),
+                                            ) {
+                                                Ok(_) => Ok(()),
+                                                Err(err) => {
+                                                    if !already_pinned {
+                                                        let _ = peer_store
+                                                            .remove_in(&network_id, paired.peer_id);
+                                                    }
+                                                    Err((
+                                                        ReplyCode::NetworkJoinFailed,
+                                                        format!("network join failed: {err}"),
+                                                    ))
+                                                }
+                                            },
                                         }
                                     }
                                 }

@@ -63,7 +63,6 @@ pub(super) async fn run_inner(
         tracing::warn!(target: "limina_node::runtime", "invalid pointer_scale in local settings; using 1.0");
     }
     let identity = Arc::new(Identity::load_or_create(&paths.config_dir)?);
-    let store = Arc::new(Mutex::new(PeerStore::load(paths.peers_path())?));
     let layout_path = paths.layout_path();
     let layout = Arc::new(Mutex::new(load_layout(&layout_path)));
     let local = identity.peer_id();
@@ -78,22 +77,28 @@ pub(super) async fn run_inner(
         settings.device_name.as_deref(),
         hostname.as_deref(),
     );
-    let mut network_state = NetworkState::load(NetworkStore::load(paths.networks_path())?, local)?;
-    {
-        let peers = store.lock().expect("peer store mutex");
-        if network_state.store().is_empty() && peers.iter().next().is_some() {
-            let legacy_layout = layout.lock().expect("layout mutex").announcement();
-            network_state.migrate_legacy(&peers, Some(&legacy_layout))?;
+    let (store, network_state) = {
+        let _config_lock = limina_config::lock_config_dir(&paths.config_dir)?;
+        let store = Arc::new(Mutex::new(PeerStore::load(paths.peers_path())?));
+        let mut network_state =
+            NetworkState::load(NetworkStore::load(paths.networks_path())?, local)?;
+        {
+            let peers = store.lock().expect("peer store mutex");
+            if network_state.store().is_empty() && peers.iter().next().is_some() {
+                let legacy_layout = layout.lock().expect("layout mutex").announcement();
+                network_state.migrate_legacy(&peers, Some(&legacy_layout))?;
+            }
         }
-    }
-    if let Some(topology) = network_state.topology() {
-        let announcement = topology.local_layout(local);
-        let _ = layout.lock().expect("layout mutex").apply(announcement);
-    }
-    if let Err(err) = network_state.migrate_names(&name) {
-        tracing::warn!(target: "limina_node::runtime", %err, "legacy network/member names not migrated");
-    }
-    network_state.set_local_name(&name);
+        if let Some(topology) = network_state.topology() {
+            let announcement = topology.local_layout(local);
+            let _ = layout.lock().expect("layout mutex").apply(announcement);
+        }
+        if let Err(err) = network_state.migrate_names(&name) {
+            tracing::warn!(target: "limina_node::runtime", %err, "legacy network/member names not migrated");
+        }
+        network_state.set_local_name(&name);
+        (store, network_state)
+    };
     let network_state = Arc::new(Mutex::new(network_state));
     let initial_peers = peer_views(&store.lock().expect("peer store mutex"), &HashSet::new());
     let initial_layout = layout.lock().expect("layout mutex").announcement();

@@ -10,6 +10,7 @@ pub struct Identity {
 impl Identity {
     pub fn load_or_create(config_dir: &Path) -> Result<Self, ConfigError> {
         ensure_private_dir(config_dir)?;
+        let _state_lock = lock_config_dir(config_dir)?;
         let path = config_dir.join(IDENTITY_FILE);
         let signing = if path.exists() {
             let text = fs::read_to_string(&path)?;
@@ -34,7 +35,7 @@ impl Identity {
             signing
         };
         let peer_id = derive_peer_id(&signing.verifying_key().to_bytes());
-        let tls = load_or_create_tls(config_dir)?;
+        let tls = load_or_create_tls(config_dir, &signing)?;
         Ok(Self {
             signing,
             peer_id,
@@ -135,19 +136,54 @@ pub fn boot_id() -> Result<String, ConfigError> {
     }
 }
 
-fn load_or_create_tls(config_dir: &Path) -> Result<TlsIdentity, ConfigError> {
+fn load_or_create_tls(config_dir: &Path, signing: &SigningKey) -> Result<TlsIdentity, ConfigError> {
     let cert_path = config_dir.join(TLS_CERT_FILE);
     let key_path = config_dir.join(TLS_KEY_FILE);
-    if cert_path.exists() && key_path.exists() {
-        let cert = fs::read(&cert_path)?;
-        let key = fs::read(&key_path)?;
-        set_private_mode(&key_path, 0o600)?;
-        return Ok(TlsIdentity::from_parts(cert, key));
+    let public_key = signing.verifying_key().to_bytes();
+    let expected_peer_id = derive_peer_id(&public_key);
+    let stored_cert = match fs::read(&cert_path) {
+        Ok(cert) => Some(cert),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    let had_cert = stored_cert.is_some();
+    if let Some(cert) = stored_cert {
+        let valid = limina_tls::verify_self_signed_ed25519_cert(&cert).is_ok_and(
+            |(peer_id, cert_public)| peer_id == expected_peer_id && cert_public == public_key,
+        );
+        if valid {
+            set_private_mode(&cert_path, 0o600)?;
+            let legacy_key_existed = remove_legacy_tls_key(&key_path)?;
+            if legacy_key_existed {
+                log_tls_migration(config_dir);
+            }
+            let generated = TlsIdentity::from_ed25519_key(signing.to_bytes())?;
+            return Ok(TlsIdentity::from_parts(cert, generated.key_der().to_vec()));
+        }
     }
-    let tls = TlsIdentity::generate()?;
+
+    let tls = TlsIdentity::from_ed25519_key(signing.to_bytes())?;
     write_private(&cert_path, tls.cert_der())?;
-    write_private(&key_path, tls.key_der())?;
+    let legacy_key_existed = remove_legacy_tls_key(&key_path)?;
+    if had_cert || legacy_key_existed {
+        log_tls_migration(config_dir);
+    }
     Ok(tls)
+}
+
+fn remove_legacy_tls_key(path: &Path) -> Result<bool, ConfigError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn log_tls_migration(config_dir: &Path) {
+    eprintln!(
+        "limina-config: migrated legacy TLS identity in {} to a self-signed Ed25519 certificate derived from identity.key; peer_id unchanged, independent tls.key removed",
+        config_dir.display()
+    );
 }
 
 /// Secure a directory before any private state or logs are created in it.
@@ -173,6 +209,102 @@ pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), ConfigError> {
 
 pub(crate) fn write_private(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
     write_private_for_process(path, contents, std::process::id())
+}
+
+thread_local! {
+    static HELD_STATE_LOCKS: std::cell::RefCell<std::collections::HashMap<PathBuf, usize>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Exclusive lock shared by every config file in a config directory. It is
+/// re-entrant on the current thread, so a multi-store operation can hold it
+/// across nested PeerStore/NetworkStore calls without deadlocking.
+pub struct ConfigStateLock {
+    key: Option<PathBuf>,
+    file: Option<File>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for ConfigStateLock {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let release = HELD_STATE_LOCKS.with(|locks| {
+            let mut locks = locks.borrow_mut();
+            match locks.get_mut(&key) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    locks.remove(&key);
+                    true
+                }
+                None => true,
+            }
+        });
+        if release && let Some(file) = self.file.take() {
+            let _ = fs2::FileExt::unlock(&file);
+        }
+    }
+}
+
+/// Acquire the shared config-directory lock for a file in that directory.
+pub fn lock_config_state(path: impl AsRef<Path>) -> Result<ConfigStateLock, ConfigError> {
+    let path = path.as_ref();
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    lock_config_dir(parent)
+}
+
+/// Acquire the shared config-directory lock for `config_dir`.
+pub fn lock_config_dir(config_dir: impl AsRef<Path>) -> Result<ConfigStateLock, ConfigError> {
+    let config_dir = config_dir.as_ref();
+    let config_dir = if config_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        config_dir
+    };
+    ensure_private_dir(config_dir)?;
+    let canonical_dir = fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+    let lock_path = canonical_dir.join(STATE_LOCK_FILE);
+    let already_held = HELD_STATE_LOCKS.with(|locks| {
+        let mut locks = locks.borrow_mut();
+        if let Some(count) = locks.get_mut(&lock_path) {
+            *count += 1;
+            true
+        } else {
+            false
+        }
+    });
+    if already_held {
+        return Ok(ConfigStateLock {
+            key: Some(lock_path),
+            file: None,
+            _not_send: std::marker::PhantomData,
+        });
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&lock_path)?;
+    file.lock_exclusive()?;
+    set_private_mode(&lock_path, 0o600)?;
+    HELD_STATE_LOCKS.with(|locks| {
+        locks.borrow_mut().insert(lock_path.clone(), 1);
+    });
+    Ok(ConfigStateLock {
+        key: Some(lock_path),
+        file: Some(file),
+        _not_send: std::marker::PhantomData,
+    })
 }
 
 /// Writes through `name.tmp.<pid>` so two processes never share a temporary
