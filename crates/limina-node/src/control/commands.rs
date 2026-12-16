@@ -155,7 +155,13 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
         command @ Command::Edge { .. } => edge(command, context).await,
 
         // Clipboard.
-        Command::ClipboardSubscribe => Outcome::ClipboardSubscription,
+        Command::ClipboardSubscribe => {
+            if clipboard_sharing_enabled(context) {
+                Outcome::ClipboardSubscription
+            } else {
+                Outcome::Reply(clipboard_disabled())
+            }
+        }
         Command::ClipboardLocal { message } => {
             Outcome::Reply(clipboard_local(context, message).await)
         }
@@ -377,7 +383,22 @@ async fn edge(command: Command, context: &CommandContext) -> Outcome {
     )
 }
 
+fn clipboard_sharing_enabled(context: &CommandContext) -> bool {
+    context
+        .status
+        .lock()
+        .map(|status| status.clipboard_enabled)
+        .unwrap_or(false)
+}
+
+fn clipboard_disabled() -> Reply {
+    Reply::error("clipboard sharing is disabled")
+}
+
 async fn clipboard_local(context: &CommandContext, message: ClipboardMessage) -> Reply {
+    if !clipboard_sharing_enabled(context) {
+        return clipboard_disabled();
+    }
     if !message.validate() {
         Reply::coded(ReplyCode::InvalidCommand, "invalid clipboard payload")
     } else if context
@@ -416,6 +437,156 @@ mod tests {
     };
     use limina_ipc::SettingsPatch;
     use std::io::Write;
+
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use limina_config::{Identity, NetworkStore, PeerStore};
+    use limina_ipc::{PeerIdentity, Status};
+    use limina_layout::Layout;
+    use limina_node::network::NetworkState;
+    use limina_proto::{ClipboardKind, ClipboardMessage, ClipboardOffer, PeerId};
+    use tokio::sync::mpsc;
+
+    use super::{Command, CommandContext, Outcome, execute};
+    use crate::events::Event;
+    use crate::pairing::PairingService;
+
+    struct TestControl {
+        context: CommandContext,
+        events: mpsc::Receiver<Event>,
+        _dir: tempfile::TempDir,
+    }
+
+    fn control_context(clipboard_enabled: bool) -> TestControl {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let identity = Arc::new(Identity::load_or_create(dir.path()).expect("identity"));
+        let local = identity.peer_id();
+        let peers = Arc::new(Mutex::new(
+            PeerStore::load(dir.path().join("peers.toml")).expect("peers"),
+        ));
+        let networks = Arc::new(Mutex::new(
+            NetworkState::load(
+                NetworkStore::load(dir.path().join("networks.toml")).expect("networks"),
+                local,
+            )
+            .expect("network state"),
+        ));
+        let status = Arc::new(Mutex::new(Status {
+            clipboard_enabled,
+            ..Status::default()
+        }));
+        let (events, events_rx) = mpsc::channel(8);
+        let pairing = Arc::new(PairingService {
+            identity,
+            store: peers,
+            status: status.clone(),
+            local,
+            default_listen: "127.0.0.1:0".to_owned(),
+            session_port: 0,
+            task: Arc::new(Mutex::new(None)),
+            events: events.clone(),
+            operation: Arc::new(tokio::sync::Mutex::new(())),
+            networks,
+            local_name: Arc::new(Mutex::new("Desk".to_owned())),
+            discovery_announcement: None,
+            connect_cancel: Arc::new(Mutex::new(None)),
+            cooldown_until: Arc::new(Mutex::new(None)),
+            code_ttl: Duration::from_secs(120),
+        });
+        let context = CommandContext {
+            status,
+            layout: Arc::new(Mutex::new(Layout::default())),
+            layout_path: dir.path().join("layout.json"),
+            pairing,
+            events,
+            peer: PeerIdentity::default(),
+            service_mode: false,
+        };
+        TestControl {
+            context,
+            events: events_rx,
+            _dir: dir,
+        }
+    }
+
+    fn clipboard_offer_message() -> ClipboardMessage {
+        ClipboardMessage::Offer(ClipboardOffer {
+            transfer_id: [1; 16],
+            origin: PeerId([2; 16]),
+            kind: ClipboardKind::Text,
+            mime: "text/plain".to_owned(),
+            mimes: vec!["text/plain".to_owned()],
+            total: 4,
+            sha256: [3; 32],
+            files: Vec::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn clipboard_commands_reject_when_clipboard_sharing_is_disabled() {
+        let mut test = control_context(false);
+        match execute(Command::ClipboardSubscribe, &test.context).await {
+            Outcome::Reply(reply) => {
+                assert!(!reply.ok, "disabled subscribe must be rejected");
+                assert!(
+                    reply.message.contains("clipboard sharing is disabled"),
+                    "{}",
+                    reply.message
+                );
+            }
+            other => panic!(
+                "disabled subscribe must reply, got {}",
+                matches!(other, Outcome::ClipboardSubscription)
+            ),
+        }
+        match execute(
+            Command::ClipboardLocal {
+                message: clipboard_offer_message(),
+            },
+            &test.context,
+        )
+        .await
+        {
+            Outcome::Reply(reply) => {
+                assert!(!reply.ok, "disabled local clipboard must be rejected");
+                assert!(
+                    reply.message.contains("clipboard sharing is disabled"),
+                    "{}",
+                    reply.message
+                );
+            }
+            _ => panic!("disabled local clipboard must reply"),
+        }
+        assert!(
+            test.events.try_recv().is_err(),
+            "disabled clipboard local must not enqueue a runtime event"
+        );
+    }
+
+    #[tokio::test]
+    async fn clipboard_commands_allow_when_clipboard_sharing_is_enabled() {
+        let mut test = control_context(true);
+        assert!(matches!(
+            execute(Command::ClipboardSubscribe, &test.context).await,
+            Outcome::ClipboardSubscription
+        ));
+        match execute(
+            Command::ClipboardLocal {
+                message: clipboard_offer_message(),
+            },
+            &test.context,
+        )
+        .await
+        {
+            Outcome::Reply(reply) => assert!(reply.ok, "{}", reply.message),
+            _ => panic!("enabled local clipboard must reply"),
+        }
+        assert!(matches!(
+            test.events.try_recv().expect("clipboard event queued"),
+            Event::ClipboardLocal { .. }
+        ));
+    }
 
     #[test]
     fn service_mode_rejects_ipc_shutdown_but_portable_mode_allows_it() {

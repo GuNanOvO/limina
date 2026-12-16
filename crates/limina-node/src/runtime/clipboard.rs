@@ -187,7 +187,7 @@ impl ClipboardCoordinator {
                     tracing::warn!(target: "limina_node::runtime", peer = %hex(&peer.0), "dropping duplicate clipboard offer for active transfer");
                     return;
                 }
-                if !self.dedupe.observe(offer) {
+                if !self.dedupe.observe_at(offer, now) {
                     return;
                 }
                 self.remember_transfer(offer.transfer_id, peer);
@@ -250,6 +250,13 @@ impl ClipboardCoordinator {
             ClipboardMessage::Complete { transfer_id } => {
                 if self.active.get(transfer_id) != Some(&peer) {
                     return;
+                }
+                let pending_hash = self
+                    .incoming
+                    .get(transfer_id)
+                    .map(|pending| pending.offer.sha256);
+                if let Some(hash) = pending_hash {
+                    self.dedupe.note_echo_at(hash, now);
                 }
                 self.active.remove(transfer_id);
                 self.incoming.remove(transfer_id);

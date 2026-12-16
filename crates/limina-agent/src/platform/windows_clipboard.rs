@@ -5,16 +5,16 @@
 //! on the interactive desktop for clipboard notifications.
 
 use std::collections::HashMap;
-#[cfg(windows)]
+use std::future::Future;
 use std::io;
+use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
 #[cfg(windows)]
-use std::sync::{Arc, Mutex};
-#[cfg(windows)]
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
-#[cfg(windows)]
 use limina_ipc::{ClipboardEvent, Command, Reply};
 use limina_proto::{
     CLIPBOARD_CHUNK_BYTES, CLIPBOARD_MAX_BYTES, ClipboardChunk, ClipboardKind, ClipboardMessage,
@@ -28,6 +28,12 @@ const CLIPBOARD_RETRY_ATTEMPTS: usize = 6;
 const CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(10);
 #[cfg(windows)]
 const CF_UNICODETEXT_FORMAT: u32 = 13;
+
+const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(windows)]
+const SUBSCRIBE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(windows)]
+const CLIPBOARD_STATUS_POLL: Duration = Duration::from_secs(2);
 
 /// Tracks clipboard sequence numbers produced by our own remote writes.
 #[derive(Debug, Default)]
@@ -104,6 +110,55 @@ fn clipboard_sha256(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(data);
     hasher.finalize().into()
+}
+
+/// Bounded latest-wins slot for writes/events that may arrive while the
+/// consumer is busy with a previous update.
+#[derive(Debug, Default)]
+struct LatestSlot {
+    latest: Mutex<Option<String>>,
+}
+
+impl LatestSlot {
+    fn replace(&self, text: String) {
+        *self
+            .latest
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(text);
+    }
+
+    fn take(&self) -> Option<String> {
+        self.latest
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+    }
+}
+
+async fn next_local_event(rx: &mut tokio::sync::watch::Receiver<Option<String>>) -> Option<String> {
+    loop {
+        match rx.changed().await {
+            Ok(()) => {
+                if let Some(text) = rx.borrow_and_update().clone() {
+                    return Some(text);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+async fn with_timeout<T, F>(timeout: Duration, future: F) -> io::Result<T>
+where
+    F: Future<Output = io::Result<T>>,
+{
+    match tokio::time::timeout(timeout, future).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "clipboard control operation timed out",
+        )),
+    }
 }
 
 fn text_mime(mime: &str) -> bool {
@@ -226,7 +281,7 @@ mod windows_backend {
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::thread::{self, JoinHandle};
-    use tokio::sync::mpsc;
+    use tokio::sync::watch;
 
     use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::DataExchange::{
@@ -253,8 +308,8 @@ mod windows_backend {
 
     struct WorkerState {
         gate: Arc<Mutex<SequenceGate>>,
-        events: mpsc::UnboundedSender<String>,
-        writes: std::sync::mpsc::Receiver<String>,
+        events: watch::Sender<Option<String>>,
+        writes: Arc<LatestSlot>,
     }
 
     fn exclusion_formats() -> io::Result<(u32, u32, u32)> {
@@ -492,7 +547,7 @@ mod windows_backend {
         drop(gate);
         match read_clipboard_text(hwnd) {
             Ok(Some(text)) if !text.is_empty() => {
-                let _ = state.events.send(text);
+                let _ = state.events.send_replace(Some(text));
             }
             Ok(_) => {}
             Err(err) => tracing::debug!(%err, "Windows clipboard read failed"),
@@ -500,7 +555,7 @@ mod windows_backend {
     }
 
     fn handle_write_requests(hwnd: HWND, state: &mut WorkerState) {
-        if let Ok(text) = state.writes.try_recv() {
+        if let Some(text) = state.writes.take() {
             if let Err(err) = write_clipboard_text(hwnd, &state.gate, &text) {
                 tracing::debug!(%err, "Windows clipboard write failed");
             }
@@ -537,8 +592,8 @@ mod windows_backend {
     fn run_worker(
         hwnd_slot: Arc<AtomicIsize>,
         gate: Arc<Mutex<SequenceGate>>,
-        events: mpsc::UnboundedSender<String>,
-        writes: std::sync::mpsc::Receiver<String>,
+        events: watch::Sender<Option<String>>,
+        writes: Arc<LatestSlot>,
         ready: std::sync::mpsc::SyncSender<io::Result<()>>,
     ) {
         let module = unsafe { GetModuleHandleW(null()) };
@@ -628,22 +683,24 @@ mod windows_backend {
 
     pub(crate) struct WindowsClipboard {
         hwnd: Arc<AtomicIsize>,
-        writer: Option<std::sync::mpsc::SyncSender<String>>,
+        writes: Option<Arc<LatestSlot>>,
         thread: Option<JoinHandle<()>>,
     }
 
     impl WindowsClipboard {
-        pub(crate) fn start() -> io::Result<(Self, mpsc::UnboundedReceiver<String>)> {
-            let (events_tx, events_rx) = mpsc::unbounded_channel();
+        pub(crate) fn start() -> io::Result<(Self, watch::Receiver<Option<String>>)> {
+            let (events_tx, events_rx) = watch::channel::<Option<String>>(None);
             let hwnd = Arc::new(AtomicIsize::new(0));
             let gate = Arc::new(Mutex::new(SequenceGate::default()));
-            let (write_tx, write_rx) = std::sync::mpsc::sync_channel::<String>(1);
+            let writes = Arc::new(LatestSlot::default());
+            let worker_writes = Arc::clone(&writes);
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
             let worker_hwnd = Arc::clone(&hwnd);
             let thread = match thread::Builder::new()
                 .name("limina-clipboard".to_owned())
-                .spawn(move || run_worker(worker_hwnd, gate, events_tx, write_rx, ready_tx))
-            {
+                .spawn(move || {
+                    run_worker(worker_hwnd, gate, events_tx, worker_writes, ready_tx);
+                }) {
                 Ok(thread) => thread,
                 Err(err) => return Err(io::Error::other(err)),
             };
@@ -651,18 +708,16 @@ mod windows_backend {
                 Ok(Ok(())) => Ok((
                     Self {
                         hwnd,
-                        writer: Some(write_tx),
+                        writes: Some(writes),
                         thread: Some(thread),
                     },
                     events_rx,
                 )),
                 Ok(Err(err)) => {
-                    drop(write_tx);
                     let _ = thread.join();
                     Err(err)
                 }
                 Err(_) => {
-                    drop(write_tx);
                     let _ = thread.join();
                     Err(io::Error::other("clipboard listener failed to start"))
                 }
@@ -676,33 +731,23 @@ mod windows_backend {
                     "clipboard text is empty, contains NUL, or exceeds the size limit",
                 ));
             }
-            let Some(writer) = self.writer.as_ref() else {
+            let Some(writes) = self.writes.as_ref() else {
                 return Err(io::Error::other("clipboard writer stopped"));
             };
-            match writer.try_send(text.to_owned()) {
-                Ok(()) => {}
-                Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "clipboard writer busy",
-                    ));
-                }
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                    return Err(io::Error::other("clipboard writer stopped"));
-                }
-            }
             let hwnd = self.hwnd.load(Ordering::SeqCst);
             if hwnd == 0 {
                 return Err(io::Error::other("clipboard listener unavailable"));
             }
+            writes.replace(text.to_owned());
             if unsafe { PostMessageW(hwnd as HWND, WM_APP_CLIPBOARD_WRITE, 0, 0) } == 0 {
+                let _ = writes.take();
                 return Err(io::Error::last_os_error());
             }
             Ok(())
         }
 
         pub(crate) fn stop(&mut self) {
-            self.writer.take();
+            self.writes.take();
             if let Some(thread) = self.thread.take() {
                 let hwnd = self.hwnd.load(Ordering::SeqCst);
                 if hwnd != 0 {
@@ -726,24 +771,87 @@ mod windows_backend {
 pub(crate) use windows_backend::WindowsClipboard;
 
 #[cfg(windows)]
-async fn control_client(socket: &PathBuf) -> io::Result<limina_ipc::ControlClient> {
+async fn connect_control(socket: &Path) -> io::Result<limina_ipc::ControlClient> {
     super::windows::control::connect(socket)
         .await
         .map(|(client, _)| client)
 }
 
-#[cfg(windows)]
-async fn send_local_messages(socket: &PathBuf, messages: &[ClipboardMessage]) -> io::Result<()> {
-    let mut client = control_client(socket).await?;
+#[cfg(not(windows))]
+async fn connect_control(socket: &Path) -> io::Result<limina_ipc::ControlClient> {
+    limina_ipc::connect(socket).await
+}
+
+async fn control_client(socket: &Path, timeout: Duration) -> io::Result<limina_ipc::ControlClient> {
+    with_timeout(timeout, connect_control(socket)).await
+}
+
+async fn query_clipboard_enabled(socket: &Path) -> io::Result<bool> {
+    let mut client = control_client(socket, CONTROL_IO_TIMEOUT).await?;
+    with_timeout(CONTROL_IO_TIMEOUT, client.write_json_line(&Command::Status)).await?;
+    let mut line = String::new();
+    let read = with_timeout(CONTROL_IO_TIMEOUT, client.read_line(&mut line)).await?;
+    if read == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "node closed the clipboard status connection",
+        ));
+    }
+    let reply: Reply = serde_json::from_str(line.trim_end())?;
+    if !reply.ok {
+        return Err(io::Error::other(format!(
+            "node rejected clipboard status query: {}",
+            reply.message
+        )));
+    }
+    let status = reply.status.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "node status reply carried no status",
+        )
+    })?;
+    Ok(status.clipboard_enabled)
+}
+
+async fn wait_until_clipboard_enabled(socket: &Path, poll: Duration) {
+    let mut reported_disabled = false;
+    loop {
+        match query_clipboard_enabled(socket).await {
+            Ok(true) => return,
+            Ok(false) => {
+                if !reported_disabled {
+                    tracing::debug!(
+                        "node clipboard sharing is disabled; not starting Windows clipboard listener"
+                    );
+                    reported_disabled = true;
+                }
+            }
+            Err(err) => {
+                tracing::debug!(%err, "Windows clipboard status query failed; retrying");
+            }
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+async fn send_local_messages(
+    socket: &Path,
+    messages: &[ClipboardMessage],
+    timeout: Duration,
+) -> io::Result<()> {
+    let mut client = control_client(socket, timeout).await?;
     let mut line = String::new();
     for message in messages {
-        client
-            .write_json_line(&Command::ClipboardLocal {
+        with_timeout(
+            timeout,
+            client.write_json_line(&Command::ClipboardLocal {
                 message: message.clone(),
-            })
-            .await?;
+            }),
+        )
+        .await?;
         line.clear();
-        if client.read_line(&mut line).await? == 0 {
+        let read = with_timeout(timeout, client.read_line(&mut line)).await?;
+        if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "node closed the clipboard control connection",
@@ -761,7 +869,7 @@ async fn send_local_messages(socket: &PathBuf, messages: &[ClipboardMessage]) ->
 }
 
 #[cfg(windows)]
-async fn send_local_text(socket: &PathBuf, text: String) {
+async fn send_local_text(socket: &Path, text: String) {
     let mut transfer_id = [0u8; 16];
     if getrandom::getrandom(&mut transfer_id).is_err() {
         tracing::debug!("Windows clipboard transfer id generation failed");
@@ -771,7 +879,7 @@ async fn send_local_text(socket: &PathBuf, text: String) {
         return;
     };
     for attempt in 0..2 {
-        match send_local_messages(socket, &messages).await {
+        match send_local_messages(socket, &messages, CONTROL_IO_TIMEOUT).await {
             Ok(()) => return,
             Err(err) if attempt == 0 => {
                 tracing::debug!(%err, "Windows clipboard send failed; retrying");
@@ -782,15 +890,21 @@ async fn send_local_text(socket: &PathBuf, text: String) {
     }
 }
 
-#[cfg(windows)]
 async fn subscribe_once(
-    socket: &PathBuf,
+    socket: &Path,
     remote_tx: &tokio::sync::mpsc::Sender<String>,
+    io_timeout: Duration,
+    event_timeout: Duration,
 ) -> io::Result<()> {
-    let mut client = control_client(socket).await?;
-    client.write_json_line(&Command::ClipboardSubscribe).await?;
+    let mut client = control_client(socket, io_timeout).await?;
+    with_timeout(
+        io_timeout,
+        client.write_json_line(&Command::ClipboardSubscribe),
+    )
+    .await?;
     let mut line = String::new();
-    if client.read_line(&mut line).await? == 0 {
+    let read = with_timeout(io_timeout, client.read_line(&mut line)).await?;
+    if read == 0 {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "node closed the clipboard subscription",
@@ -806,7 +920,8 @@ async fn subscribe_once(
     let mut assembler = ClipboardAssembler::default();
     loop {
         line.clear();
-        if client.read_line(&mut line).await? == 0 {
+        let read = with_timeout(event_timeout, client.read_line(&mut line)).await?;
+        if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "node closed the clipboard subscription",
@@ -824,15 +939,25 @@ async fn subscribe_once(
 #[cfg(windows)]
 async fn subscription_loop(socket: PathBuf, remote_tx: tokio::sync::mpsc::Sender<String>) {
     loop {
-        if let Err(err) = subscribe_once(&socket, &remote_tx).await {
-            tracing::debug!(%err, "Windows clipboard subscription failed; retrying");
+        if let Err(err) = subscribe_once(
+            &socket,
+            &remote_tx,
+            CONTROL_IO_TIMEOUT,
+            SUBSCRIBE_IDLE_TIMEOUT,
+        )
+        .await
+        {
+            tracing::debug!(%err, "Windows clipboard subscription interrupted; reconnecting");
+            if err.kind() != io::ErrorKind::TimedOut {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
 #[cfg(windows)]
 pub(crate) async fn run(socket: PathBuf) {
+    wait_until_clipboard_enabled(&socket, CLIPBOARD_STATUS_POLL).await;
     let (clipboard, mut local_events) = loop {
         match WindowsClipboard::start() {
             Ok(value) => break value,
@@ -844,7 +969,7 @@ pub(crate) async fn run(socket: PathBuf) {
     };
     let sender_socket = socket.clone();
     tokio::spawn(async move {
-        while let Some(text) = local_events.recv().await {
+        while let Some(text) = next_local_event(&mut local_events).await {
             send_local_text(&sender_socket, text).await;
         }
     });
@@ -913,5 +1038,170 @@ mod tests {
         assert!(assembler.observe(messages[2].clone()).is_none());
         assert!(assembler.observe(messages[0].clone()).is_none());
         assert!(assembler.observe(messages[2].clone()).is_none());
+    }
+
+    #[test]
+    fn latest_slot_coalesces_remote_writes_while_writer_is_busy() {
+        let slot = LatestSlot::default();
+        slot.replace("first".to_owned());
+        assert_eq!(slot.take().as_deref(), Some("first"));
+        slot.replace("second".to_owned());
+        slot.replace("third".to_owned());
+        assert_eq!(
+            slot.take().as_deref(),
+            Some("third"),
+            "latest remote text must survive while the writer is busy"
+        );
+        assert_eq!(slot.take(), None);
+    }
+
+    #[tokio::test]
+    async fn local_event_channel_coalesces_to_latest_text() {
+        let (tx, mut rx) = tokio::sync::watch::channel::<Option<String>>(None);
+        tx.send_replace(Some("first".to_owned()));
+        tx.send_replace(Some("second".to_owned()));
+        assert_eq!(next_local_event(&mut rx).await.as_deref(), Some("second"));
+        tx.send_replace(Some("third".to_owned()));
+        assert_eq!(next_local_event(&mut rx).await.as_deref(), Some("third"));
+        drop(tx);
+        assert_eq!(next_local_event(&mut rx).await, None);
+    }
+
+    #[tokio::test]
+    async fn timeout_helper_bounds_a_stalled_exchange() {
+        let started = std::time::Instant::now();
+        let err = with_timeout(
+            Duration::from_millis(20),
+            std::future::pending::<io::Result<()>>(),
+        )
+        .await
+        .expect_err("pending exchange must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stalled_control_endpoint_times_out_send_local_messages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("stalled.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("accept");
+            std::future::pending::<()>().await;
+        });
+        let messages = local_text_messages("hello", [7; 16]).expect("messages");
+        let started = std::time::Instant::now();
+        let err = send_local_messages(&path, &messages, Duration::from_millis(50))
+            .await
+            .expect_err("stalled node must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stalled_subscription_event_stream_times_out() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("subscribe.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buffer = [0u8; 512];
+            let _ = stream.read(&mut buffer).await.expect("read subscribe");
+            stream
+                .write_all(b"{\"ok\":true,\"message\":\"clipboard subscribed\"}\n")
+                .await
+                .expect("write ack");
+            stream.flush().await.expect("flush");
+            std::future::pending::<()>().await;
+        });
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let started = std::time::Instant::now();
+        let err = subscribe_once(
+            &path,
+            &tx,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("stalled event stream must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn status_query_reads_clipboard_enabled_flag() {
+        for enabled in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("control.sock");
+            let mut listener = limina_ipc::bind(&path).await.expect("bind");
+            let server = tokio::spawn(async move {
+                let mut connection = listener.accept().await.expect("accept");
+                let mut line = String::new();
+                let _ = connection.read_line(&mut line).await.expect("read");
+                let reply = limina_ipc::Reply::ok(
+                    "status",
+                    Some(limina_ipc::Status {
+                        clipboard_enabled: enabled,
+                        ..Default::default()
+                    }),
+                );
+                connection
+                    .write_json_line(&reply)
+                    .await
+                    .expect("write status");
+            });
+            assert_eq!(
+                query_clipboard_enabled(&path).await.expect("query status"),
+                enabled
+            );
+            server.await.expect("status server");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clipboard_gate_waits_until_status_reports_enabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("gate.sock");
+        let mut listener = limina_ipc::bind(&path).await.expect("bind");
+        let server = tokio::spawn(async move {
+            for enabled in [false, true] {
+                let mut connection = listener.accept().await.expect("accept");
+                let mut line = String::new();
+                let _ = connection.read_line(&mut line).await.expect("read");
+                let reply = limina_ipc::Reply::ok(
+                    "status",
+                    Some(limina_ipc::Status {
+                        clipboard_enabled: enabled,
+                        ..Default::default()
+                    }),
+                );
+                connection
+                    .write_json_line(&reply)
+                    .await
+                    .expect("write status");
+            }
+        });
+        let started = std::time::Instant::now();
+        wait_until_clipboard_enabled(&path, Duration::from_millis(10)).await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(10),
+            "disabled status must delay starting the clipboard listener"
+        );
+        let served = tokio::time::timeout(Duration::from_secs(1), server).await;
+        assert!(
+            served.is_ok(),
+            "gate must query again after a disabled status"
+        );
+        served
+            .expect("gate server timeout")
+            .expect("gate server task");
     }
 }

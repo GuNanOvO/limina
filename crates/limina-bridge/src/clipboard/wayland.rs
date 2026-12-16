@@ -3,7 +3,7 @@
 //! selection capture, and local source serving. It owns its own event loop so
 //! the layer-shell edge loop keeps its state untouched.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -60,6 +60,7 @@ const MAX_CAPTURE_THREADS: usize = 4;
 const MAX_SERVE_THREADS: usize = 8;
 const CAPTURE_READ_TTL: Duration = Duration::from_secs(5);
 const SOURCE_WRITE_TTL: Duration = Duration::from_secs(10);
+const MAX_PENDING_CANCELS: usize = 32;
 
 // Wayland data-control wrappers
 // ---------------------------------------------------------------------------
@@ -194,6 +195,7 @@ pub(super) struct ClipboardState {
     last_hash: HashLatch,
     ignored: Recent<[u8; 16]>,
     assembly: Assembler,
+    pending_cancels: VecDeque<ClipboardMessage>,
     capture_tx: calloop::channel::SyncSender<CaptureResult>,
     outbound: SyncSender<ClipboardMessage>,
     runtime_root: Option<PathBuf>,
@@ -224,6 +226,7 @@ impl ClipboardState {
             last_hash: HashLatch::default(),
             ignored: Recent::new(RECENT_CAPACITY),
             assembly: Assembler::default(),
+            pending_cancels: VecDeque::new(),
             capture_tx,
             outbound,
             runtime_root,
@@ -233,7 +236,12 @@ impl ClipboardState {
     }
 
     pub(super) fn tick(&mut self) {
-        cancel_expired_assemblies(&mut self.assembly, &self.outbound, Instant::now());
+        cancel_expired_assemblies(
+            &mut self.assembly,
+            &self.outbound,
+            &mut self.pending_cancels,
+            Instant::now(),
+        );
         self.capture_threads.retain(|handle| !handle.is_finished());
         self.serve_threads.retain(|handle| !handle.is_finished());
         if self.stop.load(Ordering::Relaxed) {
@@ -381,7 +389,8 @@ impl ClipboardState {
     }
 
     pub(super) fn on_captured(&mut self, capture: CaptureResult) {
-        if capture.epoch != self.epoch || self.last_hash.contains(capture.hash) {
+        let now = Instant::now();
+        if capture.epoch != self.epoch || self.last_hash.contains_at(capture.hash, now) {
             return;
         }
         let mut sent = true;
@@ -400,7 +409,7 @@ impl ClipboardState {
             }
         }
         if sent {
-            self.last_hash.mark(capture.hash);
+            self.last_hash.mark_at(capture.hash, Instant::now());
         }
     }
 
@@ -411,7 +420,7 @@ impl ClipboardState {
                 if self.ignored.contains(offer.transfer_id) {
                     return;
                 }
-                if self.last_hash.contains(offer.sha256) {
+                if self.last_hash.contains_at(offer.sha256, now) {
                     self.ignored.mark(offer.transfer_id);
                     return;
                 }
@@ -436,7 +445,7 @@ impl ClipboardState {
                     return;
                 }
                 match self.assembly.finish(transfer_id, now) {
-                    Ok(ready) => self.apply_remote(ready),
+                    Ok(ready) => self.apply_remote(ready, now),
                     Err(err) => {
                         eprintln!("limina-bridge: dropping remote clipboard transfer: {err}");
                     }
@@ -448,11 +457,11 @@ impl ClipboardState {
         }
     }
 
-    fn apply_remote(&mut self, ready: ReadyTransfer) {
+    fn apply_remote(&mut self, ready: ReadyTransfer, now: Instant) {
         let ReadyTransfer { offer, data } = ready;
         if offer_is_sensitive(&offer)
             || !remote_offer_supported(&offer)
-            || self.last_hash.contains(offer.sha256)
+            || self.last_hash.contains_at(offer.sha256, now)
         {
             return;
         }
@@ -490,7 +499,7 @@ impl ClipboardState {
             }
         };
         self.publish(&mimes, payload);
-        self.last_hash.mark(offer.sha256);
+        self.last_hash.mark_at(offer.sha256, now);
         // Never rebroadcast or re-apply this transfer, even if a peer repeats
         // the offer/chunks with the same id and a colliding hash.
         self.ignored.mark(offer.transfer_id);
@@ -694,6 +703,7 @@ impl Dispatch<WlrSource, ()> for ClipboardState {
 fn cancel_expired_assemblies(
     assembly: &mut Assembler,
     outbound: &SyncSender<ClipboardMessage>,
+    pending: &mut VecDeque<ClipboardMessage>,
     now: Instant,
 ) {
     for transfer_id in assembly.expire(now) {
@@ -701,17 +711,29 @@ fn cancel_expired_assemblies(
             "limina-bridge: clipboard transfer {} timed out",
             hex_id(transfer_id)
         );
-        let cancel = ClipboardMessage::Cancel {
+        if pending.len() >= MAX_PENDING_CANCELS {
+            if let Some(dropped) = pending.pop_front() {
+                eprintln!(
+                    "limina-bridge: pending clipboard cancel queue full; dropping oldest cancel for {}",
+                    hex_id(dropped.transfer_id())
+                );
+            }
+        }
+        pending.push_back(ClipboardMessage::Cancel {
             transfer_id,
             reason: "clipboard transfer timed out".to_owned(),
-        };
-        match outbound.try_send(cancel) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => eprintln!(
-                "limina-bridge: clipboard cancel queue full; dropping cancel for {}",
-                hex_id(transfer_id)
-            ),
-            Err(TrySendError::Disconnected(_)) => {}
+        });
+    }
+    while let Some(cancel) = pending.front() {
+        match outbound.try_send(cancel.clone()) {
+            Ok(()) => {
+                pending.pop_front();
+            }
+            Err(TrySendError::Full(_)) => break,
+            Err(TrySendError::Disconnected(_)) => {
+                pending.clear();
+                break;
+            }
         }
     }
 }
@@ -886,6 +908,22 @@ mod tests {
     use limina_proto::{ClipboardKind, ClipboardOffer, PeerId};
 
     #[test]
+    fn recopy_after_applied_remote_text_survives_echo_window() {
+        let mut latch = HashLatch::default();
+        let hash = [0x44; 32];
+        let now = Instant::now();
+        latch.mark_at(hash, now);
+        assert!(latch.contains_at(hash, now), "immediate echo is suppressed");
+        assert!(
+            !latch.contains_at(
+                hash,
+                now + limina_proto::CLIPBOARD_ECHO_TTL + Duration::from_millis(1)
+            ),
+            "a deliberate recopy after the echo window must not be suppressed"
+        );
+    }
+
+    #[test]
     fn assembly_timeout_sends_cancel_and_removes_the_transfer() {
         let id = [0x71; 16];
         let offer = ClipboardOffer {
@@ -902,11 +940,18 @@ mod tests {
         let mut assembly = Assembler::default();
         assembly.begin(offer, now).expect("offer admitted");
         let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let mut pending = VecDeque::new();
 
-        cancel_expired_assemblies(&mut assembly, &tx, now);
+        cancel_expired_assemblies(&mut assembly, &tx, &mut pending, now);
         assert!(rx.try_recv().is_err(), "live transfer must not cancel");
 
-        cancel_expired_assemblies(&mut assembly, &tx, now + Duration::from_secs(31));
+        cancel_expired_assemblies(
+            &mut assembly,
+            &tx,
+            &mut pending,
+            now + Duration::from_secs(31),
+        );
+        assert!(pending.is_empty());
         match rx.try_recv().expect("timeout cancel sent") {
             ClipboardMessage::Cancel {
                 transfer_id,
@@ -921,5 +966,73 @@ mod tests {
             assembly.expire(now + Duration::from_secs(32)),
             Vec::<[u8; 16]>::new()
         );
+    }
+
+    #[test]
+    fn expired_cancel_is_retried_when_outbound_queue_is_full() {
+        let id = [0x72; 16];
+        let now = Instant::now();
+        let mut assembly = Assembler::default();
+        assembly
+            .begin(
+                ClipboardOffer {
+                    transfer_id: id,
+                    origin: PeerId([0x23; 16]),
+                    kind: ClipboardKind::Text,
+                    mime: "text/plain".to_owned(),
+                    mimes: vec!["text/plain".to_owned()],
+                    total: 4,
+                    sha256: [0x34; 32],
+                    files: Vec::new(),
+                },
+                now,
+            )
+            .expect("offer admitted");
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        tx.try_send(ClipboardMessage::Offer(ClipboardOffer {
+            transfer_id: [0x99; 16],
+            origin: PeerId([0x24; 16]),
+            kind: ClipboardKind::Text,
+            mime: "text/plain".to_owned(),
+            mimes: vec!["text/plain".to_owned()],
+            total: 1,
+            sha256: [0x35; 32],
+            files: Vec::new(),
+        }))
+        .expect("fill outbound queue");
+        let mut pending = VecDeque::new();
+
+        cancel_expired_assemblies(
+            &mut assembly,
+            &tx,
+            &mut pending,
+            now + Duration::from_secs(31),
+        );
+        assert_eq!(
+            pending.len(),
+            1,
+            "cancel must be retained instead of dropped when the outbound queue is full"
+        );
+        let _ = rx.try_recv().expect("queued offer drained");
+        cancel_expired_assemblies(
+            &mut assembly,
+            &tx,
+            &mut pending,
+            now + Duration::from_secs(32),
+        );
+        assert!(
+            pending.is_empty(),
+            "retried cancel must leave the pending queue"
+        );
+        match rx.try_recv().expect("retried cancel delivered") {
+            ClipboardMessage::Cancel {
+                transfer_id,
+                reason,
+            } => {
+                assert_eq!(transfer_id, id);
+                assert!(reason.contains("timed out"), "reason was {reason:?}");
+            }
+            other => panic!("expected cancel, got {other:?}"),
+        }
     }
 }

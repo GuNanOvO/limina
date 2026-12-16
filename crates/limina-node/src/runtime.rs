@@ -7783,6 +7783,91 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn runtime_status_projects_clipboard_enabled() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard.enabled = true;
+        runtime.refresh_runtime_status();
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status mutex")
+                .clipboard_enabled
+        );
+        runtime.clipboard.enabled = false;
+        runtime.refresh_runtime_status();
+        assert!(
+            !runtime
+                .shared_status
+                .lock()
+                .expect("status mutex")
+                .clipboard_enabled
+        );
+    }
+
+    #[tokio::test]
+    async fn same_text_local_recopy_syncs_after_echo_window() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard.enabled = true;
+        let peer = PeerId([0xd1; 16]);
+        let remote_id = [0x61; 16];
+        let echo_id = [0x62; 16];
+        let recopy_id = [0x63; 16];
+        let text = "same clipboard text";
+
+        runtime
+            .clipboard
+            .on_remote(peer, clipboard_text_offer(remote_id, peer, text))
+            .await;
+        runtime
+            .clipboard
+            .on_remote(
+                peer,
+                ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
+                    transfer_id: remote_id,
+                    offset: 0,
+                    data: text.as_bytes().to_vec(),
+                }),
+            )
+            .await;
+        runtime
+            .clipboard
+            .on_remote(
+                peer,
+                ClipboardMessage::Complete {
+                    transfer_id: remote_id,
+                },
+            )
+            .await;
+
+        // The bridge capture caused by applying the remote text must be
+        // suppressed as an immediate echo before it can broadcast.
+        runtime
+            .clipboard
+            .on_local(clipboard_text_offer(echo_id, runtime.local, text))
+            .await;
+        assert!(
+            !runtime.clipboard.active.contains_key(&echo_id),
+            "immediate local echo of remote text must be suppressed"
+        );
+
+        // A deliberate recopy of the same text after the short echo window
+        // must sync again even though no different offer intervened.
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        runtime
+            .clipboard
+            .on_local(clipboard_text_offer(recopy_id, runtime.local, text))
+            .await;
+        assert_eq!(
+            runtime.clipboard.active.get(&recopy_id),
+            Some(&runtime.local),
+            "same-text recopy after the echo window must be accepted and broadcast"
+        );
+    }
+
+    #[tokio::test]
     async fn clipboard_capacity_evicts_one_transfer_and_preserves_others() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;

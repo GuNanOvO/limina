@@ -280,13 +280,14 @@ mod tests {
     #[test]
     fn hash_latch_dedupes_only_the_latest_payload() {
         let mut latch = HashLatch::default();
-        assert!(!latch.contains([1; 32]));
-        latch.mark([1; 32]);
-        assert!(latch.contains([1; 32]));
-        latch.mark([2; 32]);
-        assert!(latch.contains([2; 32]));
+        let now = std::time::Instant::now();
+        assert!(!latch.contains_at([1; 32], now));
+        latch.mark_at([1; 32], now);
+        assert!(latch.contains_at([1; 32], now));
+        latch.mark_at([2; 32], now);
+        assert!(latch.contains_at([2; 32], now));
         // A deliberate later re-copy of older content is not suppressed.
-        assert!(!latch.contains([1; 32]));
+        assert!(!latch.contains_at([1; 32], now));
         // Transfer ids are deduped in a bounded window instead.
         let mut ids = Recent::new(2);
         ids.mark([1; 16]);

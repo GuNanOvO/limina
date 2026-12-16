@@ -9,6 +9,8 @@ pub mod keymap;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 /// Stable storage sentinel for a device whose user-visible name is unknown.
 pub const UNNAMED_DEVICE_NAME: &str = "Unnamed device";
@@ -239,23 +241,62 @@ pub enum ClipboardMessage {
     },
 }
 
+/// Short window in which a local capture echoing a just-transferred payload
+/// is suppressed. A deliberate later recopy of the same payload syncs again.
+pub const CLIPBOARD_ECHO_TTL: Duration = Duration::from_secs(2);
+
+const CLIPBOARD_RECENT_TRANSFERS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EchoWindow {
+    hash: [u8; 32],
+    expires_at: Instant,
+}
+
 /// Hash/transfer latch shared by local and remote clipboard paths to prevent
 /// an applied remote selection from being copied back into the mesh.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClipboardDedupe {
-    last_hash: Option<[u8; 32]>,
-    last_transfer: Option<[u8; 16]>,
+    echo: Option<EchoWindow>,
+    recent_transfers: VecDeque<[u8; 16]>,
 }
 
 impl ClipboardDedupe {
-    /// Record an offer. Returns false for a duplicate hash or transfer id.
-    pub fn observe(&mut self, offer: &ClipboardOffer) -> bool {
-        if self.last_hash == Some(offer.sha256) || self.last_transfer == Some(offer.transfer_id) {
+    /// Record an offer at `now`. Returns false for a duplicate transfer id in
+    /// the bounded recent window or for a payload hash still inside the short
+    /// echo-suppression window.
+    pub fn observe_at(&mut self, offer: &ClipboardOffer, now: Instant) -> bool {
+        if self.recent_transfers.contains(&offer.transfer_id) {
             return false;
         }
-        self.last_hash = Some(offer.sha256);
-        self.last_transfer = Some(offer.transfer_id);
+        if self
+            .echo
+            .is_some_and(|echo| now <= echo.expires_at && echo.hash == offer.sha256)
+        {
+            return false;
+        }
+        if self.recent_transfers.len() >= CLIPBOARD_RECENT_TRANSFERS {
+            self.recent_transfers.pop_front();
+        }
+        self.recent_transfers.push_back(offer.transfer_id);
+        self.echo = Some(EchoWindow {
+            hash: offer.sha256,
+            expires_at: now + CLIPBOARD_ECHO_TTL,
+        });
         true
+    }
+
+    /// Record an offer using the current instant.
+    pub fn observe(&mut self, offer: &ClipboardOffer) -> bool {
+        self.observe_at(offer, Instant::now())
+    }
+
+    /// Start (or refresh) the echo suppression window for an applied payload.
+    pub fn note_echo_at(&mut self, hash: [u8; 32], now: Instant) {
+        self.echo = Some(EchoWindow {
+            hash,
+            expires_at: now + CLIPBOARD_ECHO_TTL,
+        });
     }
 
     pub fn clear(&mut self) {
@@ -385,5 +426,55 @@ mod tests {
         assert!(dedupe.observe(&fresh));
         dedupe.clear();
         assert!(dedupe.observe(&fresh));
+    }
+
+    #[test]
+    fn clipboard_dedupe_echo_window_expires_and_transfer_ids_stay_bounded() {
+        let now = Instant::now();
+        let mut dedupe = ClipboardDedupe::default();
+        let mut offer = ClipboardOffer {
+            transfer_id: [1; 16],
+            origin: PeerId([2; 16]),
+            kind: ClipboardKind::Text,
+            mime: "text/plain".to_owned(),
+            mimes: vec!["text/plain".to_owned()],
+            total: 2,
+            sha256: [3; 32],
+            files: Vec::new(),
+        };
+        assert!(dedupe.observe_at(&offer, now));
+        let mut same_payload = offer.clone();
+        same_payload.transfer_id = [2; 16];
+        assert!(
+            !dedupe.observe_at(
+                &same_payload,
+                now + CLIPBOARD_ECHO_TTL - Duration::from_millis(1)
+            ),
+            "same payload inside the echo window is suppressed"
+        );
+        let after_window = now + CLIPBOARD_ECHO_TTL + Duration::from_millis(1);
+        assert!(
+            dedupe.observe_at(&same_payload, after_window),
+            "same payload after the echo window is accepted"
+        );
+        assert!(
+            !dedupe.observe_at(&same_payload, after_window),
+            "duplicate transfer id stays rejected"
+        );
+
+        let mut dedupe = ClipboardDedupe::default();
+        let base = Instant::now();
+        for index in 0..=super::CLIPBOARD_RECENT_TRANSFERS {
+            offer.transfer_id = [0; 16];
+            offer.transfer_id[..4].copy_from_slice(&(index as u32).to_le_bytes());
+            offer.sha256 = [index as u8; 32];
+            assert!(dedupe.observe_at(&offer, base + Duration::from_millis(index as u64)));
+        }
+        offer.transfer_id = [0; 16];
+        offer.sha256 = [0xee; 32];
+        assert!(
+            dedupe.observe_at(&offer, base + Duration::from_secs(3)),
+            "transfer ids older than the bounded ring are accepted again"
+        );
     }
 }

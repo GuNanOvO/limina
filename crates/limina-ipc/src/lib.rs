@@ -427,6 +427,10 @@ impl Reply {
 }
 
 /// Snapshot exposed by `limina status`.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn default_pointer_scale_milli() -> u16 {
     1000
 }
@@ -467,6 +471,9 @@ pub struct Status {
     pub epoch: u32,
     pub enabled: bool,
     pub connected: bool,
+    /// Whether clipboard sharing is enabled on the daemon. Off by default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clipboard_enabled: bool,
     #[serde(default)]
     pub armed: bool,
     #[serde(default)]
@@ -887,6 +894,7 @@ mod tests {
                 epoch: 3,
                 enabled: true,
                 connected: true,
+                clipboard_enabled: false,
                 armed: false,
                 arm_required: true,
                 layout_revision: Some(3),
@@ -962,6 +970,24 @@ mod tests {
         let json = serde_json::to_string(&reply).expect("encode");
         let decoded: Reply = serde_json::from_str(&json).expect("decode");
         assert_eq!(decoded, reply);
+    }
+
+    #[test]
+    fn status_clipboard_enabled_round_trips_and_defaults_off() {
+        let status = Status {
+            clipboard_enabled: true,
+            ..Status::default()
+        };
+        let json = serde_json::to_string(&status).expect("encode");
+        assert!(json.contains(r#""clipboard_enabled":true"#), "{json}");
+        let decoded: Status = serde_json::from_str(&json).expect("decode");
+        assert!(decoded.clipboard_enabled);
+        let legacy: Status = serde_json::from_str(
+            r#"{"role":"node","mode":"Focus","lock":"Unlocked","epoch":0,"enabled":false,"connected":false}"#,
+        )
+        .expect("legacy decode");
+        assert!(!legacy.clipboard_enabled);
+        assert!(!Status::default().clipboard_enabled);
     }
 
     #[test]

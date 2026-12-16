@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use limina_proto::{
-    CLIPBOARD_CHUNK_BYTES, CLIPBOARD_MAX_BYTES, ClipboardChunk, ClipboardFile, ClipboardKind,
-    ClipboardMessage, ClipboardOffer,
+    CLIPBOARD_CHUNK_BYTES, CLIPBOARD_ECHO_TTL, CLIPBOARD_MAX_BYTES, ClipboardChunk, ClipboardFile,
+    ClipboardKind, ClipboardMessage, ClipboardOffer,
 };
 
 use super::protocol::{
@@ -214,19 +214,20 @@ impl Assembler {
     }
 }
 
-/// Single-slot hash latch used for clipboard loop suppression.
+/// Single-slot hash latch used for short-lived clipboard echo suppression.
 #[derive(Debug, Default)]
 pub(super) struct HashLatch {
-    last: Option<[u8; 32]>,
+    last: Option<([u8; 32], Instant)>,
 }
 
 impl HashLatch {
-    pub(super) fn contains(&self, hash: [u8; 32]) -> bool {
-        self.last == Some(hash)
+    pub(super) fn contains_at(&self, hash: [u8; 32], now: Instant) -> bool {
+        self.last
+            .is_some_and(|(seen, expires_at)| seen == hash && now <= expires_at)
     }
 
-    pub(super) fn mark(&mut self, hash: [u8; 32]) {
-        self.last = Some(hash);
+    pub(super) fn mark_at(&mut self, hash: [u8; 32], now: Instant) {
+        self.last = Some((hash, now + CLIPBOARD_ECHO_TTL));
     }
 }
 

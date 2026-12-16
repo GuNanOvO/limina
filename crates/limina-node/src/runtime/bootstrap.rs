@@ -145,6 +145,7 @@ pub(super) async fn run_inner(
         peer: None,
         epoch: 0,
         enabled: false,
+        clipboard_enabled: args.clipboard,
         connected: false,
         armed: false,
         arm_required: false,
