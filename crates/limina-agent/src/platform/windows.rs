@@ -3,7 +3,8 @@
 #[cfg(windows)]
 pub(crate) fn enable_dwm_shadow(window: &winit::window::Window) {
     use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-    use windows_sys::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, MARGINS};
+    use windows_sys::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
+    use windows_sys::Win32::UI::Controls::MARGINS;
     let Ok(handle) = window.window_handle() else {
         return;
     };

@@ -149,6 +149,11 @@ struct WinitApp {
     system_dark: bool,
 }
 
+#[cfg(any(windows, test))]
+fn hidden_window_should_show(model_visible: bool, window_visible: Option<bool>) -> bool {
+    model_visible && window_visible == Some(false)
+}
+
 impl WinitApp {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -202,6 +207,29 @@ impl WinitApp {
 
     fn request_repaint(&mut self) {
         self.schedule_repaint(Instant::now());
+    }
+
+    /// Win32 does not deliver `WM_PAINT` to a hidden HWND. A tray Show only
+    /// queues a viewport command, so make the window visible first and then
+    /// request the frame that processes that command.
+    #[cfg(windows)]
+    fn sync_window_visibility(&mut self) {
+        let should_show = self
+            .model
+            .lock()
+            .map(|model| model.visible)
+            .unwrap_or(false);
+        if !should_show {
+            return;
+        }
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        if hidden_window_should_show(should_show, window.is_visible()) {
+            window.set_visible(true);
+            window.set_minimized(false);
+            window.request_redraw();
+        }
     }
 
     fn initialize(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
@@ -668,6 +696,8 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(windows)]
+        self.sync_window_visibility();
         let now = Instant::now();
         let mut control_flow = ControlFlow::Wait;
         if let Some(when) = self.pending_repaint {
@@ -930,5 +960,18 @@ fn enable_per_monitor_v2() {
             // (the manifest or the embedding host); ignoring it is correct.
             let _ = SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hidden_window_should_show;
+
+    #[test]
+    fn hidden_window_reveals_only_when_the_model_is_visible() {
+        assert!(hidden_window_should_show(true, Some(false)));
+        assert!(!hidden_window_should_show(false, Some(false)));
+        assert!(!hidden_window_should_show(true, Some(true)));
+        assert!(!hidden_window_should_show(true, None));
     }
 }
