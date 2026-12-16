@@ -245,10 +245,11 @@ struct TrayContext {
 impl Drop for TrayContext {
     fn drop(&mut self) {
         if self.owns_icons {
-            for icon in self.icons {
-                if icon != 0 {
-                    // SAFETY: these HICONs were created by CreateIconIndirect
-                    // for this context and are destroyed exactly once here.
+            for (index, icon) in self.icons.into_iter().enumerate() {
+                if icon != 0 && !self.icons[..index].contains(&icon) {
+                    // SAFETY: owned icons came from CreateIconIndirect or
+                    // LoadImage without sharing; repeated fallback slots are
+                    // destroyed once via the unique-handle check above.
                     unsafe {
                         DestroyIcon(icon as HICON);
                     }
@@ -395,10 +396,10 @@ fn trace_icon_error(message: &str, error: std::io::Error) {
     tracing::warn!(%error, "{message}");
 }
 
-fn load_fallback_tray_icon(module: windows_sys::Win32::Foundation::HMODULE) -> HICON {
+fn load_fallback_tray_icon(module: windows_sys::Win32::Foundation::HMODULE) -> (HICON, bool) {
     // SAFETY: the module handle is live and a small integer resource id is
     // the documented MAKEINTRESOURCE encoding.
-    let mut icon = unsafe {
+    let icon = unsafe {
         LoadImageW(
             module,
             TRAY_ICON_RESOURCE as *const u16,
@@ -408,11 +409,13 @@ fn load_fallback_tray_icon(module: windows_sys::Win32::Foundation::HMODULE) -> H
             LR_DEFAULTSIZE,
         )
     };
-    if icon.is_null() {
-        // SAFETY: a null instance requests the shared system application icon.
-        icon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+    if !icon.is_null() {
+        return (icon, true);
     }
-    icon
+    // SAFETY: a null instance requests the shared system application icon,
+    // which Windows owns and callers must not destroy.
+    let icon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+    (icon, false)
 }
 
 fn create_state_icon(rgba: &[u8]) -> Result<HICON, std::io::Error> {
@@ -508,14 +511,14 @@ fn create_tray_icons(
                         }
                     }
                 }
-                let fallback = load_fallback_tray_icon(module);
+                let (fallback, fallback_owned) = load_fallback_tray_icon(module);
                 if fallback.is_null() {
                     return Err(format!(
                         "LoadIconW failed: {}",
                         std::io::Error::last_os_error()
                     ));
                 }
-                return Ok(([fallback as isize; 3], false));
+                return Ok(([fallback as isize; 3], fallback_owned));
             }
         }
     }

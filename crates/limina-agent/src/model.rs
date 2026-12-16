@@ -1317,10 +1317,11 @@ impl TrayIconState {
 
     #[cfg(unix)]
     pub fn icon_name(self) -> &'static str {
+        // Only the sharing state has a packaged theme icon; other states let
+        // the host render the state-specific icon_pixmap instead.
         match self {
             Self::Sharing => "limina",
-            Self::Paused => "limina-paused",
-            Self::Offline => "limina-offline",
+            Self::Paused | Self::Offline => "",
         }
     }
 }

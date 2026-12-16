@@ -386,7 +386,7 @@ mod tests {
             model.status.presence = "active".to_owned();
             model.status.capture = "off".to_owned();
         }
-        assert_eq!(Tray::icon_name(&tray), "limina-paused");
+        assert_eq!(Tray::icon_name(&tray), "");
         let paused = Tray::icon_pixmap(&tray);
         assert_ne!(sharing[0].data, paused[0].data);
 
@@ -394,7 +394,7 @@ mod tests {
             let mut model = tray.model.lock().expect("model");
             model.status.session = "blocked".to_owned();
         }
-        assert_eq!(Tray::icon_name(&tray), "limina-offline");
+        assert_eq!(Tray::icon_name(&tray), "");
         let offline = Tray::icon_pixmap(&tray);
         assert_ne!(sharing[0].data, offline[0].data);
     }

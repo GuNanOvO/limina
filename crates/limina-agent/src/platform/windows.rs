@@ -9,6 +9,33 @@ fn wide_str(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(any(windows, test))]
+fn append_quoted_units(line: &mut Vec<u16>, units: &[u16]) {
+    let needs_quotes =
+        units.is_empty() || units.iter().any(|unit| matches!(*unit, 0x20 | 0x09 | 0x22));
+    if !needs_quotes {
+        line.extend_from_slice(units);
+        return;
+    }
+    line.push(b'"' as u16);
+    let mut backslashes = 0usize;
+    for &unit in units {
+        if unit == b'\\' as u16 {
+            backslashes += 1;
+        } else if unit == b'"' as u16 {
+            line.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2 + 1));
+            line.push(unit);
+            backslashes = 0;
+        } else {
+            line.extend(std::iter::repeat_n(b'\\' as u16, backslashes));
+            backslashes = 0;
+            line.push(unit);
+        }
+    }
+    line.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2));
+    line.push(b'"' as u16);
+}
+
 #[cfg(windows)]
 fn run_elevated_file(file: &std::path::Path, parameters: &str) -> Result<u32, String> {
     use std::ffi::OsStr;
@@ -974,28 +1001,7 @@ mod portable_launcher {
 
     fn append_quoted_arg(line: &mut Vec<u16>, arg: &OsStr) {
         let units: Vec<u16> = arg.encode_wide().collect();
-        let needs_quotes =
-            units.is_empty() || units.iter().any(|unit| matches!(*unit, 0x20 | 0x09 | 0x22));
-        if !needs_quotes {
-            line.extend(units);
-            return;
-        }
-        line.push(b'"' as u16);
-        let mut backslashes = 0usize;
-        for unit in units {
-            if unit == b'\\' as u16 {
-                backslashes += 1;
-            } else if unit == b'"' as u16 {
-                line.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2 + 1));
-                line.push(unit);
-                backslashes = 0;
-            } else {
-                backslashes = 0;
-                line.push(unit);
-            }
-        }
-        line.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2));
-        line.push(b'"' as u16);
+        super::append_quoted_units(line, &units);
     }
 
     fn spawn_node(node: &Path, job: HANDLE) -> io::Result<()> {
@@ -1097,6 +1103,38 @@ mod portable_launcher {
 #[cfg(windows)]
 pub(crate) fn start_portable_node() -> std::io::Result<()> {
     portable_launcher::start_portable_node()
+}
+
+#[cfg(test)]
+mod quoting_tests {
+    use super::append_quoted_units;
+
+    fn quote(arg: &str) -> String {
+        let units: Vec<u16> = arg.encode_utf16().collect();
+        let mut line = Vec::new();
+        append_quoted_units(&mut line, &units);
+        String::from_utf16(&line).expect("command line is valid UTF-16")
+    }
+
+    #[test]
+    fn quoted_windows_paths_preserve_backslashes() {
+        assert_eq!(
+            quote(r"C:\Program Files\Limina\limina-node.exe"),
+            r#""C:\Program Files\Limina\limina-node.exe""#
+        );
+        assert_eq!(
+            quote(r"C:\Limina\limina-node.exe"),
+            r"C:\Limina\limina-node.exe"
+        );
+    }
+
+    #[test]
+    fn quoted_windows_paths_escape_quotes_and_trailing_backslashes() {
+        assert_eq!(
+            quote(r#"C:\Program Files\Limina \"quoted" dir\"#),
+            r#""C:\Program Files\Limina \\\"quoted\" dir\\""#
+        );
+    }
 }
 
 #[cfg(all(test, windows))]
