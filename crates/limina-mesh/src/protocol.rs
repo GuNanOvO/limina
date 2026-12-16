@@ -34,6 +34,10 @@ pub enum MeshMessage {
         network_id: String,
         #[serde(default)]
         udp_port: u16,
+        /// The peer's mesh session listener port. This is a routing hint only;
+        /// the TLS certificate fingerprint remains the authentication anchor.
+        #[serde(default)]
+        session_port: u16,
     },
     Input {
         source: String,
@@ -203,6 +207,13 @@ pub enum MeshEvent {
         peer: PeerId,
         name: String,
         network: String,
+        /// Remote socket address: source address for inbound TLS sessions and
+        /// the dialed address for outbound sessions.
+        address: std::net::SocketAddr,
+        /// The peer's announced mesh session port from its Hello.
+        session_port: u16,
+        /// True when this node accepted the authenticated TLS session.
+        incoming: bool,
     },
     Disconnected {
         peer: PeerId,
@@ -310,15 +321,16 @@ mod wire_golden_tests {
     fn hello_json_matches_golden() {
         round_trip_json(
             &MeshMessage::Hello {
-                version: 7,
+                version: 8,
                 peer_id: peer(1),
                 name: "desk".to_owned(),
                 network_id: "home".to_owned(),
                 udp_port: 7381,
+                session_port: 7381,
             },
             concat!(
-                r#"{"cmd":"hello","version":7,"peer_id":"01010101010101010101010101010101","#,
-                r#""name":"desk","network_id":"home","udp_port":7381}"#,
+                r#"{"cmd":"hello","version":8,"peer_id":"01010101010101010101010101010101","#,
+                r#""name":"desk","network_id":"home","udp_port":7381,"session_port":7381}"#,
             ),
         );
     }
@@ -620,6 +632,7 @@ mod wire_golden_tests {
                 name: "old".to_owned(),
                 network_id: String::new(),
                 udp_port: 0,
+                session_port: 0,
             }
         );
     }

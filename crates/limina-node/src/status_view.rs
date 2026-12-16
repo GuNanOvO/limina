@@ -47,7 +47,16 @@ pub(crate) fn network_views(
             membership_epoch: network.membership_epoch,
             members: store
                 .iter_network(&network.id)
-                .map(|record| peer_view(record, connected))
+                .map(|record| {
+                    let connected =
+                        active == Some(network.id.as_str()) && connected.contains(&record.peer_id);
+                    PeerView {
+                        peer_id: hex(&record.peer_id.0),
+                        name: record.name.clone(),
+                        address: record.address.clone(),
+                        connected,
+                    }
+                })
                 .collect(),
             topology: network.topology.clone(),
         })
@@ -63,7 +72,25 @@ pub(crate) fn refresh_network_status(
     let state = networks.lock().expect("network state mutex");
     let active = state.active().map(ToOwned::to_owned);
     let topology = state.topology().map(|topology| topology.announcement());
-    let views = network_views(state.store(), store, connected, active.as_deref());
+    let active_members: HashSet<PeerId> = active
+        .as_deref()
+        .map(|id| {
+            store
+                .lock()
+                .expect("peer store mutex")
+                .iter_network(id)
+                .map(|record| record.peer_id)
+                .collect()
+        })
+        .unwrap_or_default();
+    // Online state belongs to the active network only. A peer id that also
+    // exists in a dormant network must not appear connected there.
+    let active_connected: HashSet<PeerId> = connected
+        .iter()
+        .filter(|peer| active_members.contains(peer))
+        .copied()
+        .collect();
+    let views = network_views(state.store(), store, &active_connected, active.as_deref());
     let active_peers = active
         .as_deref()
         .map(|id| {
@@ -71,7 +98,7 @@ pub(crate) fn refresh_network_status(
                 .lock()
                 .expect("peer store mutex")
                 .iter_network(id)
-                .map(|record| peer_view(record, connected))
+                .map(|record| peer_view(record, &active_connected))
                 .collect()
         })
         .unwrap_or_default();
@@ -80,7 +107,7 @@ pub(crate) fn refresh_network_status(
         status.networks = views;
         status.topology = topology;
         status.peers = active_peers;
-        status.connected = !connected.is_empty();
+        status.connected = !active_connected.is_empty();
     }
 }
 
@@ -99,5 +126,71 @@ pub(crate) fn publish_peer_outputs(
     views.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
     if let Ok(mut status) = status.lock() {
         status.peer_outputs = views;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use limina_config::{NetworkStore, PeerStore};
+    use limina_ipc::Status;
+
+    #[test]
+    fn connected_status_is_scoped_to_the_active_network() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = PeerId([0x11; 16]);
+        let peer = PeerId([0x22; 16]);
+        let mut networks = NetworkState::load(
+            NetworkStore::load(dir.path().join("networks.toml")).expect("nets"),
+            local,
+        )
+        .expect("network state");
+        let home = networks.create_active("home").expect("home");
+        let office = "office-id".to_owned();
+        networks
+            .join(
+                &office,
+                "office",
+                limina_layout::Topology::empty(local, "local").announcement(),
+            )
+            .expect("office");
+        assert_ne!(home, office);
+        let store = Arc::new(Mutex::new(
+            PeerStore::load(dir.path().join("peers.toml")).expect("peers"),
+        ));
+        for network in [&home, &office] {
+            store
+                .lock()
+                .expect("peer store")
+                .upsert(
+                    PeerRecord::new(peer, "peer", None)
+                        .expect("record")
+                        .with_network(network.clone())
+                        .expect("membership"),
+                )
+                .expect("store peer");
+        }
+        let status = Arc::new(Mutex::new(Status::default()));
+        let networks = Arc::new(Mutex::new(networks));
+        let connected = HashSet::from([peer]);
+        refresh_network_status(&status, &networks, &store, &connected);
+        let status = status.lock().expect("status");
+        assert!(status.connected);
+        assert_eq!(status.active_network.as_deref(), Some(home.as_str()));
+        let active_peer = status
+            .peers
+            .iter()
+            .find(|view| view.peer_id == hex(&peer.0))
+            .expect("active peer");
+        assert!(active_peer.connected);
+        let dormant = status
+            .networks
+            .iter()
+            .find(|view| view.id == office)
+            .expect("dormant network");
+        assert!(
+            dormant.members.iter().all(|member| !member.connected),
+            "dormant network members must not inherit active online state"
+        );
     }
 }

@@ -157,6 +157,11 @@ pub enum Command {
         id: String,
         name: String,
     },
+    /// Remove another member from an active network (equal-member authority).
+    NetworkRemoveMember {
+        network_id: String,
+        peer_id: String,
+    },
     /// Set the local device display name. Persisted locally.
     SetDeviceName {
         name: String,

@@ -14,6 +14,7 @@ pub(crate) enum Command {
     Reload,
     Reconnect,
     SetNetwork(String),
+    Disconnect(PeerId),
 }
 
 #[derive(Clone)]
@@ -50,6 +51,11 @@ impl MeshHandle {
 
     pub fn reconnect(&self) {
         let _ = self.commands.send(Command::Reconnect);
+    }
+
+    /// Close one peer's authenticated session without disturbing other peers.
+    pub fn disconnect(&self, target: PeerId) {
+        let _ = self.commands.send(Command::Disconnect(target));
     }
 
     /// Switch the active network. Existing sessions are dropped; the dialer

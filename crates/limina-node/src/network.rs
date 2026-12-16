@@ -61,7 +61,12 @@ impl NetworkState {
     }
 
     pub fn remember_removed_member(&mut self, peer: PeerId) {
-        self.removed_members.insert(peer);
+        if !self.removed_members.insert(peer) {
+            return;
+        }
+        if self.lock_state().is_ok() {
+            let _ = self.persist_removed_members();
+        }
     }
 
     pub fn clear_removed_member(&mut self, peer: PeerId) -> Result<(), Box<dyn std::error::Error>> {
@@ -603,6 +608,12 @@ impl NetworkState {
             self.persist_removed_members()?;
             self.bump_membership()?;
             self.persist_topology()?;
+        } else if self.removed_members.insert(peer) {
+            // A store-only member (for example a stale membership without a
+            // topology node) still needs a durable tombstone and an epoch bump
+            // so the removal can propagate to peers.
+            self.persist_removed_members()?;
+            self.bump_membership()?;
         }
         Ok(changed)
     }

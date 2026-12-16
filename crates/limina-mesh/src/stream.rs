@@ -79,13 +79,20 @@ pub fn validate_snapshot(members: &[MemberInfo]) -> bool {
     members.len() <= MAX_NETWORK_MEMBERS
 }
 
-pub(crate) fn hello(local: PeerId, name: &str, network: &str, udp_port: u16) -> MeshMessage {
+pub(crate) fn hello(
+    local: PeerId,
+    name: &str,
+    network: &str,
+    udp_port: u16,
+    session_port: u16,
+) -> MeshMessage {
     MeshMessage::Hello {
         version: MESH_VERSION,
         peer_id: hex(&local.0),
         name: name.to_owned(),
         network_id: network.to_owned(),
         udp_port,
+        session_port,
     }
 }
 

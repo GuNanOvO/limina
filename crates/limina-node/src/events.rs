@@ -101,6 +101,11 @@ pub(crate) enum Event {
         name: String,
         reply: oneshot::Sender<Reply>,
     },
+    NetworkRemoveMember {
+        network_id: String,
+        peer_id: String,
+        reply: oneshot::Sender<Reply>,
+    },
     SetDeviceName {
         name: String,
         reply: oneshot::Sender<Reply>,

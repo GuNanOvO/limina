@@ -6,6 +6,257 @@ use super::*;
 /// unpersisted closures are still rejected by the normal epoch checks.
 pub(super) const AUTHORITATIVE_TOMBSTONE_EPOCH: u64 = u64::MAX;
 
+async fn forget_local_member(runtime: &mut Runtime, peer: PeerId) {
+    if runtime
+        .leases
+        .outbound()
+        .is_some_and(|lease| lease.target == peer)
+    {
+        runtime.stop_outbound().await;
+    }
+    if let Some(lease) = runtime.leases.inbound_for(peer) {
+        runtime.leases.clear_inbound_if(peer, lease.epoch);
+        runtime
+            .edge_state
+            .cancel_target_handoff_for_lease(peer, lease.epoch);
+        runtime.edge_state.clear_entry_edge_for(peer);
+        if runtime.edge_state.last_remote_pointer_source == Some(peer) {
+            runtime.edge_state.last_remote_pointer_source = None;
+        }
+        if runtime.leases.inbounds().is_empty() {
+            runtime.edge_state.clear_entry_edge();
+            runtime.focus_state.note_focus_transition();
+        }
+        runtime.release_inbound_source_input(peer).await;
+        runtime
+            .reject_input(peer, lease.epoch as u32, 0, RejectReason::Unreachable)
+            .await;
+        runtime.focus_state.sync_projection(&runtime.leases);
+    }
+    runtime.network.connected.remove(&peer);
+    runtime.last_input.remove(&peer);
+    runtime.network.peer_outputs.remove(&peer);
+    publish_peer_outputs(&runtime.shared_status, &runtime.network.peer_outputs);
+    runtime.shortcut_filter.reset();
+    send_helper(&runtime.helper, HelperCommand::ReleaseAll).await;
+    let desired = runtime
+        .session_state
+        .session
+        .capture_desired(runtime.focus_state.focus, runtime.local);
+    runtime.apply_capture(desired).await;
+}
+
+pub(super) async fn remove_member(
+    runtime: &mut Runtime,
+    network: String,
+    peer_text: String,
+    reply: oneshot::Sender<Reply>,
+) {
+    let Some(target) = parse_peer(&peer_text) else {
+        let _ = reply.send(
+            Reply::coded(ReplyCode::NetworkSetupFailed, "invalid peer id")
+                .with_param("peer", peer_text),
+        );
+        return;
+    };
+    if target == runtime.local {
+        let _ = reply.send(
+            Reply::coded(
+                ReplyCode::NetworkSetupFailed,
+                "cannot remove this device from its own network",
+            )
+            .with_param("network", network),
+        );
+        return;
+    }
+    let (known_open, active, was_member, already_removed) = {
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
+        let known_open = state
+            .store()
+            .get(&network)
+            .is_some_and(|record| !record.closed);
+        let active = state.active() == Some(network.as_str());
+        let in_topology = state
+            .topology()
+            .is_some_and(|topology| topology.nodes().iter().any(|node| node.peer == target));
+        let store = runtime.network.peer_store.lock().expect("peer store mutex");
+        let was_member = in_topology || store.contains_in(&network, target);
+        (
+            known_open,
+            active,
+            was_member,
+            state.removed_members().contains(&target),
+        )
+    };
+    if !known_open || !active {
+        let _ = reply.send(
+            Reply::coded(
+                ReplyCode::NetworkNotActive,
+                "requested network is unknown, closed, or not active",
+            )
+            .with_param("network", network),
+        );
+        return;
+    }
+    if !was_member {
+        if already_removed {
+            let _ = reply.send(Reply::ok(
+                format!("member {} already removed", hex(&target.0)),
+                None,
+            ));
+        } else {
+            let _ = reply.send(
+                Reply::coded(
+                    ReplyCode::NetworkSetupFailed,
+                    "peer is not a member of this network",
+                )
+                .with_param("peer", peer_text),
+            );
+        }
+        return;
+    }
+    {
+        let mut state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
+        let mut store = runtime.network.peer_store.lock().expect("peer store mutex");
+        let _config_lock = match limina_config::lock_config_state(store.path()) {
+            Ok(lock) => lock,
+            Err(err) => {
+                let _ = reply.send(Reply::coded(
+                    ReplyCode::PeerStoreFailed,
+                    format!("member removal failed: {err}"),
+                ));
+                return;
+            }
+        };
+        if state.active() != Some(network.as_str()) {
+            let _ = reply.send(
+                Reply::coded(
+                    ReplyCode::NetworkNotActive,
+                    "requested network is not active",
+                )
+                .with_param("network", network),
+            );
+            return;
+        }
+        if let Err(err) = state.remove_member(target) {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::NetworkSetupFailed,
+                format!("member removal failed: {err}"),
+            ));
+            return;
+        }
+        if let Err(err) = store.remove_in(&network, target) {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::PeerStoreFailed,
+                format!("member removal failed: {err}"),
+            ));
+            return;
+        }
+    }
+    forget_local_member(runtime, target).await;
+    if let Some(snapshot) = build_snapshot(
+        &runtime.network.network_state,
+        &runtime.network.peer_store,
+        runtime.local,
+        &runtime.network.name,
+        runtime.network.identity.tls().cert_der(),
+        runtime.network.pairing.session_port,
+    ) {
+        runtime.mesh.broadcast(snapshot).await;
+    }
+    runtime.mesh.disconnect(target);
+    refresh_network_status(
+        &runtime.shared_status,
+        &runtime.network.network_state,
+        &runtime.network.peer_store,
+        &runtime.network.connected,
+    );
+    sync_layout_from_topology(
+        &runtime.network.network_state,
+        &runtime.network.layout,
+        &runtime.network.layout_path,
+        &runtime.shared_status,
+        runtime.local,
+    );
+    runtime.mesh.reload();
+    let _ = reply.send(Reply::ok(
+        format!("member {} removed from network {}", hex(&target.0), network),
+        None,
+    ));
+}
+
+async fn on_removed_from_network(runtime: &mut Runtime, by: PeerId, network: String) {
+    let active = runtime
+        .network
+        .network_state
+        .lock()
+        .expect("network state mutex")
+        .active()
+        .map(ToOwned::to_owned);
+    if active.as_deref() != Some(network.as_str()) {
+        return;
+    }
+    tracing::warn!(target: "limina_node::runtime", peer=%hex(&by.0), %network, "local member removed from network");
+    runtime.network.clear_discovery_announcement_network();
+    {
+        let mut state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
+        let mut store = runtime.network.peer_store.lock().expect("peer store mutex");
+        let _config_lock = limina_config::lock_config_state(store.path());
+        let _ = state.leave_network(&network);
+        let _ = store.remove_network(&network);
+    }
+    runtime.network.pairing.cancel_for_network(&network).await;
+    runtime.release_all_leases(RejectReason::Unreachable).await;
+    runtime.session_state.session.clear_kept_continuity();
+    runtime.clear_rejection();
+    runtime.network.network_presence = NetworkPresence::Left;
+    runtime.network.away_network = None;
+    runtime.session_state.session.capture_intent = CaptureIntent::Off;
+    if let Ok(mut status) = runtime.shared_status.lock() {
+        status.enabled = false;
+        status.pairing_error = Some(format!("removed from network by {}", hex(&by.0)));
+    }
+    runtime.shortcut_filter.reset();
+    send_helper(&runtime.helper, HelperCommand::ReleaseAll).await;
+    send_helper(&runtime.helper, HelperCommand::ReleaseLocal).await;
+    runtime.session_state.local_capture = false;
+    runtime.focus_state.focus = runtime.local;
+    runtime.edge_state.clear_entry_edge();
+    runtime.focus_state.generation = takeover_generation(runtime.focus_state.generation);
+    set_focus(
+        &runtime.shared_status,
+        runtime.local,
+        runtime.focus_state.generation,
+        runtime.local,
+        &runtime.focus_state.focus_generation_path,
+    );
+    runtime.network.connected.clear();
+    runtime.last_input.clear();
+    runtime.network.peer_outputs.clear();
+    publish_peer_outputs(&runtime.shared_status, &runtime.network.peer_outputs);
+    runtime.mesh.set_network("__inactive__");
+    runtime.mesh.reconnect();
+    runtime.network.refresh_discovery_announcement();
+    refresh_network_status(
+        &runtime.shared_status,
+        &runtime.network.network_state,
+        &runtime.network.peer_store,
+        &runtime.network.connected,
+    );
+}
+
 impl Runtime {
     pub(super) async fn on_network_rename(
         &mut self,
@@ -738,17 +989,23 @@ impl Runtime {
     }
 
     pub(super) async fn on_network_activate(&mut self, id: String, reply: oneshot::Sender<Reply>) {
-        let already_active = self
+        let previous = self
             .network
             .network_state
             .lock()
             .expect("network state mutex")
             .active()
-            .map(ToOwned::to_owned)
-            == Some(id.clone());
+            .map(ToOwned::to_owned);
+        let already_active = previous.as_deref() == Some(id.as_str());
         if already_active && self.network.network_presence == NetworkPresence::Active {
             let _ = reply.send(Reply::ok("network already active", None));
             return;
+        }
+        if previous.as_deref() != Some(id.as_str()) {
+            // A pending invitation belongs to the old active network. Cancel
+            // it before switching so a late pairing completion cannot mutate
+            // the newly active PeerStore/Topology out from under the switch.
+            self.network.pairing.cancel().await;
         }
         if let Err(err) = self.switch_active_network(&id).await {
             let _ = reply
@@ -764,7 +1021,13 @@ impl Runtime {
                 peer,
                 name: peer_name,
                 network,
-            } => self.on_connected(peer, peer_name, network).await,
+                address,
+                session_port,
+                incoming,
+            } => {
+                self.on_connected(peer, peer_name, network, address, session_port, incoming)
+                    .await
+            }
             MeshEvent::Disconnected { peer, network } => self.on_disconnected(peer, network).await,
             MeshEvent::Pointer {
                 peer,
@@ -1306,32 +1569,27 @@ impl Runtime {
         // state. A malformed member record or topology must not partially
         // install members.
         let mut incoming_records = std::collections::HashMap::new();
+        let mut seen_members = std::collections::HashSet::new();
         for info in &members {
             let Some(peer_id) = parse_peer(&info.peer_id) else {
                 tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), "snapshot member peer id malformed");
                 return;
             };
-            if peer_id == self.local || removed_members.contains(&peer_id) {
-                continue;
-            }
-            if incoming_records.contains_key(&peer_id) {
+            if !seen_members.insert(peer_id) {
                 tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), "snapshot contains duplicate member");
                 return;
             }
-            match member_record(info, &network) {
-                Some(record) => {
-                    incoming_records.insert(peer_id, record);
-                }
-                None if info.cert.is_none() && existing_members.contains(&peer_id) => {
-                    // A known legacy member may have no certificate in the
-                    // snapshot; keep its pinned local record instead of
-                    // rejecting the entire topology update.
-                }
-                None => {
-                    tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), "snapshot member record malformed");
-                    return;
-                }
+            // Every certificate in a snapshot is verified, including entries
+            // for this node or locally tombstoned peers. A malformed or
+            // mismatched certificate poisons the whole snapshot.
+            let Some(record) = member_record(info, &network) else {
+                tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), "snapshot member certificate or record invalid");
+                return;
+            };
+            if peer_id == self.local || removed_members.contains(&peer_id) {
+                continue;
             }
+            incoming_records.insert(peer_id, record);
         }
         let incoming_topology = match topology {
             Some(mut topology) => {
@@ -1352,6 +1610,17 @@ impl Runtime {
             None => None,
         };
 
+        if !seen_members.contains(&self.local) {
+            if incoming_topology
+                .as_ref()
+                .is_some_and(|topology| topology.nodes.iter().any(|node| node.peer == self.local))
+            {
+                tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), "snapshot omits local member but topology still contains it");
+                return;
+            }
+            on_removed_from_network(self, peer, network).await;
+            return;
+        }
         let mut local_members: std::collections::HashSet<PeerId> = std::iter::once(self.local)
             .chain(local_topology_nodes.iter().copied())
             .collect();
@@ -1467,6 +1736,7 @@ impl Runtime {
                 self.local,
                 &self.network.name,
                 self.network.identity.tls().cert_der(),
+                self.network.pairing.session_port,
             ) {
                 self.mesh.broadcast(snapshot).await;
             }
@@ -1552,6 +1822,7 @@ impl Runtime {
                     {
                         if !nodes.contains(&record) && record != self.local {
                             let _ = store.remove_in(&network, record);
+                            state.remember_removed_member(record);
                         }
                     }
                 }
@@ -1576,7 +1847,15 @@ impl Runtime {
         self.mesh.reload();
     }
 
-    pub(super) async fn on_connected(&mut self, peer: PeerId, peer_name: String, network: String) {
+    pub(super) async fn on_connected(
+        &mut self,
+        peer: PeerId,
+        peer_name: String,
+        network: String,
+        remote_addr: std::net::SocketAddr,
+        announced_session_port: u16,
+        incoming: bool,
+    ) {
         let active = self
             .network
             .network_state
@@ -1592,11 +1871,13 @@ impl Runtime {
             .get_in(&network, peer)
             .map(|record| record.name.clone());
         let Some(stored_name) = stored_name else {
-            tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), %network, "ignoring stale connected event");
+            tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), %network, "disconnecting non-member from stale connected event");
+            self.mesh.disconnect(peer);
             return;
         };
         if active.as_deref() != Some(network.as_str()) {
-            tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), %network, "ignoring stale connected event");
+            tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), %network, "disconnecting stale connected event");
+            self.mesh.disconnect(peer);
             return;
         }
         let peer_name =
@@ -1604,8 +1885,29 @@ impl Runtime {
         {
             let mut store = self.network.peer_store.lock().expect("peer store mutex");
             if let Some(mut record) = store.get_in(&network, peer).cloned() {
+                let mut changed = false;
                 if record.name != peer_name {
                     record.name = peer_name.clone();
+                    changed = true;
+                }
+                if incoming {
+                    let port = if announced_session_port != 0 {
+                        announced_session_port
+                    } else {
+                        record.session_port
+                    };
+                    if port != 0 {
+                        let address = std::net::SocketAddr::new(remote_addr.ip(), port).to_string();
+                        if record.address.as_deref() != Some(address.as_str())
+                            || record.session_port != port
+                        {
+                            record.address = Some(address);
+                            record.session_port = port;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
                     let _ = store.upsert(record);
                 }
             }
@@ -1729,6 +2031,7 @@ impl Runtime {
             self.local,
             &self.network.name,
             self.network.identity.tls().cert_der(),
+            self.network.pairing.session_port,
         ) {
             self.mesh.send(peer, snapshot).await;
         }
@@ -1974,6 +2277,7 @@ impl Runtime {
                     self.local,
                     &self.network.name,
                     self.network.identity.tls().cert_der(),
+                    self.network.pairing.session_port,
                 ) {
                     self.mesh.broadcast(snapshot.clone()).await;
                     self.mesh.send(peer, snapshot).await;
@@ -2011,6 +2315,7 @@ impl Runtime {
                 self.local,
                 &self.network.name,
                 self.network.identity.tls().cert_der(),
+                self.network.pairing.session_port,
             ) {
                 self.mesh.broadcast(snapshot.clone()).await;
                 self.mesh.send(peer, snapshot).await;
@@ -2288,30 +2593,6 @@ impl Runtime {
             let _ = store.remove_in(&network, left);
             removed
         };
-        if self
-            .leases
-            .outbound()
-            .is_some_and(|lease| lease.target == left)
-        {
-            self.stop_outbound().await;
-        }
-        if let Some(lease) = self.leases.inbound_for(left) {
-            self.leases.clear_inbound_if(left, lease.epoch);
-            self.edge_state
-                .cancel_target_handoff_for_lease(left, lease.epoch);
-            self.edge_state.clear_entry_edge_for(left);
-            if self.edge_state.last_remote_pointer_source == Some(left) {
-                self.edge_state.last_remote_pointer_source = None;
-            }
-            if self.leases.inbounds().is_empty() {
-                self.edge_state.clear_entry_edge();
-                self.focus_state.note_focus_transition();
-            }
-            self.release_inbound_source_input(left).await;
-            self.reject_input(left, lease.epoch as u32, 0, RejectReason::Unreachable)
-                .await;
-            self.focus_state.sync_projection(&self.leases);
-        }
         if let Ok(Some(topology)) = removed {
             self.mesh
                 .broadcast(MeshMessage::Topology {
@@ -2320,17 +2601,7 @@ impl Runtime {
                 })
                 .await;
         }
-        self.network.connected.remove(&left);
-        self.last_input.remove(&left);
-        self.network.peer_outputs.remove(&left);
-        publish_peer_outputs(&self.shared_status, &self.network.peer_outputs);
-        self.shortcut_filter.reset();
-        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        let desired = self
-            .session_state
-            .session
-            .capture_desired(self.focus_state.focus, self.local);
-        self.apply_capture(desired).await;
+        forget_local_member(self, left).await;
         refresh_network_status(
             &self.shared_status,
             &self.network.network_state,

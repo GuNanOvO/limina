@@ -66,3 +66,112 @@ impl NetworkRuntimeState {
             .collect()
     }
 }
+
+pub(crate) fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(text.len() / 2);
+    for index in (0..text.len()).step_by(2) {
+        bytes.push(u8::from_str_radix(&text[index..index + 2], 16).ok()?);
+    }
+    Some(bytes)
+}
+
+fn address_port(address: &str) -> Option<u16> {
+    address
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|address| address.port())
+        .or_else(|| {
+            address
+                .rsplit_once(':')
+                .and_then(|(_, port)| port.parse().ok())
+        })
+}
+
+pub(crate) fn member_info(record: &PeerRecord) -> MemberInfo {
+    let session_port = if record.session_port != 0 {
+        record.session_port
+    } else {
+        record
+            .address
+            .as_deref()
+            .and_then(address_port)
+            .unwrap_or(SESSION_PORT)
+    };
+    MemberInfo {
+        peer_id: hex(&record.peer_id.0),
+        name: record.name.clone(),
+        address: record.address.clone(),
+        cert: record.cert.as_deref().map(hex),
+        session_port,
+    }
+}
+
+pub(crate) fn member_record(info: &MemberInfo, network: &str) -> Option<PeerRecord> {
+    let peer_id = parse_peer(&info.peer_id)?;
+    let cert = info.cert.as_deref().and_then(hex_decode)?;
+    let (cert_peer, _) = limina_tls::verify_self_signed_ed25519_cert(&cert).ok()?;
+    if cert_peer != peer_id {
+        return None;
+    }
+    let session_port = if info.session_port != 0 {
+        info.session_port
+    } else {
+        info.address
+            .as_deref()
+            .and_then(address_port)
+            .unwrap_or(SESSION_PORT)
+    };
+    let record = PeerRecord::new_with_cert(peer_id, info.name.clone(), None, Some(cert))
+        .ok()?
+        .with_session_port(session_port);
+    let record = match info.address.as_ref() {
+        Some(address) => record.with_address(address.clone()).ok()?,
+        None => record,
+    };
+    record.with_network(network).ok()
+}
+
+pub(crate) fn build_snapshot(
+    networks: &Arc<Mutex<NetworkState>>,
+    store: &Arc<Mutex<PeerStore>>,
+    local: PeerId,
+    local_name: &str,
+    cert: &[u8],
+    local_session_port: u16,
+) -> Option<MeshMessage> {
+    let state = networks.lock().expect("network state mutex");
+    let network = state.active()?.to_owned();
+    let topology = state.topology().map(|topology| topology.announcement());
+    let epoch = state
+        .store()
+        .get(&network)
+        .map(|record| record.membership_epoch)
+        .unwrap_or(1);
+    let mut members = Vec::new();
+    members.push(MemberInfo {
+        peer_id: hex(&local.0),
+        name: local_name.to_owned(),
+        address: None,
+        cert: Some(hex(cert)),
+        session_port: local_session_port,
+    });
+    for record in store
+        .lock()
+        .expect("peer store mutex")
+        .iter_network(&network)
+    {
+        if record.peer_id != local {
+            members.push(member_info(record));
+        }
+    }
+    tracing::info!(%network, members=members.len(), "network snapshot built");
+    Some(MeshMessage::NetworkSnapshot {
+        network,
+        epoch,
+        members,
+        topology,
+    })
+}

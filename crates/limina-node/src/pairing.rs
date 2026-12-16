@@ -299,20 +299,51 @@ struct StartMetadata {
     info_network_name: Option<String>,
 }
 
-fn format_peer_address(host: &str, port: u16) -> String {
-    let host = host.trim();
-    if host.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
+fn format_peer_address(ip: std::net::IpAddr, port: u16) -> String {
+    std::net::SocketAddr::new(ip, port).to_string()
+}
+
+/// Reconstruct the real connected-peer set for status refreshes performed by
+/// the pairing task. Status peers are already scoped to the active network and
+/// carry the runtime's authoritative connected flags.
+fn connected_peers(
+    status: &Arc<Mutex<Status>>,
+    networks: &Arc<Mutex<NetworkState>>,
+    store: &Arc<Mutex<PeerStore>>,
+) -> HashSet<PeerId> {
+    let active = networks
+        .lock()
+        .expect("network state mutex")
+        .active()
+        .map(ToOwned::to_owned);
+    let Some(active) = active else {
+        return HashSet::new();
+    };
+    let online: HashSet<String> = status
+        .lock()
+        .map(|status| {
+            status
+                .peers
+                .iter()
+                .filter(|peer| peer.connected)
+                .map(|peer| peer.peer_id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    store
+        .lock()
+        .expect("peer store mutex")
+        .iter_network(&active)
+        .filter(|record| online.contains(&hex(&record.peer_id.0)))
+        .map(|record| record.peer_id)
+        .collect()
 }
 
 fn install_pairing(
     context: &InstallContext<'_>,
     local_metadata: &PairingMetadata,
     remote: &PairedPeer,
-    host: &str,
+    host: std::net::IpAddr,
     preferred_name: Option<&str>,
 ) -> Result<PairingInstall, (ReplyCode, String)> {
     let local = context.local;
@@ -338,6 +369,7 @@ fn install_pairing(
     .and_then(|record| {
         record
             .with_address(format_peer_address(host, port))
+            .map(|record| record.with_session_port(port))
             .and_then(|record| record.with_network(plan.network_id.clone()))
     })
     .map_err(|err| (ReplyCode::PeerStoreFailed, err.to_string()))?;
@@ -761,7 +793,8 @@ impl PairingService {
                 .send(Event::NetworkPrepared { id: id.clone() })
                 .await;
         }
-        refresh_network_status(&self.status, &self.networks, &self.store, &HashSet::new());
+        let connected = connected_peers(&self.status, &self.networks, &self.store);
+        refresh_network_status(&self.status, &self.networks, &self.store, &connected);
         if let Ok(mut status) = self.status.lock() {
             status.pairing = Some(info.clone());
             status.pairing_active = true;
@@ -855,7 +888,7 @@ impl PairingService {
                                                 if claimed.swap(true, Ordering::SeqCst) {
                                                     return Err(PairingError::Protocol);
                                                 }
-                                                let host = peer.ip().to_string();
+                                                let host = peer.ip();
                                                 let context = InstallContext {
                                                     local: local_id,
                                                     local_name: &local_name,
@@ -866,7 +899,7 @@ impl PairingService {
                                                     &context,
                                                     local_metadata.as_ref(),
                                                     paired,
-                                                    &host,
+                                                    host,
                                                     None,
                                                 ) {
                                                     Ok(value) => {
@@ -891,11 +924,11 @@ impl PairingService {
                                                                     ));
                                                             }
                                                         }
+                                                        let connected = connected_peers(
+                                                            &status, &networks, &store,
+                                                        );
                                                         refresh_network_status(
-                                                            &status,
-                                                            &networks,
-                                                            &store,
-                                                            &HashSet::new(),
+                                                            &status, &networks, &store, &connected,
                                                         );
                                                         Ok(())
                                                     }
@@ -986,7 +1019,8 @@ impl PairingService {
                         status.pairing_peer_fingerprint = Some(fingerprint);
                     }
                     clear_cooldown(&cooldown_until);
-                    refresh_network_status(&status, &networks, &store, &HashSet::new());
+                    let connected = connected_peers(&status, &networks, &store);
+                    refresh_network_status(&status, &networks, &store, &connected);
                     let _ = events
                         .send(Event::PeerPaired {
                             peer: installed.peer_id,
@@ -1042,6 +1076,7 @@ impl PairingService {
         expected_session_id: Option<&str>,
         target: PairingTarget,
     ) -> Reply {
+        let _operation = self.operation.lock().await;
         if let Some(reply) = self.cooldown_reply() {
             return reply;
         }
@@ -1158,10 +1193,16 @@ impl PairingService {
         .await;
         match handshake {
             Ok(Ok(paired)) => {
-                let host = address
-                    .rsplit_once(':')
-                    .map(|(host, _)| host)
-                    .unwrap_or(address);
+                let host = match stream.peer_addr() {
+                    Ok(peer) => peer.ip(),
+                    Err(err) => {
+                        return Reply::coded(
+                            ReplyCode::PairingConnectFailed,
+                            format!("connect failed: {err}"),
+                        )
+                        .with_param("address", address);
+                    }
+                };
                 let context = InstallContext {
                     local: self.local,
                     local_name: &local_name,
@@ -1177,7 +1218,8 @@ impl PairingService {
                         }
                     };
                 self.refresh_discovery_announcement();
-                refresh_network_status(&self.status, &self.networks, &self.store, &HashSet::new());
+                let connected = connected_peers(&self.status, &self.networks, &self.store);
+                refresh_network_status(&self.status, &self.networks, &self.store, &connected);
                 if let Ok(mut status) = self.status.lock() {
                     status.pairing_error = None;
                     status.pairing_peer_name = Some(installed.peer_name.clone());
@@ -1223,9 +1265,9 @@ impl PairingService {
     }
 
     pub(crate) async fn cancel(&self) {
+        self.cancel_connect().await;
         let _operation = self.operation.lock().await;
         self.abort().await;
-        self.cancel_connect().await;
         if let Ok(mut status) = self.status.lock() {
             status.pairing = None;
             status.pairing_active = false;
@@ -1385,6 +1427,14 @@ mod tests {
         assert!(text.contains(&fingerprint));
     }
 
+    #[test]
+    fn ipv6_pairing_address_is_bracketed() {
+        assert_eq!(
+            format_peer_address("::1".parse().expect("ipv6"), 7444),
+            "[::1]:7444"
+        );
+    }
+
     #[cfg(target_os = "windows")]
     #[tokio::test]
     async fn pairing_listener_binds_on_windows() {
@@ -1489,6 +1539,118 @@ mod lifecycle_tests {
         assert_eq!(reply.code, Some(ReplyCode::PairingCancelled));
         assert!(reply.message.contains("cancelled"));
         assert!(!service.snapshot().expect("status").pairing_active);
+    }
+
+    #[tokio::test]
+    async fn start_waits_for_an_inflight_connect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = Arc::new(service(dir.path()).await);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("address").to_string();
+        let held = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = [0u8; 4];
+            let _ = stream.read_exact(&mut buffer).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let connecting = {
+            let service = service.clone();
+            let address = address.clone();
+            tokio::spawn(async move { service.connect(&address, "12345678", None).await })
+        };
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let starting = {
+            let service = service.clone();
+            tokio::spawn(async move { service.start(Some("127.0.0.1:0")).await })
+        };
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !starting.is_finished(),
+            "start must wait for the in-flight connect instead of interleaving"
+        );
+        service.cancel().await;
+        held.abort();
+        let connect_reply = connecting.await.expect("connect task");
+        assert_eq!(connect_reply.code, Some(ReplyCode::PairingCancelled));
+        let start_reply = tokio::time::timeout(Duration::from_secs(2), starting)
+            .await
+            .expect("start eventually runs")
+            .expect("start task");
+        assert!(start_reply.ok, "{start_reply:?}");
+        service.cancel().await;
+    }
+
+    #[tokio::test]
+    async fn pairing_refresh_preserves_connected_active_peers_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = service(dir.path()).await;
+        let peer = PeerId([0x71; 16]);
+        let hidden = PeerId([0x72; 16]);
+        let home = service
+            .networks
+            .lock()
+            .expect("network state mutex")
+            .create_active("home")
+            .expect("home");
+        let office = "office-id".to_owned();
+        service
+            .networks
+            .lock()
+            .expect("network state mutex")
+            .join(
+                &office,
+                "office",
+                limina_layout::Topology::empty(service.local, "Desk").announcement(),
+            )
+            .expect("office");
+        for (network, member) in [(&home, peer), (&office, peer), (&office, hidden)] {
+            service
+                .store
+                .lock()
+                .expect("peer store mutex")
+                .upsert(
+                    PeerRecord::new(member, "member", None)
+                        .expect("record")
+                        .with_network(network.clone())
+                        .expect("membership"),
+                )
+                .expect("store peer");
+        }
+        {
+            let mut status = service.status.lock().expect("status");
+            status.connected = true;
+            status.peers = vec![limina_ipc::PeerView {
+                peer_id: hex(&peer.0),
+                name: "member".to_owned(),
+                address: None,
+                connected: true,
+            }];
+        }
+        let started = service.start(Some("127.0.0.1:0")).await;
+        assert!(started.ok, "{started:?}");
+        let status = service.snapshot().expect("status");
+        assert!(status.connected, "online active peer must stay online");
+        assert_eq!(status.peers.len(), 1);
+        assert!(status.peers[0].connected);
+        let office_view = status
+            .networks
+            .iter()
+            .find(|network| network.id == office)
+            .expect("dormant network");
+        assert!(
+            office_view.members.iter().all(|member| !member.connected),
+            "dormant network members must not leak or inherit online state"
+        );
+        assert!(
+            status
+                .peers
+                .iter()
+                .all(|member| member.peer_id != hex(&hidden.0)),
+            "status.peers is scoped to the active network"
+        );
+        service.cancel().await;
     }
 
     #[tokio::test]

@@ -115,6 +115,17 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
             })
             .await,
         ),
+        Command::NetworkRemoveMember {
+            network_id,
+            peer_id,
+        } => Outcome::Reply(
+            request(&context.events, |reply| Event::NetworkRemoveMember {
+                network_id,
+                peer_id,
+                reply,
+            })
+            .await,
+        ),
         Command::SetTopology {
             topology,
             expected_network_id,

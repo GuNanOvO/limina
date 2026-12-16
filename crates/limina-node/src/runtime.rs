@@ -58,6 +58,9 @@ mod manual;
 mod network;
 mod network_state;
 mod session;
+#[cfg(test)]
+use network_state::member_info;
+use network_state::{build_snapshot, member_record};
 mod session_state;
 mod settings;
 mod status;
@@ -76,84 +79,6 @@ const HANDOFF_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long a target keeps a handoff request outstanding. The source resolves
 /// it with a commit (release) or a `LeaseHandoffReject` well before this.
 const HANDOFF_PENDING_TTL_MS: u64 = 2_000;
-
-pub(crate) fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(text.len() / 2);
-    for index in (0..text.len()).step_by(2) {
-        bytes.push(u8::from_str_radix(&text[index..index + 2], 16).ok()?);
-    }
-    Some(bytes)
-}
-
-pub(crate) fn member_info(record: &PeerRecord) -> MemberInfo {
-    MemberInfo {
-        peer_id: hex(&record.peer_id.0),
-        name: record.name.clone(),
-        address: record.address.clone(),
-        cert: record.cert.as_deref().map(hex),
-        session_port: record
-            .address
-            .as_deref()
-            .and_then(|address| address.rsplit_once(':').map(|(_, port)| port))
-            .and_then(|port| port.parse().ok())
-            .unwrap_or(SESSION_PORT),
-    }
-}
-
-pub(crate) fn member_record(info: &MemberInfo, network: &str) -> Option<PeerRecord> {
-    let peer_id = parse_peer(&info.peer_id)?;
-    let cert = info.cert.as_deref().and_then(hex_decode)?;
-    let record = PeerRecord::new_with_cert(peer_id, info.name.clone(), None, Some(cert)).ok()?;
-    let record = match info.address.as_ref() {
-        Some(address) => record.with_address(address.clone()).ok()?,
-        None => record,
-    };
-    record.with_network(network).ok()
-}
-
-pub(crate) fn build_snapshot(
-    networks: &Arc<Mutex<NetworkState>>,
-    store: &Arc<Mutex<PeerStore>>,
-    local: PeerId,
-    local_name: &str,
-    cert: &[u8],
-) -> Option<MeshMessage> {
-    let state = networks.lock().expect("network state mutex");
-    let network = state.active()?.to_owned();
-    let topology = state.topology().map(|topology| topology.announcement());
-    let epoch = state
-        .store()
-        .get(&network)
-        .map(|record| record.membership_epoch)
-        .unwrap_or(1);
-    let mut members = Vec::new();
-    members.push(MemberInfo {
-        peer_id: hex(&local.0),
-        name: local_name.to_owned(),
-        address: None,
-        cert: Some(hex(cert)),
-        session_port: SESSION_PORT,
-    });
-    for record in store
-        .lock()
-        .expect("peer store mutex")
-        .iter_network(&network)
-    {
-        if record.peer_id != local {
-            members.push(member_info(record));
-        }
-    }
-    tracing::info!(%network, members=members.len(), "network snapshot built");
-    Some(MeshMessage::NetworkSnapshot {
-        network,
-        epoch,
-        members,
-        topology,
-    })
-}
 
 pub(crate) fn valid_outputs(outputs: &[OutputAnnounce]) -> bool {
     outputs.len() <= 16
@@ -1668,6 +1593,10 @@ mod runtime_event_tests {
         std::fs::create_dir_all(&config_dir).expect("create config dir");
         let identity = Arc::new(Identity::load_or_create(&config_dir).expect("identity"));
         let local = identity.peer_id();
+        let session_port = listen
+            .parse::<std::net::SocketAddr>()
+            .map(|address| address.port())
+            .unwrap_or(0);
         let store = Arc::new(Mutex::new(
             PeerStore::load(dir.path().join("peers.toml")).expect("peer store"),
         ));
@@ -1698,7 +1627,7 @@ mod runtime_event_tests {
             status: status.clone(),
             local,
             default_listen: "127.0.0.1:0".to_owned(),
-            session_port: 0,
+            session_port,
             task: Arc::new(Mutex::new(None)),
             events: events_tx.clone(),
             operation: Arc::new(tokio::sync::Mutex::new(())),
@@ -4454,13 +4383,21 @@ mod runtime_event_tests {
         );
     }
 
+    fn valid_snapshot_identity(seed: u8) -> (PeerId, Vec<u8>) {
+        let tls = limina_tls::TlsIdentity::from_ed25519_key([seed; 32]).expect("test TLS identity");
+        let (peer, _) = limina_tls::verify_self_signed_ed25519_cert(tls.cert_der())
+            .expect("valid test certificate");
+        (peer, tls.cert_der().to_vec())
+    }
+
     fn add_snapshot_peer(
         runtime: &mut Runtime,
         network: &str,
         peer: PeerId,
+        cert: Vec<u8>,
         name: &str,
     ) -> PeerRecord {
-        let record = PeerRecord::new_with_cert(peer, name, None, Some(vec![peer.0[0]]))
+        let record = PeerRecord::new_with_cert(peer, name, None, Some(cert))
             .expect("peer record")
             .with_network(network.to_owned())
             .expect("network membership");
@@ -4472,6 +4409,41 @@ mod runtime_event_tests {
             .insert_if_absent(record.clone())
             .expect("store peer");
         record
+    }
+
+    fn add_member_peer(
+        runtime: &mut Runtime,
+        network: &str,
+        peer: PeerId,
+        cert: Vec<u8>,
+        address: &str,
+        name: &str,
+    ) {
+        let socket = address
+            .parse::<std::net::SocketAddr>()
+            .expect("peer address");
+        let record = PeerRecord::new_with_cert(peer, name, None, Some(cert))
+            .expect("peer record")
+            .with_address(address)
+            .expect("peer address")
+            .with_session_port(socket.port())
+            .with_network(network.to_owned())
+            .expect("network membership");
+        runtime
+            .network
+            .peer_store
+            .lock()
+            .expect("peer store mutex")
+            .upsert(record)
+            .expect("store peer");
+    }
+
+    async fn pump_mesh_events(runtimes: &mut [&mut Runtime]) {
+        for runtime in runtimes {
+            while let Ok(event) = runtime.mesh_rx.try_recv() {
+                runtime.on_mesh_event(event).await;
+            }
+        }
     }
 
     #[tokio::test]
@@ -4597,12 +4569,12 @@ mod runtime_event_tests {
         allow_session(runtime);
         let home = create_active_network(runtime, "home");
         let local = runtime.local;
-        let b = PeerId([0xf1; 16]);
-        let c = PeerId([0xf2; 16]);
-        let d = PeerId([0xf3; 16]);
-        let b_record = add_snapshot_peer(runtime, &home, b, "peer-b");
-        let _c_record = add_snapshot_peer(runtime, &home, c, "peer-c");
-        let d_record = add_snapshot_peer(runtime, &home, d, "peer-d");
+        let (b, b_cert) = valid_snapshot_identity(0xf1);
+        let (c, c_cert) = valid_snapshot_identity(0xf2);
+        let (d, d_cert) = valid_snapshot_identity(0xf3);
+        let b_record = add_snapshot_peer(runtime, &home, b, b_cert, "peer-b");
+        let _c_record = add_snapshot_peer(runtime, &home, c, c_cert, "peer-c");
+        let d_record = add_snapshot_peer(runtime, &home, d, d_cert, "peer-d");
         {
             let mut state = runtime
                 .network
@@ -4629,7 +4601,18 @@ mod runtime_event_tests {
             .set_edge(b, b, Side::Right, d)
             .expect("incoming edge");
         incoming_announcement.revision = 2;
-        let incoming_members = vec![member_info(&b_record), member_info(&d_record)];
+        let local_record = PeerRecord::new_with_cert(
+            local,
+            "test-node",
+            None,
+            Some(runtime.network.identity.tls().cert_der().to_vec()),
+        )
+        .expect("local record");
+        let incoming_members = vec![
+            member_info(&local_record),
+            member_info(&b_record),
+            member_info(&d_record),
+        ];
 
         runtime
             .on_network_snapshot(
@@ -4684,6 +4667,7 @@ mod runtime_event_tests {
             runtime.local,
             &runtime.network.name,
             runtime.network.identity.tls().cert_der(),
+            runtime.network.pairing.session_port,
         )
         .expect("merged snapshot");
         let MeshMessage::NetworkSnapshot {
@@ -4753,6 +4737,7 @@ mod runtime_event_tests {
             runtime.local,
             &runtime.network.name,
             runtime.network.identity.tls().cert_der(),
+            runtime.network.pairing.session_port,
         )
         .expect("snapshot")
         {
@@ -4778,12 +4763,14 @@ mod runtime_event_tests {
         let b = b_node.runtime.local;
         a_node.runtime.network.name = "node-a".to_owned();
         b_node.runtime.network.name = "node-b".to_owned();
-        let c = PeerId([0xf7; 16]);
-        let d = PeerId([0xf8; 16]);
-        add_snapshot_peer(&mut a_node.runtime, &network, b, "node-b");
-        add_snapshot_peer(&mut a_node.runtime, &network, c, "node-c");
-        add_snapshot_peer(&mut b_node.runtime, &network, a, "node-a");
-        add_snapshot_peer(&mut b_node.runtime, &network, d, "node-d");
+        let (c, c_cert) = valid_snapshot_identity(0xf7);
+        let (d, d_cert) = valid_snapshot_identity(0xf8);
+        let b_cert = b_node.runtime.network.identity.tls().cert_der().to_vec();
+        let a_cert = a_node.runtime.network.identity.tls().cert_der().to_vec();
+        add_snapshot_peer(&mut a_node.runtime, &network, b, b_cert, "node-b");
+        add_snapshot_peer(&mut a_node.runtime, &network, c, c_cert, "node-c");
+        add_snapshot_peer(&mut b_node.runtime, &network, a, a_cert, "node-a");
+        add_snapshot_peer(&mut b_node.runtime, &network, d, d_cert, "node-d");
         {
             let mut state = a_node
                 .runtime
@@ -4904,12 +4891,13 @@ mod runtime_event_tests {
         allow_session(runtime);
         let home = create_active_network(runtime, "home");
         let local = runtime.local;
-        let b = PeerId([0xf9; 16]);
-        let departed = PeerId([0xfa; 16]);
-        let joined = PeerId([0xfb; 16]);
-        let b_record = add_snapshot_peer(runtime, &home, b, "peer-b");
-        let departed_record = add_snapshot_peer(runtime, &home, departed, "peer-left");
-        let joined_record = add_snapshot_peer(runtime, &home, joined, "peer-joined");
+        let (b, b_cert) = valid_snapshot_identity(0xf9);
+        let (departed, departed_cert) = valid_snapshot_identity(0xfa);
+        let (joined, joined_cert) = valid_snapshot_identity(0xfb);
+        let b_record = add_snapshot_peer(runtime, &home, b, b_cert, "peer-b");
+        let departed_record =
+            add_snapshot_peer(runtime, &home, departed, departed_cert, "peer-left");
+        let joined_record = add_snapshot_peer(runtime, &home, joined, joined_cert, "peer-joined");
         {
             let mut state = runtime
                 .network
@@ -4975,15 +4963,17 @@ mod runtime_event_tests {
         incoming_topology
             .set_edge(b, b, Side::Right, joined)
             .expect("joined edge");
+        let local_record = PeerRecord::new_with_cert(
+            local,
+            "test-node",
+            None,
+            Some(runtime.network.identity.tls().cert_der().to_vec()),
+        )
+        .expect("local record");
         let incoming_members = vec![
+            member_info(&local_record),
             member_info(&b_record),
-            MemberInfo {
-                peer_id: hex(&departed.0),
-                name: "peer-left".to_owned(),
-                address: None,
-                cert: Some("00".to_owned()),
-                session_port: 1,
-            },
+            member_info(&departed_record),
             member_info(&joined_record),
         ];
 
@@ -5047,6 +5037,7 @@ mod runtime_event_tests {
                 home.clone(),
                 next_epoch,
                 vec![
+                    member_info(&local_record),
                     member_info(&b_record),
                     member_info(&departed_record),
                     member_info(&joined_record),
@@ -5093,9 +5084,9 @@ mod runtime_event_tests {
         allow_session(runtime);
         let home = create_active_network(runtime, "home");
         let local = runtime.local;
-        let b = PeerId([0xf4; 16]);
+        let (b, b_cert) = valid_snapshot_identity(0xf4);
         let stranger = PeerId([0xf5; 16]);
-        let b_record = add_snapshot_peer(runtime, &home, b, "peer-b");
+        let b_record = add_snapshot_peer(runtime, &home, b, b_cert, "peer-b");
         {
             let mut state = runtime
                 .network
@@ -5162,6 +5153,536 @@ mod runtime_event_tests {
         );
     }
 
+    #[test]
+    fn member_record_verifies_certificate_and_preserves_session_port() {
+        let (peer, cert) = valid_snapshot_identity(0x61);
+        let mut info = MemberInfo {
+            peer_id: hex(&peer.0),
+            name: "peer".to_owned(),
+            address: Some("192.0.2.10:7381".to_owned()),
+            cert: Some(hex(&cert)),
+            session_port: 7444,
+        };
+        let record = member_record(&info, "home").expect("valid member");
+        assert_eq!(record.peer_id, peer);
+        assert_eq!(record.session_port, 7444);
+        assert_eq!(record.cert, Some(cert.clone()));
+        assert_eq!(member_info(&record).session_port, 7444);
+
+        info.peer_id = hex(&PeerId([0x99; 16]).0);
+        assert!(member_record(&info, "home").is_none());
+
+        info.peer_id = hex(&peer.0);
+        let (_, other_cert) = valid_snapshot_identity(0x62);
+        info.cert = Some(hex(&other_cert));
+        assert!(member_record(&info, "home").is_none());
+    }
+
+    #[tokio::test]
+    async fn forged_certificate_snapshot_does_not_mutate_local_state() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let local = runtime.local;
+        let (b, b_cert) = valid_snapshot_identity(0x63);
+        let _b_record = add_snapshot_peer(runtime, &home, b, b_cert, "peer-b");
+        {
+            let mut state = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
+            let mut topology = limina_layout::Topology::empty(local, "test-node");
+            topology.upsert_node(b, "peer-b").expect("b node");
+            state
+                .replace_topology(topology.announcement())
+                .expect("topology");
+        }
+        let (_, other_cert) = valid_snapshot_identity(0x64);
+        let epoch_before = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .membership_epoch();
+        let topology_before = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .topology()
+            .expect("topology")
+            .announcement();
+        runtime
+            .on_network_snapshot(
+                b,
+                home.clone(),
+                epoch_before + 1,
+                vec![MemberInfo {
+                    peer_id: hex(&b.0),
+                    name: "peer-b".to_owned(),
+                    address: None,
+                    cert: Some(hex(&other_cert)),
+                    session_port: 7381,
+                }],
+                None,
+            )
+            .await;
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
+        assert_eq!(state.membership_epoch(), epoch_before);
+        assert_eq!(
+            state.topology().expect("topology").announcement(),
+            topology_before
+        );
+    }
+
+    #[tokio::test]
+    async fn network_remove_member_tombstones_and_repairs_chain_topology() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let local = runtime.local;
+        let (b, b_cert) = valid_snapshot_identity(0x65);
+        let (c, c_cert) = valid_snapshot_identity(0x66);
+        let _b_record = add_snapshot_peer(runtime, &home, b, b_cert, "peer-b");
+        let _c_record = add_snapshot_peer(runtime, &home, c, c_cert, "peer-c");
+        {
+            let mut state = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
+            let mut topology = limina_layout::Topology::empty(local, "test-node");
+            topology.upsert_node(b, "peer-b").expect("b node");
+            topology.upsert_node(c, "peer-c").expect("c node");
+            topology
+                .set_position(local, b, 1920, 0)
+                .expect("b position");
+            topology
+                .set_position(local, c, 3840, 0)
+                .expect("c position");
+            topology
+                .set_edge(local, local, Side::Right, b)
+                .expect("a-b");
+            topology.set_edge(local, b, Side::Right, c).expect("b-c");
+            state
+                .replace_topology(topology.announcement())
+                .expect("topology");
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        super::network::remove_member(runtime, home.clone(), hex(&b.0), reply_tx).await;
+        let reply = reply_rx.await.expect("remove reply");
+        assert!(reply.ok, "{}", reply.message);
+        {
+            let state = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
+            assert!(state.removed_members().contains(&b));
+            assert_eq!(state.membership_epoch(), 2);
+            let topology = state.topology().expect("topology").announcement();
+            let nodes: std::collections::HashSet<PeerId> =
+                topology.nodes.iter().map(|node| node.peer).collect();
+            assert_eq!(nodes, [local, c].into_iter().collect());
+            assert!(
+                topology
+                    .edges
+                    .iter()
+                    .any(|edge| edge.from == local && edge.side == Side::Right && edge.to == c),
+                "removing the middle node must bridge the survivors: {:?}",
+                topology.edges
+            );
+        }
+        let store = runtime.network.peer_store.lock().expect("peer store mutex");
+        assert!(!store.contains_in(&home, b));
+        assert!(store.contains_in(&home, c));
+    }
+
+    #[tokio::test]
+    async fn higher_epoch_snapshot_without_local_member_exits_the_network() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = join_network(runtime, "home");
+        let local = runtime.local;
+        let (kicker, kicker_cert) = valid_snapshot_identity(0x67);
+        let kicker_record = add_snapshot_peer(runtime, &home, kicker, kicker_cert, "kicker");
+        runtime.network.connected.insert(kicker);
+        runtime.mesh.set_network(home.clone());
+        let mut kicker_topology = limina_layout::Topology::empty(kicker, "kicker").announcement();
+        kicker_topology.revision = 2;
+        let epoch = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .membership_epoch()
+            + 1;
+        runtime
+            .on_network_snapshot(
+                kicker,
+                home.clone(),
+                epoch,
+                vec![member_info(&kicker_record)],
+                Some(kicker_topology),
+            )
+            .await;
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
+        assert_eq!(state.active(), None);
+        assert!(state.store().get(&home).is_none());
+        assert!(state.topology().is_none());
+        drop(state);
+        assert_eq!(runtime.mesh.network(), "__inactive__");
+        assert_eq!(runtime.network.network_presence, NetworkPresence::Left);
+        assert_eq!(runtime.network.connected, HashSet::new());
+        assert!(
+            !runtime
+                .network
+                .peer_store
+                .lock()
+                .expect("peer store mutex")
+                .contains_in(&home, local)
+        );
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .pairing_error
+                .as_deref()
+                .is_some_and(|error| error.contains("removed from network"))
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticated_inbound_connection_heals_address_but_not_certificate_pin() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let (peer, cert) = valid_snapshot_identity(0x68);
+        let record = PeerRecord::new_with_cert(peer, "peer", None, Some(cert.clone()))
+            .expect("peer record")
+            .with_address("192.0.2.1:7381")
+            .expect("old address")
+            .with_network(home.clone())
+            .expect("network");
+        runtime
+            .network
+            .peer_store
+            .lock()
+            .expect("peer store mutex")
+            .upsert(record)
+            .expect("store peer");
+        runtime
+            .on_connected(
+                peer,
+                "peer".to_owned(),
+                home.clone(),
+                "192.0.2.55:49152".parse().expect("source address"),
+                7444,
+                true,
+            )
+            .await;
+        {
+            let store = runtime.network.peer_store.lock().expect("peer store mutex");
+            let record = store.get_in(&home, peer).expect("healed record");
+            assert_eq!(record.address.as_deref(), Some("192.0.2.55:7444"));
+            assert_eq!(record.session_port, 7444);
+            assert_eq!(record.cert, Some(cert.clone()));
+        }
+        runtime
+            .on_connected(
+                peer,
+                "peer".to_owned(),
+                home.clone(),
+                "192.0.2.66:49153".parse().expect("source address"),
+                7555,
+                false,
+            )
+            .await;
+        let store = runtime.network.peer_store.lock().expect("peer store mutex");
+        let record = store.get_in(&home, peer).expect("record");
+        assert_eq!(record.address.as_deref(), Some("192.0.2.55:7444"));
+        assert_eq!(record.cert, Some(cert));
+    }
+
+    #[tokio::test]
+    async fn three_nodes_sync_certified_membership_and_remove_online_member() {
+        let mut reservations = Vec::new();
+        for _ in 0..3 {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("reserve loopback port");
+            reservations.push((listener.local_addr().expect("loopback address"), listener));
+        }
+        let addrs: Vec<String> = reservations
+            .iter()
+            .map(|(address, _)| address.to_string())
+            .collect();
+        drop(reservations);
+
+        let network = "network-home".to_owned();
+        let mut a_node = test_node_with_network(None, &network, &addrs[0]).await;
+        let mut b_node = test_node_with_network(None, &network, &addrs[1]).await;
+        let mut c_node = test_node_with_network(None, &network, &addrs[2]).await;
+        for node in [&mut a_node, &mut b_node, &mut c_node] {
+            assert_eq!(join_network(&mut node.runtime, "home"), network);
+            allow_session(&mut node.runtime);
+        }
+        let a = a_node.runtime.local;
+        let b = b_node.runtime.local;
+        let c = c_node.runtime.local;
+        let a_cert = a_node.runtime.network.identity.tls().cert_der().to_vec();
+        let b_cert = b_node.runtime.network.identity.tls().cert_der().to_vec();
+        let c_cert = c_node.runtime.network.identity.tls().cert_der().to_vec();
+        a_node.runtime.network.name = "node-a".to_owned();
+        b_node.runtime.network.name = "node-b".to_owned();
+        c_node.runtime.network.name = "node-c".to_owned();
+        add_member_peer(
+            &mut a_node.runtime,
+            &network,
+            b,
+            b_cert,
+            &addrs[1],
+            "node-b",
+        );
+        add_member_peer(
+            &mut a_node.runtime,
+            &network,
+            c,
+            c_cert,
+            &addrs[2],
+            "node-c",
+        );
+        add_member_peer(
+            &mut b_node.runtime,
+            &network,
+            a,
+            a_cert.clone(),
+            &addrs[0],
+            "node-a",
+        );
+        add_member_peer(
+            &mut c_node.runtime,
+            &network,
+            a,
+            a_cert.clone(),
+            &addrs[0],
+            "node-a",
+        );
+        {
+            let mut state = a_node
+                .runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
+            let mut topology = limina_layout::Topology::empty(a, "node-a");
+            topology.upsert_node(b, "node-b").expect("b node");
+            topology.upsert_node(c, "node-c").expect("c node");
+            topology.set_position(a, b, 1920, 0).expect("b position");
+            topology.set_position(a, c, 3840, 0).expect("c position");
+            topology.set_edge(a, a, Side::Right, b).expect("a-b");
+            topology.set_edge(a, b, Side::Right, c).expect("b-c");
+            state
+                .replace_topology(topology.announcement())
+                .expect("a topology");
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            pump_mesh_events(&mut [
+                &mut a_node.runtime,
+                &mut b_node.runtime,
+                &mut c_node.runtime,
+            ])
+            .await;
+            let synced = {
+                let b_store = b_node
+                    .runtime
+                    .network
+                    .peer_store
+                    .lock()
+                    .expect("peer store");
+                let c_store = c_node
+                    .runtime
+                    .network
+                    .peer_store
+                    .lock()
+                    .expect("peer store");
+                b_store.contains_in(&network, c)
+                    && c_store.contains_in(&network, b)
+                    && b_node.runtime.network.connected.contains(&c)
+                    && c_node.runtime.network.connected.contains(&b)
+                    && b_node.runtime.network.connected.contains(&a)
+                    && c_node.runtime.network.connected.contains(&a)
+            };
+            if synced {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "three-node snapshot sync/direct connection timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for record in [&b, &c] {
+            let store = a_node
+                .runtime
+                .network
+                .peer_store
+                .lock()
+                .expect("peer store");
+            let member = store.get_in(&network, *record).expect("member record");
+            let (cert_peer, _) =
+                limina_tls::verify_self_signed_ed25519_cert(member.cert.as_deref().expect("cert"))
+                    .expect("verified member cert");
+            assert_eq!(cert_peer, *record);
+        }
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        super::network::remove_member(&mut b_node.runtime, network.clone(), hex(&c.0), reply_tx)
+            .await;
+        assert!(reply_rx.await.expect("remove reply").ok);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            pump_mesh_events(&mut [
+                &mut a_node.runtime,
+                &mut b_node.runtime,
+                &mut c_node.runtime,
+            ])
+            .await;
+            let a_has = a_node
+                .runtime
+                .network
+                .peer_store
+                .lock()
+                .expect("peer store")
+                .contains_in(&network, c);
+            let b_has = b_node
+                .runtime
+                .network
+                .peer_store
+                .lock()
+                .expect("peer store")
+                .contains_in(&network, c);
+            let a_conn = a_node.runtime.network.connected.contains(&c);
+            let b_conn = b_node.runtime.network.connected.contains(&c);
+            let c_connected = c_node.runtime.network.connected.len();
+            let c_mesh = c_node.runtime.mesh.network();
+            let c_active = c_node
+                .runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state")
+                .active()
+                .map(ToOwned::to_owned);
+            let removed = !a_has
+                && !b_has
+                && !a_conn
+                && !b_conn
+                && c_connected == 0
+                && c_mesh == "__inactive__"
+                && c_active.is_none();
+            if removed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "online member removal did not converge: a_has={a_has} b_has={b_has} a_conn={a_conn} b_conn={b_conn} c_connected={c_connected} c_mesh={c_mesh} c_active={c_active:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        {
+            let state = a_node
+                .runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state");
+            assert!(state.removed_members().contains(&c));
+            let nodes: std::collections::HashSet<PeerId> = state
+                .topology()
+                .expect("topology")
+                .nodes()
+                .iter()
+                .map(|node| node.peer)
+                .collect();
+            assert_eq!(nodes, [a, b].into_iter().collect());
+        }
+
+        // The removed identity no longer has a server-side pin.
+        let tcp = tokio::net::TcpStream::connect(&addrs[0])
+            .await
+            .expect("tcp connect");
+        let config = limina_tls::client_config(
+            c_node.runtime.network.identity.tls(),
+            limina_tls::fingerprint(&a_cert),
+        )
+        .expect("client config");
+        let rejected = match tokio::time::timeout(
+            Duration::from_secs(2),
+            limina_tls::connect(tcp, Arc::new(config)),
+        )
+        .await
+        {
+            Ok(Ok(mut tls)) => {
+                use tokio::io::AsyncReadExt;
+                let mut byte = [0u8; 1];
+                match tokio::time::timeout(Duration::from_secs(2), tls.read(&mut byte)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => true,
+                    Ok(Ok(_)) => false,
+                }
+            }
+            _ => true,
+        };
+        assert!(
+            rejected,
+            "removed peer must not reconnect with old credentials"
+        );
+    }
+
+    #[tokio::test]
+    async fn activating_another_network_cancels_pending_pairing_listener() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let _home = create_active_network(runtime, "home");
+        let office = join_network(runtime, "office");
+        let started = runtime.network.pairing.start(None).await;
+        assert!(started.ok, "{}", started.message);
+        assert!(runtime.shared_status.lock().expect("status").pairing_active);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime.on_network_activate(office.clone(), reply_tx).await;
+        assert!(reply_rx.await.expect("activate reply").ok);
+        let status = runtime.shared_status.lock().expect("status");
+        assert!(!status.pairing_active);
+        assert!(status.pairing.is_none());
+        drop(status);
+        assert_eq!(
+            runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .active(),
+            Some(office.as_str())
+        );
+        assert_eq!(runtime.mesh.network(), office);
+    }
+
     #[tokio::test]
     async fn reconnect_delivers_local_presence_and_topology_per_peer() {
         let mut node = test_node(None).await;
@@ -5220,7 +5741,14 @@ mod runtime_event_tests {
         );
 
         runtime
-            .on_connected(peer, "peer".to_owned(), home.clone())
+            .on_connected(
+                peer,
+                "peer".to_owned(),
+                home.clone(),
+                "127.0.0.1:7381".parse().expect("socket address"),
+                0,
+                false,
+            )
             .await;
 
         assert!(runtime.network.connected.contains(&peer));
@@ -5345,7 +5873,14 @@ mod runtime_event_tests {
         runtime.network.network_presence = NetworkPresence::Left;
 
         runtime
-            .on_connected(peer, "peer".to_owned(), home.clone())
+            .on_connected(
+                peer,
+                "peer".to_owned(),
+                home.clone(),
+                "127.0.0.1:7381".parse().expect("socket address"),
+                0,
+                false,
+            )
             .await;
 
         assert!(

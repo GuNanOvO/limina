@@ -60,6 +60,8 @@ async fn install_session(
     network: &str,
     live_network: &Arc<Mutex<String>>,
     outgoing: bool,
+    peer_addr: std::net::SocketAddr,
+    announced_session_port: u16,
     writer: mpsc::Sender<MeshMessage>,
     control: mpsc::UnboundedSender<MeshMessage>,
     bulk: mpsc::Sender<MeshMessage>,
@@ -121,6 +123,9 @@ async fn install_session(
             peer,
             name,
             network: network.to_owned(),
+            address: peer_addr,
+            session_port: announced_session_port,
+            incoming: !outgoing,
         })
         .await;
     Some(id)
@@ -137,6 +142,7 @@ async fn handle_stream<S>(
     outgoing: bool,
     peer_addr: std::net::SocketAddr,
     local_udp_port: u16,
+    local_session_port: u16,
     udp_key: Option<[u8; 32]>,
     sessions: Sessions,
     events: mpsc::Sender<MeshEvent>,
@@ -152,7 +158,13 @@ where
     let local_name = local_name.lock().expect("mesh name mutex").clone();
     write_line(
         &mut writer,
-        &hello(local, &local_name, network, local_udp_port),
+        &hello(
+            local,
+            &local_name,
+            network,
+            local_udp_port,
+            local_session_port,
+        ),
     )
     .await
     .map_err(MeshError::Io)?;
@@ -163,13 +175,14 @@ where
     };
     let message: MeshMessage =
         serde_json::from_str(line.trim()).map_err(|err| MeshError::Protocol(err.to_string()))?;
-    let (peer, name, udp_port) = match message {
+    let (peer, name, udp_port, announced_session_port) = match message {
         MeshMessage::Hello {
             version,
             peer_id,
             name,
             network_id,
             udp_port,
+            session_port,
         } => {
             if version != MESH_VERSION {
                 return Err(MeshError::Protocol("mesh version mismatch".to_owned()));
@@ -182,7 +195,7 @@ where
             if expected.is_some_and(|expected| expected != peer) {
                 return Err(MeshError::Protocol("peer id does not match pin".to_owned()));
             }
-            (peer, name, udp_port)
+            (peer, name, udp_port, session_port)
         }
         _ => return Err(MeshError::Protocol("expected mesh hello".to_owned())),
     };
@@ -208,6 +221,8 @@ where
         network,
         live_network,
         outgoing,
+        peer_addr,
+        announced_session_port,
         tx.clone(),
         control_tx,
         bulk_tx,
@@ -408,6 +423,7 @@ async fn dial_peer(
     local_name: Arc<Mutex<String>>,
     local: PeerId,
     local_udp_port: u16,
+    local_session_port: u16,
 ) {
     let cert = {
         let store = store.lock().expect("peer store mutex");
@@ -418,19 +434,27 @@ async fn dial_peer(
     let Some(cert) = cert else {
         return;
     };
-    let Ok(mut resolved) = tokio::net::lookup_host(&address).await else {
+    let Ok(resolved) = tokio::net::lookup_host(&address).await else {
         tracing::warn!(%address, "mesh peer hostname resolution failed");
         return;
     };
-    let Some(address) = resolved.next() else {
-        tracing::warn!(%address, "mesh peer hostname resolved to no address");
-        return;
-    };
-    let Ok(tcp) = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(address)).await
-    else {
-        return;
-    };
-    let Ok(tcp) = tcp else {
+    let mut connected = None;
+    for candidate in resolved {
+        match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(candidate)).await {
+            Ok(Ok(tcp)) => {
+                connected = Some((tcp, candidate));
+                break;
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(address = %candidate, %err, "mesh peer connect failed; trying next address");
+            }
+            Err(_) => {
+                tracing::debug!(address = %candidate, "mesh peer connect timed out; trying next address");
+            }
+        }
+    }
+    let Some((tcp, peer_addr)) = connected else {
+        tracing::warn!(%address, "mesh peer has no reachable resolved address");
         return;
     };
     let _ = tcp.set_nodelay(true);
@@ -455,8 +479,9 @@ async fn dial_peer(
         &live_network,
         Some(target),
         true,
-        address,
+        peer_addr,
         local_udp_port,
+        local_session_port,
         udp_key,
         sessions,
         events,
@@ -482,6 +507,10 @@ pub async fn start(
     let local = identity.peer_id();
     let network = Arc::new(Mutex::new(normalize_network(&active_network).to_owned()));
     let listener = bind_tcp_listener(listen).await?;
+    let local_session_port = listener
+        .local_addr()
+        .map(|address| address.port())
+        .unwrap_or(listen.port());
     let udp_socket = match bind_udp_socket(std::net::SocketAddr::new(listen.ip(), udp_port)).await {
         Ok(socket) => Some(Arc::new(socket)),
         Err(err) => {
@@ -703,6 +732,7 @@ pub async fn start(
                 let store = store.clone();
                 let network = network.clone();
                 let local_udp_port = udp_advertise_port;
+                let local_session_port = local_session_port;
                 tokio::spawn(async move {
                     #[allow(clippy::type_complexity)]
                     let (network_snapshot, pins, known): (
@@ -754,6 +784,7 @@ pub async fn start(
                         false,
                         peer_addr,
                         local_udp_port,
+                        local_session_port,
                         udp_key,
                         sessions,
                         events,
@@ -832,6 +863,7 @@ pub async fn start(
                             local_name,
                             local,
                             udp_advertise_port,
+                            local_session_port,
                         )
                         .await;
                         in_flight.lock().expect("mesh flight mutex").remove(&target);
@@ -922,6 +954,16 @@ pub async fn start(
                         .map(|(_, session)| (session.writer, session.stop))
                         .collect();
                     for (_, stop) in dropped {
+                        let _ = stop.send(());
+                    }
+                }
+                Command::Disconnect(target) => {
+                    let stopped = sessions
+                        .lock()
+                        .expect("mesh sessions mutex")
+                        .remove(&target)
+                        .map(|session| session.stop);
+                    if let Some(stop) = stopped {
                         let _ = stop.send(());
                     }
                 }
@@ -1182,6 +1224,7 @@ mod session_tests {
             name: "remote".to_owned(),
             network_id: "new".to_owned(),
             udp_port: 0,
+            session_port: 0,
         };
         write
             .write_all(
@@ -1204,6 +1247,120 @@ mod session_tests {
                 "switched-network peer must not connect: {event:?}"
             );
         }
+    }
+
+    async fn next_connected(
+        events: &mut mpsc::Receiver<MeshEvent>,
+        peer: PeerId,
+    ) -> (std::net::SocketAddr, u16, bool) {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                match events.recv().await {
+                    Some(MeshEvent::Connected {
+                        peer: connected,
+                        address,
+                        session_port,
+                        incoming,
+                        ..
+                    }) if connected == peer => return (address, session_port, incoming),
+                    Some(_) => {}
+                    None => panic!("mesh event channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("mesh connection timeout")
+    }
+
+    #[tokio::test]
+    async fn dials_ipv6_loopback_and_announces_session_port() {
+        let local_dir = tempfile::tempdir().expect("local tempdir");
+        let remote_dir = tempfile::tempdir().expect("remote tempdir");
+        let local_identity =
+            Arc::new(Identity::load_or_create(local_dir.path()).expect("local identity"));
+        let remote_identity =
+            Arc::new(Identity::load_or_create(remote_dir.path()).expect("remote identity"));
+        let local_peer = local_identity.peer_id();
+        let remote_peer = remote_identity.peer_id();
+        let probe = std::net::TcpListener::bind("[::1]:0").expect("ipv6 loopback available");
+        let remote_addr = probe.local_addr().expect("ipv6 loopback address");
+        drop(probe);
+
+        let remote_store = Arc::new(Mutex::new(
+            PeerStore::load(remote_dir.path().join("peers.toml")).expect("remote store"),
+        ));
+        remote_store
+            .lock()
+            .expect("remote store")
+            .upsert(
+                PeerRecord::new_with_cert(
+                    local_peer,
+                    "local",
+                    None,
+                    Some(local_identity.tls().cert_der().to_vec()),
+                )
+                .expect("local record")
+                .with_network("v6")
+                .expect("network"),
+            )
+            .expect("store local");
+
+        let local_store = Arc::new(Mutex::new(
+            PeerStore::load(local_dir.path().join("peers.toml")).expect("local store"),
+        ));
+        local_store
+            .lock()
+            .expect("local store")
+            .upsert(
+                PeerRecord::new_with_cert(
+                    remote_peer,
+                    "remote",
+                    None,
+                    Some(remote_identity.tls().cert_der().to_vec()),
+                )
+                .expect("remote record")
+                .with_address(remote_addr.to_string())
+                .expect("remote address")
+                .with_network("v6")
+                .expect("network"),
+            )
+            .expect("store remote");
+
+        let (remote_tx, mut remote_events) = mpsc::channel(16);
+        let _remote_mesh = start(
+            remote_identity,
+            "remote".to_owned(),
+            "v6".to_owned(),
+            remote_store,
+            remote_addr,
+            0,
+            None,
+            remote_tx,
+        )
+        .await
+        .expect("remote mesh starts");
+        let (local_tx, mut local_events) = mpsc::channel(16);
+        let _local_mesh = start(
+            local_identity,
+            "local".to_owned(),
+            "v6".to_owned(),
+            local_store,
+            "[::1]:0".parse().expect("local listen"),
+            0,
+            None,
+            local_tx,
+        )
+        .await
+        .expect("local mesh starts");
+
+        let (remote_addr_seen, announced_port, incoming) =
+            next_connected(&mut remote_events, local_peer).await;
+        assert!(incoming);
+        assert_eq!(remote_addr_seen.ip(), std::net::Ipv6Addr::LOCALHOST);
+        assert_ne!(announced_port, 0);
+        let (addr_seen, _, incoming) = next_connected(&mut local_events, remote_peer).await;
+        assert!(!incoming);
+        assert_eq!(addr_seen, remote_addr);
     }
 
     #[tokio::test]
@@ -1233,6 +1390,7 @@ mod session_tests {
                 false,
                 "127.0.0.1:0".parse().expect("address"),
                 0,
+                0,
                 None,
                 sessions_for_server,
                 events_tx,
@@ -1253,6 +1411,7 @@ mod session_tests {
             name: "peer".to_owned(),
             network_id: "net".to_owned(),
             udp_port: 0,
+            session_port: 0,
         };
         client_write
             .write_all(

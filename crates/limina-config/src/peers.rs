@@ -8,6 +8,9 @@ pub struct PeerRecord {
     pub uid: Option<u32>,
     pub cert: Option<Vec<u8>>,
     pub address: Option<String>,
+    /// Last announced mesh/session listener port for this peer, independent of
+    /// the routing address hint. Zero means unknown.
+    pub session_port: u16,
     /// Network this membership belongs to. Older stores migrate to `legacy`.
     pub network_id: String,
 }
@@ -43,6 +46,7 @@ impl PeerRecord {
             uid,
             cert,
             address: None,
+            session_port: 0,
             network_id: LEGACY_NETWORK.to_owned(),
         })
     }
@@ -56,7 +60,17 @@ impl PeerRecord {
             return Err(ConfigError::InvalidPeerAddress);
         }
         self.address = Some(address.to_owned());
+        if self.session_port == 0 {
+            self.session_port = address_port(address).unwrap_or(0);
+        }
         Ok(self)
+    }
+
+    /// Record the peer's announced session listener port. This is a routing
+    /// hint like the address; certificate pinning remains authoritative.
+    pub fn with_session_port(mut self, port: u16) -> Self {
+        self.session_port = port;
+        self
     }
 
     pub fn with_network(mut self, network_id: impl Into<String>) -> Result<Self, ConfigError> {
@@ -88,12 +102,30 @@ struct StoredPeer {
     cert: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     address: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    session_port: u16,
     #[serde(default = "legacy_network")]
     network_id: String,
 }
 
 fn legacy_network() -> String {
     LEGACY_NETWORK.to_owned()
+}
+
+fn is_zero(value: &u16) -> bool {
+    *value == 0
+}
+
+fn address_port(address: &str) -> Option<u16> {
+    address
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|address| address.port())
+        .or_else(|| {
+            address
+                .rsplit_once(':')
+                .and_then(|(_, port)| port.parse().ok())
+        })
 }
 
 pub struct PeerStore {
@@ -149,11 +181,13 @@ impl PeerStore {
             } else {
                 stored.name
             };
-            let record = PeerRecord::new_with_cert(PeerId(id), name, stored.uid, cert)?;
-            let record = match stored.address {
-                Some(address) => record.with_address(address)?,
-                None => record,
-            };
+            let mut record = PeerRecord::new_with_cert(PeerId(id), name, stored.uid, cert)?;
+            if let Some(address) = stored.address {
+                record = record.with_address(address)?;
+            }
+            if stored.session_port != 0 {
+                record = record.with_session_port(stored.session_port);
+            }
             let record = record.with_network(stored.network_id)?;
             peers.push(record);
         }
@@ -323,6 +357,7 @@ impl PeerStore {
                     uid: peer.uid,
                     cert: peer.cert.as_deref().map(hex_encode),
                     address: peer.address.clone(),
+                    session_port: peer.session_port,
                     network_id: peer.network_id.clone(),
                 })
                 .collect(),
