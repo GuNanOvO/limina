@@ -43,6 +43,60 @@ fn clear_cooldown(until: &Arc<Mutex<Option<Instant>>>) {
     }
 }
 
+fn configured_pair_port(listen: &str) -> Option<u16> {
+    listen
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .map(|address| address.port())
+        .filter(|port| *port != 0)
+}
+
+fn pairing_expiry_secs(ttl: Duration) -> u64 {
+    let seconds = ttl.as_secs();
+    if ttl.subsec_nanos() == 0 {
+        seconds
+    } else {
+        seconds.saturating_add(1)
+    }
+}
+
+fn pairing_session_id() -> Option<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).ok()?;
+    Some(hex(&bytes))
+}
+
+async fn update_discovery_pairing(
+    shared: Option<&Arc<Mutex<limina_discovery::Announcement>>>,
+    active: bool,
+    session_id: Option<String>,
+    expires_in_secs: Option<u64>,
+    pair_port: Option<u16>,
+) {
+    let Some(shared) = shared else {
+        return;
+    };
+    let snapshot = {
+        let Ok(mut announcement) = shared.lock() else {
+            return;
+        };
+        let port = pair_port.unwrap_or(announcement.pair_port);
+        if announcement.pairing_active == active
+            && announcement.pairing_session_id == session_id
+            && announcement.pairing_expires_in_secs == expires_in_secs
+            && announcement.pair_port == port
+        {
+            return;
+        }
+        announcement.pairing_active = active;
+        announcement.pairing_session_id = session_id;
+        announcement.pairing_expires_in_secs = expires_in_secs;
+        announcement.pair_port = port;
+        announcement.clone()
+    };
+    let _ = limina_discovery::pulse_announcement(&snapshot).await;
+}
+
 pub(crate) struct PairingService {
     pub(crate) identity: Arc<Identity>,
     pub(crate) store: Arc<Mutex<PeerStore>>,
@@ -155,10 +209,23 @@ impl PairingService {
 
     async fn abort(&self) {
         let task = self.task.lock().ok().and_then(|mut slot| slot.take());
+        let had_task = task.is_some();
         if let Some(task) = task {
             task.abort();
             let _ = task.await;
         }
+        if had_task && let Ok(mut status) = self.status.lock() {
+            status.pairing = None;
+            status.pairing_active = false;
+        }
+        update_discovery_pairing(
+            self.discovery_announcement.as_ref(),
+            false,
+            None,
+            None,
+            configured_pair_port(&self.default_listen),
+        )
+        .await;
     }
 
     pub(crate) async fn start(&self, listen: Option<&str>) -> Reply {
@@ -238,6 +305,16 @@ impl PairingService {
                 );
             }
         };
+        let session_id = match pairing_session_id() {
+            Some(session_id) => session_id,
+            None => {
+                return Reply::coded(
+                    ReplyCode::PairingCodeFailed,
+                    "pairing session randomness failed",
+                );
+            }
+        };
+        let expires_in_secs = pairing_expiry_secs(self.code_ttl);
         let info = PairingInfo {
             code: code.to_string(),
             address: actual.to_string(),
@@ -265,6 +342,16 @@ impl PairingService {
             status.pairing_peer_name = None;
             status.pairing_peer_fingerprint = None;
         }
+        update_discovery_pairing(
+            self.discovery_announcement.as_ref(),
+            true,
+            Some(session_id),
+            Some(expires_in_secs),
+            Some(actual.port()),
+        )
+        .await;
+        let discovery_announcement_for_task = self.discovery_announcement.clone();
+        let restore_pair_port = configured_pair_port(&self.default_listen);
         let identity = self.identity.clone();
         let store = self.store.clone();
         let status = self.status.clone();
@@ -412,6 +499,14 @@ impl PairingService {
                 Ok(_) => clear_cooldown(&cooldown_until),
                 Err(_) => begin_cooldown(&cooldown_until),
             }
+            update_discovery_pairing(
+                discovery_announcement_for_task.as_ref(),
+                false,
+                None,
+                None,
+                restore_pair_port,
+            )
+            .await;
             if let Ok(mut slot) = task_slot.lock() {
                 *slot = None;
             }
@@ -656,6 +751,14 @@ impl PairingService {
             status.pairing_error = None;
             status.pairing_result = None;
         }
+        update_discovery_pairing(
+            self.discovery_announcement.as_ref(),
+            false,
+            None,
+            None,
+            configured_pair_port(&self.default_listen),
+        )
+        .await;
     }
 
     /// Cancel a live invitation only when it belongs to the network being
@@ -689,6 +792,14 @@ impl PairingService {
             status.pairing_error = None;
             status.pairing_result = None;
         }
+        update_discovery_pairing(
+            self.discovery_announcement.as_ref(),
+            false,
+            None,
+            None,
+            configured_pair_port(&self.default_listen),
+        )
+        .await;
     }
 }
 
@@ -975,5 +1086,107 @@ mod lifecycle_tests {
         let status = service.snapshot().expect("status");
         assert!(!status.pairing_active);
         assert!(status.pairing.is_none());
+    }
+
+    #[tokio::test]
+    async fn pairing_announcement_opens_and_clears_without_leaking_code() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut service = service(dir.path()).await;
+        let shared = Arc::new(Mutex::new(
+            limina_discovery::Announcement::node(service.local, "Desk", 7381).with_pair_port(7382),
+        ));
+        service.discovery_announcement = Some(shared.clone());
+
+        let start = service.start(Some("127.0.0.1:0")).await;
+        assert!(start.ok, "{start:?}");
+        let info = start
+            .status
+            .as_ref()
+            .and_then(|status| status.pairing.as_ref())
+            .expect("pairing info");
+        let actual_port = info
+            .address
+            .parse::<std::net::SocketAddr>()
+            .expect("listener address")
+            .port();
+        let code = info.code.clone();
+        let (active, session, expires, pair_port, name, network_id, network_name) = {
+            let announcement = shared.lock().expect("announcement mutex");
+            (
+                announcement.pairing_active,
+                announcement.pairing_session_id.clone(),
+                announcement.pairing_expires_in_secs,
+                announcement.pair_port,
+                announcement.name.clone(),
+                announcement.network_id.clone(),
+                announcement.network_name.clone(),
+            )
+        };
+        assert!(active);
+        assert_eq!(pair_port, actual_port);
+        assert_eq!(expires, Some(PAIRING_CODE_TTL.as_secs()));
+        let session = session.expect("pairing session id");
+        assert_eq!(session.len(), 32);
+        assert!(session.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(session, code);
+        assert_eq!(name, "Desk");
+        assert!(network_id.is_some());
+        assert!(network_name.is_some());
+
+        let payload = serde_json::to_vec(&*shared.lock().expect("announcement mutex"))
+            .expect("encode announcement");
+        let text = String::from_utf8_lossy(&payload);
+        assert!(
+            !text.contains(&code),
+            "announcement leaked the pairing code"
+        );
+        let digest = limina_node::hex(&Sha256::digest(code.as_bytes()));
+        assert!(
+            !text.contains(&digest) && !text.contains(&digest.to_ascii_uppercase()),
+            "announcement leaked a digest of the pairing code"
+        );
+
+        service.cancel().await;
+        let announcement = shared.lock().expect("announcement mutex").clone();
+        assert!(!announcement.pairing_active);
+        assert_eq!(announcement.pairing_session_id, None);
+        assert_eq!(announcement.pairing_expires_in_secs, None);
+
+        let next = service.start(Some("127.0.0.1:0")).await;
+        assert!(next.ok, "{next:?}");
+        let second = shared
+            .lock()
+            .expect("announcement mutex")
+            .pairing_session_id
+            .clone()
+            .expect("second pairing session id");
+        assert_ne!(
+            session, second,
+            "every displayed code needs a fresh public token"
+        );
+        service.cancel().await;
+    }
+
+    #[tokio::test]
+    async fn pairing_announcement_clears_on_expiry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut service = service(dir.path()).await;
+        service.code_ttl = Duration::from_millis(20);
+        let shared = Arc::new(Mutex::new(limina_discovery::Announcement::node(
+            service.local,
+            "Desk",
+            7381,
+        )));
+        service.discovery_announcement = Some(shared.clone());
+        let start = service.start(Some("127.0.0.1:0")).await;
+        assert!(start.ok, "{start:?}");
+        assert!(shared.lock().expect("announcement mutex").pairing_active);
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let announcement = shared.lock().expect("announcement mutex").clone();
+        assert!(!announcement.pairing_active);
+        assert_eq!(announcement.pairing_session_id, None);
+        assert_eq!(announcement.pairing_expires_in_secs, None);
     }
 }

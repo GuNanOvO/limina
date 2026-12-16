@@ -73,6 +73,15 @@ pub struct Announcement {
     pub port: u16,
     #[serde(default = "default_pair_port")]
     pub pair_port: u16,
+    /// True only while this node is actively showing a one-time pairing code.
+    #[serde(default)]
+    pub pairing_active: bool,
+    /// Random public token published only while a pairing code is displayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_session_id: Option<String>,
+    /// Remaining lifetime of the displayed pairing code, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_expires_in_secs: Option<u64>,
     /// Active network id, when this node currently belongs to one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_id: Option<String>,
@@ -94,6 +103,9 @@ impl Announcement {
             name: name.into(),
             port,
             pair_port: default_pair_port(),
+            pairing_active: false,
+            pairing_session_id: None,
+            pairing_expires_in_secs: None,
             network_id: None,
             network_name: None,
         }
@@ -129,12 +141,17 @@ impl Announcement {
                     && !text.chars().any(char::is_control)
             })
         }
+        let valid_pairing = (!self.pairing_active || self.pair_port != 0)
+            && self.pairing_session_id.as_deref().is_none_or(|session| {
+                session.len() == 32 && session.bytes().all(|byte| byte.is_ascii_hexdigit())
+            });
         self.protocol == 1
             && !self.name.is_empty()
             && self.name.len() <= 128
             && self.port != 0
             && valid_optional(self.network_id.as_deref(), 64)
             && valid_optional(self.network_name.as_deref(), 128)
+            && valid_pairing
     }
 }
 
@@ -385,6 +402,12 @@ pub struct DiscoverOptions {
     pub filter: InterfaceFilter,
 }
 
+/// How often a scan window repeats its discovery query.
+pub const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_millis(750);
+/// Number of unsolicited announcement datagrams sent in a pairing pulse.
+pub const PAIRING_PULSE_COPIES: usize = 3;
+const PAIRING_PULSE_GAP: Duration = Duration::from_millis(40);
+
 /// Bind the discovery responder. One daemon per host owns this port.
 pub async fn bind(port: u16) -> std::io::Result<UdpSocket> {
     bind_udp(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))).await
@@ -475,7 +498,9 @@ fn validate_discovery_target(target: Option<SocketAddr>) -> std::io::Result<Opti
     Ok(target)
 }
 
-/// Run one discovery attempt with explicit options.
+/// Run one discovery attempt with explicit options. Queries are repeated
+/// every [`DISCOVERY_RETRY_INTERVAL`] while the timeout window is open so a
+/// lost Wi-Fi broadcast does not leave the scan empty.
 pub async fn discover_with(options: DiscoverOptions) -> std::io::Result<Vec<Discovered>> {
     let target = validate_discovery_target(options.target.or_else(target_from_env))?;
     let socket = bind_udp(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await?;
@@ -484,37 +509,105 @@ pub async fn discover_with(options: DiscoverOptions) -> std::io::Result<Vec<Disc
         Some(target) => vec![target],
         None => broadcast_targets(&options.filter),
     };
-    for target in targets {
-        let _ = socket.send_to(QUERY, target).await;
+    for target in &targets {
+        let _ = socket.send_to(QUERY, *target).await;
     }
     let deadline = Instant::now() + options.timeout;
+    let mut next_query = Instant::now() + DISCOVERY_RETRY_INTERVAL;
     let mut peers = Vec::new();
     let mut buffer = [0u8; 1024];
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        let now = Instant::now();
+        if now >= deadline {
             break;
         }
-        let received = tokio::time::timeout(remaining, socket.recv_from(&mut buffer)).await;
-        let (len, source) = match received {
-            Ok(Ok(received)) => received,
-            Ok(Err(err)) if is_transient_recv_error(&err) => continue,
-            Ok(Err(_)) | Err(_) => break,
-        };
-        if let Ok(announcement) = serde_json::from_slice::<Announcement>(&buffer[..len]) {
-            if announcement.valid()
-                && !peers
-                    .iter()
-                    .any(|p: &Discovered| p.announcement.peer_id == announcement.peer_id)
-            {
-                peers.push(Discovered {
-                    announcement,
-                    address: source,
-                });
+        let next = next_query.min(deadline);
+        let wait = next.saturating_duration_since(now);
+        tokio::select! {
+            received = socket.recv_from(&mut buffer) => {
+                let (len, source) = match received {
+                    Ok(received) => received,
+                    Err(err) if is_transient_recv_error(&err) => continue,
+                    Err(_) => break,
+                };
+                if let Ok(announcement) = serde_json::from_slice::<Announcement>(&buffer[..len]) {
+                    push_discovered(&mut peers, announcement, source);
+                }
+            }
+            _ = tokio::time::sleep(wait) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                for target in &targets {
+                    let _ = socket.send_to(QUERY, *target).await;
+                }
+                next_query = Instant::now() + DISCOVERY_RETRY_INTERVAL;
             }
         }
     }
     Ok(peers)
+}
+
+fn push_discovered(peers: &mut Vec<Discovered>, announcement: Announcement, source: SocketAddr) {
+    if !announcement.valid() {
+        return;
+    }
+    let duplicate = peers.iter().any(|peer| {
+        peer.announcement.peer_id == announcement.peer_id
+            && peer.address.ip() == source.ip()
+            && peer.announcement.pair_port == announcement.pair_port
+    });
+    if !duplicate {
+        peers.push(Discovered {
+            announcement,
+            address: source,
+        });
+    }
+}
+
+/// Broadcast a short pulse of the current announcement when the local
+/// pairing window opens or closes. This is best-effort; scanners still query
+/// periodically and treat these unsolicited packets only as hints.
+pub async fn pulse_announcement(announcement: &Announcement) -> std::io::Result<()> {
+    if !announcement.valid() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid announcement for pulse",
+        ));
+    }
+    let socket = bind_udp(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).await?;
+    socket.set_broadcast(true)?;
+    let mut targets = broadcast_targets(&InterfaceFilter::from_env());
+    if let Some(target) = target_from_env() {
+        if target.is_ipv4() && target.port() != 0 && !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    send_announcement_pulse_to(&socket, &targets, announcement).await
+}
+
+async fn send_announcement_pulse_to(
+    socket: &UdpSocket,
+    targets: &[SocketAddr],
+    announcement: &Announcement,
+) -> std::io::Result<()> {
+    if !announcement.valid() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid announcement for pulse",
+        ));
+    }
+    let payload = serde_json::to_vec(announcement)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    for copy in 0..PAIRING_PULSE_COPIES {
+        for target in targets {
+            let _ = socket.send_to(&payload, *target).await;
+        }
+        if copy + 1 < PAIRING_PULSE_COPIES {
+            tokio::time::sleep(PAIRING_PULSE_GAP).await;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -1103,6 +1196,137 @@ mod tests {
             assert!(!adapter.address.is_unspecified());
             assert!(adapter.prefix_len <= 32);
             assert!(!adapter.names.is_empty());
+        }
+    }
+
+    #[test]
+    fn malicious_first_responder_does_not_mask_same_peer_from_other_source() {
+        let peer = PeerId([0x55; 16]);
+        let announcement = Announcement::node(peer, "node", 7381).with_pair_port(7382);
+        let malicious: SocketAddr = "192.0.2.99:7381".parse().expect("malicious source");
+        let real: SocketAddr = "192.0.2.10:7381".parse().expect("real source");
+        let mut peers = Vec::new();
+        push_discovered(&mut peers, announcement.clone(), malicious);
+        push_discovered(&mut peers, announcement.clone(), real);
+        assert_eq!(
+            peers.len(),
+            2,
+            "an early different source must not mask the real node"
+        );
+        assert!(peers.iter().any(|peer| peer.address == real));
+
+        let duplicate: SocketAddr = "192.0.2.10:9000".parse().expect("duplicate source");
+        push_discovered(&mut peers, announcement.clone(), duplicate);
+        assert_eq!(
+            peers.len(),
+            2,
+            "same source ip and pair_port dedupe regardless of source port"
+        );
+
+        let mut other_port = announcement;
+        other_port.pair_port = 7383;
+        push_discovered(&mut peers, other_port, real);
+        assert_eq!(peers.len(), 3, "pair_port is part of the dedupe key");
+    }
+
+    #[test]
+    fn pairing_announcement_fields_round_trip_and_legacy_defaults() {
+        let mut announcement =
+            Announcement::node(PeerId([0x56; 16]), "node", 7381).with_pair_port(7390);
+        announcement.pairing_active = true;
+        announcement.pairing_session_id = Some("0123456789abcdef0123456789abcdef".to_owned());
+        announcement.pairing_expires_in_secs = Some(120);
+        assert!(announcement.valid());
+
+        let value = serde_json::to_value(&announcement).expect("serialize pairing announcement");
+        assert_eq!(value["pairing_active"], true);
+        assert_eq!(
+            value["pairing_session_id"],
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(value["pairing_expires_in_secs"], 120);
+        let parsed: Announcement = serde_json::from_value(value.clone()).expect("deserialize");
+        assert_eq!(parsed, announcement);
+
+        let mut legacy = value.clone();
+        let object = legacy.as_object_mut().expect("announcement object");
+        object.remove("pairing_active");
+        object.remove("pairing_session_id");
+        object.remove("pairing_expires_in_secs");
+        object.remove("pair_port");
+        let parsed: Announcement = serde_json::from_value(legacy).expect("legacy decode");
+        assert!(!parsed.pairing_active);
+        assert_eq!(parsed.pairing_session_id, None);
+        assert_eq!(parsed.pairing_expires_in_secs, None);
+        assert_eq!(parsed.pair_port, default_pair_port());
+
+        let mut bad = announcement.clone();
+        bad.pairing_session_id = Some("0".repeat(31));
+        assert!(!bad.valid());
+        let mut bad = announcement.clone();
+        bad.pair_port = 0;
+        assert!(!bad.valid());
+        let mut active_without_token = announcement;
+        active_without_token.pairing_session_id = None;
+        assert!(active_without_token.valid());
+    }
+
+    #[tokio::test]
+    async fn discovery_retries_query_until_responder_replies() {
+        let responder = UdpSocket::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind responder");
+        let address = responder.local_addr().expect("responder address");
+        let announcement = Announcement::node(PeerId([0x57; 16]), "retry-peer", 7381);
+        let server_announcement = announcement.clone();
+        let server = tokio::spawn(async move {
+            let mut buffer = [0u8; 64];
+            let mut queries = 0usize;
+            loop {
+                let (len, sender) = responder.recv_from(&mut buffer).await.expect("query");
+                if &buffer[..len] == QUERY {
+                    queries += 1;
+                    if queries >= 2 {
+                        let payload = serde_json::to_vec(&server_announcement).expect("encode");
+                        responder.send_to(&payload, sender).await.expect("reply");
+                        return queries;
+                    }
+                }
+            }
+        });
+        let peers = discover(Duration::from_secs(2), Some(address))
+            .await
+            .expect("discover");
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].announcement, announcement);
+        let queries = server.await.expect("server task");
+        assert!(queries >= 2, "expected a retry query, observed {queries}");
+    }
+
+    #[tokio::test]
+    async fn announcement_pulse_sends_short_burst() {
+        let receiver = UdpSocket::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind receiver");
+        let target = receiver.local_addr().expect("receiver address");
+        let sender = UdpSocket::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind sender");
+        let announcement = Announcement::node(PeerId([0x58; 16]), "pulse", 7381)
+            .with_network(Some("home"), Some("Home"));
+        send_announcement_pulse_to(&sender, &[target], &announcement)
+            .await
+            .expect("send pulse");
+        let mut buffer = [0u8; 2048];
+        for _ in 0..PAIRING_PULSE_COPIES {
+            let (len, _) =
+                tokio::time::timeout(Duration::from_secs(1), receiver.recv_from(&mut buffer))
+                    .await
+                    .expect("pulse timeout")
+                    .expect("pulse receive");
+            let received: Announcement =
+                serde_json::from_slice(&buffer[..len]).expect("decode pulse");
+            assert_eq!(received, announcement);
         }
     }
 }
