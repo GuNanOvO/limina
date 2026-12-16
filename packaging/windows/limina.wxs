@@ -18,13 +18,17 @@
                   DowngradeErrorMessage="A newer version of Limina is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <!-- Close a running agent before replacing files. Elevated message
-         delivery is required for upgrades from older elevated agents. -->
+         delivery is required for upgrades from older elevated agents.
+         Older agents can ignore WM_CLOSE/WM_ENDSESSION, so TerminateProcess
+         (an exit code, not a flag) kills survivors after the default 5s
+         timeout; WiX requires RebootPrompt="no" when it is set. -->
     <util:CloseApplication Id="CloseLiminaAgent"
                            Target="limina-agent.exe"
                            CloseMessage="yes"
                            ElevatedCloseMessage="yes"
                            EndSessionMessage="yes"
                            ElevatedEndSessionMessage="yes"
+                           TerminateProcess="1"
                            RebootPrompt="no" />
 
     <Icon Id="AppIcon" SourceFile="$(var.IconPath)" />

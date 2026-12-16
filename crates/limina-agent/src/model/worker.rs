@@ -68,7 +68,7 @@ async fn run_pending_control(
     repaint: &Arc<Mutex<Option<eframe::egui::Context>>>,
     pending: PendingAction,
     command: Command,
-) {
+) -> bool {
     if let Ok(mut model) = model.lock() {
         model.pending_action = Some(pending.clone());
         model.error = None;
@@ -78,9 +78,12 @@ async fn run_pending_control(
     tokio::pin!(control_future);
     let result = loop {
         tokio::select! {
-            result = &mut control_future => break result,
+            result = &mut control_future => break Some(result),
             incoming = actions.recv() => {
                 let incoming = incoming.expect("worker action channel stays open");
+                if matches!(incoming, Action::Quit) {
+                    break None;
+                }
                 let incoming_pending = pending_action_for(&incoming);
                 if incoming_pending.as_ref() == Some(&pending) {
                     continue;
@@ -96,24 +99,27 @@ async fn run_pending_control(
             }
         }
     };
+    let quit_requested = result.is_none();
     if let Ok(mut model) = model.lock() {
         model.pending_action = None;
         match result {
-            Ok(reply) if reply.ok => {
+            Some(Ok(reply)) if reply.ok => {
                 let status = reply.status.as_ref().unwrap_or(&model.status);
                 let notice = pending_action_success_notice(&pending, status);
                 model.error = None;
                 model.notice = Some(notice);
             }
-            Ok(reply) => {
+            Some(Ok(reply)) => {
                 model.error = Some(reply_error_text(&reply));
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 model.error = Some(err);
             }
+            None => {}
         }
     }
     wake(repaint, false);
+    quit_requested
 }
 
 pub async fn worker(
@@ -178,6 +184,7 @@ pub async fn worker(
         if duplicate {
             continue;
         }
+        let mut quit_requested = false;
         match action {
             Action::Show => {
                 // Reveal immediately; cancelling an old pairing request must
@@ -262,7 +269,7 @@ pub async fn worker(
                 }
             }
             Action::Away => {
-                run_pending_control(
+                quit_requested = run_pending_control(
                     &socket,
                     &model,
                     &mut actions,
@@ -272,10 +279,12 @@ pub async fn worker(
                     Command::Away,
                 )
                 .await;
-                refresh(&socket, &model).await;
+                if !quit_requested {
+                    refresh(&socket, &model).await;
+                }
             }
             Action::ResumeNetwork => {
-                run_pending_control(
+                quit_requested = run_pending_control(
                     &socket,
                     &model,
                     &mut actions,
@@ -285,10 +294,12 @@ pub async fn worker(
                     Command::ResumeNetwork,
                 )
                 .await;
-                refresh(&socket, &model).await;
+                if !quit_requested {
+                    refresh(&socket, &model).await;
+                }
             }
             Action::Reconnect => {
-                run_pending_control(
+                quit_requested = run_pending_control(
                     &socket,
                     &model,
                     &mut actions,
@@ -298,11 +309,13 @@ pub async fn worker(
                     Command::Reconnect,
                 )
                 .await;
-                refresh(&socket, &model).await;
+                if !quit_requested {
+                    refresh(&socket, &model).await;
+                }
             }
             Action::Operate(target) => {
                 let pending = PendingAction::Operate(target.clone());
-                run_pending_control(
+                quit_requested = run_pending_control(
                     &socket,
                     &model,
                     &mut actions,
@@ -312,10 +325,12 @@ pub async fn worker(
                     Command::Operate { target },
                 )
                 .await;
-                refresh(&socket, &model).await;
+                if !quit_requested {
+                    refresh(&socket, &model).await;
+                }
             }
             Action::ReleaseTarget => {
-                run_pending_control(
+                quit_requested = run_pending_control(
                     &socket,
                     &model,
                     &mut actions,
@@ -325,7 +340,9 @@ pub async fn worker(
                     Command::ReleaseTarget,
                 )
                 .await;
-                refresh(&socket, &model).await;
+                if !quit_requested {
+                    refresh(&socket, &model).await;
+                }
             }
             Action::Suspend => {
                 if let Ok(mut model) = model.lock() {
@@ -808,23 +825,24 @@ pub async fn worker(
                     }
                 }
             }
-            Action::Quit => {
-                // Exiting the tray must not tear down a system service. Only
-                // a portable per-user daemon is shut down and has its local
-                // bridge stopped.
-                shutdown_for_quit(&socket, &model, || {
-                    let _ = crate::platform::service::stop_bridge();
-                })
-                .await;
-                // Drop the tray before process::exit skips destructors;
-                // the handle's drop removes the icon and joins its
-                // thread with a bounded wait.
-                drop(tray.take());
-                #[cfg(not(test))]
-                std::process::exit(0);
-                #[cfg(test)]
-                break;
-            }
+            Action::Quit => quit_requested = true,
+        }
+        if quit_requested {
+            // Exiting the tray must not tear down a system service. Only
+            // a portable per-user daemon is shut down and has its local
+            // bridge stopped.
+            shutdown_for_quit(&socket, &model, || {
+                let _ = crate::platform::service::stop_bridge();
+            })
+            .await;
+            // Drop the tray before process::exit skips destructors;
+            // the handle's drop removes the icon and joins its
+            // thread with a bounded wait.
+            drop(tray.take());
+            #[cfg(not(test))]
+            std::process::exit(0);
+            #[cfg(test)]
+            break;
         }
         if let Some(tray) = tray.as_ref() {
             tray.update().await;
@@ -996,5 +1014,63 @@ mod tests {
         let _ = worker_handle.await;
         server.abort();
         let _ = server.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quit_interrupts_inflight_pending_control_wait() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept pending control");
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line).await;
+            let _ = request_tx.send(line);
+            let _ = release_rx.await;
+        });
+        let model = Arc::new(Mutex::new(Model {
+            control_backend: Some(ControlBackend::Service),
+            ..Default::default()
+        }));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut worker_handle = tokio::spawn(worker(
+            socket,
+            model.clone(),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        actions_tx
+            .send(Action::Away)
+            .expect("queue pending control action");
+        let request = tokio::time::timeout(Duration::from_secs(2), request_rx)
+            .await
+            .expect("pending control reached mock server")
+            .expect("pending control request");
+        assert!(
+            request.contains("\"cmd\":\"away\""),
+            "unexpected pending control request: {request:?}"
+        );
+        actions_tx
+            .send(Action::Quit)
+            .expect("queue quit while pending control waits");
+        let exited = tokio::time::timeout(Duration::from_secs(3), &mut worker_handle).await;
+        if exited.is_err() {
+            worker_handle.abort();
+            let _ = worker_handle.await;
+        }
+        let _ = release_tx.send(());
+        let _ = server.await;
+        exited
+            .expect("Action::Quit must cancel the in-flight control wait")
+            .expect("worker task");
+        assert!(model.lock().expect("model mutex").pending_action.is_none());
     }
 }

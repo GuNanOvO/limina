@@ -64,11 +64,49 @@ function Get-LiminaRuleSummary {
     @($items)
 }
 
+function Get-MsiProductVersion([string]$Path) {
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $database = $installer.OpenDatabase($Path, 0)
+    $view = $database.OpenView("SELECT Value FROM Property WHERE Property = 'ProductVersion'")
+    $null = $view.Execute()
+    try {
+        $record = $view.Fetch()
+        if (-not $record) { throw "MSI ProductVersion property missing: $Path" }
+        $record.StringData(1)
+    } finally {
+        $null = $view.Close()
+    }
+}
+
+function Assert-InstalledBinaryVersions([string]$Directory, [string]$ProductVersion) {
+    $versions = @()
+    foreach ($name in @('limina-node.exe', 'limina-helper.exe', 'limina-agent.exe', 'limina.exe')) {
+        $path = Join-Path $Directory $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw "installed binary missing: $path"
+        }
+        $fileVersion = (Get-Item -LiteralPath $path).VersionInfo.FileVersion
+        if (-not $fileVersion) {
+            throw "installed binary has no FileVersion resource: $path"
+        }
+        if (-not ($fileVersion -eq $ProductVersion -or $fileVersion.StartsWith("${ProductVersion}."))) {
+            throw "installed $name FileVersion $fileVersion does not match MSI ProductVersion $ProductVersion"
+        }
+        $versions += $fileVersion
+    }
+    if (@($versions | Sort-Object -Unique).Count -ne 1) {
+        $detail = ($versions -join ', ')
+        throw "installed binaries report inconsistent FileVersion: $detail"
+    }
+}
+
 Assert-Administrator
 $resolved = (Resolve-Path -LiteralPath $MsiPath).Path
 if (-not (Test-Path -LiteralPath $resolved -PathType Leaf)) {
     throw "MSI not found: $MsiPath"
 }
+$productVersion = Get-MsiProductVersion $resolved
+$closeTimeoutSeconds = [Math]::Min($TimeoutSeconds, 15)
 if (Get-Service -Name LiminaNode -ErrorAction SilentlyContinue) {
     throw 'LiminaNode service already exists; run this smoke test on a clean Windows runner.'
 }
@@ -103,6 +141,7 @@ try {
             throw "installed binary missing: $path"
         }
     }
+    Assert-InstalledBinaryVersions $installDir $productVersion
     if (-not (Test-Path -LiteralPath (Join-Path $dataRoot 'config') -PathType Container)) {
         throw "config directory missing: $dataRoot\config"
     }
@@ -148,7 +187,7 @@ try {
     }
 
     Invoke-Msiexec @('/i', $resolved) $upgradeLog
-    Wait-Until { -not (Get-Process -Id $oldAgentPid -ErrorAction SilentlyContinue) } $TimeoutSeconds 'old limina-agent.exe close during same-version upgrade'
+    Wait-Until { -not (Get-Process -Id $oldAgentPid -ErrorAction SilentlyContinue) } $closeTimeoutSeconds 'old limina-agent.exe close during same-version upgrade'
     Wait-Until { (Get-Service -Name LiminaNode -ErrorAction SilentlyContinue).Status -eq 'Running' } $TimeoutSeconds 'LiminaNode service Running after same-version upgrade'
     $remainingAgents = Get-InstalledAgentProcesses $installDir
     if ($remainingAgents.Count -gt 0) {
@@ -161,6 +200,7 @@ try {
             throw "installed binary missing after same-version upgrade: $path"
         }
     }
+    Assert-InstalledBinaryVersions $installDir $productVersion
     Write-Output "MSI same-version upgrade closed old agent PID $oldAgentPid"
 
     if ($KeepInstalled) {
