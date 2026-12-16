@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use limina_config::{Identity, LocalSettings, NetworkStore, Paths, PeerRecord, PeerStore};
 use limina_input::HeldInput;
 use limina_input::pointer::PointerScaler;
-use limina_input::shortcuts::{Shortcut, ShortcutFilter, parse_shortcut};
+use limina_input::shortcuts::{
+    Shortcut, ShortcutFilter, is_safe_single_key, parse_shortcut, shortcuts_conflict,
+};
 use limina_ipc::{LeaseView, RejectView, Reply, ReplyCode, SettingsPatch, Status};
 use limina_layout::Layout;
 use limina_mesh::{MemberInfo, MeshEvent, MeshHandle, MeshMessage, start as start_mesh};
@@ -1478,7 +1480,7 @@ mod local_settings_tests {
             remote_unlock_keep_after_unlock: None,
             allow_admin_windows: None,
             emergency_shortcut: Some("Ctrl+Alt+Shift+F12".to_owned()),
-            emergency_single_key: Some(true),
+            emergency_single_key: Some(false),
             emergency_hold_ms: Some(1200),
             emergency_double_tap_ms: Some(350),
             emergency_allow_inactive: None,
@@ -1507,7 +1509,7 @@ mod local_settings_tests {
         assert!(settings.remote_unlock);
         assert_eq!(settings.remote_unlock_grace_ms, 60_000);
         assert_eq!(settings.emergency_shortcut, "Ctrl+Alt+Shift+F12");
-        assert!(settings.emergency_single_key);
+        assert!(!settings.emergency_single_key);
         assert_eq!(
             settings.emergency_trigger_mode,
             Some(limina_config::EmergencyTriggerMode::MultiTap)
@@ -1527,6 +1529,82 @@ mod local_settings_tests {
             ..SettingsPatch::default()
         };
         assert!(apply_settings_patch(LocalSettings::default(), &invalid_scale).is_err());
+        for bad_scale in [1, 199, 5001] {
+            let patch = SettingsPatch {
+                pointer_scale_milli: Some(bad_scale),
+                ..SettingsPatch::default()
+            };
+            assert!(
+                apply_settings_patch(LocalSettings::default(), &patch).is_err(),
+                "pointer scale milli {bad_scale} accepted"
+            );
+        }
+        for good_scale in [200, 5000] {
+            let patch = SettingsPatch {
+                pointer_scale_milli: Some(good_scale),
+                ..SettingsPatch::default()
+            };
+            let (settings, _) = apply_settings_patch(LocalSettings::default(), &patch)
+                .expect("pointer scale boundary accepted");
+            assert_eq!(settings.pointer_scale, f64::from(good_scale) / 1000.0);
+        }
+        for shortcut in ["a", "1", "space", "enter", "tab", "esc", "up"] {
+            let invalid = SettingsPatch {
+                blocked_shortcuts: Some(vec![shortcut.to_owned()]),
+                ..SettingsPatch::default()
+            };
+            assert!(
+                apply_settings_patch(LocalSettings::default(), &invalid).is_err(),
+                "single-key blocked shortcut {shortcut} accepted"
+            );
+        }
+        for conflicting in ["Ctrl+Alt+Shift+F12", "F12", "Ctrl+Alt+Shift+F12+Tab"] {
+            let invalid = SettingsPatch {
+                blocked_shortcuts: Some(vec![conflicting.to_owned()]),
+                ..SettingsPatch::default()
+            };
+            assert!(
+                apply_settings_patch(LocalSettings::default(), &invalid).is_err(),
+                "emergency-conflicting blocked shortcut {conflicting} accepted"
+            );
+        }
+        let invalid_hold = SettingsPatch {
+            emergency_hold_ms: Some(299),
+            ..SettingsPatch::default()
+        };
+        assert!(apply_settings_patch(LocalSettings::default(), &invalid_hold).is_err());
+        let invalid_deadzone = SettingsPatch {
+            corner_deadzone_px: Some(129),
+            ..SettingsPatch::default()
+        };
+        assert!(apply_settings_patch(LocalSettings::default(), &invalid_deadzone).is_err());
+        let existing_blocked = LocalSettings {
+            blocked_shortcuts: vec!["Ctrl+Shift+A".to_owned()],
+            ..LocalSettings::default()
+        };
+        let emergency_conflict = SettingsPatch {
+            emergency_shortcut: Some("Ctrl+Shift+A".to_owned()),
+            ..SettingsPatch::default()
+        };
+        assert!(apply_settings_patch(existing_blocked, &emergency_conflict).is_err());
+        for unsafe_emergency in ["a", "1", "space", "enter", "backspace", "tab", "esc", "up"] {
+            let invalid = SettingsPatch {
+                emergency_shortcut: Some(unsafe_emergency.to_owned()),
+                emergency_single_key: Some(true),
+                ..SettingsPatch::default()
+            };
+            assert!(
+                apply_settings_patch(LocalSettings::default(), &invalid).is_err(),
+                "unsafe single-key emergency {unsafe_emergency} accepted"
+            );
+        }
+        let safe_single = SettingsPatch {
+            emergency_shortcut: Some("F12".to_owned()),
+            emergency_single_key: Some(true),
+            ..SettingsPatch::default()
+        };
+        apply_settings_patch(LocalSettings::default(), &safe_single)
+            .expect("F12 single-key emergency accepted");
         let invalid_mode = SettingsPatch {
             emergency_trigger_mode: Some("nope".to_owned()),
             ..SettingsPatch::default()

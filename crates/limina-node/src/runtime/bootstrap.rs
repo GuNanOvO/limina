@@ -36,12 +36,33 @@ pub(super) async fn run_inner(
         settings.remote_unlock = false;
         settings.remote_unlock_keep_after_unlock = false;
     }
+    let emergency_text = if settings.emergency_shortcut.trim().is_empty() {
+        if settings.emergency_single_key {
+            "F12".to_owned()
+        } else {
+            "Ctrl+Alt+Shift+F12".to_owned()
+        }
+    } else {
+        settings.emergency_shortcut.trim().to_owned()
+    };
+    let emergency_rule = parse_shortcut(&emergency_text).ok();
     let mut shortcut_rules: Vec<Shortcut> = Vec::with_capacity(settings.blocked_shortcuts.len());
     for shortcut in &settings.blocked_shortcuts {
         match parse_shortcut(shortcut) {
             Ok(rule) => {
                 if let Some(reason) = rule.reserved_reason() {
                     tracing::warn!(target: "limina_node::runtime", %shortcut, reason, "ignoring reserved blocked shortcut");
+                    continue;
+                }
+                if rule.keys.len() == 1 && !is_safe_single_key(&rule) {
+                    tracing::warn!(target: "limina_node::runtime", %shortcut, "ignoring forbidden single-key blocked shortcut");
+                    continue;
+                }
+                if emergency_rule
+                    .as_ref()
+                    .is_some_and(|emergency| shortcuts_conflict(&rule, emergency))
+                {
+                    tracing::warn!(target: "limina_node::runtime", %shortcut, "ignoring blocked shortcut that conflicts with emergency shortcut");
                     continue;
                 }
                 if shortcut_rules
@@ -459,10 +480,21 @@ pub(super) async fn run_inner(
     let focus_announce = tokio::time::interval(Duration::from_millis(200));
     let mut outputs_announce = tokio::time::interval(Duration::from_secs(5));
     outputs_announce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let emergency = EmergencyConfig::from_settings(&settings)
-        .map(EmergencyRouter::new)
-        .map_err(|err| tracing::warn!(target: "limina_node::runtime", %err, "emergency gesture disabled"))
-        .ok();
+    let emergency = match EmergencyConfig::from_settings(&settings) {
+        Ok(config) => EmergencyRouter::new(config),
+        Err(err) => {
+            tracing::warn!(target: "limina_node::runtime", %err, "invalid emergency gesture; restoring defaults");
+            let fallback = LocalSettings::default();
+            match EmergencyConfig::from_settings(&fallback) {
+                Ok(config) => EmergencyRouter::new(config),
+                Err(fallback_err) => {
+                    tracing::error!(target: "limina_node::runtime", %fallback_err, "default emergency gesture invalid");
+                    return Err(format!("default emergency gesture invalid: {fallback_err}").into());
+                }
+            }
+        }
+    };
+    let emergency = Some(emergency);
     let mut focus_watchdog = FocusWatchdog::default();
     focus_watchdog.configure(
         settings.watchdog_enabled,

@@ -36,8 +36,8 @@ pub(super) fn apply_settings_patch_for(
         settings.edge_dwell_ms = dwell;
     }
     if let Some(milli) = patch.pointer_scale_milli {
-        if milli == 0 {
-            return Err("pointer scale must be positive".to_owned());
+        if !(200..=5000).contains(&milli) {
+            return Err("pointer scale must be between 0.2 and 5.0".to_owned());
         }
         settings.pointer_scale = f64::from(milli) / 1000.0;
     }
@@ -126,7 +126,29 @@ pub(super) fn apply_settings_patch_for(
             .ok_or_else(|| "conflict mode must be exclusive or blend".to_owned())?;
     }
     settings.validate().map_err(|err| err.to_string())?;
+    let emergency_text = if settings.emergency_shortcut.trim().is_empty() {
+        if settings.emergency_single_key {
+            "F12".to_owned()
+        } else {
+            "Ctrl+Alt+Shift+F12".to_owned()
+        }
+    } else {
+        settings.emergency_shortcut.trim().to_owned()
+    };
+    let emergency_rule = parse_shortcut(&emergency_text)
+        .map_err(|err| format!("emergency shortcut is invalid: {err}"))?;
+    if emergency_rule.keys.len() == 1 && !is_safe_single_key(&emergency_rule) {
+        return Err(
+            "single-key emergency must be a function key or system key; use a modifier combination otherwise"
+                .to_owned(),
+        );
+    }
+    if settings.emergency_single_key && emergency_rule.keys.len() != 1 {
+        return Err("single-key emergency requires one key".to_owned());
+    }
     let strict_shortcuts = patch.blocked_shortcuts.is_some();
+    let emergency_changed =
+        patch.emergency_shortcut.is_some() || patch.emergency_single_key.is_some();
     let mut rules = Vec::with_capacity(settings.blocked_shortcuts.len());
     for shortcut in &settings.blocked_shortcuts {
         let rule = match parse_shortcut(shortcut) {
@@ -144,6 +166,25 @@ pub(super) fn apply_settings_patch_for(
                 return Err(format!("shortcut `{shortcut}` is reserved: {reason}"));
             }
             tracing::warn!(target: "limina_node::runtime", %shortcut, reason, "ignoring reserved blocked shortcut");
+            continue;
+        }
+        let unsafe_single = rule.keys.len() == 1 && !is_safe_single_key(&rule);
+        if unsafe_single {
+            if strict_shortcuts {
+                return Err(format!(
+                    "shortcut `{shortcut}` is a forbidden single-key shortcut; use a modifier combination or a function/system key"
+                ));
+            }
+            tracing::warn!(target: "limina_node::runtime", %shortcut, "ignoring forbidden single-key blocked shortcut");
+            continue;
+        }
+        if shortcuts_conflict(&rule, &emergency_rule) {
+            if strict_shortcuts || emergency_changed {
+                return Err(format!(
+                    "shortcut `{shortcut}` cannot match or override the emergency shortcut"
+                ));
+            }
+            tracing::warn!(target: "limina_node::runtime", %shortcut, "ignoring blocked shortcut that conflicts with emergency shortcut");
             continue;
         }
         if rules

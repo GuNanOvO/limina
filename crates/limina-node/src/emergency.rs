@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use limina_config::{EmergencyTriggerMode, LocalSettings};
-use limina_input::shortcuts::{Shortcut, is_modifier_key, parse_shortcut};
+use limina_input::shortcuts::{Shortcut, is_modifier_key, is_safe_single_key, parse_shortcut};
 use limina_proto::InputEvent;
 
 use crate::input_state::{NetworkPresence, PlatformSession};
@@ -38,6 +38,12 @@ impl EmergencyConfig {
         let shortcut = parse_shortcut(input).map_err(|err| err.to_string())?;
         if settings.emergency_single_key && shortcut.keys.len() != 1 {
             return Err("single-key emergency requires one key".to_owned());
+        }
+        if shortcut.keys.len() == 1 && !is_safe_single_key(&shortcut) {
+            return Err(
+                "single-key emergency must be a function key or system key; use a modifier combination otherwise"
+                    .to_owned(),
+            );
         }
         if !(2..=5).contains(&settings.emergency_tap_count) {
             return Err("emergency tap count must be 2..=5".to_owned());
@@ -591,27 +597,18 @@ mod tests {
     }
 
     #[test]
-    fn zero_durations_disable_timing_gestures() {
+    fn zero_durations_are_rejected_by_validation() {
         let mut local = settings("RShift");
         local.emergency_trigger_mode = Some(EmergencyTriggerMode::Hold);
         local.emergency_hold_ms = 0;
         local.emergency_double_tap_ms = 0;
-        local.validate().expect("zero durations are valid");
-        let mut gesture =
-            EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
-        let now = Instant::now();
-        assert!(!gesture.observe(key(54, 1), now));
-        assert!(!gesture.check(now + Duration::from_secs(10)));
-
-        let mut local = settings("RShift");
-        local.emergency_trigger_mode = Some(EmergencyTriggerMode::MultiTap);
-        local.emergency_double_tap_ms = 0;
-        let mut gesture =
-            EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
-        let now = Instant::now();
-        assert!(!gesture.observe(key(54, 1), now));
-        assert!(!gesture.observe(key(54, 0), now));
-        assert!(!gesture.observe(key(54, 1), now + Duration::from_millis(10)));
+        assert!(local.validate().is_err());
+        local.emergency_hold_ms = 300;
+        local.emergency_double_tap_ms = 100;
+        local.validate().expect("minimum timing values are valid");
+        local.emergency_hold_ms = 3000;
+        local.emergency_double_tap_ms = 1000;
+        local.validate().expect("maximum timing values are valid");
     }
 
     #[test]
