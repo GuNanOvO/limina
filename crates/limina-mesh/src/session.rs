@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use limina_config::{Identity, PeerStore};
 use limina_proto::{InputBatch, PeerId};
 use limina_tls::{
-    accept, client_config, client_peer_fingerprint, client_udp_key, connect, fingerprint,
-    server_config, server_peer_fingerprint, server_udp_key,
+    accept, client_config_with_trusted_peer_ids, client_peer_certificate, client_udp_key, connect,
+    fingerprint, server_config_with_trusted_peer_ids, server_peer_certificate, server_udp_key,
+    verify_self_signed_ed25519_cert,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -67,6 +68,7 @@ async fn install_session(
     bulk: mpsc::Sender<MeshMessage>,
     udp_addr: Option<std::net::SocketAddr>,
     udp_key: Option<[u8; 32]>,
+    peer_cert: Option<Vec<u8>>,
     stop: oneshot::Sender<()>,
     sessions: &Sessions,
     events: &mpsc::Sender<MeshEvent>,
@@ -126,6 +128,7 @@ async fn install_session(
             address: peer_addr,
             session_port: announced_session_port,
             incoming: !outgoing,
+            certificate: peer_cert,
         })
         .await;
     Some(id)
@@ -147,7 +150,7 @@ async fn handle_stream<S>(
     sessions: Sessions,
     events: mpsc::Sender<MeshEvent>,
     next_id: Arc<AtomicU64>,
-    cert_fingerprint: Option<[u8; 32]>,
+    peer_cert: Option<Vec<u8>>,
 ) -> Result<(), MeshError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -199,7 +202,6 @@ where
         }
         _ => return Err(MeshError::Protocol("expected mesh hello".to_owned())),
     };
-    let _ = cert_fingerprint;
     let udp_addr = if udp_port == 0 {
         None
     } else {
@@ -228,6 +230,7 @@ where
         bulk_tx,
         udp_addr,
         udp_key,
+        peer_cert,
         stop_tx,
         &sessions,
         &events,
@@ -458,7 +461,9 @@ async fn dial_peer(
         return;
     };
     let _ = tcp.set_nodelay(true);
-    let Ok(config) = client_config(identity.tls(), fingerprint(&cert)) else {
+    let Ok(config) =
+        client_config_with_trusted_peer_ids(identity.tls(), fingerprint(&cert), &[target])
+    else {
         return;
     };
     let Ok(tls) =
@@ -469,7 +474,7 @@ async fn dial_peer(
     let Ok(tls) = tls else {
         return;
     };
-    let pin = client_peer_fingerprint(&tls).ok();
+    let peer_cert = client_peer_certificate(&tls);
     let udp_key = client_udp_key(&tls).ok();
     let _ = handle_stream(
         tls,
@@ -486,7 +491,7 @@ async fn dial_peer(
         sessions,
         events,
         next_id,
-        pin,
+        peer_cert,
     )
     .await;
     let _ = name;
@@ -735,10 +740,11 @@ pub async fn start(
                 let local_session_port = local_session_port;
                 tokio::spawn(async move {
                     #[allow(clippy::type_complexity)]
-                    let (network_snapshot, pins, known): (
+                    let (network_snapshot, pins, known, trusted_peer_ids): (
                         String,
                         Vec<[u8; 32]>,
                         HashMap<[u8; 32], (PeerId, String)>,
+                        Vec<PeerId>,
                     ) = {
                         // The listener rebuilds pins for every connection so a
                         // peer paired after startup can connect without restart.
@@ -746,16 +752,22 @@ pub async fn start(
                         let pairs = store.lock().expect("peer store mutex");
                         let mut pins = Vec::new();
                         let mut known = HashMap::new();
+                        let mut trusted_peer_ids = Vec::new();
                         for record in pairs.iter_network(&network) {
+                            trusted_peer_ids.push(record.peer_id);
                             if let Some(cert) = record.cert.as_ref() {
                                 let fp = fingerprint(cert);
                                 pins.push(fp);
                                 known.insert(fp, (record.peer_id, record.name.clone()));
                             }
                         }
-                        (network, pins, known)
+                        (network, pins, known, trusted_peer_ids)
                     };
-                    let Ok(config) = server_config(identity.tls(), &pins) else {
+                    let Ok(config) = server_config_with_trusted_peer_ids(
+                        identity.tls(),
+                        &pins,
+                        &trusted_peer_ids,
+                    ) else {
                         return;
                     };
                     let Ok(tls) =
@@ -767,11 +779,18 @@ pub async fn start(
                     let Ok(tls) = tls else {
                         return;
                     };
-                    let Ok(fp) = server_peer_fingerprint(&tls) else {
+                    let Some(peer_cert) = server_peer_certificate(&tls) else {
                         return;
                     };
-                    let Some((expected, _name)) = known.get(&fp).cloned() else {
-                        return;
+                    let expected = if let Some((expected, _name)) =
+                        known.get(&fingerprint(&peer_cert)).cloned()
+                    {
+                        expected
+                    } else {
+                        match verify_self_signed_ed25519_cert(&peer_cert) {
+                            Ok((peer_id, _)) if trusted_peer_ids.contains(&peer_id) => peer_id,
+                            _ => return,
+                        }
                     };
                     let udp_key = server_udp_key(&tls).ok();
                     let _ = handle_stream(
@@ -789,7 +808,7 @@ pub async fn start(
                         sessions,
                         events,
                         next_id,
-                        Some(fp),
+                        Some(peer_cert),
                     )
                     .await;
                 });
@@ -1127,6 +1146,7 @@ mod windows_tests {
 mod session_tests {
     use super::*;
     use limina_config::PeerRecord;
+    use limina_tls::client_config;
     use tokio::io::{AsyncWriteExt, BufReader};
 
     #[test]

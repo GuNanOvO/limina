@@ -109,11 +109,22 @@ pub(crate) fn member_info(record: &PeerRecord) -> MemberInfo {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn member_record(info: &MemberInfo, network: &str) -> Option<PeerRecord> {
+    member_record_with_legacy_pin(info, network, None)
+}
+
+pub(crate) fn member_record_with_legacy_pin(
+    info: &MemberInfo,
+    network: &str,
+    legacy_pin: Option<&[u8]>,
+) -> Option<PeerRecord> {
     let peer_id = parse_peer(&info.peer_id)?;
     let cert = info.cert.as_deref().and_then(hex_decode)?;
-    let (cert_peer, _) = limina_tls::verify_self_signed_ed25519_cert(&cert).ok()?;
-    if cert_peer != peer_id {
+    let cert_peer = limina_tls::verify_self_signed_ed25519_cert(&cert)
+        .ok()
+        .map(|(cert_peer, _)| cert_peer);
+    if cert_peer != Some(peer_id) && legacy_pin != Some(cert.as_slice()) {
         return None;
     }
     let session_port = if info.session_port != 0 {

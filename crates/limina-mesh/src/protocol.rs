@@ -214,6 +214,9 @@ pub enum MeshEvent {
         session_port: u16,
         /// True when this node accepted the authenticated TLS session.
         incoming: bool,
+        /// Leaf certificate presented by the peer. Used to refresh a legacy
+        /// pin after the unified Ed25519 identity migration.
+        certificate: Option<Vec<u8>>,
     },
     Disconnected {
         peer: PeerId,

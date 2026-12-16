@@ -179,57 +179,6 @@ fn negotiate_network(
         PairingIntent::JoinActiveNetwork { network_id } => Some(network_id.as_str()),
         _ => None,
     };
-    if local_has != remote_has {
-        let (id, name) = if local_has {
-            (&local.network_id, &local.network_name)
-        } else {
-            (&remote.network_id, &remote.network_name)
-        };
-        if local_join.is_some_and(|join| join != id) || remote_join.is_some_and(|join| join != id) {
-            return Err("pairing network intent conflicts with the existing network".to_owned());
-        }
-        return Ok(NetworkPlan {
-            network_id: id.clone(),
-            network_name: network_display_name(Some(name)),
-        });
-    }
-    if !local_has && !remote_has {
-        if local_join.is_some() || remote_join.is_some() {
-            return Err("pairing network intent references an unavailable network".to_owned());
-        }
-        let local_new = match &local.intent {
-            PairingIntent::CreateNewNetwork { name } => Some(name.trim().to_owned()),
-            _ => None,
-        };
-        let remote_new = match &remote.intent {
-            PairingIntent::CreateNewNetwork { name } => Some(name.trim().to_owned()),
-            _ => None,
-        };
-        let network_name = match (local_new, remote_new) {
-            (Some(left), Some(right)) if left != right => {
-                return Err("pairing network creation intents conflict".to_owned());
-            }
-            (Some(name), _) | (_, Some(name)) => {
-                clean_network_name(&name).ok_or_else(|| "invalid new network name".to_owned())?
-            }
-            (None, None) => NEW_NETWORK_NAME.to_owned(),
-        };
-        return Ok(NetworkPlan {
-            network_id: session_id.to_owned(),
-            network_name,
-        });
-    }
-    if local.network_id == remote.network_id {
-        if local_join.is_some_and(|join| join != local.network_id)
-            || remote_join.is_some_and(|join| join != remote.network_id)
-        {
-            return Err("pairing network intent conflicts with the existing network".to_owned());
-        }
-        return Ok(NetworkPlan {
-            network_id: local.network_id.clone(),
-            network_name: network_display_name(Some(&local.network_name)),
-        });
-    }
     let local_new = match &local.intent {
         PairingIntent::CreateNewNetwork { name } => Some(name.trim().to_owned()),
         _ => None,
@@ -254,6 +203,40 @@ fn negotiate_network(
         return Ok(NetworkPlan {
             network_id: session_id.to_owned(),
             network_name,
+        });
+    }
+    if local_has != remote_has {
+        let (id, name) = if local_has {
+            (&local.network_id, &local.network_name)
+        } else {
+            (&remote.network_id, &remote.network_name)
+        };
+        if local_join.is_some_and(|join| join != id) || remote_join.is_some_and(|join| join != id) {
+            return Err("pairing network intent conflicts with the existing network".to_owned());
+        }
+        return Ok(NetworkPlan {
+            network_id: id.clone(),
+            network_name: network_display_name(Some(name)),
+        });
+    }
+    if !local_has && !remote_has {
+        if local_join.is_some() || remote_join.is_some() {
+            return Err("pairing network intent references an unavailable network".to_owned());
+        }
+        return Ok(NetworkPlan {
+            network_id: session_id.to_owned(),
+            network_name: NEW_NETWORK_NAME.to_owned(),
+        });
+    }
+    if local.network_id == remote.network_id {
+        if local_join.is_some_and(|join| join != local.network_id)
+            || remote_join.is_some_and(|join| join != remote.network_id)
+        {
+            return Err("pairing network intent conflicts with the existing network".to_owned());
+        }
+        return Ok(NetworkPlan {
+            network_id: local.network_id.clone(),
+            network_name: network_display_name(Some(&local.network_name)),
         });
     }
     match (local_join, remote_join) {
@@ -1406,6 +1389,65 @@ mod winsock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn metadata(network_id: &str, network_name: &str, intent: PairingIntent) -> PairingMetadata {
+        PairingMetadata {
+            cert: vec![1],
+            session_port: 7381,
+            network_id: network_id.to_owned(),
+            network_name: network_name.to_owned(),
+            device_name: "test".to_owned(),
+            intent,
+        }
+    }
+
+    fn paired(network_id: &str, network_name: &str, intent: PairingIntent) -> PairedPeer {
+        PairedPeer {
+            peer_id: PeerId([2; 16]),
+            cert: vec![2],
+            session_port: 7381,
+            network_id: network_id.to_owned(),
+            network_name: network_name.to_owned(),
+            device_name: "peer".to_owned(),
+            intent,
+            session_id: "session".to_owned(),
+        }
+    }
+
+    #[test]
+    fn explicit_create_new_network_intent_wins_over_existing_membership() {
+        let local = metadata(
+            "existing",
+            "Existing",
+            PairingIntent::CreateNewNetwork {
+                name: "New network".to_owned(),
+            },
+        );
+        let remote = paired("", "", PairingIntent::Auto);
+        let plan = negotiate_network(&local, &remote, "0123456789abcdef0123456789abcdef")
+            .expect("new network plan");
+        assert_eq!(plan.network_id, "0123456789abcdef0123456789abcdef");
+        assert_eq!(plan.network_name, "New network");
+    }
+
+    #[test]
+    fn create_new_network_conflicts_with_join_intent() {
+        let local = metadata(
+            "existing",
+            "Existing",
+            PairingIntent::CreateNewNetwork {
+                name: "New network".to_owned(),
+            },
+        );
+        let remote = paired(
+            "remote",
+            "Remote",
+            PairingIntent::JoinActiveNetwork {
+                network_id: "remote".to_owned(),
+            },
+        );
+        assert!(negotiate_network(&local, &remote, "session").is_err());
+    }
 
     #[test]
     fn cooldown_is_bounded_and_recoverable() {

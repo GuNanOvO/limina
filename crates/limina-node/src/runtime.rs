@@ -63,7 +63,9 @@ mod network_state;
 mod session;
 #[cfg(test)]
 use network_state::member_info;
-use network_state::{build_snapshot, member_record};
+#[cfg(test)]
+use network_state::member_record;
+use network_state::{build_snapshot, member_record_with_legacy_pin};
 mod session_state;
 mod settings;
 mod status;
@@ -4643,6 +4645,88 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn newer_snapshot_removal_revokes_connected_member_state() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let local = runtime.local;
+        let (b, b_cert) = valid_snapshot_identity(0xe2);
+        let _b_record = add_snapshot_peer(runtime, &home, b, b_cert, "peer-b");
+        let (a, a_cert) = valid_snapshot_identity(0xe3);
+        let a_record = add_snapshot_peer(runtime, &home, a, a_cert, "peer-a");
+        runtime.network.connected.insert(b);
+        let epoch = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .store()
+            .get(&home)
+            .map(|record| record.membership_epoch)
+            .unwrap_or(1);
+        let local_record = PeerRecord::new_with_cert(
+            local,
+            "test-node",
+            None,
+            Some(runtime.network.identity.tls().cert_der().to_vec()),
+        )
+        .expect("local record");
+        let mut topology = limina_layout::Topology::empty(local, "test-node");
+        topology.upsert_node(a, "peer-a").expect("a node");
+        runtime
+            .on_network_snapshot(
+                a,
+                home.clone(),
+                epoch.saturating_add(1),
+                vec![member_info(&local_record), member_info(&a_record)],
+                Some(topology.announcement()),
+            )
+            .await;
+        assert!(!runtime.network.connected.contains(&b));
+        let store = runtime.network.peer_store.lock().expect("peer store mutex");
+        assert!(!store.contains_in(&home, b));
+    }
+
+    #[tokio::test]
+    async fn same_epoch_snapshot_omitting_local_member_keeps_membership() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let (b, b_cert) = valid_snapshot_identity(0xe1);
+        let b_record = add_snapshot_peer(runtime, &home, b, b_cert, "peer-b");
+        let current_epoch = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .store()
+            .get(&home)
+            .map(|record| record.membership_epoch)
+            .unwrap_or(1);
+        runtime
+            .on_network_snapshot(
+                b,
+                home.clone(),
+                current_epoch,
+                vec![member_info(&b_record)],
+                None,
+            )
+            .await;
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
+        assert_eq!(state.active(), Some(home.as_str()));
+        assert!(
+            state.store().get(&home).is_some(),
+            "local network must survive a same-epoch snapshot that omits it"
+        );
+    }
+
+    #[tokio::test]
     async fn same_epoch_snapshot_merges_membership_and_topology_then_stays_stable() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
@@ -5473,6 +5557,7 @@ mod runtime_event_tests {
                 "192.0.2.55:49152".parse().expect("source address"),
                 7444,
                 true,
+                None,
             )
             .await;
         {
@@ -5490,12 +5575,53 @@ mod runtime_event_tests {
                 "192.0.2.66:49153".parse().expect("source address"),
                 7555,
                 false,
+                None,
             )
             .await;
         let store = runtime.network.peer_store.lock().expect("peer store mutex");
         let record = store.get_in(&home, peer).expect("record");
         assert_eq!(record.address.as_deref(), Some("192.0.2.55:7444"));
         assert_eq!(record.cert, Some(cert));
+    }
+
+    #[tokio::test]
+    async fn authenticated_connected_certificate_replaces_legacy_pin() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let (peer, cert) = valid_snapshot_identity(0xe4);
+        let legacy = PeerRecord::new_with_cert(peer, "peer", None, Some(vec![9; 32]))
+            .expect("legacy record")
+            .with_address("192.0.2.10:7381")
+            .expect("address")
+            .with_network(&home)
+            .expect("network");
+        runtime
+            .network
+            .peer_store
+            .lock()
+            .expect("peer store mutex")
+            .upsert(legacy)
+            .expect("store legacy pin");
+        runtime
+            .on_connected(
+                peer,
+                "peer".to_owned(),
+                home.clone(),
+                "192.0.2.10:7381".parse().expect("address"),
+                7381,
+                true,
+                Some(cert.clone()),
+            )
+            .await;
+        let store = runtime.network.peer_store.lock().expect("peer store mutex");
+        assert_eq!(
+            store
+                .get_in(&home, peer)
+                .and_then(|record| record.cert.clone()),
+            Some(cert)
+        );
     }
 
     #[tokio::test]
@@ -5828,6 +5954,7 @@ mod runtime_event_tests {
                 "127.0.0.1:7381".parse().expect("socket address"),
                 0,
                 false,
+                None,
             )
             .await;
 
@@ -5960,6 +6087,7 @@ mod runtime_event_tests {
                 "127.0.0.1:7381".parse().expect("socket address"),
                 0,
                 false,
+                None,
             )
             .await;
 

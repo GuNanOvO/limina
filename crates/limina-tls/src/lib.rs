@@ -320,7 +320,14 @@ pub fn fingerprint(cert: &[u8]) -> [u8; 32] {
 #[derive(Debug)]
 struct PinnedServer {
     expected: [u8; 32],
+    trusted_peer_ids: Vec<PeerId>,
     provider: Arc<CryptoProvider>,
+}
+
+fn trusted_ed25519_certificate(cert: &[u8], trusted_peer_ids: &[PeerId]) -> bool {
+    !trusted_peer_ids.is_empty()
+        && verify_self_signed_ed25519_cert(cert)
+            .is_ok_and(|(peer_id, _)| trusted_peer_ids.contains(&peer_id))
 }
 
 impl ServerCertVerifier for PinnedServer {
@@ -332,7 +339,9 @@ impl ServerCertVerifier for PinnedServer {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if fingerprint(end_entity.as_ref()) == self.expected {
+        if fingerprint(end_entity.as_ref()) == self.expected
+            || trusted_ed25519_certificate(end_entity.as_ref(), &self.trusted_peer_ids)
+        {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General(
@@ -379,6 +388,7 @@ impl ServerCertVerifier for PinnedServer {
 #[derive(Debug)]
 struct PinnedClient {
     expected: Vec<[u8; 32]>,
+    trusted_peer_ids: Vec<PeerId>,
     provider: Arc<CryptoProvider>,
 }
 
@@ -405,6 +415,7 @@ impl ClientCertVerifier for PinnedClient {
             .expected
             .iter()
             .any(|pin| *pin == fingerprint(end_entity.as_ref()))
+            || trusted_ed25519_certificate(end_entity.as_ref(), &self.trusted_peer_ids)
         {
             Ok(ClientCertVerified::assertion())
         } else {
@@ -461,9 +472,22 @@ pub fn server_config(
     identity: &TlsIdentity,
     pinned_clients: &[[u8; 32]],
 ) -> Result<ServerConfig, TlsError> {
+    server_config_with_trusted_peer_ids(identity, pinned_clients, &[])
+}
+
+/// Like [`server_config`], but additionally accepts a valid self-signed
+/// Ed25519 certificate whose derived PeerId is in `trusted_client_peer_ids`.
+/// This is the migration path for peers whose stored pin still contains the
+/// pre-unification ECDSA certificate.
+pub fn server_config_with_trusted_peer_ids(
+    identity: &TlsIdentity,
+    pinned_clients: &[[u8; 32]],
+    trusted_client_peer_ids: &[PeerId],
+) -> Result<ServerConfig, TlsError> {
     let provider = provider();
     let verifier = Arc::new(PinnedClient {
         expected: pinned_clients.to_vec(),
+        trusted_peer_ids: trusted_client_peer_ids.to_vec(),
         provider: provider.clone(),
     });
     let mut config = ServerConfig::builder_with_provider(provider)
@@ -481,12 +505,24 @@ pub fn client_config(
     identity: &TlsIdentity,
     pinned_server: [u8; 32],
 ) -> Result<ClientConfig, TlsError> {
+    client_config_with_trusted_peer_ids(identity, pinned_server, &[])
+}
+
+/// Like [`client_config`], but additionally accepts a valid self-signed
+/// Ed25519 server certificate whose derived PeerId is trusted. Used while an
+/// existing peer migrates from its legacy ECDSA pin to the unified identity.
+pub fn client_config_with_trusted_peer_ids(
+    identity: &TlsIdentity,
+    pinned_server: [u8; 32],
+    trusted_server_peer_ids: &[PeerId],
+) -> Result<ClientConfig, TlsError> {
     let provider = provider();
     let mut config = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedServer {
             expected: pinned_server,
+            trusted_peer_ids: trusted_server_peer_ids.to_vec(),
             provider,
         }))
         .with_client_auth_cert(
@@ -657,6 +693,32 @@ mod tests {
         let server = tokio::spawn(async move { accept(server_io, server_config).await });
         let client = connect(client_io, client_config).await;
         assert!(client.is_err() || server.await.expect("join").is_err());
+    }
+
+    #[tokio::test]
+    async fn trusted_peer_ids_accept_reissued_ed25519_certificates() {
+        let server_id = TlsIdentity::from_ed25519_key([0x31; 32]).expect("server cert");
+        let client_id = TlsIdentity::from_ed25519_key([0x32; 32]).expect("client cert");
+        let (server_peer, _) =
+            verify_self_signed_ed25519_cert(server_id.cert_der()).expect("server identity");
+        let (client_peer, _) =
+            verify_self_signed_ed25519_cert(client_id.cert_der()).expect("client identity");
+        let server_config = Arc::new(
+            server_config_with_trusted_peer_ids(&server_id, &[[0u8; 32]], &[client_peer])
+                .expect("server config"),
+        );
+        let client_config = Arc::new(
+            client_config_with_trusted_peer_ids(&client_id, [0u8; 32], &[server_peer])
+                .expect("client config"),
+        );
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            accept(server_io, server_config).await.expect("accept");
+        });
+        let _client = connect(client_io, client_config)
+            .await
+            .expect("trusted migration handshake");
+        server.await.expect("server join");
     }
 
     #[tokio::test]

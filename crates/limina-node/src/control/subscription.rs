@@ -26,12 +26,11 @@ pub(super) async fn status_subscription(
     status: Arc<StatusFeed>,
 ) -> io::Result<()> {
     let mut rx = status.subscribe();
-    let current = status.snapshot();
+    let current = rx.borrow_and_update().clone();
     connection
         .write_json_line(&Reply::ok("status subscribed", Some(current)))
         .await?;
     let (mut reader, mut write) = connection.into_split();
-    let _ = rx.borrow_and_update();
     let mut discard = String::new();
     loop {
         tokio::select! {

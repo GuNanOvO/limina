@@ -1024,9 +1024,18 @@ impl Runtime {
                 address,
                 session_port,
                 incoming,
+                certificate,
             } => {
-                self.on_connected(peer, peer_name, network, address, session_port, incoming)
-                    .await
+                self.on_connected(
+                    peer,
+                    peer_name,
+                    network,
+                    address,
+                    session_port,
+                    incoming,
+                    certificate,
+                )
+                .await
             }
             MeshEvent::Disconnected { peer, network } => self.on_disconnected(peer, network).await,
             MeshEvent::Pointer {
@@ -1570,6 +1579,14 @@ impl Runtime {
         // install members.
         let mut incoming_records = std::collections::HashMap::new();
         let mut seen_members = std::collections::HashSet::new();
+        let legacy_pins: std::collections::HashMap<PeerId, Vec<u8>> = self
+            .network
+            .peer_store
+            .lock()
+            .expect("peer store mutex")
+            .iter_network(&network)
+            .filter_map(|record| record.cert.clone().map(|cert| (record.peer_id, cert)))
+            .collect();
         for info in &members {
             let Some(peer_id) = parse_peer(&info.peer_id) else {
                 tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), "snapshot member peer id malformed");
@@ -1579,14 +1596,19 @@ impl Runtime {
                 tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), "snapshot contains duplicate member");
                 return;
             }
-            // Every certificate in a snapshot is verified, including entries
-            // for this node or locally tombstoned peers. A malformed or
-            // mismatched certificate poisons the whole snapshot.
-            let Some(record) = member_record(info, &network) else {
+            if peer_id == self.local {
+                continue;
+            }
+            // Every remote certificate in a snapshot is verified. During the
+            // unified-identity migration, a certificate that exactly matches
+            // the locally pinned legacy certificate is accepted until that
+            // peer reconnects and replaces the pin with its Ed25519 cert.
+            let legacy_pin = legacy_pins.get(&peer_id).map(Vec::as_slice);
+            let Some(record) = member_record_with_legacy_pin(info, &network, legacy_pin) else {
                 tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), "snapshot member certificate or record invalid");
                 return;
             };
-            if peer_id == self.local || removed_members.contains(&peer_id) {
+            if removed_members.contains(&peer_id) {
                 continue;
             }
             incoming_records.insert(peer_id, record);
@@ -1611,6 +1633,10 @@ impl Runtime {
         };
 
         if !seen_members.contains(&self.local) {
+            if epoch == current_epoch {
+                tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), epoch, "same-epoch snapshot omits local member; keeping local membership");
+                return;
+            }
             if incoming_topology
                 .as_ref()
                 .is_some_and(|topology| topology.nodes.iter().any(|node| node.peer == self.local))
@@ -1764,6 +1790,7 @@ impl Runtime {
                 .map(|node| node.peer)
                 .collect::<std::collections::HashSet<_>>()
         });
+        let mut removed_members = Vec::new();
         {
             let mut state = self
                 .network
@@ -1823,6 +1850,7 @@ impl Runtime {
                         if !nodes.contains(&record) && record != self.local {
                             let _ = store.remove_in(&network, record);
                             state.remember_removed_member(record);
+                            removed_members.push(record);
                         }
                     }
                 }
@@ -1830,6 +1858,30 @@ impl Runtime {
                     tracing::debug!(target: "limina_node::runtime", peer=%hex(&peer.0), epoch, current_epoch, "stale snapshot topology rejected");
                 }
             }
+        }
+        if !removed_members.is_empty() {
+            let mut state = self
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
+            let next = state.membership_epoch().saturating_add(1);
+            let _ = state.raise_membership_epoch(next);
+        }
+        for removed in removed_members {
+            let snapshot = build_snapshot(
+                &self.network.network_state,
+                &self.network.peer_store,
+                self.local,
+                &self.network.name,
+                self.network.identity.tls().cert_der(),
+                self.network.pairing.session_port,
+            );
+            if let Some(snapshot) = snapshot {
+                self.mesh.send(removed, snapshot).await;
+            }
+            forget_local_member(self, removed).await;
+            self.mesh.disconnect(removed);
         }
         refresh_network_status(
             &self.shared_status,
@@ -1847,6 +1899,7 @@ impl Runtime {
         self.mesh.reload();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn on_connected(
         &mut self,
         peer: PeerId,
@@ -1855,6 +1908,7 @@ impl Runtime {
         remote_addr: std::net::SocketAddr,
         announced_session_port: u16,
         incoming: bool,
+        certificate: Option<Vec<u8>>,
     ) {
         let active = self
             .network
@@ -1888,6 +1942,14 @@ impl Runtime {
                 let mut changed = false;
                 if record.name != peer_name {
                     record.name = peer_name.clone();
+                    changed = true;
+                }
+                if let Some(cert) = certificate.as_ref()
+                    && limina_tls::verify_self_signed_ed25519_cert(cert)
+                        .is_ok_and(|(cert_peer, _)| cert_peer == peer)
+                    && record.cert.as_deref() != Some(cert.as_slice())
+                {
+                    record.cert = Some(cert.clone());
                     changed = true;
                 }
                 if incoming {
@@ -2602,6 +2664,7 @@ impl Runtime {
                 .await;
         }
         forget_local_member(self, left).await;
+        self.mesh.disconnect(left);
         refresh_network_status(
             &self.shared_status,
             &self.network.network_state,
