@@ -593,30 +593,67 @@ impl AgentApp {
         response
     }
 
+    fn nav_tab_width(ui: &egui::Ui, text: &str) -> f32 {
+        let galley = ui.painter().layout_no_wrap(
+            text.to_owned(),
+            egui::FontId::new(BODY_SIZE, semibold_family()),
+            ink(),
+        );
+        (galley.size().x.ceil() + 16.0).max(52.0)
+    }
+
     pub(crate) fn nav_bar(ui: &mut egui::Ui, model: &Model, actions: &UnboundedSender<Action>) {
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, topbar());
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            let status = Self::nav_tab(ui, t(Key::NavStatus), model.view == View::Status, 66.0);
+            let status_text = t(Key::NavStatus);
+            let status = Self::nav_tab(
+                ui,
+                status_text,
+                model.view == View::Status,
+                Self::nav_tab_width(ui, status_text),
+            );
             if status.clicked() {
                 let _ = actions.send(Action::Show);
             }
-            let layout = Self::nav_tab(ui, t(Key::NavLayout), model.view == View::Layout, 98.0);
+            let layout_text = t(Key::NavLayout);
+            let layout = Self::nav_tab(
+                ui,
+                layout_text,
+                model.view == View::Layout,
+                Self::nav_tab_width(ui, layout_text),
+            );
             if layout.clicked() {
                 let _ = actions.send(Action::ShowLayout);
             }
-            let networks =
-                Self::nav_tab(ui, t(Key::NavNetworks), model.view == View::Networks, 98.0);
+            let networks_text = t(Key::NavNetworks);
+            let networks = Self::nav_tab(
+                ui,
+                networks_text,
+                model.view == View::Networks,
+                Self::nav_tab_width(ui, networks_text),
+            );
             if networks.clicked() {
                 let _ = actions.send(Action::ShowNetworks);
             }
-            let settings_tab =
-                Self::nav_tab(ui, t(Key::NavSettings), model.view == View::Settings, 64.0);
+            let settings_text = t(Key::NavSettings);
+            let settings_tab = Self::nav_tab(
+                ui,
+                settings_text,
+                model.view == View::Settings,
+                Self::nav_tab_width(ui, settings_text),
+            );
             if settings_tab.clicked() {
                 let _ = actions.send(Action::ShowSettings);
             }
-            let about = Self::nav_tab(ui, t(Key::NavAbout), model.view == View::About, 64.0);
+            let about_text = t(Key::NavAbout);
+            let about = Self::nav_tab(
+                ui,
+                about_text,
+                model.view == View::About,
+                Self::nav_tab_width(ui, about_text),
+            );
             if about.clicked() {
                 let _ = actions.send(Action::ShowAbout);
             }
@@ -728,6 +765,53 @@ mod tests {
         assert!(AgentApp::estimated_width(&truncated, 10.0) <= 30.0 + 0.01);
         let mixed = AgentApp::truncate_width("ab中文cd", 35.0, 10.0);
         assert!(AgentApp::estimated_width(&mixed, 10.0) <= 35.0 + 0.01);
+    }
+
+    #[test]
+    fn english_navigation_tabs_fit_their_measured_labels() {
+        use crate::i18n::{Key, Lang, text};
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let keys = [
+            Key::NavStatus,
+            Key::NavLayout,
+            Key::NavNetworks,
+            Key::NavSettings,
+            Key::NavAbout,
+        ];
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(540.0, 120.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut total = 0.0;
+                    for key in keys {
+                        let label = text(Lang::En, key);
+                        let text_width = ui
+                            .painter()
+                            .layout_no_wrap(
+                                label.to_owned(),
+                                egui::FontId::new(BODY_SIZE, semibold_family()),
+                                ink(),
+                            )
+                            .size()
+                            .x;
+                        let width = AgentApp::nav_tab_width(ui, label);
+                        assert!(width >= text_width + 15.0, "{label} is clipped");
+                        total += width;
+                    }
+                    assert!(
+                        total + 4.0 * 2.0 <= 540.0,
+                        "English navigation tabs overflow the minimum width"
+                    );
+                });
+            },
+        );
     }
 
     #[test]

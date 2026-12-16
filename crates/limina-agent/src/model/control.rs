@@ -344,10 +344,12 @@ pub(super) fn apply_server_status(
         if !still_known {
             model.draft.network_name_draft = None;
             model.draft.network_name_target = None;
+            model.draft.touch_network_name();
         }
     }
     let old_receiver = ReceiverSettings::from_status(&previous);
     let fresh_receiver = ReceiverSettings::from_status(&status);
+    let before_receiver = model.draft.receiver.clone();
     let mut conflict = false;
     if was_offline {
         model.draft.receiver = fresh_receiver;
@@ -356,6 +358,9 @@ pub(super) fn apply_server_status(
             .draft
             .receiver
             .sync_from_server(&old_receiver, &fresh_receiver);
+    }
+    if model.draft.receiver != before_receiver {
+        model.draft.touch_receiver();
     }
     model.server.status = status;
     model.link_error = None;
@@ -636,6 +641,7 @@ pub(super) async fn set_device_name(socket: &Path, model: &Arc<Mutex<Model>>, na
                     model.server.status.local_name = Some(name);
                 }
                 model.draft.device_name_draft = None;
+                model.draft.touch_device_name();
                 model.notice = Some(t(Key::NoticeDeviceNameUpdated).to_owned());
             }
         }
@@ -681,6 +687,7 @@ pub(super) async fn rename_network(socket: &Path, model: &Arc<Mutex<Model>>, nam
             if let Ok(mut model) = model.lock() {
                 model.draft.network_name_draft = None;
                 model.draft.network_name_target = None;
+                model.draft.touch_network_name();
             }
             set_error(model, t(Key::ErrorNetworkChanged).to_owned());
             return;
@@ -690,6 +697,7 @@ pub(super) async fn rename_network(socket: &Path, model: &Arc<Mutex<Model>>, nam
                 if let Ok(mut model) = model.lock() {
                     model.draft.network_name_draft = None;
                     model.draft.network_name_target = None;
+                    model.draft.touch_network_name();
                 }
                 set_error(model, t(Key::ErrorCodeNoActiveNetwork).to_owned());
                 return;
@@ -730,6 +738,7 @@ pub(super) async fn rename_network(socket: &Path, model: &Arc<Mutex<Model>>, nam
                 {
                     model.draft.network_name_draft = None;
                     model.draft.network_name_target = None;
+                    model.draft.touch_network_name();
                 }
                 model.notice = Some(i18n::format(
                     Key::NoticeNetworkRenamed,
@@ -835,12 +844,20 @@ pub(super) async fn update_settings(
                 set_error(model, err);
                 if let Ok(mut model) = model.lock() {
                     let status = model.server.status.clone();
+                    let before = model.draft.receiver.clone();
                     model.draft.receiver = ReceiverSettings::from_status(&status);
+                    if model.draft.receiver != before {
+                        model.draft.touch_receiver();
+                    }
                 }
             } else if let Ok(mut model) = model.lock() {
                 model.error = None;
                 let status = model.server.status.clone();
+                let before = model.draft.receiver.clone();
                 model.draft.receiver.sync_after_patch(&status, &patch);
+                if model.draft.receiver != before {
+                    model.draft.touch_receiver();
+                }
                 model.notice = Some(t(Key::SettingsSaved).to_owned());
             }
             return;
@@ -863,7 +880,11 @@ pub(super) async fn update_settings(
     if ok {
         if let Ok(mut model) = model.lock() {
             let status = model.server.status.clone();
+            let before = model.draft.receiver.clone();
             model.draft.receiver.sync_after_patch(&status, &patch);
+            if model.draft.receiver != before {
+                model.draft.touch_receiver();
+            }
             model.notice = Some(t(Key::SettingsSaved).to_owned());
         }
     } else if let Ok(mut model) = model.lock() {
@@ -871,7 +892,11 @@ pub(super) async fn update_settings(
         // when the daemon rejects a patch (for example an unauthorised Windows
         // privileged opt-in).
         let status = model.server.status.clone();
+        let before = model.draft.receiver.clone();
         model.draft.receiver = ReceiverSettings::from_status(&status);
+        if model.draft.receiver != before {
+            model.draft.touch_receiver();
+        }
     }
 }
 

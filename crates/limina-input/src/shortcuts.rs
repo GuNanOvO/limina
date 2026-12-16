@@ -283,9 +283,16 @@ pub fn is_safe_single_key(shortcut: &Shortcut) -> bool {
 /// True when one chord equals or covers the other closely enough to shadow it
 /// in the remote-input shortcut filter.
 pub fn shortcuts_conflict(first: &Shortcut, second: &Shortcut) -> bool {
-    first.same_chord(second)
-        || first.keys.iter().all(|key| second.keys.contains(key))
-        || second.keys.iter().all(|key| first.keys.contains(key))
+    fn equivalent(left: u16, right: u16) -> bool {
+        left == right || (modifier_bit(left) != 0 && modifier_bit(left) == modifier_bit(right))
+    }
+    fn covers(outer: &Shortcut, inner: &Shortcut) -> bool {
+        outer
+            .keys
+            .iter()
+            .all(|key| inner.keys.iter().any(|other| equivalent(*key, *other)))
+    }
+    covers(first, second) || covers(second, first)
 }
 
 fn modifier_code(name: &str) -> Option<u16> {
@@ -830,6 +837,17 @@ mod tests {
                 "{blocking} must conflict"
             );
         }
+        assert!(
+            shortcuts_conflict(
+                &parse_shortcut("RCtrl+Alt+Shift+F12").expect("right ctrl"),
+                &emergency
+            ),
+            "right/left modifier families must conflict"
+        );
+        assert!(shortcuts_conflict(
+            &parse_shortcut("Ctrl+Alt+Shift+F12").expect("left ctrl"),
+            &parse_shortcut("RCtrl+Alt+Shift+F12").expect("right ctrl")
+        ));
         assert!(!shortcuts_conflict(
             &parse_shortcut("Ctrl+Shift+A").expect("safe"),
             &emergency

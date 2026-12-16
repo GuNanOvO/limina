@@ -268,9 +268,37 @@ impl LocalSettings {
         if probe.schema_version > CONFIG_SCHEMA_VERSION {
             return Err(ConfigError::UnsupportedSchemaVersion(probe.schema_version));
         }
-        let settings: Self = toml::from_str(&text)?;
+        let mut settings: Self = toml::from_str(&text)?;
+        // Older releases accepted a wider pointer-speed range (0.1..=4.0),
+        // corner deadzones up to 512 px, zero/250..=5000 hold times and zero
+        // double-tap windows. Keep unrelated settings and clamp only those
+        // legacy values instead of discarding the whole file on upgrade.
+        settings.repair_legacy_ranges();
         settings.validate()?;
         Ok(settings)
+    }
+
+    fn repair_legacy_ranges(&mut self) {
+        if !self.pointer_scale.is_finite() {
+            self.pointer_scale = 1.0;
+        } else {
+            self.pointer_scale = self.pointer_scale.clamp(0.2, 5.0);
+        }
+        self.corner_deadzone_px = self.corner_deadzone_px.min(128);
+        self.emergency_hold_ms = if self.emergency_hold_ms == 0 {
+            default_emergency_hold_ms()
+        } else {
+            self.emergency_hold_ms.clamp(300, 3000)
+        };
+        self.emergency_double_tap_ms = if self.emergency_double_tap_ms == 0 {
+            default_emergency_double_tap_ms()
+        } else {
+            self.emergency_double_tap_ms.clamp(100, 1000)
+        };
+        self.emergency_tap_count = self.emergency_tap_count.clamp(2, 5);
+        self.watchdog_timeout_ms = self.watchdog_timeout_ms.clamp(500, 60_000);
+        self.watchdog_threshold = self.watchdog_threshold.clamp(1, 100);
+        self.conflict_cooldown_ms = self.conflict_cooldown_ms.min(10_000);
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {

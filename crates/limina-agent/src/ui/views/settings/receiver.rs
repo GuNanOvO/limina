@@ -17,22 +17,33 @@ const DRAG_COMMIT_DEBOUNCE_SECS: f64 = 0.1;
 fn drag_value_commit(ui: &egui::Ui, response: &egui::Response, value: u64) -> Option<u64> {
     let key = egui::Id::new(("limina-drag-value-commit", response.id));
     let now = ui.input(|input| input.time);
-    if response.changed() {
+    let mut pending = ui.ctx().data(|data| data.get_temp::<(u64, f64, f64)>(key));
+    if pending.is_some_and(|(_, _, last_seen)| now - last_seen > 0.25) {
         ui.ctx()
-            .data_mut(|data| data.insert_temp(key, (value, now)));
+            .data_mut(|data| data.remove_temp::<(u64, f64, f64)>(key));
+        pending = None;
     }
-    let pending = ui.ctx().data(|data| data.get_temp::<(u64, f64)>(key))?;
+    if response.changed() {
+        let entry = (value, now, now);
+        ui.ctx().data_mut(|data| data.insert_temp(key, entry));
+        pending = Some(entry);
+    } else if let Some((pending_value, changed_at, _)) = pending {
+        let entry = (pending_value, changed_at, now);
+        ui.ctx().data_mut(|data| data.insert_temp(key, entry));
+        pending = Some(entry);
+    }
+    let (pending_value, changed_at, _) = pending?;
     let finish = response.drag_stopped()
         || response.lost_focus()
-        || now - pending.1 >= DRAG_COMMIT_DEBOUNCE_SECS;
+        || now - changed_at >= DRAG_COMMIT_DEBOUNCE_SECS;
     if finish {
         ui.ctx()
-            .data_mut(|data| data.remove_temp::<(u64, f64)>(key));
-        Some(pending.0)
+            .data_mut(|data| data.remove_temp::<(u64, f64, f64)>(key));
+        Some(pending_value)
     } else {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64(
-                (pending.1 + DRAG_COMMIT_DEBOUNCE_SECS - now).max(0.0),
+                (changed_at + DRAG_COMMIT_DEBOUNCE_SECS - now).max(0.0),
             ));
         None
     }

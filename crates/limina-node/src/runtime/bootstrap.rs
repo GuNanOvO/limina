@@ -6,6 +6,32 @@ use crate::helper_bridge::HelperSessionSource;
 #[cfg(windows)]
 use crate::helper_bridge::{PortableHelper, portable_helper_plan};
 
+fn normalize_emergency_gesture(settings: &mut LocalSettings, settings_path: &std::path::Path) {
+    if EmergencyConfig::from_settings(settings).is_ok() {
+        return;
+    }
+    let fallback = LocalSettings::default();
+    let fallback_shortcut = if fallback.emergency_single_key {
+        "F12".to_owned()
+    } else {
+        "Ctrl+Alt+Shift+F12".to_owned()
+    };
+    tracing::warn!(
+        target: "limina_node::runtime",
+        "invalid emergency gesture in local settings; restoring the default gesture and persisting it"
+    );
+    settings.emergency_shortcut = fallback_shortcut;
+    settings.emergency_single_key = fallback.emergency_single_key;
+    settings.emergency_trigger_mode = fallback.emergency_trigger_mode;
+    settings.emergency_tap_count = fallback.emergency_tap_count;
+    settings.emergency_hold_ms = fallback.emergency_hold_ms;
+    settings.emergency_double_tap_ms = fallback.emergency_double_tap_ms;
+    settings.emergency_allow_inactive = fallback.emergency_allow_inactive;
+    if let Err(err) = settings.save(settings_path) {
+        tracing::warn!(target: "limina_node::runtime", %err, "could not persist repaired emergency gesture");
+    }
+}
+
 pub(super) async fn run_inner(
     args: Args,
     shutdown: Option<Arc<AtomicBool>>,
@@ -36,6 +62,7 @@ pub(super) async fn run_inner(
         settings.remote_unlock = false;
         settings.remote_unlock_keep_after_unlock = false;
     }
+    normalize_emergency_gesture(&mut settings, &settings_path);
     let emergency_text = if settings.emergency_shortcut.trim().is_empty() {
         if settings.emergency_single_key {
             "F12".to_owned()
@@ -483,7 +510,7 @@ pub(super) async fn run_inner(
     let emergency = match EmergencyConfig::from_settings(&settings) {
         Ok(config) => EmergencyRouter::new(config),
         Err(err) => {
-            tracing::warn!(target: "limina_node::runtime", %err, "invalid emergency gesture; restoring defaults");
+            tracing::warn!(target: "limina_node::runtime", %err, "invalid emergency gesture; using defaults");
             let fallback = LocalSettings::default();
             match EmergencyConfig::from_settings(&fallback) {
                 Ok(config) => EmergencyRouter::new(config),
@@ -595,4 +622,27 @@ pub(super) async fn run_inner(
             .shutdown(grace);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_emergency_gesture_is_repaired_and_persisted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        let mut settings = LocalSettings {
+            emergency_shortcut: "a".to_owned(),
+            ..LocalSettings::default()
+        };
+        settings
+            .save(&path)
+            .expect("write invalid emergency shortcut");
+        normalize_emergency_gesture(&mut settings, &path);
+        assert_eq!(settings.emergency_shortcut, "Ctrl+Alt+Shift+F12");
+        assert!(EmergencyConfig::from_settings(&settings).is_ok());
+        let loaded = LocalSettings::load(&path).expect("load repaired settings");
+        assert_eq!(loaded.emergency_shortcut, "Ctrl+Alt+Shift+F12");
+    }
 }

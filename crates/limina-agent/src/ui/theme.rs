@@ -231,16 +231,29 @@ fn cjk_candidates() -> Vec<std::path::PathBuf> {
 
 #[cfg(not(windows))]
 fn fontconfig_cjk_candidate() -> Option<std::path::PathBuf> {
-    let output = std::process::Command::new("fc-match")
-        .args(["-f", "%{file}", ":charset=4e2d"])
+    let output = std::process::Command::new("fc-list")
+        .args(["-f", "%{file}\n", ":charset=4e2d:scalable=true"])
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let path = String::from_utf8_lossy(&output.stdout);
-    let path = std::path::PathBuf::from(path.trim());
-    path.is_file().then_some(path)
+    let mut paths: Vec<std::path::PathBuf> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_file())
+        .collect();
+    paths.sort_by_key(|path| !path.to_string_lossy().contains("Regular"));
+    paths.into_iter().next()
+}
+
+fn is_sfnt_font(bytes: &[u8]) -> bool {
+    let Some(header) = bytes.get(..4) else {
+        return false;
+    };
+    header == b"\x00\x01\x00\x00" || header == b"OTTO" || header == b"true" || header == b"ttcf"
 }
 
 /// Windows does not ship Noto CJK; Microsoft YaHei and the traditional
@@ -414,9 +427,10 @@ impl AgentApp {
                 "../../assets/Inter-Bold.ttf"
             ))),
         );
-        let cjk = cjk_candidates()
-            .into_iter()
-            .find_map(|path| std::fs::read(path).ok());
+        let cjk = cjk_candidates().into_iter().find_map(|path| {
+            let bytes = std::fs::read(path).ok()?;
+            is_sfnt_font(&bytes).then_some(bytes)
+        });
         if let Some(bytes) = cjk {
             fonts.font_data.insert(
                 "cjk".to_owned(),
@@ -611,6 +625,17 @@ mod tests {
             style.text_styles[&egui::TextStyle::Small].size,
             SECONDARY_SIZE
         );
+    }
+
+    #[test]
+    fn font_candidates_reject_unsupported_container_formats() {
+        assert!(is_sfnt_font(b"\x00\x01\x00\x00rest"));
+        assert!(is_sfnt_font(b"OTTOrest"));
+        assert!(is_sfnt_font(b"true"));
+        assert!(is_sfnt_font(b"ttcfrest"));
+        assert!(!is_sfnt_font(b"pcf"));
+        assert!(!is_sfnt_font(b"%!PS"));
+        assert!(!is_sfnt_font(b""));
     }
 
     fn relative_luminance(color: egui::Color32) -> f32 {

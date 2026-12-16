@@ -247,7 +247,7 @@ impl AgentApp {
 }
 
 fn merge_changed<T: PartialEq + Clone>(target: &mut T, before: &T, after: &T) {
-    if after != before {
+    if *target == *before && after != before {
         *target = after.clone();
     }
 }
@@ -366,26 +366,32 @@ fn merge_receiver_changes(
 }
 
 fn merge_ui_changes(real: &mut Model, before: &Model, after: &Model) {
-    merge_receiver_changes(
-        &mut real.draft.receiver,
-        &before.draft.receiver,
-        &after.draft.receiver,
-    );
-    merge_changed(
-        &mut real.draft.device_name_draft,
-        &before.draft.device_name_draft,
-        &after.draft.device_name_draft,
-    );
-    merge_changed(
-        &mut real.draft.network_name_draft,
-        &before.draft.network_name_draft,
-        &after.draft.network_name_draft,
-    );
-    merge_changed(
-        &mut real.draft.network_name_target,
-        &before.draft.network_name_target,
-        &after.draft.network_name_target,
-    );
+    if real.draft.receiver_version == before.draft.receiver_version {
+        merge_receiver_changes(
+            &mut real.draft.receiver,
+            &before.draft.receiver,
+            &after.draft.receiver,
+        );
+    }
+    if real.draft.device_name_version == before.draft.device_name_version {
+        merge_changed(
+            &mut real.draft.device_name_draft,
+            &before.draft.device_name_draft,
+            &after.draft.device_name_draft,
+        );
+    }
+    if real.draft.network_name_version == before.draft.network_name_version {
+        merge_changed(
+            &mut real.draft.network_name_draft,
+            &before.draft.network_name_draft,
+            &after.draft.network_name_draft,
+        );
+        merge_changed(
+            &mut real.draft.network_name_target,
+            &before.draft.network_name_target,
+            &after.draft.network_name_target,
+        );
+    }
     merge_changed(&mut real.visible, &before.visible, &after.visible);
     merge_changed(&mut real.view, &before.view, &after.view);
     merge_changed(&mut real.pairing, &before.pairing, &after.pairing);
@@ -414,7 +420,6 @@ fn merge_ui_changes(real: &mut Model, before: &Model, after: &Model) {
         &before.pending_action,
         &after.pending_action,
     );
-    merge_changed(&mut real.busy, &before.busy, &after.busy);
     merge_changed(&mut real.error, &before.error, &after.error);
     if after.notice != before.notice {
         match (&before.notice, &after.notice) {
@@ -746,6 +751,9 @@ impl AgentApp {
         }
         Self::paint_window_frame(ctx, focused);
         self.render_toasts(ctx, show_nav);
+        if self.close_prompt {
+            self.close_dialog(ctx);
+        }
         theme::enforce_modal_focus_trap(ctx);
         let busy = model.busy;
         let has_success_toast = self.toasts.iter().any(|toast| toast.expires_at.is_some());
@@ -753,9 +761,6 @@ impl AgentApp {
             merge_ui_changes(&mut real, &before, &model);
         }
         drop(model);
-        if self.close_prompt {
-            self.close_dialog(ctx);
-        }
         if self.quitting || busy || has_success_toast {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -802,6 +807,29 @@ pub(crate) fn assert_text_fits_horizontally(output: &egui::FullOutput, context: 
 mod tests {
     use super::*;
     use limina_ipc::LeaseView;
+
+    #[test]
+    fn merge_does_not_restore_ui_busy_over_worker_completion() {
+        let before = Model::default();
+        let mut after = before.clone();
+        after.busy = true;
+        let mut real = before.clone();
+        real.busy = false;
+        merge_ui_changes(&mut real, &before, &after);
+        assert!(!real.busy, "worker completion must survive the frame merge");
+    }
+
+    #[test]
+    fn merge_does_not_restore_draft_values_after_worker_sync() {
+        let before = Model::default();
+        let mut after = before.clone();
+        after.draft.receiver.conflict_mode = "blend".to_owned();
+        let mut real = before.clone();
+        real.draft.receiver.conflict_mode = "exclusive".to_owned();
+        real.draft.receiver_version = 1;
+        merge_ui_changes(&mut real, &before, &after);
+        assert_eq!(real.draft.receiver.conflict_mode, "exclusive");
+    }
 
     fn run_view(ctx: &egui::Context, draw: impl FnOnce(&mut egui::Ui)) -> egui::FullOutput {
         let input = egui::RawInput {

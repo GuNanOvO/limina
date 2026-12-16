@@ -113,6 +113,23 @@ pub struct UiDraftState {
     pub device_name_draft: Option<String>,
     pub network_name_draft: Option<String>,
     pub network_name_target: Option<String>,
+    pub receiver_version: u64,
+    pub device_name_version: u64,
+    pub network_name_version: u64,
+}
+
+impl UiDraftState {
+    pub(crate) fn touch_receiver(&mut self) {
+        self.receiver_version = self.receiver_version.wrapping_add(1);
+    }
+
+    pub(crate) fn touch_device_name(&mut self) {
+        self.device_name_version = self.device_name_version.wrapping_add(1);
+    }
+
+    pub(crate) fn touch_network_name(&mut self) {
+        self.network_name_version = self.network_name_version.wrapping_add(1);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1060,7 +1077,10 @@ pub enum Action {
     RequestQuit,
     LoadNodeLog,
     LoadLocalLog(std::path::PathBuf),
-    LocalLogLoaded(Option<String>),
+    LocalLogLoaded {
+        generation: u64,
+        tail: Option<String>,
+    },
     StatusUpdate {
         status: Box<Status>,
         backend: Option<ControlBackend>,
@@ -1484,7 +1504,7 @@ pub fn action_clears_notice(action: &Action) -> bool {
             | Action::UpdateCheckResult { .. }
             | Action::LoadNodeLog
             | Action::LoadLocalLog(_)
-            | Action::LocalLogLoaded(_)
+            | Action::LocalLogLoaded { .. }
             | Action::StatusUpdate { .. }
             | Action::StatusSubscriptionError(_)
     )

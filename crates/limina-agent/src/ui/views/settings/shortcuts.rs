@@ -388,6 +388,12 @@ fn capture_widget(
     ));
     let mut chosen: Option<Vec<String>> = None;
     let mut finish = false;
+    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        finish = true;
+        ui.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        });
+    }
     egui::Frame::new()
         .fill(accent_soft())
         .stroke(egui::Stroke::new(1.5_f32, accent()))
@@ -1379,6 +1385,44 @@ mod tests {
         assert_eq!(
             model.draft.receiver.blocked_shortcuts[0].chord(),
             "leftctrl"
+        );
+    }
+
+    #[test]
+    fn escape_cancels_active_capture_and_is_consumed() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let mut model = Model::default();
+        model.draft.receiver.blocked_shortcuts = vec![crate::model::ShortcutRow::default()];
+        model.shortcut_capture = Some(ShortcutCapture {
+            row: 0,
+            slot: 0,
+            filter: String::new(),
+            captured: Vec::new(),
+        });
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(540.0, 560.0),
+            )),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                capture_panel(ui, &mut model);
+            });
+        });
+        assert!(model.shortcut_capture.is_none());
+        assert!(
+            !ctx.input(|input| input.key_pressed(egui::Key::Escape)),
+            "capture must consume Escape so the modal stays open"
         );
     }
 

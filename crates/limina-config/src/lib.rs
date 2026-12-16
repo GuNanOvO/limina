@@ -796,6 +796,32 @@ mod tests {
     }
 
     #[test]
+    fn legacy_settings_ranges_are_repaired_without_losing_other_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        std::fs::write(
+            &path,
+            concat!(
+                "schema_version = 1\n",
+                "pointer_scale = 0.15\n",
+                "corner_deadzone_px = 256\n",
+                "emergency_hold_ms = 0\n",
+                "emergency_double_tap_ms = 0\n",
+                "device_name = \"Studio\"\n",
+                "blocked_shortcuts = [\"Alt+Tab\"]\n"
+            ),
+        )
+        .expect("write legacy settings");
+        let loaded = LocalSettings::load(&path).expect("legacy settings load");
+        assert_eq!(loaded.pointer_scale, 0.2);
+        assert_eq!(loaded.corner_deadzone_px, 128);
+        assert_eq!(loaded.emergency_hold_ms, 1200);
+        assert_eq!(loaded.emergency_double_tap_ms, 350);
+        assert_eq!(loaded.device_name.as_deref(), Some("Studio"));
+        assert_eq!(loaded.blocked_shortcuts, vec!["Alt+Tab".to_owned()]);
+    }
+
+    #[test]
     fn paths_point_at_expected_files() {
         let paths = Paths::from_dirs("/config/limina", "/runtime/limina");
         assert_eq!(

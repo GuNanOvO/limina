@@ -187,6 +187,7 @@ pub async fn worker(
     let mut pairing_token = 0u64;
     let mut discovery_token = 0u64;
     let mut update_check_token = 0u64;
+    let mut local_log_generation = 0u64;
     let mut pairing_start_cancel: Option<tokio::sync::oneshot::Sender<()>> = None;
     let mut queued_actions: VecDeque<Action> = VecDeque::new();
     let status_actions = actions_tx.clone();
@@ -310,6 +311,8 @@ pub async fn worker(
                 }
             }
             Action::LoadLocalLog(path) => {
+                local_log_generation = local_log_generation.wrapping_add(1);
+                let generation = local_log_generation;
                 if let Ok(mut model) = model.lock() {
                     model.local_log_loading = true;
                 }
@@ -320,14 +323,19 @@ pub async fn worker(
                             .await
                             .ok()
                             .flatten();
-                    let _ = actions_tx.send(Action::LocalLogLoaded(result));
+                    let _ = actions_tx.send(Action::LocalLogLoaded {
+                        generation,
+                        tail: result,
+                    });
                 });
             }
-            Action::LocalLogLoaded(tail) => {
-                if let Ok(mut model) = model.lock() {
-                    model.local_log_tail = tail;
-                    model.local_log_loading = false;
-                    model.local_log_loaded = true;
+            Action::LocalLogLoaded { generation, tail } => {
+                if generation == local_log_generation {
+                    if let Ok(mut model) = model.lock() {
+                        model.local_log_tail = tail;
+                        model.local_log_loading = false;
+                        model.local_log_loaded = true;
+                    }
                 }
             }
             Action::Away => {
@@ -647,7 +655,11 @@ pub async fn worker(
                 refresh(&socket, &model).await;
                 if let Ok(mut model) = model.lock() {
                     if !model.server.status.role.is_empty() {
+                        let before = model.draft.receiver.clone();
                         model.draft.receiver = ReceiverSettings::from_status(&model.server.status);
+                        if model.draft.receiver != before {
+                            model.draft.touch_receiver();
+                        }
                     }
                 }
             }
@@ -837,6 +849,9 @@ pub async fn worker(
                 refresh(&socket, &model).await;
             }
             Action::NetworkRename(name) => {
+                if let Ok(mut model) = model.lock() {
+                    model.busy = true;
+                }
                 rename_network(&socket, &model, name).await;
                 refresh(&socket, &model).await;
             }
@@ -1073,7 +1088,9 @@ pub async fn worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::model::mock_accept_command;
+    #[cfg(unix)]
     use limina_ipc::PairingInfo;
 
     #[test]
