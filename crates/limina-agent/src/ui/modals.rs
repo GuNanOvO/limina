@@ -6,7 +6,8 @@ use crate::platform;
 
 use super::views::status::{
     capture_label, effective_label, inbound_label, legacy_lease_label, lock_access_label,
-    outbound_label, participation_label, reject_label, session_label, unlock_grace_label,
+    outbound_label, participation_label, peer_error_label, reject_label, session_label,
+    unlock_grace_label,
 };
 
 use super::AgentApp;
@@ -175,6 +176,14 @@ fn diagnostics_fields(
             format!("Limina {VERSION}"),
         ),
         (t(Key::DiagnosticsConnectionDetails).to_owned(), connection),
+        (
+            t(Key::DiagnosticsLastPeerError).to_owned(),
+            status
+                .last_peer_error
+                .as_ref()
+                .map(peer_error_label)
+                .unwrap_or_else(|| t(Key::CommonNone).to_owned()),
+        ),
         (
             t(Key::DiagnosticsPresence).to_owned(),
             participation_label(&status.presence).to_owned(),
@@ -764,6 +773,13 @@ mod tests {
             unlock_grace: "grace".to_owned(),
             unlock_grace_expires_in_ms: Some(30_000),
             active_network: Some("net-1".to_owned()),
+            last_peer_error: Some(limina_proto::LastPeerError {
+                code: limina_proto::PeerErrorCode::NetworkMismatch,
+                peer_id: Some("02020202020202020202020202020202".to_owned()),
+                peer_version: Some("0.4.0".to_owned()),
+                local_version: "0.4.0".to_owned(),
+                timestamp_ms: 1,
+            }),
             networks: vec![limina_ipc::NetworkView {
                 id: "net-1".to_owned(),
                 name: "Home".to_owned(),
@@ -795,6 +811,7 @@ mod tests {
         };
         for key in [
             Key::DiagnosticsConnectionDetails,
+            Key::DiagnosticsLastPeerError,
             Key::DiagnosticsCaptureRequest,
             Key::DiagnosticsCaptureEffective,
             Key::DiagnosticsOutbound,
@@ -814,6 +831,15 @@ mod tests {
         assert_eq!(
             value_for(Key::DiagnosticsConnectionDetails).as_deref(),
             Some("connection refused at /run/limina/control.sock")
+        );
+        let peer_error = value_for(Key::DiagnosticsLastPeerError).expect("peer error");
+        assert!(
+            peer_error.contains("0.4.0"),
+            "peer error details: {peer_error}"
+        );
+        assert!(
+            peer_error.contains("Network mismatch") || peer_error.contains("网络不匹配"),
+            "peer error reason: {peer_error}"
         );
         assert!(
             value_for(Key::DiagnosticsOutbound)

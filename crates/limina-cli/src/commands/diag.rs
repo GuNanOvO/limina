@@ -102,6 +102,32 @@ fn diag_command_windows(socket: Option<&Path>, json: bool) -> ExitCode {
     }
 }
 
+fn peer_error_label(error: &limina_proto::LastPeerError) -> String {
+    use limina_proto::PeerErrorCode;
+    let reason = match error.code {
+        PeerErrorCode::VersionMismatch => {
+            "mesh version mismatch; update both nodes to compatible versions"
+        }
+        PeerErrorCode::NetworkMismatch => {
+            "network mismatch; both devices must be on the same active network"
+        }
+        PeerErrorCode::CertificateMismatch => {
+            "TLS certificate mismatch; the peer certificate is not the pinned one"
+        }
+        PeerErrorCode::Unauthenticated => "peer is not authenticated; pair the devices again",
+        PeerErrorCode::UnknownFrame => "peer sent an unknown or invalid mesh frame",
+        PeerErrorCode::TlsHandshake => {
+            "TLS handshake failed; check certificates and network reachability"
+        }
+        PeerErrorCode::Protocol => "mesh protocol handshake failed",
+    };
+    let peer = error.peer_version.as_deref().unwrap_or("unknown");
+    format!(
+        "{reason} (peer version: {peer}, local version: {}, at {} ms)",
+        error.local_version, error.timestamp_ms
+    )
+}
+
 fn print_daemon_status(status: Option<&Status>) {
     if let Some(status) = status {
         println!("role:               {}", status.role);
@@ -119,6 +145,9 @@ fn print_daemon_status(status: Option<&Status>) {
             status.corner_deadzone_px, status.edge_dwell_ms
         );
         println!("peers:              {}", status.peers.len());
+        if let Some(error) = status.last_peer_error.as_ref() {
+            println!("last peer error:    {}", peer_error_label(error));
+        }
         if let Some(topology) = status.topology.as_ref() {
             println!(
                 "topology:           {} nodes, {} edges (details redacted)",
@@ -347,6 +376,13 @@ fn daemon_json(status: Option<&Status>) -> Option<serde_json::Value> {
             "edge_dwell_ms": status.edge_dwell_ms,
             "pointer_scale": f64::from(status.pointer_scale_milli) / 1000.0,
             "peers": status.peers.len(),
+            "last_peer_error": status.last_peer_error.as_ref().map(|error| serde_json::json!({
+                "code": error.code,
+                "peer_version": error.peer_version,
+                "local_version": error.local_version,
+                "timestamp_ms": error.timestamp_ms,
+                "summary": peer_error_label(error),
+            })),
             "topology_nodes": status.topology.as_ref().map_or(0, |topology| topology.nodes.len()),
             "topology_edges": status.topology.as_ref().map_or(0, |topology| topology.edges.len()),
         })
@@ -451,6 +487,13 @@ mod tests {
                 address: Some("198.51.100.7:7381".to_owned()),
                 connected: true,
             }],
+            last_peer_error: Some(limina_proto::LastPeerError {
+                code: limina_proto::PeerErrorCode::NetworkMismatch,
+                peer_id: Some("0123456789abcdef0123456789abcdef".to_owned()),
+                peer_version: Some("0.4.0".to_owned()),
+                local_version: "0.4.0".to_owned(),
+                timestamp_ms: 1,
+            }),
             ..Status::default()
         };
         status.topology = Some(limina_proto::TopologyAnnounce {
@@ -483,6 +526,11 @@ mod tests {
         assert!(!text.contains("secret-laptop"));
         assert!(!text.contains("0123456789abcdef"));
         assert!(!text.contains("01234567"));
+        assert!(
+            text.contains("network mismatch"),
+            "diag must explain the failure"
+        );
+        assert!(text.contains("0.4.0"));
         assert!(text.contains("redaction"));
     }
 

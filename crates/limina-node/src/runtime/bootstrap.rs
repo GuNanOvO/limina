@@ -220,6 +220,7 @@ pub(super) async fn run_inner(
         emergency_tap_count: settings.emergency_tap_count,
         watchdog_last_action: String::new(),
         peers: initial_peers,
+        last_peer_error: None,
         layout: Some(initial_layout),
         active_network: initial_active,
         networks: initial_networks,

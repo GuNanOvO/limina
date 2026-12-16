@@ -192,8 +192,31 @@ topology value.
    network. `__inactive__` is reserved and cannot be a stored network id.
 9. Leave/Close control commands carry the target network id and are rejected if
    that network is no longer active. Network snapshots are insert-only.
-10. `MESH_VERSION` is 7; a peer with another wire version is rejected at the Hello instead of
-    repeatedly failing on unknown network messages.
+10. `MESH_VERSION` is 8; a peer with another wire version is rejected at the Hello instead of
+    repeatedly failing on unknown network messages. `Hello` carries optional
+    `app_version` and `min_mesh_version` fields. A version, network, identity, or
+    fatal framing failure is reported through a structured `LastPeerError`
+    (code, peer version, local version, timestamp) in the node `Status`, the
+    `limina diag` report, and the app diagnostics. The refusing side also sends
+    a best-effort `Reject { code, message, app_version }` frame before closing.
+    TLS certificate failures happen before application frames, so those are
+    local diagnostics only.
+
+## Mesh compatibility
+
+| Local | Peer | Result |
+|---|---|---|
+| Mesh 8 (current) | Mesh 8 (current) | Full session. Both sides exchange app versions and can report structured refusals. |
+| Mesh 8 (current) | Mesh 7 or older | Local side rejects at `Hello` with `version_mismatch`, then sends a best-effort `Reject`. The old side may only log a wire failure because it predates both fields. |
+| Mesh 7 or older | Mesh 8 (current) | The old side rejects the newer `Hello`; the new side records the refusal if it receives `Reject`/`Hello`, otherwise it records no application-level reason. Upgrade both ends for full diagnostics. |
+| Mesh 8 (current) | Mesh 8 with a higher `min_mesh_version` | Rejected as `version_mismatch`; upgrade the local side. |
+| Any | Wrong network id in `Hello` | Rejected as `network_mismatch`; both upgraded sides display the peer and local versions. |
+| Any | Certificate not pinned/trusted, or TLS handshake failure | Rejected during TLS or immediately after it. A TLS failure cannot carry a `Reject` frame; the local side still records `certificate_mismatch`/`tls_handshake`/`unauthenticated`. |
+| Any | Unknown/invalid frame | Session closes; the receiver records `unknown_frame` and attempts `Reject`. |
+
+Compatibility rule for `Hello`, `Status`, and `Reject`: fields are optional and
+append-only. A build that does not know `app_version`, `min_mesh_version`, or a
+new error code must ignore them rather than reinterpret the session.
 
 ## Known limits
 

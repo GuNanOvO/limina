@@ -4,13 +4,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use limina_config::{Identity, PeerStore};
-use limina_proto::{InputBatch, PeerId};
+use limina_proto::{InputBatch, LastPeerError, PeerErrorCode, PeerId};
 use limina_tls::{
     accept, client_config_with_trusted_peer_ids, client_peer_certificate, client_udp_key, connect,
     fingerprint, server_config_with_trusted_peer_ids, server_peer_certificate, server_udp_key,
     verify_self_signed_ed25519_cert,
 };
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
@@ -43,6 +43,84 @@ const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
 fn next_error_backoff(current: Duration) -> Duration {
     (current * 2).min(MAX_ERROR_BACKOFF)
+}
+
+fn last_peer_error(
+    code: PeerErrorCode,
+    peer: Option<PeerId>,
+    peer_version: Option<String>,
+) -> LastPeerError {
+    LastPeerError {
+        code,
+        peer_id: peer.map(|peer| hex(&peer.0)),
+        peer_version,
+        local_version: crate::APP_VERSION.to_owned(),
+        timestamp_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64),
+    }
+}
+
+async fn emit_handshake_failure(
+    events: &mpsc::Sender<MeshEvent>,
+    peer: Option<PeerId>,
+    network: &str,
+    code: PeerErrorCode,
+    peer_version: Option<String>,
+) {
+    let _ = events
+        .send(MeshEvent::HandshakeFailed {
+            peer,
+            network: network.to_owned(),
+            error: last_peer_error(code, peer, peer_version),
+        })
+        .await;
+}
+
+async fn reject_handshake<S>(
+    writer: &mut S,
+    events: &mpsc::Sender<MeshEvent>,
+    peer: Option<PeerId>,
+    network: &str,
+    code: PeerErrorCode,
+    peer_version: Option<String>,
+    detail: &str,
+) -> MeshError
+where
+    S: AsyncWrite + Unpin,
+{
+    let _ = write_line(
+        writer,
+        &MeshMessage::Reject {
+            code,
+            message: detail.to_owned(),
+            app_version: Some(crate::APP_VERSION.to_owned()),
+        },
+    )
+    .await;
+    let _ = writer.flush().await;
+    emit_handshake_failure(events, peer, network, code, peer_version).await;
+    MeshError::Protocol(detail.to_owned())
+}
+
+async fn reject_after_handshake(
+    control: &mpsc::UnboundedSender<MeshMessage>,
+    events: &mpsc::Sender<MeshEvent>,
+    peer: PeerId,
+    network: &str,
+    peer_version: Option<String>,
+    code: PeerErrorCode,
+    detail: &str,
+) {
+    let _ = control.send(MeshMessage::Reject {
+        code,
+        message: detail.to_owned(),
+        app_version: Some(crate::APP_VERSION.to_owned()),
+    });
+    emit_handshake_failure(events, Some(peer), network, code, peer_version).await;
+    // Give the writer task a moment to flush the readable refusal before the
+    // caller aborts it. This is best-effort; a broken socket still closes.
+    tokio::time::sleep(Duration::from_millis(20)).await;
 }
 
 fn select_session(local: PeerId, peer: PeerId, outgoing: bool, existing: Option<&Session>) -> bool {
@@ -176,9 +254,30 @@ where
     let Some(line) = read_line(&mut reader).await? else {
         return Ok(());
     };
-    let message: MeshMessage =
-        serde_json::from_str(line.trim()).map_err(|err| MeshError::Protocol(err.to_string()))?;
-    let (peer, name, udp_port, announced_session_port) = match message {
+    let message: MeshMessage = match serde_json::from_str(line.trim()) {
+        Ok(message) => message,
+        Err(err) => {
+            return Err(reject_handshake(
+                &mut writer,
+                &events,
+                expected,
+                network,
+                PeerErrorCode::UnknownFrame,
+                None,
+                &format!("mesh handshake frame is not valid JSON: {err}"),
+            )
+            .await);
+        }
+    };
+    let (peer, name, udp_port, announced_session_port, peer_version) = match message {
+        MeshMessage::Reject {
+            code,
+            message,
+            app_version,
+        } => {
+            emit_handshake_failure(&events, expected, network, code, app_version).await;
+            return Err(MeshError::Protocol(message));
+        }
         MeshMessage::Hello {
             version,
             peer_id,
@@ -186,21 +285,97 @@ where
             network_id,
             udp_port,
             session_port,
+            app_version,
+            min_mesh_version,
         } => {
+            let peer = match parse_peer_id(&peer_id) {
+                Some(peer) => peer,
+                None => {
+                    return Err(reject_handshake(
+                        &mut writer,
+                        &events,
+                        None,
+                        network,
+                        PeerErrorCode::Unauthenticated,
+                        app_version,
+                        "mesh Hello has an invalid peer id",
+                    )
+                    .await);
+                }
+            };
             if version != MESH_VERSION {
-                return Err(MeshError::Protocol("mesh version mismatch".to_owned()));
+                let detail = format!(
+                    "mesh version mismatch: peer wire version {version}, local wire version {MESH_VERSION}"
+                );
+                return Err(reject_handshake(
+                    &mut writer,
+                    &events,
+                    Some(peer),
+                    network,
+                    PeerErrorCode::VersionMismatch,
+                    app_version,
+                    &detail,
+                )
+                .await);
+            }
+            if min_mesh_version.is_some_and(|minimum| minimum > MESH_VERSION) {
+                let minimum = min_mesh_version.unwrap_or(MESH_VERSION);
+                let detail = format!(
+                    "mesh version mismatch: peer requires wire version {minimum}, local wire version {MESH_VERSION}"
+                );
+                return Err(reject_handshake(
+                    &mut writer,
+                    &events,
+                    Some(peer),
+                    network,
+                    PeerErrorCode::VersionMismatch,
+                    app_version,
+                    &detail,
+                )
+                .await);
             }
             if normalize_network(&network_id) != network {
-                return Err(MeshError::Protocol("mesh network mismatch".to_owned()));
+                let detail = format!(
+                    "mesh network mismatch: peer network {:?}, local network {network:?}",
+                    normalize_network(&network_id)
+                );
+                return Err(reject_handshake(
+                    &mut writer,
+                    &events,
+                    Some(peer),
+                    network,
+                    PeerErrorCode::NetworkMismatch,
+                    app_version,
+                    &detail,
+                )
+                .await);
             }
-            let peer = parse_peer_id(&peer_id)
-                .ok_or_else(|| MeshError::Protocol("bad peer id".to_owned()))?;
             if expected.is_some_and(|expected| expected != peer) {
-                return Err(MeshError::Protocol("peer id does not match pin".to_owned()));
+                return Err(reject_handshake(
+                    &mut writer,
+                    &events,
+                    Some(peer),
+                    network,
+                    PeerErrorCode::Unauthenticated,
+                    app_version,
+                    "mesh peer id does not match the pinned certificate",
+                )
+                .await);
             }
-            (peer, name, udp_port, session_port)
+            (peer, name, udp_port, session_port, app_version)
         }
-        _ => return Err(MeshError::Protocol("expected mesh hello".to_owned())),
+        _ => {
+            return Err(reject_handshake(
+                &mut writer,
+                &events,
+                expected,
+                network,
+                PeerErrorCode::UnknownFrame,
+                None,
+                "expected a mesh Hello as the first frame",
+            )
+            .await);
+        }
     };
     let udp_addr = if udp_port == 0 {
         None
@@ -211,6 +386,7 @@ where
     let (tx, mut rx) = mpsc::channel::<MeshMessage>(256);
     // Control messages must not sit behind a burst of pointer frames.
     let (control_tx, mut control_rx) = mpsc::unbounded_channel::<MeshMessage>();
+    let reject_control = control_tx.clone();
     // Bulk clipboard traffic must not sit in the control queue ahead of
     // keyboard/button events. It gets its own bounded lane below realtime
     // control and pointer frames.
@@ -368,9 +544,29 @@ where
             Ok(message) => message,
             Err(err) => {
                 tracing::warn!(peer = %hex(&peer.0), %err, "mesh message decode failed");
+                reject_after_handshake(
+                    &reject_control,
+                    &events,
+                    peer,
+                    network,
+                    peer_version.clone(),
+                    PeerErrorCode::UnknownFrame,
+                    "mesh session sent an unknown or invalid frame",
+                )
+                .await;
                 break;
             }
         };
+        if let MeshMessage::Reject {
+            code,
+            message: reason,
+            app_version,
+        } = message
+        {
+            tracing::warn!(peer = %hex(&peer.0), %reason, "mesh peer rejected the session");
+            emit_handshake_failure(&events, Some(peer), network, code, app_version).await;
+            break;
+        }
         let _ = events
             .send(MeshEvent::Message {
                 peer,
@@ -461,19 +657,50 @@ async fn dial_peer(
         return;
     };
     let _ = tcp.set_nodelay(true);
-    let Ok(config) =
-        client_config_with_trusted_peer_ids(identity.tls(), fingerprint(&cert), &[target])
-    else {
-        return;
-    };
-    let Ok(tls) =
-        tokio::time::timeout(Duration::from_secs(5), connect(tcp, Arc::new(config))).await
-    else {
-        return;
-    };
-    let Ok(tls) = tls else {
-        return;
-    };
+    let config =
+        match client_config_with_trusted_peer_ids(identity.tls(), fingerprint(&cert), &[target]) {
+            Ok(config) => config,
+            Err(err) => {
+                tracing::warn!(peer = %hex(&target.0), %err, "mesh TLS config failed");
+                emit_handshake_failure(
+                    &events,
+                    Some(target),
+                    &network,
+                    PeerErrorCode::CertificateMismatch,
+                    None,
+                )
+                .await;
+                return;
+            }
+        };
+    let tls =
+        match tokio::time::timeout(Duration::from_secs(5), connect(tcp, Arc::new(config))).await {
+            Ok(Ok(tls)) => tls,
+            Ok(Err(err)) => {
+                tracing::warn!(peer = %hex(&target.0), %err, "mesh TLS handshake failed");
+                emit_handshake_failure(
+                    &events,
+                    Some(target),
+                    &network,
+                    PeerErrorCode::CertificateMismatch,
+                    None,
+                )
+                .await;
+                return;
+            }
+            Err(_) => {
+                tracing::warn!(peer = %hex(&target.0), "mesh TLS handshake timed out");
+                emit_handshake_failure(
+                    &events,
+                    Some(target),
+                    &network,
+                    PeerErrorCode::TlsHandshake,
+                    None,
+                )
+                .await;
+                return;
+            }
+        };
     let peer_cert = client_peer_certificate(&tls);
     let udp_key = client_udp_key(&tls).ok();
     let _ = handle_stream(
@@ -763,23 +990,66 @@ pub async fn start(
                         }
                         (network, pins, known, trusted_peer_ids)
                     };
-                    let Ok(config) = server_config_with_trusted_peer_ids(
+                    let config = match server_config_with_trusted_peer_ids(
                         identity.tls(),
                         &pins,
                         &trusted_peer_ids,
-                    ) else {
-                        return;
+                    ) {
+                        Ok(config) => config,
+                        Err(err) => {
+                            tracing::warn!(%err, "mesh listener TLS config failed");
+                            emit_handshake_failure(
+                                &events,
+                                None,
+                                &network_snapshot,
+                                PeerErrorCode::TlsHandshake,
+                                None,
+                            )
+                            .await;
+                            return;
+                        }
                     };
-                    let Ok(tls) =
-                        tokio::time::timeout(Duration::from_secs(5), accept(tcp, Arc::new(config)))
-                            .await
-                    else {
-                        return;
-                    };
-                    let Ok(tls) = tls else {
-                        return;
+                    let mut tls = match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        accept(tcp, Arc::new(config)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(tls)) => tls,
+                        Ok(Err(err)) => {
+                            tracing::warn!(%err, "mesh listener TLS handshake failed");
+                            emit_handshake_failure(
+                                &events,
+                                None,
+                                &network_snapshot,
+                                PeerErrorCode::TlsHandshake,
+                                None,
+                            )
+                            .await;
+                            return;
+                        }
+                        Err(_) => {
+                            tracing::warn!("mesh listener TLS handshake timed out");
+                            emit_handshake_failure(
+                                &events,
+                                None,
+                                &network_snapshot,
+                                PeerErrorCode::TlsHandshake,
+                                None,
+                            )
+                            .await;
+                            return;
+                        }
                     };
                     let Some(peer_cert) = server_peer_certificate(&tls) else {
+                        emit_handshake_failure(
+                            &events,
+                            None,
+                            &network_snapshot,
+                            PeerErrorCode::Unauthenticated,
+                            None,
+                        )
+                        .await;
                         return;
                     };
                     let expected = if let Some((expected, _name)) =
@@ -789,7 +1059,32 @@ pub async fn start(
                     } else {
                         match verify_self_signed_ed25519_cert(&peer_cert) {
                             Ok((peer_id, _)) if trusted_peer_ids.contains(&peer_id) => peer_id,
-                            _ => return,
+                            Ok((peer_id, _)) => {
+                                let _ = reject_handshake(
+                                    &mut tls,
+                                    &events,
+                                    Some(peer_id),
+                                    &network_snapshot,
+                                    PeerErrorCode::Unauthenticated,
+                                    None,
+                                    "mesh peer certificate is not pinned or trusted",
+                                )
+                                .await;
+                                return;
+                            }
+                            Err(_) => {
+                                let _ = reject_handshake(
+                                    &mut tls,
+                                    &events,
+                                    None,
+                                    &network_snapshot,
+                                    PeerErrorCode::Unauthenticated,
+                                    None,
+                                    "mesh peer certificate is not a valid Limina identity",
+                                )
+                                .await;
+                                return;
+                            }
                         }
                     };
                     let udp_key = server_udp_key(&tls).ok();
@@ -1245,6 +1540,8 @@ mod session_tests {
             network_id: "new".to_owned(),
             udp_port: 0,
             session_port: 0,
+            app_version: None,
+            min_mesh_version: None,
         };
         write
             .write_all(
@@ -1254,19 +1551,38 @@ mod session_tests {
             .expect("write hello");
         write.flush().await.expect("flush hello");
 
-        match tokio::time::timeout(Duration::from_millis(500), read_line(&mut reader)).await {
-            Ok(Ok(None)) | Ok(Err(_)) => {}
-            Ok(Ok(Some(line))) => {
-                panic!("server accepted switched-network handshake: {line}")
+        let rejection = tokio::time::timeout(Duration::from_secs(2), read_line(&mut reader))
+            .await
+            .expect("server rejection timeout")
+            .expect("server rejection read")
+            .expect("server rejection line");
+        assert!(matches!(
+            serde_json::from_str::<MeshMessage>(rejection.trim()).expect("rejection json"),
+            MeshMessage::Reject {
+                code: PeerErrorCode::NetworkMismatch,
+                ..
             }
-            Err(_) => panic!("server kept switched-network session open"),
-        }
+        ));
+        let mut reported = false;
         while let Ok(event) = events_rx.try_recv() {
             assert!(
                 !matches!(event, MeshEvent::Connected { .. }),
                 "switched-network peer must not connect: {event:?}"
             );
+            if matches!(
+                event,
+                MeshEvent::HandshakeFailed {
+                    error: LastPeerError {
+                        code: PeerErrorCode::NetworkMismatch,
+                        ..
+                    },
+                    ..
+                }
+            ) {
+                reported = true;
+            }
         }
+        assert!(reported, "network mismatch must be reported to the node");
     }
 
     async fn next_connected(
@@ -1383,6 +1699,503 @@ mod session_tests {
         assert_eq!(addr_seen, remote_addr);
     }
 
+    async fn tls_rejection(
+        listen: std::net::SocketAddr,
+        client_identity: &Identity,
+        server_certificate: &[u8],
+        frame: &str,
+    ) -> MeshMessage {
+        let tcp = TcpStream::connect(listen).await.expect("tcp connect");
+        let config = client_config(client_identity.tls(), fingerprint(server_certificate))
+            .expect("client config");
+        let tls = tokio::time::timeout(Duration::from_secs(2), connect(tcp, Arc::new(config)))
+            .await
+            .expect("tls handshake timeout")
+            .expect("tls handshake");
+        let (read, mut write) = tokio::io::split(tls);
+        let mut reader = BufReader::new(read);
+        let hello = tokio::time::timeout(Duration::from_secs(2), read_line(&mut reader))
+            .await
+            .expect("server hello timeout")
+            .expect("server hello read")
+            .expect("server hello line");
+        assert!(matches!(
+            serde_json::from_str::<MeshMessage>(hello.trim()).expect("server hello"),
+            MeshMessage::Hello { .. }
+        ));
+        write
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .expect("write frame");
+        write.flush().await.expect("flush frame");
+        let rejection = tokio::time::timeout(Duration::from_secs(2), read_line(&mut reader))
+            .await
+            .expect("rejection timeout")
+            .expect("rejection read")
+            .expect("rejection line");
+        serde_json::from_str(rejection.trim()).expect("rejection json")
+    }
+
+    async fn next_handshake_failure(
+        events: &mut mpsc::Receiver<MeshEvent>,
+        code: PeerErrorCode,
+    ) -> LastPeerError {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Some(MeshEvent::HandshakeFailed { error, .. }) if error.code == code => {
+                        return error;
+                    }
+                    Some(_) => {}
+                    None => panic!("mesh event channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("handshake failure event timeout")
+    }
+
+    #[tokio::test]
+    async fn handshake_rejections_report_codes_and_versions() {
+        let local_dir = tempfile::tempdir().expect("local tempdir");
+        let remote_dir = tempfile::tempdir().expect("remote tempdir");
+        let local_identity =
+            Arc::new(Identity::load_or_create(local_dir.path()).expect("local identity"));
+        let remote_identity = Identity::load_or_create(remote_dir.path()).expect("remote identity");
+        let remote_peer = remote_identity.peer_id();
+        let listen = free_loopback_addr();
+        let store = Arc::new(Mutex::new(
+            PeerStore::load(local_dir.path().join("peers.toml")).expect("peer store"),
+        ));
+        store
+            .lock()
+            .expect("peer store")
+            .upsert(
+                PeerRecord::new_with_cert(
+                    remote_peer,
+                    "remote",
+                    None,
+                    Some(remote_identity.tls().cert_der().to_vec()),
+                )
+                .expect("peer record")
+                .with_network("net")
+                .expect("peer network"),
+            )
+            .expect("store peer");
+        let (events_tx, mut events_rx) = mpsc::channel(32);
+        let _handle = start(
+            local_identity.clone(),
+            "local".to_owned(),
+            "net".to_owned(),
+            store,
+            listen,
+            0,
+            None,
+            events_tx,
+        )
+        .await
+        .expect("mesh start");
+
+        let hello = |version: u16, app_version: &str, network: &str| MeshMessage::Hello {
+            version,
+            peer_id: hex(&remote_peer.0),
+            name: "remote".to_owned(),
+            network_id: network.to_owned(),
+            udp_port: 0,
+            session_port: 0,
+            app_version: Some(app_version.to_owned()),
+            min_mesh_version: Some(MESH_VERSION),
+        };
+
+        for (version, app_version) in [(MESH_VERSION + 1, "0.5.0"), (MESH_VERSION - 1, "0.3.79")] {
+            let frame =
+                serde_json::to_string(&hello(version, app_version, "net")).expect("hello json");
+            let rejection = tls_rejection(
+                listen,
+                &remote_identity,
+                local_identity.tls().cert_der(),
+                &frame,
+            )
+            .await;
+            assert!(matches!(
+                rejection,
+                MeshMessage::Reject {
+                    code: PeerErrorCode::VersionMismatch,
+                    ..
+                }
+            ));
+            let error =
+                next_handshake_failure(&mut events_rx, PeerErrorCode::VersionMismatch).await;
+            assert_eq!(error.peer_id.as_deref(), Some(hex(&remote_peer.0).as_str()));
+            assert_eq!(error.peer_version.as_deref(), Some(app_version));
+            assert_eq!(error.local_version, crate::APP_VERSION);
+        }
+
+        let frame =
+            serde_json::to_string(&hello(MESH_VERSION, "0.4.0", "other")).expect("hello json");
+        let rejection = tls_rejection(
+            listen,
+            &remote_identity,
+            local_identity.tls().cert_der(),
+            &frame,
+        )
+        .await;
+        assert!(matches!(
+            rejection,
+            MeshMessage::Reject {
+                code: PeerErrorCode::NetworkMismatch,
+                ..
+            }
+        ));
+        let error = next_handshake_failure(&mut events_rx, PeerErrorCode::NetworkMismatch).await;
+        assert_eq!(error.peer_version.as_deref(), Some("0.4.0"));
+
+        let rejection = tls_rejection(
+            listen,
+            &remote_identity,
+            local_identity.tls().cert_der(),
+            r#"{"cmd":"future_unknown_frame"}"#,
+        )
+        .await;
+        assert!(matches!(
+            rejection,
+            MeshMessage::Reject {
+                code: PeerErrorCode::UnknownFrame,
+                ..
+            }
+        ));
+        let error = next_handshake_failure(&mut events_rx, PeerErrorCode::UnknownFrame).await;
+        assert!(error.peer_version.is_none());
+    }
+
+    #[tokio::test]
+    async fn unknown_frame_after_handshake_is_rejected() {
+        let local_dir = tempfile::tempdir().expect("local tempdir");
+        let remote_dir = tempfile::tempdir().expect("remote tempdir");
+        let local_identity =
+            Arc::new(Identity::load_or_create(local_dir.path()).expect("local identity"));
+        let remote_identity = Identity::load_or_create(remote_dir.path()).expect("remote identity");
+        let remote_peer = remote_identity.peer_id();
+        let listen = free_loopback_addr();
+        let store = Arc::new(Mutex::new(
+            PeerStore::load(local_dir.path().join("peers.toml")).expect("peer store"),
+        ));
+        store
+            .lock()
+            .expect("peer store")
+            .upsert(
+                PeerRecord::new_with_cert(
+                    remote_peer,
+                    "remote",
+                    None,
+                    Some(remote_identity.tls().cert_der().to_vec()),
+                )
+                .expect("peer record")
+                .with_network("net")
+                .expect("peer network"),
+            )
+            .expect("store peer");
+        let (events_tx, mut events_rx) = mpsc::channel(16);
+        let _handle = start(
+            local_identity.clone(),
+            "local".to_owned(),
+            "net".to_owned(),
+            store,
+            listen,
+            0,
+            None,
+            events_tx,
+        )
+        .await
+        .expect("mesh start");
+
+        let tcp = TcpStream::connect(listen).await.expect("tcp connect");
+        let config = client_config(
+            remote_identity.tls(),
+            fingerprint(local_identity.tls().cert_der()),
+        )
+        .expect("client config");
+        let tls = tokio::time::timeout(Duration::from_secs(2), connect(tcp, Arc::new(config)))
+            .await
+            .expect("tls timeout")
+            .expect("tls handshake");
+        let (read, mut write) = tokio::io::split(tls);
+        let mut reader = BufReader::new(read);
+        let _ = tokio::time::timeout(Duration::from_secs(2), read_line(&mut reader))
+            .await
+            .expect("server hello timeout")
+            .expect("server hello read")
+            .expect("server hello line");
+        let hello = serde_json::to_string(&MeshMessage::Hello {
+            version: MESH_VERSION,
+            peer_id: hex(&remote_peer.0),
+            name: "remote".to_owned(),
+            network_id: "net".to_owned(),
+            udp_port: 0,
+            session_port: 0,
+            app_version: Some("0.4.0".to_owned()),
+            min_mesh_version: Some(MESH_VERSION),
+        })
+        .expect("hello json");
+        write
+            .write_all(format!("{hello}\n").as_bytes())
+            .await
+            .expect("write hello");
+        write.flush().await.expect("flush hello");
+        write
+            .write_all(b"{\"cmd\":\"future_unknown_frame\"}\n")
+            .await
+            .expect("write unknown frame");
+        write.flush().await.expect("flush unknown frame");
+
+        let rejection = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let line = read_line(&mut reader)
+                    .await
+                    .expect("rejection read")
+                    .expect("rejection line");
+                let message: MeshMessage =
+                    serde_json::from_str(line.trim()).expect("rejection json");
+                if matches!(message, MeshMessage::Reject { .. }) {
+                    break message;
+                }
+            }
+        })
+        .await
+        .expect("rejection timeout");
+        assert!(matches!(
+            rejection,
+            MeshMessage::Reject {
+                code: PeerErrorCode::UnknownFrame,
+                ..
+            }
+        ));
+        let error = next_handshake_failure(&mut events_rx, PeerErrorCode::UnknownFrame).await;
+        assert_eq!(error.peer_version.as_deref(), Some("0.4.0"));
+    }
+
+    #[tokio::test]
+    async fn pinned_certificate_mismatch_is_reported() {
+        let local_dir = tempfile::tempdir().expect("local tempdir");
+        let remote_dir = tempfile::tempdir().expect("remote tempdir");
+        let wrong_dir = tempfile::tempdir().expect("wrong tempdir");
+        let server_dir = tempfile::tempdir().expect("server tempdir");
+        let local_identity =
+            Arc::new(Identity::load_or_create(local_dir.path()).expect("local identity"));
+        let remote_identity = Identity::load_or_create(remote_dir.path()).expect("remote identity");
+        let wrong_identity = Identity::load_or_create(wrong_dir.path()).expect("wrong identity");
+        let server_identity = Identity::load_or_create(server_dir.path()).expect("server identity");
+        let local_peer = local_identity.peer_id();
+        let remote_peer = remote_identity.peer_id();
+        let remote_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("remote listener");
+        let remote_addr = remote_listener.local_addr().expect("remote address");
+        let store = Arc::new(Mutex::new(
+            PeerStore::load(local_dir.path().join("peers.toml")).expect("peer store"),
+        ));
+        store
+            .lock()
+            .expect("peer store")
+            .upsert(
+                PeerRecord::new_with_cert(
+                    remote_peer,
+                    "remote",
+                    None,
+                    Some(wrong_identity.tls().cert_der().to_vec()),
+                )
+                .expect("peer record")
+                .with_address(remote_addr.to_string())
+                .expect("peer address")
+                .with_network("net")
+                .expect("peer network"),
+            )
+            .expect("store peer");
+
+        let server_config = server_config_with_trusted_peer_ids(
+            server_identity.tls(),
+            &[fingerprint(local_identity.tls().cert_der())],
+            &[local_peer],
+        )
+        .expect("server config");
+        let server = tokio::spawn(async move {
+            let (tcp, _) = remote_listener.accept().await.expect("remote accept");
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), accept(tcp, Arc::new(server_config)))
+                    .await;
+        });
+
+        let listen = free_loopback_addr();
+        let (events_tx, mut events_rx) = mpsc::channel(16);
+        let _handle = start(
+            local_identity,
+            "local".to_owned(),
+            "net".to_owned(),
+            store,
+            listen,
+            0,
+            None,
+            events_tx,
+        )
+        .await
+        .expect("mesh start");
+        let error =
+            next_handshake_failure(&mut events_rx, PeerErrorCode::CertificateMismatch).await;
+        assert_eq!(error.peer_id.as_deref(), Some(hex(&remote_peer.0).as_str()));
+        assert!(error.peer_version.is_none());
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    }
+
+    #[tokio::test]
+    async fn unpinned_inbound_certificate_is_reported() {
+        let local_dir = tempfile::tempdir().expect("local tempdir");
+        let client_dir = tempfile::tempdir().expect("client tempdir");
+        let local_identity =
+            Arc::new(Identity::load_or_create(local_dir.path()).expect("local identity"));
+        let client_identity = Identity::load_or_create(client_dir.path()).expect("client identity");
+        let listen = free_loopback_addr();
+        let store = Arc::new(Mutex::new(
+            PeerStore::load(local_dir.path().join("peers.toml")).expect("peer store"),
+        ));
+        let (events_tx, mut events_rx) = mpsc::channel(16);
+        let _handle = start(
+            local_identity.clone(),
+            "local".to_owned(),
+            "net".to_owned(),
+            store,
+            listen,
+            0,
+            None,
+            events_tx,
+        )
+        .await
+        .expect("mesh start");
+
+        let tcp = TcpStream::connect(listen).await.expect("tcp connect");
+        let config = client_config(
+            client_identity.tls(),
+            fingerprint(local_identity.tls().cert_der()),
+        )
+        .expect("client config");
+        let _ = tokio::time::timeout(Duration::from_secs(2), connect(tcp, Arc::new(config)))
+            .await
+            .expect("tls handshake timeout");
+        let error = next_handshake_failure(&mut events_rx, PeerErrorCode::TlsHandshake).await;
+        assert!(error.peer_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn wrong_network_is_reported_by_both_sides() {
+        let local_dir = tempfile::tempdir().expect("local tempdir");
+        let remote_dir = tempfile::tempdir().expect("remote tempdir");
+        let local_identity =
+            Arc::new(Identity::load_or_create(local_dir.path()).expect("local identity"));
+        let remote_identity =
+            Arc::new(Identity::load_or_create(remote_dir.path()).expect("remote identity"));
+        let local_peer = local_identity.peer_id();
+        let remote_peer = remote_identity.peer_id();
+        let local_listen = free_loopback_addr();
+        let remote_listen = free_loopback_addr();
+        let local_store = Arc::new(Mutex::new(
+            PeerStore::load(local_dir.path().join("peers.toml")).expect("local store"),
+        ));
+        local_store
+            .lock()
+            .expect("local store")
+            .upsert(
+                PeerRecord::new_with_cert(
+                    remote_peer,
+                    "remote",
+                    None,
+                    Some(remote_identity.tls().cert_der().to_vec()),
+                )
+                .expect("remote record")
+                .with_address(remote_listen.to_string())
+                .expect("remote address")
+                .with_network("net-a")
+                .expect("remote network"),
+            )
+            .expect("store remote");
+        let remote_store = Arc::new(Mutex::new(
+            PeerStore::load(remote_dir.path().join("peers.toml")).expect("remote store"),
+        ));
+        remote_store
+            .lock()
+            .expect("remote store")
+            .upsert(
+                PeerRecord::new_with_cert(
+                    local_peer,
+                    "local",
+                    None,
+                    Some(local_identity.tls().cert_der().to_vec()),
+                )
+                .expect("local record")
+                .with_address(local_listen.to_string())
+                .expect("local address")
+                .with_network("net-b")
+                .expect("local network"),
+            )
+            .expect("store local");
+
+        let (local_tx, mut local_rx) = mpsc::channel(32);
+        let (remote_tx, mut remote_rx) = mpsc::channel(32);
+        let _local = start(
+            local_identity,
+            "local".to_owned(),
+            "net-a".to_owned(),
+            local_store,
+            local_listen,
+            0,
+            None,
+            local_tx,
+        )
+        .await
+        .expect("local mesh start");
+        let _remote = start(
+            remote_identity,
+            "remote".to_owned(),
+            "net-b".to_owned(),
+            remote_store,
+            remote_listen,
+            0,
+            None,
+            remote_tx,
+        )
+        .await
+        .expect("remote mesh start");
+
+        let local_error = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(MeshEvent::HandshakeFailed { error, .. }) = local_rx.recv().await {
+                    if error.code == PeerErrorCode::NetworkMismatch {
+                        break error;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("local network mismatch event");
+        let remote_error = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(MeshEvent::HandshakeFailed { error, .. }) = remote_rx.recv().await {
+                    if error.code == PeerErrorCode::NetworkMismatch {
+                        break error;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("remote network mismatch event");
+        assert_eq!(
+            local_error.peer_id.as_deref(),
+            Some(hex(&remote_peer.0).as_str())
+        );
+        assert_eq!(
+            remote_error.peer_id.as_deref(),
+            Some(hex(&local_peer.0).as_str())
+        );
+    }
+
     #[tokio::test]
     async fn stop_drains_queued_control_messages_before_aborting_the_writer() {
         let local = PeerId([0x11; 16]);
@@ -1432,6 +2245,8 @@ mod session_tests {
             network_id: "net".to_owned(),
             udp_port: 0,
             session_port: 0,
+            app_version: None,
+            min_mesh_version: None,
         };
         client_write
             .write_all(

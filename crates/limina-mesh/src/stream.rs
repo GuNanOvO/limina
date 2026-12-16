@@ -93,6 +93,8 @@ pub(crate) fn hello(
         network_id: network.to_owned(),
         udp_port,
         session_port,
+        app_version: Some(crate::APP_VERSION.to_owned()),
+        min_mesh_version: Some(MESH_VERSION),
     }
 }
 

@@ -1630,6 +1630,7 @@ mod runtime_event_tests {
     use std::time::Duration;
 
     use super::*;
+    use limina_proto::{LastPeerError, PeerErrorCode};
     struct FakeHelper {
         handle: HelperHandle,
         apply: mpsc::Receiver<HelperCommand>,
@@ -8523,6 +8524,35 @@ mod runtime_event_tests {
             .on_local(ClipboardMessage::Complete { transfer_id: id })
             .await;
         assert!(!runtime.clipboard.active.contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn runtime_status_projects_handshake_failure_details() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let peer = PeerId([0xa7; 16]);
+        let error = LastPeerError {
+            code: PeerErrorCode::VersionMismatch,
+            peer_id: Some(hex(&peer.0)),
+            peer_version: Some("0.5.0".to_owned()),
+            local_version: limina_mesh::APP_VERSION.to_owned(),
+            timestamp_ms: 1,
+        };
+        runtime
+            .on_mesh_event(MeshEvent::HandshakeFailed {
+                peer: Some(peer),
+                network: "net".to_owned(),
+                error: error.clone(),
+            })
+            .await;
+        assert_eq!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status mutex")
+                .last_peer_error,
+            Some(error)
+        );
     }
 
     #[tokio::test]

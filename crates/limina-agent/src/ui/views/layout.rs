@@ -15,7 +15,7 @@ use super::super::canvas::{
 };
 use super::super::modals::danger_button;
 use super::super::theme::*;
-use super::status::{device_name_control, pending_indicator};
+use super::status::{device_name_control, peer_error_label, pending_indicator};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayoutErrorCode {
@@ -628,6 +628,18 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                         };
                         ui.label(secondary(status));
                     });
+                    if !is_local {
+                        if let Some(error) = model
+                            .server
+                            .status
+                            .last_peer_error
+                            .as_ref()
+                            .filter(|error| error.peer_id.as_deref() == Some(full_id.as_str()))
+                        {
+                            ui.add_space(4.0);
+                            ui.label(secondary(peer_error_label(error)).color(error_tone()));
+                        }
+                    }
                     ui.add_space(6.0);
                     let available = ui.available_width();
                     let compact = available < 560.0;

@@ -1050,6 +1050,24 @@ impl Runtime {
                 network,
                 message,
             } => self.on_mesh_message(peer, network, message).await,
+            MeshEvent::HandshakeFailed {
+                peer,
+                network,
+                error,
+            } => {
+                tracing::warn!(
+                    ?peer,
+                    %network,
+                    code = ?error.code,
+                    peer_version = ?error.peer_version,
+                    local_version = %error.local_version,
+                    "mesh handshake failed"
+                );
+                if let Ok(mut status) = self.shared_status.lock() {
+                    status.last_peer_error = Some(error);
+                }
+                self.shared_status.mark_dirty();
+            }
         }
     }
 
@@ -2308,7 +2326,7 @@ impl Runtime {
                 self.on_topology_message(peer, network, topology).await
             }
             MeshMessage::Clipboard { message } => self.clipboard.on_remote(peer, message).await,
-            MeshMessage::Ping | MeshMessage::Hello { .. } => {}
+            MeshMessage::Ping | MeshMessage::Hello { .. } | MeshMessage::Reject { .. } => {}
         }
     }
 

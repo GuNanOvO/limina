@@ -3,7 +3,10 @@
 use std::fmt;
 use std::io;
 
-use limina_proto::{ClipboardMessage, InputEvent, OutputAnnounce, PeerId, TopologyAnnounce};
+use limina_proto::{
+    ClipboardMessage, InputEvent, LastPeerError, OutputAnnounce, PeerErrorCode, PeerId,
+    TopologyAnnounce,
+};
 use serde::{Deserialize, Serialize};
 
 fn u16_is_zero(value: &u16) -> bool {
@@ -38,6 +41,12 @@ pub enum MeshMessage {
         /// the TLS certificate fingerprint remains the authentication anchor.
         #[serde(default)]
         session_port: u16,
+        /// Human-readable application version. Optional for older peers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_version: Option<String>,
+        /// Oldest mesh wire version the peer is willing to speak.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_mesh_version: Option<u16>,
     },
     Input {
         source: String,
@@ -199,6 +208,14 @@ pub enum MeshMessage {
         message: ClipboardMessage,
     },
     Ping,
+    /// Best-effort handshake refusal. Written before the peer closes so both
+    /// sides can report why a session was refused.
+    Reject {
+        code: PeerErrorCode,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_version: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +250,13 @@ pub enum MeshEvent {
         epoch: u32,
         seq: u64,
         events: Vec<InputEvent>,
+    },
+    /// A version, identity, network, TLS, or fatal framing check failed.
+    /// `peer` is absent when TLS failed before the peer authenticated.
+    HandshakeFailed {
+        peer: Option<PeerId>,
+        network: String,
+        error: LastPeerError,
     },
 }
 
@@ -330,6 +354,8 @@ mod wire_golden_tests {
                 network_id: "home".to_owned(),
                 udp_port: 7381,
                 session_port: 7381,
+                app_version: None,
+                min_mesh_version: None,
             },
             concat!(
                 r#"{"cmd":"hello","version":8,"peer_id":"01010101010101010101010101010101","#,
@@ -636,6 +662,8 @@ mod wire_golden_tests {
                 network_id: String::new(),
                 udp_port: 0,
                 session_port: 0,
+                app_version: None,
+                min_mesh_version: None,
             }
         );
     }

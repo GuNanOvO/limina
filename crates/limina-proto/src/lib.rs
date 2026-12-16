@@ -21,6 +21,36 @@ pub const NEW_NETWORK_NAME: &str = "New network";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PeerId(pub [u8; 16]);
 
+/// Why a mesh peer was rejected before or during the session handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerErrorCode {
+    VersionMismatch,
+    NetworkMismatch,
+    CertificateMismatch,
+    Unauthenticated,
+    UnknownFrame,
+    TlsHandshake,
+    Protocol,
+}
+
+/// Structured diagnostics for the most recent failed peer session.
+///
+/// This is deliberately small: the peer version is whatever the peer put in
+/// `Hello`, the local version is this build's package version, and the code is
+/// stable for UI localisation. `peer_id` is absent when TLS failed before the
+/// peer could authenticate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastPeerError {
+    pub code: PeerErrorCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_version: Option<String>,
+    pub local_version: String,
+    pub timestamp_ms: u64,
+}
+
 const PEER_ID_DOMAIN: &[u8] = b"limina-peer-id-v1";
 
 /// Derive the stable peer id from an Ed25519 public key.
@@ -364,6 +394,30 @@ pub fn clipboard_offer_is_sensitive(mimes: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_error_codes_and_optional_versions_round_trip() {
+        let error = LastPeerError {
+            code: PeerErrorCode::VersionMismatch,
+            peer_id: Some("01010101010101010101010101010101".to_owned()),
+            peer_version: Some("0.5.0".to_owned()),
+            local_version: "0.4.0".to_owned(),
+            timestamp_ms: 7,
+        };
+        let value = serde_json::to_value(&error).expect("encode peer error");
+        assert_eq!(value["code"], "version_mismatch");
+        assert_eq!(
+            serde_json::from_value::<LastPeerError>(value).expect("decode peer error"),
+            error
+        );
+        let legacy: LastPeerError = serde_json::from_str(
+            r#"{"code":"tls_handshake","local_version":"0.4.0","timestamp_ms":8}"#,
+        )
+        .expect("legacy peer error");
+        assert_eq!(legacy.code, PeerErrorCode::TlsHandshake);
+        assert!(legacy.peer_id.is_none());
+        assert!(legacy.peer_version.is_none());
+    }
 
     #[test]
     fn clipboard_limits_and_sensitive_mime_are_enforced() {

@@ -3,7 +3,7 @@
 #![deny(unsafe_code)]
 
 use limina_proto::{
-    ClipboardMessage, LayoutAnnounce, OutputAnnounce, PeerId, Side, TopologyAnnounce,
+    ClipboardMessage, LastPeerError, LayoutAnnounce, OutputAnnounce, PeerId, Side, TopologyAnnounce,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -582,6 +582,9 @@ pub struct Status {
     /// Paired peers known to the daemon, with live connection state when available.
     #[serde(default)]
     pub peers: Vec<PeerView>,
+    /// Most recent version, identity, network, or TLS handshake failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_peer_error: Option<LastPeerError>,
     /// Current local edge graph, when one has been loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<LayoutAnnounce>,
@@ -1022,6 +1025,7 @@ mod tests {
                     address: Some("192.0.2.20:7381".to_owned()),
                     connected: true,
                 }],
+                last_peer_error: None,
                 layout: None,
                 active_network: Some("01010101010101010101010101010101".to_owned()),
                 networks: Vec::new(),

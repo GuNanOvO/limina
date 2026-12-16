@@ -363,6 +363,50 @@ pub(crate) fn device_name_control(
     }
 }
 
+pub(crate) fn peer_error_label(error: &limina_proto::LastPeerError) -> String {
+    let reason = match error.code {
+        limina_proto::PeerErrorCode::VersionMismatch => t(Key::DiagnosticsPeerErrorVersionMismatch),
+        limina_proto::PeerErrorCode::NetworkMismatch => t(Key::DiagnosticsPeerErrorNetworkMismatch),
+        limina_proto::PeerErrorCode::CertificateMismatch => {
+            t(Key::DiagnosticsPeerErrorCertificateMismatch)
+        }
+        limina_proto::PeerErrorCode::Unauthenticated => t(Key::DiagnosticsPeerErrorUnauthenticated),
+        limina_proto::PeerErrorCode::UnknownFrame => t(Key::DiagnosticsPeerErrorUnknownFrame),
+        limina_proto::PeerErrorCode::TlsHandshake => t(Key::DiagnosticsPeerErrorTlsHandshake),
+        limina_proto::PeerErrorCode::Protocol => t(Key::DiagnosticsPeerErrorProtocol),
+    };
+    let age = peer_error_age(error.timestamp_ms);
+    i18n::format(
+        Key::DiagnosticsPeerErrorSummary,
+        &[
+            ("reason", reason),
+            ("peer", error.peer_version.as_deref().unwrap_or("?")),
+            ("local", &error.local_version),
+            ("age", &age),
+        ],
+    )
+}
+
+fn peer_error_age(timestamp_ms: u64) -> String {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    let seconds = now_ms.saturating_sub(timestamp_ms) / 1000;
+    if seconds < 5 {
+        return t(Key::DiagnosticsPeerErrorJustNow).to_owned();
+    }
+    let (value, key) = if seconds < 60 {
+        (seconds, Key::DiagnosticsPeerErrorSecondsAgo)
+    } else if seconds < 3600 {
+        (seconds / 60, Key::DiagnosticsPeerErrorMinutesAgo)
+    } else if seconds < 86_400 {
+        (seconds / 3600, Key::DiagnosticsPeerErrorHoursAgo)
+    } else {
+        (seconds / 86_400, Key::DiagnosticsPeerErrorDaysAgo)
+    };
+    i18n::format(key, &[("value", &value.to_string())])
+}
+
 pub(crate) fn lock_access_label(status: &limina_ipc::Status) -> &'static str {
     if status.remote_lock_allowed {
         t(Key::StatusGrantAllowed)
