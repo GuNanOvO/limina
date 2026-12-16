@@ -817,16 +817,16 @@ pub(super) async fn update_settings(
 /// Wake the window. `activate` is true only for an explicit reveal (tray
 /// click, second launch, navigation); background refreshes merely repaint so
 /// they never steal the user's focus.
-pub(super) fn wake(repaint: &Arc<Mutex<Option<eframe::egui::Context>>>, activate: bool) {
+pub(super) fn wake(repaint: &Arc<Mutex<Option<egui::Context>>>, activate: bool) {
     if let Ok(ctx) = repaint.lock() {
         if let Some(ctx) = ctx.as_ref() {
             if activate {
                 // A Windows window minimized with the title-bar button keeps
                 // `model.visible == true`, so this is the only unminimize.
                 #[cfg(windows)]
-                ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Focus);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             ctx.request_repaint();
         }
@@ -836,10 +836,10 @@ pub(super) fn wake(repaint: &Arc<Mutex<Option<eframe::egui::Context>>>, activate
 /// Unmap the toplevel for a tray hide. Linux previously relied on `wake`
 /// sending `Visible(false)`; that path is now explicit so a Hide does not
 /// degrade to a taskbar minimize with an unpainted restored window.
-pub(super) fn hide(repaint: &Arc<Mutex<Option<eframe::egui::Context>>>) {
+pub(super) fn hide(repaint: &Arc<Mutex<Option<egui::Context>>>) {
     if let Ok(ctx) = repaint.lock() {
         if let Some(ctx) = ctx.as_ref() {
-            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             ctx.request_repaint();
         }
     }
@@ -847,10 +847,10 @@ pub(super) fn hide(repaint: &Arc<Mutex<Option<eframe::egui::Context>>>) {
 
 /// Real minimize on Windows; hiding to the tray stays with `Action::Hide`.
 #[cfg(windows)]
-pub(super) fn minimize(repaint: &Arc<Mutex<Option<eframe::egui::Context>>>) {
+pub(super) fn minimize(repaint: &Arc<Mutex<Option<egui::Context>>>) {
     if let Ok(ctx) = repaint.lock() {
         if let Some(ctx) = ctx.as_ref() {
-            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Minimized(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             ctx.request_repaint();
         }
     }

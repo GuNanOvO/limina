@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::model::{Action, topology_edit_action};

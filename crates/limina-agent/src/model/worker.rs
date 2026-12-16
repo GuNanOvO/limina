@@ -66,7 +66,7 @@ async fn run_pending_control(
     model: &Arc<Mutex<Model>>,
     actions: &mut UnboundedReceiver<Action>,
     queued: &mut VecDeque<Action>,
-    repaint: &Arc<Mutex<Option<eframe::egui::Context>>>,
+    repaint: &Arc<Mutex<Option<egui::Context>>>,
     pending: PendingAction,
     command: Command,
 ) -> bool {
@@ -128,7 +128,7 @@ pub async fn worker(
     model: Arc<Mutex<Model>>,
     actions_tx: tokio::sync::mpsc::UnboundedSender<Action>,
     mut actions: UnboundedReceiver<Action>,
-    repaint: Arc<Mutex<Option<eframe::egui::Context>>>,
+    repaint: Arc<Mutex<Option<egui::Context>>>,
     mut tray: Option<crate::tray::TrayHandle>,
 ) {
     let mut pairing_token = 0u64;

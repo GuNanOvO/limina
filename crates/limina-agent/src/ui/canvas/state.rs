@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use eframe::egui;
-
 use super::geometry::CanvasViewport;
 
 #[derive(Clone, Debug)]

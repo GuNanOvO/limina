@@ -1,5 +1,3 @@
-use eframe::egui;
-
 use crate::i18n::{Key, t};
 use crate::model::{Model, ShortcutCapture, pretty_key};
 use crate::ui::AgentApp;
@@ -376,7 +374,7 @@ fn capture_widget(
             let window_focused = ui
                 .ctx()
                 .input(|input| input.viewport().focused != Some(false));
-            let raw_side_mask = crate::platform::shortcut_modifier_mask();
+            let raw_side_mask = crate::platform::shortcut_modifier_mask(ui.ctx());
             let previous_side_mask = ui.ctx().data_mut(|data| {
                 let previous = data
                     .get_temp::<u8>(side_modifiers_id)
@@ -693,6 +691,74 @@ mod tests {
             modifier_transitions(egui::Modifiers::NONE, super_key),
             vec!["leftsuper"]
         );
+    }
+
+    #[test]
+    fn winit_side_modifier_events_are_recorded_as_precise_modifiers() {
+        use winit::event::ElementState;
+        use winit::keyboard::{KeyCode, PhysicalKey};
+
+        let cases = [
+            (KeyCode::ShiftRight, "rshift"),
+            (KeyCode::ControlLeft, "leftctrl"),
+            (KeyCode::AltRight, "ralt"),
+            (KeyCode::SuperLeft, "leftsuper"),
+            (KeyCode::SuperRight, "rsuper"),
+        ];
+        for (key, expected) in cases {
+            let ctx = egui::Context::default();
+            AgentApp::install_style(&ctx);
+            let mut model = Model::default();
+            model.draft.receiver.blocked_shortcuts = vec![crate::model::ShortcutRow::default()];
+            model.shortcut_capture = Some(ShortcutCapture {
+                row: 0,
+                slot: 0,
+                filter: String::new(),
+                captured: Vec::new(),
+            });
+            crate::platform::store_shortcut_modifier_mask(&ctx, 0);
+            let render = |ctx: &egui::Context, model: &mut Model| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(540.0, 560.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        capture_panel(ui, model);
+                    });
+                });
+            };
+            render(&ctx, &mut model);
+            let pressed = crate::platform::update_shortcut_modifier_mask(
+                0,
+                PhysicalKey::Code(key),
+                ElementState::Pressed,
+            );
+            crate::platform::store_shortcut_modifier_mask(&ctx, pressed);
+            render(&ctx, &mut model);
+            assert!(
+                model.shortcut_capture.is_some(),
+                "{expected} must stay active while held"
+            );
+            let released = crate::platform::update_shortcut_modifier_mask(
+                pressed,
+                PhysicalKey::Code(key),
+                ElementState::Released,
+            );
+            crate::platform::store_shortcut_modifier_mask(&ctx, released);
+            render(&ctx, &mut model);
+            assert!(
+                model.shortcut_capture.is_none(),
+                "{expected} should finish on release"
+            );
+            assert_eq!(
+                model.draft.receiver.blocked_shortcuts[0].slots[0], expected,
+                "{key:?} must record its exact side"
+            );
+        }
     }
 
     #[test]

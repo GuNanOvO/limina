@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use eframe::egui;
-
 use super::AgentApp;
 
 pub(crate) const CANVAS: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);

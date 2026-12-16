@@ -7,7 +7,6 @@ mod widgets;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};
@@ -21,9 +20,7 @@ use theme::{BODY_SIZE, CANVAS, ERROR, INK, semibold};
 pub struct AgentApp {
     model: Arc<Mutex<Model>>,
     actions: UnboundedSender<Action>,
-    repaint: Arc<Mutex<Option<egui::Context>>>,
     log_path: std::path::PathBuf,
-    settings: Settings,
     close_prompt: bool,
     diagnostics_error: Option<String>,
     quitting: bool,
@@ -35,18 +32,14 @@ impl AgentApp {
     pub fn new(
         model: Arc<Mutex<Model>>,
         actions: UnboundedSender<Action>,
-        repaint: Arc<Mutex<Option<egui::Context>>>,
         log_path: std::path::PathBuf,
-        settings: Settings,
         initially_visible: bool,
         native_wayland: bool,
     ) -> Self {
         Self {
             model,
             actions,
-            repaint,
             log_path,
-            settings,
             close_prompt: false,
             diagnostics_error: None,
             quitting: false,
@@ -79,11 +72,9 @@ impl AgentApp {
     }
 }
 
-impl eframe::App for AgentApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Ok(mut slot) = self.repaint.lock() {
-            *slot = Some(ctx.clone());
-        }
+impl AgentApp {
+    pub fn update(&mut self, ctx: &egui::Context, settings: &mut Settings, modifier_mask: u8) {
+        crate::platform::store_shortcut_modifier_mask(ctx, modifier_mask);
         let Ok(mut model) = self.model.lock() else {
             return;
         };
@@ -165,7 +156,7 @@ impl eframe::App for AgentApp {
                         View::Pairing => Self::pairing_view(ui, &mut model, &self.actions),
                         View::Layout => views::layout::layout_view(ui, &mut model, &self.actions),
                         View::Settings => {
-                            Self::settings_view(ui, &mut model, &mut self.settings, &self.actions)
+                            Self::settings_view(ui, &mut model, settings, &self.actions)
                         }
                         View::Status => Self::status_view(ui, &mut model, &self.actions),
                     }

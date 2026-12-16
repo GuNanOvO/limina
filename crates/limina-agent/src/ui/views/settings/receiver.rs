@@ -1,4 +1,3 @@
-use eframe::egui;
 use limina_ipc::SettingsPatch;
 use tokio::sync::mpsc::UnboundedSender;
 

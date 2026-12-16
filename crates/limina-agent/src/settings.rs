@@ -13,9 +13,15 @@ pub struct Settings {
     pub autostart: bool,
     #[serde(default)]
     pub auto_resume: bool,
+    #[serde(default)]
+    pub window_size: Option<[f32; 2]>,
     #[serde(skip)]
     pub autostart_error: Option<String>,
 }
+
+pub(crate) const DEFAULT_WINDOW_SIZE: [f32; 2] = [620.0, 760.0];
+pub(crate) const MIN_WINDOW_SIZE: [f32; 2] = [540.0, 560.0];
+const MAX_WINDOW_SIZE: [f32; 2] = [8192.0, 8192.0];
 
 fn default_language() -> String {
     // Chinese is the first shipped interface; users can switch in Settings.
@@ -28,6 +34,7 @@ impl Default for Settings {
             language: default_language(),
             autostart: false,
             auto_resume: false,
+            window_size: None,
             autostart_error: None,
         }
     }
@@ -61,6 +68,30 @@ impl Settings {
         }
         let text = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
         fs::write(path, text)
+    }
+
+    pub(crate) fn window_size_points(&self) -> [f32; 2] {
+        let Some(size) = self.window_size else {
+            return DEFAULT_WINDOW_SIZE;
+        };
+        if !size.iter().all(|value| value.is_finite()) || size.iter().any(|value| *value <= 0.0) {
+            return DEFAULT_WINDOW_SIZE;
+        }
+        [
+            size[0].clamp(MIN_WINDOW_SIZE[0], MAX_WINDOW_SIZE[0]),
+            size[1].clamp(MIN_WINDOW_SIZE[1], MAX_WINDOW_SIZE[1]),
+        ]
+    }
+
+    pub(crate) fn remember_window_size(&mut self, size: [f32; 2]) {
+        if !size.iter().all(|value| value.is_finite()) || size.iter().any(|value| *value <= 0.0) {
+            self.window_size = None;
+            return;
+        }
+        self.window_size = Some([
+            size[0].clamp(MIN_WINDOW_SIZE[0], MAX_WINDOW_SIZE[0]),
+            size[1].clamp(MIN_WINDOW_SIZE[1], MAX_WINDOW_SIZE[1]),
+        ]);
     }
 
     pub fn set_autostart(&mut self, enabled: bool) -> io::Result<()> {
@@ -191,5 +222,25 @@ mod tests {
         };
         let text = serde_json::to_string(&settings).expect("json");
         assert!(!text.contains("autostart_error"));
+    }
+
+    #[test]
+    fn window_size_defaults_clamps_and_round_trips() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.window_size_points(), [620.0, 760.0]);
+        settings.remember_window_size([1200.0, 840.0]);
+        assert_eq!(settings.window_size_points(), [1200.0, 840.0]);
+        let encoded = serde_json::to_string(&settings).expect("encode window size");
+        let decoded: Settings = serde_json::from_str(&encoded).expect("decode window size");
+        assert_eq!(decoded.window_size_points(), [1200.0, 840.0]);
+        let legacy: Settings =
+            serde_json::from_str(r#"{"language":"en","autostart":false,"auto_resume":false}"#)
+                .expect("decode legacy settings");
+        assert_eq!(legacy.window_size_points(), [620.0, 760.0]);
+        settings.remember_window_size([1.0, f32::NAN]);
+        assert_eq!(settings.window_size_points(), [620.0, 760.0]);
+        settings.remember_window_size([10.0, 20.0]);
+        assert_eq!(settings.window_size_points(), [540.0, 560.0]);
+        assert_eq!(settings.window_size, Some([540.0, 560.0]));
     }
 }

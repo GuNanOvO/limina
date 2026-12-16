@@ -1,7 +1,5 @@
 use std::collections::BTreeMap;
 
-use eframe::egui;
-
 use super::super::views::layout::peer_hex;
 
 pub(crate) fn side_aligned_position(

@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};

@@ -5,7 +5,6 @@ mod state;
 
 use std::time::Duration;
 
-use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};

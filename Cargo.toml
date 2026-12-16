@@ -94,7 +94,15 @@ wayland-client = "0.31"
 # 0.32.10+ raise MSRV to 1.86; workspace targets Rust 1.85.
 wayland-protocols = { version = "=0.32.9", default-features = false }
 ksni = "0.3.8"
-eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow"] }
+egui = { version = "0.32.3", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "0.32.3", default-features = false, features = ["accesskit", "clipboard", "links"] }
+egui_glow = { version = "0.32.3", default-features = false }
+glow = "0.16"
+glutin = { version = "0.32.3", default-features = false, features = ["egl", "wgl"] }
+glutin-winit = { version = "0.5.0", default-features = false, features = ["egl", "wgl"] }
+raw-window-handle = "0.6"
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+wayland-backend = { version = "0.3", features = ["client_system"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

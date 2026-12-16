@@ -388,18 +388,20 @@ pub(crate) fn public_network_active() -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn shortcut_modifier_mask() -> u8 {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-    const VKS: [i32; 8] = [0xA2, 0xA3, 0xA0, 0xA1, 0xA4, 0xA5, 0x5B, 0x5C];
-    let mut mask = 0u8;
-    for (index, vk) in VKS.into_iter().enumerate() {
-        // SAFETY: GetAsyncKeyState accepts any virtual-key code and has no
-        // pointer arguments; the high bit is the current down state.
-        if unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0 {
-            mask |= 1 << index;
+pub(crate) mod shortcuts_inhibitor {
+    use winit::window::Window;
+
+    pub(crate) struct ShortcutsInhibitor;
+
+    impl ShortcutsInhibitor {
+        pub(crate) fn new() -> Self {
+            Self
         }
+
+        pub(crate) fn set_active(&mut self, _window: &Window, _active: bool) {}
+
+        pub(crate) fn release(&mut self) {}
     }
-    mask
 }
 
 #[cfg(windows)]

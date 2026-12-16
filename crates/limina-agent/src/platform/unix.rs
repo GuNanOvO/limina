@@ -47,6 +47,172 @@ pub(crate) mod control {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) mod shortcuts_inhibitor {
+    use raw_window_handle::{
+        HasDisplayHandle as _, HasWindowHandle as _, RawDisplayHandle, RawWindowHandle,
+    };
+    use wayland_backend::sys::client::{Backend, ObjectId};
+    use wayland_client::{
+        Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+        globals::{GlobalListContents, registry_queue_init},
+        protocol::{wl_registry, wl_seat, wl_surface},
+    };
+    use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
+        zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
+        zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1,
+    };
+    use winit::window::Window;
+
+    struct WaylandState;
+
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandState {
+        fn event(
+            _state: &mut Self,
+            _proxy: &wl_registry::WlRegistry,
+            _event: wl_registry::Event,
+            _data: &GlobalListContents,
+            _conn: &Connection,
+            _qh: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    wayland_client::delegate_noop!(WaylandState: ignore wl_seat::WlSeat);
+    wayland_client::delegate_noop!(WaylandState: ignore ZwpKeyboardShortcutsInhibitManagerV1);
+    wayland_client::delegate_noop!(WaylandState: ignore ZwpKeyboardShortcutsInhibitorV1);
+
+    struct ActiveInhibitor {
+        connection: Connection,
+        _queue: EventQueue<WaylandState>,
+        _manager: ZwpKeyboardShortcutsInhibitManagerV1,
+        _seat: wl_seat::WlSeat,
+        _surface: wl_surface::WlSurface,
+        inhibitor: ZwpKeyboardShortcutsInhibitorV1,
+    }
+
+    impl ActiveInhibitor {
+        fn create(window: &Window) -> Result<Option<Self>, String> {
+            let display_handle = window
+                .display_handle()
+                .map_err(|err| format!("window display handle: {err}"))?
+                .as_raw();
+            let RawDisplayHandle::Wayland(display_handle) = display_handle else {
+                return Ok(None);
+            };
+            let window_handle = window
+                .window_handle()
+                .map_err(|err| format!("window handle: {err}"))?
+                .as_raw();
+            let RawWindowHandle::Wayland(window_handle) = window_handle else {
+                return Ok(None);
+            };
+            // SAFETY: both handles belong to the live winit window, and the
+            // guest backend does not close or own the foreign wl_display. The
+            // inhibitor is released before the window is dropped.
+            let backend =
+                unsafe { Backend::from_foreign_display(display_handle.display.as_ptr().cast()) };
+            let connection = Connection::from_backend(backend);
+            let (globals, queue) = registry_queue_init::<WaylandState>(&connection)
+                .map_err(|err| format!("wayland registry: {err}"))?;
+            let qh = queue.handle();
+            let manager: ZwpKeyboardShortcutsInhibitManagerV1 = globals
+                .bind(&qh, 1..=1, ())
+                .map_err(|err| format!("keyboard shortcuts inhibit manager: {err}"))?;
+            let seat: wl_seat::WlSeat = globals
+                .bind(&qh, 1..=1, ())
+                .map_err(|err| format!("wayland seat: {err}"))?;
+            // SAFETY: the wl_surface pointer comes from this live winit
+            // window; ObjectId::from_ptr validates its interface. The proxy
+            // is only used to issue the inhibit request while window lives.
+            let surface_id = unsafe {
+                ObjectId::from_ptr(
+                    wl_surface::WlSurface::interface(),
+                    window_handle.surface.as_ptr().cast(),
+                )
+            }
+            .map_err(|_| "winit window surface is not a wl_surface".to_owned())?;
+            let surface = wl_surface::WlSurface::from_id(&connection, surface_id)
+                .map_err(|err| format!("winit wl_surface proxy: {err}"))?;
+            let inhibitor = manager.inhibit_shortcuts(&surface, &seat, &qh, ());
+            connection
+                .flush()
+                .map_err(|err| format!("Wayland shortcut inhibitor flush: {err}"))?;
+            Ok(Some(Self {
+                connection,
+                _queue: queue,
+                _manager: manager,
+                _seat: seat,
+                _surface: surface,
+                inhibitor,
+            }))
+        }
+    }
+
+    /// Wayland keyboard-shortcuts inhibitor sharing winit's display/surface.
+    pub(crate) struct ShortcutsInhibitor {
+        active: Option<ActiveInhibitor>,
+        disabled: bool,
+    }
+
+    impl ShortcutsInhibitor {
+        pub(crate) fn new() -> Self {
+            Self {
+                active: None,
+                disabled: false,
+            }
+        }
+
+        pub(crate) fn set_active(&mut self, window: &Window, active: bool) {
+            if !active {
+                self.release();
+                return;
+            }
+            if self.active.is_some() || self.disabled {
+                return;
+            }
+            match ActiveInhibitor::create(window) {
+                Ok(Some(inhibitor)) => self.active = Some(inhibitor),
+                Ok(None) => self.disabled = true,
+                Err(err) => {
+                    self.disabled = true;
+                    tracing::warn!(%err, "Wayland keyboard shortcut inhibitor unavailable");
+                }
+            }
+        }
+
+        pub(crate) fn release(&mut self) {
+            if let Some(active) = self.active.take() {
+                active.inhibitor.destroy();
+                let _ = active.connection.flush();
+            }
+        }
+    }
+
+    impl Drop for ShortcutsInhibitor {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) mod shortcuts_inhibitor {
+    use winit::window::Window;
+
+    pub(crate) struct ShortcutsInhibitor;
+
+    impl ShortcutsInhibitor {
+        pub(crate) fn new() -> Self {
+            Self
+        }
+
+        pub(crate) fn set_active(&mut self, _window: &Window, _active: bool) {}
+
+        pub(crate) fn release(&mut self) {}
+    }
+}
+
 pub(crate) mod paths {
     use std::env;
     use std::path::{Path, PathBuf};
@@ -181,54 +347,6 @@ pub(crate) mod paths {
             );
         }
     }
-}
-
-pub(crate) fn shortcut_modifier_mask() -> u8 {
-    use std::sync::{Mutex, OnceLock};
-    use x11rb::protocol::xproto::ConnectionExt as _;
-
-    let Ok(display) = std::env::var("DISPLAY") else {
-        return 0;
-    };
-    if display.trim().is_empty() {
-        return 0;
-    }
-    static CONNECTION: OnceLock<Mutex<Option<(String, x11rb::rust_connection::RustConnection)>>> =
-        OnceLock::new();
-    let mut guard = CONNECTION
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.as_ref().is_none_or(|(cached, _)| cached != &display) {
-        *guard = x11rb::rust_connection::RustConnection::connect(Some(&display))
-            .ok()
-            .map(|(connection, _screen)| (display.clone(), connection));
-    }
-    let Some((_, connection)) = guard.as_mut() else {
-        return 0;
-    };
-    let Ok(cookie) = connection.query_keymap() else {
-        *guard = None;
-        return 0;
-    };
-    let Ok(reply) = cookie.reply() else {
-        *guard = None;
-        return 0;
-    };
-    let keymap = reply.keys;
-    // X11 keycodes on Linux are evdev keycodes + 8. The order matches
-    // SHORTCUT_MODIFIER_NAMES: LCtrl, RCtrl, LShift, RShift, LAlt, RAlt,
-    // LSuper, RSuper.
-    let keycodes = [37u8, 105, 50, 62, 64, 108, 133, 134];
-    keycodes
-        .into_iter()
-        .enumerate()
-        .fold(0u8, |mask, (index, code)| {
-            let down = keymap
-                .get(usize::from(code / 8))
-                .is_some_and(|byte| byte & (1 << (code % 8)) != 0);
-            if down { mask | (1 << index) } else { mask }
-        })
 }
 
 pub(crate) mod autostart {

@@ -9,10 +9,25 @@ mod tray;
 mod ui;
 
 use std::fs::{self, OpenOptions};
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
+use egui_winit::winit::{
+    application::ApplicationHandler,
+    dpi::PhysicalPosition,
+    event::{ElementState, MouseButton, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    window::{Window, WindowId},
+};
+use glutin::config::ConfigTemplateBuilder;
+use glutin::context::{ContextApi, ContextAttributesBuilder};
+use glutin::display::GetGlDisplay as _;
+use glutin::prelude::*;
+use glutin::surface::{SurfaceAttributesBuilder, SwapInterval, WindowSurface};
+use raw_window_handle::{HasDisplayHandle as _, HasWindowHandle as _, RawDisplayHandle};
 use tokio::sync::mpsc;
 
 use crate::model::{Action, Model, View};
@@ -87,7 +102,607 @@ fn init_logging() -> PathBuf {
     PathBuf::from("disabled")
 }
 
-fn main() -> eframe::Result<()> {
+const CAPTURE_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(15);
+const WINDOW_SIZE_SAVE_DELAY: Duration = Duration::from_millis(250);
+
+#[derive(Debug)]
+enum ShellEvent {
+    Repaint(Instant),
+    AccessKit(egui_winit::accesskit_winit::Event),
+}
+
+impl From<egui_winit::accesskit_winit::Event> for ShellEvent {
+    fn from(event: egui_winit::accesskit_winit::Event) -> Self {
+        Self::AccessKit(event)
+    }
+}
+
+struct GlState {
+    _config: glutin::config::Config,
+    context: glutin::context::PossiblyCurrentContext,
+    surface: glutin::surface::Surface<WindowSurface>,
+    painter: egui_glow::Painter,
+}
+
+struct WinitApp {
+    egui_ctx: egui::Context,
+    egui_state: Option<egui_winit::State>,
+    app: AgentApp,
+    model: Arc<Mutex<Model>>,
+    settings: Settings,
+    initially_visible: bool,
+    window: Option<Arc<Window>>,
+    gl: Option<GlState>,
+    viewport_info: egui::ViewportInfo,
+    proxy: EventLoopProxy<ShellEvent>,
+    modifiers: u8,
+    cursor_pos: Option<PhysicalPosition<f64>>,
+    resize_edge: Option<platform::ResizeEdge>,
+    shortcuts: platform::ShortcutsInhibitor,
+    capture_active: bool,
+    last_capture_activity: Instant,
+    pending_repaint: Option<Instant>,
+    pending_size_save: Option<Instant>,
+    pending_show: bool,
+}
+
+impl WinitApp {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        egui_ctx: egui::Context,
+        proxy: EventLoopProxy<ShellEvent>,
+        model: Arc<Mutex<Model>>,
+        actions: mpsc::UnboundedSender<Action>,
+        log_path: PathBuf,
+        settings: Settings,
+        initially_visible: bool,
+        native_wayland: bool,
+    ) -> Self {
+        let app = AgentApp::new(
+            model.clone(),
+            actions,
+            log_path,
+            initially_visible,
+            native_wayland,
+        );
+        Self {
+            egui_ctx,
+            egui_state: None,
+            app,
+            model,
+            settings,
+            initially_visible,
+            window: None,
+            gl: None,
+            viewport_info: egui::ViewportInfo::default(),
+            proxy,
+            modifiers: 0,
+            cursor_pos: None,
+            resize_edge: None,
+            shortcuts: platform::ShortcutsInhibitor::new(),
+            capture_active: false,
+            last_capture_activity: Instant::now(),
+            pending_repaint: None,
+            pending_size_save: None,
+            pending_show: initially_visible,
+        }
+    }
+
+    fn schedule_repaint(&mut self, when: Instant) {
+        self.pending_repaint = Some(match self.pending_repaint {
+            Some(current) => current.min(when),
+            None => when,
+        });
+    }
+
+    fn request_repaint(&mut self) {
+        self.schedule_repaint(Instant::now());
+    }
+
+    fn initialize(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let viewport_builder = egui::ViewportBuilder::default()
+            .with_title("Limina")
+            .with_icon(crate::tray::window_icon())
+            .with_inner_size(self.settings.window_size_points())
+            .with_min_inner_size(crate::settings::MIN_WINDOW_SIZE)
+            .with_decorations(false)
+            // AccessKit's winit adapter must be created before the first
+            // show; the window is made visible after adapter initialization.
+            .with_visible(false)
+            .with_active(self.initially_visible);
+        let window_attributes =
+            egui_winit::create_winit_window_attributes(&self.egui_ctx, viewport_builder.clone());
+        let config_template = ConfigTemplateBuilder::new()
+            .prefer_hardware_accelerated(None)
+            .with_depth_size(0)
+            .with_stencil_size(0)
+            .with_transparency(false);
+        let display_builder = glutin_winit::DisplayBuilder::new()
+            .with_preference(glutin_winit::ApiPreference::FallbackEgl)
+            .with_window_attributes(Some(window_attributes));
+        let (window, gl_config) = display_builder
+            .build(event_loop, config_template, |mut configs| {
+                configs
+                    .next()
+                    .expect("failed to find a matching OpenGL configuration")
+            })
+            .map_err(|err| format!("OpenGL display setup failed: {err}"))?;
+        let window = window.ok_or("OpenGL window was not created")?;
+        egui_winit::apply_viewport_builder_to_window(&self.egui_ctx, &window, &viewport_builder);
+        let raw_window_handle = window
+            .window_handle()
+            .map_err(|err| format!("window raw handle: {err}"))?
+            .as_raw();
+        let gl_display = gl_config.display();
+        let context_attributes = ContextAttributesBuilder::new().build(Some(raw_window_handle));
+        let fallback_attributes = ContextAttributesBuilder::new()
+            .with_context_api(ContextApi::Gles(None))
+            .build(Some(raw_window_handle));
+        // SAFETY: raw_window_handle belongs to the live winit window and the
+        // context is created on this GUI thread with gl_config's display.
+        let not_current =
+            match unsafe { gl_display.create_context(&gl_config, &context_attributes) } {
+                Ok(context) => context,
+                Err(err) => {
+                    tracing::warn!(%err, "OpenGL context creation failed; retrying with GLES");
+                    // SAFETY: same live window handle and display as above.
+                    unsafe { gl_display.create_context(&gl_config, &fallback_attributes) }.map_err(
+                        |fallback_err| {
+                            format!("OpenGL context setup failed: {err}; fallback: {fallback_err}")
+                        },
+                    )?
+                }
+            };
+        let size = window.inner_size();
+        let width = NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN);
+        let height = NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN);
+        let surface_attributes = SurfaceAttributesBuilder::<WindowSurface>::new().build(
+            raw_window_handle,
+            width,
+            height,
+        );
+        // SAFETY: raw_window_handle belongs to the live winit window and the
+        // surface is created on the same thread as the window.
+        let surface = unsafe { gl_display.create_window_surface(&gl_config, &surface_attributes) }
+            .map_err(|err| format!("OpenGL surface setup failed: {err}"))?;
+        let context = not_current
+            .make_current(&surface)
+            .map_err(|err| format!("OpenGL context make-current failed: {err}"))?;
+        let is_wayland = matches!(
+            window.display_handle().map(|handle| handle.as_raw()),
+            Ok(RawDisplayHandle::Wayland(_))
+        );
+        let swap_interval = if is_wayland {
+            SwapInterval::DontWait
+        } else {
+            SwapInterval::Wait(NonZeroU32::MIN)
+        };
+        if let Err(err) = surface.set_swap_interval(&context, swap_interval) {
+            tracing::debug!(%err, "could not enable swap interval");
+        }
+        let loader_display = gl_display.clone();
+        // SAFETY: `context` is current on this thread, and the loader queries
+        // the live GL display that created it.
+        let glow_context = Arc::new(unsafe {
+            glow::Context::from_loader_function_cstr(move |symbol| {
+                loader_display.get_proc_address(symbol) as *const _
+            })
+        });
+        let painter = egui_glow::Painter::new(glow_context, "", None, true)
+            .map_err(|err| format!("OpenGL painter setup failed: {err}"))?;
+        let max_texture_side = painter.max_texture_side();
+        let mut egui_state = egui_winit::State::new(
+            self.egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            event_loop,
+            Some(window.scale_factor() as f32),
+            event_loop.system_theme(),
+            Some(max_texture_side),
+        );
+        egui_winit::update_viewport_info(&mut self.viewport_info, &self.egui_ctx, &window, true);
+        egui_state.init_accesskit(event_loop, &window, self.proxy.clone());
+        self.window = Some(Arc::new(window));
+        self.egui_state = Some(egui_state);
+        self.gl = Some(GlState {
+            _config: gl_config,
+            context,
+            surface,
+            painter,
+        });
+        self.request_repaint();
+        Ok(())
+    }
+
+    fn draw(&mut self) {
+        let Some(window) = self.window.as_ref().cloned() else {
+            return;
+        };
+        let Some(mut state) = self.egui_state.take() else {
+            return;
+        };
+        egui_winit::update_viewport_info(&mut self.viewport_info, &self.egui_ctx, &window, false);
+        let mut raw_input = state.take_egui_input(&window);
+        raw_input
+            .viewports
+            .insert(egui::ViewportId::ROOT, self.viewport_info.clone());
+        let modifier_mask = self.modifiers;
+        let app = &mut self.app;
+        let settings = &mut self.settings;
+        let full_output = self.egui_ctx.run(raw_input, |ctx| {
+            app.update(ctx, settings, modifier_mask);
+        });
+        self.viewport_info.events.clear();
+        let egui::FullOutput {
+            platform_output,
+            textures_delta,
+            shapes,
+            pixels_per_point,
+            viewport_output,
+        } = full_output;
+        let root_commands = viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|output| output.commands.clone())
+            .unwrap_or_default();
+        state.handle_platform_output(&window, platform_output);
+        let mut actions_requested = ahash::HashSet::default();
+        egui_winit::process_viewport_commands(
+            &self.egui_ctx,
+            &mut self.viewport_info,
+            root_commands,
+            &window,
+            &mut actions_requested,
+        );
+        for action in actions_requested.drain() {
+            match action {
+                egui_winit::ActionRequested::Cut => {
+                    state.egui_input_mut().events.push(egui::Event::Cut);
+                }
+                egui_winit::ActionRequested::Copy => {
+                    state.egui_input_mut().events.push(egui::Event::Copy);
+                }
+                egui_winit::ActionRequested::Paste => {
+                    if let Some(contents) = state.clipboard_text() {
+                        let contents = contents.replace("\r\n", "\n");
+                        if !contents.is_empty() {
+                            state
+                                .egui_input_mut()
+                                .events
+                                .push(egui::Event::Paste(contents));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let clipped_primitives = self.egui_ctx.tessellate(shapes, pixels_per_point);
+        let screen_size: [u32; 2] = window.inner_size().into();
+        if let Some(gl) = self.gl.as_mut() {
+            gl.painter.clear(screen_size, [1.0, 1.0, 1.0, 1.0]);
+            gl.painter.paint_and_update_textures(
+                screen_size,
+                pixels_per_point,
+                &clipped_primitives,
+                &textures_delta,
+            );
+            if self.pending_show {
+                self.pending_show = false;
+                window.set_visible(true);
+            }
+            if let Err(err) = gl.surface.swap_buffers(&gl.context) {
+                tracing::warn!(%err, "OpenGL swap_buffers failed");
+            }
+        }
+        self.egui_state = Some(state);
+        if let Some(edge) = self.resize_edge {
+            window.set_cursor(edge.cursor_icon());
+        }
+        self.update_shortcut_inhibitor(&window);
+    }
+
+    fn resize_gl(&mut self, width: u32, height: u32) {
+        let Some(gl) = self.gl.as_mut() else {
+            return;
+        };
+        let width = NonZeroU32::new(width).unwrap_or(NonZeroU32::MIN);
+        let height = NonZeroU32::new(height).unwrap_or(NonZeroU32::MIN);
+        gl.surface.resize(&gl.context, width, height);
+    }
+
+    fn remember_current_size(&mut self, window: &Window) {
+        if window.is_maximized() || window.fullscreen().is_some() {
+            return;
+        }
+        let scale = window.scale_factor();
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let logical = size.to_logical::<f32>(scale);
+        let previous = self.settings.window_size;
+        self.settings
+            .remember_window_size([logical.width, logical.height]);
+        if self.settings.window_size != previous {
+            self.pending_size_save = Some(Instant::now() + WINDOW_SIZE_SAVE_DELAY);
+        }
+    }
+
+    fn flush_pending_size_save(&mut self) {
+        if self.pending_size_save.take().is_some() {
+            if let Err(err) = self.settings.save() {
+                tracing::warn!(%err, "could not save window size");
+            }
+        }
+    }
+
+    fn update_resize_cursor(&mut self, window: &Window) {
+        let edge = if window.is_maximized() || window.fullscreen().is_some() {
+            None
+        } else {
+            self.cursor_pos.and_then(|position| {
+                let scale = window.scale_factor() as f32;
+                let size = window.inner_size();
+                platform::ResizeEdge::hit_test(
+                    (position.x as f32 / scale, position.y as f32 / scale),
+                    (size.width as f32 / scale, size.height as f32 / scale),
+                    platform::RESIZE_EDGE_WIDTH,
+                )
+            })
+        };
+        let changed = edge != self.resize_edge;
+        self.resize_edge = edge;
+        if let Some(edge) = edge {
+            window.set_cursor(edge.cursor_icon());
+        } else if changed {
+            window.set_cursor(egui_winit::winit::window::CursorIcon::Default);
+        }
+        if changed {
+            self.request_repaint();
+        }
+    }
+
+    fn handle_resize_press(&mut self, window: &Window) -> bool {
+        let Some(edge) = self.resize_edge else {
+            return false;
+        };
+        if window.is_maximized() || window.fullscreen().is_some() || !window.has_focus() {
+            return false;
+        }
+        match window.drag_resize_window(edge.resize_direction()) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::debug!(%err, "drag_resize_window failed");
+                false
+            }
+        }
+    }
+
+    fn update_shortcut_inhibitor(&mut self, window: &Window) {
+        let capturing = self
+            .model
+            .lock()
+            .map(|model| model.shortcut_capture.is_some() || model.emergency_capture.is_some())
+            .unwrap_or(false);
+        if capturing && !self.capture_active {
+            self.last_capture_activity = Instant::now();
+        }
+        self.capture_active = capturing;
+        self.shortcuts
+            .set_active(window, capturing && window.has_focus());
+    }
+
+    fn clear_capture(&mut self, window: Option<&Window>) {
+        if let Ok(mut model) = self.model.lock() {
+            model.shortcut_capture = None;
+            model.emergency_capture = None;
+        }
+        self.capture_active = false;
+        self.modifiers = 0;
+        platform::store_shortcut_modifier_mask(&self.egui_ctx, 0);
+        self.shortcuts.release();
+        if let Some(window) = window {
+            window.request_redraw();
+        }
+        self.request_repaint();
+    }
+
+    fn handle_accesskit(&mut self, event: egui_winit::accesskit_winit::Event) {
+        if self
+            .window
+            .as_ref()
+            .is_none_or(|window| window.id() != event.window_id)
+        {
+            return;
+        }
+        match event.window_event {
+            egui_winit::accesskit_winit::WindowEvent::InitialTreeRequested => {
+                self.egui_ctx.enable_accesskit();
+                self.request_repaint();
+            }
+            egui_winit::accesskit_winit::WindowEvent::ActionRequested(request) => {
+                if let Some(state) = self.egui_state.as_mut() {
+                    state.on_accesskit_action_request(request);
+                }
+                self.request_repaint();
+            }
+            egui_winit::accesskit_winit::WindowEvent::AccessibilityDeactivated => {
+                self.egui_ctx.disable_accesskit();
+            }
+        }
+    }
+}
+
+impl ApplicationHandler<ShellEvent> for WinitApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            self.request_repaint();
+            return;
+        }
+        if let Err(err) = self.initialize(event_loop) {
+            tracing::error!(%err, "limina-agent window initialization failed");
+            event_loop.exit();
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: ShellEvent) {
+        match event {
+            ShellEvent::Repaint(when) => self.schedule_repaint(when),
+            ShellEvent::AccessKit(event) => self.handle_accesskit(event),
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(window) = self.window.as_ref().cloned() else {
+            return;
+        };
+        if window.id() != window_id {
+            return;
+        }
+        match &event {
+            WindowEvent::KeyboardInput {
+                event: key_event, ..
+            } => {
+                self.modifiers = platform::update_shortcut_modifier_mask(
+                    self.modifiers,
+                    key_event.physical_key,
+                    key_event.state,
+                );
+                self.last_capture_activity = Instant::now();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_pos = Some(*position);
+                self.last_capture_activity = Instant::now();
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor_pos = None;
+                self.resize_edge = None;
+                self.last_capture_activity = Instant::now();
+                window.set_cursor(egui_winit::winit::window::CursorIcon::Default);
+            }
+            WindowEvent::Focused(false) => {
+                self.modifiers = 0;
+                self.cursor_pos = None;
+                self.resize_edge = None;
+                self.flush_pending_size_save();
+                self.shortcuts.release();
+            }
+            WindowEvent::Focused(true) => {
+                self.last_capture_activity = Instant::now();
+            }
+            WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Touch(_) => {
+                self.last_capture_activity = Instant::now();
+            }
+            _ => {}
+        }
+        match &event {
+            WindowEvent::RedrawRequested => {
+                self.draw();
+                return;
+            }
+            WindowEvent::CloseRequested => {
+                self.flush_pending_size_save();
+                self.viewport_info.events.push(egui::ViewportEvent::Close);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                ..
+            } => self.flush_pending_size_save(),
+            WindowEvent::Resized(size) => {
+                if size.width > 0 && size.height > 0 {
+                    self.resize_gl(size.width, size.height);
+                    self.remember_current_size(&window);
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } if self.handle_resize_press(&window) => return,
+            _ => {}
+        }
+        if let Some(state) = self.egui_state.as_mut() {
+            let response = state.on_window_event(&window, &event);
+            if response.repaint {
+                self.request_repaint();
+            }
+        }
+        match event {
+            WindowEvent::CursorMoved { .. }
+            | WindowEvent::CursorLeft { .. }
+            | WindowEvent::Focused(_)
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::Resized(_) => self.update_resize_cursor(&window),
+            _ => {}
+        }
+        if matches!(event, WindowEvent::Focused(_)) {
+            self.update_shortcut_inhibitor(&window);
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        let mut control_flow = ControlFlow::Wait;
+        if let Some(when) = self.pending_repaint {
+            if when <= now {
+                if let Some(window) = self.window.as_ref() {
+                    window.request_redraw();
+                }
+                self.pending_repaint = None;
+                control_flow = ControlFlow::Poll;
+            } else {
+                control_flow = ControlFlow::WaitUntil(when);
+            }
+        }
+        if self
+            .pending_size_save
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.flush_pending_size_save();
+        }
+        if self.capture_active
+            && now.duration_since(self.last_capture_activity) >= CAPTURE_INACTIVITY_TIMEOUT
+        {
+            let window = self.window.as_ref().cloned();
+            self.clear_capture(window.as_deref());
+        }
+        let mut next = match control_flow {
+            ControlFlow::WaitUntil(deadline) => Some(deadline),
+            _ => None,
+        };
+        if let Some(deadline) = self.pending_size_save {
+            next = Some(next.map_or(deadline, |current| current.min(deadline)));
+        }
+        if self.capture_active {
+            let deadline = self.last_capture_activity + CAPTURE_INACTIVITY_TIMEOUT;
+            next = Some(next.map_or(deadline, |current| current.min(deadline)));
+        }
+        if !matches!(control_flow, ControlFlow::Poll) {
+            control_flow = match next {
+                Some(deadline) => ControlFlow::WaitUntil(deadline),
+                None => ControlFlow::Wait,
+            };
+        }
+        event_loop.set_control_flow(control_flow);
+    }
+}
+
+impl Drop for WinitApp {
+    fn drop(&mut self) {
+        self.shortcuts.release();
+        self.flush_pending_size_save();
+        if let Some(gl) = self.gl.as_mut() {
+            gl.painter.destroy();
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     enable_per_monitor_v2();
     let log = init_logging();
@@ -195,11 +810,20 @@ fn main() -> eframe::Result<()> {
     if let instance::Instance::Primary(listener) = instance {
         instance::serve(listener, actions.clone());
     }
-    let repaint = Arc::new(Mutex::new(None));
+    let event_loop = EventLoop::<ShellEvent>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
+    let egui_ctx = egui::Context::default();
+    let repaint_proxy = proxy.clone();
+    egui_ctx.set_request_repaint_callback(move |info| {
+        if info.viewport_id == egui::ViewportId::ROOT {
+            let _ = repaint_proxy.send_event(ShellEvent::Repaint(Instant::now() + info.delay));
+        }
+    });
+    AgentApp::install_style(&egui_ctx);
+    let repaint: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(Some(egui_ctx.clone())));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()
-        .map_err(|err| eframe::Error::AppCreation(Box::new(err)))?;
+        .build()?;
     #[cfg(windows)]
     runtime.spawn(platform::run_clipboard(socket.clone()));
     let tray_handle = runtime.block_on(tray::spawn(model.clone(), actions.clone()));
@@ -219,7 +843,7 @@ fn main() -> eframe::Result<()> {
         model.clone(),
         actions.clone(),
         receiver,
-        repaint.clone(),
+        repaint,
         tray_handle,
     ));
     // A user-service restart, logout, or plain SIGTERM must release local
@@ -245,52 +869,21 @@ fn main() -> eframe::Result<()> {
         }
     }
     let initially_visible = model.lock().map(|model| model.visible).unwrap_or(true);
-    let native = eframe::NativeOptions {
-        // Keep glutin's normal config matching; the software fallback is
-        // selected by LIBGL_ALWAYS_SOFTWARE above.
-        hardware_acceleration: eframe::HardwareAcceleration::Preferred,
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Limina")
-            .with_icon(tray::window_icon())
-            .with_inner_size([620.0, 760.0])
-            .with_min_inner_size([540.0, 560.0])
-            .with_decorations(false)
-            .with_visible(initially_visible)
-            .with_active(initially_visible),
-        ..Default::default()
-    };
-    let model_for_app = model.clone();
-    let actions_for_app = actions.clone();
-    let repaint_for_app = repaint.clone();
-    let settings_for_app = settings.clone();
-    let log_for_app = log.clone();
-    let result = eframe::run_native(
-        "Limina",
-        native,
-        Box::new(move |cc| {
-            AgentApp::install_style(&cc.egui_ctx);
-            // Publish the context before the first update: a hidden start
-            // never gets a frame, so tray and second-launch wake requests
-            // must be able to reach egui from the worker thread.
-            if let Ok(mut slot) = repaint_for_app.lock() {
-                *slot = Some(cc.egui_ctx.clone());
-            }
-            cc.egui_ctx.request_repaint();
-            Ok(Box::new(AgentApp::new(
-                model_for_app,
-                actions_for_app,
-                repaint_for_app,
-                log_for_app,
-                settings_for_app,
-                initially_visible,
-                native_wayland,
-            )))
-        }),
+    let mut shell = WinitApp::new(
+        egui_ctx,
+        proxy,
+        model,
+        actions,
+        log,
+        settings,
+        initially_visible,
+        native_wayland,
     );
+    let result = event_loop.run_app(&mut shell);
     if let Err(err) = &result {
         tracing::error!(%err, "limina-agent exited with an error");
     }
-    result
+    result.map_err(Into::into)
 }
 
 /// Opt into Per-Monitor V2 DPI awareness before winit, egui, or the tray

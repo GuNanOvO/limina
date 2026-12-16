@@ -1,4 +1,3 @@
-use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, Lang, set_lang, t};

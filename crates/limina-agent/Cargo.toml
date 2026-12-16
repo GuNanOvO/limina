@@ -11,13 +11,20 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-eframe.workspace = true
+ahash = "0.8"
+egui.workspace = true
+egui-winit.workspace = true
+egui_glow.workspace = true
+glow.workspace = true
+glutin.workspace = true
+glutin-winit.workspace = true
+raw-window-handle.workspace = true
+winit.workspace = true
 limina-ipc = { path = "../limina-ipc" }
 limina-layout = { path = "../limina-layout" }
 limina-input = { path = "../limina-input" }
 limina-proto = { path = "../limina-proto" }
 limina-discovery = { path = "../limina-discovery" }
-getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -26,11 +33,17 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-eframe = { workspace = true, features = ["wayland", "x11"] }
+egui-winit = { workspace = true, features = ["wayland", "x11"] }
+glutin = { workspace = true, features = ["wayland", "x11", "glx"] }
+glutin-winit = { workspace = true, features = ["wayland", "x11", "glx"] }
+winit = { workspace = true, features = ["wayland", "x11"] }
 ksni.workspace = true
-x11rb.workspace = true
+wayland-client = { workspace = true, features = ["system"] }
+wayland-protocols = { workspace = true, features = ["client", "unstable"] }
+wayland-backend.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+getrandom.workspace = true
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
@@ -57,6 +70,7 @@ embed-resource.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+getrandom.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 png = "0.18"

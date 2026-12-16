@@ -2,7 +2,6 @@ mod receiver;
 mod shortcuts;
 mod startup;
 
-use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};

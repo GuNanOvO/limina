@@ -43,13 +43,13 @@ pub(crate) fn ksni_pixmap(state: TrayIconState) -> ksni::Icon {
 }
 
 /// Build the 64x64 window icon used for taskbar and Alt+Tab identity.
-pub(crate) fn window_icon() -> eframe::egui::IconData {
+pub(crate) fn window_icon() -> egui::IconData {
     assert_eq!(
         WINDOW_RGBA.len(),
         64 * 64 * 4,
         "window icon has an unexpected size"
     );
-    eframe::egui::IconData {
+    egui::IconData {
         rgba: WINDOW_RGBA.to_vec(),
         width: 64,
         height: 64,
