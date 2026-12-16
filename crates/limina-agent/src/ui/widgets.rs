@@ -399,7 +399,7 @@ impl AgentApp {
 
     pub(crate) fn nav_bar(ui: &mut egui::Ui, model: &Model, actions: &UnboundedSender<Action>) {
         let nav = ui.horizontal(|ui| {
-            let status = Self::nav_tab(ui, t(Key::NavStatus), model.view == View::Status, 78.0);
+            let status = Self::nav_tab(ui, t(Key::NavStatus), model.view == View::Status, 66.0);
             if status.clicked() {
                 let _ = actions.send(Action::Show);
             }
@@ -410,10 +410,10 @@ impl AgentApp {
                         egui::pos2(rect.left(), rect.bottom() - 1.0),
                         egui::pos2(rect.right(), rect.bottom() - 1.0),
                     ],
-                    egui::Stroke::new(2.0_f32, ACCENT),
+                    egui::Stroke::new(3.0_f32, ACCENT),
                 );
             }
-            let layout = Self::nav_tab(ui, t(Key::NavLayout), model.view == View::Layout, 118.0);
+            let layout = Self::nav_tab(ui, t(Key::NavLayout), model.view == View::Layout, 98.0);
             if layout.clicked() {
                 let _ = actions.send(Action::ShowLayout);
             }
@@ -424,7 +424,22 @@ impl AgentApp {
                         egui::pos2(rect.left(), rect.bottom() - 1.0),
                         egui::pos2(rect.right(), rect.bottom() - 1.0),
                     ],
-                    egui::Stroke::new(2.0_f32, ACCENT),
+                    egui::Stroke::new(3.0_f32, ACCENT),
+                );
+            }
+            let networks =
+                Self::nav_tab(ui, t(Key::NavNetworks), model.view == View::Networks, 98.0);
+            if networks.clicked() {
+                let _ = actions.send(Action::ShowNetworks);
+            }
+            if model.view == View::Networks {
+                let rect = networks.rect;
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left(), rect.bottom() - 1.0),
+                        egui::pos2(rect.right(), rect.bottom() - 1.0),
+                    ],
+                    egui::Stroke::new(3.0_f32, ACCENT),
                 );
             }
             let settings_tab =
@@ -439,7 +454,21 @@ impl AgentApp {
                         egui::pos2(rect.left(), rect.bottom() - 1.0),
                         egui::pos2(rect.right(), rect.bottom() - 1.0),
                     ],
-                    egui::Stroke::new(2.0_f32, ACCENT),
+                    egui::Stroke::new(3.0_f32, ACCENT),
+                );
+            }
+            let about = Self::nav_tab(ui, t(Key::NavAbout), model.view == View::About, 64.0);
+            if about.clicked() {
+                let _ = actions.send(Action::ShowAbout);
+            }
+            if model.view == View::About {
+                let rect = about.rect;
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left(), rect.bottom() - 1.0),
+                        egui::pos2(rect.right(), rect.bottom() - 1.0),
+                    ],
+                    egui::Stroke::new(3.0_f32, ACCENT),
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

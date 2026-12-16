@@ -2,6 +2,14 @@
 
 use super::*;
 
+fn set_local_input_presence(runtime: &mut Runtime, present: Option<bool>) {
+    runtime.session_state.local_input_presence = present;
+    if let Ok(mut status) = runtime.shared_status.lock() {
+        status.local_input_present = present;
+    }
+    runtime.shared_status.mark_dirty();
+}
+
 pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
     match event {
         Event::EdgePrepare => runtime.on_edge_prepare().await,
@@ -34,7 +42,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
         Event::HelperConnected => {
             // A new helper restarts block generations at 1; never treat
             // its first frame as stale from the previous connection.
-            runtime.session_state.local_input_presence = None;
+            set_local_input_presence(runtime, None);
             runtime.session_state.session.clear_kept_continuity();
             runtime.session_state.session.on_helper_connected();
         }
@@ -42,7 +50,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             // The old helper can no longer report ready for a blocked
             // generation. Drop the high-water mark and re-derive the
             // session instead of staying blocked forever.
-            runtime.session_state.local_input_presence = None;
+            set_local_input_presence(runtime, None);
             runtime.session_state.session.clear_kept_continuity();
             let was_blocked = runtime
                 .session_state
@@ -87,7 +95,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 runtime.session_state.session.clear_kept_continuity();
             }
             if runtime.session_state.local_input_presence != present {
-                runtime.session_state.local_input_presence = present;
+                set_local_input_presence(runtime, present);
                 tracing::info!(?present, "helper local input presence changed");
             }
         }
@@ -95,7 +103,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             let changed = runtime.session_state.local_monitor_available != available;
             runtime.session_state.local_monitor_available = available;
             if !available {
-                runtime.session_state.local_input_presence = None;
+                set_local_input_presence(runtime, None);
                 runtime.session_state.session.clear_kept_continuity();
             }
             if changed {

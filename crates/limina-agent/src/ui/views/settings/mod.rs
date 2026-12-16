@@ -4,7 +4,7 @@ mod startup;
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::i18n::{self, Key, t};
+use crate::i18n::{Key, t};
 use crate::model::{Action, Model};
 use crate::settings::Settings;
 
@@ -30,9 +30,17 @@ impl AgentApp {
         }
         ui.add_space(14.0);
         let online = model.link_error.is_none() && !model.server.status.role.is_empty();
-        receiver::conflict_and_watchdog_section(ui, model, actions, online);
+        receiver::sharing_shortcuts_section(ui, model, actions, online);
         ui.add_space(14.0);
-        receiver::section(ui, model, actions, online);
+        receiver::security_section(ui, model, actions, online);
+        ui.add_space(14.0);
+        egui::CollapsingHeader::new(semibold(t(Key::SettingsGroupAdvanced), LABEL_SIZE))
+            .default_open(false)
+            .show(ui, |ui| {
+                receiver::conflict_and_watchdog_section(ui, model, actions, online);
+                ui.add_space(14.0);
+                receiver::advanced_boundary_section(ui, model, actions, online);
+            });
         if model.server.status.capture != "on" {
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
@@ -44,10 +52,5 @@ impl AgentApp {
                 }
             });
         }
-        ui.add_space(10.0);
-        ui.label(secondary(i18n::format(
-            Key::SettingsVersion,
-            &[("version", VERSION)],
-        )));
     }
 }

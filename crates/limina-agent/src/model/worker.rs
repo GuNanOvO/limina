@@ -133,6 +133,7 @@ pub async fn worker(
 ) {
     let mut pairing_token = 0u64;
     let mut discovery_token = 0u64;
+    let mut update_check_token = 0u64;
     let mut pairing_start_cancel: Option<tokio::sync::oneshot::Sender<()>> = None;
     let mut queued_actions: VecDeque<Action> = VecDeque::new();
     let status_actions = actions_tx.clone();
@@ -556,6 +557,31 @@ pub async fn worker(
             Action::UpdateSettings(patch) => {
                 update_settings(&socket, &model, patch).await;
             }
+            Action::ShowNetworks => {
+                if let Ok(mut model) = model.lock() {
+                    model.visible = true;
+                    model.error = None;
+                }
+                wake(&repaint, true);
+                let canceled_start = leave_pairing_if_active(
+                    &socket,
+                    &model,
+                    &mut pairing_token,
+                    &mut pairing_start_cancel,
+                )
+                .await;
+                discovery_token = discovery_token.wrapping_add(1);
+                if let Ok(mut model) = model.lock() {
+                    if canceled_start {
+                        model.busy = false;
+                        model.pairing_start_pending = false;
+                    }
+                    set_view(&mut model, View::Networks);
+                    reset_discovery(&mut model);
+                }
+                wake(&repaint, true);
+                refresh(&socket, &model).await;
+            }
             Action::ShowLayout => {
                 if let Ok(mut model) = model.lock() {
                     model.visible = true;
@@ -576,6 +602,31 @@ pub async fn worker(
                         model.pairing_start_pending = false;
                     }
                     set_view(&mut model, View::Layout);
+                    reset_discovery(&mut model);
+                }
+                wake(&repaint, true);
+                refresh(&socket, &model).await;
+            }
+            Action::ShowAbout => {
+                if let Ok(mut model) = model.lock() {
+                    model.visible = true;
+                    model.error = None;
+                }
+                wake(&repaint, true);
+                let canceled_start = leave_pairing_if_active(
+                    &socket,
+                    &model,
+                    &mut pairing_token,
+                    &mut pairing_start_cancel,
+                )
+                .await;
+                discovery_token = discovery_token.wrapping_add(1);
+                if let Ok(mut model) = model.lock() {
+                    if canceled_start {
+                        model.busy = false;
+                        model.pairing_start_pending = false;
+                    }
+                    set_view(&mut model, View::About);
                     reset_discovery(&mut model);
                 }
                 wake(&repaint, true);
@@ -688,6 +739,52 @@ pub async fn worker(
             Action::NetworkRename(name) => {
                 rename_network(&socket, &model, name).await;
                 refresh(&socket, &model).await;
+            }
+            Action::NetworkRemoveMember {
+                network_id,
+                peer_id,
+            } => {
+                remove_network_member(&socket, &model, network_id, peer_id).await;
+                refresh(&socket, &model).await;
+            }
+            Action::CheckForUpdate => {
+                let start = model
+                    .lock()
+                    .map(|model| {
+                        !matches!(
+                            model.update_check,
+                            crate::update::UpdateCheckState::Checking
+                        )
+                    })
+                    .unwrap_or(false);
+                if start {
+                    update_check_token = update_check_token.wrapping_add(1);
+                    let token = update_check_token;
+                    if let Ok(mut model) = model.lock() {
+                        model.update_check = crate::update::UpdateCheckState::Checking;
+                    }
+                    let actions_tx = actions_tx.clone();
+                    tokio::spawn(async move {
+                        let result =
+                            crate::update::check_latest_release(env!("CARGO_PKG_VERSION")).await;
+                        let _ = actions_tx.send(Action::UpdateCheckResult { token, result });
+                    });
+                }
+            }
+            Action::UpdateCheckResult { token, result } => {
+                if token == update_check_token
+                    && let Ok(mut model) = model.lock()
+                {
+                    model.update_check = match result {
+                        Ok(crate::update::UpdateOutcome::UpToDate { latest }) => {
+                            crate::update::UpdateCheckState::UpToDate { latest }
+                        }
+                        Ok(crate::update::UpdateOutcome::Available { latest, url, notes }) => {
+                            crate::update::UpdateCheckState::Available { latest, url, notes }
+                        }
+                        Err(err) => crate::update::UpdateCheckState::Failed(err),
+                    };
+                }
             }
             Action::Discover => {
                 discovery_token = discovery_token.wrapping_add(1);

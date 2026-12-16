@@ -7,6 +7,7 @@ mod platform;
 mod settings;
 mod tray;
 mod ui;
+mod update;
 
 use std::fs::{self, OpenOptions};
 use std::num::NonZeroU32;

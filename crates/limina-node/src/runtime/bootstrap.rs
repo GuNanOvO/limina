@@ -163,6 +163,7 @@ pub(super) async fn run_inner(
         allow_admin_windows: settings.allow_admin_windows,
         require_arm: false,
         seat: args.seat.clone(),
+        local_input_present: None,
         emergency_allow_inactive: settings.emergency_allow_inactive,
         emergency_trigger_mode: settings
             .effective_emergency_trigger_mode()

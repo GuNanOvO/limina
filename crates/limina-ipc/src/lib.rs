@@ -575,6 +575,10 @@ pub struct Status {
     pub require_arm: bool,
     #[serde(default)]
     pub seat: String,
+    /// Latest helper observation of local physical input devices.
+    /// `None` means unknown; `Some(false)` is confidently no keyboard or pointer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_input_present: Option<bool>,
     /// Paired peers known to the daemon, with live connection state when available.
     #[serde(default)]
     pub peers: Vec<PeerView>,
@@ -1011,6 +1015,7 @@ mod tests {
                 allow_admin_windows: true,
                 require_arm: true,
                 seat: "seat0".to_owned(),
+                local_input_present: Some(false),
                 peers: vec![PeerView {
                     peer_id: "01010101010101010101010101010101".to_owned(),
                     name: "desk".to_owned(),

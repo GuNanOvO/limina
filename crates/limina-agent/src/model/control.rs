@@ -331,14 +331,16 @@ pub(super) fn apply_server_status(
         model.topology_reset_network = None;
         model.topology_reset_revision = None;
     }
-    if model
-        .draft
-        .network_name_target
-        .as_deref()
-        .is_some_and(|target| status.active_network.as_deref() != Some(target))
-    {
-        model.draft.network_name_draft = None;
-        model.draft.network_name_target = None;
+    if let Some(target) = model.draft.network_name_target.as_deref() {
+        let still_known = status.active_network.as_deref() == Some(target)
+            || status
+                .networks
+                .iter()
+                .any(|network| network.id == target && !network.closed);
+        if !still_known {
+            model.draft.network_name_draft = None;
+            model.draft.network_name_target = None;
+        }
     }
     let old_receiver = ReceiverSettings::from_status(&previous);
     let fresh_receiver = ReceiverSettings::from_status(&status);
@@ -652,31 +654,44 @@ pub(super) async fn rename_network(socket: &Path, model: &Arc<Mutex<Model>>, nam
             return;
         }
     };
-    let (active_id, target_id) = if let Ok(model) = model.lock() {
-        (
-            model.server.status.active_network.clone(),
-            model.draft.network_name_target.clone(),
-        )
+    let (active_id, target_id, target_exists) = if let Ok(model) = model.lock() {
+        let active = model.server.status.active_network.clone();
+        let target = model.draft.network_name_target.clone();
+        let exists = target.as_deref().is_some_and(|target| {
+            active.as_deref() == Some(target)
+                || model
+                    .server
+                    .status
+                    .networks
+                    .iter()
+                    .any(|network| network.id == target && !network.closed)
+        });
+        (active, target, exists)
     } else {
-        (None, None)
+        (None, None, false)
     };
-    let Some(active_id) = active_id else {
-        if let Ok(mut model) = model.lock() {
-            model.draft.network_name_draft = None;
-            model.draft.network_name_target = None;
+    let id = match target_id {
+        Some(target) if target_exists => target,
+        Some(_) => {
+            if let Ok(mut model) = model.lock() {
+                model.draft.network_name_draft = None;
+                model.draft.network_name_target = None;
+            }
+            set_error(model, t(Key::ErrorNetworkChanged).to_owned());
+            return;
         }
-        set_error(model, t(Key::ErrorCodeNoActiveNetwork).to_owned());
-        return;
+        None => {
+            let Some(active_id) = active_id else {
+                if let Ok(mut model) = model.lock() {
+                    model.draft.network_name_draft = None;
+                    model.draft.network_name_target = None;
+                }
+                set_error(model, t(Key::ErrorCodeNoActiveNetwork).to_owned());
+                return;
+            };
+            active_id
+        }
     };
-    let id = target_id.unwrap_or_else(|| active_id.clone());
-    if id != active_id {
-        if let Ok(mut model) = model.lock() {
-            model.draft.network_name_draft = None;
-            model.draft.network_name_target = None;
-        }
-        set_error(model, t(Key::ErrorNetworkChanged).to_owned());
-        return;
-    }
     if let Ok(mut model) = model.lock() {
         model.busy = true;
         model.error = None;
@@ -725,6 +740,41 @@ pub(super) async fn rename_network(socket: &Path, model: &Arc<Mutex<Model>>, nam
             };
             set_error(model, error);
         }
+        Err(err) => set_error(model, err),
+    }
+}
+
+pub(super) async fn remove_network_member(
+    socket: &Path,
+    model: &Arc<Mutex<Model>>,
+    network_id: String,
+    peer_id: String,
+) {
+    let device = model
+        .lock()
+        .map(|model| DeviceDirectory::from_status(&model.server.status).label(&peer_id))
+        .unwrap_or_else(|_| peer_id.clone());
+    let notice = i18n::format(Key::NoticeMemberRemoved, &[("device", &device)]);
+    if let Ok(mut model) = model.lock() {
+        model.busy = true;
+        model.error = None;
+    }
+    let result = control(
+        socket,
+        &Command::NetworkRemoveMember {
+            network_id,
+            peer_id,
+        },
+    )
+    .await;
+    match result {
+        Ok(reply) if reply.ok => {
+            apply_reply(model, reply);
+            if let Ok(mut model) = model.lock() {
+                model.notice = Some(notice);
+            }
+        }
+        Ok(reply) => set_error(model, reply_error_text(&reply)),
         Err(err) => set_error(model, err),
     }
 }

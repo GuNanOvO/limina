@@ -173,7 +173,7 @@ pub(super) fn conflict_and_watchdog_section(
         });
 }
 
-pub(super) fn section(
+pub(super) fn security_section(
     ui: &mut egui::Ui,
     model: &mut Model,
     actions: &UnboundedSender<Action>,
@@ -186,7 +186,7 @@ pub(super) fn section(
         .inner_margin(egui::Margin::same(18))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(label(t(Key::SettingsReceiver)));
+            ui.label(label(t(Key::SettingsGroupSecurity)));
             ui.add_space(6.0);
             ui.add_enabled_ui(online, |ui| {
                 let windows = cfg!(windows);
@@ -196,7 +196,6 @@ pub(super) fn section(
                         t(Key::SettingsWindowsPrivilegedRequiresService),
                         SECONDARY_SIZE,
                     ));
-                    ui.add_space(10.0);
                 } else {
                     if admin_windows_visible(windows) {
                         let mut allow_admin_windows = model.draft.receiver.allow_admin_windows;
@@ -305,9 +304,32 @@ pub(super) fn section(
                             }));
                         }
                         ui.label(muted(t(Key::SettingsRemoteUnlockGraceHint), SECONDARY_SIZE));
-                        ui.add_space(10.0);
                     }
                 }
+            });
+            if !online {
+                ui.add_space(6.0);
+                ui.label(muted(t(Key::SettingsReceiverOffline), SECONDARY_SIZE));
+            }
+        });
+}
+
+pub(super) fn sharing_shortcuts_section(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    actions: &UnboundedSender<Action>,
+    online: bool,
+) {
+    egui::Frame::new()
+        .fill(CANVAS)
+        .stroke(egui::Stroke::new(1.5_f32, INK))
+        .corner_radius(0)
+        .inner_margin(egui::Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(label(t(Key::SettingsGroupSharing)));
+            ui.add_space(6.0);
+            ui.add_enabled_ui(online, |ui| {
                 ui.label(label(t(Key::SettingsEmergencyFocus)));
                 ui.label(muted(t(Key::SettingsEmergencyHint), SECONDARY_SIZE));
                 ui.add_space(6.0);
@@ -611,7 +633,30 @@ pub(super) fn section(
                 }
                 ui.add_space(6.0);
                 ui.label(muted(t(Key::SettingsBlockedShortcutsHint), SECONDARY_SIZE));
-                ui.add_space(10.0);
+            });
+            if !online {
+                ui.add_space(6.0);
+                ui.label(muted(t(Key::SettingsReceiverOffline), SECONDARY_SIZE));
+            }
+        });
+}
+
+pub(super) fn advanced_boundary_section(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    actions: &UnboundedSender<Action>,
+    online: bool,
+) {
+    egui::Frame::new()
+        .fill(CANVAS)
+        .stroke(egui::Stroke::new(1.5_f32, INK))
+        .corner_radius(0)
+        .inner_margin(egui::Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(label(t(Key::SettingsAdvancedBoundary)));
+            ui.add_space(6.0);
+            ui.add_enabled_ui(online, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsCornerDeadzone), SECONDARY_SIZE));
                     let mut deadzone = model.draft.receiver.corner_deadzone_px;
@@ -728,7 +773,7 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    section(ui, &mut model, &actions, true);
+                    security_section(ui, &mut model, &actions, true);
                 });
             },
         );

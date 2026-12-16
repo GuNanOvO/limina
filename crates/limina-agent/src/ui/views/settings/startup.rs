@@ -19,7 +19,7 @@ pub(super) fn section(
         .inner_margin(egui::Margin::same(18))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(label(t(Key::SettingsStartup)));
+            ui.label(label(t(Key::SettingsGroupGeneral)));
             ui.add_space(6.0);
             let mut autostart = settings.autostart;
             if AgentApp::checkbox(ui, &mut autostart, t(Key::SettingsAutostart)).changed() {

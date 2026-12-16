@@ -11,7 +11,7 @@ use super::views::status::{
 
 use super::AgentApp;
 use super::theme::{
-    BODY_SIZE, CANVAS, ERROR, INK, MUTED, SECONDARY_SIZE, VERSION, body, display, label, secondary,
+    BODY_SIZE, CANVAS, ERROR, INK, SECONDARY_SIZE, VERSION, body, display, label, secondary,
     semibold, semibold_family,
 };
 
@@ -337,47 +337,70 @@ pub(crate) fn diagnostics_dialog(
     }
 }
 
-pub(crate) fn network_switcher(
-    ui: &mut egui::Ui,
+pub(crate) fn network_switcher_modal(
+    ctx: &egui::Context,
     model: &mut Model,
     actions: &UnboundedSender<Action>,
 ) {
-    let inactive: Vec<_> = model
+    if !model.network_switcher_open {
+        return;
+    }
+    let networks: Vec<_> = model
         .server
         .status
         .networks
         .iter()
-        .filter(|network| !network.active && !network.closed)
+        .filter(|network| !network.closed)
         .cloned()
         .collect();
-    if inactive.is_empty() {
-        return;
-    }
-    ui.add_space(16.0);
-    ui.label(label(t(Key::NetworkOther)));
-    ui.add_space(4.0);
-    for network in inactive {
-        egui::Frame::new()
-            .fill(CANVAS)
-            .stroke(egui::Stroke::new(1.0_f32, MUTED))
-            .corner_radius(0)
-            .inner_margin(egui::Margin::symmetric(10, 6))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(semibold(
-                        i18n::display_network_name(&network.name),
-                        BODY_SIZE,
-                    ));
-                    let count = network.member_count().to_string();
-                    ui.label(secondary(i18n::format(
-                        Key::NetworkMembersInactive,
-                        &[("count", count.as_str())],
-                    )));
-                    if AgentApp::secondary_button(ui, t(Key::CommonActivate), 86.0).clicked() {
-                        let _ = actions.send(Action::NetworkActivate(network.id.clone()));
-                    }
-                });
-            });
+    let mut activate: Option<String> = None;
+    let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+    egui::Modal::new(egui::Id::new("network-switcher-modal"))
+        .frame(
+            egui::Frame::new()
+                .fill(CANVAS)
+                .stroke(egui::Stroke::new(1.5_f32, INK))
+                .inner_margin(egui::Margin::same(20)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.label(display(t(Key::NetworksSelectorTitle), 24.0));
+            ui.add_space(4.0);
+            ui.label(body(t(Key::NetworksSelectorDescription)));
+            ui.add_space(10.0);
+            if networks.is_empty() {
+                ui.label(body(t(Key::NetworksEmptyDetail)));
+            } else {
+                for network in &networks {
+                    ui.horizontal(|ui| {
+                        ui.label(semibold(
+                            i18n::display_network_name(&network.name),
+                            BODY_SIZE,
+                        ));
+                        let active = network.active
+                            || model.server.status.active_network.as_deref()
+                                == Some(network.id.as_str());
+                        if active {
+                            ui.label(secondary(t(Key::NetworksInUse)));
+                        } else if AgentApp::secondary_button(ui, t(Key::NetworksSwitch), 100.0)
+                            .clicked()
+                        {
+                            activate = Some(network.id.clone());
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            }
+            ui.add_space(10.0);
+            if AgentApp::ghost_button(ui, t(Key::CommonCancel)).clicked() {
+                close = true;
+            }
+        });
+    if let Some(id) = activate {
+        let _ = actions.send(Action::NetworkActivate(id));
+        model.network_switcher_open = false;
+    } else if close {
+        model.network_switcher_open = false;
     }
 }
 
@@ -404,6 +427,13 @@ pub(crate) fn network_confirm_copy(is_leave: bool) -> NetworkConfirmCopy {
     }
 }
 
+enum ConfirmSend {
+    Leave(String),
+    Close(String),
+    Remove { network_id: String, peer_id: String },
+    Away,
+}
+
 pub(crate) fn network_confirm_dialog(
     ctx: &egui::Context,
     model: &mut Model,
@@ -412,11 +442,60 @@ pub(crate) fn network_confirm_dialog(
     let Some(kind) = model.confirm.clone() else {
         return;
     };
-    let (id, name, is_leave) = match &kind {
-        crate::model::ConfirmKind::LeaveNetwork { id, name } => (id.clone(), name.clone(), true),
-        crate::model::ConfirmKind::CloseNetwork { id, name } => (id.clone(), name.clone(), false),
+    let (title, action, detail, name, send) = match kind {
+        crate::model::ConfirmKind::LeaveNetwork { id, name } => {
+            let copy = network_confirm_copy(true);
+            (
+                copy.title,
+                copy.action,
+                t(copy.detail).to_owned(),
+                name,
+                ConfirmSend::Leave(id),
+            )
+        }
+        crate::model::ConfirmKind::CloseNetwork { id, name } => {
+            let copy = network_confirm_copy(false);
+            (
+                copy.title,
+                copy.action,
+                t(copy.detail).to_owned(),
+                name,
+                ConfirmSend::Close(id),
+            )
+        }
+        crate::model::ConfirmKind::RemoveMember {
+            network_id,
+            network_name,
+            peer_id,
+            device_name,
+        } => (
+            Key::DialogRemoveMemberTitle,
+            Key::DialogRemoveMemberAction,
+            i18n::format(
+                Key::DialogRemoveMemberDetail,
+                &[("device", &device_name), ("network", &network_name)],
+            ),
+            network_name,
+            ConfirmSend::Remove {
+                network_id,
+                peer_id,
+            },
+        ),
+        crate::model::ConfirmKind::HeadlessAway { id: _, name } => (
+            Key::DialogHeadlessTitle,
+            Key::DialogHeadlessAwayAction,
+            t(Key::DialogHeadlessDetail).to_owned(),
+            name,
+            ConfirmSend::Away,
+        ),
+        crate::model::ConfirmKind::HeadlessLeave { id, name } => (
+            Key::DialogHeadlessTitle,
+            Key::DialogHeadlessLeaveAction,
+            t(Key::DialogHeadlessDetail).to_owned(),
+            name,
+            ConfirmSend::Leave(id),
+        ),
     };
-    let copy = network_confirm_copy(is_leave);
     let mut confirmed = false;
     let mut cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
     egui::Modal::new(egui::Id::new("network-confirm-modal"))
@@ -428,14 +507,14 @@ pub(crate) fn network_confirm_dialog(
         )
         .show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.label(display(t(copy.title), 24.0));
+            ui.label(display(t(title), 24.0));
             ui.add_space(6.0);
             ui.label(semibold(&name, 15.0));
             ui.add_space(4.0);
-            ui.label(body(t(copy.detail)));
+            ui.label(body(detail));
             ui.add_space(16.0);
             ui.vertical(|ui| {
-                if danger_button(ui, t(copy.action), 380.0).clicked() {
+                if danger_button(ui, t(action), 380.0).clicked() {
                     confirmed = true;
                 }
                 if AgentApp::ghost_button(ui, t(Key::CommonCancel)).clicked() {
@@ -444,10 +523,25 @@ pub(crate) fn network_confirm_dialog(
             });
         });
     if confirmed {
-        if is_leave {
-            let _ = actions.send(Action::NetworkLeave(id));
-        } else {
-            let _ = actions.send(Action::NetworkClose(id));
+        match send {
+            ConfirmSend::Leave(id) => {
+                let _ = actions.send(Action::NetworkLeave(id));
+            }
+            ConfirmSend::Close(id) => {
+                let _ = actions.send(Action::NetworkClose(id));
+            }
+            ConfirmSend::Remove {
+                network_id,
+                peer_id,
+            } => {
+                let _ = actions.send(Action::NetworkRemoveMember {
+                    network_id,
+                    peer_id,
+                });
+            }
+            ConfirmSend::Away => {
+                let _ = actions.send(Action::Away);
+            }
         }
         model.confirm = None;
     } else if cancel {

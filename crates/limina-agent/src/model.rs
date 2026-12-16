@@ -74,7 +74,9 @@ pub enum View {
     Status,
     Pairing,
     Layout,
+    Networks,
     Settings,
+    About,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +130,8 @@ pub struct Model {
     pub windows_service_installed: bool,
     pub public_network: bool,
     pub confirm: Option<ConfirmKind>,
+    pub network_switcher_open: bool,
+    pub update_check: crate::update::UpdateCheckState,
     pub auto_resume_pending: bool,
     pub pairing_return: View,
     pub diagnostics_open: bool,
@@ -857,8 +861,28 @@ pub fn shortcut_row_errors(rows: &[ShortcutRow]) -> Vec<Option<String>> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmKind {
-    LeaveNetwork { id: String, name: String },
-    CloseNetwork { id: String, name: String },
+    LeaveNetwork {
+        id: String,
+        name: String,
+    },
+    CloseNetwork {
+        id: String,
+        name: String,
+    },
+    RemoveMember {
+        network_id: String,
+        network_name: String,
+        peer_id: String,
+        device_name: String,
+    },
+    HeadlessAway {
+        id: String,
+        name: String,
+    },
+    HeadlessLeave {
+        id: String,
+        name: String,
+    },
 }
 
 impl Default for Model {
@@ -887,6 +911,8 @@ impl Default for Model {
             windows_service_installed: false,
             public_network: false,
             confirm: None,
+            network_switcher_open: false,
+            update_check: crate::update::UpdateCheckState::Idle,
             auto_resume_pending: false,
             pairing_return: View::Layout,
             diagnostics_open: false,
@@ -930,7 +956,9 @@ pub enum Action {
         result: Box<Result<Reply, String>>,
     },
     ShowLayout,
+    ShowNetworks,
     ShowSettings,
+    ShowAbout,
     SetDeviceName(String),
     UpdateSettings(SettingsPatch),
     SetTopology {
@@ -943,6 +971,15 @@ pub enum Action {
     NetworkLeave(String),
     NetworkClose(String),
     NetworkRename(String),
+    NetworkRemoveMember {
+        network_id: String,
+        peer_id: String,
+    },
+    CheckForUpdate,
+    UpdateCheckResult {
+        token: u64,
+        result: Result<crate::update::UpdateOutcome, String>,
+    },
     Discover,
     Discovered {
         token: u64,
@@ -1154,13 +1191,17 @@ pub fn editable_local_device_name(status: &Status) -> String {
         .unwrap_or_default()
 }
 
-pub fn editable_active_network_name(status: &Status) -> String {
+pub fn editable_network_name(status: &Status, id: &str) -> String {
     status
-        .active_network
-        .as_deref()
-        .and_then(|id| status.networks.iter().find(|network| network.id == id))
+        .networks
+        .iter()
+        .find(|network| network.id == id)
         .map(|network| network.name.trim().to_owned())
         .unwrap_or_default()
+}
+
+pub fn local_input_missing(status: &Status) -> bool {
+    status.local_input_present == Some(false)
 }
 
 pub fn service_online(model: &Model) -> bool {
@@ -1243,6 +1284,7 @@ pub fn action_clears_notice(action: &Action) -> bool {
             | Action::Discovered { .. }
             | Action::PairStartResult { .. }
             | Action::PairConnectResult { .. }
+            | Action::UpdateCheckResult { .. }
             | Action::LoadNodeLog
             | Action::StatusUpdate { .. }
             | Action::StatusSubscriptionError(_)
@@ -3269,6 +3311,65 @@ mod tests {
             Some("Office")
         );
         assert!(!model.busy);
+    }
+
+    #[test]
+    fn apply_server_status_preserves_inactive_network_rename_draft() {
+        let mut model = Model {
+            server: ServerState {
+                status: Status {
+                    role: "local".to_owned(),
+                    active_network: Some("net-1".to_owned()),
+                    networks: vec![limina_ipc::NetworkView {
+                        id: "net-1".to_owned(),
+                        name: "Home".to_owned(),
+                        active: true,
+                        closed: false,
+                        membership_epoch: 1,
+                        members: Vec::new(),
+                        topology: None,
+                    }],
+                    ..Default::default()
+                },
+            },
+            draft: UiDraftState {
+                network_name_draft: Some("Office Draft".to_owned()),
+                network_name_target: Some("net-2".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let status = Status {
+            role: "local".to_owned(),
+            active_network: Some("net-1".to_owned()),
+            networks: vec![
+                limina_ipc::NetworkView {
+                    id: "net-1".to_owned(),
+                    name: "Home".to_owned(),
+                    active: true,
+                    closed: false,
+                    membership_epoch: 1,
+                    members: Vec::new(),
+                    topology: None,
+                },
+                limina_ipc::NetworkView {
+                    id: "net-2".to_owned(),
+                    name: "Office".to_owned(),
+                    active: false,
+                    closed: false,
+                    membership_epoch: 1,
+                    members: Vec::new(),
+                    topology: None,
+                },
+            ],
+            ..Default::default()
+        };
+        apply_server_status(&mut model, status, None);
+        assert_eq!(
+            model.draft.network_name_draft.as_deref(),
+            Some("Office Draft")
+        );
+        assert_eq!(model.draft.network_name_target.as_deref(), Some("net-2"));
     }
 
     #[test]

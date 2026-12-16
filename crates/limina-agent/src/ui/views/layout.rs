@@ -2,8 +2,8 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
 use crate::model::{
-    Action, DeviceDirectory, Model, action_enabled, editable_active_network_name,
-    normalized_network_name, topology_edit_action,
+    Action, ConfirmKind, DeviceDirectory, Model, action_enabled, editable_network_name,
+    local_input_missing, normalized_network_name, topology_edit_action,
 };
 
 pub(crate) use crate::model::peer_hex;
@@ -13,7 +13,7 @@ use super::super::canvas::{
     CanvasEpoch, CanvasResetTarget, canvas_shapes, side_aligned_position,
     topology_canvas_with_reset,
 };
-use super::super::modals::{danger_button, network_switcher};
+use super::super::modals::danger_button;
 use super::super::theme::*;
 use super::status::{device_name_control, pending_indicator};
 
@@ -115,10 +115,8 @@ fn apply_copy_id(ctx: &egui::Context, model: &mut Model, id: &str) {
 
 fn single_device_card(
     ui: &mut egui::Ui,
-    model: &mut Model,
     local: limina_proto::PeerId,
     connected: bool,
-    actions: &UnboundedSender<Action>,
     copied_id: &mut Option<String>,
 ) {
     let full_id = peer_hex(local);
@@ -138,13 +136,6 @@ fn single_device_card(
             };
             ui.label(secondary(status));
         });
-        ui.add_space(8.0);
-        device_name_control(ui, model, actions);
-        ui.add_space(12.0);
-        let width = ui.available_width();
-        if AgentApp::primary_button(ui, t(Key::CommonAddDevice), width).clicked() {
-            let _ = actions.send(Action::Pair);
-        }
     });
 }
 
@@ -211,24 +202,21 @@ fn side_display(side: limina_proto::Side) -> Key {
         limina_proto::Side::Bottom => Key::CommonSideBottom,
     }
 }
-fn network_name_control(
+pub(crate) fn network_name_control(
     ui: &mut egui::Ui,
     model: &mut Model,
     network: &limina_ipc::NetworkView,
     actions: &UnboundedSender<Action>,
+    label_key: Key,
 ) {
-    if model
-        .draft
-        .network_name_target
-        .as_deref()
-        .is_some_and(|target| target != network.id)
-    {
-        model.draft.network_name_draft = None;
-        model.draft.network_name_target = None;
-    }
-    if let Some(mut draft) = model.draft.network_name_draft.clone() {
+    let editing = model.draft.network_name_target.as_deref() == Some(network.id.as_str())
+        && model.draft.network_name_draft.is_some();
+    if editing {
+        let Some(mut draft) = model.draft.network_name_draft.clone() else {
+            return;
+        };
         ui.horizontal_wrapped(|ui| {
-            ui.label(label(t(Key::LayoutActiveNetwork)));
+            ui.label(label(t(label_key)));
         });
         ui.add_space(3.0);
         let mut submit = false;
@@ -276,10 +264,10 @@ fn network_name_control(
         }
     } else {
         ui.horizontal_wrapped(|ui| {
-            ui.label(label(t(Key::LayoutActiveNetwork)));
+            ui.label(label(t(label_key)));
             if !model.busy && AgentApp::secondary_button(ui, t(Key::CommonRename), 86.0).clicked() {
                 model.draft.network_name_draft =
-                    Some(editable_active_network_name(&model.server.status));
+                    Some(editable_network_name(&model.server.status, &network.id));
                 model.draft.network_name_target = Some(network.id.clone());
                 model.error = None;
             }
@@ -343,6 +331,8 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     ui.add_space(16.0);
     ui.label(display(t(Key::LayoutTitle), 29.0));
     ui.add_space(6.0);
+    ui.label(body(t(Key::LayoutDescription)));
+    ui.add_space(8.0);
     layout_legend(ui);
     ui.add_space(12.0);
     let Some(active) = model.server.status.active_network.clone() else {
@@ -356,14 +346,10 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 ui.add_space(4.0);
                 ui.label(body(t(Key::LayoutNoActiveNetworkDetail)));
                 ui.add_space(12.0);
-                if AgentApp::primary_button(ui, t(Key::CommonAddDevice), 150.0).clicked() {
-                    let _ = actions.send(Action::Pair);
-                }
-                if AgentApp::secondary_button(ui, t(Key::CommonNewNetwork), 130.0).clicked() {
-                    let _ = actions.send(Action::NetworkCreate);
+                if AgentApp::primary_button(ui, t(Key::NetworksTitle), 160.0).clicked() {
+                    let _ = actions.send(Action::ShowNetworks);
                 }
             });
-        network_switcher(ui, model, actions);
         return;
     };
     let Some(network) = model
@@ -376,21 +362,15 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     else {
         return;
     };
-    let Some(announce) = model.server.status.topology.clone() else {
-        ui.label(body(t(Key::LayoutTopologyUnavailable)));
-        return;
-    };
-    let topology = match limina_layout::Topology::from_announcement(announce) {
-        Ok(topology) => topology,
-        Err(_) => {
-            ui.label(egui::RichText::new(t(Key::LayoutInvalid)).color(ERROR));
-            return;
-        }
-    };
+    let network_label = i18n::display_network_name(&network.name).to_owned();
+    let headless = local_input_missing(&model.server.status);
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        network_name_control(ui, model, &network, actions);
-        let count = topology.nodes().len().to_string();
+        network_name_control(ui, model, &network, actions, Key::LayoutActiveNetwork);
+        ui.add_space(8.0);
+        device_name_control(ui, model, actions);
+        ui.add_space(6.0);
+        let count = network.member_count().to_string();
         ui.label(secondary(i18n::format(
             Key::CommonMembers,
             &[("count", count.as_str())],
@@ -417,25 +397,67 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
         if AgentApp::secondary_button(ui, t(Key::CommonAddDevice), 130.0).clicked() {
             let _ = actions.send(Action::Pair);
         }
-        if AgentApp::secondary_button(ui, t(Key::CommonNewNetwork), 116.0).clicked() {
-            let _ = actions.send(Action::NetworkCreate);
+        if model.server.status.presence == "away" {
+            let enabled = action_enabled(model, &Action::ResumeNetwork);
+            if AgentApp::secondary_button_enabled(ui, t(Key::StatusResumeNetwork), 124.0, enabled)
+                .clicked()
+            {
+                let _ = actions.send(Action::ResumeNetwork);
+            }
+            if !enabled {
+                pending_indicator(ui);
+            }
+        } else {
+            let enabled = action_enabled(model, &Action::Away);
+            if AgentApp::secondary_button_enabled(ui, t(Key::StatusAway), 118.0, enabled).clicked()
+            {
+                if headless {
+                    model.confirm = Some(ConfirmKind::HeadlessAway {
+                        id: network.id.clone(),
+                        name: network_label.clone(),
+                    });
+                } else {
+                    let _ = actions.send(Action::Away);
+                }
+            }
+            if !enabled {
+                pending_indicator(ui);
+            }
         }
         if danger_button(ui, t(Key::CommonLeaveNetwork), 130.0).clicked() {
-            model.confirm = Some(crate::model::ConfirmKind::LeaveNetwork {
-                id: network.id.clone(),
-                name: i18n::display_network_name(&network.name).to_owned(),
+            model.confirm = Some(if headless {
+                ConfirmKind::HeadlessLeave {
+                    id: network.id.clone(),
+                    name: network_label.clone(),
+                }
+            } else {
+                ConfirmKind::LeaveNetwork {
+                    id: network.id.clone(),
+                    name: network_label.clone(),
+                }
             });
         }
         if danger_button(ui, t(Key::CommonCloseNetwork), 150.0).clicked() {
-            model.confirm = Some(crate::model::ConfirmKind::CloseNetwork {
+            model.confirm = Some(ConfirmKind::CloseNetwork {
                 id: network.id.clone(),
-                name: i18n::display_network_name(&network.name).to_owned(),
+                name: network_label.clone(),
             });
         }
     });
     ui.add_space(14.0);
     ui.label(label(t(Key::LayoutDevices)));
     ui.add_space(6.0);
+    let Some(announce) = model.server.status.topology.clone() else {
+        ui.label(body(t(Key::LayoutTopologyUnavailable)));
+        return;
+    };
+    let topology = match limina_layout::Topology::from_announcement(announce) {
+        Ok(topology) => topology,
+        Err(_) => {
+            ui.label(egui::RichText::new(t(Key::LayoutInvalid)).color(ERROR));
+            return;
+        }
+    };
 
     let local = parse_peer_id(&model.server.status.local_peer_id);
     let names = DeviceDirectory::from_status(&model.server.status);
@@ -449,6 +471,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
         )
     });
     let mut copied_id: Option<String> = None;
+    let mut remove_member: Option<(String, String, String, String)> = None;
     let mut edit: Option<(
         limina_proto::PeerId,
         limina_proto::Side,
@@ -458,10 +481,8 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
         if let (Some(node), Some(local)) = (nodes.first(), local) {
             single_device_card(
                 ui,
-                model,
                 local,
                 node.presence == limina_proto::NodePresence::Active,
-                actions,
                 &mut copied_id,
             );
         }
@@ -616,6 +637,17 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                             pending_indicator(ui);
                         }
                     }
+                    if !is_local {
+                        ui.add_space(6.0);
+                        if danger_button(ui, t(Key::CommonRemoveFromNetwork), 150.0).clicked() {
+                            remove_member = Some((
+                                network.id.clone(),
+                                network_label.clone(),
+                                full_id.clone(),
+                                names.label(&full_id),
+                            ));
+                        }
+                    }
                 });
             ui.add_space(8.0);
         }
@@ -623,6 +655,14 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
 
     if let Some(id) = copied_id {
         apply_copy_id(ui.ctx(), model, &id);
+    }
+    if let Some((network_id, network_name, peer_id, device_name)) = remove_member {
+        model.confirm = Some(ConfirmKind::RemoveMember {
+            network_id,
+            network_name,
+            peer_id,
+            device_name,
+        });
     }
 
     if let Some((from, side, target)) = edit {
@@ -643,9 +683,6 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             }
         }
     }
-
-    ui.add_space(6.0);
-    network_switcher(ui, model, actions);
 }
 
 #[cfg(test)]
@@ -973,10 +1010,6 @@ mod tests {
             i18n::text(i18n::Lang::En, Key::CommonReconnect),
             i18n::text(i18n::Lang::Zh, Key::CommonReconnect),
         ];
-        let only_device = [
-            i18n::text(i18n::Lang::En, Key::LayoutOnlyThisDevice),
-            i18n::text(i18n::Lang::Zh, Key::LayoutOnlyThisDevice),
-        ];
         let add_device = [
             i18n::text(i18n::Lang::En, Key::CommonAddDevice),
             i18n::text(i18n::Lang::Zh, Key::CommonAddDevice),
@@ -1009,20 +1042,12 @@ mod tests {
                 .any(|action| matches!(action, Action::Reconnect)),
             "pending Reconnect button dispatched a duplicate"
         );
-        let title_y = centers
-            .iter()
-            .filter(|(text, _)| only_device.contains(&text.as_str()))
-            .map(|(_, center)| center.y)
-            .max_by(f32::total_cmp)
-            .expect("single-device card title missing");
         let add_pos = centers
             .iter()
-            .filter(|(text, center)| {
-                add_device.contains(&text.as_str()) && center.y > title_y + 40.0
-            })
+            .filter(|(text, _)| add_device.contains(&text.as_str()))
             .map(|(_, center)| *center)
-            .max_by(|a, b| a.y.total_cmp(&b.y))
-            .expect("single-device Add device action missing");
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("Add device action missing");
         let _ = click_at(&ctx, screen, &mut model, &actions, add_pos);
         let mut paired = false;
         while let Ok(action) = received.try_recv() {
@@ -1037,16 +1062,75 @@ mod tests {
     }
 
     #[test]
-    fn single_device_add_button_opens_pairing() {
+    fn headless_away_and_leave_require_confirmation() {
+        let (mut model, _) = single_device_model();
+        model.server.status.local_input_present = Some(false);
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        let away = [
+            i18n::text(i18n::Lang::En, Key::StatusAway),
+            i18n::text(i18n::Lang::Zh, Key::StatusAway),
+        ];
+        let leave = [
+            i18n::text(i18n::Lang::En, Key::CommonLeaveNetwork),
+            i18n::text(i18n::Lang::Zh, Key::CommonLeaveNetwork),
+        ];
+        let mut centers = Vec::new();
+        for _ in 0..2 {
+            let output = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
+            centers = output_text_centers(&output);
+        }
+        let away_pos = centers
+            .iter()
+            .filter(|(text, _)| away.contains(&text.as_str()))
+            .map(|(_, center)| *center)
+            .next()
+            .expect("Away control missing");
+        let _ = click_at(&ctx, screen, &mut model, &actions, away_pos);
+        assert!(matches!(
+            model.confirm,
+            Some(ConfirmKind::HeadlessAway { .. })
+        ));
+        assert!(
+            !received
+                .try_recv()
+                .is_ok_and(|action| matches!(action, Action::Away)),
+            "headless Away must wait for confirmation"
+        );
+        model.confirm = None;
+        let mut centers = Vec::new();
+        for _ in 0..2 {
+            let output = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
+            centers = output_text_centers(&output);
+        }
+        let leave_pos = centers
+            .iter()
+            .filter(|(text, _)| leave.contains(&text.as_str()))
+            .map(|(_, center)| *center)
+            .next()
+            .expect("Leave network control missing");
+        let _ = click_at(&ctx, screen, &mut model, &actions, leave_pos);
+        assert!(matches!(
+            model.confirm,
+            Some(ConfirmKind::HeadlessLeave { .. })
+        ));
+        assert!(
+            !received
+                .try_recv()
+                .is_ok_and(|action| matches!(action, Action::NetworkLeave(_))),
+            "headless Leave network must wait for confirmation"
+        );
+    }
+
+    #[test]
+    fn layout_add_device_button_opens_pairing() {
         let (mut model, _) = single_device_model();
         let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
         let ctx = egui::Context::default();
         AgentApp::install_style(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
-        let only_device = [
-            i18n::text(i18n::Lang::En, Key::LayoutOnlyThisDevice),
-            i18n::text(i18n::Lang::Zh, Key::LayoutOnlyThisDevice),
-        ];
         let add_device = [
             i18n::text(i18n::Lang::En, Key::CommonAddDevice),
             i18n::text(i18n::Lang::Zh, Key::CommonAddDevice),
@@ -1056,20 +1140,12 @@ mod tests {
             let output = layout_frame(&ctx, screen, &mut model, &actions, Vec::new());
             centers = output_text_centers(&output);
         }
-        let title_y = centers
-            .iter()
-            .filter(|(text, _)| only_device.contains(&text.as_str()))
-            .map(|(_, center)| center.y)
-            .max_by(f32::total_cmp)
-            .expect("single-device card title missing");
         let pos = centers
             .iter()
-            .filter(|(text, center)| {
-                add_device.contains(&text.as_str()) && center.y > title_y + 40.0
-            })
+            .filter(|(text, _)| add_device.contains(&text.as_str()))
             .map(|(_, center)| *center)
-            .max_by(|a, b| a.y.total_cmp(&b.y))
-            .expect("primary Add device action in the single-device card is missing");
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("Add device action is missing");
         let _ = click_at(&ctx, screen, &mut model, &actions, pos);
         let mut paired = false;
         while let Ok(action) = received.try_recv() {
@@ -1077,10 +1153,7 @@ mod tests {
                 paired = true;
             }
         }
-        assert!(
-            paired,
-            "single-device Add device button did not send Action::Pair"
-        );
+        assert!(paired, "layout Add device button did not send Action::Pair");
     }
 
     #[test]
@@ -1239,14 +1312,26 @@ mod tests {
     }
 
     #[test]
-    fn stale_network_draft_is_cleared_for_new_active_network() {
+    fn inactive_network_draft_is_preserved_and_not_rendered_in_current_network() {
         let (mut model, _) = single_device_model();
-        model.draft.network_name_draft = Some("Old Home".to_owned());
-        model.draft.network_name_target = Some("net-old".to_owned());
+        model.server.status.networks.push(limina_ipc::NetworkView {
+            id: "net-2".to_owned(),
+            name: "Office".to_owned(),
+            active: false,
+            closed: false,
+            membership_epoch: 1,
+            members: Vec::new(),
+            topology: None,
+        });
+        model.draft.network_name_draft = Some("Office Draft".to_owned());
+        model.draft.network_name_target = Some("net-2".to_owned());
         let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
         let texts = render_layout_texts(&mut model, &actions);
-        assert!(model.draft.network_name_draft.is_none());
-        assert!(model.draft.network_name_target.is_none());
+        assert_eq!(
+            model.draft.network_name_draft.as_deref(),
+            Some("Office Draft")
+        );
+        assert_eq!(model.draft.network_name_target.as_deref(), Some("net-2"));
         let save = [
             i18n::text(i18n::Lang::En, Key::CommonSave),
             i18n::text(i18n::Lang::Zh, Key::CommonSave),
@@ -1262,6 +1347,7 @@ mod tests {
         AgentApp::install_style(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
         model.draft.network_name_draft = Some("   ".to_owned());
+        model.draft.network_name_target = Some("net-1".to_owned());
         let save = [
             i18n::text(i18n::Lang::En, Key::CommonSave),
             i18n::text(i18n::Lang::Zh, Key::CommonSave),

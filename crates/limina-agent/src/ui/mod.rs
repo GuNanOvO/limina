@@ -144,7 +144,7 @@ impl AgentApp {
             .inner_margin(egui::Margin::same(28));
         egui::CentralPanel::default().frame(panel).show(ctx, |ui| {
             Self::title_bar(ui, ctx, &model, &self.actions, self.native_wayland);
-            if matches!(model.view, View::Status | View::Layout | View::Settings) {
+            if !matches!(model.view, View::Pairing) {
                 Self::nav_bar(ui, &model, &self.actions);
             }
             Self::feedback_banner(ui, &model);
@@ -155,14 +155,21 @@ impl AgentApp {
                     match model.view {
                         View::Pairing => Self::pairing_view(ui, &mut model, &self.actions),
                         View::Layout => views::layout::layout_view(ui, &mut model, &self.actions),
+                        View::Networks => {
+                            views::networks::networks_view(ui, &mut model, &self.actions)
+                        }
                         View::Settings => {
                             Self::settings_view(ui, &mut model, settings, &self.actions)
+                        }
+                        View::About => {
+                            views::about::about_view(ui, &mut model, &self.actions, &self.log_path)
                         }
                         View::Status => Self::status_view(ui, &mut model, &self.actions),
                     }
                 });
         });
         modals::network_confirm_dialog(ctx, &mut model, &self.actions);
+        modals::network_switcher_modal(ctx, &mut model, &self.actions);
         modals::diagnostics_dialog(&self.log_path, &mut self.diagnostics_error, ctx, &mut model);
         if self.quitting {
             egui::Modal::new(egui::Id::new("quitting-modal"))
@@ -278,12 +285,14 @@ mod tests {
             "status",
             "layout",
             "pairing",
+            "networks",
             "settings",
             "dialog",
             "network",
             "setup",
             "notice",
             "diagnostics",
+            "about",
             "error",
         ]
         .iter()

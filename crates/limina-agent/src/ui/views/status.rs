@@ -8,7 +8,6 @@ use crate::model::{
 };
 
 use super::super::AgentApp;
-use super::super::modals::danger_button;
 use super::super::theme::*;
 
 fn offline_detail_key() -> Key {
@@ -357,32 +356,13 @@ fn status_header(
     ui.label(body(detail));
 }
 
-fn inactive_network_list(ui: &mut egui::Ui, model: &Model, actions: &UnboundedSender<Action>) {
-    let inactive: Vec<_> = model
+fn has_saved_networks(model: &Model) -> bool {
+    model
         .server
         .status
         .networks
         .iter()
-        .filter(|network| !network.active && !network.closed)
-        .cloned()
-        .collect();
-    if inactive.is_empty() {
-        return;
-    }
-    ui.add_space(10.0);
-    ui.label(label(t(Key::StatusOtherNetworks)));
-    ui.add_space(4.0);
-    for network in inactive {
-        ui.horizontal(|ui| {
-            ui.label(semibold(
-                i18n::display_network_name(&network.name),
-                BODY_SIZE,
-            ));
-            if AgentApp::secondary_button(ui, t(Key::CommonActivate), 86.0).clicked() {
-                let _ = actions.send(Action::NetworkActivate(network.id.clone()));
-            }
-        });
-    }
+        .any(|network| !network.closed)
 }
 
 fn status_controls(
@@ -422,42 +402,19 @@ fn status_controls(
                 pending_indicator(ui);
             }
         }
-        if has_network {
-            if model.server.status.presence == "away" {
-                let enabled = action_enabled(model, &Action::ResumeNetwork);
-                if AgentApp::secondary_button_enabled(
-                    ui,
-                    t(Key::StatusResumeNetwork),
-                    124.0,
-                    enabled,
-                )
-                .clicked()
-                {
-                    let _ = actions.send(Action::ResumeNetwork);
-                }
-                if !enabled {
-                    pending_indicator(ui);
-                }
-            } else if model.server.status.presence == "active" {
-                let enabled = action_enabled(model, &Action::Away);
-                if AgentApp::secondary_button_enabled(ui, t(Key::StatusAway), 118.0, enabled)
-                    .clicked()
-                {
-                    let _ = actions.send(Action::Away);
-                }
-                if !enabled {
-                    pending_indicator(ui);
-                }
-            }
-            let enabled = action_enabled(model, &Action::Reconnect);
-            if AgentApp::secondary_button_enabled(ui, t(Key::CommonReconnect), 112.0, enabled)
-                .clicked()
-            {
-                let _ = actions.send(Action::Reconnect);
-            }
-            if !enabled {
-                pending_indicator(ui);
-            }
+        if crate::model::service_online(model)
+            && has_saved_networks(model)
+            && AgentApp::secondary_button(ui, t(Key::StatusSwitchNetwork), 120.0).clicked()
+        {
+            model.network_switcher_open = true;
+        }
+        let enabled = action_enabled(model, &Action::Reconnect);
+        if AgentApp::secondary_button_enabled(ui, t(Key::CommonReconnect), 112.0, enabled).clicked()
+        {
+            let _ = actions.send(Action::Reconnect);
+        }
+        if !enabled {
+            pending_indicator(ui);
         }
     });
 }
@@ -465,35 +422,6 @@ fn status_controls(
 pub(crate) fn pending_indicator(ui: &mut egui::Ui) {
     ui.spinner();
     ui.label(secondary(t(Key::CommonWorking)));
-}
-
-fn destructive_network_actions(
-    ui: &mut egui::Ui,
-    model: &mut Model,
-    network: Option<&(String, String)>,
-) {
-    let Some((id, name)) = network else {
-        return;
-    };
-    ui.add_space(18.0);
-    ui.separator();
-    ui.add_space(6.0);
-    ui.label(label(t(Key::StatusNetworkActions)));
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        if danger_button(ui, t(Key::CommonLeaveNetwork), 130.0).clicked() {
-            model.confirm = Some(crate::model::ConfirmKind::LeaveNetwork {
-                id: id.clone(),
-                name: name.clone(),
-            });
-        }
-        if danger_button(ui, t(Key::CommonCloseNetwork), 130.0).clicked() {
-            model.confirm = Some(crate::model::ConfirmKind::CloseNetwork {
-                id: id.clone(),
-                name: name.clone(),
-            });
-        }
-    });
 }
 
 fn emergency_footer(ui: &mut egui::Ui, model: &Model) {
@@ -574,14 +502,30 @@ fn welcome_status_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unbounded
     ui.add_space(18.0);
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        device_name_control(ui, model, actions);
+        AgentApp::status_row(
+            ui,
+            t(Key::StatusDevice),
+            &local_device_label(&model.server.status),
+            false,
+        );
         ui.add_space(12.0);
         let width = ui.available_width();
-        if AgentApp::primary_button(ui, t(Key::CommonAddDevice), width).clicked() {
+        if AgentApp::primary_button(ui, t(Key::StatusShowCode), width).clicked() {
             let _ = actions.send(Action::Pair);
+            let _ = actions.send(Action::StartPairing);
+        }
+        ui.add_space(6.0);
+        if AgentApp::secondary_button(ui, t(Key::StatusConnectOther), width).clicked() {
+            let _ = actions.send(Action::Pair);
+            let _ = actions.send(Action::Discover);
         }
     });
-    inactive_network_list(ui, model, actions);
+    if crate::model::service_online(model) && has_saved_networks(model) {
+        ui.add_space(10.0);
+        if AgentApp::secondary_button(ui, t(Key::StatusSwitchNetwork), 150.0).clicked() {
+            model.network_switcher_open = true;
+        }
+    }
 }
 
 fn single_device_status_view(
@@ -603,7 +547,12 @@ fn single_device_status_view(
     ui.add_space(14.0);
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        device_name_control(ui, model, actions);
+        AgentApp::status_row(
+            ui,
+            t(Key::StatusDevice),
+            &local_device_label(&model.server.status),
+            false,
+        );
         ui.add_space(4.0);
         AgentApp::status_row(
             ui,
@@ -625,8 +574,6 @@ fn single_device_status_view(
         }
     });
     status_controls(ui, model, actions, network.is_some(), false, false);
-    destructive_network_actions(ui, model, network.as_ref());
-    inactive_network_list(ui, model, actions);
     emergency_footer(ui, model);
 }
 
@@ -661,7 +608,12 @@ fn multi_device_status_view(
     let count = paired_device_count(&model.server.status).to_string();
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        device_name_control(ui, model, actions);
+        AgentApp::status_row(
+            ui,
+            t(Key::StatusDevice),
+            &local_device_label(&model.server.status),
+            false,
+        );
         ui.add_space(4.0);
         AgentApp::status_row(
             ui,
@@ -685,8 +637,6 @@ fn multi_device_status_view(
     });
     ui.add_space(14.0);
     status_controls(ui, model, actions, network.is_some(), true, true);
-    destructive_network_actions(ui, model, network.as_ref());
-    inactive_network_list(ui, model, actions);
     emergency_footer(ui, model);
 }
 
@@ -927,7 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_reconnect_disables_status_reconnect_and_keeps_away_usable() {
+    fn pending_reconnect_disables_status_reconnect_and_keeps_switch_network_usable() {
         let mut model = online_multi_model();
         model.pending_action = Some(crate::model::PendingAction::Reconnect);
         let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -942,9 +892,9 @@ mod tests {
             i18n::text(Lang::En, Key::CommonReconnect),
             i18n::text(Lang::Zh, Key::CommonReconnect),
         ];
-        let away = [
-            i18n::text(Lang::En, Key::StatusAway),
-            i18n::text(Lang::Zh, Key::StatusAway),
+        let switch_network = [
+            i18n::text(Lang::En, Key::StatusSwitchNetwork),
+            i18n::text(Lang::Zh, Key::StatusSwitchNetwork),
         ];
         let mut centers = Vec::new();
         for _ in 0..2 {
@@ -977,22 +927,59 @@ mod tests {
                 .any(|action| matches!(action, Action::Reconnect)),
             "pending Reconnect button dispatched a duplicate"
         );
-        let away_pos = centers
+        let switch_pos = centers
             .iter()
-            .filter(|(text, _)| away.contains(&text.as_str()))
+            .filter(|(text, _)| switch_network.contains(&text.as_str()))
             .map(|(_, center)| *center)
             .next()
-            .expect("status Away control missing");
-        click_status_control(&ctx, screen, &mut model, &actions, away_pos);
-        let mut away_sent = false;
-        while let Ok(action) = received.try_recv() {
-            if matches!(action, Action::Away) {
-                away_sent = true;
+            .expect("status Switch network control missing");
+        click_status_control(&ctx, screen, &mut model, &actions, switch_pos);
+        assert!(
+            model.network_switcher_open,
+            "unrelated Switch network action was disabled by pending Reconnect"
+        );
+    }
+
+    #[test]
+    fn welcome_with_saved_networks_opens_network_switcher() {
+        let mut model = online_multi_model();
+        model.server.status.active_network = None;
+        model.server.status.peers.clear();
+        model.server.status.networks = vec![limina_ipc::NetworkView {
+            id: "net-2".to_owned(),
+            name: "Office".to_owned(),
+            active: false,
+            closed: false,
+            membership_epoch: 1,
+            members: Vec::new(),
+            topology: None,
+        }];
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        let switch_network = [
+            i18n::text(Lang::En, Key::StatusSwitchNetwork),
+            i18n::text(Lang::Zh, Key::StatusSwitchNetwork),
+        ];
+        let mut centers = Vec::new();
+        for _ in 0..2 {
+            let output = status_frame(&ctx, screen, &mut model, &actions, Vec::new());
+            centers.clear();
+            for clipped in &output.shapes {
+                collect_text_centers(&clipped.shape, &mut centers);
             }
         }
+        let switch_pos = centers
+            .iter()
+            .filter(|(text, _)| switch_network.contains(&text.as_str()))
+            .map(|(_, center)| *center)
+            .next()
+            .expect("welcome Switch network control missing");
+        click_status_control(&ctx, screen, &mut model, &actions, switch_pos);
         assert!(
-            away_sent,
-            "unrelated Away action was disabled by pending Reconnect"
+            model.network_switcher_open,
+            "Switch network did not open the network chooser"
         );
     }
 
