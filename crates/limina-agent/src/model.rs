@@ -513,7 +513,7 @@ impl ReceiverSettings {
         if let Err(err) = parse_shortcut(&input) {
             return Some(i18n::format(
                 Key::SettingsShortcutInvalid,
-                &[("error", &err.to_string())],
+                &[("error", &shortcut_reason_text(err.reason))],
             ));
         }
         if self.emergency_single_key && !shortcut_is_single_key(&input) {
@@ -744,6 +744,28 @@ impl ReceiverSettings {
     }
 }
 
+fn shortcut_reason_text(reason: &str) -> String {
+    let key = match reason {
+        "empty component" => Key::SettingsShortcutReasonEmpty,
+        "unknown key" => Key::SettingsShortcutReasonUnknown,
+        "duplicate key" => Key::SettingsShortcutReasonDuplicate,
+        "chord has too many keys" => Key::SettingsShortcutReasonTooMany,
+        "chord must include a non-modifier key" => Key::SettingsShortcutReasonNeedChord,
+        "Power is reserved by the system" => Key::SettingsShortcutReasonReservedPower,
+        "Sleep/WakeUp/Suspend is reserved by the system" => {
+            Key::SettingsShortcutReasonReservedSleep
+        }
+        "SysRq/Print Screen is reserved by the system" => Key::SettingsShortcutReasonReservedSysrq,
+        "Ctrl+Alt+Delete/Backspace is reserved by the system" => {
+            Key::SettingsShortcutReasonReservedCtrlAltDel
+        }
+        "Ctrl+Alt+F1..F12 is reserved by the system" => Key::SettingsShortcutReasonReservedCtrlAltF,
+        "Super+L is reserved by the desktop" => Key::SettingsShortcutReasonReservedSuperL,
+        _ => return reason.to_owned(),
+    };
+    t(key).to_owned()
+}
+
 /// Immediate validation for the structured editor. A trailing empty slot is
 /// an editing affordance; an empty slot in the middle is incomplete.
 pub fn shortcut_row_errors(rows: &[ShortcutRow]) -> Vec<Option<String>> {
@@ -759,13 +781,13 @@ pub fn shortcut_row_errors(rows: &[ShortcutRow]) -> Vec<Option<String>> {
         match parse_shortcut(&input) {
             Err(err) => errors.push(Some(i18n::format(
                 Key::SettingsShortcutInvalid,
-                &[("error", &err.to_string())],
+                &[("error", &shortcut_reason_text(err.reason))],
             ))),
             Ok(shortcut) => {
                 if let Some(reason) = shortcut.reserved_reason() {
                     errors.push(Some(i18n::format(
                         Key::SettingsShortcutReserved,
-                        &[("reason", reason)],
+                        &[("reason", &shortcut_reason_text(reason))],
                     )));
                 } else if seen.iter().any(|existing| existing.same_chord(&shortcut)) {
                     errors.push(Some(t(Key::SettingsShortcutDuplicate).to_owned()));
@@ -1350,6 +1372,23 @@ pub fn tray_status_label(status: &Status) -> String {
         return t(Key::TrayStatusOffline).to_owned();
     }
     let device = local_device_label(status);
+    if status.capture == "on"
+        && let Some(target) = status
+            .outbound
+            .as_ref()
+            .map(|lease| lease.target.as_str())
+            .or(status.peer.as_deref())
+        && !target.trim().is_empty()
+        && !target
+            .trim()
+            .eq_ignore_ascii_case(status.local_peer_id.trim())
+    {
+        let peer = DeviceDirectory::from_status(status).label(target);
+        return i18n::format(
+            Key::TrayStatusControlling,
+            &[("device", &device), ("peer", &peer)],
+        );
+    }
     let state = if status.capture == "on" {
         t(Key::TrayStatusActive)
     } else {
@@ -3709,6 +3748,18 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(tray_status_label(&active), "Studio · Sharing input");
+        let remote_id = "02020202020202020202020202020202";
+        let controlling = Status {
+            peer: Some(remote_id.to_owned()),
+            peers: vec![limina_ipc::PeerView {
+                peer_id: remote_id.to_owned(),
+                name: "Desk".to_owned(),
+                address: None,
+                connected: true,
+            }],
+            ..active.clone()
+        };
+        assert_eq!(tray_status_label(&controlling), "Studio · Controlling Desk");
         let paused = Status {
             capture: "off".to_owned(),
             ..active.clone()

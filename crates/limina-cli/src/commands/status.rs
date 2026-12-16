@@ -4,8 +4,8 @@ use std::process::ExitCode;
 use limina_ipc::{Command, Reply, Status};
 
 use crate::support::{
-    fail, fail_for, fail_reply_for, fetch_status_detailed, json_or_fail, send, short_id,
-    status_detail_lines, status_summary_lines,
+    fail, fail_for, fail_reply_for, fetch_status_detailed, json_or_fail, output_summary_lines,
+    send, short_id, status_detail_lines, status_summary_lines,
 };
 
 fn status_summary_reply_lines(reply: &Reply) -> Result<Vec<String>, String> {
@@ -123,6 +123,9 @@ fn peer_lines(status: &Status) -> Vec<String> {
         short_id(&status.local_peer_id),
         "-"
     ));
+    for line in output_summary_lines(status, &status.local_peer_id) {
+        lines.push(format!("  {line}"));
+    }
     for peer in &status.peers {
         lines.push(format!(
             "{:<16} {:<9} {:<8} {:<24}",
@@ -135,6 +138,9 @@ fn peer_lines(status: &Status) -> Vec<String> {
             short_id(&peer.peer_id),
             fit_column(peer.address.as_deref().unwrap_or("-"), 24)
         ));
+        for line in output_summary_lines(status, &peer.peer_id) {
+            lines.push(format!("  {line}"));
+        }
     }
     lines
 }
@@ -144,7 +150,7 @@ mod tests {
     use super::*;
     use crate::support::{hex, short_id, status_summary_lines};
     use crate::test_support::peer;
-    use limina_ipc::{LeaseView, NetworkView, PeerView};
+    use limina_ipc::{LeaseView, NetworkView, PeerOutputs, PeerView};
 
     #[test]
     fn status_summary_uses_device_names_and_omits_raw_detail() {
@@ -409,6 +415,59 @@ mod tests {
             ..Status::default()
         };
         assert!(peer_lines(&unnamed)[1].contains("Unnamed device"));
+    }
+
+    #[test]
+    fn peer_lines_show_output_ids_and_resolutions() {
+        let local_id = hex(&peer(1).0);
+        let remote_id = hex(&peer(2).0);
+        let status = Status {
+            local_peer_id: local_id.clone(),
+            local_name: Some("Studio".to_owned()),
+            peers: vec![PeerView {
+                peer_id: remote_id.clone(),
+                name: "Desk".to_owned(),
+                address: Some("192.0.2.20:7381".to_owned()),
+                connected: true,
+            }],
+            peer_outputs: vec![
+                PeerOutputs {
+                    peer_id: local_id.clone(),
+                    revision: 1,
+                    outputs: vec![limina_proto::OutputAnnounce {
+                        id: 0,
+                        x: 0,
+                        y: 0,
+                        width: 2560,
+                        height: 1600,
+                        scale_milli: 1500,
+                        seat: "seat0".to_owned(),
+                    }],
+                },
+                PeerOutputs {
+                    peer_id: remote_id.clone(),
+                    revision: 1,
+                    outputs: vec![limina_proto::OutputAnnounce {
+                        id: 1,
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                        scale_milli: 1000,
+                        seat: "seat0".to_owned(),
+                    }],
+                },
+            ],
+            ..Status::default()
+        };
+        let lines = peer_lines(&status);
+        let text = lines.join("\n");
+        assert!(text.contains("output 0: 2560x1600@150%"));
+        assert!(text.contains("output 1: 1920x1080@100%"));
+        assert!(lines.iter().all(|line| line.chars().count() <= 80));
+        let verbose = crate::support::status_detail_lines(&status).join("\n");
+        assert!(verbose.contains("Studio output 0: 2560x1600@150%"));
+        assert!(verbose.contains("Desk output 1: 1920x1080@100%"));
     }
 
     #[test]

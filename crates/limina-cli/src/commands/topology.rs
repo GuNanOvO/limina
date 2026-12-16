@@ -210,7 +210,7 @@ fn move_topology_node(socket: &Path, name_or_id: &str, x: i32, y: i32, json: boo
             return fail_for(
                 json,
                 format!(
-                    "daemon reported an invalid local peer id: {:?}",
+                    "daemon reported an invalid local peer id: {}",
                     status.local_peer_id
                 ),
             );
@@ -283,7 +283,7 @@ fn edit_topology(
             return fail_for(
                 json,
                 format!(
-                    "daemon reported an invalid local peer id: {:?}",
+                    "daemon reported an invalid local peer id: {}",
                     status.local_peer_id
                 ),
             );

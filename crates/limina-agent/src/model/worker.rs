@@ -180,6 +180,13 @@ pub async fn worker(
         }
         match action {
             Action::Show => {
+                // Reveal immediately; cancelling an old pairing request must
+                // never delay the window behind IPC latency.
+                if let Ok(mut model) = model.lock() {
+                    model.visible = true;
+                    model.error = None;
+                }
+                wake(&repaint, true);
                 let canceled_start = leave_pairing_if_active(
                     &socket,
                     &model,
@@ -193,9 +200,7 @@ pub async fn worker(
                         model.busy = false;
                         model.pairing_start_pending = false;
                     }
-                    model.visible = true;
                     set_view(&mut model, View::Status);
-                    model.error = None;
                     reset_discovery(&mut model);
                 }
                 wake(&repaint, true);
@@ -449,6 +454,11 @@ pub async fn worker(
                 }
             }
             Action::ShowSettings => {
+                if let Ok(mut model) = model.lock() {
+                    model.visible = true;
+                    model.error = None;
+                }
+                wake(&repaint, true);
                 let canceled_start = leave_pairing_if_active(
                     &socket,
                     &model,
@@ -462,9 +472,7 @@ pub async fn worker(
                         model.busy = false;
                         model.pairing_start_pending = false;
                     }
-                    model.visible = true;
                     set_view(&mut model, View::Settings);
-                    model.error = None;
                     reset_discovery(&mut model);
                     model.shortcut_capture = None;
                     model.emergency_capture = None;
@@ -484,6 +492,11 @@ pub async fn worker(
                 update_settings(&socket, &model, patch).await;
             }
             Action::ShowLayout => {
+                if let Ok(mut model) = model.lock() {
+                    model.visible = true;
+                    model.error = None;
+                }
+                wake(&repaint, true);
                 let canceled_start = leave_pairing_if_active(
                     &socket,
                     &model,
@@ -497,9 +510,7 @@ pub async fn worker(
                         model.busy = false;
                         model.pairing_start_pending = false;
                     }
-                    model.visible = true;
                     set_view(&mut model, View::Layout);
-                    model.error = None;
                     reset_discovery(&mut model);
                 }
                 wake(&repaint, true);

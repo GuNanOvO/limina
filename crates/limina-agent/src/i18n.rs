@@ -63,7 +63,7 @@ pub fn display_device_name(name: &str) -> &str {
 
 pub fn display_network_name(name: &str) -> &str {
     if name == NEW_NETWORK_NAME {
-        t(Key::CommonNewNetwork)
+        t(Key::CommonDefaultNetworkName)
     } else {
         name
     }
@@ -279,7 +279,7 @@ mod tests {
     fn storage_sentinels_are_localized_for_display() {
         set_lang(Lang::Zh);
         assert_eq!(display_device_name("Unnamed device"), "未命名设备");
-        assert_eq!(display_network_name("New network"), "新建网络");
+        assert_eq!(display_network_name("New network"), "未命名网络");
         set_lang(Lang::En);
         assert_eq!(display_device_name("Studio"), "Studio");
         assert_eq!(display_network_name("Home"), "Home");

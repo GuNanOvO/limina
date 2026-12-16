@@ -15,10 +15,11 @@ edges.
 Limina is now a symmetric KVM mesh. There is no controller/controlled role:
 every node captures its local physical keyboard and pointer, joins the same
 peer mesh, and offers that input to the target it is currently linked to. A
-node has at most one outbound link (the node it operates) and one inbound link
-(the node operating it); both directions are independent. The target accepts
-the link and injects input. Focus is only a UI/compatibility projection of the
-outbound link, not a routing authority.
+node has one outbound link (the node it operates); inbound links are one in
+the default exclusive conflict mode and may be multiple in blend mode. The
+outbound and inbound directions are independent. The target accepts the link
+and injects input. Focus is only a UI/compatibility projection of the outbound
+link, not a routing authority.
 
 - SPAKE2 one-time-code pairing with pinned Ed25519 identities and mutual TLS;
 - network objects with member snapshots and full-mesh peer sessions; a node may
@@ -123,8 +124,9 @@ Because Tailscale/WireGuard/TUN are usually point-to-point, use
 The agent UI follows the same environment configuration.
 
 An edge crossing is resolved locally by the node producing physical input; it
-claims the peer on that side, and the target admits the claim only if it has no
-conflicting inbound lease. Capture-off targets still accept injected input and
+claims the peer on that side. In exclusive mode the target admits one inbound
+source and rejects a conflicting claim; blend mode admits multiple sources and
+lets local input coexist. Capture-off targets still accept injected input and
 can return it through their entry edge.
 
 Clipboard sync is opt-in on both sides: start `liminad --clipboard` and
@@ -132,11 +134,11 @@ Clipboard sync is opt-in on both sides: start `liminad --clipboard` and
 `install-service.ps1 -Clipboard` or select the MSI `Clipboard` feature; the
 default is off. Clipboard text, PNG images, and `text/uri-list` files are
 chunked over the reliable TCP mesh; the UDP pointer path is never used. The
-The Windows helper supports only plain Unicode text (`CF_UNICODETEXT`); it does
-not implement image or file clipboard sync, and does not advertise those
-formats (Linux helpers support text, PNG images, and `text/uri-list` files).
-Offers mentioning
-`x-kde-passwordManagerHint` are abandoned before any data is read, and received
+Windows helper supports only plain Unicode text (`CF_UNICODETEXT`); it does not
+implement image or file clipboard sync, and does not advertise those formats
+(Linux helpers support text, PNG images, and `text/uri-list` files). Offers
+mentioning `x-kde-passwordManagerHint` are abandoned before any data is read,
+and received
 files are written only to a private `$XDG_RUNTIME_DIR/limina/clipboard/`
 directory after path/hash validation.
 
@@ -165,9 +167,10 @@ Set `LIMINA_TARGET_UID` to each desktop user's UID; every node uses
 Closing the Limina window asks whether to hide it in the tray or quit when a
 tray can hide the window. Hiding only hides the window; capture and networking
 continue. Native Wayland and tray-less sessions offer quit or cancel instead,
-because the toplevel cannot be hidden there. Quitting stops capture, sends
-`Shutdown`, stops the system daemon/helper, and stops the user bridge. A signal
-from a logout or user-unit restart only sends `Suspend`, so the system services
+because the toplevel cannot be hidden there. A service-backed agent quit only
+exits the tray UI and leaves the system daemon/helper running; a portable agent
+quit sends `Shutdown` and stops its child daemon/helper/bridge. A signal from
+a logout or user-unit restart only sends `Suspend`, so the system services
 survive the session. On a single-keyboard setup,
 `Ctrl+Alt+Shift+F12` is consumed locally even when this node is not the
 outbound owner; it cancels every link touching this node and returns input

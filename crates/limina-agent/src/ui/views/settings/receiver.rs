@@ -11,6 +11,18 @@ use crate::ui::theme::*;
 
 use super::shortcuts::{capture_panel, emergency_capture_panel};
 
+fn shortcut_slot_button(ui: &mut egui::Ui, text: String, active: bool) -> egui::Response {
+    let mut button = egui::Button::new(egui::RichText::new(text).size(SECONDARY_SIZE))
+        .corner_radius(0)
+        .min_size(egui::vec2(34.0, 28.0));
+    if active {
+        button = button
+            .fill(egui::Color32::from_rgb(251, 244, 245))
+            .stroke(egui::Stroke::new(1.5_f32, ACCENT));
+    }
+    ui.add(button)
+}
+
 fn send_conflict_watchdog_patch(model: &Model, actions: &UnboundedSender<Action>) {
     if let Ok(patch) = model.receiver.conflict_watchdog_patch() {
         let _ = actions.send(Action::UpdateSettings(patch));
@@ -298,6 +310,8 @@ pub(super) fn section(
                 ui.label(muted(t(Key::SettingsEmergencyHint), SECONDARY_SIZE));
                 ui.add_space(6.0);
                 let mut start_emergency_capture: Option<usize> = None;
+                let active_emergency_slot =
+                    model.emergency_capture.as_ref().map(|capture| capture.slot);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(muted(t(Key::SettingsEmergencyShortcut), SECONDARY_SIZE));
                     for (slot_index, slot) in
@@ -311,12 +325,7 @@ pub(super) fn section(
                         } else {
                             pretty_key(slot)
                         };
-                        if ui
-                            .add(
-                                egui::Button::new(egui::RichText::new(text).size(SECONDARY_SIZE))
-                                    .corner_radius(0)
-                                    .min_size(egui::vec2(34.0, 28.0)),
-                            )
+                        if shortcut_slot_button(ui, text, active_emergency_slot == Some(slot_index))
                             .clicked()
                         {
                             start_emergency_capture = Some(slot_index);
@@ -445,6 +454,10 @@ pub(super) fn section(
                 let mut start_capture: Option<(usize, usize)> = None;
                 let mut remove_row: Option<usize> = None;
                 let mut remove_slot: Option<(usize, usize)> = None;
+                let active_shortcut_slot = model
+                    .shortcut_capture
+                    .as_ref()
+                    .map(|capture| (capture.row, capture.slot));
                 let errors = shortcut_row_errors(&model.receiver.blocked_shortcuts);
                 for (row_index, row) in model.receiver.blocked_shortcuts.iter_mut().enumerate() {
                     egui::Frame::new()
@@ -464,15 +477,12 @@ pub(super) fn section(
                                     } else {
                                         pretty_key(slot)
                                     };
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new(text).size(SECONDARY_SIZE),
-                                            )
-                                            .corner_radius(0)
-                                            .min_size(egui::vec2(34.0, 28.0)),
-                                        )
-                                        .clicked()
+                                    if shortcut_slot_button(
+                                        ui,
+                                        text,
+                                        active_shortcut_slot == Some((row_index, slot_index)),
+                                    )
+                                    .clicked()
                                     {
                                         start_capture = Some((row_index, slot_index));
                                     }

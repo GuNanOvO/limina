@@ -36,7 +36,14 @@ impl AgentApp {
         receiver::section(ui, model, actions, online);
         if model.status.capture != "on" {
             ui.add_space(10.0);
-            ui.label(secondary(t(Key::SettingsSuspendedNote)));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(secondary(t(Key::SettingsSuspendedNote)));
+                if AgentApp::secondary_button_enabled(ui, t(Key::TrayResumeCapture), 120.0, online)
+                    .clicked()
+                {
+                    let _ = actions.send(Action::Resume);
+                }
+            });
         }
         ui.add_space(10.0);
         ui.label(secondary(i18n::format(

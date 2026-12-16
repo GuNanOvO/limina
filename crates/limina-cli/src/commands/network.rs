@@ -149,6 +149,15 @@ pub(crate) fn network_command(socket: &Path, action: NetworkCommand) -> ExitCode
     send_reply(socket, &command, json)
 }
 
+fn fit_network_name(value: &str, width: usize) -> String {
+    if value.chars().count() <= width {
+        return value.to_owned();
+    }
+    let mut out: String = value.chars().take(width.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 fn network_lines(status: &Status) -> Vec<String> {
     if status.networks.is_empty() {
         return vec![
@@ -164,7 +173,7 @@ fn network_lines(status: &Status) -> Vec<String> {
     for network in &status.networks {
         lines.push(format!(
             "{:<16} {:<7} {:<7} {:<8} {}",
-            network.name,
+            fit_network_name(&network.name, 16),
             yes_no(network.active),
             yes_no(network.closed),
             network.member_count(),

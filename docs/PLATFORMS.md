@@ -13,15 +13,17 @@ or machine.
 | Edge/approach bridge | KWin script | GNOME Shell extension + bridge | XRandR/XCB bridge | service/helper backend; no desktop-edge bridge claim | unsupported |
 | Physical input capture | Linux helper (`evdev`) | Linux helper (`evdev`) | Linux helper (`evdev`) | per-session helper (low-level hooks/Raw Input) | unsupported |
 | Input injection | Linux helper (`uinput`) | Linux helper (`uinput`) | Linux helper (`uinput`) | `SendInput`; UIPI boundary applies | unsupported |
-| Lock-screen input | Linux only, explicit opt-in, bounded grace; hardware unverified | not supported as a verified path; lock screen not assumed | not verified | installed service only, explicit `admin-windows` + `remote_unlock` opt-in; QEMU-unlocked, physical hardware unverified | **unsupported** |
+| Lock-screen input | Linux only, explicit opt-in, configurable grace and no-input keep; hardware unverified | not supported as a verified path; lock screen not assumed | not verified | installed service only, explicit `admin-windows` + `remote_unlock` opt-in; QEMU-unlocked, physical hardware unverified | **unsupported** |
 | UAC / secure desktop | not applicable | not applicable | not applicable | installed service only, same explicit opt-ins; QEMU-tested secure desktop and UAC consent, physical hardware unverified | not applicable |
 | Multi-monitor / per-output topology | implemented in layout/bridge; hardware unverified | implemented in layout/bridge; hardware unverified | implemented in X11 bridge/layout; hardware unverified | display geometry code exists; hardware unverified | unsupported |
 | SSH / no-keyboard CLI configuration | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI named-pipe path implemented; Windows host/CI unverified | not applicable |
 | Signed production package | Linux packaging separate | Linux packaging separate | Linux packaging separate | unsigned development package only; no signed release or Windows run | no |
 
 “Linux only” lock-screen support means the daemon can use logind lock state and
-an explicitly enabled, source-bound 60-second grace after unlock. It does not
-mean that a lock screen can be remotely unlocked on every Linux desktop.
+an explicitly enabled, source-bound grace after unlock (configurable, with an
+explicit keep-after-unlock option and automatic keep on hosts without local
+input devices). It does not mean that a lock screen can be remotely unlocked on
+every Linux desktop.
 
 ## Linux / KDE Wayland
 
@@ -32,7 +34,8 @@ hardware verification pending.
 - `limina-bridge` forwards hints to the control endpoint.
 - `limina-helper` owns evdev/uinput and is the only input grabber/injector.
 - logind supplies active-session/lock state; remote unlock is bounded to the
-  current source and requires explicit opt-in.
+  current source, requires explicit opt-in, and supports configurable grace,
+  explicit keep-after-unlock, and automatic keep on input-less hosts.
 - Per-output topology and multi-screen edge projection are implemented in the
   layout layer; the KWin/bridge geometry path still needs a real multi-monitor
   run before it can be called verified.

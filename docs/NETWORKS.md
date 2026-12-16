@@ -23,10 +23,11 @@ pairwise mesh.
   pointer. Capture on permits local physical input to leave for a linked node;
   capture off keeps it local. Capture does not gate membership, reachability,
   or whether this node accepts injected input.
-- **Link (lease)**: a temporary, accepted association between one source and
-  one target. The source sends its captured physical input; the target injects
-  it. A node has at most one outbound link (the node it operates) and at most
-  one inbound link (the node operating it).
+- **Link (lease)**: a temporary, accepted association between a source and a
+  target. The source sends its captured physical input; the target injects it.
+  A node has one outbound link (the node it operates). Inbound links are
+  limited to one source in the default exclusive conflict mode and may include
+  multiple sources in blend mode.
 - **Focus**: the node the UI presents as the current operating target. It is a
   projection of the active link, kept for display, compatibility, and emergency
   recovery; it is not the authority that admits input.
@@ -47,9 +48,10 @@ pairwise mesh.
    first mesh connection.
 4. Every member adds missing peer records from the snapshot, pins them, and
    dials. The mesh converges to a full mesh over the active network.
-5. A node that already has an active network stores a newly joined network as
-   **inactive**. Switching networks turns local capture off, drops all existing
-   links and old mesh sessions, and reloads the new network's peers/topology.
+5. Joining a different network makes it active, turns local capture off, drops
+   existing links and old mesh sessions, and marks the previous network away
+   while preserving its stored membership. Switching back applies the same
+   transition in the other direction.
 
 ### Capture, away, leave, close
 
@@ -63,8 +65,10 @@ pairwise mesh.
 
 `Settings.auto_resume` re-enables capture after login for this user; it is a
 user preference, not a membership operation. A logout or user-unit restart
-stops capture only, so the system daemon and helper keep running. The explicit
-Quit dialog is the only path that sends `Shutdown` to the system daemon/helper.
+stops capture only, so the system daemon and helper keep running. A
+service-backed agent quit exits only the tray UI and leaves the system services
+running; a portable agent quit sends `Shutdown` to its own child daemon,
+helper, and bridge.
 
 Reconnect (`limina reconnect`, or automatic re-dial after a mesh failure)
 rebuilds mesh sessions only. It does not choose a focus target or restore a
@@ -93,28 +97,29 @@ decide membership, reachability, or whether the node accepts remote input.
   shared state, and a target does not need to enable capture in order to be
   operated.
 
-A link is directional. Each node has at most one outbound link (the node it
-operates) and at most one inbound link (the node operating it). Links on
-different nodes are independent: `A -> C` and `D -> E` can be active at the same
-time. A pair cannot hold links in both directions at once; simultaneous claims
-resolve to one direction.
+A link is directional. Each node has one outbound link (the node it operates);
+inbound links are limited to one source in exclusive mode and may include
+multiple sources in blend mode. Links on different nodes are independent:
+`A -> C` and `D -> E` can be active at the same time. A pair cannot hold links
+in both directions at once; simultaneous claims resolve to one direction.
 
 The tray and `limina status` show the machine this node is operating
 (outbound) and the machine operating it (inbound).
 
 The target, not the source, decides whether to accept a link. It refuses a
 claim when the node is away, locked without explicit opt-in, already controlled
-by another source, or in cooldown after local preemption. It ends an active
-inbound link when the node becomes away, locks without explicit opt-in, or
-loses the peer. A source that is refused, times out, or loses the connection
-stops forwarding and keeps input local. Refusal and drop reasons are reported
-in status and UI, not only in logs.
+by another source in exclusive mode, or in cooldown after local preemption. It
+ends active inbound links when the node becomes away, locks without explicit
+opt-in, or loses the peer. A source that is refused, times out, or loses the
+connection stops forwarding and keeps input local. Refusal and drop reasons
+are reported in status and UI, not only in logs.
 
-Local physical input on an injected target takes priority. A local key or
-button cancels the inbound link, releases injected keys and buttons, and keeps
-the node local; with pointer preemption enabled, pointer movement does the
-same. The source returns to local input and does not gain control of the target
-in exchange.
+In exclusive mode, local physical input on an injected target takes priority:
+a local key or button cancels the inbound link, releases injected keys and
+buttons, and keeps the node local; with pointer preemption enabled, pointer
+movement does the same. The source returns to local input and does not gain
+control of the target in exchange. In blend mode local and remote input
+coexist, and multiple accepted sources can operate the target concurrently.
 
 A link returns when the pointer leaves the target through the edge it entered.
 Arriving at that edge is not enough to bounce the pointer back: the pointer
@@ -179,14 +184,15 @@ topology value.
 6. Input batches are bounded to 512 events and deduplicated by
    `(source, epoch, seq)`; the source must equal the TLS peer.
 7. A link claim must name a directly connected active member. Only the target
-   admits an inbound link, and it admits at most one source. A stale release or
-   rejection cannot clear a newer link.
+   admits an inbound link: one source in exclusive mode, or bounded multiple
+   sources in blend mode. A stale release or rejection cannot clear a newer
+   link.
 8. Pairing is single-use and short-lived. The network id/name are part of the
    authenticated transcript, so a code cannot be replayed into another
    network. `__inactive__` is reserved and cannot be a stored network id.
 9. Leave/Close control commands carry the target network id and are rejected if
    that network is no longer active. Network snapshots are insert-only.
-10. `MESH_VERSION` is 6; a peer with another wire version is rejected at the Hello instead of
+10. `MESH_VERSION` is 7; a peer with another wire version is rejected at the Hello instead of
     repeatedly failing on unknown network messages.
 
 ## Known limits
@@ -205,5 +211,3 @@ topology value.
   by snapshots; a full per-member OR-set/epoch protocol is future work.
 - Addresses are still routing hints captured at pairing time; there is no
   NAT-traversal or endpoint-exchange protocol.
-- The topology editor chooses automatic positions; card coordinates are a
-  local view and intentionally not synced.

@@ -173,7 +173,8 @@ impl PairingService {
             return Reply::coded(
                 ReplyCode::PairingFailed,
                 "another pairing operation is active",
-            );
+            )
+            .with_param("address", listen.unwrap_or(&self.default_listen));
         }
         if let Some(reply) = self.cooldown_reply() {
             return reply;
@@ -430,18 +431,21 @@ impl PairingService {
             return Reply::coded(
                 ReplyCode::PairingFailed,
                 "another pairing operation is active",
-            );
+            )
+            .with_param("address", address);
         }
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
         {
             let Ok(mut slot) = self.connect_cancel.lock() else {
-                return Reply::coded(ReplyCode::PairingFailed, "pairing state unavailable");
+                return Reply::coded(ReplyCode::PairingFailed, "pairing state unavailable")
+                    .with_param("address", address);
             };
             if slot.is_some() {
                 return Reply::coded(
                     ReplyCode::PairingFailed,
                     "another pairing operation is active",
-                );
+                )
+                .with_param("address", address);
             }
             *slot = Some(cancel_tx);
         }

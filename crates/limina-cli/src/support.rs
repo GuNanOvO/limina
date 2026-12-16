@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use limina_ipc::{BlockingControlClient, Command, LeaseView, Reply, ReplyCode, Status};
-use limina_proto::PeerId;
+use limina_proto::{OutputAnnounce, PeerId};
 
 #[cfg(any(not(windows), test))]
 pub(crate) fn missing_control_socket_error() -> String {
@@ -703,6 +703,50 @@ pub(crate) fn print_status_summary(status: &Status) {
     }
 }
 
+pub(crate) fn output_summary_lines(status: &Status, peer_id: &str) -> Vec<String> {
+    let local = status
+        .local_peer_id
+        .trim()
+        .eq_ignore_ascii_case(peer_id.trim());
+    let outputs = if local {
+        status
+            .layout
+            .as_ref()
+            .map(|layout| layout.outputs.as_slice())
+            .filter(|outputs| !outputs.is_empty())
+            .or_else(|| {
+                status
+                    .peer_outputs
+                    .iter()
+                    .find(|view| view.peer_id.trim().eq_ignore_ascii_case(peer_id.trim()))
+                    .map(|view| view.outputs.as_slice())
+            })
+    } else {
+        status
+            .peer_outputs
+            .iter()
+            .find(|view| view.peer_id.trim().eq_ignore_ascii_case(peer_id.trim()))
+            .map(|view| view.outputs.as_slice())
+    };
+    let Some(outputs) = outputs else {
+        return Vec::new();
+    };
+    outputs
+        .iter()
+        .map(|output: &OutputAnnounce| {
+            let scale = if output.scale_milli % 10 == 0 {
+                (output.scale_milli / 10).to_string()
+            } else {
+                format!("{:.1}", f64::from(output.scale_milli) / 10.0)
+            };
+            format!(
+                "output {}: {}x{}@{}%",
+                output.id, output.width, output.height, scale
+            )
+        })
+        .collect()
+}
+
 pub(crate) fn status_detail_lines(status: &Status) -> Vec<String> {
     let mut lines = vec![
         format!("role:        {}", status.role),
@@ -728,6 +772,26 @@ pub(crate) fn status_detail_lines(status: &Status) -> Vec<String> {
         ),
         format!("admin windows: {}", status.allow_admin_windows),
     ];
+    let local_outputs = output_summary_lines(status, &status.local_peer_id);
+    if !local_outputs.is_empty() {
+        let name = device_label(status, &status.local_peer_id);
+        for line in local_outputs {
+            lines.push(format!("outputs:     {name} {line}"));
+        }
+    }
+    for peer_output in &status.peer_outputs {
+        if peer_output
+            .peer_id
+            .trim()
+            .eq_ignore_ascii_case(status.local_peer_id.trim())
+        {
+            continue;
+        }
+        let name = device_label(status, &peer_output.peer_id);
+        for line in output_summary_lines(status, &peer_output.peer_id) {
+            lines.push(format!("outputs:     {name} {line}"));
+        }
+    }
     match status.outbound.as_ref() {
         Some(lease) => lines.push(format!(
             "outbound:    {} epoch {} ({} ms{})",

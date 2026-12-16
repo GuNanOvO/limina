@@ -14,7 +14,7 @@ use super::super::canvas::{
     CanvasEpoch, CanvasResetTarget, canvas_shapes, side_aligned_position,
     topology_canvas_with_reset,
 };
-use super::super::modals::network_switcher;
+use super::super::modals::{danger_button, network_switcher};
 use super::super::theme::*;
 use super::status::{device_name_control, pending_indicator};
 
@@ -137,9 +137,7 @@ fn single_device_card(
             } else {
                 t(Key::CommonOffline)
             };
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(secondary(status));
-            });
+            ui.label(secondary(status));
         });
         ui.add_space(8.0);
         device_name_control(ui, model, actions);
@@ -382,14 +380,8 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     };
     let topology = match limina_layout::Topology::from_announcement(announce) {
         Ok(topology) => topology,
-        Err(err) => {
-            ui.label(
-                egui::RichText::new(i18n::format(
-                    Key::LayoutTopologyRejected,
-                    &[("error", &err.to_string())],
-                ))
-                .color(ERROR),
-            );
+        Err(_) => {
+            ui.label(egui::RichText::new(t(Key::LayoutInvalid)).color(ERROR));
             return;
         }
     };
@@ -426,13 +418,13 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
         if AgentApp::secondary_button(ui, t(Key::CommonNewNetwork), 116.0).clicked() {
             let _ = actions.send(Action::NetworkCreate);
         }
-        if AgentApp::secondary_button(ui, t(Key::CommonLeaveNetwork), 130.0).clicked() {
+        if danger_button(ui, t(Key::CommonLeaveNetwork), 130.0).clicked() {
             model.confirm = Some(crate::model::ConfirmKind::LeaveNetwork {
                 id: network.id.clone(),
                 name: i18n::display_network_name(&network.name).to_owned(),
             });
         }
-        if AgentApp::secondary_button(ui, t(Key::CommonCloseNetworkEveryone), 210.0).clicked() {
+        if danger_button(ui, t(Key::CommonCloseNetwork), 150.0).clicked() {
             model.confirm = Some(crate::model::ConfirmKind::CloseNetwork {
                 id: network.id.clone(),
                 name: i18n::display_network_name(&network.name).to_owned(),
@@ -518,7 +510,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let name = names.label(&full_id);
                         ui.label(semibold(name, DEVICE_NAME_SIZE));
                         if copy_id_button(ui, &full_id) {
@@ -532,9 +524,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                         } else {
                             t(Key::CommonOffline)
                         };
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(secondary(status));
-                        });
+                        ui.label(secondary(status));
                     });
                     ui.add_space(6.0);
                     egui::Grid::new(("device-sides", node.peer.0))
@@ -644,8 +634,8 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 let _ = actions.send(action);
             }
             Ok(None) => {}
-            Err(err) => {
-                model.error = Some(i18n::format(Key::ErrorTopologyRejected, &[("error", &err)]));
+            Err(_) => {
+                model.error = Some(t(Key::LayoutChangeRejected).to_owned());
             }
         }
     }

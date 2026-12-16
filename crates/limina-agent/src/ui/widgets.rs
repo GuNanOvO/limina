@@ -302,10 +302,26 @@ impl AgentApp {
         .inner
     }
 
+    fn truncate_chars(text: &str, max_chars: usize) -> String {
+        if text.chars().count() <= max_chars {
+            return text.to_owned();
+        }
+        let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+
     pub(crate) fn status_row(ui: &mut egui::Ui, label_text: &str, value: &str, accent: bool) {
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 34.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
+        let label_max = ((width * 0.42) / (LABEL_SIZE * 0.62)).floor().max(4.0) as usize;
+        let label_text = Self::truncate_chars(label_text, label_max);
+        let label_width = label_text.chars().count() as f32 * LABEL_SIZE * 0.62 + 12.0;
+        let value_max = (((width - label_width).max(BODY_SIZE * 2.0)) / (BODY_SIZE * 0.58))
+            .floor()
+            .max(4.0) as usize;
+        let value = Self::truncate_chars(value, value_max);
         painter.text(
             egui::pos2(rect.left(), rect.center().y),
             egui::Align2::LEFT_CENTER,
