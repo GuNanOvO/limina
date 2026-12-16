@@ -4225,6 +4225,141 @@ mod runtime_event_tests {
         assert!(store.get_in(&dormant, dormant_peer).is_none());
     }
 
+    #[tokio::test]
+    async fn reconnect_tombstones_close_networks_missed_while_offline() {
+        let mut closer_node = test_node(None).await;
+        let closer = &mut closer_node.runtime;
+        allow_session(closer);
+        let office = join_network(closer, "office");
+        let home = join_network(closer, "home");
+        assert!(
+            closer
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .close_network(&home, 5)
+                .expect("close dormant home")
+        );
+        let tombstones = closer.closed_network_tombstones();
+        assert_eq!(tombstones.len(), 1, "active network is not a tombstone");
+        match &tombstones[0] {
+            MeshMessage::NetworkClosed { network, epoch, by } => {
+                assert_eq!(network, &home);
+                assert_eq!(*epoch, u64::MAX);
+                assert_eq!(by, &hex(&closer.local.0));
+            }
+            other => panic!("unexpected tombstone message: {other:?}"),
+        }
+
+        let mut receiver_node = test_node(None).await;
+        let receiver = &mut receiver_node.runtime;
+        allow_session(receiver);
+        let receiver_office = join_network(receiver, "office");
+        let receiver_home = join_network(receiver, "home");
+        assert_eq!(receiver_office, office);
+        assert_eq!(receiver_home, home);
+        {
+            let mut state = receiver.network_state.lock().expect("network state mutex");
+            state
+                .activate(&receiver_home)
+                .expect("activate home for epoch setup");
+            state
+                .raise_membership_epoch(9)
+                .expect("advance home epoch while offline");
+            state
+                .activate(&receiver_office)
+                .expect("restore active office");
+        }
+        add_test_peer(receiver, &receiver_home, closer.local, "closer");
+        receiver.connected.insert(closer.local);
+        receiver.mesh.set_network(receiver_office.clone());
+        receiver
+            .on_mesh_message(closer.local, receiver_office.clone(), tombstones[0].clone())
+            .await;
+        {
+            let state = receiver.network_state.lock().expect("network state mutex");
+            assert_eq!(state.active(), Some(receiver_office.as_str()));
+            let home_record = state.store().get(&receiver_home).expect("home record");
+            assert!(home_record.closed);
+            assert_eq!(home_record.membership_epoch, u64::MAX);
+        }
+
+        // An old snapshot must not resurrect the tombstone either.
+        receiver
+            .on_network_snapshot(closer.local, receiver_home.clone(), 100, vec![], None)
+            .await;
+        let topology = limina_layout::Topology::empty(receiver.local, "test-node").announcement();
+        let mut state = receiver.network_state.lock().expect("network state mutex");
+        assert!(
+            state
+                .store()
+                .get(&receiver_home)
+                .is_some_and(|record| record.closed)
+        );
+        assert_eq!(state.active(), Some(receiver_office.as_str()));
+        assert!(
+            state
+                .join(&receiver_home, "home", topology)
+                .expect_err("closed network must reject stale invitation")
+                .to_string()
+                .contains("closed")
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_closure_of_active_network_advances_tombstone_and_clears_mesh() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        {
+            let mut state = runtime.network_state.lock().expect("network state mutex");
+            state
+                .raise_membership_epoch(3)
+                .expect("advance active epoch");
+        }
+        let member = PeerId([0xe8; 16]);
+        add_test_peer(runtime, &home, member, "member");
+        runtime.connected.insert(member);
+        runtime.mesh.set_network(home.clone());
+        runtime.network_presence = NetworkPresence::Active;
+        runtime.away_network = Some("stale-away".to_owned());
+
+        runtime
+            .on_remote_network_closed(member, home.clone(), 2, hex(&member.0))
+            .await;
+
+        assert_eq!(runtime.network_presence, NetworkPresence::Closed);
+        assert_eq!(runtime.away_network, None);
+        assert_eq!(runtime.mesh.network(), "__inactive__");
+        assert!(runtime.connected.is_empty());
+        let state = runtime.network_state.lock().expect("network state mutex");
+        assert_eq!(state.active(), None);
+        assert!(state.topology().is_none());
+        let closed = state.store().get(&home).expect("home tombstone");
+        assert!(closed.closed);
+        assert_eq!(closed.membership_epoch, 4);
+        assert!(
+            !runtime
+                .peer_store
+                .lock()
+                .expect("peer store mutex")
+                .contains_in(&home, member)
+        );
+        drop(state);
+        let topology = limina_layout::Topology::empty(runtime.local, "test-node").announcement();
+        assert!(
+            runtime
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .join(&home, "home", topology)
+                .expect_err("closed active network must not be re-joined")
+                .to_string()
+                .contains("closed")
+        );
+    }
+
     fn add_snapshot_peer(
         runtime: &mut Runtime,
         network: &str,

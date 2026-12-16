@@ -332,26 +332,37 @@ impl PairingService {
                             match record {
                                 Ok(record) => {
                                     let pinned = {
-                                        let mut store = store.lock().expect("peer store mutex");
-                                        let result = store.upsert_reloading(record);
-                                        if result.is_ok() {
-                                            refresh_peer_views(&status, &store);
+                                        let mut state =
+                                            networks.lock().expect("network state mutex");
+                                        let open = state
+                                            .store()
+                                            .get(&network_id_for_task)
+                                            .is_some_and(|network| !network.closed);
+                                        if !open {
+                                            Err("network is closed".to_owned())
+                                        } else {
+                                            let result = {
+                                                let mut store =
+                                                    store.lock().expect("peer store mutex");
+                                                let result = store.upsert_reloading(record);
+                                                if result.is_ok() {
+                                                    refresh_peer_views(&status, &store);
+                                                }
+                                                result.map_err(|err| err.to_string())
+                                            };
+                                            if result.is_ok()
+                                                && state.active()
+                                                    == Some(network_id_for_task.as_str())
+                                            {
+                                                let _ =
+                                                    state.add_member(paired.peer_id, &peer_name);
+                                                let _ = state.place_new_member(paired.peer_id);
+                                            }
+                                            result
                                         }
-                                        result
                                     };
                                     match pinned {
                                         Ok(()) => {
-                                            {
-                                                let mut state =
-                                                    networks.lock().expect("network state mutex");
-                                                if state.active()
-                                                    == Some(network_id_for_task.as_str())
-                                                {
-                                                    let _ = state
-                                                        .add_member(paired.peer_id, &peer_name);
-                                                    let _ = state.place_new_member(paired.peer_id);
-                                                }
-                                            }
                                             let _ = events
                                                 .send(Event::PeerPaired {
                                                     peer: paired.peer_id,
@@ -534,30 +545,58 @@ impl PairingService {
                 });
                 match record {
                     Ok(record) => {
-                        {
-                            let mut store = self.store.lock().expect("peer store mutex");
-                            if let Err(err) = store.upsert_reloading(record) {
-                                return Reply::coded(
-                                    ReplyCode::PeerStoreFailed,
-                                    format!("peer record failed: {err}"),
-                                )
-                                .with_param("peer", hex(&paired.peer_id.0));
-                            }
-                        }
-                        {
+                        let installed: Result<(), (ReplyCode, String)> = {
                             let mut state = self.networks.lock().expect("network state mutex");
-                            let mut topology =
-                                limina_layout::Topology::empty(self.local, &local_name);
-                            let _ = topology.upsert_node(paired.peer_id, &peer_name);
-                            if let Err(err) =
-                                state.join(&network_id, &network_name, topology.announcement())
+                            if state
+                                .store()
+                                .get(&network_id)
+                                .is_some_and(|network| network.closed)
                             {
-                                return Reply::coded(
+                                Err((
                                     ReplyCode::NetworkJoinFailed,
-                                    format!("network join failed: {err}"),
-                                )
-                                .with_param("network", network_id.as_str());
+                                    "network join failed: network is closed".to_owned(),
+                                ))
+                            } else {
+                                let mut topology =
+                                    limina_layout::Topology::empty(self.local, &local_name);
+                                let _ = topology.upsert_node(paired.peer_id, &peer_name);
+                                let (already_pinned, pinned) = {
+                                    let mut store = self.store.lock().expect("peer store mutex");
+                                    let already = store.contains_in(&network_id, paired.peer_id);
+                                    let pinned = store.upsert_reloading(record);
+                                    (already, pinned)
+                                };
+                                if let Err(err) = pinned {
+                                    Err((
+                                        ReplyCode::PeerStoreFailed,
+                                        format!("peer record failed: {err}"),
+                                    ))
+                                } else {
+                                    match state.join(
+                                        &network_id,
+                                        &network_name,
+                                        topology.announcement(),
+                                    ) {
+                                        Ok(_) => Ok(()),
+                                        Err(err) => {
+                                            if !already_pinned {
+                                                let mut store =
+                                                    self.store.lock().expect("peer store mutex");
+                                                let _ =
+                                                    store.remove_in(&network_id, paired.peer_id);
+                                            }
+                                            Err((
+                                                ReplyCode::NetworkJoinFailed,
+                                                format!("network join failed: {err}"),
+                                            ))
+                                        }
+                                    }
+                                }
                             }
+                        };
+                        if let Err((code, message)) = installed {
+                            return Reply::coded(code, message)
+                                .with_param("network", network_id.as_str());
                         }
                         self.refresh_discovery_announcement();
                         refresh_network_status(
@@ -607,6 +646,39 @@ impl PairingService {
         let _operation = self.operation.lock().await;
         self.abort().await;
         self.cancel_connect().await;
+        if let Ok(mut status) = self.status.lock() {
+            status.pairing = None;
+            status.pairing_active = false;
+            status.pairing_error = None;
+            status.pairing_result = None;
+        }
+    }
+
+    /// Cancel a live invitation only when it belongs to the network being
+    /// closed, left, or tombstoned. Outgoing pairing attempts are untouched.
+    pub(crate) async fn cancel_for_network(&self, network: &str) {
+        let matches = self.status.lock().ok().is_some_and(|status| {
+            status
+                .pairing
+                .as_ref()
+                .and_then(|info| info.network_id.as_deref())
+                == Some(network)
+        });
+        if !matches {
+            return;
+        }
+        let _operation = self.operation.lock().await;
+        let still_matches = self.status.lock().ok().is_some_and(|status| {
+            status
+                .pairing
+                .as_ref()
+                .and_then(|info| info.network_id.as_deref())
+                == Some(network)
+        });
+        if !still_matches {
+            return;
+        }
+        self.abort().await;
         if let Ok(mut status) = self.status.lock() {
             status.pairing = None;
             status.pairing_active = false;
@@ -831,5 +903,73 @@ mod lifecycle_tests {
         assert_eq!(first.code, Some(ReplyCode::PairingCodeInvalid));
         let second = service.connect("127.0.0.1:7382", "12345678", None).await;
         assert_eq!(second.code, Some(ReplyCode::PairingCooldown));
+    }
+
+    #[tokio::test]
+    async fn old_invitation_to_tombstoned_network_is_rejected_without_pinning() {
+        let inviter_dir = tempfile::tempdir().expect("inviter tempdir");
+        let inviter = service(inviter_dir.path()).await;
+        let start = inviter.start(Some("127.0.0.1:0")).await;
+        assert!(start.ok, "{start:?}");
+        let info = start
+            .status
+            .as_ref()
+            .and_then(|status| status.pairing.as_ref())
+            .expect("pairing info");
+        let network_id = info.network_id.clone().expect("network id");
+        let code = info.code.clone();
+        let address = info.address.clone();
+
+        let joiner_dir = tempfile::tempdir().expect("joiner tempdir");
+        let joiner = service(joiner_dir.path()).await;
+        {
+            let local = joiner.local;
+            let topology = limina_layout::Topology::empty(local, "Desk").announcement();
+            let mut state = joiner.networks.lock().expect("network state mutex");
+            state
+                .join(&network_id, "Home", topology)
+                .expect("seed stale network");
+            state.close_network(&network_id, 2).expect("close network");
+        }
+        let reply = joiner.connect(&address, &code, None).await;
+        assert!(!reply.ok, "{reply:?}");
+        assert_eq!(reply.code, Some(ReplyCode::NetworkJoinFailed));
+        assert!(
+            !joiner
+                .store
+                .lock()
+                .expect("peer store mutex")
+                .contains_in(&network_id, inviter.local),
+            "a rejected invitation must not leave an orphan peer pin"
+        );
+        {
+            let state = joiner.networks.lock().expect("network state mutex");
+            let record = state.store().get(&network_id).expect("tombstone");
+            assert!(record.closed);
+            assert_eq!(record.membership_epoch, 2);
+        }
+        inviter.cancel().await;
+    }
+
+    #[tokio::test]
+    async fn closing_network_cancels_only_its_live_invitation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = service(dir.path()).await;
+        let start = service.start(Some("127.0.0.1:0")).await;
+        assert!(start.ok, "{start:?}");
+        let network_id = start
+            .status
+            .as_ref()
+            .and_then(|status| status.pairing.as_ref())
+            .and_then(|info| info.network_id.clone())
+            .expect("network id");
+        service.cancel_for_network("another-network").await;
+        let status = service.snapshot().expect("status");
+        assert!(status.pairing_active);
+        assert!(status.pairing.is_some());
+        service.cancel_for_network(&network_id).await;
+        let status = service.snapshot().expect("status");
+        assert!(!status.pairing_active);
+        assert!(status.pairing.is_none());
     }
 }

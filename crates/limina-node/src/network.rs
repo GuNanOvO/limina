@@ -166,12 +166,28 @@ impl NetworkState {
         name: &str,
         topology: TopologyAnnounce,
     ) -> Result<bool, Box<dyn std::error::Error>> {
-        if self.store.get(id).is_some_and(|network| network.closed) {
+        let existing = self.store.get(id).cloned();
+        if existing.as_ref().is_some_and(|network| network.closed) {
             return Err("network is closed".into());
         }
         let mut record = NetworkRecord::new(id, name)?;
-        record.topology = Some(topology.clone());
-        record.membership_epoch = record.membership_epoch.max(1);
+        record.membership_epoch = existing
+            .as_ref()
+            .map(|network| network.membership_epoch)
+            .unwrap_or(1)
+            .max(1);
+        record.removed_members = existing
+            .as_ref()
+            .map(|network| network.removed_members.clone())
+            .unwrap_or_default();
+        record.topology = if self.store.active() == Some(id) {
+            self.topology
+                .as_ref()
+                .map(Topology::announcement)
+                .or(Some(topology.clone()))
+        } else {
+            Some(topology.clone())
+        };
         self.store.upsert(record)?;
         if self.store.active().is_none() {
             self.store.set_active(Some(id.to_owned()))?;
@@ -946,5 +962,37 @@ mod tests {
         let closed = state.store().get(&id).expect("closed record");
         assert_eq!(closed.name, original.name);
         assert!(closed.closed);
+    }
+
+    #[test]
+    fn join_preserves_existing_epoch_and_rejects_tombstones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = PeerId([1; 16]);
+        let removed = PeerId([2; 16]);
+        let mut store = NetworkStore::load(dir.path().join("networks.toml")).expect("load");
+        let mut record = NetworkRecord::new("home", "home").expect("record");
+        record.membership_epoch = 7;
+        record.removed_members = vec![removed];
+        store.upsert(record).expect("seed network");
+        store
+            .set_active(Some("home".to_owned()))
+            .expect("activate seeded network");
+        let mut state = NetworkState::load(store, local).expect("state");
+        let id = "home".to_owned();
+        let topology = limina_layout::Topology::empty(local, "node").announcement();
+        let rejoined = state.join(&id, "home", topology).expect("rejoin open");
+        assert!(!rejoined, "active network stays active");
+        let preserved = state.store().get(&id).expect("record");
+        assert_eq!(preserved.membership_epoch, 7);
+        assert_eq!(preserved.removed_members, vec![removed]);
+        state.close_network(&id, 8).expect("close");
+        let err = state
+            .join(&id, "home", Topology::empty(local, "node").announcement())
+            .expect_err("closed network must reject rejoin");
+        assert!(err.to_string().contains("closed"));
+        let closed = state.store().get(&id).expect("tombstone");
+        assert!(closed.closed);
+        assert_eq!(closed.membership_epoch, 8);
+        assert_eq!(state.active(), None);
     }
 }

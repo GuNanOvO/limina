@@ -59,7 +59,7 @@ pairwise mesh.
 | Capture on (`capture on`; deprecated top-level `resume` alias) | Permit local physical input to cross to a target once a link is accepted. It does not create a link by itself. | None. |
 | Away (`away`, `network pause`; return with `resume-network` or `network resume`; *Away from network*) | End links touching this node; stop capture; keep local input local. Membership and mesh sessions remain. | Existing links end; peers see this node as away and it is neither a target nor a source. |
 | Leave network | Remove the active network's local memberships and topology; stop capture; end links; drop sessions; no active network. | Live members receive `NetworkMemberLeft`, remove the peer, and end links to it. Offline members learn nothing until they reconnect. |
-| Close network | Broadcast `NetworkClosed`, stop capture, end links, drop sessions, remove memberships, retain a closed tombstone. | Connected members do the same and retain the tombstone. A closed id cannot be invited or resurrected. |
+| Close network | Broadcast `NetworkClosed`, stop capture, end links, drop sessions, remove memberships, retain a closed tombstone. | Connected members do the same and retain the tombstone. A closed id cannot be invited or resurrected; durable tombstones are re-announced after handshake when a member reconnects through another shared network. |
 
 `Settings.auto_resume` re-enables capture after login for this user; it is a
 user preference, not a membership operation. A logout or user-unit restart
@@ -193,9 +193,11 @@ topology value.
 
 - **Partitioned close**: a member that is offline when another member closes
   the network cannot receive the tombstone until it can exchange a message
-  with a live member. It remains isolated with a stale active network; there is
-  no out-of-band tombstone channel yet. Do not treat close as instantaneous on
-  an offline node.
+  with a live member, for example by reconnecting through another shared
+  network or being paired into a new one. Live members re-announce durable
+  tombstones after each handshake. A node with no shared channel remains
+  isolated with a stale active network; there is no out-of-band tombstone
+  channel yet. Do not treat close as instantaneous on an offline node.
 - One TLS identity is still global per installation; network isolation is by
   session admission and pin filtering, not by per-network credentials.
 - Membership epochs are persisted but only close tombstones are currently

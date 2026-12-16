@@ -1,6 +1,26 @@
 use super::*;
 
+/// A persisted network tombstone is permanent. Re-announcing it must converge
+/// even when the receiver's membership epoch advanced while the closer was
+/// offline, so closure messages travel with the maximum epoch; stale
+/// unpersisted closures are still rejected by the normal epoch checks.
+const AUTHORITATIVE_TOMBSTONE_EPOCH: u64 = u64::MAX;
+
 impl Runtime {
+    pub(super) fn closed_network_tombstones(&self) -> Vec<MeshMessage> {
+        let state = self.network_state.lock().expect("network state mutex");
+        state
+            .store()
+            .iter()
+            .filter(|network| network.closed)
+            .map(|network| MeshMessage::NetworkClosed {
+                network: network.id.clone(),
+                epoch: AUTHORITATIVE_TOMBSTONE_EPOCH,
+                by: hex(&self.local.0),
+            })
+            .collect()
+    }
+
     pub(super) async fn on_network_rename(
         &mut self,
         id: String,
@@ -159,9 +179,19 @@ impl Runtime {
                 let mut store = self.peer_store.lock().expect("peer store mutex");
                 let _ = store.remove_network(&network);
             }
+            self.pairing.cancel_for_network(&network).await;
             if self.away_network.as_deref() == Some(network.as_str()) {
                 self.away_network = None;
             }
+            // Relay the tombstone over the active network so members that were
+            // already connected to us but not to the closer also converge.
+            self.mesh
+                .broadcast(MeshMessage::NetworkClosed {
+                    network: network.clone(),
+                    epoch: AUTHORITATIVE_TOMBSTONE_EPOCH,
+                    by: hex(&self.local.0),
+                })
+                .await;
             self.refresh_discovery_announcement();
             refresh_network_status(
                 &self.shared_status,
@@ -172,6 +202,12 @@ impl Runtime {
             return;
         }
         self.clear_discovery_announcement_network();
+        let tombstone_epoch = epoch.max(current_epoch.saturating_add(1));
+        {
+            let mut state = self.network_state.lock().expect("network state mutex");
+            let _ = state.close_remote(&network, tombstone_epoch);
+        }
+        self.pairing.cancel_for_network(&network).await;
         self.release_all_leases(RejectReason::Unreachable).await;
         self.session.clear_kept_continuity();
         self.clear_rejection();
@@ -200,10 +236,16 @@ impl Runtime {
             let mut store = self.peer_store.lock().expect("peer store mutex");
             let _ = store.remove_network(&network);
         }
-        {
-            let mut state = self.network_state.lock().expect("network state mutex");
-            let _ = state.close_remote(&network, epoch);
-        }
+        // Relay the durable tombstone to every connected member before the
+        // mesh tears down this network. Recipients that already applied it
+        // ignore duplicates.
+        self.mesh
+            .broadcast(MeshMessage::NetworkClosed {
+                network: network.clone(),
+                epoch: AUTHORITATIVE_TOMBSTONE_EPOCH,
+                by: hex(&self.local.0),
+            })
+            .await;
         self.connected.clear();
         self.last_input.clear();
         self.mesh.set_network("__inactive__");
@@ -328,8 +370,6 @@ impl Runtime {
             let _ = reply.send(Reply::ok(format!("left network {network}"), None));
             return;
         }
-        self.clear_discovery_announcement_network();
-        self.release_all_leases(RejectReason::Unreachable).await;
         let epoch = self
             .network_state
             .lock()
@@ -338,6 +378,18 @@ impl Runtime {
             .get(&network)
             .map(|record| record.membership_epoch)
             .unwrap_or(1);
+        self.clear_discovery_announcement_network();
+        // Retire the durable active entry before waiting on helpers so a
+        // concurrent pairing join cannot recreate the network we are leaving.
+        let _ = self
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .leave_active();
+        self.pairing.cancel_for_network(&network).await;
+        self.release_all_leases(RejectReason::Unreachable).await;
+        // Queued reliable control frames drain ahead of SetNetwork teardown;
+        // no fixed sleep is needed for the leave notice to reach live peers.
         self.mesh
             .broadcast(MeshMessage::NetworkMemberLeft {
                 network: network.clone(),
@@ -369,12 +421,6 @@ impl Runtime {
             self.local,
             &self.focus_generation_path,
         );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let _ = self
-            .network_state
-            .lock()
-            .expect("network state mutex")
-            .leave_active();
         {
             let mut store = self.peer_store.lock().expect("peer store mutex");
             let _ = store.remove_network(&network);
@@ -582,9 +628,9 @@ impl Runtime {
                     away: true,
                 })
                 .await;
-            // Let the old-network presence frame leave the writer queues
-            // before set_network/reconnect tear down those sessions.
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            // This reliable control frame is queued before the SetNetwork
+            // command and the session stop path drains writer queues, so no
+            // timer-based flush is needed before the mesh switch.
             self.away_network = Some(previous);
         } else if self.away_network.as_deref() == Some(id) {
             self.away_network = None;
@@ -839,10 +885,18 @@ impl Runtime {
                 );
                 return;
             }
+            self.pairing.cancel_for_network(&network).await;
             {
                 let mut store = self.peer_store.lock().expect("peer store mutex");
                 let _ = store.remove_network(&network);
             }
+            self.mesh
+                .broadcast(MeshMessage::NetworkClosed {
+                    network: network.clone(),
+                    epoch: AUTHORITATIVE_TOMBSTONE_EPOCH,
+                    by: hex(&self.local.0),
+                })
+                .await;
             if self.away_network.as_deref() == Some(network.as_str()) {
                 self.away_network = None;
             }
@@ -857,19 +911,22 @@ impl Runtime {
             return;
         }
         self.clear_discovery_announcement_network();
-        self.release_all_leases(RejectReason::Unreachable).await;
-        let epoch = self
+        // Persist the tombstone before awaiting helper teardown so a
+        // concurrent pairing join cannot enter the closing network.
+        let _ = self
             .network_state
             .lock()
             .expect("network state mutex")
-            .store()
-            .get(&network)
-            .map(|record| record.membership_epoch + 1)
-            .unwrap_or(2);
+            .close_active(epoch);
+        self.pairing.cancel_for_network(&network).await;
+        self.release_all_leases(RejectReason::Unreachable).await;
+        // Reliable control frames queue ahead of SetNetwork on the mesh
+        // command channel and SetNetwork drains the session writer, so no
+        // timer-based flush is needed here.
         self.mesh
             .broadcast(MeshMessage::NetworkClosed {
                 network: network.clone(),
-                epoch,
+                epoch: AUTHORITATIVE_TOMBSTONE_EPOCH,
                 by: hex(&self.local.0),
             })
             .await;
@@ -898,12 +955,6 @@ impl Runtime {
             self.local,
             &self.focus_generation_path,
         );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let _ = self
-            .network_state
-            .lock()
-            .expect("network state mutex")
-            .close_active(epoch);
         {
             let mut store = self.peer_store.lock().expect("peer store mutex");
             let _ = store.remove_network(&network);
@@ -1574,6 +1625,12 @@ impl Runtime {
             self.identity.tls().cert_der(),
         ) {
             self.mesh.send(peer, snapshot).await;
+        }
+        // A peer that was offline when a network was dissolved may still hold
+        // the stale network. Re-announce every durable tombstone after this
+        // peer's handshake; receivers validate membership before applying it.
+        for tombstone in self.closed_network_tombstones() {
+            self.mesh.send(peer, tombstone).await;
         }
         if !self.focus_initialized {
             self.focus_initialized = true;
