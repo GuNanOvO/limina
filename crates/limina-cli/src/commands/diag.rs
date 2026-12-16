@@ -148,6 +148,26 @@ fn print_daemon_status(status: Option<&Status>) {
         if let Some(error) = status.last_peer_error.as_ref() {
             println!("last peer error:    {}", peer_error_label(error));
         }
+        if let Some(helper) = status.helper_metrics.as_ref() {
+            let descriptors = helper
+                .open_fds
+                .map(|value| format!("fds {value}"))
+                .or_else(|| helper.open_handles.map(|value| format!("handles {value}")))
+                .unwrap_or_else(|| "unavailable".to_owned());
+            println!(
+                "helper process:     {descriptors} (at {} ms)",
+                helper.collected_at_ms
+            );
+        }
+        if let Some(p50) = status.input_latency_p50_ms {
+            let p99 = status
+                .input_latency_p99_ms
+                .map_or_else(|| "none".to_owned(), |value| format!("{value} ms"));
+            println!(
+                "input latency:      p50 {p50} ms / p99 {p99} ({} samples)",
+                status.input_latency_samples
+            );
+        }
         if let Some(topology) = status.topology.as_ref() {
             println!(
                 "topology:           {} nodes, {} edges (details redacted)",
@@ -376,6 +396,12 @@ fn daemon_json(status: Option<&Status>) -> Option<serde_json::Value> {
             "edge_dwell_ms": status.edge_dwell_ms,
             "pointer_scale": f64::from(status.pointer_scale_milli) / 1000.0,
             "peers": status.peers.len(),
+            "helper_metrics": status.helper_metrics,
+            "input_latency": {
+                "p50_ms": status.input_latency_p50_ms,
+                "p99_ms": status.input_latency_p99_ms,
+                "samples": status.input_latency_samples,
+            },
             "last_peer_error": status.last_peer_error.as_ref().map(|error| serde_json::json!({
                 "code": error.code,
                 "peer_version": error.peer_version,
@@ -494,6 +520,14 @@ mod tests {
                 local_version: "0.4.0".to_owned(),
                 timestamp_ms: 1,
             }),
+            helper_metrics: Some(limina_ipc::HelperMetrics {
+                open_fds: Some(17),
+                open_handles: None,
+                collected_at_ms: 2,
+            }),
+            input_latency_p50_ms: Some(12),
+            input_latency_p99_ms: Some(48),
+            input_latency_samples: 200,
             ..Status::default()
         };
         status.topology = Some(limina_proto::TopologyAnnounce {

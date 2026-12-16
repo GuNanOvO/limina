@@ -527,8 +527,23 @@ pub struct RejectView {
     pub reason: String,
 }
 
+fn u32_is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 fn default_remote_unlock_grace_ms() -> u64 {
     60_000
+}
+
+/// Lightweight helper-process health sampled by the node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperMetrics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_fds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_handles: Option<u32>,
+    #[serde(default)]
+    pub collected_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -585,6 +600,16 @@ pub struct Status {
     /// Most recent version, identity, network, or TLS handshake failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_peer_error: Option<LastPeerError>,
+    /// Latest helper-process descriptors/handles sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_metrics: Option<HelperMetrics>,
+    /// Source-to-target keyboard/button ack latency percentiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_latency_p50_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_latency_p99_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "u32_is_zero")]
+    pub input_latency_samples: u32,
     /// Current local edge graph, when one has been loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<LayoutAnnounce>,
@@ -1026,6 +1051,10 @@ mod tests {
                     connected: true,
                 }],
                 last_peer_error: None,
+                helper_metrics: None,
+                input_latency_p50_ms: None,
+                input_latency_p99_ms: None,
+                input_latency_samples: 0,
                 layout: None,
                 active_network: Some("01010101010101010101010101010101".to_owned()),
                 networks: Vec::new(),

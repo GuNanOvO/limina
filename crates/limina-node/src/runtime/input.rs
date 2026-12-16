@@ -364,12 +364,24 @@ impl Runtime {
         }
         self.leases
             .refresh_outbound(peer, epoch, Self::now_ms(), LEASE_TTL_MS);
-        if self.pending_input_ack.as_ref().is_some_and(|pending| {
+        let acknowledged = self.pending_input_ack.as_ref().is_some_and(|pending| {
             pending.peer == peer && pending.epoch == epoch && pending.seq <= seq
-        }) {
-            self.pending_input_ack = None;
+        });
+        if acknowledged {
+            if let Some(pending) = self.pending_input_ack.take() {
+                self.input_telemetry.latency.push_back(
+                    pending
+                        .sent_at
+                        .elapsed()
+                        .as_millis()
+                        .min(u128::from(u32::MAX)) as u32,
+                );
+                if self.input_telemetry.latency.len() > 256 {
+                    self.input_telemetry.latency.pop_front();
+                }
+            }
         }
-        self.last_input_applied = Some((peer, epoch, seq));
+        self.input_telemetry.last_applied = Some((peer, epoch, seq));
     }
 
     pub(super) async fn on_edge_handoff_probe(
@@ -943,11 +955,13 @@ impl Runtime {
             self.pending_input_ack = None;
             return;
         }
+        let sent_at = Instant::now();
         self.pending_input_ack = Some(PendingInputAck {
             peer,
             epoch,
             seq,
-            deadline: Instant::now() + Duration::from_millis(self.settings.watchdog_timeout_ms),
+            deadline: sent_at + Duration::from_millis(self.settings.watchdog_timeout_ms),
+            sent_at,
         });
     }
 

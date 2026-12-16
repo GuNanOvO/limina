@@ -23,3 +23,13 @@ pub use hook::{Backend, WindowsBackend, WindowsMonitorEvent};
 pub use inject::Injector;
 #[cfg(target_os = "windows")]
 pub use presence::local_input_present;
+
+/// Current process handle count for lightweight diagnostics.
+#[cfg(target_os = "windows")]
+pub fn process_handle_count() -> Option<u32> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    let mut count = 0u32;
+    // SAFETY: the current-process pseudo-handle is always valid and `count`
+    // is an initialized output buffer.
+    (unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) } != 0).then_some(count)
+}

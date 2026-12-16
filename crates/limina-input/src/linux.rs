@@ -782,19 +782,10 @@ impl Injector {
         if self.held.keys().next().is_none() && self.held.buttons().next().is_none() {
             return Ok(());
         }
-        let events = self.held.release_events();
-        let mut first_error = None;
-        for event in events {
-            let held_before = self.held.clone();
-            if let Err(err) = self.apply(&[event]) {
-                // `apply` records intent before the OS call. Restore that
-                // intent on failure so a later release still knows the key
-                // may remain pressed.
-                self.held = held_before;
-                first_error.get_or_insert(err);
-            }
-        }
-        first_error.map_or(Ok(()), Err)
+        let mut held = std::mem::take(&mut self.held);
+        let result = held.release_all_with(|event| self.apply(std::slice::from_ref(event)));
+        self.held = held;
+        result
     }
 }
 

@@ -114,6 +114,9 @@ pub async fn handle<B: HelperBackend>(request: Request, backend: &mut B) -> Opti
         Request::Grab => Some(backend.grab().await),
         Request::Release => Some(backend.release().await),
         Request::ReleaseAll => Some(backend.release_all().await),
+        Request::Metrics => Some(Reply::ok(
+            serde_json::to_string(&crate::process_metrics()).unwrap_or_default(),
+        )),
         Request::MonitorLocal => Some(backend.monitor_local().await),
         Request::MonitorStop => Some(backend.monitor_stop().await),
         Request::Apply { batch } => Some(backend.apply(&batch).await),
@@ -241,6 +244,23 @@ mod tests {
             handle(Request::Version, &mut backend).await,
             Some(Reply::ok(crate::wire_version()))
         );
+        assert!(backend.calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn metrics_reports_process_descriptor_health() {
+        let mut backend = FakeBackend::default();
+        let reply = handle(Request::Metrics, &mut backend)
+            .await
+            .expect("metrics reply");
+        assert!(reply.ok);
+        let metrics: limina_ipc::HelperMetrics =
+            serde_json::from_str(&reply.message).expect("metrics JSON");
+        assert!(metrics.collected_at_ms > 0);
+        #[cfg(unix)]
+        assert!(metrics.open_fds.is_some());
+        #[cfg(windows)]
+        assert!(metrics.open_handles.is_some());
         assert!(backend.calls.is_empty());
     }
 

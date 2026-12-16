@@ -2429,10 +2429,15 @@ impl Runtime {
         let Some(reported_peer) = parse_peer(&reported) else {
             return;
         };
-        if reported_peer != peer
-            || !self.network.connected.contains(&peer)
-            || !valid_outputs(&outputs)
-        {
+        if reported_peer != peer {
+            tracing::warn!(transport = %hex(&peer.0), reported = %hex(&reported_peer.0), "peer output report identity mismatch");
+            return;
+        }
+        if !self.network.connected.contains(&peer) {
+            return;
+        }
+        if !valid_outputs(&outputs) {
+            tracing::warn!(peer = %hex(&peer.0), count = outputs.len(), "peer output geometry is invalid or mismatched; keeping the previous layout");
             return;
         }
         let active_member = self

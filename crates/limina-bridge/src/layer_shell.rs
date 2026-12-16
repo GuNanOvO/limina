@@ -1360,6 +1360,43 @@ mod tests {
     }
 
     #[test]
+    fn display_change_matrix_rebuilds_bars_for_hotplug_rotation_scale_and_reload() {
+        // Hotplug: one output -> two -> unplug back to one.
+        let single = [output("eDP-1", 0, 0, 1920, 1080)];
+        assert_eq!(generate_bars(&single).len(), 4);
+        let mut two = single.to_vec();
+        two.push(output("DP-1", 1920, 0, 2560, 1440));
+        assert_eq!(generate_bars(&two).len(), 7);
+        assert_eq!(generate_bars(&single).len(), 4);
+
+        // Rotation: the compositor reports logical dimensions swapped.
+        let portrait = [output("eDP-1", 0, 0, 1080, 1920)];
+        let bars = generate_bars(&portrait);
+        assert!(full(&bars, 0, Side::Right, 1079, 0, 1, 1920));
+        assert!(full(&bars, 0, Side::Bottom, 0, 1919, 1080, 1));
+
+        // Scale switch: logical size and scale metadata move together, and
+        // the bar geometry is rebuilt from the new logical rectangle.
+        let scaled = [OutputGeometry {
+            name: "eDP-1".to_owned(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 800,
+            scale_milli: 1500,
+        }];
+        let payload = report_outputs_payload(&scaled);
+        assert_eq!(payload["outputs"][0]["width"], 1280);
+        assert_eq!(payload["outputs"][0]["scale_milli"], 1500);
+        assert_eq!(generate_bars(&scaled).len(), 4);
+
+        // Screen off / compositor restart can publish an empty list; it must
+        // not panic or retain stale bars. Recovery republishes geometry.
+        assert!(generate_bars(&[]).is_empty());
+        assert_eq!(generate_bars(&single).len(), 4);
+    }
+
+    #[test]
     fn horizontal_neighbours_block_the_shared_seam() {
         let outputs = [
             output("DP-1", 0, 0, 1920, 1080),

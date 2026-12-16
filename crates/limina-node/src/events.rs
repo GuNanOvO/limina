@@ -71,6 +71,8 @@ pub(crate) enum Event {
         revision: u64,
         outputs: Vec<OutputAnnounce>,
     },
+    /// Latest helper descriptor/handle sample for diagnostics.
+    HelperMetrics(limina_ipc::HelperMetrics),
     PairDone,
     PeerPaired {
         peer: PeerId,

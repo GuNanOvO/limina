@@ -34,6 +34,28 @@ pub fn wire_version() -> String {
     format!("protocol={PROTOCOL_VERSION};package={PACKAGE_VERSION}")
 }
 
+/// Sample lightweight process health without touching input state.
+pub fn process_metrics() -> limina_ipc::HelperMetrics {
+    let collected_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    #[cfg(unix)]
+    let open_fds = std::fs::read_dir("/proc/self/fd")
+        .ok()
+        .map(|entries| entries.filter_map(Result::ok).count() as u32);
+    #[cfg(not(unix))]
+    let open_fds = None;
+    #[cfg(windows)]
+    let open_handles = limina_input::windows::process_handle_count();
+    #[cfg(not(windows))]
+    let open_handles = None;
+    limina_ipc::HelperMetrics {
+        open_fds,
+        open_handles,
+        collected_at_ms,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
@@ -45,10 +67,16 @@ pub enum Request {
     MonitorLocal,
     MonitorStop,
     Release,
-    Apply { batch: InputBatch },
-    ApplyFast { batch: InputBatch },
+    Apply {
+        batch: InputBatch,
+    },
+    ApplyFast {
+        batch: InputBatch,
+    },
     ReleaseAll,
     Shutdown,
+    /// Sample process descriptor/handle usage for `limina diag`.
+    Metrics,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -744,6 +772,11 @@ impl HelperClient {
                 .await?;
         }
         Ok(())
+    }
+
+    pub async fn metrics(&mut self) -> io::Result<limina_ipc::HelperMetrics> {
+        let text = self.request(Request::Metrics).await?;
+        serde_json::from_str(&text).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 
     pub async fn release_all(&mut self) -> io::Result<()> {

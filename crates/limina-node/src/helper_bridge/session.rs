@@ -332,6 +332,16 @@ impl HelperSession {
         }
     }
 
+    /// Refresh lightweight helper process metrics for `limina diag`.
+    pub(crate) async fn refresh_metrics(&mut self, node_events: &mpsc::Sender<Event>) {
+        match self.client.metrics().await {
+            Ok(metrics) => {
+                let _ = node_events.send(Event::HelperMetrics(metrics)).await;
+            }
+            Err(err) => tracing::debug!(%err, "helper metrics sample failed"),
+        }
+    }
+
     /// Warp priority arm or a warp arriving on a command queue. `flush`
     /// selects the priority-arm contract: flush pending input first and emit
     /// `WarpCompleted` if that flush fails.

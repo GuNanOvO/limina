@@ -483,6 +483,51 @@ mod tests {
     }
 
     #[test]
+    fn external_clipboard_manager_echoes_do_not_loop() {
+        let now = Instant::now();
+        let mut dedupe = ClipboardDedupe::default();
+        let offer = |id: [u8; 16], kind, mime: &str, hash: [u8; 32]| ClipboardOffer {
+            transfer_id: id,
+            origin: PeerId([2; 16]),
+            kind,
+            mime: mime.to_owned(),
+            mimes: vec![mime.to_owned()],
+            total: 4,
+            sha256: hash,
+            files: Vec::new(),
+        };
+        let text = offer([1; 16], ClipboardKind::Text, "text/plain", [3; 32]);
+        assert!(dedupe.observe_at(&text, now));
+        // Klipper, cliphist, CopyQ, and Win+V all re-announce the same
+        // payload under a fresh transfer id after applying it locally.
+        for (index, manager) in ["Klipper", "cliphist", "CopyQ", "Win+V"].iter().enumerate() {
+            let mut echo = text.clone();
+            echo.transfer_id = [10 + index as u8; 16];
+            assert!(
+                !dedupe.observe_at(&echo, now + Duration::from_millis(20)),
+                "{manager} echo must be suppressed"
+            );
+        }
+        // Alternating text/image copies with genuinely new hashes remain
+        // accepted, while each immediate echo is still rejected.
+        for index in 0..20u8 {
+            let (kind, mime, hash) = if index % 2 == 0 {
+                (ClipboardKind::Text, "text/plain", [0x40 + index; 32])
+            } else {
+                (ClipboardKind::Image, "image/png", [0x80 + index; 32])
+            };
+            let fresh = offer([index + 0x20; 16], kind, mime, hash);
+            assert!(dedupe.observe_at(&fresh, now + Duration::from_millis(100 + u64::from(index))));
+            let mut echo = fresh;
+            echo.transfer_id = [index + 101; 16];
+            assert!(
+                !dedupe.observe_at(&echo, now + Duration::from_millis(101 + u64::from(index))),
+                "alternating echo must not loop"
+            );
+        }
+    }
+
+    #[test]
     fn clipboard_dedupe_echo_window_expires_and_transfer_ids_stay_bounded() {
         let now = Instant::now();
         let mut dedupe = ClipboardDedupe::default();

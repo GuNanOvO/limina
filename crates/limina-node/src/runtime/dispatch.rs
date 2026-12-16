@@ -110,6 +110,12 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 tracing::info!(available, "local input monitor health changed");
             }
         }
+        Event::HelperMetrics(metrics) => {
+            if let Ok(mut status) = runtime.shared_status.lock() {
+                status.helper_metrics = Some(metrics);
+            }
+            runtime.shared_status.mark_dirty();
+        }
         Event::UpdateSettings { patch, reply } => runtime.on_update_settings(patch, reply).await,
         Event::EdgeDwell { token } => runtime.on_edge_dwell(token).await,
         Event::EdgeCancel => runtime.on_edge_cancel().await,

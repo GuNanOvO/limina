@@ -19,6 +19,10 @@ or machine.
 | SSH / no-keyboard CLI configuration | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI named-pipe path implemented; Windows host/CI unverified | not applicable |
 | Signed production package | Linux packaging separate | Linux packaging separate | Linux packaging separate | unsigned development package only; no signed release or Windows run | no |
 
+Limina forwards physical key positions, not translated text: CapsLock, NumLock,
+AltGr, dead keys, and IME composition are interpreted by the target operating
+system's active layout.
+
 “Linux only” lock-screen support means the daemon can use logind lock state and
 an explicitly enabled, source-bound grace after unlock (configurable, with an
 explicit keep-after-unlock option and automatic keep on hosts without local

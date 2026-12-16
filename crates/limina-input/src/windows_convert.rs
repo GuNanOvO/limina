@@ -616,6 +616,52 @@ mod tests {
     }
 
     #[test]
+    fn wheel_matrix_preserves_quadrants_without_loss_or_duplication() {
+        // Precision-touchpad partial deltas accumulate to exactly one legacy
+        // notch and leave no hidden remainder behind.
+        let vertical = AtomicI32::new(0);
+        let mut legacy = 0;
+        for _ in 0..4 {
+            if let Some(event) = wheel_events_accumulated(30, false, &vertical)[1] {
+                legacy += event.value;
+            }
+        }
+        assert_eq!(legacy, 1);
+        assert_eq!(vertical.load(Ordering::Relaxed), 0);
+
+        // A traditional wheel notch is represented once on both wire axes.
+        let notch = wheel_events(120, false);
+        assert_eq!(notch[0].unwrap().code, REL_WHEEL_HI_RES);
+        assert_eq!(notch[1].unwrap().value, 1);
+        assert_eq!(wheel_events(-240, false)[1].unwrap().value, -2);
+
+        // High-resolution reverse input must not grow a phantom notch.
+        let reverse = AtomicI32::new(0);
+        let mut reverse_notches = 0;
+        for _ in 0..4 {
+            let events = wheel_events_accumulated(-30, false, &reverse);
+            assert_eq!(events[0].unwrap().value, -30);
+            if let Some(event) = events[1] {
+                reverse_notches += event.value;
+            }
+        }
+        assert_eq!(reverse_notches, -1);
+        assert_eq!(reverse.load(Ordering::Relaxed), 0);
+
+        // Horizontal precision input keeps its own accumulator and sign.
+        let horizontal = AtomicI32::new(0);
+        let mut horizontal_notches = 0;
+        for delta in [-40, -40, -40, 40, 40, 40] {
+            if let Some(event) = wheel_events_accumulated(delta, true, &horizontal)[1] {
+                assert_eq!(event.code, REL_HWHEEL);
+                horizontal_notches += event.value;
+            }
+        }
+        assert_eq!(horizontal_notches, 0);
+        assert_eq!(horizontal.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn raw_mouse_relative_reports_keep_their_deltas() {
         assert_eq!(
             raw_mouse_motion(MOUSE_MOVE_RELATIVE, 5, -3),

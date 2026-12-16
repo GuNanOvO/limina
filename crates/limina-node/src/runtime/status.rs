@@ -141,10 +141,23 @@ impl Runtime {
             status.watchdog_enabled = self.settings.watchdog_enabled;
             status.watchdog_timeout_ms = self.settings.watchdog_timeout_ms;
             status.watchdog_threshold = self.settings.watchdog_threshold;
+            let mut latencies: Vec<u32> = self.input_telemetry.latency.iter().copied().collect();
+            latencies.sort_unstable();
+            status.input_latency_samples = u32::try_from(latencies.len()).unwrap_or(u32::MAX);
+            status.input_latency_p50_ms = percentile(&latencies, 50);
+            status.input_latency_p99_ms = percentile(&latencies, 99);
             status.local_name = Some(self.network.name.clone());
         }
         self.shared_status.mark_dirty();
     }
+}
+
+fn percentile(sorted: &[u32], percentile: u32) -> Option<u32> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let index = (sorted.len().saturating_sub(1) as u64 * u64::from(percentile) / 100) as usize;
+    sorted.get(index).copied()
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 use crate::status_feed::StatusFeed;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -709,7 +709,7 @@ struct Runtime {
     pointer_scaler: PointerScaler,
     events_tx: mpsc::Sender<Event>,
     pending_lease: Option<PendingLease>,
-    last_input_applied: Option<(PeerId, u64, u32)>,
+    input_telemetry: InputTelemetry,
     pending_input_ack: Option<PendingInputAck>,
     last_remote_pointer_at: Option<Instant>,
     last_local_pointer_at: Option<Instant>,
@@ -731,11 +731,18 @@ struct PendingEdge {
     reply: oneshot::Sender<Reply>,
 }
 
+#[derive(Default)]
+struct InputTelemetry {
+    last_applied: Option<(PeerId, u64, u32)>,
+    latency: VecDeque<u32>,
+}
+
 struct PendingInputAck {
     peer: PeerId,
     epoch: u64,
     seq: u32,
     deadline: Instant,
+    sent_at: Instant,
 }
 
 struct PendingLease {
@@ -1795,7 +1802,7 @@ mod runtime_event_tests {
             pointer_scaler: PointerScaler::default(),
             events_tx,
             pending_lease: None,
-            last_input_applied: None,
+            input_telemetry: InputTelemetry::default(),
             pending_input_ack: None,
             last_remote_pointer_at: None,
             last_local_pointer_at: None,
@@ -8396,6 +8403,40 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn input_applied_records_end_to_end_latency() {
+        let target = PeerId([0xca; 16]);
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        manual_ready(runtime, target);
+        let _reply = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("pending claim").epoch;
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        runtime.note_outbound_input(target, epoch, 1);
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        runtime
+            .on_input_applied(target, hex(&target.0), hex(&runtime.local.0), epoch, 1)
+            .await;
+        assert_eq!(runtime.input_telemetry.latency.len(), 1);
+        assert!(
+            runtime
+                .input_telemetry
+                .latency
+                .front()
+                .copied()
+                .unwrap_or(0)
+                >= 1,
+            "latency must include the wait before the ack"
+        );
+        runtime.refresh_runtime_status();
+        let status = runtime.shared_status.lock().expect("status mutex");
+        assert_eq!(status.input_latency_samples, 1);
+        assert!(status.input_latency_p50_ms.is_some());
+        assert!(status.input_latency_p99_ms.is_some());
+    }
+
+    #[tokio::test]
     async fn high_epoch_input_applied_clears_the_pending_ack() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
@@ -8728,6 +8769,27 @@ mod runtime_event_tests {
                 .last_peer_error,
             Some(error)
         );
+    }
+
+    #[tokio::test]
+    async fn runtime_status_projects_helper_metrics_and_input_latency() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let metrics = limina_ipc::HelperMetrics {
+            open_fds: Some(17),
+            open_handles: None,
+            collected_at_ms: 42,
+        };
+        dispatch::on_control_event(runtime, Event::HelperMetrics(metrics.clone())).await;
+        for latency in 1..=100 {
+            runtime.input_telemetry.latency.push_back(latency);
+        }
+        runtime.refresh_runtime_status();
+        let status = runtime.shared_status.lock().expect("status mutex");
+        assert_eq!(status.helper_metrics, Some(metrics));
+        assert_eq!(status.input_latency_samples, 100);
+        assert_eq!(status.input_latency_p50_ms, Some(50));
+        assert_eq!(status.input_latency_p99_ms, Some(99));
     }
 
     #[tokio::test]

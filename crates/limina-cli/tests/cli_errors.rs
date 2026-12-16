@@ -602,6 +602,30 @@ fn remote_unlock_grace_rejects_invalid_values_without_connecting() {
 }
 
 #[test]
+fn diag_json_reports_helper_handles_and_input_latency() {
+    let path = temp_socket("diag-metrics");
+    let mut status = base_status();
+    status.helper_metrics = Some(limina_ipc::HelperMetrics {
+        open_fds: Some(17),
+        open_handles: None,
+        collected_at_ms: 2,
+    });
+    status.input_latency_p50_ms = Some(12);
+    status.input_latency_p99_ms = Some(48);
+    status.input_latency_samples = 200;
+    let (stop, handle) = mock_control_server(path.clone(), status, pair_start_status(), None, None);
+    let path_text = path.to_string_lossy().into_owned();
+    let output = run_limina(&["--control-socket", &path_text, "diag", "--json"]);
+    stop_server(&path, stop, handle);
+    assert!(output.status.success(), "diag failed");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("diag JSON");
+    assert_eq!(report["daemon"]["helper_metrics"]["open_fds"], 17);
+    assert_eq!(report["daemon"]["input_latency"]["p50_ms"], 12);
+    assert_eq!(report["daemon"]["input_latency"]["p99_ms"], 48);
+    assert_eq!(report["daemon"]["input_latency"]["samples"], 200);
+}
+
+#[test]
 fn status_json_is_exactly_the_status_object_and_help_is_grouped() {
     let path = temp_socket("status-exact-json");
     let (stop, handle) =

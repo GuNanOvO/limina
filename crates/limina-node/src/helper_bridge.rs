@@ -537,6 +537,11 @@ impl HelperLoopState {
         session_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut regrab = tokio::time::interval(Duration::from_secs(5));
         regrab.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut metrics = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        metrics.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             while let Some(event) = pending_input.pop_front() {
                 match input_tx.try_send(event) {
@@ -647,6 +652,10 @@ impl HelperLoopState {
                     }
                     _ = regrab.tick(), if session.capture_requested && !session.captured => {
                         session.regrab(node_events).await
+                    }
+                    _ = metrics.tick() => {
+                        session.refresh_metrics(node_events).await;
+                        Flow::Continue
                     }
                 }
             };
@@ -1254,6 +1263,7 @@ mod helper_loop_ordering_tests {
                         Request::Ping => ("ping", None),
                         Request::Apply { batch } => ("apply", Some(batch)),
                         Request::ApplyFast { batch } => ("apply_fast", Some(batch)),
+                        Request::Metrics => ("metrics", None),
                     };
                     let _ = observed.send(Observed {
                         kind,

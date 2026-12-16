@@ -91,6 +91,30 @@ impl HeldInput {
         self.keys.contains(&code)
     }
 
+    /// Apply a release plan through `emit`, retaining any key/button whose
+    /// release failed so a later teardown can retry it. This is the shared
+    /// four-quadrant safety path used by the Linux and Windows injectors.
+    pub fn release_all_with<F>(&mut self, mut emit: F) -> io::Result<()>
+    where
+        F: FnMut(&WireEvent) -> io::Result<()>,
+    {
+        if self.keys.is_empty() && self.buttons.is_empty() {
+            return Ok(());
+        }
+        let events = self.release_events();
+        let mut first_error = None;
+        for event in events {
+            let before = self.clone();
+            if let Err(err) = emit(&event) {
+                *self = before;
+                first_error.get_or_insert(err);
+            } else {
+                self.observe(&event);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     pub fn release_events(&self) -> Vec<WireEvent> {
         let mut events = Vec::with_capacity(self.keys.len() + self.buttons.len() + 1);
         let (modifiers, keys): (Vec<_>, Vec<_>) = self
@@ -223,5 +247,92 @@ mod platform_tests {
                 .kind(),
             io::ErrorKind::Unsupported
         );
+    }
+}
+
+#[cfg(test)]
+mod release_matrix_tests {
+    use super::*;
+    use std::io;
+
+    fn key(code: u16, value: i32) -> WireEvent {
+        WireEvent {
+            kind: EV_KEY,
+            code,
+            value,
+        }
+    }
+
+    fn failed_once(expected: u16) -> impl FnMut(&WireEvent) -> io::Result<()> {
+        move |event| {
+            if event.code == expected {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "UIPI denied",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn release_matrix_covers_key_button_both_and_drag_with_retry() {
+        for (label, fail_code, presses) in [
+            ("key", 30, vec![key(30, 1)]),
+            ("button", 0x110, vec![key(0x110, 1)]),
+            ("key+button", 30, vec![key(30, 1), key(0x110, 1)]),
+            (
+                "drag-across-edge",
+                30,
+                vec![key(30, 1), key(0x110, 1), key(30, 2)],
+            ),
+        ] {
+            let mut held = HeldInput::default();
+            for press in presses {
+                held.observe(&press);
+            }
+            let mut attempted = Vec::new();
+            let mut fail_once = failed_once(fail_code);
+            let error = held
+                .release_all_with(|event| {
+                    attempted.push((event.code, event.value));
+                    fail_once(event)
+                })
+                .expect_err(label);
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(
+                held.contains_key(fail_code) || held.buttons().any(|button| button == fail_code),
+                "{label}: failed release must remain tracked"
+            );
+            assert!(
+                attempted.iter().any(|(_, value)| *value == 0),
+                "{label}: no release event attempted"
+            );
+            let mut emitted = Vec::new();
+            held.release_all_with(|event| {
+                emitted.push((event.code, event.value));
+                Ok(())
+            })
+            .expect("retry succeeds");
+            assert!(held.keys().next().is_none(), "{label}: stuck key");
+            assert!(held.buttons().next().is_none(), "{label}: stuck button");
+            assert!(
+                emitted.iter().all(|(_, value)| *value == 0),
+                "{label}: retry only emits releases"
+            );
+        }
+    }
+
+    #[test]
+    fn release_all_with_is_idempotent_when_nothing_is_held() {
+        let mut held = HeldInput::default();
+        let mut calls = 0;
+        held.release_all_with(|_| {
+            calls += 1;
+            Ok(())
+        })
+        .expect("empty release");
+        assert_eq!(calls, 0);
     }
 }

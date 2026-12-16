@@ -1151,6 +1151,40 @@ mod tests {
     }
 
     #[test]
+    fn layout_toggles_and_altgr_keep_physical_identity() {
+        // Caps Lock, Num Lock, and AltGr are physical keys here. Layout and
+        // IME state are interpreted by the target OS, not encoded in text.
+        for (evdev, vk, scan, hid) in [
+            (
+                58u16,
+                0x14u16,
+                ScanCode::plain(0x3A),
+                HidUsage::keyboard(0x39),
+            ),
+            (69, 0x90, ScanCode::extended(0x45), HidUsage::keyboard(0x53)),
+            (
+                100,
+                0xA5,
+                ScanCode::extended(0x38),
+                HidUsage::keyboard(0xE6),
+            ),
+        ] {
+            assert_eq!(evdev_to_vk(evdev), Some(vk));
+            assert_eq!(evdev_to_scan(evdev), Some(scan));
+            assert_eq!(evdev_to_hid(evdev), Some(hid));
+            assert_eq!(vk_to_evdev(vk), Some(evdev));
+            assert_eq!(scan_to_evdev(scan), Some(evdev));
+            assert_eq!(hid_to_evdev(hid), Some(evdev));
+        }
+        assert_eq!(modifier(100).map(|m| m.role), Some(ModifierRole::Alt));
+        assert_eq!(
+            modifier(KEY_LEFTALT).map(|m| m.role),
+            Some(ModifierRole::Alt)
+        );
+        assert_ne!(KEY_LEFTALT, KEY_RIGHTALT);
+    }
+
+    #[test]
     fn left_and_right_modifiers_are_distinct() {
         assert_eq!(evdev_to_hid(KEY_LEFTCTRL), Some(HidUsage::keyboard(0xE0)));
         assert_eq!(evdev_to_hid(KEY_RIGHTCTRL), Some(HidUsage::keyboard(0xE4)));
