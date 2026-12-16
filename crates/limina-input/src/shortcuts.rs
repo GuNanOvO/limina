@@ -243,6 +243,51 @@ pub fn is_modifier_key(code: u16) -> bool {
     modifier_bit(code) != 0
 }
 
+/// Single-key shortcuts are safe only for function keys or system/media keys.
+/// Letters, digits, Space, Enter, Backspace, Tab, Escape, arrows, mouse
+/// buttons, and lone modifiers must be combined with a modifier instead.
+pub fn is_safe_single_key(shortcut: &Shortcut) -> bool {
+    if shortcut.keys.len() != 1 {
+        return false;
+    }
+    if modifier_bit(shortcut.keys[0]) != 0 {
+        return true;
+    }
+    let Some(name) = key_name(shortcut.keys[0]) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    let function_key = name
+        .strip_prefix('f')
+        .and_then(|digits| digits.parse::<u8>().ok())
+        .is_some_and(|number| (1..=24).contains(&number));
+    let system_key = matches!(
+        name.as_str(),
+        "capslock"
+            | "numlock"
+            | "scrolllock"
+            | "printscreen"
+            | "pause"
+            | "menu"
+            | "mute"
+            | "volumedown"
+            | "volumeup"
+            | "nextsong"
+            | "playpause"
+            | "prevsong"
+            | "stopcd"
+    );
+    function_key || system_key
+}
+
+/// True when one chord equals or covers the other closely enough to shadow it
+/// in the remote-input shortcut filter.
+pub fn shortcuts_conflict(first: &Shortcut, second: &Shortcut) -> bool {
+    first.same_chord(second)
+        || first.keys.iter().all(|key| second.keys.contains(key))
+        || second.keys.iter().all(|key| first.keys.contains(key))
+}
+
 fn modifier_code(name: &str) -> Option<u16> {
     match name.trim().to_ascii_lowercase().as_str() {
         "ctrl" | "control" | "leftctrl" | "leftcontrol" => Some(29),
@@ -727,5 +772,71 @@ mod tests {
         let mut filter = ShortcutFilter::new(vec![parse_shortcut("a+Ctrl").expect("rule")]);
         let forwarded = filter.filter(&[key(29, 1), key(30, 1), key(30, 0), key(29, 0)]);
         assert_eq!(codes(&forwarded), vec![(29, 1), (29, 0)]);
+    }
+
+    #[test]
+    fn single_key_safety_rejects_dangerous_keys_and_allows_function_or_system_keys() {
+        for input in [
+            "a",
+            "1",
+            "space",
+            "enter",
+            "backspace",
+            "tab",
+            "esc",
+            "up",
+            "down",
+            "left",
+            "right",
+        ] {
+            let shortcut = parse_shortcut(input).expect(input);
+            assert!(
+                !is_safe_single_key(&shortcut),
+                "{input} must not be single-key safe"
+            );
+        }
+        for input in [
+            "f1",
+            "f12",
+            "f24",
+            "capslock",
+            "mute",
+            "volumeup",
+            "printscreen",
+            "RShift",
+        ] {
+            let shortcut = parse_shortcut(input).expect(input);
+            assert!(is_safe_single_key(&shortcut), "{input} should be safe");
+        }
+        let combo = parse_shortcut("Ctrl+Alt+K").expect("combo");
+        assert!(!is_safe_single_key(&combo));
+        assert!(!is_safe_single_key(
+            &parse_shortcut("Ctrl+K").expect("combo")
+        ));
+    }
+
+    #[test]
+    fn chord_conflicts_cover_equal_and_covering_shortcuts() {
+        let emergency = parse_shortcut("Ctrl+Alt+Shift+F12").expect("emergency");
+        for blocking in [
+            "Ctrl+Alt+Shift+F12",
+            "F12",
+            "Alt+F12",
+            "Ctrl+Alt+Shift+F12+Tab",
+        ] {
+            let rule = parse_shortcut(blocking).expect(blocking);
+            assert!(
+                shortcuts_conflict(&rule, &emergency),
+                "{blocking} must conflict"
+            );
+        }
+        assert!(!shortcuts_conflict(
+            &parse_shortcut("Ctrl+Shift+A").expect("safe"),
+            &emergency
+        ));
+        assert!(!shortcuts_conflict(
+            &parse_shortcut("Ctrl+Alt+K").expect("safe"),
+            &emergency
+        ));
     }
 }

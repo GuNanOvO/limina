@@ -741,16 +741,48 @@ mod tests {
             invalid.validate(),
             Err(ConfigError::InvalidSettings(_))
         ));
+        for bad_hold in [0, 299, 3001] {
+            let invalid = LocalSettings {
+                emergency_hold_ms: bad_hold,
+                ..LocalSettings::default()
+            };
+            assert!(invalid.validate().is_err(), "hold {bad_hold} accepted");
+        }
         let zero_disabled = LocalSettings {
             emergency_trigger_mode: Some(EmergencyTriggerMode::Hold),
-            emergency_hold_ms: 0,
-            emergency_double_tap_ms: 0,
+            emergency_hold_ms: 3000,
+            emergency_double_tap_ms: 1000,
             emergency_tap_count: 5,
             ..LocalSettings::default()
         };
-        zero_disabled
-            .validate()
-            .expect("zero durations disable timing gestures");
+        zero_disabled.validate().expect("range endpoints accepted");
+        for bad_double in [0, 99, 1001] {
+            let invalid = LocalSettings {
+                emergency_double_tap_ms: bad_double,
+                ..LocalSettings::default()
+            };
+            assert!(
+                invalid.validate().is_err(),
+                "double tap {bad_double} accepted"
+            );
+        }
+        for bad_pointer in [0.0, 0.19, 5.01] {
+            let invalid = LocalSettings {
+                pointer_scale: bad_pointer,
+                ..LocalSettings::default()
+            };
+            assert!(
+                invalid.validate().is_err(),
+                "pointer scale {bad_pointer} accepted"
+            );
+        }
+        for good_pointer in [0.2, 5.0] {
+            let valid = LocalSettings {
+                pointer_scale: good_pointer,
+                ..LocalSettings::default()
+            };
+            valid.validate().expect("pointer boundary accepted");
+        }
         for tap_count in [0, 1, 6] {
             let invalid = LocalSettings {
                 emergency_tap_count: tap_count,

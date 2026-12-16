@@ -284,14 +284,16 @@ impl LocalSettings {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if !self.pointer_scale.is_finite() || self.pointer_scale < 0.1 || self.pointer_scale > 4.0 {
+        if !self.pointer_scale.is_finite() || !(0.2..=5.0).contains(&self.pointer_scale) {
             return Err(ConfigError::InvalidSettings(
-                "pointer_scale must be between 0.1 and 4.0".to_owned(),
+                "pointer_scale must be between 0.2 and 5.0".to_owned(),
             ));
         }
-        if self.corner_deadzone_px > 512 {
+        // 128 px is a reasonable fraction of any supported display's short
+        // edge; the edge router additionally clamps it to half the extent.
+        if self.corner_deadzone_px > 128 {
             return Err(ConfigError::InvalidSettings(
-                "corner_deadzone_px must be <= 512".to_owned(),
+                "corner_deadzone_px must be <= 128".to_owned(),
             ));
         }
         if self.edge_dwell_ms > 5000 {
@@ -323,16 +325,14 @@ impl LocalSettings {
                 "emergency_shortcut must be <= 128 visible characters".to_owned(),
             ));
         }
-        if self.emergency_hold_ms != 0 && !(250..=5000).contains(&self.emergency_hold_ms) {
+        if !(300..=3000).contains(&self.emergency_hold_ms) {
             return Err(ConfigError::InvalidSettings(
-                "emergency_hold_ms must be 0 or 250..=5000".to_owned(),
+                "emergency_hold_ms must be 300..=3000".to_owned(),
             ));
         }
-        if self.emergency_double_tap_ms != 0
-            && !(100..=1000).contains(&self.emergency_double_tap_ms)
-        {
+        if !(100..=1000).contains(&self.emergency_double_tap_ms) {
             return Err(ConfigError::InvalidSettings(
-                "emergency_double_tap_ms must be 0 or 100..=1000".to_owned(),
+                "emergency_double_tap_ms must be 100..=1000".to_owned(),
             ));
         }
         if !(2..=5).contains(&self.emergency_tap_count) {
