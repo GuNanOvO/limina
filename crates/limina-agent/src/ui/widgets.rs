@@ -113,7 +113,7 @@ impl AgentApp {
             egui::Stroke::new(1.0_f32, INK),
         );
         if close.clicked() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            let _ = actions.send(Action::RequestQuit);
         }
         if minimize.as_ref().is_some_and(|response| response.clicked()) {
             let _ = actions.send(Action::Minimize);

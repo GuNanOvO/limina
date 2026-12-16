@@ -214,7 +214,7 @@ $logFile = Join-Path $DataRoot "node.log"
 New-ItemProperty -Path $serviceKey -Name Environment -PropertyType MultiString `
     -Value @("LIMINA_LOG_FILE=$logFile") -Force | Out-Null
 
-& sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/none/0 | Out-Null
+& sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/restart/30000 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "could not configure the service restart policy" }
 & sc.exe description $ServiceName "Limina input service (opt-in lock/UAC secure-desktop input)" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "could not set the service description" }

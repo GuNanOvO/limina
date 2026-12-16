@@ -14,8 +14,18 @@
            Scope="perMachine"
            Language="1033">
     <MajorUpgrade Schedule="afterInstallInitialize"
+                  AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer version of Limina is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <!-- Close a running agent before replacing files. Elevated message
+         delivery is required for upgrades from older elevated agents. -->
+    <util:CloseApplication Id="CloseLiminaAgent"
+                           Target="limina-agent.exe"
+                           CloseMessage="yes"
+                           ElevatedCloseMessage="yes"
+                           EndSessionMessage="yes"
+                           ElevatedEndSessionMessage="yes"
+                           RebootPrompt="no" />
 
     <Icon Id="AppIcon" SourceFile="$(var.IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
@@ -116,8 +126,14 @@
       <ComponentRef Id="ServiceClipboardMarker" />
     </Feature>
 
-    <!-- Interactive installs launch the tray after files are in place. -->
-    <CustomAction Id="LaunchAgent" FileRef="AgentExe" ExeCommand="" Impersonate="yes" Return="asyncNoWait" />
+    <!-- Launch through the interactive shell (explorer.exe) so the agent
+         starts in the logged-in user's medium-integrity context instead of
+         inheriting the elevated installer token. -->
+    <CustomAction Id="LaunchAgent"
+                  Directory="WindowsFolder"
+                  ExeCommand="&quot;[WindowsFolder]explorer.exe&quot; &quot;[APPLICATIONFOLDER]limina-agent.exe&quot;"
+                  Impersonate="yes"
+                  Return="asyncNoWait" />
     <InstallExecuteSequence>
       <Custom Action="LiminaSetPerMachineFolder" Before="WixSetPerMachineFolder" />
       <Custom Action="LaunchAgent" After="InstallFinalize"
@@ -154,7 +170,7 @@
         <util:ServiceConfig ServiceName="LiminaNode"
                             FirstFailureActionType="restart"
                             SecondFailureActionType="restart"
-                            ThirdFailureActionType="none"
+                            ThirdFailureActionType="restart"
                             RestartServiceDelayInSeconds="5"
                             ResetPeriodInDays="1" />
       </ServiceInstall>

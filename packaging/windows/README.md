@@ -26,11 +26,12 @@ supplied by the release pipeline.
   `--service --discovery --config-dir "[CommonAppDataFolder]Limina\config"
   --runtime-dir "[CommonAppDataFolder]Limina\runtime"` (plus `--clipboard`
   only when the optional Level-2 `Clipboard` feature is selected). Also included:
-  automatic restart on the first two failures, `LIMINA_LOG_FILE` in the
+  restart on all three service failures, `LIMINA_LOG_FILE` in the
   service key, inbound firewall rules for TCP 7381/7382 and UDP 7383/7384 on
   Domain + Private only (Public is never opened), an optional Start Menu
-  shortcut, an optional desktop shortcut, and a non-elevated post-install
-  launch of `limina-agent.exe`.
+  shortcut, an optional desktop shortcut, and a post-install launch of
+  `limina-agent.exe` through the interactive shell so it stays at medium
+  integrity.
 - The MSI uses the standard `WixUI_Advanced` feature-tree UI. `APPLICATIONFOLDER`
   is the public install-directory property, so an interactive user can browse,
   or automation can pass `APPLICATIONFOLDER=D:\Apps\Limina`. Start Menu and

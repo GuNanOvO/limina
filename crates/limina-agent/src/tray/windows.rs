@@ -26,8 +26,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LR_DEFAULTSIZE, LoadIconW, LoadImageW, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CANCELMODE,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-    WNDCLASSW, WS_EX_TOOLWINDOW,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 
 use crate::i18n::{Key, t};
@@ -35,6 +35,8 @@ use crate::model::{Action, Model, TrayAction, service_online, tray_status_text};
 
 /// Callback message sent by the shell to the hidden window.
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
+/// Internal request to stop and destroy the hidden tray window.
+const STOP_MESSAGE: u32 = WM_APP + 2;
 /// Shell notification icon id; the window only owns one icon.
 const TRAY_ICON_ID: u32 = 1;
 /// Resource id of the application icon embedded by build.rs.
@@ -85,11 +87,11 @@ impl Drop for TrayHandle {
         // SAFETY: `window` was returned by a successful CreateWindowExW call
         // and the tray thread keeps it alive until it processes these
         // messages. Cancelling menu mode first lets a right-click menu that is
-        // still open release TrackPopupMenu; WM_CLOSE then destroys the window
-        // and runs the thread's normal shutdown path.
+        // still open release TrackPopupMenu; STOP_MESSAGE then destroys the
+        // window and runs the thread's normal shutdown path.
         unsafe {
             PostMessageW(self.window as HWND, WM_CANCELMODE, 0, 0);
-            PostMessageW(self.window as HWND, WM_CLOSE, 0, 0);
+            PostMessageW(self.window as HWND, STOP_MESSAGE, 0, 0);
         }
         let finished = match self.done.lock() {
             Ok(done) => matches!(
@@ -207,6 +209,21 @@ fn current_context() -> Option<Arc<TrayContext>> {
 fn send_action(action: Action) {
     if let Some(context) = current_context() {
         let _ = context.actions.send(action);
+    }
+}
+
+fn send_action_checked(action: Action) -> bool {
+    current_context().is_some_and(|context| context.actions.send(action).is_ok())
+}
+
+fn request_clean_quit(window: HWND) {
+    if !send_action_checked(Action::Quit) {
+        remove_icon(window);
+        // SAFETY: `window` is the live tray window that received the close
+        // or session-end message on this thread.
+        unsafe {
+            DestroyWindow(window);
+        }
     }
 }
 
@@ -404,12 +421,26 @@ unsafe extern "system" fn window_proc(
             }
             0
         }
-        WM_CLOSE => {
+        STOP_MESSAGE => {
             remove_icon(window);
-            // SAFETY: `window` is the live window that received WM_CLOSE on
-            // this thread; destroying it triggers WM_DESTROY below.
+            // SAFETY: `window` is the live window that received the internal
+            // stop message on this thread; destroying it triggers WM_DESTROY.
             unsafe {
                 DestroyWindow(window);
+            }
+            0
+        }
+        WM_CLOSE => {
+            // An external close for the hidden tray window comes from session
+            // shutdown or an installer/Restart Manager, never from the user
+            // clicking the UI close button. Exit the whole agent process.
+            request_clean_quit(window);
+            0
+        }
+        WM_QUERYENDSESSION => 1,
+        WM_ENDSESSION => {
+            if wparam != 0 {
+                request_clean_quit(window);
             }
             0
         }

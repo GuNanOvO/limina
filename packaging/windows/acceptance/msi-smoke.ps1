@@ -80,9 +80,18 @@ if ($existingRules.Count -gt 0) {
 $work = Join-Path $env:TEMP "limina-msi-smoke-$PID"
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 $installLog = Join-Path $work 'install.log'
+$upgradeLog = Join-Path $work 'upgrade.log'
 $uninstallLog = Join-Path $work 'uninstall.log'
 $installDir = Join-Path $env:ProgramFiles 'Limina'
 $dataRoot = Join-Path $env:ProgramData 'Limina'
+$oldAgent = $null
+
+function Get-InstalledAgentProcesses([string]$Directory) {
+    @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -eq 'limina-agent.exe' -and $_.ExecutablePath -and
+        $_.ExecutablePath.StartsWith($Directory, [System.StringComparison]::OrdinalIgnoreCase)
+    })
+}
 
 try {
     Invoke-Msiexec @('/i', $resolved) $installLog
@@ -124,18 +133,57 @@ try {
         }
     }
 
+    # Exercise the same-version major upgrade path with an already-running
+    # agent, matching the production updater hand-off.
+    $agentPath = Join-Path $installDir 'limina-agent.exe'
+    $oldAgent = Start-Process -FilePath $agentPath -ArgumentList @('--minimized') -PassThru
+    Start-Sleep -Seconds 2
+    if ($oldAgent.HasExited) {
+        throw "pre-started limina-agent.exe exited before upgrade (exit code $($oldAgent.ExitCode))"
+    }
+    $oldAgentPid = $oldAgent.Id
+    $oldAgentInfo = Get-CimInstance Win32_Process -Filter "ProcessId=$oldAgentPid" -ErrorAction SilentlyContinue
+    if (-not $oldAgentInfo -or $oldAgentInfo.ExecutablePath -ne $agentPath) {
+        throw "pre-started limina-agent.exe was not running from $agentPath"
+    }
+
+    Invoke-Msiexec @('/i', $resolved) $upgradeLog
+    Wait-Until { -not (Get-Process -Id $oldAgentPid -ErrorAction SilentlyContinue) } $TimeoutSeconds 'old limina-agent.exe close during same-version upgrade'
+    Wait-Until { (Get-Service -Name LiminaNode -ErrorAction SilentlyContinue).Status -eq 'Running' } $TimeoutSeconds 'LiminaNode service Running after same-version upgrade'
+    $remainingAgents = Get-InstalledAgentProcesses $installDir
+    if ($remainingAgents.Count -gt 0) {
+        $detail = ($remainingAgents | ForEach-Object { "$($_.ProcessId):$($_.ExecutablePath)" }) -join ', '
+        throw "limina-agent.exe still running after same-version upgrade: $detail"
+    }
+    foreach ($name in @('limina-node.exe', 'limina-helper.exe', 'limina-agent.exe', 'limina.exe')) {
+        $path = Join-Path $installDir $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw "installed binary missing after same-version upgrade: $path"
+        }
+    }
+    Write-Output "MSI same-version upgrade closed old agent PID $oldAgentPid"
+
     if ($KeepInstalled) {
-        Write-Output "MSI install smoke PASS (kept installed): $resolved"
+        Write-Output "MSI install/upgrade smoke PASS (kept installed): $resolved"
         return
     }
 
     Invoke-Msiexec @('/x', $resolved) $uninstallLog
     Wait-Until { -not (Get-Service -Name LiminaNode -ErrorAction SilentlyContinue) } $TimeoutSeconds 'LiminaNode service removal'
     Wait-Until { (Get-LiminaRules).Count -eq 0 } $TimeoutSeconds 'Limina firewall rule removal'
-    Wait-Until { -not (Test-Path -LiteralPath (Join-Path $installDir 'limina-node.exe')) } $TimeoutSeconds 'installed binary removal'
-    Write-Output "MSI install/uninstall smoke PASS: $resolved"
+    Wait-Until { (Get-InstalledAgentProcesses $installDir).Count -eq 0 } $TimeoutSeconds 'installed agent process cleanup'
+    foreach ($name in @('limina-node.exe', 'limina-helper.exe', 'limina-agent.exe', 'limina.exe')) {
+        Wait-Until { -not (Test-Path -LiteralPath (Join-Path $installDir $name)) } $TimeoutSeconds "removal of $name"
+    }
+    Write-Output "MSI install/upgrade/uninstall smoke PASS: $resolved"
 } finally {
+    if ($oldAgent -and -not $oldAgent.HasExited) {
+        Stop-Process -Id $oldAgent.Id -Force -ErrorAction SilentlyContinue
+    }
     if (-not $KeepInstalled) {
+        Get-InstalledAgentProcesses $installDir | ForEach-Object {
+            Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+        }
         $leftover = Get-Service -Name LiminaNode -ErrorAction SilentlyContinue
         if ($leftover) {
             Stop-Service -Name LiminaNode -Force -ErrorAction SilentlyContinue

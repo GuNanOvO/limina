@@ -89,7 +89,21 @@ impl eframe::App for AgentApp {
         };
         if ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.close_prompt = true;
+            #[cfg(windows)]
+            {
+                // The custom title-bar close button sends RequestQuit; a
+                // foreign WM_CLOSE here is the installer/Restart Manager or
+                // session shutdown and must terminate the whole process.
+                if !self.quitting {
+                    self.quitting = true;
+                    let _ = self.actions.send(Action::Quit);
+                }
+                ctx.request_repaint();
+            }
+            #[cfg(not(windows))]
+            {
+                self.close_prompt = true;
+            }
         }
         if model.close_request {
             model.close_request = false;
