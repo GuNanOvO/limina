@@ -10,8 +10,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::display::{CursorPark, SystemCursor};
 use super::hook::{
-    EVENT_CHANNEL_CAPACITY, Shared, WindowsMonitorEvent, clear_preheld, clear_raw_absolute_state,
-    resume_capture, run_hook_thread,
+    EVENT_CHANNEL_CAPACITY, Shared, WindowsMonitorEvent, await_resume, clear_preheld,
+    clear_raw_absolute_state, request_resume, run_hook_thread,
 };
 use crate::InputCapture;
 use limina_proto::InputEvent as WireEvent;
@@ -124,7 +124,14 @@ impl Capture {
         // be treated as capture. The hook thread snapshots held keys and
         // clears paused atomically in one message, closing the resume race.
         let _ = self.cursor.begin();
-        if let Err(err) = resume_capture(&self.shared) {
+        let generation = match request_resume(&self.shared) {
+            Ok(generation) => generation,
+            Err(err) => {
+                self.cursor.restore();
+                return Err(err);
+            }
+        };
+        if let Err(err) = await_resume(&self.shared, generation).await {
             self.cursor.restore();
             return Err(err);
         }

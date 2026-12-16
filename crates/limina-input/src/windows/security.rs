@@ -127,6 +127,9 @@ pub fn block_reason(
     foreground: ForegroundQuery,
 ) -> Option<String> {
     match desktop {
+        DesktopQuery::Named(name) if name.is_empty() => {
+            return Some("input desktop name unavailable".to_owned());
+        }
         DesktopQuery::Named(name) if secure_desktop(&name) => {
             return Some(format!("secure desktop: {name}"));
         }
@@ -628,6 +631,25 @@ mod tests {
                 ForegroundQuery::NoWindow
             )
             .is_some()
+        );
+        assert!(
+            block_reason(
+                DesktopQuery::Named(String::new()),
+                Some(Integrity::Medium),
+                ForegroundQuery::NoWindow
+            )
+            .is_some(),
+            "an empty desktop name is unknown and must fail closed"
+        );
+        assert!(
+            block_reason_privileged(
+                DesktopQuery::Named(String::new()),
+                Some(Integrity::System),
+                ForegroundQuery::Known(Integrity::System),
+                true
+            )
+            .is_some(),
+            "privileged capture must also fail closed on an empty desktop name"
         );
         assert!(block_reason(default(), None, ForegroundQuery::NoWindow).is_some());
         assert!(

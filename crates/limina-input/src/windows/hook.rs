@@ -22,11 +22,13 @@ use limina_proto::InputEvent as WireEvent;
 use limina_proto::keymap::vk_to_evdev;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, ERROR_CLASS_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
+    WAIT_OBJECT_0, WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    CreateEventW, GetCurrentThread, GetCurrentThreadId, SetEvent, SetThreadPriority,
+    THREAD_PRIORITY_HIGHEST, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::Input::{
@@ -188,6 +190,7 @@ pub(super) struct Shared {
     pub(super) stop: AtomicBool,
     pub(super) thread_id: AtomicU32,
     pub(super) hwnd: AtomicIsize,
+    cursor_restore_event: AtomicIsize,
     pub(super) display_changed: AtomicBool,
     pub(super) wheel_v: AtomicI32,
     pub(super) wheel_h: AtomicI32,
@@ -231,6 +234,7 @@ impl Shared {
             stop: AtomicBool::new(false),
             thread_id: AtomicU32::new(0),
             hwnd: AtomicIsize::new(0),
+            cursor_restore_event: AtomicIsize::new(0),
             display_changed: AtomicBool::new(false),
             wheel_v: AtomicI32::new(0),
             wheel_h: AtomicI32::new(0),
@@ -391,7 +395,61 @@ fn cancel_resume(shared: &Shared, generation: u32) -> bool {
         .is_ok()
 }
 
-pub(super) fn resume_capture(shared: &Shared) -> io::Result<()> {
+fn request_cursor_restore(shared: &Shared) {
+    let event = shared.cursor_restore_event.load(Ordering::Acquire) as HANDLE;
+    if !event.is_null() {
+        // SAFETY: the event handle is created before hooks are installed and
+        // closed only after the hook thread stops using it.
+        unsafe {
+            SetEvent(event);
+        }
+    }
+}
+
+fn run_cursor_restore_worker(shared: Arc<Shared>, event: isize) {
+    let event = event as HANDLE;
+    loop {
+        if shared.stop.load(Ordering::Acquire) {
+            break;
+        }
+        // SAFETY: `event` is a live auto-reset event owned by this hook
+        // lifetime; the bounded wait lets teardown observe `stop` promptly.
+        let result = unsafe { WaitForSingleObject(event, 100) };
+        if shared.stop.load(Ordering::Acquire) {
+            break;
+        }
+        if result == WAIT_OBJECT_0 {
+            let _ = super::display::restore_cursor_visibility();
+        }
+    }
+}
+
+fn stop_cursor_restore_worker(
+    shared: &Shared,
+    worker: Option<std::thread::JoinHandle<()>>,
+    event: HANDLE,
+) {
+    shared.stop.store(true, Ordering::SeqCst);
+    if !event.is_null() {
+        // SAFETY: the event is owned by the hook lifetime and is still open.
+        unsafe {
+            SetEvent(event);
+        }
+    }
+    if let Some(worker) = worker {
+        let _ = worker.join();
+    }
+    shared.cursor_restore_event.store(0, Ordering::SeqCst);
+    if !event.is_null() {
+        // SAFETY: the worker was joined and no hook callback can run after
+        // the hook thread is leaving release().
+        unsafe {
+            CloseHandle(event);
+        }
+    }
+}
+
+pub(super) fn request_resume(shared: &Shared) -> io::Result<u32> {
     let hwnd = shared.hwnd.load(Ordering::Acquire) as HWND;
     if hwnd.is_null() {
         return Err(io::Error::new(
@@ -410,6 +468,10 @@ pub(super) fn resume_capture(shared: &Shared) -> io::Result<()> {
         let _ = cancel_resume(shared, generation);
         return Err(io::Error::last_os_error());
     }
+    Ok(generation)
+}
+
+pub(super) async fn await_resume(shared: &Shared, generation: u32) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
         if shared.resume_ack.load(Ordering::Acquire) == generation {
@@ -422,23 +484,21 @@ pub(super) fn resume_capture(shared: &Shared) -> io::Result<()> {
                     "Windows hook thread did not acknowledge resume",
                 ));
             }
-            // The hook thread claimed this generation first. Wait for its
-            // acknowledgement rather than reporting an error while hooks are
-            // about to become active.
-            while shared.resume_ack.load(Ordering::Acquire) != generation
-                && !shared.stop.load(Ordering::Acquire)
-            {
-                std::thread::yield_now();
-            }
-            if shared.resume_ack.load(Ordering::Acquire) == generation {
-                return Ok(());
-            }
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    loop {
+        if shared.resume_ack.load(Ordering::Acquire) == generation {
+            return Ok(());
+        }
+        if shared.stop.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "Windows hook thread stopped during resume",
             ));
         }
-        std::thread::yield_now();
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
 }
 
@@ -627,7 +687,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                             }
                     })
                 {
-                    let _ = super::display::restore_cursor_visibility();
+                    request_cursor_restore(shared);
                 }
                 if !limina_injected && paused {
                     if let Some(event) = event.as_ref() {
@@ -1125,11 +1185,39 @@ pub(super) fn run_hook_thread(
     local_sender: tokio::sync::mpsc::Sender<WindowsMonitorEvent>,
     ready: std::sync::mpsc::SyncSender<io::Result<()>>,
 ) {
+    // SAFETY: CreateEventW accepts nullable security descriptor and name
+    // pointers and returns an owned event handle.
+    let cursor_event = unsafe { CreateEventW(null(), 0, 0, null()) };
+    if cursor_event.is_null() {
+        let _ = ready.send(Err(io::Error::last_os_error()));
+        return;
+    }
+    shared
+        .cursor_restore_event
+        .store(cursor_event as isize, Ordering::SeqCst);
+    let worker_shared = Arc::clone(&shared);
+    let cursor_event_value = cursor_event as isize;
+    let cursor_worker = match std::thread::Builder::new()
+        .name("limina-cursor-restore".to_owned())
+        .spawn(move || run_cursor_restore_worker(worker_shared, cursor_event_value))
+    {
+        Ok(worker) => Some(worker),
+        Err(error) => {
+            shared.cursor_restore_event.store(0, Ordering::SeqCst);
+            // SAFETY: the event is owned here because no worker was spawned.
+            unsafe {
+                CloseHandle(cursor_event);
+            }
+            let _ = ready.send(Err(io::Error::other(error)));
+            return;
+        }
+    };
     // SAFETY: installation and release both run on this thread and keep the
     // shared Arc alive for the whole hook lifetime.
     let setup = match unsafe { HookSetup::install(&shared) } {
         Ok(setup) => setup,
         Err(error) => {
+            stop_cursor_restore_worker(&shared, cursor_worker, cursor_event);
             let _ = ready.send(Err(error));
             return;
         }
@@ -1163,6 +1251,7 @@ pub(super) fn run_hook_thread(
     drain_local(&shared, &local_sender);
     // SAFETY: the hooks, window, and class were created by this thread.
     unsafe { release(&setup) };
+    stop_cursor_restore_worker(&shared, cursor_worker, cursor_event);
 }
 
 /// Event capture from the process-wide low-level hooks and Raw Input.

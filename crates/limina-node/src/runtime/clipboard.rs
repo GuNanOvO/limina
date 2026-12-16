@@ -116,6 +116,9 @@ impl Runtime {
         if text.is_empty() || text.len() > CLIPBOARD_MAX_BYTES || text.contains('\0') {
             return;
         }
+        if cfg!(windows) {
+            return;
+        }
         if !send_helper(&self.helper, HelperCommand::ClipboardWrite(text)).await {
             tracing::warn!(target: "limina_node::runtime", "no helper available for remote clipboard text");
             return;

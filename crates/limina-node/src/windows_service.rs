@@ -214,6 +214,7 @@ fn run_service(
         .unwrap_or_else(|| HELPER_PIPE_PREFIX.to_owned());
     let require_signature = args.require_signature;
     let helper_settings_path = config_dir.join("settings.toml");
+    let (helper_restart_tx, helper_restart_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let supervisor = std::thread::Builder::new()
         .name("limina-session-helpers".to_owned())
         .spawn(move || {
@@ -225,6 +226,7 @@ fn run_service(
                 helper_drained,
                 require_signature,
                 helper_settings_path,
+                helper_restart_tx,
             )
         })
         .map_err(windows_service::Error::Winapi)?;
@@ -278,6 +280,9 @@ fn run_service(
         Arc::clone(&stop),
         Arc::clone(&drained),
         Some(power_rx),
+        Some(crate::runtime::HelperRestart {
+            request: helper_restart_rx,
+        }),
     ));
     stop.store(true, Ordering::Release);
     // The supervisor waits for this flag before starting its helper-exit
@@ -367,6 +372,7 @@ fn current_helper_mode(settings_path: &Path) -> HelperMode {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn supervise_helpers(
     stop: Arc<AtomicBool>,
     reconcile: Arc<AtomicBool>,
@@ -375,6 +381,7 @@ fn supervise_helpers(
     drained: Arc<AtomicBool>,
     require_signature: bool,
     settings_path: PathBuf,
+    helper_restart_tx: tokio::sync::mpsc::UnboundedSender<()>,
 ) {
     let node_exe = std::env::current_exe().ok();
     let Some(node_exe) = node_exe else {
@@ -400,6 +407,7 @@ fn supervise_helpers(
     let mut helpers: BTreeMap<u32, SessionHelper> = BTreeMap::new();
     let mut retiring: Vec<SessionHelper> = Vec::new();
     let mut mode = current_helper_mode(&settings_path);
+    let mut mode_shutdown_deadline: Option<Instant> = None;
     limina_ipc::set_privileged_helper_enabled(mode.privileged);
     loop {
         if stop.load(Ordering::Acquire) {
@@ -416,13 +424,26 @@ fn supervise_helpers(
                 continue;
             }
             if !helpers.is_empty() {
-                // Never overlap two helper generations on one desktop. Kill
-                // and reap every old helper before advertising the new mode.
-                retiring.extend(std::mem::take(&mut helpers).into_values());
-                for old in &retiring {
-                    old.terminate();
+                if mode_shutdown_deadline.is_none() {
+                    if helper_restart_tx.send(()).is_err() {
+                        mode_shutdown_deadline = Some(Instant::now());
+                    } else {
+                        mode_shutdown_deadline =
+                            Some(Instant::now() + HELPER_DRAIN_WAIT + HELPER_EXIT_GRACE);
+                    }
                 }
-                continue;
+                helpers.retain(|_, helper| helper.is_alive());
+                if !helpers.is_empty() {
+                    if mode_shutdown_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        retiring.extend(std::mem::take(&mut helpers).into_values());
+                        for old in &retiring {
+                            old.terminate();
+                        }
+                    }
+                    std::thread::sleep(HELPER_SLEEP_STEP);
+                    continue;
+                }
+                mode_shutdown_deadline = None;
             }
             limina_ipc::set_privileged_helper_enabled(false);
             mode = next_mode;
@@ -432,6 +453,9 @@ fn supervise_helpers(
                 allow_secure_desktop = mode.allow_secure_desktop,
                 "Windows helper mode changed"
             );
+        }
+        if next_mode == mode {
+            mode_shutdown_deadline = None;
         }
         // A session change only requests an immediate rescan; it never forces
         // a healthy helper to restart.

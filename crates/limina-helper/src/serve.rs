@@ -7,6 +7,7 @@
 //! fairness between requests and events, and device teardown stay in the
 //! platform modules behind [`RequestReader`] and [`Session`].
 
+use std::collections::VecDeque;
 use std::io;
 #[cfg(any(windows, test))]
 use std::sync::Arc;
@@ -14,9 +15,36 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use limina_helper::Request;
+use limina_helper::WireMessage;
 use limina_helper::dispatch::{self, HelperBackend, Reply};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 use tokio::sync::mpsc;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct PendingFrames(VecDeque<WireMessage>);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl PendingFrames {
+    pub(crate) fn new() -> Self {
+        Self(VecDeque::new())
+    }
+
+    pub(crate) fn push_back(&mut self, message: WireMessage) {
+        self.0.push_back(message);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn front(&self) -> Option<&WireMessage> {
+        self.0.front()
+    }
+
+    pub(crate) fn pop_front(&mut self) {
+        self.0.pop_front();
+    }
+}
 
 /// Exclusive occupancy of the helper's single capture backend.
 ///
@@ -243,8 +271,46 @@ async fn route<S: Session>(line: &str, session: &mut S) -> io::Result<Step> {
 
 #[cfg(test)]
 mod tests {
-    use super::ClientSlot;
+    use super::{ClientSlot, PendingFrames};
+    use limina_helper::WireMessage;
     use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn cancelled_flush_keeps_ordered_pending_frames() {
+        let mut pending = PendingFrames::new();
+        pending.push_back(WireMessage::MonitorReady);
+        pending.push_back(WireMessage::InputPresence { present: true });
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(WireMessage::EdgeCancel)
+            .expect("prefill the channel");
+        let flush = tokio::time::timeout(Duration::from_millis(20), async {
+            while let Some(message) = pending.front().cloned() {
+                if tx.send(message).await.is_err() {
+                    break;
+                }
+                pending.pop_front();
+            }
+        });
+        flush
+            .await
+            .expect_err("the first frame must block on a full channel");
+        assert!(!pending.is_empty());
+        assert_eq!(pending.front(), Some(&WireMessage::MonitorReady));
+        let mut received = Vec::new();
+        while let Some(message) = pending.front().cloned() {
+            received.push(message);
+            pending.pop_front();
+        }
+        assert_eq!(
+            received,
+            vec![
+                WireMessage::MonitorReady,
+                WireMessage::InputPresence { present: true }
+            ]
+        );
+        assert_eq!(rx.recv().await, Some(WireMessage::EdgeCancel));
+    }
 
     #[test]
     fn client_slot_is_exclusive_and_releases_on_drop() {

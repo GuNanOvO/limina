@@ -11,6 +11,7 @@ pub(super) async fn run_inner(
     shutdown: Option<Arc<AtomicBool>>,
     drained: Option<Arc<AtomicBool>>,
     power_events: Option<mpsc::UnboundedReceiver<(bool, std::sync::mpsc::SyncSender<()>)>>,
+    helper_restart: Option<super::HelperRestart>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let paths = match (&args.config_dir, &args.runtime_dir) {
         (Some(config), Some(runtime)) => Paths::from_dirs(config, runtime),
@@ -554,7 +555,7 @@ pub(super) async fn run_inner(
         #[cfg(test)]
         topology_sent: Vec::new(),
     };
-    let result = runtime.run_loop().await;
+    let result = runtime.run_loop(helper_restart).await;
     #[cfg(windows)]
     if let Some(helper) = portable_helper_guard.take() {
         let grace = if result.is_ok() {

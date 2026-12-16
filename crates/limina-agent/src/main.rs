@@ -182,6 +182,8 @@ fn main() -> eframe::Result<()> {
         .enable_all()
         .build()
         .map_err(|err| eframe::Error::AppCreation(Box::new(err)))?;
+    #[cfg(windows)]
+    runtime.spawn(platform::run_clipboard(socket.clone()));
     let tray_handle = runtime.block_on(tray::spawn(model.clone(), actions.clone()));
     let tray_available = tray_handle.is_some();
     if !tray_available {

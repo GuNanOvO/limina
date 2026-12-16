@@ -133,7 +133,7 @@ impl HelperSession {
                 available: self.monitor_available,
             })
             .await;
-        if self.clipboard_enabled {
+        if self.clipboard_enabled && !cfg!(windows) {
             if let Err(err) = self.client.clipboard_start().await {
                 tracing::debug!(%err, "helper clipboard start unavailable");
             }

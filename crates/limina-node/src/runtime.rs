@@ -653,8 +653,12 @@ async fn windows_session_monitor(events: mpsc::Sender<Event>, target_uid: u32) {
     }
 }
 
+pub(crate) struct HelperRestart {
+    pub(crate) request: mpsc::UnboundedReceiver<()>,
+}
+
 pub(crate) async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    run_inner(args, None, None, None).await
+    run_inner(args, None, None, None, None).await
 }
 
 #[cfg(windows)]
@@ -663,8 +667,16 @@ pub(crate) async fn run_with_shutdown(
     shutdown: Arc<AtomicBool>,
     drained: Arc<AtomicBool>,
     power_events: Option<mpsc::UnboundedReceiver<(bool, std::sync::mpsc::SyncSender<()>)>>,
+    helper_restart: Option<HelperRestart>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    run_inner(args, Some(shutdown), Some(drained), power_events).await
+    run_inner(
+        args,
+        Some(shutdown),
+        Some(drained),
+        power_events,
+        helper_restart,
+    )
+    .await
 }
 
 fn in_corner_deadzone(along: u16, extent: i32, deadzone_px: u16) -> bool {
@@ -871,6 +883,7 @@ enum Wake {
     Control(Option<Event>),
     Mesh(Option<MeshEvent>),
     Input(Option<InputEvent>),
+    HelperRestart(Option<()>),
 }
 
 impl Runtime {
@@ -1095,7 +1108,10 @@ impl Runtime {
             .await;
     }
 
-    async fn run_loop(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+    async fn run_loop(
+        &mut self,
+        mut helper_restart: Option<HelperRestart>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         loop {
             if self
                 .shutdown
@@ -1115,6 +1131,12 @@ impl Runtime {
                 event = self.events_rx.recv() => Wake::Control(event),
                 event = self.mesh_rx.recv() => Wake::Mesh(event),
                 event = self.input_rx.recv() => Wake::Input(event),
+                request = async {
+                    match helper_restart.as_mut() {
+                        Some(restart) => restart.request.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => Wake::HelperRestart(request),
             };
             match wake {
                 Wake::Watchdog => {
@@ -1136,6 +1158,12 @@ impl Runtime {
                 Wake::Input(None) => continue,
                 Wake::Input(Some(event)) => {
                     self.on_input_event(event).await;
+                }
+                Wake::HelperRestart(Some(())) => {
+                    self.restart_helper_for_mode_change().await;
+                }
+                Wake::HelperRestart(None) => {
+                    helper_restart = None;
                 }
             }
             self.flush_focus_recovery().await;
@@ -1613,6 +1641,20 @@ impl Runtime {
             status.enabled = true;
         }
         let _ = reply.send(Reply::ok("capture resumed", None));
+    }
+
+    /// Helper mode switch: release leases and ask the active helper to exit
+    /// gracefully before the supervisor terminates leftovers.
+    async fn restart_helper_for_mode_change(&mut self) {
+        self.session.clear_kept_continuity();
+        self.release_all_leases(RejectReason::NotTarget).await;
+        self.clear_rejection();
+        self.session.capture_intent = CaptureIntent::Off;
+        if let Ok(mut status) = self.shared_status.lock() {
+            status.enabled = false;
+            status.capture_effective = false;
+        }
+        send_helper(&self.helper, HelperCommand::Shutdown).await;
     }
 
     /// Service stop path: release every lease so peers can recover, ask the
@@ -7626,7 +7668,13 @@ mod runtime_event_tests {
             runtime
                 .on_remote_clipboard(peer, ClipboardMessage::Complete { transfer_id: id })
                 .await;
-            if enabled {
+            if enabled && cfg!(windows) {
+                assert!(
+                    clipboard.take().is_none(),
+                    "Windows clipboard is applied by limina-agent, not the helper"
+                );
+                assert!(critical.try_recv().is_err());
+            } else if enabled {
                 assert_eq!(
                     clipboard.take().as_deref(),
                     Some(text.as_str()),

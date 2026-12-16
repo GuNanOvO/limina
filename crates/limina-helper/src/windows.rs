@@ -28,8 +28,7 @@ use limina_proto::{InputBatch, InputEvent};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::serve::{self, ClientSlot, LineReader, RequestReader, Session, Step};
-use crate::windows_clipboard::WindowsClipboard;
+use crate::serve::{self, ClientSlot, LineReader, PendingFrames, RequestReader, Session, Step};
 
 /// Pointer activity frames are coalesced to this interval. A 1000 Hz mouse
 /// otherwise emits thousands of high-priority local frames per second and can
@@ -509,12 +508,25 @@ struct WindowsState {
     desktop_attached: bool,
     last_desktop: Option<String>,
     pending_input: VecDeque<InputEvent>,
-    clipboard: Option<WindowsClipboard>,
-    clipboard_events: Option<mpsc::UnboundedReceiver<String>>,
+    pending_frames: PendingFrames,
     input_presence: Option<bool>,
 }
 
 impl WindowsState {
+    fn queue_outputs(&mut self) {
+        self.pending_frames.push_back(WireMessage::Outputs {
+            outputs: display::output_announces(&self.monitors),
+        });
+    }
+
+    async fn flush_pending_frames(&mut self) -> std::io::Result<()> {
+        while let Some(message) = self.pending_frames.front().cloned() {
+            self.write.send(message).await?;
+            self.pending_frames.pop_front();
+        }
+        Ok(())
+    }
+
     fn attach_before_injection(&mut self) -> std::io::Result<()> {
         if !self.privileged {
             return Ok(());
@@ -603,7 +615,7 @@ impl WindowsState {
     /// at generation 1 and always writes a frame, even when capture is ready;
     /// the daemon must learn the state immediately instead of waiting for the
     /// 250 ms security tick or inferring it from silence.
-    async fn update_security(&mut self, initial: bool) -> std::io::Result<()> {
+    fn update_security(&mut self, initial: bool) {
         let attach_error = if self.privileged {
             self.attach_before_injection().err()
         } else {
@@ -620,7 +632,7 @@ impl WindowsState {
         }
         self.restore_managed_cursor(reason.is_some());
         if !initial && reason.is_some() == self.blocked {
-            return Ok(());
+            return;
         }
         self.blocked = reason.is_some();
         self.block_generation = if initial {
@@ -629,23 +641,14 @@ impl WindowsState {
             self.block_generation.wrapping_add(1)
         };
         match reason {
-            Some(reason) => {
-                self.write
-                    .send(WireMessage::CaptureBlocked {
-                        reason,
-                        generation: self.block_generation,
-                    })
-                    .await?;
-            }
-            None => {
-                self.write
-                    .send(WireMessage::CaptureReady {
-                        generation: self.block_generation,
-                    })
-                    .await?;
-            }
+            Some(reason) => self.pending_frames.push_back(WireMessage::CaptureBlocked {
+                reason,
+                generation: self.block_generation,
+            }),
+            None => self.pending_frames.push_back(WireMessage::CaptureReady {
+                generation: self.block_generation,
+            }),
         }
-        Ok(())
     }
 
     async fn flush_pending_input(&mut self) -> std::io::Result<()> {
@@ -672,22 +675,22 @@ impl WindowsState {
         self.flush_pending_input().await
     }
 
-    async fn report_cursor_edge(&mut self) -> std::io::Result<()> {
+    fn queue_cursor_edge(&mut self) {
         let Some((x, y)) = display::cursor_position() else {
-            return Ok(());
+            return;
         };
         let edges = display::edges_at(&self.monitors, x, y, 1);
         let key = edge_key(&edges);
         match self.edge_latch.update(key) {
-            EdgeTransition::None => return Ok(()),
+            EdgeTransition::None => return,
             EdgeTransition::Cancel => {
-                self.write.send(WireMessage::EdgeCancel).await?;
-                return Ok(());
+                self.pending_frames.push_back(WireMessage::EdgeCancel);
+                return;
             }
             EdgeTransition::Enter => {}
         }
         let Some(edge) = edges.first() else {
-            return Ok(());
+            return;
         };
         let extent = match edge.side {
             "left" | "right" => edge.height,
@@ -713,24 +716,26 @@ impl WindowsState {
                 height: candidate.height,
             })
             .collect();
-        self.write
-            .send(WireMessage::Edge {
-                output: edge.output,
-                side: edge.side.to_owned(),
-                x: edge.x,
-                y: edge.y,
-                width: edge.width,
-                height: edge.height,
-                candidates,
-            })
-            .await?;
+        self.pending_frames.push_back(WireMessage::Edge {
+            output: edge.output,
+            side: edge.side.to_owned(),
+            x: edge.x,
+            y: edge.y,
+            width: edge.width,
+            height: edge.height,
+            candidates,
+        });
         tracing::debug!(
             output = edge.output,
             side = edge.side,
             along,
             "outer edge reached"
         );
-        Ok(())
+    }
+
+    async fn report_cursor_edge(&mut self) -> std::io::Result<()> {
+        self.queue_cursor_edge();
+        self.flush_pending_frames().await
     }
 }
 
@@ -825,44 +830,6 @@ impl HelperBackend for WindowsState {
 
     async fn monitor_stop(&mut self) -> Reply {
         Reply::ok("ok")
-    }
-
-    async fn clipboard_start(&mut self) -> Reply {
-        if self.clipboard.is_some() {
-            return Reply::ok("clipboard started");
-        }
-        match WindowsClipboard::start() {
-            Ok((clipboard, events)) => {
-                self.clipboard = Some(clipboard);
-                self.clipboard_events = Some(events);
-                Reply::ok("clipboard started")
-            }
-            Err(err) => Reply::error(err.to_string()),
-        }
-    }
-
-    async fn clipboard_stop(&mut self) -> Reply {
-        self.clipboard_events = None;
-        if let Some(mut clipboard) = self.clipboard.take() {
-            clipboard.stop();
-        }
-        Reply::ok("clipboard stopped")
-    }
-
-    async fn clipboard_write(&mut self, text: &str) -> Reply {
-        let Some(clipboard) = self.clipboard.as_ref() else {
-            return Reply::error("clipboard not started");
-        };
-        for attempt in 0..20 {
-            match clipboard.write_text(text) {
-                Ok(()) => return Reply::ok("clipboard write queued"),
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && attempt < 19 => {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                Err(err) => return Reply::error(err.to_string()),
-            }
-        }
-        Reply::error("clipboard writer busy")
     }
 
     async fn apply(&mut self, batch: &InputBatch) -> Reply {
@@ -972,7 +939,13 @@ impl HelperBackend for WindowsState {
             self.note_restored_cursor();
         }
         let reply = Reply::ok("shutdown");
-        let _ = self.write.send(reply.clone().into_wire()).await;
+        let _ = self
+            .write
+            .send(WireMessage::Reply {
+                ok: reply.ok,
+                message: reply.message.clone(),
+            })
+            .await;
         self.stopping = true;
         reply
     }
@@ -980,9 +953,6 @@ impl HelperBackend for WindowsState {
 
 impl Drop for WindowsState {
     fn drop(&mut self) {
-        if let Some(mut clipboard) = self.clipboard.take() {
-            clipboard.stop();
-        }
         if let Some(capture) = self.capture.as_mut() {
             capture.restore_cursor();
         }
@@ -1005,6 +975,10 @@ impl Session for WindowsState {
                 "helper output writer failed",
             ));
         }
+        if !self.pending_frames.is_empty() {
+            self.flush_pending_frames().await?;
+            return Ok(Step::Continue);
+        }
         if !self.pending_input.is_empty() {
             fill_input_batch(&mut self.events, &mut self.pending_input);
             self.flush_pending_input().await?;
@@ -1016,10 +990,9 @@ impl Session for WindowsState {
                     && self.input_presence != Some(present)
                 {
                     self.input_presence = Some(present);
-                    self.write.send(WireMessage::MonitorReady).await?;
-                    self.write
-                        .send(WireMessage::InputPresence { present })
-                        .await?;
+                    self.pending_frames.push_back(WireMessage::MonitorReady);
+                    self.pending_frames
+                        .push_back(WireMessage::InputPresence { present });
                 }
                 if self
                     .capture
@@ -1028,16 +1001,19 @@ impl Session for WindowsState {
                 {
                     self.monitors = current_monitors();
                     self.reset_edge_latch();
-                    send_outputs(&mut self.write, &self.monitors).await?;
+                    self.queue_outputs();
                 }
+                self.flush_pending_frames().await?;
             }
             _ = self.security_tick.tick() => {
-                self.update_security(false).await?;
+                self.update_security(false);
+                self.flush_pending_frames().await?;
             }
             _ = self.edge_tick.tick() => {
                 // Injected target-side motion never reaches the local monitor,
                 // so poll the cursor for the return edge as well.
-                self.report_cursor_edge().await?;
+                self.queue_cursor_edge();
+                self.flush_pending_frames().await?;
             }
             event = self.events.recv() => {
                 match event {
@@ -1045,50 +1021,41 @@ impl Session for WindowsState {
                     None => return Ok(Step::Stop),
                 }
             }
-            clipboard = async {
-                match self.clipboard_events.as_mut() {
-                    Some(events) => events.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                match clipboard {
-                    Some(text) => {
-                        self.write.send(WireMessage::ClipboardText { text }).await?;
-                    }
-                    None => {
-                        self.clipboard_events = None;
-                    }
-                }
-            }
             local = self.local_events.recv() => {
                 match local {
                     Some(WindowsMonitorEvent::Key(event)) => {
-                        self.write
-                            .send(WireMessage::LocalActivity { key: true })
-                            .await?;
-                        self.write.send(WireMessage::LocalKey { event }).await?;
+                        self.pending_frames
+                            .push_back(WireMessage::LocalActivity { key: true });
+                        self.pending_frames
+                            .push_back(WireMessage::LocalKey { event });
                     }
                     Some(WindowsMonitorEvent::Pointer) => {
                         let now = Instant::now();
                         if local_pointer_activity_due(self.last_local_pointer_activity, now) {
                             self.last_local_pointer_activity = Some(now);
-                            self.write
-                                .send(WireMessage::LocalActivity { key: false })
-                                .await?;
+                            self.pending_frames
+                                .push_back(WireMessage::LocalActivity { key: false });
                         }
                         // Edge detection still runs on every physical sample so
                         // a handoff is never delayed by the activity throttle.
-                        self.report_cursor_edge().await?;
+                        self.queue_cursor_edge();
                     }
                     None => return Ok(Step::Stop),
                 }
+                self.flush_pending_frames().await?;
             }
         }
         Ok(Step::Continue)
     }
 
     async fn write_reply(&mut self, reply: Reply) -> std::io::Result<()> {
-        self.write.send(reply.into_wire()).await
+        self.flush_pending_frames().await?;
+        let (first, follow_ups) = reply.into_parts();
+        self.write.send(first).await?;
+        for message in follow_ups {
+            self.write.send(message).await?;
+        }
+        Ok(())
     }
 
     async fn write_invalid_request(&mut self, err: &serde_json::Error) -> std::io::Result<()> {
@@ -1105,10 +1072,6 @@ impl Session for WindowsState {
     }
 
     async fn finish(&mut self) {
-        self.clipboard_events = None;
-        if let Some(mut clipboard) = self.clipboard.take() {
-            clipboard.stop();
-        }
         if let Some(capture) = self.capture.as_mut() {
             capture.restore_cursor();
         }
@@ -1148,14 +1111,6 @@ fn current_monitors() -> Vec<DisplayMonitor> {
     let mut monitors = display::monitors();
     display::sort_monitors(&mut monitors);
     monitors
-}
-
-async fn send_outputs(write: &mut Outbox, monitors: &[DisplayMonitor]) -> std::io::Result<()> {
-    write
-        .send(WireMessage::Outputs {
-            outputs: display::output_announces(monitors),
-        })
-        .await
 }
 
 async fn handle_client(
@@ -1217,12 +1172,12 @@ async fn handle_client(
         desktop_attached: false,
         last_desktop: None,
         pending_input: VecDeque::new(),
-        clipboard: None,
-        clipboard_events: None,
+        pending_frames: PendingFrames::new(),
         input_presence: None,
     };
-    send_outputs(&mut state.write, &state.monitors).await?;
-    state.update_security(true).await?;
+    state.queue_outputs();
+    state.update_security(true);
+    state.flush_pending_frames().await?;
     let result = serve::serve(&mut read, &mut state).await;
     if state.stopping() {
         // A portable daemon asked this helper to terminate. `serve` already

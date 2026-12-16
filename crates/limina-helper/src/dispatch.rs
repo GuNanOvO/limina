@@ -45,15 +45,14 @@ impl Reply {
         self
     }
 
-    pub fn into_wire(self) -> WireMessage {
-        debug_assert!(
-            self.follow_up.is_empty(),
-            "follow-up frames require Reply::send"
-        );
-        WireMessage::Reply {
-            ok: self.ok,
-            message: self.message,
-        }
+    pub fn into_parts(self) -> (WireMessage, Vec<WireMessage>) {
+        (
+            WireMessage::Reply {
+                ok: self.ok,
+                message: self.message,
+            },
+            self.follow_up,
+        )
     }
 
     /// Send this reply, then any follow-up frame, with the helpers'
@@ -200,6 +199,8 @@ mod tests {
         async fn monitor_local(&mut self) -> Reply {
             self.calls.push("monitor_local");
             Reply::ok("monitoring local input")
+                .with_follow_up(WireMessage::MonitorReady)
+                .with_follow_up(WireMessage::InputPresence { present: true })
         }
 
         async fn monitor_stop(&mut self) -> Reply {
@@ -322,6 +323,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn monitor_local_emits_reply_then_monitor_ready_and_presence() {
+        let mut backend = FakeBackend::default();
+        let reply = handle(Request::MonitorLocal, &mut backend)
+            .await
+            .expect("monitor_local returns a reply");
+        let (tx, mut rx) = mpsc::channel(4);
+        reply.send(&tx).await;
+        assert_eq!(
+            rx.recv().await,
+            Some(WireMessage::Reply {
+                ok: true,
+                message: "monitoring local input".to_owned()
+            })
+        );
+        assert_eq!(rx.recv().await, Some(WireMessage::MonitorReady));
+        assert_eq!(
+            rx.recv().await,
+            Some(WireMessage::InputPresence { present: true })
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(backend.calls, ["monitor_local"]);
+    }
+
+    #[tokio::test]
     async fn follow_ups_are_written_after_the_reply_in_order() {
         let (tx, mut rx) = mpsc::channel(4);
         Reply::ok("monitoring local input")
@@ -342,6 +367,28 @@ mod tests {
             Some(WireMessage::InputPresence { present: false })
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn reply_split_keeps_every_follow_up_frame() {
+        let (reply, follow_ups) = Reply::ok("monitoring local input")
+            .with_follow_up(WireMessage::MonitorReady)
+            .with_follow_up(WireMessage::InputPresence { present: true })
+            .into_parts();
+        assert_eq!(
+            reply,
+            WireMessage::Reply {
+                ok: true,
+                message: "monitoring local input".to_owned()
+            }
+        );
+        assert_eq!(
+            follow_ups,
+            vec![
+                WireMessage::MonitorReady,
+                WireMessage::InputPresence { present: true }
+            ]
+        );
     }
 
     #[tokio::test]

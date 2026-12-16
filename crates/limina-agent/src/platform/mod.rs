@@ -8,6 +8,8 @@
 mod unix;
 #[cfg(any(test, windows))]
 mod windows;
+#[cfg(any(test, windows))]
+mod windows_clipboard;
 
 #[cfg(unix)]
 pub(crate) use unix::{
@@ -19,6 +21,8 @@ pub(crate) use windows::{
     autostart, control, diagnostics, paths, run_elevated_cli, service, setup,
     shortcut_modifier_mask, shutdown, start_portable_node,
 };
+#[cfg(windows)]
+pub(crate) use windows_clipboard::run as run_clipboard;
 
 pub(crate) const SHORTCUT_MODIFIER_NAMES: [&str; 8] = [
     "leftctrl",

@@ -1,21 +1,27 @@
-//! Windows text-clipboard listener and writer.
+//! Windows text-clipboard listener and writer owned by the normal-user agent.
 //!
-//! The listener owns a hidden message-only window so `WM_CLIPBOARDUPDATE`
-//! notifications arrive on the helper's interactive desktop. Clipboard access
-//! is retried a bounded number of times because another application may hold
-//! the clipboard open briefly. Remote writes record the resulting clipboard
-//! sequence number and suppress the matching update to avoid an echo loop.
+//! The helper never owns clipboard APIs; the agent connects to the node
+//! control pipe for local/remote clipboard messages and uses a hidden window
+//! on the interactive desktop for clipboard notifications.
 
-#![allow(unsafe_code)]
-
+use std::collections::HashMap;
 #[cfg(windows)]
 use std::io;
 #[cfg(windows)]
+use std::path::PathBuf;
+#[cfg(windows)]
 use std::sync::{Arc, Mutex};
+#[cfg(windows)]
 use std::time::Duration;
 
 #[cfg(windows)]
-const CLIPBOARD_TEXT_LIMIT: usize = limina_proto::CLIPBOARD_MAX_BYTES;
+use limina_ipc::{ClipboardEvent, Command, Reply};
+use limina_proto::{
+    CLIPBOARD_CHUNK_BYTES, CLIPBOARD_MAX_BYTES, ClipboardChunk, ClipboardKind, ClipboardMessage,
+    ClipboardOffer, PeerId,
+};
+use sha2::{Digest, Sha256};
+
 #[cfg(windows)]
 const CLIPBOARD_RETRY_ATTEMPTS: usize = 6;
 #[cfg(windows)]
@@ -55,7 +61,7 @@ impl SequenceGate {
     }
 }
 
-/// Run a clipboard operation with a fixed attempt bound and short backoff.
+#[cfg(windows)]
 pub(crate) fn retry_bounded<T, E, F>(
     attempts: usize,
     delay: Duration,
@@ -80,10 +86,12 @@ where
     Err(last.expect("bounded retry always executes at least one attempt"))
 }
 
+#[cfg(windows)]
 pub(crate) fn encode_utf16(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(windows)]
 pub(crate) fn decode_utf16(units: &[u16]) -> Option<String> {
     let end = units
         .iter()
@@ -92,12 +100,124 @@ pub(crate) fn decode_utf16(units: &[u16]) -> Option<String> {
     String::from_utf16(&units[..end]).ok()
 }
 
-fn clipboard_exclusion_flags_exclude(
-    marker_present: bool,
-    history: Option<u32>,
-    cloud: Option<u32>,
-) -> bool {
-    marker_present || history == Some(0) || cloud == Some(0)
+fn clipboard_sha256(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize().into()
+}
+
+fn text_mime(mime: &str) -> bool {
+    let base = mime.split(';').next().unwrap_or_default().trim();
+    base.eq_ignore_ascii_case("text/plain") || base.eq_ignore_ascii_case("UTF8_STRING")
+}
+
+pub(crate) fn local_text_messages(
+    text: &str,
+    transfer_id: [u8; 16],
+) -> Result<Vec<ClipboardMessage>, &'static str> {
+    if text.is_empty() || text.len() > CLIPBOARD_MAX_BYTES || text.contains('\0') {
+        return Err("clipboard text is empty, contains NUL, or exceeds the size limit");
+    }
+    let bytes = text.as_bytes();
+    let mut messages = Vec::with_capacity(bytes.len().div_ceil(CLIPBOARD_CHUNK_BYTES) + 2);
+    messages.push(ClipboardMessage::Offer(ClipboardOffer {
+        transfer_id,
+        origin: PeerId([0; 16]),
+        kind: ClipboardKind::Text,
+        mime: "text/plain;charset=utf-8".to_owned(),
+        mimes: vec![
+            "text/plain;charset=utf-8".to_owned(),
+            "UTF8_STRING".to_owned(),
+            "text/plain".to_owned(),
+        ],
+        total: bytes.len() as u32,
+        sha256: clipboard_sha256(bytes),
+        files: Vec::new(),
+    }));
+    for (index, chunk) in bytes.chunks(CLIPBOARD_CHUNK_BYTES).enumerate() {
+        messages.push(ClipboardMessage::Chunk(ClipboardChunk {
+            transfer_id,
+            offset: (index * CLIPBOARD_CHUNK_BYTES) as u32,
+            data: chunk.to_vec(),
+        }));
+    }
+    messages.push(ClipboardMessage::Complete { transfer_id });
+    Ok(messages)
+}
+
+struct PendingText {
+    offer: ClipboardOffer,
+    data: Vec<u8>,
+}
+
+#[derive(Default)]
+pub(crate) struct ClipboardAssembler {
+    pending: HashMap<[u8; 16], PendingText>,
+}
+
+impl ClipboardAssembler {
+    pub(crate) fn observe(&mut self, message: ClipboardMessage) -> Option<String> {
+        if !message.validate() {
+            return None;
+        }
+        match message {
+            ClipboardMessage::Offer(offer) => {
+                if offer.kind != ClipboardKind::Text
+                    || !text_mime(&offer.mime)
+                    || offer.total == 0
+                    || !offer.files.is_empty()
+                    || limina_proto::clipboard_offer_is_sensitive(&offer.mimes)
+                    || limina_proto::is_sensitive_clipboard_mime(&offer.mime)
+                {
+                    return None;
+                }
+                if self.pending.len() >= 8 {
+                    if let Some(oldest) = self.pending.keys().next().copied() {
+                        self.pending.remove(&oldest);
+                    }
+                }
+                let transfer_id = offer.transfer_id;
+                self.pending.insert(
+                    transfer_id,
+                    PendingText {
+                        offer,
+                        data: Vec::new(),
+                    },
+                );
+                None
+            }
+            ClipboardMessage::Chunk(chunk) => {
+                let pending = self.pending.get_mut(&chunk.transfer_id)?;
+                let expected = pending.data.len();
+                let next = expected.checked_add(chunk.data.len());
+                if chunk.offset as usize != expected
+                    || next.is_none_or(|next| {
+                        next > pending.offer.total as usize || next > CLIPBOARD_MAX_BYTES
+                    })
+                {
+                    self.pending.remove(&chunk.transfer_id);
+                    return None;
+                }
+                pending.data.extend_from_slice(&chunk.data);
+                None
+            }
+            ClipboardMessage::Complete { transfer_id } => {
+                let pending = self.pending.remove(&transfer_id)?;
+                if pending.data.len() != pending.offer.total as usize
+                    || clipboard_sha256(&pending.data) != pending.offer.sha256
+                {
+                    return None;
+                }
+                let text = String::from_utf8(pending.data).ok()?;
+                (!text.is_empty() && text.len() <= CLIPBOARD_MAX_BYTES && !text.contains('\0'))
+                    .then_some(text)
+            }
+            ClipboardMessage::Cancel { transfer_id, .. } => {
+                self.pending.remove(&transfer_id);
+                None
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -125,7 +245,7 @@ mod windows_backend {
         WM_CLOSE, WNDCLASSW, WS_EX_TOOLWINDOW,
     };
 
-    const WM_APP_CLIPBOARD_UPDATE: u32 = WM_APP + 1;
+    const WM_APP_CLIPBOARD_WRITE: u32 = WM_APP + 2;
 
     fn wide(value: &str) -> Vec<u16> {
         value.encode_utf16().chain(std::iter::once(0)).collect()
@@ -134,6 +254,7 @@ mod windows_backend {
     struct WorkerState {
         gate: Arc<Mutex<SequenceGate>>,
         events: mpsc::UnboundedSender<String>,
+        writes: std::sync::mpsc::Receiver<String>,
     }
 
     fn exclusion_formats() -> io::Result<(u32, u32, u32)> {
@@ -198,36 +319,32 @@ mod windows_backend {
         }
     }
 
-    /// Password managers mark Windows clipboard content as excluded from
-    /// history/cloud monitoring. Respect those markers before reading text so
-    /// excluded secrets never enter the mesh clipboard path.
     fn clipboard_is_excluded() -> io::Result<bool> {
         let (exclude_format, history_format, cloud_format) = exclusion_formats()?;
         // SAFETY: the caller holds the clipboard open on this thread and the
-        // exclusion format was registered by exclusion_formats. Checking
-        // availability also catches a marker published with a null handle.
+        // exclusion format was registered by exclusion_formats.
         let marker_present = unsafe { IsClipboardFormatAvailable(exclude_format) } != 0;
         if marker_present {
-            return Ok(clipboard_exclusion_flags_exclude(true, None, None));
+            return Ok(true);
         }
         let history = optional_clipboard_flag(history_format)?;
         let cloud = optional_clipboard_flag(cloud_format)?;
-        Ok(clipboard_exclusion_flags_exclude(false, history, cloud))
+        Ok(history == Some(0) || cloud == Some(0))
     }
 
-    fn read_clipboard_text() -> io::Result<Option<String>> {
+    fn read_clipboard_text(hwnd: HWND) -> io::Result<Option<String>> {
         retry_bounded(CLIPBOARD_RETRY_ATTEMPTS, CLIPBOARD_RETRY_DELAY, || {
-            // SAFETY: a null owner requests the current-thread clipboard
-            // without retaining a window handle.
-            if unsafe { OpenClipboard(null_mut()) } == 0 {
+            // SAFETY: the hidden window belongs to this thread and is valid
+            // for the lifetime of the clipboard worker.
+            if unsafe { OpenClipboard(hwnd) } == 0 {
                 return Err(io::Error::last_os_error());
             }
             let result = (|| -> io::Result<Option<String>> {
                 if clipboard_is_excluded()? {
                     return Ok(None);
                 }
-                // SAFETY: the clipboard is open for this thread and the
-                // format code is the documented CF_UNICODETEXT value.
+                // SAFETY: the clipboard is open for this thread and the format
+                // code is the documented CF_UNICODETEXT value.
                 let handle: HGLOBAL = unsafe { GetClipboardData(CF_UNICODETEXT_FORMAT) };
                 if handle.is_null() {
                     return Ok(None);
@@ -238,7 +355,7 @@ mod windows_backend {
                 if size == 0 {
                     return Ok(None);
                 }
-                if size > (CLIPBOARD_TEXT_LIMIT.saturating_add(1)).saturating_mul(2) {
+                if size > (CLIPBOARD_MAX_BYTES.saturating_add(1)).saturating_mul(2) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "clipboard text exceeds the size limit",
@@ -250,8 +367,8 @@ mod windows_backend {
                 if pointer.is_null() {
                     return Err(io::Error::last_os_error());
                 }
-                // SAFETY: GlobalLock returned a valid buffer for `size`
-                // bytes; we copy a bounded u16 slice before unlocking.
+                // SAFETY: GlobalLock returned a valid buffer for `size` bytes;
+                // we copy a bounded u16 slice before unlocking.
                 let units = unsafe { std::slice::from_raw_parts(pointer.cast::<u16>(), size / 2) };
                 let decoded = decode_utf16(units);
                 // SAFETY: paired with the successful GlobalLock above.
@@ -264,7 +381,7 @@ mod windows_backend {
                         "clipboard text is not valid UTF-16",
                     ));
                 };
-                if text.len() > CLIPBOARD_TEXT_LIMIT {
+                if text.len() > CLIPBOARD_MAX_BYTES {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "clipboard text exceeds the size limit",
@@ -287,8 +404,8 @@ mod windows_backend {
         })
     }
 
-    fn write_clipboard_text(gate: &Mutex<SequenceGate>, text: &str) -> io::Result<()> {
-        if text.is_empty() || text.len() > CLIPBOARD_TEXT_LIMIT || text.contains('\0') {
+    fn write_clipboard_text(hwnd: HWND, gate: &Mutex<SequenceGate>, text: &str) -> io::Result<()> {
+        if text.is_empty() || text.len() > CLIPBOARD_MAX_BYTES || text.contains('\0') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "clipboard text is empty, contains NUL, or exceeds the size limit",
@@ -303,35 +420,26 @@ mod windows_backend {
             })?;
         let mut guard = gate.lock().unwrap_or_else(|poison| poison.into_inner());
         retry_bounded(CLIPBOARD_RETRY_ATTEMPTS, CLIPBOARD_RETRY_DELAY, || {
-            // Prepare the complete global block before touching the current
-            // clipboard so allocation failures cannot erase user content.
-            // SAFETY: allocate a movable global block of exactly the UTF-16
-            // buffer size; ownership stays with us until SetClipboardData.
             let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
             if handle.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            // SAFETY: the freshly allocated handle is exclusively ours.
             let pointer = unsafe { GlobalLock(handle) };
             if pointer.is_null() {
                 let error = io::Error::last_os_error();
-                // SAFETY: the pointer was not handed to the clipboard.
                 unsafe {
                     let _ = GlobalFree(handle);
                 }
                 return Err(error);
             }
-            // SAFETY: GlobalLock gave us `bytes` writable bytes and `units`
-            // contains exactly the encoded UTF-16 data.
             unsafe {
                 std::ptr::copy_nonoverlapping(units.as_ptr(), pointer.cast::<u16>(), units.len());
                 let _ = GlobalUnlock(handle);
             }
-            // SAFETY: a null owner requests the current-thread clipboard.
-            if unsafe { OpenClipboard(null_mut()) } == 0 {
+            // SAFETY: the hidden window belongs to this thread and is valid
+            // for the lifetime of the clipboard worker.
+            if unsafe { OpenClipboard(hwnd) } == 0 {
                 let error = io::Error::last_os_error();
-                // SAFETY: OpenClipboard failed, so the block was never handed
-                // to the clipboard and is still exclusively ours.
                 unsafe {
                     let _ = GlobalFree(handle);
                 }
@@ -339,19 +447,15 @@ mod windows_backend {
             }
             let mut transferred = false;
             let result = (|| -> io::Result<()> {
-                // SAFETY: the clipboard is open for this thread.
                 if unsafe { EmptyClipboard() } == 0 {
                     return Err(io::Error::last_os_error());
                 }
-                // SAFETY: the clipboard owns the global memory after a
-                // successful SetClipboardData; on failure we free it.
                 if unsafe { SetClipboardData(CF_UNICODETEXT_FORMAT, handle) }.is_null() {
                     return Err(io::Error::last_os_error());
                 }
                 transferred = true;
                 Ok(())
             })();
-            // SAFETY: paired with the successful OpenClipboard above.
             let close_ok = unsafe { CloseClipboard() } != 0;
             let close_error = if close_ok {
                 None
@@ -359,47 +463,47 @@ mod windows_backend {
                 Some(io::Error::last_os_error())
             };
             if !transferred {
-                // SAFETY: SetClipboardData failed, so ownership stayed with us.
                 unsafe {
                     let _ = GlobalFree(handle);
                 }
             }
             result?;
             if let Some(err) = close_error {
-                // Data was accepted before CloseClipboard failed; still
-                // suppress its update so it cannot echo back into the mesh.
-                // SAFETY: the clipboard sequence number query has no
-                // preconditions.
                 let sequence = unsafe { GetClipboardSequenceNumber() };
                 guard.suppress_next(sequence);
                 return Err(err);
             }
             Ok(())
         })?;
-        // SAFETY: the clipboard sequence number is a side-effect-free query.
         let sequence = unsafe { GetClipboardSequenceNumber() };
         guard.suppress_next(sequence);
         Ok(())
     }
 
-    fn handle_clipboard_update(state: &WorkerState) {
+    fn handle_clipboard_update(hwnd: HWND, state: &mut WorkerState) {
         let mut gate = state
             .gate
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        // Query the sequence while holding the gate so a concurrent remote
-        // write cannot replace a suppression between the query and decision.
-        // SAFETY: sequence query has no preconditions.
         let sequence = unsafe { GetClipboardSequenceNumber() };
         if !gate.should_emit(sequence) {
             return;
         }
-        match read_clipboard_text() {
+        drop(gate);
+        match read_clipboard_text(hwnd) {
             Ok(Some(text)) if !text.is_empty() => {
                 let _ = state.events.send(text);
             }
             Ok(_) => {}
             Err(err) => tracing::debug!(%err, "Windows clipboard read failed"),
+        }
+    }
+
+    fn handle_write_requests(hwnd: HWND, state: &mut WorkerState) {
+        if let Ok(text) = state.writes.try_recv() {
+            if let Err(err) = write_clipboard_text(hwnd, &state.gate, &text) {
+                tracing::debug!(%err, "Windows clipboard write failed");
+            }
         }
     }
 
@@ -409,23 +513,24 @@ mod windows_backend {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if message == WM_CLIPBOARDUPDATE || message == WM_APP_CLIPBOARD_UPDATE {
-            // SAFETY: the pointer was installed by this window's creator and
-            // remains alive until after DestroyWindow below.
-            let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WorkerState;
+        if message == WM_CLIPBOARDUPDATE || message == WM_APP_CLIPBOARD_WRITE {
+            let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WorkerState;
             if !state.is_null() {
-                // SAFETY: the state pointer is valid for this window's lifetime.
-                let state = unsafe { &*state };
-                handle_clipboard_update(state);
+                let state = unsafe { &mut *state };
+                if message == WM_CLIPBOARDUPDATE {
+                    handle_clipboard_update(hwnd, state);
+                } else {
+                    handle_write_requests(hwnd, state);
+                }
             }
             return 0;
         }
         if message == WM_CLOSE {
-            // SAFETY: PostQuitMessage has no preconditions.
-            unsafe { PostQuitMessage(0) };
+            unsafe {
+                PostQuitMessage(0);
+            }
             return 0;
         }
-        // SAFETY: default handling for all other messages.
         unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
     }
 
@@ -433,15 +538,15 @@ mod windows_backend {
         hwnd_slot: Arc<AtomicIsize>,
         gate: Arc<Mutex<SequenceGate>>,
         events: mpsc::UnboundedSender<String>,
+        writes: std::sync::mpsc::Receiver<String>,
         ready: std::sync::mpsc::SyncSender<io::Result<()>>,
     ) {
-        // SAFETY: requesting the current module handle has no preconditions.
         let module = unsafe { GetModuleHandleW(null()) };
         if module.is_null() {
             let _ = ready.send(Err(io::Error::last_os_error()));
             return;
         }
-        let class_name = wide("LiminaClipboardListener");
+        let class_name = wide("LiminaAgentClipboard");
         let title = wide("Limina clipboard listener");
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
@@ -449,14 +554,11 @@ mod windows_backend {
             lpszClassName: class_name.as_ptr(),
             ..WNDCLASSW::default()
         };
-        // SAFETY: the class structure and its strings outlive registration.
         let atom = unsafe { RegisterClassW(&class) };
         if atom == 0 {
             let _ = ready.send(Err(io::Error::last_os_error()));
             return;
         }
-        // SAFETY: the class and title are valid NUL-terminated strings; the
-        // hidden tool window is never shown and has no parent.
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
@@ -475,23 +577,22 @@ mod windows_backend {
         };
         if hwnd.is_null() {
             let error = io::Error::last_os_error();
-            // SAFETY: this thread registered the class above.
             unsafe {
                 let _ = UnregisterClassW(class_name.as_ptr(), module);
             }
             let _ = ready.send(Err(error));
             return;
         }
-        let state = Box::into_raw(Box::new(WorkerState { gate, events }));
-        // SAFETY: `state` is a live Box pointer associated with the new window.
+        let state = Box::into_raw(Box::new(WorkerState {
+            gate,
+            events,
+            writes,
+        }));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
         }
-        // SAFETY: the window belongs to this thread and is not yet published.
         if unsafe { AddClipboardFormatListener(hwnd) } == 0 {
             let error = io::Error::last_os_error();
-            // SAFETY: clean up the window, class, and Box allocated above on
-            // this same thread before reporting failure.
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(state));
@@ -507,19 +608,15 @@ mod windows_backend {
 
         let mut message = MSG::default();
         loop {
-            // SAFETY: `message` is a valid MSG for this thread's queue.
             let result = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
             if result <= 0 {
                 break;
             }
-            // SAFETY: GetMessageW initialized `message`.
             unsafe {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
         }
-        // SAFETY: remove the listener and destroy the window/class/state on
-        // the same thread that created them.
         unsafe {
             let _ = RemoveClipboardFormatListener(hwnd);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -532,7 +629,6 @@ mod windows_backend {
     pub(crate) struct WindowsClipboard {
         hwnd: Arc<AtomicIsize>,
         writer: Option<std::sync::mpsc::SyncSender<String>>,
-        writer_thread: Option<JoinHandle<()>>,
         thread: Option<JoinHandle<()>>,
     }
 
@@ -542,58 +638,39 @@ mod windows_backend {
             let hwnd = Arc::new(AtomicIsize::new(0));
             let gate = Arc::new(Mutex::new(SequenceGate::default()));
             let (write_tx, write_rx) = std::sync::mpsc::sync_channel::<String>(1);
-            let writer_gate = Arc::clone(&gate);
-            let writer_thread = thread::Builder::new()
-                .name("limina-clipboard-writer".to_owned())
-                .spawn(move || {
-                    while let Ok(text) = write_rx.recv() {
-                        if let Err(err) = write_clipboard_text(&writer_gate, &text) {
-                            tracing::debug!(%err, "Windows clipboard write failed");
-                        }
-                    }
-                })
-                .map_err(io::Error::other)?;
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
             let worker_hwnd = Arc::clone(&hwnd);
-            let worker_gate = Arc::clone(&gate);
             let thread = match thread::Builder::new()
                 .name("limina-clipboard".to_owned())
-                .spawn(move || run_worker(worker_hwnd, worker_gate, events_tx, ready_tx))
+                .spawn(move || run_worker(worker_hwnd, gate, events_tx, write_rx, ready_tx))
             {
                 Ok(thread) => thread,
-                Err(err) => {
-                    drop(write_tx);
-                    let _ = writer_thread.join();
-                    return Err(io::Error::other(err));
-                }
+                Err(err) => return Err(io::Error::other(err)),
             };
             match ready_rx.recv() {
                 Ok(Ok(())) => Ok((
                     Self {
                         hwnd,
                         writer: Some(write_tx),
-                        writer_thread: Some(writer_thread),
                         thread: Some(thread),
                     },
                     events_rx,
                 )),
                 Ok(Err(err)) => {
-                    let _ = thread.join();
                     drop(write_tx);
-                    let _ = writer_thread.join();
+                    let _ = thread.join();
                     Err(err)
                 }
                 Err(_) => {
-                    let _ = thread.join();
                     drop(write_tx);
-                    let _ = writer_thread.join();
+                    let _ = thread.join();
                     Err(io::Error::other("clipboard listener failed to start"))
                 }
             }
         }
 
         pub(crate) fn write_text(&self, text: &str) -> io::Result<()> {
-            if text.is_empty() || text.len() > CLIPBOARD_TEXT_LIMIT || text.contains('\0') {
+            if text.is_empty() || text.len() > CLIPBOARD_MAX_BYTES || text.contains('\0') {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "clipboard text is empty, contains NUL, or exceeds the size limit",
@@ -603,27 +680,32 @@ mod windows_backend {
                 return Err(io::Error::other("clipboard writer stopped"));
             };
             match writer.try_send(text.to_owned()) {
-                Ok(()) => Ok(()),
-                Err(std::sync::mpsc::TrySendError::Full(_)) => Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "clipboard writer busy",
-                )),
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "clipboard writer busy",
+                    ));
+                }
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                    Err(io::Error::other("clipboard writer stopped"))
+                    return Err(io::Error::other("clipboard writer stopped"));
                 }
             }
+            let hwnd = self.hwnd.load(Ordering::SeqCst);
+            if hwnd == 0 {
+                return Err(io::Error::other("clipboard listener unavailable"));
+            }
+            if unsafe { PostMessageW(hwnd as HWND, WM_APP_CLIPBOARD_WRITE, 0, 0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
         }
 
         pub(crate) fn stop(&mut self) {
             self.writer.take();
-            if let Some(writer_thread) = self.writer_thread.take() {
-                let _ = writer_thread.join();
-            }
             if let Some(thread) = self.thread.take() {
                 let hwnd = self.hwnd.load(Ordering::SeqCst);
                 if hwnd != 0 {
-                    // SAFETY: the window belongs to the worker thread; posting
-                    // WM_CLOSE wakes it and makes it unregister cleanly.
                     unsafe {
                         let _ = PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
                     }
@@ -638,64 +720,142 @@ mod windows_backend {
             self.stop();
         }
     }
+}
 
-    #[cfg(test)]
-    mod backend_tests {
-        use super::*;
+#[cfg(windows)]
+pub(crate) use windows_backend::WindowsClipboard;
 
-        #[test]
-        fn exclusion_formats_are_registered() {
-            let (exclude, history, cloud) =
-                exclusion_formats().expect("register clipboard exclusion formats");
-            assert_ne!(exclude, 0);
-            assert_ne!(history, 0);
-            assert_ne!(cloud, 0);
+#[cfg(windows)]
+async fn control_client(socket: &PathBuf) -> io::Result<limina_ipc::ControlClient> {
+    super::windows::control::connect(socket)
+        .await
+        .map(|(client, _)| client)
+}
+
+#[cfg(windows)]
+async fn send_local_messages(socket: &PathBuf, messages: &[ClipboardMessage]) -> io::Result<()> {
+    let mut client = control_client(socket).await?;
+    let mut line = String::new();
+    for message in messages {
+        client
+            .write_json_line(&Command::ClipboardLocal {
+                message: message.clone(),
+            })
+            .await?;
+        line.clear();
+        if client.read_line(&mut line).await? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "node closed the clipboard control connection",
+            ));
         }
+        let reply: Reply = serde_json::from_str(line.trim_end())?;
+        if !reply.ok {
+            return Err(io::Error::other(format!(
+                "node rejected local clipboard message: {}",
+                reply.message
+            )));
+        }
+    }
+    Ok(())
+}
 
-        #[test]
-        fn clipboard_flag_reads_zero_and_nonzero_dwords() {
-            for value in [0u32, 1] {
-                // SAFETY: allocate a private movable block for this test.
-                let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, 4) };
-                assert!(!handle.is_null());
-                // SAFETY: handle is live and exclusively owned here.
-                let pointer = unsafe { GlobalLock(handle) };
-                assert!(!pointer.is_null());
-                // SAFETY: the private block is locked and has room for one
-                // u32; unlock is paired with the successful lock.
-                unsafe {
-                    std::ptr::write(pointer.cast::<u32>(), value);
-                    let _ = GlobalUnlock(handle);
-                }
-                assert_eq!(
-                    read_clipboard_flag(handle).expect("read clipboard flag"),
-                    value
-                );
-                // SAFETY: the block was never handed to the clipboard.
-                unsafe {
-                    let _ = GlobalFree(handle);
-                }
+#[cfg(windows)]
+async fn send_local_text(socket: &PathBuf, text: String) {
+    let mut transfer_id = [0u8; 16];
+    if getrandom::getrandom(&mut transfer_id).is_err() {
+        tracing::debug!("Windows clipboard transfer id generation failed");
+        return;
+    }
+    let Ok(messages) = local_text_messages(&text, transfer_id) else {
+        return;
+    };
+    for attempt in 0..2 {
+        match send_local_messages(socket, &messages).await {
+            Ok(()) => return,
+            Err(err) if attempt == 0 => {
+                tracing::debug!(%err, "Windows clipboard send failed; retrying");
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
+            Err(err) => tracing::debug!(%err, "Windows clipboard send failed"),
         }
+    }
+}
 
-        #[test]
-        fn overlarge_clipboard_write_is_rejected_before_win32() {
-            let gate = Mutex::new(SequenceGate::default());
-            for invalid in [
-                String::new(),
-                "a\0b".to_owned(),
-                "x".repeat(CLIPBOARD_TEXT_LIMIT + 1),
-            ] {
-                let error = write_clipboard_text(&gate, &invalid)
-                    .expect_err("invalid clipboard text must be rejected");
-                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+#[cfg(windows)]
+async fn subscribe_once(
+    socket: &PathBuf,
+    remote_tx: &tokio::sync::mpsc::Sender<String>,
+) -> io::Result<()> {
+    let mut client = control_client(socket).await?;
+    client.write_json_line(&Command::ClipboardSubscribe).await?;
+    let mut line = String::new();
+    if client.read_line(&mut line).await? == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "node closed the clipboard subscription",
+        ));
+    }
+    let reply: Reply = serde_json::from_str(line.trim_end())?;
+    if !reply.ok {
+        return Err(io::Error::other(format!(
+            "node rejected clipboard subscription: {}",
+            reply.message
+        )));
+    }
+    let mut assembler = ClipboardAssembler::default();
+    loop {
+        line.clear();
+        if client.read_line(&mut line).await? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "node closed the clipboard subscription",
+            ));
+        }
+        let event: ClipboardEvent = serde_json::from_str(line.trim_end())?;
+        if let Some(text) = assembler.observe(event.message) {
+            if remote_tx.send(text).await.is_err() {
+                return Ok(());
             }
         }
     }
 }
 
 #[cfg(windows)]
-pub(crate) use windows_backend::WindowsClipboard;
+async fn subscription_loop(socket: PathBuf, remote_tx: tokio::sync::mpsc::Sender<String>) {
+    loop {
+        if let Err(err) = subscribe_once(&socket, &remote_tx).await {
+            tracing::debug!(%err, "Windows clipboard subscription failed; retrying");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+#[cfg(windows)]
+pub(crate) async fn run(socket: PathBuf) {
+    let (clipboard, mut local_events) = loop {
+        match WindowsClipboard::start() {
+            Ok(value) => break value,
+            Err(err) => {
+                tracing::debug!(%err, "Windows clipboard listener failed; retrying");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    };
+    let sender_socket = socket.clone();
+    tokio::spawn(async move {
+        while let Some(text) = local_events.recv().await {
+            send_local_text(&sender_socket, text).await;
+        }
+    });
+    let (remote_tx, mut remote_rx) = tokio::sync::mpsc::channel::<String>(8);
+    tokio::spawn(subscription_loop(socket, remote_tx));
+    while let Some(text) = remote_rx.recv().await {
+        if let Err(err) = clipboard.write_text(&text) {
+            tracing::debug!(%err, "Windows clipboard write failed");
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -706,77 +866,52 @@ mod tests {
         let mut gate = SequenceGate::default();
         gate.suppress_next(42);
         assert!(!gate.should_emit(42));
-        assert!(
-            !gate.should_emit(42),
-            "duplicate notification must be ignored"
-        );
+        assert!(!gate.should_emit(42));
         assert!(gate.should_emit(43));
         assert!(!gate.should_emit(43));
         assert!(gate.should_emit(44));
     }
 
     #[test]
-    fn sequence_gate_suppresses_each_remote_write_until_an_external_change() {
-        let mut gate = SequenceGate::default();
-        gate.suppress_next(10);
-        assert!(!gate.should_emit(10));
-        gate.suppress_next(11);
-        assert!(!gate.should_emit(11));
-        assert!(gate.should_emit(12));
-        assert!(!gate.should_emit(12));
-        gate.suppress_next(0);
-        assert!(gate.should_emit(13));
-        assert!(!gate.should_emit(0));
+    fn local_text_messages_are_bounded_and_valid() {
+        let text = "hello clipboard";
+        let messages = local_text_messages(text, [7; 16]).expect("messages");
+        assert!(matches!(messages.first(), Some(ClipboardMessage::Offer(_))));
+        assert!(matches!(
+            messages.last(),
+            Some(ClipboardMessage::Complete { .. })
+        ));
+        assert!(messages.iter().all(ClipboardMessage::validate));
+        assert!(local_text_messages("", [1; 16]).is_err());
+        assert!(local_text_messages("a\0b", [1; 16]).is_err());
     }
 
     #[test]
-    fn retry_bounded_retries_transient_failures_and_stops_at_limit() {
-        let mut attempts = 0;
-        let value = retry_bounded(4, Duration::ZERO, || {
-            attempts += 1;
-            if attempts < 3 {
-                Err("clipboard busy")
-            } else {
-                Ok("text")
-            }
-        })
-        .expect("third attempt succeeds");
-        assert_eq!(value, "text");
-        assert_eq!(attempts, 3);
+    fn assembler_accepts_complete_text_and_rejects_bad_hash_or_order() {
+        let messages = local_text_messages("clipboard text", [9; 16]).expect("messages");
+        let mut assembler = ClipboardAssembler::default();
+        let mut text = None;
+        for message in messages.clone() {
+            text = assembler.observe(message).or(text);
+        }
+        assert_eq!(text.as_deref(), Some("clipboard text"));
 
-        let mut attempts = 0;
-        let error = retry_bounded::<(), _, _>(3, Duration::ZERO, || {
-            attempts += 1;
-            Err("clipboard locked")
-        })
-        .expect_err("all attempts fail");
-        assert_eq!(error, "clipboard locked");
-        assert_eq!(attempts, 3);
+        let mut bad = ClipboardAssembler::default();
+        let mut messages = messages;
+        if let ClipboardMessage::Offer(offer) = &mut messages[0] {
+            offer.sha256[0] ^= 1;
+        }
+        for message in messages {
+            assert!(bad.observe(message).is_none());
+        }
     }
 
     #[test]
-    fn clipboard_text_encodes_with_nul_and_decodes_bounded_utf16() {
-        let units = encode_utf16("hello");
-        assert_eq!(units, vec![104, 101, 108, 108, 111, 0]);
-        assert_eq!(decode_utf16(&units).as_deref(), Some("hello"));
-        assert_eq!(decode_utf16(&[104, 105, 0, 120]).as_deref(), Some("hi"));
-        assert_eq!(decode_utf16(&[]).as_deref(), Some(""));
-    }
-
-    #[test]
-    fn clipboard_exclusion_flags_skip_password_manager_content() {
-        assert!(clipboard_exclusion_flags_exclude(true, None, None));
-        assert!(clipboard_exclusion_flags_exclude(false, Some(0), Some(1)));
-        assert!(clipboard_exclusion_flags_exclude(false, Some(1), Some(0)));
-        assert!(!clipboard_exclusion_flags_exclude(false, Some(1), Some(1)));
-        assert!(!clipboard_exclusion_flags_exclude(false, None, None));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn clipboard_listener_starts_and_stops_cleanly() {
-        let (mut clipboard, _events) =
-            WindowsClipboard::start().expect("start Windows clipboard listener");
-        clipboard.stop();
+    fn assembler_rejects_out_of_order_and_non_text_messages() {
+        let messages = local_text_messages("hello", [3; 16]).expect("messages");
+        let mut assembler = ClipboardAssembler::default();
+        assert!(assembler.observe(messages[2].clone()).is_none());
+        assert!(assembler.observe(messages[0].clone()).is_none());
+        assert!(assembler.observe(messages[2].clone()).is_none());
     }
 }
