@@ -194,7 +194,7 @@ mod tests {
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        about_view(ui, model, actions, Path::new("/tmp/limina-agent.log"));
+                        about_view(ui, model, actions, Path::new("limina-agent.log"));
                     });
                 });
             },
