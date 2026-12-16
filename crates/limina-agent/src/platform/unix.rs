@@ -183,10 +183,10 @@ pub(crate) mod paths {
     }
 }
 
-pub(crate) fn shortcut_modifier_poll() -> (Vec<&'static str>, bool) {
+pub(crate) fn shortcut_modifier_mask() -> u8 {
     // egui exposes aggregate modifiers on Unix; side-specific polling is only
     // available on Windows where the agent can query the interactive session.
-    (Vec::new(), false)
+    0
 }
 
 pub(crate) mod autostart {

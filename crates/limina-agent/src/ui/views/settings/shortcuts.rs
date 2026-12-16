@@ -173,16 +173,14 @@ fn capture_press(
     }
 }
 
-const SIDE_MODIFIER_NAMES: [&str; 8] = [
-    "leftctrl",
-    "rctrl",
-    "leftshift",
-    "rshift",
-    "leftalt",
-    "ralt",
-    "leftsuper",
-    "rsuper",
-];
+fn newly_pressed_side_modifiers(previous: u8, current: u8) -> Vec<&'static str> {
+    crate::platform::SHORTCUT_MODIFIER_NAMES
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| current & (1 << index) != 0 && previous & (1 << index) == 0)
+        .map(|(_, name)| *name)
+        .collect()
+}
 
 fn candidate_matches(name: &str, needle: &str) -> bool {
     if needle.is_empty()
@@ -209,7 +207,7 @@ fn candidate_matches(name: &str, needle: &str) -> bool {
 
 fn shortcut_candidate_names(filter: &str) -> Vec<&'static str> {
     let needle = filter.trim().to_ascii_lowercase();
-    let mut names = SIDE_MODIFIER_NAMES.to_vec();
+    let mut names = crate::platform::SHORTCUT_MODIFIER_NAMES.to_vec();
     names.extend_from_slice(limina_input::shortcuts::KEY_NAMES);
     names
         .into_iter()
@@ -227,7 +225,7 @@ fn record_precise_modifier(captured: &mut Vec<String>, name: &str) {
             return;
         }
     }
-    if !captured.iter().any(|slot| slot == name) {
+    if !captured.iter().any(|slot| slot.eq_ignore_ascii_case(name)) {
         captured.push(name.to_owned());
     }
 }
@@ -274,13 +272,28 @@ fn capture_widget(
                     .hint_text(t(Key::SettingsShortcutFilter))
                     .desired_width(f32::INFINITY),
             );
-            if filter_response.has_focus() {
+            let window_focused = ui
+                .ctx()
+                .input(|input| input.viewport().focused != Some(false));
+            let raw_side_mask = crate::platform::shortcut_modifier_mask();
+            let previous_side_mask = ui.ctx().data_mut(|data| {
+                let previous = data
+                    .get_temp::<u8>(side_modifiers_id)
+                    .unwrap_or(raw_side_mask);
+                data.insert_temp(side_modifiers_id, raw_side_mask);
+                previous
+            });
+            if !window_focused {
+                ui.label(secondary(t(Key::SettingsShortcutWindowInactive)));
+                capture.captured.clear();
+                let current = ui.input(|input| input.modifiers);
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(modifiers_id, current));
+            } else if filter_response.has_focus() {
                 ui.label(secondary(t(Key::SettingsShortcutFilterHint)));
                 let current = ui.input(|input| input.modifiers);
-                ui.ctx().data_mut(|data| {
-                    data.insert_temp(modifiers_id, current);
-                    data.insert_temp(side_modifiers_id, false);
-                });
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(modifiers_id, current));
             } else {
                 let current = ui.input(|input| input.modifiers);
                 let previous = ui.ctx().data_mut(|data| {
@@ -326,7 +339,7 @@ fn capture_widget(
                     }
                 }
                 if !finish {
-                    let (new_side, side_any) = crate::platform::shortcut_modifier_poll();
+                    let new_side = newly_pressed_side_modifiers(previous_side_mask, raw_side_mask);
                     for name in &new_side {
                         record_precise_modifier(&mut capture.captured, name);
                     }
@@ -346,13 +359,8 @@ fn capture_widget(
                             }
                         }
                     }
-                    let previous_side_any = ui.ctx().data_mut(|data| {
-                        let previous = data.get_temp::<bool>(side_modifiers_id).unwrap_or(false);
-                        data.insert_temp(side_modifiers_id, side_any);
-                        previous
-                    });
-                    let was_active = previous.any() || previous_side_any;
-                    let now_active = current.any() || side_any;
+                    let was_active = previous.any() || previous_side_mask != 0;
+                    let now_active = current.any() || raw_side_mask != 0;
                     if !capture.captured.is_empty()
                         && !now_active
                         && (was_active || !new_side.is_empty())
@@ -404,7 +412,7 @@ fn capture_widget(
     if finish || chosen.is_some() {
         ui.ctx().data_mut(|data| {
             data.remove_temp::<egui::Modifiers>(modifiers_id);
-            data.remove_temp::<bool>(side_modifiers_id);
+            data.remove_temp::<u8>(side_modifiers_id);
         });
     }
     (chosen, finish)
@@ -620,6 +628,20 @@ mod tests {
         model.receiver.emergency_shortcut = crate::model::ShortcutRow::from_chord("Ctrl+Alt+F12");
         apply_emergency_capture(&mut model, 1, &["Shift".to_owned()]);
         assert_eq!(model.receiver.emergency_shortcut.chord(), "Ctrl+Shift+F12");
+    }
+
+    #[test]
+    fn side_modifier_edges_require_a_new_down_transition() {
+        let left_ctrl = 1 << 0;
+        let right_ctrl = 1 << 1;
+        assert_eq!(
+            newly_pressed_side_modifiers(0, left_ctrl | right_ctrl),
+            vec!["leftctrl", "rctrl"]
+        );
+        assert!(
+            newly_pressed_side_modifiers(left_ctrl | right_ctrl, left_ctrl | right_ctrl).is_empty()
+        );
+        assert!(newly_pressed_side_modifiers(left_ctrl | right_ctrl, 0).is_empty());
     }
 
     #[test]

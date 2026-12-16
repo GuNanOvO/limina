@@ -11,12 +11,23 @@ mod windows;
 
 #[cfg(unix)]
 pub(crate) use unix::{
-    autostart, control, diagnostics, paths, service, setup, shortcut_modifier_poll, shutdown,
+    autostart, control, diagnostics, paths, service, setup, shortcut_modifier_mask, shutdown,
 };
 #[cfg(windows)]
 pub(crate) use windows::{
-    autostart, control, diagnostics, paths, service, setup, shortcut_modifier_poll, shutdown,
+    autostart, control, diagnostics, paths, service, setup, shortcut_modifier_mask, shutdown,
 };
+
+pub(crate) const SHORTCUT_MODIFIER_NAMES: [&str; 8] = [
+    "leftctrl",
+    "rctrl",
+    "leftshift",
+    "rshift",
+    "leftalt",
+    "ralt",
+    "leftsuper",
+    "rsuper",
+];
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SetupError {

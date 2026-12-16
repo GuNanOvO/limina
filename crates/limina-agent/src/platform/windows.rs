@@ -1,31 +1,16 @@
 #[cfg(windows)]
-pub(crate) fn shortcut_modifier_poll() -> (Vec<&'static str>, bool) {
+pub(crate) fn shortcut_modifier_mask() -> u8 {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-    const KEYS: &[(i32, &str)] = &[
-        (0xA0, "leftshift"),
-        (0xA1, "rshift"),
-        (0xA2, "leftctrl"),
-        (0xA3, "rctrl"),
-        (0xA4, "leftalt"),
-        (0xA5, "ralt"),
-        (0x5B, "leftsuper"),
-        (0x5C, "rsuper"),
-    ];
-    let mut pressed = Vec::new();
-    let mut any_down = false;
-    for &(vk, name) in KEYS {
+    const VKS: [i32; 8] = [0xA2, 0xA3, 0xA0, 0xA1, 0xA4, 0xA5, 0x5B, 0x5C];
+    let mut mask = 0u8;
+    for (index, vk) in VKS.into_iter().enumerate() {
         // SAFETY: GetAsyncKeyState accepts any virtual-key code and has no
-        // pointer arguments; low bit reports a press since the previous call,
-        // high bit reports the current down state.
-        let state = unsafe { GetAsyncKeyState(vk) } as u16;
-        if state & 0x0001 != 0 {
-            pressed.push(name);
-        }
-        if state & 0x8000 != 0 {
-            any_down = true;
+        // pointer arguments; the high bit is the current down state.
+        if unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0 {
+            mask |= 1 << index;
         }
     }
-    (pressed, any_down)
+    mask
 }
 
 #[cfg(windows)]
