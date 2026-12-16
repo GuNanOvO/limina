@@ -584,6 +584,19 @@ mod tests {
             "hardware pending",
             "device verification pending",
             "topology",
+            "capture",
+            "focus",
+            "emergency",
+            "conflict",
+            "cooldown",
+            "threshold",
+            "policy",
+            "boundary",
+            "deadzone",
+            "dwell",
+            "session",
+            "service",
+            "diagnostics",
         ];
         let forbidden_zh = [
             "后台服务",
@@ -600,6 +613,27 @@ mod tests {
             "pkexec",
             "平台能力",
             "待实机验证",
+            "输入冲突",
+            "输入冲突与恢复",
+            "输入策略",
+            "冷却",
+            "冷却时间",
+            "失败阈值",
+            "捕获",
+            "捕获请求",
+            "捕获生效",
+            "焦点",
+            "紧急",
+            "本机输入与边界",
+            "边界",
+            "请求",
+            "生效",
+            "会话",
+            "指针",
+            "服务",
+            "布局",
+            "诊断",
+            "配置",
         ];
         for (table_name, table) in &en {
             let values = table.as_table().expect("locale table");
@@ -781,6 +815,16 @@ mod tests {
         }
         run(&ctx, 14.0, &model, &mut app);
         assert_eq!(app.toasts.len(), 1, "errors stay until dismissed manually");
+    }
+
+    #[test]
+    fn chinese_single_device_sentence_uses_correct_grammar() {
+        let zh_text = include_str!("../../locales/zh-CN.toml");
+        let root: toml::Value = toml::from_str(zh_text).expect("parse Chinese locale");
+        assert_eq!(
+            root["status"]["sentence_single"].as_str(),
+            Some("「{network}」中目前只有本机。")
+        );
     }
 
     #[test]

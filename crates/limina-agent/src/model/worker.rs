@@ -272,10 +272,8 @@ pub async fn worker(
                 #[cfg(windows)]
                 if let Err(error) = crate::platform::open_network_settings() {
                     if let Ok(mut model) = model.lock() {
-                        model.error = Some(i18n::format(
-                            Key::ErrorOpenNetworkSettings,
-                            &[("error", &error.to_string())],
-                        ));
+                        let _ = error;
+                        model.error = Some(t(Key::ErrorOpenNetworkSettings).to_owned());
                     }
                 }
                 wake(&repaint, false);
@@ -433,10 +431,9 @@ pub async fn worker(
                                 Err(t(Key::ErrorPortableNotReady).to_owned())
                             }
                         }
-                        Err(error) => Err(i18n::format(
-                            Key::ErrorPortableStartFailed,
-                            &[("error", &error.to_string())],
-                        )),
+                        Err(error) => Err(crate::platform::ActionError::from_io(&error)
+                            .unwrap_or(crate::platform::ActionError::PortableStartFailed)
+                            .message()),
                     };
                     let _ = actions_tx.send(Action::PortableNodeStarted(result));
                 });

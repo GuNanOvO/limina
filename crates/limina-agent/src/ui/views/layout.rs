@@ -17,6 +17,76 @@ use super::super::modals::danger_button;
 use super::super::theme::*;
 use super::status::{device_name_control, pending_indicator};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutErrorCode {
+    Outdated,
+    ScreenMissing,
+    EdgeConflict,
+    TooManyDevices,
+    NameInvalid,
+    DeviceDuplicate,
+    DeviceMissing,
+    SelfEdge,
+    SideDuplicate,
+    ConnectionInvalid,
+}
+
+impl LayoutErrorCode {
+    fn from_error(error: &limina_layout::LayoutError) -> Self {
+        use limina_layout::LayoutError as Error;
+        match error {
+            Error::StaleRevision | Error::RevisionOverflow | Error::TopologyRevisionOverflow => {
+                Self::Outdated
+            }
+            Error::DuplicateOutput(_) | Error::UnknownOutput(_) => Self::ScreenMissing,
+            Error::DuplicateEdge { .. } => Self::EdgeConflict,
+            Error::TooManyNodes => Self::TooManyDevices,
+            Error::EmptyNodeName | Error::NodeNameTooLong => Self::NameInvalid,
+            Error::DuplicateNode(_) => Self::DeviceDuplicate,
+            Error::UnknownNode(_) => Self::DeviceMissing,
+            Error::SelfEdge(_) => Self::SelfEdge,
+            Error::DuplicateSide(_, _) => Self::SideDuplicate,
+            Error::MissingReciprocal(_, _) | Error::DuplicateNeighbour(_, _) => {
+                Self::ConnectionInvalid
+            }
+        }
+    }
+
+    const fn as_code(self) -> &'static str {
+        match self {
+            Self::Outdated => "layout_outdated",
+            Self::ScreenMissing => "layout_screen_missing",
+            Self::EdgeConflict => "layout_edge_conflict",
+            Self::TooManyDevices => "layout_too_many_devices",
+            Self::NameInvalid => "layout_name_invalid",
+            Self::DeviceDuplicate => "layout_device_duplicate",
+            Self::DeviceMissing => "layout_device_missing",
+            Self::SelfEdge => "layout_self_edge",
+            Self::SideDuplicate => "layout_side_duplicate",
+            Self::ConnectionInvalid => "layout_connection_invalid",
+        }
+    }
+}
+
+fn layout_error_code(error: &limina_layout::LayoutError) -> &'static str {
+    LayoutErrorCode::from_error(error).as_code()
+}
+
+pub(crate) fn layout_error_message(error: &limina_layout::LayoutError) -> &'static str {
+    match layout_error_code(error) {
+        "layout_outdated" => t(Key::ErrorLayoutErrorOutdated),
+        "layout_screen_missing" => t(Key::ErrorLayoutErrorScreenMissing),
+        "layout_edge_conflict" => t(Key::ErrorLayoutErrorEdgeConflict),
+        "layout_too_many_devices" => t(Key::ErrorLayoutErrorTooManyDevices),
+        "layout_name_invalid" => t(Key::ErrorLayoutErrorNameInvalid),
+        "layout_device_duplicate" => t(Key::ErrorLayoutErrorDeviceDuplicate),
+        "layout_device_missing" => t(Key::ErrorLayoutErrorDeviceMissing),
+        "layout_self_edge" => t(Key::ErrorLayoutErrorSelfEdge),
+        "layout_side_duplicate" => t(Key::ErrorLayoutErrorSideDuplicate),
+        _ => t(Key::ErrorLayoutErrorConnectionInvalid),
+    }
+}
+
 pub(crate) fn is_single_device_network(
     nodes: &[limina_proto::TopologyNode],
     local: Option<limina_proto::PeerId>,
@@ -300,7 +370,7 @@ fn edge_edit_action(
     from: limina_proto::PeerId,
     side: limina_proto::Side,
     target: Option<limina_proto::PeerId>,
-) -> Result<Option<Action>, String> {
+) -> Result<Option<Action>, limina_layout::LayoutError> {
     let base_revision = context.topology.revision();
     let mut edited = context.topology.clone();
     if let Some(to) = target {
@@ -333,15 +403,13 @@ fn edge_edit_action(
             base_revision,
         ))),
         Ok(None) => Ok(None),
-        Err(err) => Err(err.to_string()),
+        Err(err) => Err(err),
     }
 }
 
 pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
     ui.add_space(16.0);
     ui.label(display(t(Key::LayoutTitle), 29.0));
-    ui.add_space(6.0);
-    ui.label(body(t(Key::LayoutDescription)));
     ui.add_space(8.0);
     layout_legend(ui);
     ui.add_space(12.0);
@@ -463,8 +531,8 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     };
     let topology = match limina_layout::Topology::from_announcement(announce) {
         Ok(topology) => topology,
-        Err(_) => {
-            ui.label(egui::RichText::new(t(Key::LayoutInvalid)).color(error_tone()));
+        Err(error) => {
+            ui.label(egui::RichText::new(layout_error_message(&error)).color(error_tone()));
             return;
         }
     };
@@ -699,8 +767,8 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                 let _ = actions.send(action);
             }
             Ok(None) => {}
-            Err(_) => {
-                model.error = Some(t(Key::LayoutChangeRejected).to_owned());
+            Err(error) => {
+                model.error = Some(layout_error_message(&error).to_owned());
             }
         }
     }
@@ -1466,6 +1534,67 @@ mod tests {
             }
             other => panic!("unexpected unlink action: {other:?}"),
         }
+    }
+
+    #[test]
+    fn layout_errors_map_to_structured_plain_localized_messages() {
+        let peer = limina_proto::PeerId([1; 16]);
+        let side = limina_proto::Side::Right;
+        let errors = [
+            (limina_layout::LayoutError::StaleRevision, "layout_outdated"),
+            (
+                limina_layout::LayoutError::UnknownOutput(1),
+                "layout_screen_missing",
+            ),
+            (
+                limina_layout::LayoutError::DuplicateEdge {
+                    from_output: 0,
+                    side,
+                },
+                "layout_edge_conflict",
+            ),
+            (
+                limina_layout::LayoutError::TooManyNodes,
+                "layout_too_many_devices",
+            ),
+            (
+                limina_layout::LayoutError::EmptyNodeName,
+                "layout_name_invalid",
+            ),
+            (
+                limina_layout::LayoutError::DuplicateNode(peer),
+                "layout_device_duplicate",
+            ),
+            (
+                limina_layout::LayoutError::UnknownNode(peer),
+                "layout_device_missing",
+            ),
+            (
+                limina_layout::LayoutError::SelfEdge(peer),
+                "layout_self_edge",
+            ),
+            (
+                limina_layout::LayoutError::DuplicateSide(peer, side),
+                "layout_side_duplicate",
+            ),
+            (
+                limina_layout::LayoutError::MissingReciprocal(peer, side),
+                "layout_connection_invalid",
+            ),
+        ];
+        i18n::set_lang(i18n::Lang::En);
+        for (error, code) in errors {
+            assert_eq!(layout_error_code(&error), code);
+            let message = layout_error_message(&error);
+            assert!(!message.contains("MissingReciprocal"));
+            assert!(!message.contains("UnknownOutput"));
+            assert!(!message.contains(code));
+            assert!(message.chars().count() >= 8 && message != code && !message.trim().is_empty());
+        }
+        let zh = i18n::text(i18n::Lang::Zh, Key::ErrorLayoutErrorOutdated);
+        assert!(zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
+        assert!(!zh.contains("layout_outdated"));
+        i18n::set_lang(i18n::Lang::En);
     }
 
     #[test]

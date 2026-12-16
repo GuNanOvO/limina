@@ -645,6 +645,6 @@ pub(crate) mod diagnostics {
 pub(crate) fn start_portable_node() -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "portable node launch is Windows-only",
+        crate::platform::ActionError::PortableUnsupported.code(),
     ))
 }

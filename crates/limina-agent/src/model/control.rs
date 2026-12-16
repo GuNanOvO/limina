@@ -21,7 +21,7 @@ fn connect_error(socket: &Path, err: std::io::Error) -> String {
 }
 
 async fn exchange(client: &mut ControlClient, command: &Command) -> Result<Reply, String> {
-    let line = serde_json::to_string(command).map_err(|err| err.to_string())?;
+    let line = serde_json::to_string(command).map_err(|_| t(Key::ErrorInvalidReply).to_owned())?;
     client
         .write_line(&line)
         .await
@@ -197,6 +197,24 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    #[test]
+    fn reply_errors_drop_raw_english_details() {
+        crate::i18n::set_lang(crate::i18n::Lang::Zh);
+        for code in [
+            ReplyCode::InvalidSettings,
+            ReplyCode::SettingsRejected,
+            ReplyCode::CaptureSuspended,
+        ] {
+            let reply = Reply::coded(code, "raw internal detail");
+            let text = reply_error_text(&reply);
+            assert_eq!(text, i18n::error_text(code, &reply.params));
+            assert!(!text.contains("raw internal detail"));
+        }
+        let raw = Reply::error("internal protocol text");
+        assert_eq!(reply_error_text(&raw), t(Key::ErrorInvalidReply));
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+    }
+
     #[tokio::test]
     async fn service_backed_quit_sends_no_shutdown() {
         let dir = tempfile::tempdir().expect("temporary control directory");
@@ -279,33 +297,19 @@ mod tests {
 
 pub(super) fn reply_error_text(reply: &Reply) -> String {
     match reply.code {
-        Some(code) => {
-            let localized = i18n::error_text(code, &reply.params);
-            let detail = reply.message.trim();
-            if detail.is_empty()
-                || detail == localized
-                || !matches!(
-                    code,
-                    ReplyCode::SettingsRejected
-                        | ReplyCode::InvalidSettings
-                        | ReplyCode::CaptureSuspended
-                )
-            {
-                localized
-            } else {
-                format!("{localized}: {detail}")
-            }
-        }
-        None => reply.message.clone(),
+        Some(code) => i18n::error_text(code, &reply.params),
+        None => t(Key::ErrorInvalidReply).to_owned(),
     }
 }
 
 pub(super) fn setup_error_text(error: SetupError) -> String {
     match error {
-        SetupError::SudoFailed(error) => i18n::format(Key::SetupSudoFailed, &[("error", &error)]),
-        SetupError::PkexecFailed(error) => {
-            i18n::format(Key::SetupPkexecFailed, &[("error", &error)])
-        }
+        SetupError::SudoFailed(error) => crate::platform::ActionError::from_code(&error)
+            .map(crate::platform::ActionError::message)
+            .unwrap_or_else(|| t(Key::SetupSudoFailed).to_owned()),
+        SetupError::PkexecFailed(error) => crate::platform::ActionError::from_code(&error)
+            .map(crate::platform::ActionError::message)
+            .unwrap_or_else(|| t(Key::SetupPkexecFailed).to_owned()),
         SetupError::HelperMissing => t(Key::SetupHelperMissing).to_owned(),
         SetupError::Unsupported => t(Key::SetupFailed).to_owned(),
         SetupError::Multiple(errors) => errors
@@ -813,16 +817,13 @@ pub(super) async fn update_settings(
             for command in commands {
                 let args: Vec<&str> = command.iter().map(String::as_str).collect();
                 if let Err(err) = crate::platform::run_elevated_cli(&args) {
-                    failure = Some(err);
+                    failure = Some(err.message());
                     break;
                 }
             }
             refresh(socket, model).await;
             if let Some(err) = failure {
-                set_error(
-                    model,
-                    i18n::format(Key::ErrorAdminSettingsFailed, &[("error", &err)]),
-                );
+                set_error(model, err);
                 if let Ok(mut model) = model.lock() {
                     let status = model.server.status.clone();
                     model.draft.receiver = ReceiverSettings::from_status(&status);

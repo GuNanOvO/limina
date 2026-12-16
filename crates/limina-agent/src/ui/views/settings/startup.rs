@@ -68,8 +68,6 @@ pub(super) fn section(
                     changed = true;
                 }
             });
-            ui.add_space(12.0);
-            ui.label(secondary(t(Key::SettingsAutostartNote)));
             if settings.autostart_error.is_some() {
                 ui.add_space(6.0);
                 ui.label(

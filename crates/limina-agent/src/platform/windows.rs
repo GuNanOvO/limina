@@ -62,7 +62,10 @@ fn append_quoted_units(line: &mut Vec<u16>, units: &[u16]) {
 }
 
 #[cfg(windows)]
-fn run_elevated_file(file: &std::path::Path, parameters: &str) -> Result<u32, String> {
+fn run_elevated_file(
+    file: &std::path::Path,
+    parameters: &str,
+) -> Result<u32, crate::platform::ActionError> {
     use std::ffi::OsStr;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -91,14 +94,12 @@ fn run_elevated_file(file: &std::path::Path, parameters: &str) -> Result<u32, St
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() == Some(1223) {
-            return Err("administrator permission was cancelled".to_owned());
+            return Err(crate::platform::ActionError::PermissionCancelled);
         }
-        return Err(format!(
-            "Windows could not start the elevated command: {error}"
-        ));
+        return Err(crate::platform::ActionError::PermissionStartFailed);
     }
     if info.hProcess.is_null() {
-        return Err("Windows did not start the elevated command".to_owned());
+        return Err(crate::platform::ActionError::PermissionStartFailed);
     }
     // SAFETY: hProcess is the live process handle returned by ShellExecuteExW.
     let wait = unsafe { WaitForSingleObject(info.hProcess, u32::MAX) };
@@ -108,31 +109,28 @@ fn run_elevated_file(file: &std::path::Path, parameters: &str) -> Result<u32, St
     // SAFETY: the process handle is owned by this invocation.
     unsafe { CloseHandle(info.hProcess) };
     if wait != 0 {
-        return Err("Windows did not finish the elevated command".to_owned());
+        return Err(crate::platform::ActionError::PermissionFinishFailed);
     }
     if got_code == 0 {
-        return Err(format!(
-            "Windows could not read the elevated command result: {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(crate::platform::ActionError::PermissionResultUnknown);
     }
     Ok(code)
 }
 
 #[cfg(windows)]
-pub(crate) fn run_elevated_cli(args: &[&str]) -> Result<(), String> {
+pub(crate) fn run_elevated_cli(args: &[&str]) -> Result<(), crate::platform::ActionError> {
     let agent =
-        std::env::current_exe().map_err(|err| format!("could not locate limina.exe: {err}"))?;
+        std::env::current_exe().map_err(|_| crate::platform::ActionError::ProgramMissing)?;
     let cli = agent
         .parent()
         .map(|dir| dir.join("limina.exe"))
-        .ok_or_else(|| "limina-agent.exe has no parent directory".to_owned())?;
+        .ok_or(crate::platform::ActionError::ProgramMissing)?;
     if !cli.is_file() {
-        return Err("limina.exe was not found beside limina-agent.exe".to_owned());
+        return Err(crate::platform::ActionError::ProgramMissing);
     }
     let code = run_elevated_file(&cli, &args.join(" "))?;
     if code != 0 {
-        return Err(format!("the elevated command failed (exit code {code})"));
+        return Err(crate::platform::ActionError::CommandFailed);
     }
     Ok(())
 }
@@ -213,7 +211,7 @@ fn limina_service_running() -> bool {
 }
 
 #[cfg(windows)]
-fn start_limina_service_elevated() -> Result<(), String> {
+fn start_limina_service_elevated() -> Result<(), crate::platform::ActionError> {
     use std::path::PathBuf;
     use windows_sys::Win32::Foundation::ERROR_SERVICE_ALREADY_RUNNING;
 
@@ -222,11 +220,11 @@ fn start_limina_service_elevated() -> Result<(), String> {
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let sc = system_root.join("System32").join("sc.exe");
     if !sc.is_file() {
-        return Err("sc.exe was not found in the Windows system directory".to_owned());
+        return Err(crate::platform::ActionError::CommandMissing);
     }
     let code = run_elevated_file(&sc, "start LiminaNode")?;
     if code != 0 && code != ERROR_SERVICE_ALREADY_RUNNING {
-        return Err(format!("sc start LiminaNode failed (exit code {code})"));
+        return Err(crate::platform::ActionError::ServiceStartFailed);
     }
     for _ in 0..50 {
         if limina_service_running() {
@@ -234,7 +232,7 @@ fn start_limina_service_elevated() -> Result<(), String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    Err("LiminaNode did not reach the running state".to_owned())
+    Err(crate::platform::ActionError::ServiceNotRunning)
 }
 
 #[cfg(windows)]
@@ -771,8 +769,12 @@ pub(crate) mod setup {
     pub(crate) async fn run() -> Result<String, SetupError> {
         match tokio::task::spawn_blocking(super::start_limina_service_elevated).await {
             Ok(Ok(())) => Ok(String::new()),
-            Ok(Err(error)) => Err(SetupError::SudoFailed(error)),
-            Err(error) => Err(SetupError::SudoFailed(error.to_string())),
+            Ok(Err(error)) => Err(SetupError::SudoFailed(error.code().to_owned())),
+            Err(_) => Err(SetupError::SudoFailed(
+                crate::platform::ActionError::PermissionFinishFailed
+                    .code()
+                    .to_owned(),
+            )),
         }
     }
 
@@ -986,7 +988,11 @@ mod portable_launcher {
             // SAFETY: an unnamed job object with default security attributes.
             let job = unsafe { CreateJobObjectW(null(), null()) };
             if job.is_null() {
-                return Err(io::Error::last_os_error());
+                let error = io::Error::last_os_error();
+                return Err(io::Error::new(
+                    error.kind(),
+                    crate::platform::ActionError::PortableStartFailed.code(),
+                ));
             }
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -1003,7 +1009,10 @@ mod portable_launcher {
                 let error = io::Error::last_os_error();
                 // SAFETY: job is a live handle owned by this failed constructor.
                 unsafe { CloseHandle(job) };
-                return Err(error);
+                return Err(io::Error::new(
+                    error.kind(),
+                    crate::platform::ActionError::PortableStartFailed.code(),
+                ));
             }
             Ok(Self(job))
         }
@@ -1068,7 +1077,11 @@ mod portable_launcher {
             )
         };
         if created == 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            return Err(io::Error::new(
+                error.kind(),
+                crate::platform::ActionError::PortableStartFailed.code(),
+            ));
         }
         // SAFETY: both handles are live and the child is still suspended.
         if unsafe { AssignProcessToJobObject(job, info.hProcess) } == 0 {
@@ -1081,7 +1094,7 @@ mod portable_launcher {
             }
             return Err(io::Error::new(
                 error.kind(),
-                format!("cannot assign portable node to the job object: {error}"),
+                crate::platform::ActionError::PortableStartFailed.code(),
             ));
         }
         // SAFETY: info.hThread is the suspended child's main thread handle.
@@ -1096,7 +1109,7 @@ mod portable_launcher {
             }
             return Err(io::Error::new(
                 error.kind(),
-                format!("cannot start portable node: {error}"),
+                crate::platform::ActionError::PortableStartFailed.code(),
             ));
         }
         // SAFETY: both process and thread handles are owned by this launcher.
@@ -1108,18 +1121,23 @@ mod portable_launcher {
     }
 
     pub(super) fn start_portable_node() -> io::Result<()> {
-        let exe = std::env::current_exe()?;
+        let exe = std::env::current_exe().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                crate::platform::ActionError::ProgramMissing.code(),
+            )
+        })?;
         let dir = exe.parent().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "limina-agent.exe has no parent directory",
+                crate::platform::ActionError::ProgramMissing.code(),
             )
         })?;
         let node = dir.join("limina-node.exe");
         if !node.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                "limina-node.exe was not found beside limina-agent.exe; install the Windows service or use the extracted portable package.",
+                crate::platform::ActionError::PortableFilesMissing.code(),
             ));
         }
         let job = portable_job()?;

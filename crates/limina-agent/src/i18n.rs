@@ -292,7 +292,7 @@ mod tests {
         let params = BTreeMap::from([("address".to_owned(), "peer.example:7382".to_owned())]);
         assert_eq!(
             error_text(ReplyCode::PairingConnectTimeout, &params),
-            "Timed out connecting to peer.example:7382."
+            "Connecting to peer.example:7382 timed out. Make sure the device is online and try again."
         );
     }
 
@@ -303,8 +303,8 @@ mod tests {
         let address = format_lang(
             Lang::En,
             Key::PairingListeningOn,
-            &[("address", "127.0.0.1:7382")],
+            &[("address", "peer.example:7382")],
         );
-        assert_eq!(address, "Listening on 127.0.0.1:7382");
+        assert_eq!(address, "Waiting at peer.example:7382");
     }
 }

@@ -318,7 +318,7 @@ fn watchdog_action_label(action: &str) -> String {
         "input lease ack timeout" => Key::StatusWatchdogActionLeaseAckTimeout,
         "input handoff timeout" => Key::StatusWatchdogActionHandoffTimeout,
         "input lease expired" => Key::StatusWatchdogActionLeaseExpired,
-        _ => return action.to_owned(),
+        _ => Key::StatusWatchdogActionOther,
     };
     t(key).to_owned()
 }
@@ -856,7 +856,7 @@ fn shortcut_reason_text(reason: &str) -> String {
             Key::SettingsShortcutReasonReservedCtrlAltDel
         }
         "Ctrl+Alt+F1..F12 is reserved by the system" => Key::SettingsShortcutReasonReservedCtrlAltF,
-        _ => return reason.to_owned(),
+        _ => Key::SettingsShortcutReasonInvalid,
     };
     t(key).to_owned()
 }
@@ -1980,7 +1980,8 @@ mod tests {
         let err = control_inner(&path, &Command::Status)
             .await
             .expect_err("missing socket");
-        assert!(err.contains(path.to_string_lossy().as_ref()));
+        assert_eq!(err, t(Key::ErrorDaemonUnavailable));
+        assert!(!err.contains("nonexistent"));
     }
 
     #[cfg(unix)]
@@ -3003,7 +3004,7 @@ mod tests {
     fn peer_is_shortened() {
         set_lang(Lang::En);
         assert_eq!(peer_short(Some("0123456789abcdef")), "01234567…");
-        assert_eq!(peer_short(None), "none");
+        assert_eq!(peer_short(None), t(Key::CommonNone));
     }
 
     #[test]
@@ -3049,7 +3050,10 @@ mod tests {
         let mut active = status.clone();
         active.role = "local".to_owned();
         active.capture = "on".to_owned();
-        assert_eq!(tray_status_label(&active), "Studio (0101) · Sharing input");
+        assert_eq!(
+            tray_status_label(&active),
+            "Studio (0101) · Sharing keyboard and mouse"
+        );
 
         let mut topology = limina_layout::Topology::empty(PeerId([1; 16]), "Studio");
         topology
@@ -4004,13 +4008,13 @@ mod tests {
         assert!(
             shortcut_row_errors(&rows)[1]
                 .as_deref()
-                .is_some_and(|error| error.contains("duplicates"))
+                .is_some_and(|error| error == t(Key::SettingsShortcutDuplicate))
         );
         rows[1] = ShortcutRow::from_chord("Power");
         assert!(
             shortcut_row_errors(&rows)[1]
                 .as_deref()
-                .is_some_and(|error| error.contains("reserved"))
+                .is_some_and(|error| error.contains("Reserved by the system"))
         );
         rows[1] = ShortcutRow::default();
         assert!(shortcut_row_errors(&rows)[1].is_some());
@@ -4024,7 +4028,7 @@ mod tests {
             emergency_shortcut_label(&default),
             "Ctrl + Alt + Shift + F12"
         );
-        assert_eq!(emergency_trigger_label(&default), "Press");
+        assert_eq!(emergency_trigger_label(&default), "Press once");
 
         let f12 = Status {
             emergency_shortcut: String::new(),
@@ -4034,7 +4038,7 @@ mod tests {
             ..Status::default()
         };
         assert_eq!(emergency_shortcut_label(&f12), "F12");
-        assert_eq!(emergency_trigger_label(&f12), "Hold 800 ms");
+        assert_eq!(emergency_trigger_label(&f12), "Hold for 800 ms");
 
         let rshift = Status {
             emergency_shortcut: "RShift".to_owned(),
@@ -4043,7 +4047,7 @@ mod tests {
             ..Status::default()
         };
         assert_eq!(emergency_shortcut_label(&rshift), "RShift");
-        assert_eq!(emergency_trigger_label(&rshift), "Hold 800 ms");
+        assert_eq!(emergency_trigger_label(&rshift), "Hold for 800 ms");
 
         let multi = Status {
             emergency_shortcut: "RShift".to_owned(),
@@ -4056,7 +4060,7 @@ mod tests {
         assert_eq!(emergency_shortcut_label(&multi), "RShift");
         assert_eq!(
             emergency_trigger_label(&multi),
-            "Multi-tap ×3 (250 ms) · inactive allowed"
+            "Press 3 times (250 ms apart) · Also works while paused or locked"
         );
     }
 
@@ -4315,14 +4319,14 @@ mod tests {
             watchdog_last_action: "focus ping-pong".to_owned(),
             ..Status::default()
         };
-        assert_eq!(conflict_mode_label(&blend), "Share");
+        assert_eq!(conflict_mode_label(&blend), "Allow at the same time");
         assert_eq!(
             watchdog_summary_label(&blend),
-            "Focus protection on · last: focus switched repeatedly"
+            "Automatic recovery on · Last time: control switched back and forth"
         );
         assert_eq!(
             input_policy_summary_label(&blend),
-            "Share · Focus protection on · last: focus switched repeatedly"
+            "Allow at the same time · Automatic recovery on · Last time: control switched back and forth"
         );
         let off = Status {
             conflict_mode: "exclusive".to_owned(),
@@ -4331,12 +4335,12 @@ mod tests {
         };
         assert_eq!(
             input_policy_summary_label(&off),
-            "Single device · Focus protection off"
+            "One device at a time · Automatic recovery off"
         );
         let default = Status::default();
         assert_eq!(
             input_policy_summary_label(&default),
-            "Single device · Focus protection off"
+            "One device at a time · Automatic recovery off"
         );
         let enabled = Status {
             watchdog_enabled: true,
@@ -4344,7 +4348,7 @@ mod tests {
         };
         assert_eq!(
             input_policy_summary_label(&enabled),
-            "Single device · Focus protection on"
+            "One device at a time · Automatic recovery on"
         );
     }
 
@@ -4480,7 +4484,10 @@ mod tests {
             capture: "on".to_owned(),
             ..Default::default()
         };
-        assert_eq!(tray_status_label(&active), "Studio · Sharing input");
+        assert_eq!(
+            tray_status_label(&active),
+            "Studio · Sharing keyboard and mouse"
+        );
         let remote_id = "02020202020202020202020202020202";
         let controlling = Status {
             peer: Some(remote_id.to_owned()),
@@ -4492,24 +4499,30 @@ mod tests {
             }],
             ..active.clone()
         };
-        assert_eq!(tray_status_label(&controlling), "Studio · Controlling Desk");
+        assert_eq!(tray_status_label(&controlling), "Studio · Using Desk");
         let paused = Status {
             capture: "off".to_owned(),
             ..active.clone()
         };
-        assert_eq!(tray_status_label(&paused), "Studio · Capture paused");
-        assert_eq!(tray_status_label(&Status::default()), "Limina offline");
+        assert_eq!(tray_status_label(&paused), "Studio · Sharing paused");
+        assert_eq!(
+            tray_status_label(&Status::default()),
+            "Limina is not running"
+        );
         let model = Model {
             server: ServerState { status: active },
             ..Default::default()
         };
-        assert_eq!(tray_status_text(&model), "Studio · Sharing input");
+        assert_eq!(
+            tray_status_text(&model),
+            "Studio · Sharing keyboard and mouse"
+        );
         let disconnected = Model {
             server: ServerState { status: paused },
             link_error: Some("offline".to_owned()),
             ..Default::default()
         };
-        assert_eq!(tray_status_text(&disconnected), "Limina offline");
+        assert_eq!(tray_status_text(&disconnected), "Limina is not running");
     }
 
     #[test]
@@ -4519,17 +4532,20 @@ mod tests {
         set_lang(Lang::En);
         assert_eq!(
             setup_error_text(SetupError::SudoFailed("denied".to_owned())),
-            "Could not enable Limina with administrator permission: denied"
+            "Limina did not start because administrator permission was not granted. Run it again and allow access."
         );
         assert_eq!(
             setup_error_text(SetupError::PkexecFailed("denied".to_owned())),
-            "Could not enable Limina with administrator permission: denied"
+            "Limina did not start because administrator permission was not granted. Run it again and allow access."
         );
         assert_eq!(
             setup_error_text(SetupError::HelperMissing),
-            "Administrator permission is required to set up Limina."
+            "Administrator permission is needed to finish setup."
         );
-        assert_eq!(setup_error_text(SetupError::Unsupported), "Setup failed");
+        assert_eq!(
+            setup_error_text(SetupError::Unsupported),
+            "Setup did not finish. Try again."
+        );
     }
 
     #[test]
@@ -4542,7 +4558,7 @@ mod tests {
                 SetupError::SudoFailed("denied".to_owned()),
                 SetupError::PkexecFailed("denied".to_owned()),
             ])),
-            "Could not enable Limina with administrator permission: denied\nCould not enable Limina with administrator permission: denied"
+            "Limina did not start because administrator permission was not granted. Run it again and allow access.\nLimina did not start because administrator permission was not granted. Run it again and allow access."
         );
     }
 }

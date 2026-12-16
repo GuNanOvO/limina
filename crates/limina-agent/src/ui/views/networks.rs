@@ -15,8 +15,6 @@ pub(crate) fn networks_view(
 ) {
     ui.add_space(16.0);
     ui.label(display(t(Key::NetworksTitle), 29.0));
-    ui.add_space(6.0);
-    ui.label(body(t(Key::NetworksDescription)));
     ui.add_space(12.0);
     if AgentApp::primary_button_enabled(ui, t(Key::CommonNewNetwork), 150.0, !model.busy).clicked()
     {

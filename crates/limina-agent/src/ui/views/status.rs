@@ -10,6 +10,62 @@ use crate::model::{
 use super::super::AgentApp;
 use super::super::theme::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureBlockCode {
+    AdminWindow,
+    SecureDesktop,
+    ProtectedWindow,
+    QueryUnavailable,
+    HelperUnavailable,
+    Unknown,
+}
+
+impl CaptureBlockCode {
+    pub(crate) fn from_reason(reason: &str) -> Self {
+        let lower = reason.trim().to_ascii_lowercase();
+        if lower.contains("secure desktop") {
+            Self::SecureDesktop
+        } else if lower.contains("higher integrity") {
+            Self::AdminWindow
+        } else if lower.contains("inaccessible or protected") || lower.contains("protected process")
+        {
+            Self::ProtectedWindow
+        } else if lower.contains("helper token") || lower.contains("localsystem") {
+            Self::HelperUnavailable
+        } else if lower.contains("unavailable") {
+            Self::QueryUnavailable
+        } else {
+            Self::Unknown
+        }
+    }
+
+    pub(crate) const fn as_code(self) -> &'static str {
+        match self {
+            Self::AdminWindow => "admin_window",
+            Self::SecureDesktop => "secure_desktop",
+            Self::ProtectedWindow => "protected_window",
+            Self::QueryUnavailable => "query_unavailable",
+            Self::HelperUnavailable => "helper_unavailable",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self.as_code() {
+            "admin_window" => t(Key::StatusBlockedAdmin),
+            "secure_desktop" => t(Key::StatusBlockedSecureDesktop),
+            "protected_window" => t(Key::StatusBlockedProtected),
+            "query_unavailable" => t(Key::StatusBlockedUnavailable),
+            "helper_unavailable" => t(Key::StatusBlockedHelper),
+            _ => t(Key::StatusBlockedUnknown),
+        }
+    }
+}
+
+pub(crate) fn capture_block_message(reason: &str) -> &'static str {
+    CaptureBlockCode::from_reason(reason).message()
+}
+
 fn offline_detail_key() -> Key {
     #[cfg(windows)]
     {
@@ -231,7 +287,7 @@ fn reject_reason_label(reason: &str) -> String {
         "UnlockGraceExpired" => Key::StatusRejectGrace,
         "InvalidInput" => Key::StatusRejectInvalid,
         "LocalInput" => Key::StatusRejectLocalInput,
-        _ => return reason.to_owned(),
+        _ => Key::StatusRejectUnknown,
     };
     t(key).to_owned()
 }
@@ -594,10 +650,7 @@ fn multi_device_status_view(
     if model.server.status.session == "blocked" {
         if let Some(reason) = model.server.status.capture_block_reason.as_deref() {
             ui.add_space(4.0);
-            ui.label(body(i18n::format(
-                Key::StatusBlockedReason,
-                &[("reason", reason)],
-            )));
+            ui.label(body(capture_block_message(reason)));
         }
     }
     ui.add_space(12.0);
@@ -984,9 +1037,10 @@ mod tests {
     #[test]
     fn blocked_session_is_labeled_like_the_daemon_state() {
         set_lang(Lang::En);
-        assert_eq!(session_label("blocked"), "blocked");
+        assert_eq!(session_label("blocked"), "Sharing paused");
         set_lang(Lang::Zh);
-        assert_eq!(session_label("blocked"), "已阻止");
+        assert_eq!(session_label("blocked"), "已暂停共享");
+        set_lang(Lang::En);
     }
 
     fn online_multi_model() -> Model {
@@ -1033,21 +1087,60 @@ mod tests {
             Some("foreground window has higher integrity".to_owned());
         assert_eq!(focus_title(&model), Key::StatusTitleBlocked);
         assert_eq!(focus_detail(&model), Key::StatusBlockedDetail);
-        assert!(
-            i18n::format(
-                Key::StatusBlockedReason,
-                &[("reason", "foreground window has higher integrity")]
-            )
-            .contains("foreground window has higher integrity")
-        );
+        let reason = capture_block_message("foreground window has higher integrity");
+        assert!(reason.contains("administrator window"));
+        assert!(reason.contains("resume"));
+        assert!(!reason.contains("integrity"));
+    }
+
+    #[test]
+    fn capture_block_reasons_map_to_plain_localized_messages() {
+        let cases = [
+            (
+                "foreground window has higher integrity",
+                CaptureBlockCode::AdminWindow,
+            ),
+            ("secure desktop: Winlogon", CaptureBlockCode::SecureDesktop),
+            (
+                "foreground window is inaccessible or protected",
+                CaptureBlockCode::ProtectedWindow,
+            ),
+            (
+                "input desktop unavailable",
+                CaptureBlockCode::QueryUnavailable,
+            ),
+            (
+                "helper token integrity unavailable",
+                CaptureBlockCode::HelperUnavailable,
+            ),
+            ("some future internal reason", CaptureBlockCode::Unknown),
+        ];
+        set_lang(Lang::En);
+        for (raw, expected) in cases {
+            assert_eq!(CaptureBlockCode::from_reason(raw), expected);
+            assert!(!expected.as_code().is_empty());
+            let text = expected.message();
+            assert!(!text.trim().is_empty());
+            assert!(!text.contains(raw));
+            assert!(!text.contains("integrity"));
+            assert!(!text.contains("desktop unavailable"));
+        }
+        let zh = i18n::text(Lang::Zh, Key::StatusBlockedAdmin);
+        assert!(zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
+        assert!(!zh.contains("integrity"));
+        set_lang(Lang::En);
     }
 
     #[test]
     fn focus_lock_reject_label_refers_to_edge_handoff() {
         set_lang(Lang::En);
-        assert_eq!(reject_reason_label("FocusLock"), "edge switching blocked");
+        assert_eq!(
+            reject_reason_label("FocusLock"),
+            "screen-edge switching is paused"
+        );
         set_lang(Lang::Zh);
-        assert_eq!(reject_reason_label("FocusLock"), "边缘切换已阻止");
+        assert_eq!(reject_reason_label("FocusLock"), "屏幕边缘切换已暂停");
+        set_lang(Lang::En);
     }
 
     #[test]

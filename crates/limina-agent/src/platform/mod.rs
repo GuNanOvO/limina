@@ -36,6 +36,81 @@ pub(crate) const SHORTCUT_MODIFIER_NAMES: [&str; 8] = [
     "rsuper",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActionError {
+    PermissionCancelled,
+    PermissionStartFailed,
+    PermissionFinishFailed,
+    PermissionResultUnknown,
+    ProgramMissing,
+    CommandMissing,
+    CommandFailed,
+    ServiceStartFailed,
+    ServiceNotRunning,
+    PortableUnsupported,
+    PortableFilesMissing,
+    PortableStartFailed,
+}
+
+impl ActionError {
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::PermissionCancelled => "permission_cancelled",
+            Self::PermissionStartFailed => "permission_start_failed",
+            Self::PermissionFinishFailed => "permission_finish_failed",
+            Self::PermissionResultUnknown => "permission_result_unknown",
+            Self::ProgramMissing => "program_missing",
+            Self::CommandMissing => "command_missing",
+            Self::CommandFailed => "command_failed",
+            Self::ServiceStartFailed => "service_start_failed",
+            Self::ServiceNotRunning => "service_not_running",
+            Self::PortableUnsupported => "portable_unsupported",
+            Self::PortableFilesMissing => "portable_files_missing",
+            Self::PortableStartFailed => "portable_start_failed",
+        }
+    }
+
+    pub(crate) fn from_code(code: &str) -> Option<Self> {
+        const ALL: [ActionError; 12] = [
+            ActionError::PermissionCancelled,
+            ActionError::PermissionStartFailed,
+            ActionError::PermissionFinishFailed,
+            ActionError::PermissionResultUnknown,
+            ActionError::ProgramMissing,
+            ActionError::CommandMissing,
+            ActionError::CommandFailed,
+            ActionError::ServiceStartFailed,
+            ActionError::ServiceNotRunning,
+            ActionError::PortableUnsupported,
+            ActionError::PortableFilesMissing,
+            ActionError::PortableStartFailed,
+        ];
+        ALL.into_iter().find(|error| error.code() == code.trim())
+    }
+
+    pub(crate) fn from_io(error: &std::io::Error) -> Option<Self> {
+        Self::from_code(&error.to_string())
+    }
+
+    pub(crate) fn message(self) -> String {
+        use crate::i18n::{Key, t};
+        match self {
+            Self::PermissionCancelled => t(Key::ErrorPermissionCancelled).to_owned(),
+            Self::PermissionStartFailed => t(Key::ErrorPermissionStartFailed).to_owned(),
+            Self::PermissionFinishFailed => t(Key::ErrorPermissionFinishFailed).to_owned(),
+            Self::PermissionResultUnknown => t(Key::ErrorPermissionResultUnknown).to_owned(),
+            Self::ProgramMissing => t(Key::ErrorProgramMissing).to_owned(),
+            Self::CommandMissing => t(Key::ErrorCommandMissing).to_owned(),
+            Self::CommandFailed => t(Key::ErrorCommandFailed).to_owned(),
+            Self::ServiceStartFailed => t(Key::ErrorServiceStartFailed).to_owned(),
+            Self::ServiceNotRunning => t(Key::ErrorServiceNotRunning).to_owned(),
+            Self::PortableUnsupported => t(Key::ErrorPortableUnsupported).to_owned(),
+            Self::PortableFilesMissing => t(Key::ErrorPortableFilesMissing).to_owned(),
+            Self::PortableStartFailed => t(Key::ErrorPortableStartFailed).to_owned(),
+        }
+    }
+}
+
 /// Width of the frameless resize hit zone, in logical points.
 pub(crate) const RESIZE_EDGE_WIDTH: f32 = 7.0;
 
@@ -303,5 +378,51 @@ mod tests {
         assert_eq!(shortcut_modifier_mask(&ctx), 0);
         store_shortcut_modifier_mask(&ctx, 0b1010_0100);
         assert_eq!(shortcut_modifier_mask(&ctx), 0b1010_0100);
+    }
+
+    #[test]
+    fn action_error_codes_are_stable_and_localized() {
+        let cases = [
+            (ActionError::PermissionCancelled, "permission_cancelled"),
+            (
+                ActionError::PermissionStartFailed,
+                "permission_start_failed",
+            ),
+            (
+                ActionError::PermissionFinishFailed,
+                "permission_finish_failed",
+            ),
+            (
+                ActionError::PermissionResultUnknown,
+                "permission_result_unknown",
+            ),
+            (ActionError::ProgramMissing, "program_missing"),
+            (ActionError::CommandMissing, "command_missing"),
+            (ActionError::CommandFailed, "command_failed"),
+            (ActionError::ServiceStartFailed, "service_start_failed"),
+            (ActionError::ServiceNotRunning, "service_not_running"),
+            (ActionError::PortableUnsupported, "portable_unsupported"),
+            (ActionError::PortableFilesMissing, "portable_files_missing"),
+            (ActionError::PortableStartFailed, "portable_start_failed"),
+        ];
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        for (error, code) in cases {
+            assert_eq!(error.code(), code);
+            assert_eq!(ActionError::from_code(code), Some(error));
+            let message = error.message();
+            assert!(!message.trim().is_empty());
+            assert!(!message.contains(code));
+            assert!(!message.contains('_'));
+        }
+        let zh = crate::i18n::text(
+            crate::i18n::Lang::Zh,
+            crate::i18n::Key::ErrorPermissionCancelled,
+        );
+        assert!(zh.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        assert_eq!(
+            ActionError::from_io(&std::io::Error::other("portable_files_missing")),
+            Some(ActionError::PortableFilesMissing)
+        );
     }
 }

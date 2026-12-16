@@ -419,7 +419,6 @@ fn capture_widget(
                 ui.ctx()
                     .data_mut(|data| data.insert_temp(modifiers_id, current));
             } else if filter_response.has_focus() {
-                ui.label(secondary(t(Key::SettingsShortcutFilterHint)));
                 let current = ui.input(|input| input.modifiers);
                 ui.ctx()
                     .data_mut(|data| data.insert_temp(modifiers_id, current));
@@ -523,8 +522,6 @@ fn capture_widget(
                 ui.label(secondary(t(Key::SettingsShortcutsPreview)));
                 ui.label(semibold(chord_preview(&capture.captured), BODY_SIZE));
             });
-            ui.add_space(6.0);
-            ui.label(secondary(t(Key::SettingsShortcutPhysical)));
             ui.add_space(6.0);
             ui.scope(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
@@ -652,9 +649,7 @@ pub(crate) fn shortcut_settings_modal(
         .show(ctx, |ui| {
             ui.set_width(width);
             ui.label(display(t(Key::SettingsShortcutsModalTitle), 24.0));
-            ui.add_space(4.0);
-            ui.label(body(t(Key::SettingsShortcutsModalHint)));
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 let emergency_tab = AgentApp::choice(
                     ui,
@@ -810,7 +805,6 @@ pub(crate) fn shortcut_settings_modal(
 
 fn emergency_modal_tab(ui: &mut egui::Ui, model: &mut Model) {
     ui.label(label(t(Key::SettingsEmergencyFocus)));
-    ui.label(secondary(t(Key::SettingsEmergencyHint)));
     ui.add_space(6.0);
     let mut start_slot: Option<usize> = None;
     let mut remove_slot: Option<usize> = None;
@@ -961,7 +955,6 @@ fn emergency_modal_tab(ui: &mut egui::Ui, model: &mut Model) {
 
 fn blocked_modal_tab(ui: &mut egui::Ui, model: &mut Model) {
     ui.label(label(t(Key::SettingsBlockedShortcuts)));
-    ui.label(secondary(t(Key::SettingsShortcutRemoteOnly)));
     ui.add_space(6.0);
     let emergency_chord = model.draft.receiver.emergency_shortcut.chord();
     let errors = shortcut_row_errors_with_emergency(
@@ -1105,7 +1098,6 @@ fn blocked_modal_tab(ui: &mut egui::Ui, model: &mut Model) {
         t(Key::SettingsShortcutsPreview),
         if preview.is_empty() { "—" } else { &preview }
     )));
-    ui.label(muted(t(Key::SettingsBlockedShortcutsHint), SECONDARY_SIZE));
 }
 
 #[cfg(test)]

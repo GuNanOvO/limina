@@ -206,7 +206,7 @@ pub(super) fn commit_positions(
             let x = position.x.round() as i32;
             let y = position.y.round() as i32;
             if let Err(err) = edited.set_position(author, node.peer, x, y) {
-                *error = Some(err.to_string());
+                *error = Some(crate::ui::views::layout::layout_error_message(&err).to_owned());
             }
             positions.insert(node.peer.0, egui::pos2(x as f32, y as f32));
         }
@@ -215,7 +215,7 @@ pub(super) fn commit_positions(
         Ok(Some(announce)) => announce,
         Ok(None) => edited.announcement(),
         Err(err) => {
-            *error = Some(err.to_string());
+            *error = Some(crate::ui::views::layout::layout_error_message(&err).to_owned());
             edited.announcement()
         }
     };

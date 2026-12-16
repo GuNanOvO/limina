@@ -44,7 +44,6 @@ pub(super) fn conflict_and_watchdog_section(
             ui.label(label(t(Key::SettingsInputPolicy)));
             ui.add_space(6.0);
             ui.add_enabled_ui(online, |ui| {
-                ui.label(muted(t(Key::SettingsConflictHint), SECONDARY_SIZE));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsConflictMode), SECONDARY_SIZE));
@@ -85,10 +84,6 @@ pub(super) fn conflict_and_watchdog_section(
                     model.draft.receiver.conflict_pointer_preempts = pointer_preempts;
                     send_conflict_watchdog_patch(model, actions);
                 }
-                ui.label(muted(
-                    t(Key::SettingsConflictPointerPreemptsHint),
-                    SECONDARY_SIZE,
-                ));
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsConflictCooldown), SECONDARY_SIZE));
                     let mut cooldown = model.draft.receiver.conflict_cooldown_ms;
@@ -105,7 +100,6 @@ pub(super) fn conflict_and_watchdog_section(
                         send_conflict_watchdog_patch(model, actions);
                     }
                 });
-                ui.label(muted(t(Key::SettingsConflictCooldownHint), SECONDARY_SIZE));
                 ui.add_space(8.0);
                 let mut watchdog_enabled = model.draft.receiver.watchdog_enabled;
                 if AgentApp::checkbox(ui, &mut watchdog_enabled, t(Key::SettingsWatchdogToggle))
@@ -114,7 +108,6 @@ pub(super) fn conflict_and_watchdog_section(
                     model.draft.receiver.watchdog_enabled = watchdog_enabled;
                     send_conflict_watchdog_patch(model, actions);
                 }
-                ui.label(muted(t(Key::SettingsWatchdogHint), SECONDARY_SIZE));
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsWatchdogTimeout), SECONDARY_SIZE));
                     let mut timeout = model.draft.receiver.watchdog_timeout_ms;
@@ -226,7 +219,6 @@ pub(super) fn security_section(
                                 ..Default::default()
                             }));
                         }
-                        ui.label(muted(t(Key::SettingsAdminWindowsHint), SECONDARY_SIZE));
                         ui.add_space(10.0);
                     }
                     if remote_unlock_visible(windows) {
@@ -260,8 +252,6 @@ pub(super) fn security_section(
                                 t(Key::SettingsRemoteUnlockRequiresAdmin),
                                 SECONDARY_SIZE,
                             ));
-                        } else {
-                            ui.label(muted(t(Key::SettingsRemoteUnlockHint), SECONDARY_SIZE));
                         }
                         let continuation_enabled = remote_unlock_enabled && remote_unlock;
                         let mut keep_after_unlock =
@@ -310,7 +300,6 @@ pub(super) fn security_section(
                                 ..Default::default()
                             }));
                         }
-                        ui.label(muted(t(Key::SettingsRemoteUnlockGraceHint), SECONDARY_SIZE));
                     }
                 }
             });
@@ -366,7 +355,6 @@ pub(super) fn sharing_shortcuts_section(
                 "{}: {blocked}",
                 t(Key::SettingsBlockedShortcuts)
             )));
-            ui.label(secondary(t(Key::SettingsShortcutsSummary)));
             ui.add_space(8.0);
             if AgentApp::secondary_button_enabled(ui, t(Key::SettingsShortcutsEdit), 170.0, online)
                 .clicked()

@@ -60,8 +60,6 @@ pub(crate) fn about_view(
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(label(t(Key::AboutUpdateTitle)));
-        ui.add_space(4.0);
-        ui.label(body(t(Key::AboutUpdateManualNote)));
         ui.add_space(8.0);
         match &check {
             crate::update::UpdateCheckState::Idle => {}
