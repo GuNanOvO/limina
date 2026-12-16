@@ -103,8 +103,8 @@ desktop input are limited to the installed LocalSystem service's privileged
 helper, which is launched only when both local settings `allow_admin_windows`
 (`limina admin-windows on`) and `remote_unlock` (`limina remote-unlock on`)
 are enabled. Portable mode continues to use the ordinary-user helper and
-pauses at secure desktops. Lock-screen unlock is QEMU-verified; UAC consent
-and physical-hardware verification remain pending, and isolation from other
+pauses at secure desktops. Lock-screen unlock and UAC consent are QEMU-verified;
+physical-hardware verification remains pending, and isolation from other
 same-user programs is unsupported.
 
 ## Acceptance

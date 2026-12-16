@@ -14,7 +14,7 @@ or machine.
 | Physical input capture | Linux helper (`evdev`) | Linux helper (`evdev`) | Linux helper (`evdev`) | per-session helper (low-level hooks/Raw Input) | unsupported |
 | Input injection | Linux helper (`uinput`) | Linux helper (`uinput`) | Linux helper (`uinput`) | `SendInput`; UIPI boundary applies | unsupported |
 | Lock-screen input | Linux only, explicit opt-in, bounded grace; hardware unverified | not supported as a verified path; lock screen not assumed | not verified | installed service only, explicit `admin-windows` + `remote_unlock` opt-in; QEMU-unlocked, physical hardware unverified | **unsupported** |
-| UAC / secure desktop | not applicable | not applicable | not applicable | installed service only, same explicit opt-ins; secure-desktop path QEMU-tested, UAC consent unverified | not applicable |
+| UAC / secure desktop | not applicable | not applicable | not applicable | installed service only, same explicit opt-ins; QEMU-tested secure desktop and UAC consent, physical hardware unverified | not applicable |
 | Multi-monitor / per-output topology | implemented in layout/bridge; hardware unverified | implemented in layout/bridge; hardware unverified | implemented in X11 bridge/layout; hardware unverified | display geometry code exists; hardware unverified | unsupported |
 | SSH / no-keyboard CLI configuration | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI named-pipe path implemented; Windows host/CI unverified | not applicable |
 | Signed production package | Linux packaging separate | Linux packaging separate | Linux packaging separate | unsigned development package only; no signed release or Windows run | no |
@@ -81,7 +81,7 @@ verification pending.
   optional Authenticode requirement; node/helper protocol and package versions
   must match.
 - **Explicitly unsupported:** isolation from other same-user programs, and
-  claiming UAC/SendSAS/physical-hardware acceptance before those checks are
+  claiming SendSAS/physical-hardware acceptance before those checks are
   recorded.
 - Windows physical hardware, clean install/uninstall/upgrade, ordinary-user
   behavior, UIPI outcomes, and simultaneous console/RDP operation remain
