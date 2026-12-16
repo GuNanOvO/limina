@@ -79,6 +79,14 @@ pub enum View {
     About,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PairingMode {
+    #[default]
+    Choose,
+    ShowCode,
+    JoinDevice,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingAction {
     Away,
@@ -114,6 +122,8 @@ pub struct Model {
     pub pairing: Option<PairingInfo>,
     pub pairing_expired: bool,
     pub pairing_start_pending: bool,
+    pub pairing_mode: PairingMode,
+    pub pairing_auto_address: Option<String>,
     pub pending_action: Option<PendingAction>,
     pub busy: bool,
     pub error: Option<String>,
@@ -895,6 +905,8 @@ impl Default for Model {
             pairing: None,
             pairing_expired: false,
             pairing_start_pending: false,
+            pairing_mode: PairingMode::default(),
+            pairing_auto_address: None,
             pending_action: None,
             busy: false,
             error: None,
@@ -985,7 +997,6 @@ pub enum Action {
         token: u64,
         result: Result<Vec<limina_discovery::Discovered>, String>,
     },
-    Cancel,
     Submit {
         address: String,
         code: String,
@@ -1016,21 +1027,152 @@ pub fn topology_edit_action(
     }
 }
 
+pub const DEFAULT_PAIR_PORT: u16 = 7382;
+pub(crate) const PAIRING_CODE_TTL_MS: u64 = 120_000;
+
+pub fn pairing_peer_address(peer: &limina_discovery::Discovered) -> String {
+    std::net::SocketAddr::new(peer.address.ip(), peer.announcement.pair_port).to_string()
+}
+
+/// Add the default pairing port when the user supplies only a host.
+pub fn normalize_pairing_address(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if raw.starts_with('[') {
+        if let Some(close) = raw.find(']') {
+            let rest = &raw[close + 1..];
+            if rest.is_empty() {
+                return format!("{raw}:{DEFAULT_PAIR_PORT}");
+            }
+            if rest.starts_with(':')
+                && rest.len() > 1
+                && rest[1..].bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return raw.to_owned();
+            }
+        }
+        return raw.to_owned();
+    }
+    match raw.matches(':').count() {
+        0 => format!("{raw}:{DEFAULT_PAIR_PORT}"),
+        1 => raw.to_owned(),
+        _ => format!("[{raw}]:{DEFAULT_PAIR_PORT}"),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PairingConnectPlan {
+    pub expected_peer_id: Option<PeerId>,
+    pub expected_session_id: Option<String>,
+    pub intent: limina_ipc::PairingTarget,
+}
+
+pub fn pairing_connect_plan(model: &Model, address: &str) -> PairingConnectPlan {
+    let normalized = normalize_pairing_address(address);
+    let selected = model
+        .discovered
+        .iter()
+        .find(|peer| pairing_peer_address(peer) == normalized);
+    let local_active = model
+        .server
+        .status
+        .active_network
+        .as_deref()
+        .filter(|id| !id.trim().is_empty());
+    let intent = if let Some(peer) = selected {
+        if let Some(remote_id) = peer
+            .announcement
+            .network_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        {
+            limina_ipc::PairingTarget::JoinActiveNetwork {
+                network_id: remote_id.to_owned(),
+            }
+        } else if let Some(local_id) = local_active {
+            limina_ipc::PairingTarget::JoinActiveNetwork {
+                network_id: local_id.to_owned(),
+            }
+        } else {
+            limina_ipc::PairingTarget::Auto
+        }
+    } else {
+        limina_ipc::PairingTarget::Auto
+    };
+    PairingConnectPlan {
+        expected_peer_id: selected.map(|peer| peer.announcement.peer_id),
+        expected_session_id: selected.and_then(|peer| peer.announcement.pairing_session_id.clone()),
+        intent,
+    }
+}
+
+/// Keep only devices actively showing a pairing code, collapse duplicate
+/// addresses, and auto-select a single candidate unless the user already
+/// entered a manual address.
+pub(crate) fn update_pairing_discovered(
+    model: &mut Model,
+    peers: Vec<limina_discovery::Discovered>,
+) {
+    let local = model
+        .server
+        .status
+        .local_peer_id
+        .trim()
+        .to_ascii_lowercase();
+    let mut filtered: Vec<_> = peers
+        .into_iter()
+        .filter(|peer| {
+            let announcement = &peer.announcement;
+            let is_local =
+                !local.is_empty() && peer_hex(announcement.peer_id).eq_ignore_ascii_case(&local);
+            announcement.pairing_active
+                && announcement.pairing_expires_in_secs != Some(0)
+                && !is_local
+        })
+        .collect();
+    filtered.sort_by(|left, right| {
+        left.announcement
+            .name
+            .to_ascii_lowercase()
+            .cmp(&right.announcement.name.to_ascii_lowercase())
+            .then_with(|| {
+                peer_hex(left.announcement.peer_id).cmp(&peer_hex(right.announcement.peer_id))
+            })
+            .then_with(|| pairing_peer_address(left).cmp(&pairing_peer_address(right)))
+    });
+    let mut seen = BTreeSet::new();
+    filtered.retain(|peer| seen.insert(peer_hex(peer.announcement.peer_id)));
+    model.discovered = filtered;
+    model.discovery_completed = true;
+    model.discovery_busy = true;
+    match model.discovered.as_slice() {
+        [only] => {
+            let address = pairing_peer_address(only);
+            let can_auto = model.address.trim().is_empty()
+                || model.pairing_auto_address.as_deref() == Some(model.address.as_str());
+            if can_auto {
+                model.address = address.clone();
+                model.pairing_auto_address = Some(address);
+            }
+        }
+        _ => {
+            if let Some(auto) = model.pairing_auto_address.take()
+                && model.address == auto
+            {
+                model.address.clear();
+            }
+        }
+    }
+}
+
 pub fn grouped_code(code: &str) -> String {
     if code.len() == 8 {
         format!("{} {}", &code[..4], &code[4..])
     } else {
         code.to_owned()
     }
-}
-
-pub fn bind_address(address: &str) -> String {
-    for prefix in ["0.0.0.0:", "[::]:"] {
-        if let Some(port) = address.strip_prefix(prefix) {
-            return i18n::format(Key::PairingWildcardBind, &[("port", port)]);
-        }
-    }
-    address.to_owned()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -2361,6 +2503,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_pair_opens_mode_chooser() {
+        let model = Arc::new(Mutex::new(Model::default()));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker(
+            PathBuf::from("/nonexistent/limina-agent-pair-test.sock"),
+            model.clone(),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        actions_tx.send(Action::Pair).expect("queue pair");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ready = model
+                    .lock()
+                    .map(|model| {
+                        model.visible
+                            && model.view == View::Pairing
+                            && model.pairing_mode == PairingMode::Choose
+                    })
+                    .unwrap_or(false);
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker opens pairing chooser");
+        worker_handle.abort();
+        let _ = worker_handle.await;
+    }
+
+    #[tokio::test]
     async fn worker_discover_opens_pairing_view() {
         let model = Arc::new(Mutex::new(Model::default()));
         let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2378,7 +2555,10 @@ mod tests {
                 let ready = model
                     .lock()
                     .map(|model| {
-                        model.visible && model.view == View::Pairing && model.discovery_busy
+                        model.visible
+                            && model.view == View::Pairing
+                            && model.pairing_mode == PairingMode::JoinDevice
+                            && model.discovery_busy
                     })
                     .unwrap_or(false);
                 if ready {
@@ -2770,16 +2950,6 @@ mod tests {
     fn code_is_grouped_for_display() {
         assert_eq!(grouped_code("12345678"), "1234 5678");
         assert_eq!(grouped_code("123"), "123");
-    }
-
-    #[test]
-    fn wildcard_bind_address_is_not_shown_as_connectable() {
-        set_lang(Lang::En);
-        assert_eq!(
-            bind_address("0.0.0.0:7382"),
-            "port 7382 (enter this device's address)"
-        );
-        assert_eq!(bind_address("127.0.0.1:7382"), "127.0.0.1:7382");
     }
 
     #[test]
@@ -3370,6 +3540,188 @@ mod tests {
             Some("Office Draft")
         );
         assert_eq!(model.draft.network_name_target.as_deref(), Some("net-2"));
+    }
+
+    fn test_discovered_peer(
+        byte: u8,
+        name: &str,
+        ip: [u8; 4],
+        pair_port: u16,
+        network: Option<(&str, &str)>,
+        pairing_active: bool,
+        expires: Option<u64>,
+    ) -> limina_discovery::Discovered {
+        let mut announcement = limina_discovery::Announcement::node(PeerId([byte; 16]), name, 7381)
+            .with_pair_port(pair_port)
+            .with_network(
+                network.map(|(id, _)| id.to_owned()),
+                network.map(|(_, name)| name.to_owned()),
+            );
+        announcement.pairing_active = pairing_active;
+        announcement.pairing_session_id = pairing_active.then(|| format!("{:032x}", byte as u64));
+        announcement.pairing_expires_in_secs = expires;
+        limina_discovery::Discovered {
+            announcement,
+            address: std::net::SocketAddr::from((ip, 7381)),
+        }
+    }
+
+    #[test]
+    fn pairing_address_defaults_port_for_hosts_and_ipv6() {
+        assert_eq!(normalize_pairing_address(""), "");
+        assert_eq!(normalize_pairing_address("192.0.2.10"), "192.0.2.10:7382");
+        assert_eq!(
+            normalize_pairing_address("desk.example"),
+            "desk.example:7382"
+        );
+        assert_eq!(
+            normalize_pairing_address("192.0.2.10:7420"),
+            "192.0.2.10:7420"
+        );
+        assert_eq!(
+            normalize_pairing_address("2001:db8::1"),
+            "[2001:db8::1]:7382"
+        );
+        assert_eq!(
+            normalize_pairing_address("[2001:db8::1]"),
+            "[2001:db8::1]:7382"
+        );
+        assert_eq!(
+            normalize_pairing_address("[2001:db8::1]:7420"),
+            "[2001:db8::1]:7420"
+        );
+    }
+
+    #[test]
+    fn pairing_discovery_keeps_only_active_remote_codes_and_auto_selects_unique() {
+        let mut model = Model::default();
+        model.server.status.local_peer_id = peer_hex(PeerId([1; 16]));
+        let peers = vec![
+            test_discovered_peer(1, "Local", [192, 0, 2, 1], 7382, None, true, Some(60)),
+            test_discovered_peer(2, "Hidden", [192, 0, 2, 2], 7382, None, false, Some(60)),
+            test_discovered_peer(
+                3,
+                "ThinkPad",
+                [192, 0, 2, 10],
+                7382,
+                Some(("net-office", "Office")),
+                true,
+                Some(60),
+            ),
+            test_discovered_peer(
+                3,
+                "ThinkPad",
+                [192, 0, 2, 11],
+                7382,
+                Some(("net-office", "Office")),
+                true,
+                Some(60),
+            ),
+            test_discovered_peer(4, "Expired", [192, 0, 2, 20], 7382, None, true, Some(0)),
+        ];
+        update_pairing_discovered(&mut model, peers);
+        assert_eq!(model.discovered.len(), 1);
+        assert_eq!(model.discovered[0].announcement.name, "ThinkPad");
+        assert_eq!(model.address, "192.0.2.10:7382");
+        assert_eq!(
+            model.pairing_auto_address.as_deref(),
+            Some("192.0.2.10:7382")
+        );
+
+        let mut manual = Model {
+            address: "198.51.100.20:7382".to_owned(),
+            ..Default::default()
+        };
+        update_pairing_discovered(
+            &mut manual,
+            vec![test_discovered_peer(
+                3,
+                "ThinkPad",
+                [192, 0, 2, 10],
+                7382,
+                None,
+                true,
+                Some(60),
+            )],
+        );
+        assert_eq!(manual.address, "198.51.100.20:7382");
+        assert!(manual.pairing_auto_address.is_none());
+
+        update_pairing_discovered(
+            &mut model,
+            vec![
+                test_discovered_peer(3, "ThinkPad", [192, 0, 2, 10], 7382, None, true, Some(60)),
+                test_discovered_peer(4, "Laptop", [192, 0, 2, 20], 7382, None, true, Some(60)),
+            ],
+        );
+        assert_eq!(model.discovered.len(), 2);
+        assert!(model.address.is_empty());
+        assert!(model.pairing_auto_address.is_none());
+    }
+
+    #[test]
+    fn pairing_connect_plan_joins_selected_remote_or_local_network() {
+        let mut model = Model::default();
+        model.server.status.active_network = Some("net-home".to_owned());
+        model.server.status.networks = vec![
+            limina_ipc::NetworkView {
+                id: "net-home".to_owned(),
+                name: "Home".to_owned(),
+                active: true,
+                closed: false,
+                membership_epoch: 1,
+                members: Vec::new(),
+                topology: None,
+            },
+            limina_ipc::NetworkView {
+                id: "net-office".to_owned(),
+                name: "Office".to_owned(),
+                active: false,
+                closed: false,
+                membership_epoch: 1,
+                members: Vec::new(),
+                topology: None,
+            },
+        ];
+        update_pairing_discovered(
+            &mut model,
+            vec![test_discovered_peer(
+                3,
+                "ThinkPad",
+                [192, 0, 2, 10],
+                7382,
+                Some(("net-office", "Office")),
+                true,
+                Some(60),
+            )],
+        );
+        let plan = pairing_connect_plan(&model, &model.address);
+        assert_eq!(plan.expected_peer_id, Some(PeerId([3; 16])));
+        assert_eq!(
+            plan.expected_session_id.as_deref(),
+            Some("00000000000000000000000000000003")
+        );
+        assert_eq!(
+            plan.intent,
+            limina_ipc::PairingTarget::JoinActiveNetwork {
+                network_id: "net-office".to_owned()
+            }
+        );
+
+        model.discovered[0].announcement.network_id = None;
+        model.discovered[0].announcement.network_name = None;
+        let plan = pairing_connect_plan(&model, &model.address);
+        assert_eq!(
+            plan.intent,
+            limina_ipc::PairingTarget::JoinActiveNetwork {
+                network_id: "net-home".to_owned()
+            }
+        );
+
+        let manual = pairing_connect_plan(&model, "192.0.2.30");
+        assert_eq!(manual.expected_peer_id, None);
+        assert_eq!(manual.expected_session_id, None);
+        assert_eq!(manual.intent, limina_ipc::PairingTarget::Auto);
     }
 
     #[test]

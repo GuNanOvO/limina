@@ -21,10 +21,6 @@ fn network_display_name(model: &Model, id: &str) -> String {
         })
 }
 
-fn pairing_is_active(model: &Model) -> bool {
-    model.busy || model.pairing.is_some() || model.pairing_expired || model.pairing_start_pending
-}
-
 fn pairing_exit_needed(model: &Model) -> bool {
     model.pairing.is_some()
         || model.pairing_start_pending
@@ -59,6 +55,42 @@ async fn leave_pairing_if_active(
         cancel(socket, model).await;
     }
     canceled_start
+}
+
+const DISCOVERY_ROUND_DELAY: Duration = Duration::from_millis(300);
+const DISCOVERY_ERROR_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+async fn cancel_pair_quiet(socket: &Path, model: &Arc<Mutex<Model>>) {
+    let active = model
+        .lock()
+        .map(|model| pairing_exit_needed(&model))
+        .unwrap_or(false);
+    if active {
+        let _ = control(socket, &Command::PairCancel).await;
+        if let Ok(mut model) = model.lock() {
+            model.busy = false;
+            model.pairing_start_pending = false;
+            model.pairing = None;
+            model.pairing_expired = false;
+        }
+    }
+}
+
+fn spawn_discovery_round(
+    actions_tx: &tokio::sync::mpsc::UnboundedSender<Action>,
+    token: u64,
+    delay: Duration,
+) {
+    let actions_tx = actions_tx.clone();
+    tokio::spawn(async move {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let result = limina_discovery::discover(Duration::from_secs(2), None)
+            .await
+            .map_err(|err| i18n::format(Key::ErrorDiscoveryFailed, &[("error", &err.to_string())]));
+        let _ = actions_tx.send(Action::Discovered { token, result });
+    });
 }
 
 async fn run_pending_control(
@@ -455,13 +487,35 @@ pub async fn worker(
                 let canceled_start =
                     cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
                 discovery_token = discovery_token.wrapping_add(1);
+                let had_pairing = model
+                    .lock()
+                    .map(|model| model.pairing.is_some())
+                    .unwrap_or(false);
+                if !had_pairing {
+                    let active = model
+                        .lock()
+                        .map(|model| pairing_exit_needed(&model))
+                        .unwrap_or(false);
+                    if active {
+                        pairing_token = pairing_token.wrapping_add(1);
+                        cancel_pair_quiet(&socket, &model).await;
+                    }
+                }
                 if canceled_start {
                     if let Ok(mut model) = model.lock() {
                         model.busy = false;
                         model.pairing_start_pending = false;
                     }
                 }
-                show_pair(&model);
+                let mode = if had_pairing {
+                    PairingMode::ShowCode
+                } else {
+                    PairingMode::Choose
+                };
+                show_pair(&model, mode);
+                if let Ok(mut model) = model.lock() {
+                    model.pairing_auto_address = None;
+                }
                 wake(&repaint, true);
                 refresh(&socket, &model).await;
             }
@@ -484,6 +538,8 @@ pub async fn worker(
                     model.error = None;
                     model.pairing_expired = false;
                     model.pairing_start_pending = false;
+                    model.pairing_auto_address = None;
+                    model.pairing_mode = PairingMode::Choose;
                     reset_discovery(&mut model);
                 }
                 wake(&repaint, true);
@@ -499,7 +555,12 @@ pub async fn worker(
                 discovery_token = discovery_token.wrapping_add(1);
                 pairing_token = pairing_token.wrapping_add(1);
                 let token = pairing_token;
+                show_pair(&model, PairingMode::ShowCode);
+                if let Ok(mut model) = model.lock() {
+                    model.pairing_auto_address = None;
+                }
                 begin_pairing_start(&model);
+                wake(&repaint, true);
                 let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
                 pairing_start_cancel = Some(cancel_tx);
                 let socket = socket.clone();
@@ -787,76 +848,65 @@ pub async fn worker(
                 }
             }
             Action::Discover => {
+                cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
+                pairing_token = pairing_token.wrapping_add(1);
                 discovery_token = discovery_token.wrapping_add(1);
                 let token = discovery_token;
-                show_pair(&model);
-                wake(&repaint, true);
-                if let Ok(mut model) = model.lock() {
-                    reset_discovery(&mut model);
-                    model.discovery_busy = true;
-                    model.error = None;
+                let active = model
+                    .lock()
+                    .map(|model| pairing_exit_needed(&model))
+                    .unwrap_or(false);
+                if active {
+                    cancel_pair_quiet(&socket, &model).await;
                 }
-                let actions_tx = actions_tx.clone();
-                tokio::spawn(async move {
-                    let result = limina_discovery::discover(Duration::from_secs(2), None)
-                        .await
-                        .map_err(|err| {
-                            i18n::format(Key::ErrorDiscoveryFailed, &[("error", &err.to_string())])
-                        });
-                    let _ = actions_tx.send(Action::Discovered { token, result });
-                });
+                show_pair(&model, PairingMode::JoinDevice);
+                if let Ok(mut model) = model.lock() {
+                    model.address.clear();
+                    model.pairing_auto_address = None;
+                    model.discovery_busy = true;
+                    model.discovery_completed = false;
+                }
+                wake(&repaint, true);
+                spawn_discovery_round(&actions_tx, token, Duration::ZERO);
             }
             Action::Discovered { token, result } => {
+                let mut reschedule = None;
                 if token == discovery_token
                     && let Ok(mut model) = model.lock()
                     && model.view == View::Pairing
+                    && model.pairing_mode == PairingMode::JoinDevice
                 {
-                    model.discovery_busy = false;
                     match result {
                         Ok(peers) => {
-                            let local = model.server.status.local_peer_id.clone();
-                            model.discovered = peers
-                                .into_iter()
-                                .filter(|peer| {
-                                    local.is_empty() || hex(&peer.announcement.peer_id.0) != local
-                                })
-                                .collect();
-                            model.discovery_completed = true;
+                            update_pairing_discovered(&mut model, peers);
+                            model.error = None;
+                            reschedule = Some(DISCOVERY_ROUND_DELAY);
                         }
                         Err(err) => {
+                            model.discovery_busy = true;
                             model.discovery_completed = false;
                             model.error = Some(err);
+                            reschedule = Some(DISCOVERY_ERROR_RETRY_DELAY);
                         }
                     }
                 }
-            }
-            Action::Cancel => {
-                let canceled_start =
-                    cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
-                discovery_token = discovery_token.wrapping_add(1);
-                if model
-                    .lock()
-                    .map(|model| pairing_is_active(&model))
-                    .unwrap_or(false)
-                {
-                    pairing_token = pairing_token.wrapping_add(1);
-                    cancel(&socket, &model).await;
-                } else if let Ok(mut model) = model.lock() {
-                    if canceled_start {
-                        model.busy = false;
-                        model.pairing_start_pending = false;
-                    }
-                    reset_discovery(&mut model);
+                if let Some(delay) = reschedule {
+                    spawn_discovery_round(&actions_tx, token, delay);
                 }
             }
             Action::Submit { address, code } => {
                 cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
                 discovery_token = discovery_token.wrapping_add(1);
+                let address = normalize_pairing_address(&address);
+                let plan = model
+                    .lock()
+                    .map(|model| pairing_connect_plan(&model, &address))
+                    .unwrap_or_default();
                 if let Ok(mut model) = model.lock() {
+                    model.address = address.clone();
                     model.busy = true;
                     model.pairing_start_pending = false;
                     model.error = None;
-                    reset_discovery(&mut model);
                 }
                 pairing_token = pairing_token.wrapping_add(1);
                 let token = pairing_token;
@@ -869,9 +919,9 @@ pub async fn worker(
                             connect: address,
                             code,
                             name: None,
-                            expected_peer_id: None,
-                            expected_session_id: None,
-                            intent: limina_ipc::PairingTarget::Auto,
+                            expected_peer_id: plan.expected_peer_id,
+                            expected_session_id: plan.expected_session_id,
+                            intent: plan.intent,
                         },
                     )
                     .await;
@@ -882,6 +932,7 @@ pub async fn worker(
                 });
             }
             Action::PairConnectResult { token, result } => {
+                let mut resume_scan = false;
                 if token == pairing_token {
                     match *result {
                         Ok(reply) => {
@@ -898,6 +949,8 @@ pub async fn worker(
                                         let return_view = model.pairing_return;
                                         set_view(&mut model, return_view);
                                         model.code.clear();
+                                        model.address.clear();
+                                        model.pairing_auto_address = None;
                                         model.pairing_expired = false;
                                         model.notice = Some(t(Key::NoticePairingJoined).to_owned());
                                         reset_discovery(&mut model);
@@ -912,6 +965,19 @@ pub async fn worker(
                             }
                         }
                     }
+                    if let Ok(mut model) = model.lock()
+                        && !model.busy
+                        && model.view == View::Pairing
+                        && model.pairing_mode == PairingMode::JoinDevice
+                    {
+                        reset_discovery(&mut model);
+                        model.discovery_busy = true;
+                        resume_scan = true;
+                    }
+                }
+                if resume_scan {
+                    discovery_token = discovery_token.wrapping_add(1);
+                    spawn_discovery_round(&actions_tx, discovery_token, Duration::ZERO);
                 }
             }
             Action::StatusUpdate { status, backend } => {
@@ -1025,25 +1091,6 @@ mod tests {
         assert!(model.discovery_busy);
         assert!(!model.discovery_completed);
         assert!(model.discovered.is_empty());
-    }
-
-    #[test]
-    fn pairing_is_active_covers_displayed_pairing_after_start_reply() {
-        let mut model = Model::default();
-        assert!(!pairing_is_active(&model));
-        model.pairing = Some(PairingInfo {
-            code: "12345678".to_owned(),
-            address: "127.0.0.1:7382".to_owned(),
-            network_id: None,
-            network_name: None,
-            expires_at_unix_ms: None,
-            source: None,
-            single_use: true,
-        });
-        assert!(pairing_is_active(&model));
-        model.pairing = None;
-        model.busy = true;
-        assert!(pairing_is_active(&model));
     }
 
     #[cfg(unix)]

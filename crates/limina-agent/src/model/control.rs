@@ -505,13 +505,14 @@ pub(super) async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
 
 /// Reveal the pairing window without waiting for a status round-trip; the
 /// caller refreshes afterwards.
-pub(super) fn show_pair(model: &Arc<Mutex<Model>>) {
+pub(super) fn show_pair(model: &Arc<Mutex<Model>>, mode: PairingMode) {
     if let Ok(mut model) = model.lock() {
         model.visible = true;
         if model.view != View::Pairing {
             model.pairing_return = model.view;
         }
         set_view(&mut model, View::Pairing);
+        model.pairing_mode = mode;
         model.error = None;
         reset_discovery(&mut model);
     }

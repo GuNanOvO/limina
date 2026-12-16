@@ -1,7 +1,12 @@
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{self, Key, t};
-use crate::model::{Action, DeviceDirectory, Model, bind_address, grouped_code, peer_hex};
+use crate::model::{
+    Action, DeviceDirectory, Model, PAIRING_CODE_TTL_MS, PairingMode, grouped_code,
+    normalize_pairing_address, pairing_peer_address, peer_hex,
+};
 
 use super::super::AgentApp;
 use super::super::theme::*;
@@ -48,101 +53,166 @@ pub(crate) fn pairing_code_remaining_seconds(
     expires_at_unix_ms: Option<u64>,
     now_ms: u64,
 ) -> Option<u64> {
-    expires_at_unix_ms.map(|expires| expires.saturating_sub(now_ms) / 1000)
+    expires_at_unix_ms.map(|expires| expires.saturating_sub(now_ms).div_ceil(1000))
 }
 
-pub(crate) fn pairing_discovery_empty(
-    discovery_busy: bool,
-    discovery_completed: bool,
-    discovered_count: usize,
-) -> bool {
-    !discovery_busy && discovery_completed && discovered_count == 0
+pub(crate) fn pairing_code_progress(expires_at_unix_ms: Option<u64>, now_ms: u64) -> Option<f32> {
+    let expires = expires_at_unix_ms?;
+    let remaining =
+        expires.saturating_sub(now_ms).min(PAIRING_CODE_TTL_MS) as f32 / PAIRING_CODE_TTL_MS as f32;
+    Some(remaining.clamp(0.0, 1.0))
 }
 
 fn now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
 }
 
-impl AgentApp {
-    pub(crate) fn pair_map(ui: &mut egui::Ui) {
-        let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 86.0), egui::Sense::hover());
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, CANVAS);
-        painter.rect_stroke(
-            rect,
-            0.0,
-            egui::Stroke::new(1.5_f32, INK),
-            egui::StrokeKind::Inside,
-        );
-        let node_w = ((width - 92.0) / 2.0).clamp(112.0, 160.0);
-        let node_h = 42.0;
-        let left = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + 20.0, rect.center().y - node_h / 2.0),
-            egui::vec2(node_w, node_h),
-        );
-        let right = egui::Rect::from_min_size(
-            egui::pos2(rect.right() - 20.0 - node_w, rect.center().y - node_h / 2.0),
-            egui::vec2(node_w, node_h),
-        );
-        for (node, title) in [(left, Key::PairingThisNode), (right, Key::PairingOtherNode)] {
-            painter.rect_stroke(
-                node,
-                0.0,
-                egui::Stroke::new(1.5_f32, INK),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                node.center(),
-                egui::Align2::CENTER_CENTER,
-                t(title),
-                egui::FontId::new(LABEL_SIZE, semibold_family()),
-                INK,
+fn local_active_network(model: &Model) -> Option<(String, String)> {
+    let status = &model.server.status;
+    let id = status
+        .active_network
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| {
+            status
+                .networks
+                .iter()
+                .find(|network| network.active && !network.closed)
+                .map(|network| network.id.as_str())
+        })?;
+    let network = status
+        .networks
+        .iter()
+        .find(|network| network.id.eq_ignore_ascii_case(id) && !network.closed)?;
+    Some((
+        id.to_owned(),
+        i18n::display_network_name(&network.name).to_owned(),
+    ))
+}
+
+fn network_name_for_id(model: &Model, id: &str, announced: Option<&str>) -> String {
+    if let Some(name) = announced.filter(|name| !name.trim().is_empty()) {
+        return i18n::display_network_name(name).to_owned();
+    }
+    model
+        .server
+        .status
+        .networks
+        .iter()
+        .find(|network| network.id.eq_ignore_ascii_case(id))
+        .map(|network| i18n::display_network_name(&network.name).to_owned())
+        .unwrap_or_else(|| t(Key::PairingExistingNetwork).to_owned())
+}
+
+fn selected_discovered(model: &Model) -> Option<&limina_discovery::Discovered> {
+    let address = normalize_pairing_address(&model.address);
+    if address.is_empty() {
+        return None;
+    }
+    model
+        .discovered
+        .iter()
+        .find(|peer| pairing_peer_address(peer) == address)
+}
+
+fn remote_network_name(model: &Model, peer: &limina_discovery::Discovered) -> Option<String> {
+    let id = peer
+        .announcement
+        .network_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())?;
+    Some(network_name_for_id(
+        model,
+        id,
+        peer.announcement.network_name.as_deref(),
+    ))
+}
+
+fn device_network_label(model: &Model, peer: &limina_discovery::Discovered) -> String {
+    remote_network_name(model, peer).unwrap_or_else(|| t(Key::PairingNewNetwork).to_owned())
+}
+
+enum TargetDisplay {
+    Existing {
+        name: String,
+        current: Option<String>,
+    },
+    New,
+}
+
+fn selected_target_display(model: &Model) -> Option<TargetDisplay> {
+    let selected = selected_discovered(model)?;
+    if let Some(id) = selected
+        .announcement
+        .network_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+    {
+        let name = network_name_for_id(model, id, selected.announcement.network_name.as_deref());
+        let current = local_active_network(model)
+            .filter(|(local_id, _)| !local_id.eq_ignore_ascii_case(id))
+            .map(|(_, name)| name);
+        return Some(TargetDisplay::Existing { name, current });
+    }
+    if let Some((_, name)) = local_active_network(model) {
+        return Some(TargetDisplay::Existing {
+            name,
+            current: None,
+        });
+    }
+    Some(TargetDisplay::New)
+}
+
+fn invite_context(model: &Model) -> (String, bool) {
+    if let Some(pairing) = &model.pairing {
+        if let Some(id) = pairing
+            .network_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        {
+            let name = network_name_for_id(model, id, pairing.network_name.as_deref());
+            return (
+                i18n::format(Key::PairingInviteTitle, &[("network", &name)]),
+                false,
             );
         }
-        let start = left.right_center();
-        let end = right.left_center();
-        painter.add(egui::Shape::dashed_line(
-            &[start, end],
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(190, 182, 182)),
-            5.0,
-            5.0,
-        ));
-        let time = ui.ctx().input(|i| i.time) as f32;
-        let t = (time * 0.7).fract();
-        let dot = start + (end - start) * t;
-        painter.circle_filled(dot, 3.5, ACCENT);
-        painter.circle_stroke(
-            dot,
-            7.0,
-            egui::Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.5)),
+        return (t(Key::PairingWaitTitle).to_owned(), true);
+    }
+    if let Some((_, name)) = local_active_network(model) {
+        return (
+            i18n::format(Key::PairingInviteTitle, &[("network", &name)]),
+            false,
         );
     }
-    fn pairing_expired_controls(
-        ui: &mut egui::Ui,
-        model: &Model,
-        actions: &UnboundedSender<Action>,
-    ) {
-        ui.label(
-            egui::RichText::new(t(Key::PairingCodeExpired))
-                .size(BODY_SIZE)
-                .color(ERROR),
-        );
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            if Self::primary_button_enabled(ui, t(Key::PairingRegenerate), 180.0, !model.busy)
-                .clicked()
-            {
-                let _ = actions.send(Action::StartPairing);
-            }
-            if Self::secondary_button(ui, t(Key::CommonCancel), 100.0).clicked() {
-                let _ = actions.send(Action::Cancel);
-            }
-            if model.busy {
-                ui.spinner();
+    (t(Key::PairingWaitTitle).to_owned(), true)
+}
+
+fn draw_progress_bar(ui: &mut egui::Ui, progress: f32) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 8.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, CANVAS);
+    let filled = egui::Rect::from_min_size(
+        rect.min,
+        egui::vec2(rect.width() * progress.clamp(0.0, 1.0), rect.height()),
+    );
+    painter.rect_filled(filled, 0.0, INK);
+    painter.rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(1.0_f32, INK),
+        egui::StrokeKind::Inside,
+    );
+}
+
+impl AgentApp {
+    fn pairing_back(ui: &mut egui::Ui, actions: &UnboundedSender<Action>) {
+        ui.horizontal(|ui| {
+            if Self::ghost_button(ui, t(Key::CommonBack)).clicked() {
+                let _ = actions.send(Action::PairingBack);
             }
         });
     }
@@ -152,11 +222,24 @@ impl AgentApp {
         model: &mut Model,
         actions: &UnboundedSender<Action>,
     ) {
-        ui.horizontal(|ui| {
-            if Self::ghost_button(ui, t(Key::CommonBack)).clicked() {
-                let _ = actions.send(Action::PairingBack);
-            }
-        });
+        let mode = if model.pairing.is_some() && model.pairing_mode == PairingMode::Choose {
+            PairingMode::ShowCode
+        } else {
+            model.pairing_mode
+        };
+        match mode {
+            PairingMode::Choose => Self::pairing_choose_view(ui, model, actions),
+            PairingMode::ShowCode => Self::pairing_show_code_view(ui, model, actions),
+            PairingMode::JoinDevice => Self::pairing_join_view(ui, model, actions),
+        }
+    }
+
+    fn pairing_choose_view(
+        ui: &mut egui::Ui,
+        model: &mut Model,
+        actions: &UnboundedSender<Action>,
+    ) {
+        Self::pairing_back(ui, actions);
         ui.add_space(18.0);
         ui.label(display(t(Key::PairingTitle), 32.0));
         ui.add_space(6.0);
@@ -165,72 +248,86 @@ impl AgentApp {
             ui.add_space(12.0);
             AgentApp::public_network_warning(ui, model, actions);
         }
-        if model.pairing.is_none() {
-            ui.add_space(14.0);
-            Self::pair_map(ui);
-            ui.add_space(16.0);
-        } else {
-            ui.add_space(14.0);
+        ui.add_space(18.0);
+        let width = ui.available_width();
+        if Self::primary_button(ui, t(Key::PairingShowCodeHere), width).clicked() {
+            let _ = actions.send(Action::StartPairing);
         }
+        ui.add_space(10.0);
+        if Self::secondary_button(ui, t(Key::PairingPairDevice), width).clicked() {
+            let _ = actions.send(Action::Discover);
+        }
+    }
 
+    fn pairing_show_code_view(
+        ui: &mut egui::Ui,
+        model: &mut Model,
+        actions: &UnboundedSender<Action>,
+    ) {
+        Self::pairing_back(ui, actions);
+        ui.add_space(18.0);
+        let (title, new_network) = invite_context(model);
+        ui.label(display(&title, 32.0));
+        if new_network {
+            ui.add_space(6.0);
+            ui.label(body(t(Key::PairingNewNetworkHint)));
+        }
+        if model.public_network {
+            ui.add_space(12.0);
+            AgentApp::public_network_warning(ui, model, actions);
+        }
+        ui.add_space(14.0);
+
+        let mut expired_state = model.pairing_expired;
         if let Some(pairing) = model.pairing.clone() {
             let now_ms = now_unix_ms();
             let expired =
                 model.pairing_expired || pairing_code_expired(pairing.expires_at_unix_ms, now_ms);
-            egui::Frame::new()
-                .fill(ACCENT)
-                .corner_radius(0)
-                .inner_margin(egui::Margin::same(24))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    if let Some(network) = pairing.network_name.as_deref() {
+            expired_state = expired;
+            if expired {
+                egui::Frame::new()
+                    .fill(CANVAS)
+                    .stroke(egui::Stroke::new(1.5_f32, ERROR))
+                    .corner_radius(0)
+                    .inner_margin(egui::Margin::same(24))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.label(
-                            egui::RichText::new(i18n::format(
-                                Key::PairingNetworkName,
-                                &[("name", i18n::display_network_name(network))],
-                            ))
-                            .size(SECONDARY_SIZE)
-                            .color(INK),
+                            egui::RichText::new(t(Key::PairingCodeExpired))
+                                .size(BODY_SIZE)
+                                .color(ERROR),
                         );
-                        ui.add_space(6.0);
-                    }
-                    ui.label(
-                        egui::RichText::new(t(Key::PairingShowCode))
-                            .family(semibold_family())
-                            .size(BODY_SIZE)
-                            .color(INK),
-                    );
-                    ui.add_space(10.0);
-                    ui.label(
-                        egui::RichText::new(grouped_code(&pairing.code))
-                            .monospace()
-                            .size(40.0)
-                            .color(INK),
-                    );
-                    ui.add_space(6.0);
-                    let address = bind_address(&pairing.address);
-                    ui.label(
-                        egui::RichText::new(i18n::format(
-                            Key::PairingListeningOn,
-                            &[("address", address.as_str())],
-                        ))
-                        .size(SECONDARY_SIZE)
-                        .color(INK),
-                    );
-                    if let Some(source) = pairing.source.as_deref() {
+                    });
+            } else {
+                egui::Frame::new()
+                    .fill(ACCENT)
+                    .corner_radius(0)
+                    .inner_margin(egui::Margin::same(24))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.label(
-                            egui::RichText::new(i18n::format(
-                                Key::PairingSource,
-                                &[("source", source)],
-                            ))
-                            .size(SECONDARY_SIZE)
-                            .color(INK),
+                            egui::RichText::new(t(Key::PairingShowCode))
+                                .family(semibold_family())
+                                .size(BODY_SIZE)
+                                .color(INK),
                         );
-                    }
-                    if let Some(seconds) =
-                        pairing_code_remaining_seconds(pairing.expires_at_unix_ms, now_ms)
-                    {
-                        if !expired {
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(grouped_code(&pairing.code))
+                                .monospace()
+                                .size(40.0)
+                                .color(INK),
+                        );
+                        ui.add_space(10.0);
+                        if let Some(progress) =
+                            pairing_code_progress(pairing.expires_at_unix_ms, now_ms)
+                        {
+                            draw_progress_bar(ui, progress);
+                            ui.add_space(6.0);
+                        }
+                        if let Some(seconds) =
+                            pairing_code_remaining_seconds(pairing.expires_at_unix_ms, now_ms)
+                        {
                             ui.label(
                                 egui::RichText::new(i18n::format(
                                     Key::PairingCountdown,
@@ -240,152 +337,205 @@ impl AgentApp {
                                 .color(INK),
                             );
                         }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new(t(Key::PairingWaiting))
+                                    .size(BODY_SIZE)
+                                    .color(INK),
+                            );
+                        });
+                    });
+                if let Some(expires) = pairing.expires_at_unix_ms {
+                    let remaining = expires.saturating_sub(now_ms);
+                    let wait_ms = if remaining == 0 {
+                        0
+                    } else {
+                        let remainder = remaining % 1000;
+                        if remainder == 0 { 1000 } else { remainder }
+                    };
+                    if wait_ms > 0 {
+                        ui.ctx()
+                            .request_repaint_after(Duration::from_millis(wait_ms));
                     }
-                    if pairing.single_use {
-                        ui.label(
-                            egui::RichText::new(t(Key::PairingSingleUse))
-                                .size(SECONDARY_SIZE)
-                                .color(INK),
-                        );
-                    }
-                });
-            ui.add_space(14.0);
-            Self::pair_map(ui);
-            ui.add_space(14.0);
-            if expired {
-                Self::pairing_expired_controls(ui, model, actions);
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    if Self::secondary_button(ui, t(Key::CommonCancel), 100.0).clicked() {
-                        let _ = actions.send(Action::Cancel);
-                    }
-                    ui.spinner();
-                    ui.label(secondary(t(Key::PairingWaiting)));
-                });
+                }
             }
-        } else if model.pairing_expired {
-            ui.add_space(14.0);
-            Self::pair_map(ui);
-            ui.add_space(14.0);
-            Self::pairing_expired_controls(ui, model, actions);
+        } else if model.busy || model.pairing_start_pending {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(body(t(Key::PairingWaiting)));
+            });
         } else {
-            if Self::primary_button(ui, t(Key::PairingShowCodeHere), 205.0).clicked() {
+            expired_state = true;
+        }
+
+        ui.add_space(14.0);
+        ui.horizontal_wrapped(|ui| {
+            let width = if expired_state { 200.0 } else { 160.0 };
+            let clicked = if expired_state {
+                Self::primary_button_enabled(ui, t(Key::PairingRegenerate), width, !model.busy)
+                    .clicked()
+            } else {
+                Self::secondary_button_enabled(ui, t(Key::PairingRegenerate), width, !model.busy)
+                    .clicked()
+            };
+            if clicked {
                 let _ = actions.send(Action::StartPairing);
             }
             if model.busy {
                 ui.spinner();
             }
-            ui.add_space(18.0);
-            ui.label(semibold(t(Key::PairingConnectOther), 15.0));
-            ui.add_space(8.0);
-            let mut scan_requested = false;
-            if Self::secondary_button(ui, t(Key::PairingScanLan), 104.0).clicked() {
-                scan_requested = true;
+        });
+        if !model.busy {
+            ui.add_space(14.0);
+            if Self::ghost_button(ui, t(Key::PairingEnterCodeLink)).clicked() {
                 let _ = actions.send(Action::Discover);
             }
-            if model.discovery_busy {
-                ui.spinner();
-                ui.label(secondary(t(Key::PairingSearching)));
-            } else if !scan_requested
-                && pairing_discovery_empty(
-                    model.discovery_busy,
-                    model.discovery_completed,
-                    model.discovered.len(),
-                )
-            {
-                ui.label(secondary(t(Key::PairingDiscoveryEmpty)));
-                ui.add_space(6.0);
-                let address_focus_id = egui::Id::new("pairing-manual-address-focus");
-                if Self::secondary_button(ui, t(Key::PairingEnterManually), 180.0).clicked() {
-                    ui.memory_mut(|memory| {
-                        memory.data.insert_temp(address_focus_id, true);
-                    });
-                }
-                ui.add_space(8.0);
-            }
-            let discovered_names = DeviceDirectory::from_discovered(&model.discovered);
-            for peer in &model.discovered {
-                let address = format!("{}:{}", peer.address.ip(), peer.announcement.pair_port);
-                let selected = model.address == address;
-                let name = discovered_names.label(&peer_hex(peer.announcement.peer_id));
-                if AgentApp::list_button(
-                    ui,
-                    i18n::format(
-                        Key::PairingDiscovered,
-                        &[("name", name.as_str()), ("address", address.as_str())],
-                    ),
-                    selected,
-                )
-                .clicked()
-                {
-                    model.address = address.clone();
-                }
-            }
-            ui.add_space(18.0);
-            ui.label(label(t(Key::PairingAddress)));
-            ui.add_space(4.0);
-            egui::Frame::new()
-                .fill(CANVAS)
-                .stroke(egui::Stroke::new(1.5_f32, INK))
-                .corner_radius(0)
-                .inner_margin(egui::Margin::symmetric(10, 7))
-                .show(ui, |ui| {
-                    let response = ui.add(
-                        egui::TextEdit::singleline(&mut model.address)
-                            .id(egui::Id::new("pairing-manual-address"))
-                            .hint_text(egui::RichText::new("host:7382").color(MUTED))
-                            .frame(false)
-                            .desired_width(f32::INFINITY),
-                    );
-                    let focus_id = egui::Id::new("pairing-manual-address-focus");
-                    if ui.memory(|memory| memory.data.get_temp::<bool>(focus_id).unwrap_or(false)) {
-                        ui.memory_mut(|memory| {
-                            memory.data.remove::<bool>(focus_id);
-                        });
-                        response.request_focus();
-                        response.scroll_to_me(Some(egui::Align::Center));
-                    }
-                });
+        }
+    }
+
+    fn pairing_join_view(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
+        Self::pairing_back(ui, actions);
+        ui.add_space(18.0);
+        ui.label(display(t(Key::PairingPairDevice), 32.0));
+        ui.add_space(6.0);
+        ui.label(body(t(Key::PairingDeviceDescription)));
+        if model.public_network {
             ui.add_space(12.0);
-            ui.label(label(t(Key::PairingCode)));
-            ui.add_space(4.0);
-            egui::Frame::new()
-                .fill(CANVAS)
-                .stroke(egui::Stroke::new(1.5_f32, INK))
-                .corner_radius(0)
-                .inner_margin(egui::Margin::symmetric(10, 7))
-                .show(ui, |ui| {
-                    let response = ui.add(
-                        egui::TextEdit::singleline(&mut model.code)
-                            .hint_text(egui::RichText::new("1234 5678").color(MUTED))
-                            .char_limit(12)
-                            .font(egui::FontId::new(15.0, egui::FontFamily::Monospace))
-                            .frame(false)
-                            .desired_width(f32::INFINITY),
-                    );
-                    if response.changed() {
-                        model.code.retain(|ch| ch.is_ascii_digit());
-                        model.code.truncate(8);
+            AgentApp::public_network_warning(ui, model, actions);
+        }
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(secondary(t(Key::PairingSearching)));
+        });
+        ui.add_space(8.0);
+
+        if model.discovered.is_empty() {
+            if model.discovery_completed {
+                ui.label(secondary(t(Key::PairingNoDevices)));
+            }
+        } else {
+            let names = DeviceDirectory::from_discovered(&model.discovered);
+            let selected_address = normalize_pairing_address(&model.address);
+            let mut chosen = None;
+            for peer in &model.discovered {
+                let device = names.label(&peer_hex(peer.announcement.peer_id));
+                let network = device_network_label(model, peer);
+                let label = i18n::format(
+                    Key::PairingDeviceCard,
+                    &[("device", &device), ("network", &network)],
+                );
+                let address = pairing_peer_address(peer);
+                let selected = address == selected_address;
+                let clicked = Self::list_button(ui, label, selected).clicked();
+                if clicked && !model.busy {
+                    chosen = Some(address);
+                }
+            }
+            if let Some(address) = chosen {
+                model.address = address;
+                model.pairing_auto_address = None;
+                model.error = None;
+            }
+        }
+
+        if let Some(target) = selected_target_display(model) {
+            ui.add_space(10.0);
+            match target {
+                TargetDisplay::Existing { name, current } => {
+                    ui.label(semibold(
+                        i18n::format(Key::PairingTargetExisting, &[("network", &name)]),
+                        BODY_SIZE,
+                    ));
+                    if let Some(current) = current {
+                        ui.label(secondary(i18n::format(
+                            Key::PairingTargetSwitch,
+                            &[("network", &name), ("current", &current)],
+                        )));
                     }
-                });
-            ui.add_space(14.0);
-            ui.horizontal_wrapped(|ui| {
-                let requirement = pairing_requirement(&model.address, &model.code, model.busy);
-                let ready = requirement.is_none();
-                if AgentApp::primary_button_enabled(ui, t(Key::PairingPair), 92.0, ready).clicked()
-                {
-                    let _ = actions.send(Action::Submit {
-                        address: model.address.trim().to_owned(),
-                        code: model.code.clone(),
-                    });
                 }
-                if let Some(requirement) = requirement {
-                    ui.label(secondary(t(pairing_requirement_key(requirement))));
+                TargetDisplay::New => {
+                    ui.label(semibold(t(Key::PairingTargetNew), BODY_SIZE));
                 }
-                if model.busy {
-                    ui.spinner();
+            }
+        }
+
+        ui.add_space(14.0);
+        ui.label(label(t(Key::PairingCode)));
+        ui.add_space(4.0);
+        egui::Frame::new()
+            .fill(CANVAS)
+            .stroke(egui::Stroke::new(1.5_f32, INK))
+            .corner_radius(0)
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut model.code)
+                        .hint_text(egui::RichText::new("1234 5678").color(MUTED))
+                        .char_limit(12)
+                        .font(egui::FontId::new(15.0, egui::FontFamily::Monospace))
+                        .frame(false)
+                        .desired_width(f32::INFINITY),
+                );
+                if response.changed() {
+                    model.code.retain(|ch| ch.is_ascii_digit());
+                    model.code.truncate(8);
                 }
             });
+        ui.add_space(12.0);
+        let normalized_address = normalize_pairing_address(&model.address);
+        let requirement = pairing_requirement(&normalized_address, &model.code, model.busy);
+        let ready = requirement.is_none();
+        ui.horizontal_wrapped(|ui| {
+            if Self::primary_button_enabled(ui, t(Key::PairingConnect), 120.0, ready).clicked() {
+                model.address = normalized_address.clone();
+                model.pairing_auto_address = None;
+                let _ = actions.send(Action::Submit {
+                    address: normalized_address.clone(),
+                    code: model.code.clone(),
+                });
+            }
+            if model.busy {
+                ui.spinner();
+            }
+        });
+        if let Some(requirement) = requirement {
+            ui.add_space(4.0);
+            ui.label(secondary(t(pairing_requirement_key(requirement))));
+        }
+
+        ui.add_space(16.0);
+        egui::CollapsingHeader::new(semibold(t(Key::PairingManualConnect), BODY_SIZE))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(label(t(Key::PairingAddress)));
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(CANVAS)
+                    .stroke(egui::Stroke::new(1.5_f32, INK))
+                    .corner_radius(0)
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        let response = ui.add(
+                            egui::TextEdit::singleline(&mut model.address)
+                                .id(egui::Id::new("pairing-manual-address"))
+                                .hint_text(egui::RichText::new("host").color(MUTED))
+                                .frame(false)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if response.changed() {
+                            model.pairing_auto_address = None;
+                        }
+                    });
+                ui.label(secondary(t(Key::PairingManualAddressHint)));
+            });
+        if !model.busy {
+            ui.add_space(12.0);
+            if Self::ghost_button(ui, t(Key::PairingShowCodeHere)).clicked() {
+                let _ = actions.send(Action::StartPairing);
+            }
         }
     }
 }
@@ -393,6 +543,127 @@ impl AgentApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{ServerState, update_pairing_discovered};
+    use limina_discovery::{Announcement, Discovered};
+    use limina_ipc::{NetworkView, PairingInfo};
+    use limina_proto::PeerId;
+
+    fn collect_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_texts(shape, texts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn pairing_frame_to(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        model: &mut Model,
+        actions: &UnboundedSender<Action>,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        AgentApp::pairing_view(ui, model, actions);
+                    });
+                });
+            },
+        )
+    }
+
+    fn pairing_frame(
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        model: &mut Model,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let (actions, _rx) = tokio::sync::mpsc::unbounded_channel();
+        pairing_frame_to(ctx, screen, model, &actions, events)
+    }
+
+    fn collect_text_centers(shape: &egui::Shape, texts: &mut Vec<(String, egui::Pos2)>) {
+        match shape {
+            egui::Shape::Text(text) => texts.push((
+                text.galley.text().to_owned(),
+                text.pos + text.galley.size() / 2.0,
+            )),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text_centers(shape, texts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_pairing(model: &mut Model) -> Vec<String> {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let output = pairing_frame(&ctx, screen, model, Vec::new());
+            texts.clear();
+            for clipped in &output.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+        }
+        texts
+    }
+
+    fn pairing_peer(
+        byte: u8,
+        name: &str,
+        network: Option<(&str, &str)>,
+        pairing_active: bool,
+    ) -> Discovered {
+        let mut announcement = Announcement::node(PeerId([byte; 16]), name, 7381)
+            .with_pair_port(7382)
+            .with_network(
+                network.map(|(id, _)| id.to_owned()),
+                network.map(|(_, name)| name.to_owned()),
+            );
+        announcement.pairing_active = pairing_active;
+        announcement.pairing_session_id = pairing_active.then(|| format!("{:032x}", byte as u64));
+        announcement.pairing_expires_in_secs = Some(60);
+        Discovered {
+            announcement,
+            address: std::net::SocketAddr::from(([192, 0, 2, 10], 7381)),
+        }
+    }
+
+    fn office_model() -> Model {
+        Model {
+            server: ServerState {
+                status: limina_ipc::Status {
+                    active_network: Some("net-office".to_owned()),
+                    networks: vec![NetworkView {
+                        id: "net-office".to_owned(),
+                        name: "Office".to_owned(),
+                        active: true,
+                        closed: false,
+                        membership_epoch: 1,
+                        members: Vec::new(),
+                        topology: None,
+                    }],
+                    ..Default::default()
+                },
+            },
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn pairing_requirement_reports_the_missing_input() {
@@ -438,15 +709,289 @@ mod tests {
         assert!(pairing_code_expired(Some(1_000), 1_000));
         assert!(pairing_code_expired(Some(999), 1_000));
         assert_eq!(pairing_code_remaining_seconds(None, 1_000), None);
-        assert_eq!(pairing_code_remaining_seconds(Some(3_500), 1_000), Some(2));
+        assert_eq!(pairing_code_remaining_seconds(Some(3_500), 1_000), Some(3));
         assert_eq!(pairing_code_remaining_seconds(Some(500), 1_000), Some(0));
+        assert_eq!(pairing_code_progress(None, 1_000), None);
+        assert_eq!(
+            pairing_code_progress(Some(1_000 + PAIRING_CODE_TTL_MS), 1_000),
+            Some(1.0)
+        );
+        assert_eq!(
+            pairing_code_progress(Some(1_000 + PAIRING_CODE_TTL_MS / 2), 1_000),
+            Some(0.5)
+        );
+        assert_eq!(pairing_code_progress(Some(500), 1_000), Some(0.0));
     }
 
     #[test]
-    fn pairing_discovery_empty_only_after_finished_zero_result() {
-        assert!(!pairing_discovery_empty(false, false, 0));
-        assert!(!pairing_discovery_empty(true, true, 0));
-        assert!(!pairing_discovery_empty(false, true, 1));
-        assert!(pairing_discovery_empty(false, true, 0));
+    fn choose_page_offers_both_split_pairing_paths() {
+        let mut model = Model {
+            pairing_mode: PairingMode::Choose,
+            ..Default::default()
+        };
+        let texts = render_pairing(&mut model);
+        for key in [Key::PairingShowCodeHere, Key::PairingPairDevice] {
+            let choices = [
+                i18n::text(i18n::Lang::En, key),
+                i18n::text(i18n::Lang::Zh, key),
+            ];
+            assert!(
+                texts.iter().any(|text| choices.contains(&text.as_str())),
+                "missing chooser action for {key:?}: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn show_code_page_names_target_network_and_shows_countdown() {
+        let mut model = office_model();
+        model.pairing_mode = PairingMode::ShowCode;
+        model.pairing = Some(PairingInfo {
+            code: "12345678".to_owned(),
+            address: "0.0.0.0:7382".to_owned(),
+            network_id: Some("net-office".to_owned()),
+            network_name: Some("Office".to_owned()),
+            expires_at_unix_ms: Some(now_unix_ms() + 90_000),
+            source: None,
+            single_use: true,
+        });
+        let texts = render_pairing(&mut model);
+        assert!(texts.iter().any(|text| text.contains("Office")));
+        assert!(texts.iter().any(|text| text == "1234 5678"));
+        let regenerate = [
+            i18n::text(i18n::Lang::En, Key::PairingRegenerate),
+            i18n::text(i18n::Lang::Zh, Key::PairingRegenerate),
+        ];
+        assert!(texts.iter().any(|text| regenerate.contains(&text.as_str())));
+        assert!(
+            !texts.iter().any(|text| text.contains("0.0.0.0:7382")),
+            "show-code page should not expose the listening address: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn show_code_page_distinguishes_new_network_context() {
+        let mut model = Model {
+            pairing_mode: PairingMode::ShowCode,
+            busy: true,
+            pairing_start_pending: true,
+            ..Default::default()
+        };
+        let texts = render_pairing(&mut model);
+        let wait = [
+            i18n::text(i18n::Lang::En, Key::PairingWaitTitle),
+            i18n::text(i18n::Lang::Zh, Key::PairingWaitTitle),
+        ];
+        let hint = [
+            i18n::text(i18n::Lang::En, Key::PairingNewNetworkHint),
+            i18n::text(i18n::Lang::Zh, Key::PairingNewNetworkHint),
+        ];
+        assert!(texts.iter().any(|text| wait.contains(&text.as_str())));
+        assert!(texts.iter().any(|text| hint.contains(&text.as_str())));
+    }
+
+    #[test]
+    fn join_page_lists_device_and_network_without_address_and_warns_on_switch() {
+        let mut model = office_model();
+        model.server.status.active_network = Some("net-home".to_owned());
+        model.server.status.networks.push(NetworkView {
+            id: "net-home".to_owned(),
+            name: "Home".to_owned(),
+            active: false,
+            closed: false,
+            membership_epoch: 1,
+            members: Vec::new(),
+            topology: None,
+        });
+        model.server.status.networks.iter_mut().for_each(|network| {
+            network.active = network.id == "net-home";
+        });
+        model.server.status.active_network = Some("net-home".to_owned());
+        model.pairing_mode = PairingMode::JoinDevice;
+        model.discovered = vec![
+            pairing_peer(3, "ThinkPad", Some(("net-office", "Office")), true),
+            pairing_peer(4, "Hidden", Some(("net-office", "Office")), false),
+        ];
+        let discovered = model.discovered.clone();
+        update_pairing_discovered(&mut model, discovered);
+        let texts = render_pairing(&mut model);
+        assert!(texts.iter().any(|text| text == "ThinkPad · Office"));
+        assert!(
+            !texts.iter().any(|text| text.contains("192.0.2.10")),
+            "device cards should hide IP addresses by default: {texts:?}"
+        );
+        let target = [
+            i18n::text(i18n::Lang::En, Key::PairingManualConnect),
+            i18n::text(i18n::Lang::Zh, Key::PairingManualConnect),
+        ];
+        assert!(texts.iter().any(|text| target.contains(&text.as_str())));
+        assert!(
+            texts.iter().any(|text| text.contains("Office")),
+            "target network should be visible for the selected device: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text.contains("Home")));
+    }
+
+    #[test]
+    fn join_page_distinguishes_new_network_target() {
+        let mut model = Model {
+            pairing_mode: PairingMode::JoinDevice,
+            ..Default::default()
+        };
+        let discovered = vec![pairing_peer(3, "FreshB", None, true)];
+        update_pairing_discovered(&mut model, discovered);
+        let texts = render_pairing(&mut model);
+        let new_network = [
+            i18n::text(i18n::Lang::En, Key::PairingNewNetwork),
+            i18n::text(i18n::Lang::Zh, Key::PairingNewNetwork),
+        ];
+        let target_new = [
+            i18n::text(i18n::Lang::En, Key::PairingTargetNew),
+            i18n::text(i18n::Lang::Zh, Key::PairingTargetNew),
+        ];
+        assert!(
+            texts.iter().any(|text| text.starts_with("FreshB · ")
+                && new_network.iter().any(|net| text.contains(net))),
+            "device card should name the new network: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| target_new.contains(&text.as_str())),
+            "join page should announce new network creation: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn join_page_auto_selects_unique_device_and_submits_without_address() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1100.0));
+        let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut model = Model {
+            pairing_mode: PairingMode::JoinDevice,
+            ..Default::default()
+        };
+        let discovered = vec![pairing_peer(
+            3,
+            "ThinkPad",
+            Some(("net-office", "Office")),
+            true,
+        )];
+        update_pairing_discovered(&mut model, discovered);
+        assert_eq!(model.address, "192.0.2.10:7382");
+
+        let _ = pairing_frame_to(&ctx, screen, &mut model, &actions, Vec::new());
+        let output = pairing_frame_to(&ctx, screen, &mut model, &actions, Vec::new());
+        let mut centers = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_centers(&clipped.shape, &mut centers);
+        }
+        let hint_pos = centers
+            .iter()
+            .filter(|(text, _)| text == "1234 5678")
+            .map(|(_, pos)| *pos)
+            .next()
+            .expect("code input hint missing");
+        let modifiers = egui::Modifiers::default();
+        let _ = pairing_frame_to(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::PointerMoved(hint_pos)],
+        );
+        let _ = pairing_frame_to(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::PointerButton {
+                pos: hint_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+        );
+        let _ = pairing_frame_to(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::PointerButton {
+                pos: hint_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+        );
+        let _ = pairing_frame_to(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::Text("02218588".to_owned())],
+        );
+        let output = pairing_frame_to(&ctx, screen, &mut model, &actions, Vec::new());
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|text| text == "02218588"),
+            "code input did not receive text: {texts:?}"
+        );
+
+        let mut centers = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_centers(&clipped.shape, &mut centers);
+        }
+        let connect = [
+            i18n::text(i18n::Lang::En, Key::PairingConnect),
+            i18n::text(i18n::Lang::Zh, Key::PairingConnect),
+        ];
+        let connect_pos = centers
+            .iter()
+            .filter(|(text, _)| connect.contains(&text.as_str()))
+            .map(|(_, pos)| *pos)
+            .next()
+            .expect("Connect button missing");
+        let _ = pairing_frame_to(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::PointerMoved(connect_pos)],
+        );
+        let _ = pairing_frame_to(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::PointerButton {
+                pos: connect_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+        );
+        let _ = pairing_frame_to(
+            &ctx,
+            screen,
+            &mut model,
+            &actions,
+            vec![egui::Event::PointerButton {
+                pos: connect_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+        );
+        let action = received
+            .try_recv()
+            .expect("Connect button should dispatch an action");
+        assert!(matches!(
+            action,
+            Action::Submit { ref address, ref code }
+                if address == "192.0.2.10:7382" && code == "02218588"
+        ));
     }
 }

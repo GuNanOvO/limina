@@ -511,12 +511,10 @@ fn welcome_status_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unbounded
         ui.add_space(12.0);
         let width = ui.available_width();
         if AgentApp::primary_button(ui, t(Key::StatusShowCode), width).clicked() {
-            let _ = actions.send(Action::Pair);
             let _ = actions.send(Action::StartPairing);
         }
         ui.add_space(6.0);
         if AgentApp::secondary_button(ui, t(Key::StatusConnectOther), width).clicked() {
-            let _ = actions.send(Action::Pair);
             let _ = actions.send(Action::Discover);
         }
     });
