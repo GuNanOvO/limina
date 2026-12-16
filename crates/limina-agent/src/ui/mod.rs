@@ -246,6 +246,301 @@ impl AgentApp {
     }
 }
 
+fn merge_changed<T: PartialEq + Clone>(target: &mut T, before: &T, after: &T) {
+    if after != before {
+        *target = after.clone();
+    }
+}
+
+fn merge_receiver_changes(
+    real: &mut ReceiverSettings,
+    before: &ReceiverSettings,
+    after: &ReceiverSettings,
+) {
+    merge_changed(
+        &mut real.blocked_shortcuts,
+        &before.blocked_shortcuts,
+        &after.blocked_shortcuts,
+    );
+    merge_changed(
+        &mut real.emergency_shortcut,
+        &before.emergency_shortcut,
+        &after.emergency_shortcut,
+    );
+    merge_changed(
+        &mut real.emergency_single_key,
+        &before.emergency_single_key,
+        &after.emergency_single_key,
+    );
+    merge_changed(
+        &mut real.emergency_trigger_mode,
+        &before.emergency_trigger_mode,
+        &after.emergency_trigger_mode,
+    );
+    merge_changed(
+        &mut real.emergency_tap_count,
+        &before.emergency_tap_count,
+        &after.emergency_tap_count,
+    );
+    merge_changed(
+        &mut real.emergency_hold_ms,
+        &before.emergency_hold_ms,
+        &after.emergency_hold_ms,
+    );
+    merge_changed(
+        &mut real.emergency_double_tap_ms,
+        &before.emergency_double_tap_ms,
+        &after.emergency_double_tap_ms,
+    );
+    merge_changed(
+        &mut real.emergency_allow_inactive,
+        &before.emergency_allow_inactive,
+        &after.emergency_allow_inactive,
+    );
+    merge_changed(
+        &mut real.corner_deadzone_px,
+        &before.corner_deadzone_px,
+        &after.corner_deadzone_px,
+    );
+    merge_changed(
+        &mut real.edge_dwell_ms,
+        &before.edge_dwell_ms,
+        &after.edge_dwell_ms,
+    );
+    merge_changed(
+        &mut real.pointer_scale_milli,
+        &before.pointer_scale_milli,
+        &after.pointer_scale_milli,
+    );
+    merge_changed(&mut real.focus_lock, &before.focus_lock, &after.focus_lock);
+    merge_changed(
+        &mut real.allow_admin_windows,
+        &before.allow_admin_windows,
+        &after.allow_admin_windows,
+    );
+    merge_changed(
+        &mut real.remote_unlock,
+        &before.remote_unlock,
+        &after.remote_unlock,
+    );
+    merge_changed(
+        &mut real.remote_unlock_keep_after_unlock,
+        &before.remote_unlock_keep_after_unlock,
+        &after.remote_unlock_keep_after_unlock,
+    );
+    merge_changed(
+        &mut real.remote_unlock_grace_ms,
+        &before.remote_unlock_grace_ms,
+        &after.remote_unlock_grace_ms,
+    );
+    merge_changed(
+        &mut real.conflict_mode,
+        &before.conflict_mode,
+        &after.conflict_mode,
+    );
+    merge_changed(
+        &mut real.conflict_cooldown_ms,
+        &before.conflict_cooldown_ms,
+        &after.conflict_cooldown_ms,
+    );
+    merge_changed(
+        &mut real.conflict_pointer_preempts,
+        &before.conflict_pointer_preempts,
+        &after.conflict_pointer_preempts,
+    );
+    merge_changed(
+        &mut real.watchdog_enabled,
+        &before.watchdog_enabled,
+        &after.watchdog_enabled,
+    );
+    merge_changed(
+        &mut real.watchdog_timeout_ms,
+        &before.watchdog_timeout_ms,
+        &after.watchdog_timeout_ms,
+    );
+    merge_changed(
+        &mut real.watchdog_threshold,
+        &before.watchdog_threshold,
+        &after.watchdog_threshold,
+    );
+}
+
+fn merge_ui_changes(real: &mut Model, before: &Model, after: &Model) {
+    merge_receiver_changes(
+        &mut real.draft.receiver,
+        &before.draft.receiver,
+        &after.draft.receiver,
+    );
+    merge_changed(
+        &mut real.draft.device_name_draft,
+        &before.draft.device_name_draft,
+        &after.draft.device_name_draft,
+    );
+    merge_changed(
+        &mut real.draft.network_name_draft,
+        &before.draft.network_name_draft,
+        &after.draft.network_name_draft,
+    );
+    merge_changed(
+        &mut real.draft.network_name_target,
+        &before.draft.network_name_target,
+        &after.draft.network_name_target,
+    );
+    merge_changed(&mut real.visible, &before.visible, &after.visible);
+    merge_changed(&mut real.view, &before.view, &after.view);
+    merge_changed(&mut real.pairing, &before.pairing, &after.pairing);
+    merge_changed(
+        &mut real.pairing_expired,
+        &before.pairing_expired,
+        &after.pairing_expired,
+    );
+    merge_changed(
+        &mut real.pairing_start_pending,
+        &before.pairing_start_pending,
+        &after.pairing_start_pending,
+    );
+    merge_changed(
+        &mut real.pairing_mode,
+        &before.pairing_mode,
+        &after.pairing_mode,
+    );
+    merge_changed(
+        &mut real.pairing_auto_address,
+        &before.pairing_auto_address,
+        &after.pairing_auto_address,
+    );
+    merge_changed(
+        &mut real.pending_action,
+        &before.pending_action,
+        &after.pending_action,
+    );
+    merge_changed(&mut real.busy, &before.busy, &after.busy);
+    merge_changed(&mut real.error, &before.error, &after.error);
+    if after.notice != before.notice {
+        match (&before.notice, &after.notice) {
+            (Some(old), None) if real.notice.as_ref() == Some(old) => real.notice = None,
+            (_, Some(_)) => real.notice = after.notice.clone(),
+            _ => {}
+        }
+    }
+    merge_changed(&mut real.address, &before.address, &after.address);
+    merge_changed(&mut real.code, &before.code, &after.code);
+    merge_changed(
+        &mut real.tray_available,
+        &before.tray_available,
+        &after.tray_available,
+    );
+    merge_changed(
+        &mut real.last_pairing_result,
+        &before.last_pairing_result,
+        &after.last_pairing_result,
+    );
+    merge_changed(&mut real.discovered, &before.discovered, &after.discovered);
+    merge_changed(
+        &mut real.discovery_busy,
+        &before.discovery_busy,
+        &after.discovery_busy,
+    );
+    merge_changed(
+        &mut real.discovery_completed,
+        &before.discovery_completed,
+        &after.discovery_completed,
+    );
+    merge_changed(&mut real.link_error, &before.link_error, &after.link_error);
+    merge_changed(
+        &mut real.control_backend,
+        &before.control_backend,
+        &after.control_backend,
+    );
+    merge_changed(
+        &mut real.windows_service_installed,
+        &before.windows_service_installed,
+        &after.windows_service_installed,
+    );
+    merge_changed(
+        &mut real.public_network,
+        &before.public_network,
+        &after.public_network,
+    );
+    merge_changed(&mut real.confirm, &before.confirm, &after.confirm);
+    merge_changed(
+        &mut real.network_switcher_open,
+        &before.network_switcher_open,
+        &after.network_switcher_open,
+    );
+    merge_changed(
+        &mut real.update_check,
+        &before.update_check,
+        &after.update_check,
+    );
+    merge_changed(
+        &mut real.auto_resume_pending,
+        &before.auto_resume_pending,
+        &after.auto_resume_pending,
+    );
+    merge_changed(
+        &mut real.pairing_return,
+        &before.pairing_return,
+        &after.pairing_return,
+    );
+    merge_changed(
+        &mut real.diagnostics_open,
+        &before.diagnostics_open,
+        &after.diagnostics_open,
+    );
+    merge_changed(
+        &mut real.node_log_tail,
+        &before.node_log_tail,
+        &after.node_log_tail,
+    );
+    merge_changed(
+        &mut real.node_log_loading,
+        &before.node_log_loading,
+        &after.node_log_loading,
+    );
+    let local_log_changed = after.local_log_tail != before.local_log_tail
+        || after.local_log_loading != before.local_log_loading
+        || after.local_log_loaded != before.local_log_loaded;
+    let real_log_unchanged = real.local_log_tail == before.local_log_tail
+        && real.local_log_loading == before.local_log_loading
+        && real.local_log_loaded == before.local_log_loaded;
+    if local_log_changed && real_log_unchanged {
+        real.local_log_tail = after.local_log_tail.clone();
+        real.local_log_loading = after.local_log_loading;
+        real.local_log_loaded = after.local_log_loaded;
+    }
+    merge_changed(
+        &mut real.close_request,
+        &before.close_request,
+        &after.close_request,
+    );
+    merge_changed(
+        &mut real.shortcut_capture,
+        &before.shortcut_capture,
+        &after.shortcut_capture,
+    );
+    merge_changed(
+        &mut real.emergency_capture,
+        &before.emergency_capture,
+        &after.emergency_capture,
+    );
+    merge_changed(
+        &mut real.topology_reset_generation,
+        &before.topology_reset_generation,
+        &after.topology_reset_generation,
+    );
+    merge_changed(
+        &mut real.topology_reset_network,
+        &before.topology_reset_network,
+        &after.topology_reset_network,
+    );
+    merge_changed(
+        &mut real.topology_reset_revision,
+        &before.topology_reset_revision,
+        &after.topology_reset_revision,
+    );
+}
+
 impl AgentApp {
     pub fn update_with_focus(
         &mut self,
@@ -260,9 +555,6 @@ impl AgentApp {
         self.focused = focused;
         Self::apply_theme(ctx, settings.theme, system_dark);
         let model_arc = Arc::clone(&self.model);
-        let Ok(mut model) = model_arc.lock() else {
-            return;
-        };
         if ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             #[cfg(windows)]
@@ -281,10 +573,25 @@ impl AgentApp {
                 self.close_prompt = true;
             }
         }
-        if model.close_request {
-            model.close_request = false;
-            self.close_prompt = true;
-        }
+        let mut model = {
+            let Ok(mut guard) = model_arc.lock() else {
+                return;
+            };
+            if guard.close_request {
+                guard.close_request = false;
+                self.close_prompt = true;
+            }
+            if !guard.visible && self.native_wayland {
+                // winit cannot hide/unminimize a native Wayland toplevel. Treat
+                // a Hide request as the close prompt instead of freezing this
+                // frame.
+                guard.visible = true;
+                self.was_visible = true;
+                self.close_prompt = true;
+            }
+            guard.clone()
+        };
+        let before = model.clone();
         if model.visible != self.was_visible {
             if model.visible {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -304,13 +611,6 @@ impl AgentApp {
                 }
             }
             self.was_visible = model.visible;
-        }
-        if !model.visible && self.native_wayland {
-            // winit cannot hide/unminimize a native Wayland toplevel. Treat a
-            // Hide request as the close prompt instead of freezing this frame.
-            model.visible = true;
-            self.was_visible = true;
-            self.close_prompt = true;
         }
         if !model.visible {
             return;
@@ -403,9 +703,21 @@ impl AgentApp {
                 }
             });
         self.scroll_offset_y = scroll_offset;
+        if model.diagnostics_open && !model.local_log_loaded && !model.local_log_loading {
+            model.local_log_loading = true;
+            let _ = self
+                .actions
+                .send(Action::LoadLocalLog(self.log_path.clone()));
+        }
         modals::network_confirm_dialog(ctx, &mut model, &self.actions);
         modals::network_switcher_modal(ctx, &mut model, &self.actions);
-        modals::diagnostics_dialog(&self.log_path, &mut self.diagnostics_error, ctx, &mut model);
+        modals::diagnostics_dialog(
+            &self.log_path,
+            &mut self.diagnostics_error,
+            ctx,
+            &mut model,
+            &self.actions,
+        );
         views::settings::shortcuts::shortcut_settings_modal(
             ctx,
             &mut model,
@@ -437,6 +749,9 @@ impl AgentApp {
         theme::enforce_modal_focus_trap(ctx);
         let busy = model.busy;
         let has_success_toast = self.toasts.iter().any(|toast| toast.expires_at.is_some());
+        if let Ok(mut real) = model_arc.lock() {
+            merge_ui_changes(&mut real, &before, &model);
+        }
         drop(model);
         if self.close_prompt {
             self.close_dialog(ctx);
@@ -947,10 +1262,16 @@ mod tests {
             )),
             ..Default::default()
         };
-        let log_path = std::path::Path::new("/tmp/limina.log");
+        let log_path = std::path::Path::new("limina-test.log");
         let mut render_diagnostics = || {
             ctx.run(input.clone(), |ctx| {
-                modals::diagnostics_dialog(log_path, &mut diagnostics_error, ctx, &mut diagnostics);
+                modals::diagnostics_dialog(
+                    log_path,
+                    &mut diagnostics_error,
+                    ctx,
+                    &mut diagnostics,
+                    &actions,
+                );
             })
         };
         let _ = render_diagnostics();

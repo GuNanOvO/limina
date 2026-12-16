@@ -93,6 +93,25 @@ fn spawn_discovery_round(
     });
 }
 
+pub(crate) fn read_log_tail(path: &Path, max_bytes: u64, max_lines: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    let start = length.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut bytes = Vec::with_capacity((length - start) as usize);
+    file.read_to_end(&mut bytes).ok()?;
+    Some(log_tail(&String::from_utf8_lossy(&bytes), max_lines))
+}
+
+pub(crate) fn log_tail(text: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
 async fn run_pending_control(
     socket: &Path,
     model: &Arc<Mutex<Model>>,
@@ -113,7 +132,9 @@ async fn run_pending_control(
         tokio::select! {
             result = &mut control_future => break Some(result),
             incoming = actions.recv() => {
-                let incoming = incoming.expect("worker action channel stays open");
+                let Some(incoming) = incoming else {
+                    break None;
+                };
                 if matches!(incoming, Action::Quit) {
                     break None;
                 }
@@ -286,6 +307,27 @@ pub async fn worker(
                         Ok(reply) if reply.ok => Some(reply.message),
                         _ => None,
                     };
+                }
+            }
+            Action::LoadLocalLog(path) => {
+                if let Ok(mut model) = model.lock() {
+                    model.local_log_loading = true;
+                }
+                let actions_tx = actions_tx.clone();
+                tokio::spawn(async move {
+                    let result =
+                        tokio::task::spawn_blocking(move || read_log_tail(&path, 64 * 1024, 160))
+                            .await
+                            .ok()
+                            .flatten();
+                    let _ = actions_tx.send(Action::LocalLogLoaded(result));
+                });
+            }
+            Action::LocalLogLoaded(tail) => {
+                if let Ok(mut model) = model.lock() {
+                    model.local_log_tail = tail;
+                    model.local_log_loading = false;
+                    model.local_log_loaded = true;
                 }
             }
             Action::Away => {
@@ -1034,6 +1076,59 @@ mod tests {
     use crate::model::mock_accept_command;
     use limina_ipc::PairingInfo;
 
+    #[test]
+    fn diagnostics_tail_is_bounded_and_keeps_the_newest_lines() {
+        let text = (0..200)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tail = log_tail(&text, 3);
+        assert_eq!(tail, "line 197\nline 198\nline 199");
+        assert_eq!(log_tail("only", 3), "only");
+    }
+
+    #[tokio::test]
+    async fn local_log_loads_in_background_and_caches_result() {
+        let dir = tempfile::tempdir().expect("temporary log directory");
+        let path = dir.path().join("local.log");
+        std::fs::write(&path, "older line\nnewest line\n").expect("write test log");
+        let model = Arc::new(Mutex::new(Model::default()));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker(
+            PathBuf::from("/nonexistent/limina-agent-local-log.sock"),
+            Arc::clone(&model),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        actions_tx
+            .send(Action::LoadLocalLog(path))
+            .expect("queue local log load");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if model.lock().expect("model mutex").local_log_loaded {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "local log did not load"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        {
+            let model = model.lock().expect("model mutex");
+            assert!(model.local_log_loaded);
+            assert!(!model.local_log_loading);
+            assert_eq!(
+                model.local_log_tail.as_deref(),
+                Some("older line\nnewest line")
+            );
+        }
+        worker_handle.abort();
+        let _ = worker_handle.await;
+    }
+
     #[tokio::test]
     async fn stale_discovery_completion_does_not_overwrite_current_scan() {
         let initial = Model {
@@ -1160,6 +1255,35 @@ mod tests {
         let _ = worker_handle.await;
         server.abort();
         let _ = server.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closed_action_channel_ends_pending_control_without_panicking() {
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let model = Arc::new(Mutex::new(Model::default()));
+        let (actions_tx, mut actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(actions_tx);
+        let mut queued = VecDeque::new();
+        let repaint = Arc::new(Mutex::new(None));
+        let quit = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_pending_control(
+                &socket,
+                &model,
+                &mut actions_rx,
+                &mut queued,
+                &repaint,
+                PendingAction::Away,
+                Command::Away,
+            ),
+        )
+        .await
+        .expect("closed action channel should not hang or panic the worker");
+        assert!(quit);
+        assert!(model.lock().expect("model mutex").pending_action.is_none());
     }
 
     #[cfg(unix)]

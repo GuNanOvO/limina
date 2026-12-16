@@ -143,25 +143,6 @@ impl AgentApp {
     }
 }
 
-fn read_log_tail(path: &std::path::Path, max_bytes: u64, max_lines: usize) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let length = file.metadata().ok()?.len();
-    let start = length.saturating_sub(max_bytes);
-    if start > 0 {
-        file.seek(SeekFrom::Start(start)).ok()?;
-    }
-    let mut bytes = Vec::with_capacity((length - start) as usize);
-    file.read_to_end(&mut bytes).ok()?;
-    Some(log_tail(&String::from_utf8_lossy(&bytes), max_lines))
-}
-
-fn log_tail(text: &str, max_lines: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..].join("\n")
-}
-
 fn diagnostics_fields(
     status: &limina_ipc::Status,
     link_error: Option<&str>,
@@ -247,6 +228,7 @@ pub(crate) fn diagnostics_dialog(
     diagnostics_error: &mut Option<String>,
     ctx: &egui::Context,
     model: &mut Model,
+    actions: &UnboundedSender<Action>,
 ) {
     if !model.diagnostics_open {
         reset_initial_focus(ctx, "limina-diagnostics-modal");
@@ -256,8 +238,14 @@ pub(crate) fn diagnostics_dialog(
     let status = &model.server.status;
     let fields = diagnostics_fields(status, model.link_error.as_deref(), log_path);
     let summary = diagnostics_summary(&fields);
-    let tail = read_log_tail(log_path, 64 * 1024, 160)
-        .unwrap_or_else(|| t(Key::DiagnosticsNoLog).to_owned());
+    let tail = if model.local_log_loading {
+        t(Key::DiagnosticsLogLoading).to_owned()
+    } else {
+        model
+            .local_log_tail
+            .clone()
+            .unwrap_or_else(|| t(Key::DiagnosticsNoLog).to_owned())
+    };
     let mut close = false;
     let mut first_focus = None;
     let mut last_focus = None;
@@ -271,108 +259,133 @@ pub(crate) fn diagnostics_dialog(
         .backdrop_color(shadow_tone())
         .show(ctx, |ui| {
             ui.set_width(width);
-            ui.label(display(t(Key::DiagnosticsTitle), 24.0));
-            ui.add_space(6.0);
-            ui.label(body(t(Key::DiagnosticsDescription)));
-            ui.add_space(10.0);
-            egui::Grid::new("diagnostics-summary")
-                .num_columns(2)
-                .spacing(egui::vec2(10.0, 4.0))
+            let body_height = (ctx.screen_rect().height() - 96.0).max(220.0);
+            egui::ScrollArea::vertical()
+                .id_salt("diagnostics-modal-body")
+                .max_height(body_height)
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    for (label_text, value) in &fields {
-                        ui.label(secondary(label_text));
-                        ui.label(semibold(value, SECONDARY_SIZE));
-                        ui.end_row();
-                    }
-                });
-            ui.add_space(12.0);
-            ui.label(label(t(Key::DiagnosticsRecentLog)));
-            ui.add_space(4.0);
-            egui::Frame::new()
-                .fill(canvas())
-                .stroke(egui::Stroke::new(1.0_f32, ink()))
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(150.0)
+                    ui.set_width((width - 4.0).max(200.0));
+                    ui.label(display(t(Key::DiagnosticsTitle), 24.0));
+                    ui.add_space(6.0);
+                    ui.label(body(t(Key::DiagnosticsDescription)));
+                    ui.add_space(10.0);
+                    egui::Grid::new("diagnostics-summary")
+                        .num_columns(2)
+                        .spacing(egui::vec2(10.0, 4.0))
                         .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&tail).monospace().size(SECONDARY_SIZE),
-                                )
-                                .wrap(),
-                            );
+                            for (label_text, value) in &fields {
+                                ui.label(secondary(label_text));
+                                ui.label(semibold(value, SECONDARY_SIZE));
+                                ui.end_row();
+                            }
                         });
-                });
-            ui.add_space(10.0);
-            ui.label(label(t(Key::DiagnosticsServiceLog)));
-            let service_tail = match model.node_log_tail.as_deref() {
-                Some(text) if text.trim().is_empty() => {
-                    t(Key::DiagnosticsServiceLogEmpty).to_owned()
-                }
-                Some(text) => text.to_owned(),
-                None if model.node_log_loading => t(Key::DiagnosticsLogLoading).to_owned(),
-                None => t(Key::DiagnosticsNoServiceLog).to_owned(),
-            };
-            ui.add_space(4.0);
-            egui::Frame::new()
-                .fill(canvas())
-                .stroke(egui::Stroke::new(1.0_f32, ink()))
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(110.0)
+                    ui.add_space(12.0);
+                    ui.label(label(t(Key::DiagnosticsRecentLog)));
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(canvas())
+                        .stroke(egui::Stroke::new(1.0_f32, ink()))
+                        .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&service_tail)
-                                        .monospace()
-                                        .size(SECONDARY_SIZE),
-                                )
-                                .wrap(),
-                            );
+                            egui::ScrollArea::vertical()
+                                .id_salt("diagnostics-local-log")
+                                .max_height(150.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&tail)
+                                                .monospace()
+                                                .size(SECONDARY_SIZE),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
                         });
-                });
-            if let Some(error) = diagnostics_error.as_ref() {
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(error)
-                        .size(SECONDARY_SIZE)
-                        .color(error_tone()),
-                );
-            }
-            ui.add_space(12.0);
-            ui.horizontal_wrapped(|ui| {
-                let copy = AgentApp::primary_button(ui, t(Key::DiagnosticsCopy), 150.0);
-                first_focus = Some(copy.id);
-                request_initial_focus(ctx, "limina-diagnostics-modal", &copy);
-                if copy.clicked() {
-                    ctx.copy_text(format!(
-                        "{summary}\n\n{}\n{tail}\n\n{}\n{service_tail}",
-                        t(Key::DiagnosticsRecentLog),
-                        t(Key::DiagnosticsServiceLog)
-                    ));
-                    model.notice = Some(t(Key::DiagnosticsCopied).to_owned());
-                }
-                if AgentApp::secondary_button(ui, t(Key::DiagnosticsOpenLogs), 160.0).clicked() {
-                    *diagnostics_error = None;
-                    let directory = log_path
-                        .parent()
-                        .filter(|path| !path.as_os_str().is_empty())
-                        .unwrap_or_else(|| std::path::Path::new("."));
-                    if let Err(err) = platform::diagnostics::open_path(directory) {
-                        *diagnostics_error = Some(i18n::format(
-                            Key::DiagnosticsOpenFailed,
-                            &[("error", &err.to_string())],
-                        ));
+                    ui.add_space(10.0);
+                    ui.label(label(t(Key::DiagnosticsServiceLog)));
+                    let service_tail = match model.node_log_tail.as_deref() {
+                        Some(text) if text.trim().is_empty() => {
+                            t(Key::DiagnosticsServiceLogEmpty).to_owned()
+                        }
+                        Some(text) => text.to_owned(),
+                        None if model.node_log_loading => t(Key::DiagnosticsLogLoading).to_owned(),
+                        None => t(Key::DiagnosticsNoServiceLog).to_owned(),
+                    };
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(canvas())
+                        .stroke(egui::Stroke::new(1.0_f32, ink()))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("diagnostics-service-log")
+                                .max_height(110.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&service_tail)
+                                                .monospace()
+                                                .size(SECONDARY_SIZE),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        });
+                    if let Some(error) = diagnostics_error.as_ref() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(error)
+                                .size(SECONDARY_SIZE)
+                                .color(error_tone()),
+                        );
                     }
-                }
-                let close_button = AgentApp::ghost_button(ui, t(Key::DiagnosticsClose));
-                last_focus = Some(close_button.id);
-                if close_button.clicked() {
-                    close = true;
-                }
-            });
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let copy = AgentApp::primary_button(ui, t(Key::DiagnosticsCopy), 150.0);
+                        first_focus = Some(copy.id);
+                        request_initial_focus(ctx, "limina-diagnostics-modal", &copy);
+                        if copy.clicked() {
+                            ctx.copy_text(format!(
+                                "{summary}\n\n{}\n{tail}\n\n{}\n{service_tail}",
+                                t(Key::DiagnosticsRecentLog),
+                                t(Key::DiagnosticsServiceLog)
+                            ));
+                            model.notice = Some(t(Key::DiagnosticsCopied).to_owned());
+                        }
+                        if AgentApp::secondary_button(ui, t(Key::DiagnosticsRefresh), 120.0)
+                            .clicked()
+                        {
+                            model.local_log_loaded = false;
+                            model.local_log_loading = true;
+                            model.local_log_tail = None;
+                            model.node_log_loading = true;
+                            model.node_log_tail = None;
+                            let _ = actions.send(Action::LoadLocalLog(log_path.to_path_buf()));
+                            let _ = actions.send(Action::LoadNodeLog);
+                        }
+                        if AgentApp::secondary_button(ui, t(Key::DiagnosticsOpenLogs), 160.0)
+                            .clicked()
+                        {
+                            *diagnostics_error = None;
+                            let directory = log_path
+                                .parent()
+                                .filter(|path| !path.as_os_str().is_empty())
+                                .unwrap_or_else(|| std::path::Path::new("."));
+                            if let Err(err) = platform::diagnostics::open_path(directory) {
+                                *diagnostics_error = Some(i18n::format(
+                                    Key::DiagnosticsOpenFailed,
+                                    &[("error", &err.to_string())],
+                                ));
+                            }
+                        }
+                        let close_button = AgentApp::ghost_button(ui, t(Key::DiagnosticsClose));
+                        last_focus = Some(close_button.id);
+                        if close_button.clicked() {
+                            close = true;
+                        }
+                    });
+                });
         });
     if let (Some(first), Some(last)) = (first_focus, last_focus) {
         set_modal_focus_trap(ctx, modal.response.layer_id, first, last);
@@ -648,14 +661,37 @@ mod tests {
     use crate::i18n::{Lang, set_lang};
 
     #[test]
-    fn diagnostics_tail_is_bounded_and_keeps_the_newest_lines() {
-        let text = (0..200)
-            .map(|index| format!("line {index}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let tail = log_tail(&text, 3);
-        assert_eq!(tail, "line 197\nline 198\nline 199");
-        assert_eq!(log_tail("only", 3), "only");
+    fn diagnostics_dialog_renders_cached_local_log_without_reading_disk_each_frame() {
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let dir = tempfile::tempdir().expect("temporary log directory");
+        let log_path = dir.path().join("local.log");
+        std::fs::write(&log_path, "disk-marker").expect("write log fixture");
+        let (actions, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut model = Model {
+            diagnostics_open: true,
+            local_log_loaded: true,
+            local_log_tail: Some("cached-marker".to_owned()),
+            ..Default::default()
+        };
+        let mut error = None;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(540.0, 1_600.0),
+            )),
+            ..Default::default()
+        };
+        let mut render = || {
+            ctx.run(input.clone(), |ctx| {
+                diagnostics_dialog(&log_path, &mut error, ctx, &mut model, &actions);
+            })
+        };
+        let _ = render();
+        let _ = render();
+        assert_eq!(model.local_log_tail.as_deref(), Some("cached-marker"));
+        assert!(model.local_log_loaded);
+        assert!(receiver.try_recv().is_err(), "cached log must not reload");
     }
 
     #[test]

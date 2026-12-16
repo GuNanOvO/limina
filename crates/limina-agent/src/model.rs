@@ -107,7 +107,7 @@ pub struct ServerState {
 
 /// User-managed interaction state and unsaved form drafts. Server updates sync
 /// only fields the user has not edited, so in-progress input is never clobbered.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UiDraftState {
     pub receiver: ReceiverSettings,
     pub device_name_draft: Option<String>,
@@ -149,6 +149,9 @@ pub struct Model {
     pub diagnostics_open: bool,
     pub node_log_tail: Option<String>,
     pub node_log_loading: bool,
+    pub local_log_tail: Option<String>,
+    pub local_log_loading: bool,
+    pub local_log_loaded: bool,
     pub close_request: bool,
     pub shortcut_capture: Option<ShortcutCapture>,
     pub emergency_capture: Option<ShortcutCapture>,
@@ -975,6 +978,9 @@ impl Default for Model {
             diagnostics_open: false,
             node_log_tail: None,
             node_log_loading: false,
+            local_log_tail: None,
+            local_log_loading: false,
+            local_log_loaded: false,
             close_request: false,
             shortcut_capture: None,
             emergency_capture: None,
@@ -1053,6 +1059,8 @@ pub enum Action {
     Quit,
     RequestQuit,
     LoadNodeLog,
+    LoadLocalLog(std::path::PathBuf),
+    LocalLogLoaded(Option<String>),
     StatusUpdate {
         status: Box<Status>,
         backend: Option<ControlBackend>,
@@ -1475,6 +1483,8 @@ pub fn action_clears_notice(action: &Action) -> bool {
             | Action::PairConnectResult { .. }
             | Action::UpdateCheckResult { .. }
             | Action::LoadNodeLog
+            | Action::LoadLocalLog(_)
+            | Action::LocalLogLoaded(_)
             | Action::StatusUpdate { .. }
             | Action::StatusSubscriptionError(_)
     )
