@@ -12,6 +12,32 @@ fn send_conflict_watchdog_patch(model: &Model, actions: &UnboundedSender<Action>
     }
 }
 
+const DRAG_COMMIT_DEBOUNCE_SECS: f64 = 0.1;
+
+fn drag_value_commit(ui: &egui::Ui, response: &egui::Response, value: u64) -> Option<u64> {
+    let key = egui::Id::new(("limina-drag-value-commit", response.id));
+    let now = ui.input(|input| input.time);
+    if response.changed() {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(key, (value, now)));
+    }
+    let pending = ui.ctx().data(|data| data.get_temp::<(u64, f64)>(key))?;
+    let finish = response.drag_stopped()
+        || response.lost_focus()
+        || now - pending.1 >= DRAG_COMMIT_DEBOUNCE_SECS;
+    if finish {
+        ui.ctx()
+            .data_mut(|data| data.remove_temp::<(u64, f64)>(key));
+        Some(pending.0)
+    } else {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(
+                (pending.1 + DRAG_COMMIT_DEBOUNCE_SECS - now).max(0.0),
+            ));
+        None
+    }
+}
+
 /// Remote unlock is available on Linux and (via the installed service's
 /// privileged helper) on Windows.
 pub(super) fn remote_unlock_visible(_windows: bool) -> bool {
@@ -87,16 +113,17 @@ pub(super) fn conflict_and_watchdog_section(
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsConflictCooldown), SECONDARY_SIZE));
                     let mut cooldown = model.draft.receiver.conflict_cooldown_ms;
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut cooldown)
-                                .range(0..=10_000)
-                                .speed(50.0)
-                                .suffix(" ms"),
-                        )
-                        .changed()
-                    {
+                    let response = ui.add(
+                        egui::DragValue::new(&mut cooldown)
+                            .range(0..=10_000)
+                            .speed(50.0)
+                            .suffix(" ms"),
+                    );
+                    if response.changed() {
                         model.draft.receiver.conflict_cooldown_ms = cooldown;
+                    }
+                    if let Some(committed) = drag_value_commit(ui, &response, cooldown) {
+                        model.draft.receiver.conflict_cooldown_ms = committed;
                         send_conflict_watchdog_patch(model, actions);
                     }
                 });
@@ -111,31 +138,34 @@ pub(super) fn conflict_and_watchdog_section(
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsWatchdogTimeout), SECONDARY_SIZE));
                     let mut timeout = model.draft.receiver.watchdog_timeout_ms;
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut timeout)
-                                .range(500..=60_000)
-                                .speed(100.0)
-                                .suffix(" ms"),
-                        )
-                        .changed()
-                    {
+                    let response = ui.add(
+                        egui::DragValue::new(&mut timeout)
+                            .range(500..=60_000)
+                            .speed(100.0)
+                            .suffix(" ms"),
+                    );
+                    if response.changed() {
                         model.draft.receiver.watchdog_timeout_ms = timeout;
+                    }
+                    if let Some(committed) = drag_value_commit(ui, &response, timeout) {
+                        model.draft.receiver.watchdog_timeout_ms = committed;
                         send_conflict_watchdog_patch(model, actions);
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsWatchdogThreshold), SECONDARY_SIZE));
                     let mut threshold = model.draft.receiver.watchdog_threshold;
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut threshold)
-                                .range(1..=100)
-                                .speed(1.0),
-                        )
-                        .changed()
-                    {
+                    let response = ui.add(
+                        egui::DragValue::new(&mut threshold)
+                            .range(1..=100)
+                            .speed(1.0),
+                    );
+                    if response.changed() {
                         model.draft.receiver.watchdog_threshold = threshold;
+                    }
+                    if let Some(committed) = drag_value_commit(ui, &response, u64::from(threshold))
+                    {
+                        model.draft.receiver.watchdog_threshold = committed as u32;
                         send_conflict_watchdog_patch(model, actions);
                     }
                 });
@@ -275,30 +305,31 @@ pub(super) fn security_section(
                             }));
                         }
                         let mut grace_ms = model.draft.receiver.remote_unlock_grace_ms;
-                        let grace_changed = ui
-                            .add_enabled_ui(continuation_enabled, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(muted(
-                                        t(Key::SettingsRemoteUnlockGrace),
-                                        SECONDARY_SIZE,
-                                    ));
-                                    ui.add(
-                                        egui::DragValue::new(&mut grace_ms)
-                                            .range(0..=300_000)
-                                            .speed(1000.0)
-                                            .suffix(" ms"),
-                                    )
-                                    .changed()
-                                })
-                                .inner
-                            })
-                            .inner;
-                        if grace_changed {
-                            model.draft.receiver.remote_unlock_grace_ms = grace_ms;
-                            let _ = actions.send(Action::UpdateSettings(SettingsPatch {
-                                remote_unlock_grace_ms: Some(grace_ms),
-                                ..Default::default()
-                            }));
+                        let mut grace_response = None;
+                        let grace_enabled = continuation_enabled;
+                        ui.add_enabled_ui(grace_enabled, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(muted(t(Key::SettingsRemoteUnlockGrace), SECONDARY_SIZE));
+                                let response = ui.add(
+                                    egui::DragValue::new(&mut grace_ms)
+                                        .range(0..=300_000)
+                                        .speed(1000.0)
+                                        .suffix(" ms"),
+                                );
+                                grace_response = Some(response);
+                            });
+                        });
+                        if let Some(response) = grace_response {
+                            if response.changed() {
+                                model.draft.receiver.remote_unlock_grace_ms = grace_ms;
+                            }
+                            if let Some(committed) = drag_value_commit(ui, &response, grace_ms) {
+                                model.draft.receiver.remote_unlock_grace_ms = committed;
+                                let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                                    remote_unlock_grace_ms: Some(committed),
+                                    ..Default::default()
+                                }));
+                            }
                         }
                     }
                 }
@@ -394,17 +425,18 @@ pub(super) fn advanced_boundary_section(
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsCornerDeadzone), SECONDARY_SIZE));
                     let mut deadzone = model.draft.receiver.corner_deadzone_px;
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut deadzone)
-                                .range(0..=128)
-                                .suffix(" px"),
-                        )
-                        .changed()
-                    {
+                    let response = ui.add(
+                        egui::DragValue::new(&mut deadzone)
+                            .range(0..=128)
+                            .suffix(" px"),
+                    );
+                    if response.changed() {
                         model.draft.receiver.corner_deadzone_px = deadzone;
+                    }
+                    if let Some(committed) = drag_value_commit(ui, &response, u64::from(deadzone)) {
+                        model.draft.receiver.corner_deadzone_px = committed as u16;
                         let _ = actions.send(Action::UpdateSettings(SettingsPatch {
-                            corner_deadzone_px: Some(deadzone),
+                            corner_deadzone_px: Some(committed as u16),
                             ..Default::default()
                         }));
                     }
@@ -412,17 +444,18 @@ pub(super) fn advanced_boundary_section(
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsEdgeDwell), SECONDARY_SIZE));
                     let mut dwell = model.draft.receiver.edge_dwell_ms;
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut dwell)
-                                .range(0..=5000)
-                                .suffix(" ms"),
-                        )
-                        .changed()
-                    {
+                    let response = ui.add(
+                        egui::DragValue::new(&mut dwell)
+                            .range(0..=5000)
+                            .suffix(" ms"),
+                    );
+                    if response.changed() {
                         model.draft.receiver.edge_dwell_ms = dwell;
+                    }
+                    if let Some(committed) = drag_value_commit(ui, &response, dwell) {
+                        model.draft.receiver.edge_dwell_ms = committed;
                         let _ = actions.send(Action::UpdateSettings(SettingsPatch {
-                            edge_dwell_ms: Some(dwell),
+                            edge_dwell_ms: Some(committed),
                             ..Default::default()
                         }));
                     }
@@ -430,25 +463,26 @@ pub(super) fn advanced_boundary_section(
                 ui.horizontal(|ui| {
                     ui.label(muted(t(Key::SettingsPointerScale), SECONDARY_SIZE));
                     let mut milli = model.draft.receiver.pointer_scale_milli;
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut milli)
-                                .range(200..=5000)
-                                .speed(10.0)
-                                .custom_formatter(|value, _| format!("{:.2}×", value / 1000.0))
-                                .custom_parser(|text| {
-                                    text.trim_end_matches('×')
-                                        .trim()
-                                        .parse::<f64>()
-                                        .ok()
-                                        .map(|value| value * 1000.0)
-                                }),
-                        )
-                        .changed()
-                    {
+                    let response = ui.add(
+                        egui::DragValue::new(&mut milli)
+                            .range(200..=5000)
+                            .speed(10.0)
+                            .custom_formatter(|value, _| format!("{:.2}×", value / 1000.0))
+                            .custom_parser(|text| {
+                                text.trim_end_matches('×')
+                                    .trim()
+                                    .parse::<f64>()
+                                    .ok()
+                                    .map(|value| value * 1000.0)
+                            }),
+                    );
+                    if response.changed() {
                         model.draft.receiver.pointer_scale_milli = milli;
+                    }
+                    if let Some(committed) = drag_value_commit(ui, &response, u64::from(milli)) {
+                        model.draft.receiver.pointer_scale_milli = committed as u16;
                         let _ = actions.send(Action::UpdateSettings(SettingsPatch {
-                            pointer_scale_milli: Some(milli),
+                            pointer_scale_milli: Some(committed as u16),
                             ..Default::default()
                         }));
                     }
@@ -513,6 +547,98 @@ mod tests {
         assert!(privileged_controls_available(false, false));
         assert!(privileged_controls_available(true, true));
         assert!(!privileged_controls_available(true, false));
+    }
+
+    fn drag_commit_frame(
+        ctx: &egui::Context,
+        value: &mut u64,
+        commits: &mut Vec<u64>,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) {
+        let drag_rect = egui::Rect::from_min_size(egui::pos2(20.0, 30.0), egui::vec2(140.0, 30.0));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 160.0),
+                )),
+                events,
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response = ui.put(
+                        drag_rect,
+                        egui::DragValue::new(value).range(0..=10_000).speed(50.0),
+                    );
+                    if let Some(committed) = drag_value_commit(ui, &response, *value) {
+                        commits.push(committed);
+                    }
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn drag_value_commits_once_after_drag_stops() {
+        let ctx = egui::Context::default();
+        let mut value = 1000_u64;
+        let mut commits = Vec::new();
+        let pos = egui::pos2(40.0, 50.0);
+        let modifiers = egui::Modifiers::default();
+        drag_commit_frame(
+            &ctx,
+            &mut value,
+            &mut commits,
+            vec![egui::Event::PointerMoved(pos)],
+            0.0,
+        );
+        drag_commit_frame(
+            &ctx,
+            &mut value,
+            &mut commits,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                },
+            ],
+            0.01,
+        );
+        for step in 1..=4 {
+            drag_commit_frame(
+                &ctx,
+                &mut value,
+                &mut commits,
+                vec![egui::Event::PointerMoved(
+                    pos + egui::vec2(step as f32 * 8.0, 0.0),
+                )],
+                0.02 + step as f64 * 0.01,
+            );
+            assert!(commits.is_empty(), "dragging must not send IPC");
+        }
+        drag_commit_frame(
+            &ctx,
+            &mut value,
+            &mut commits,
+            vec![egui::Event::PointerButton {
+                pos: pos + egui::vec2(32.0, 0.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+            0.07,
+        );
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0], value);
+        assert!(value > 1000);
+        drag_commit_frame(&ctx, &mut value, &mut commits, vec![], 0.20);
+        assert_eq!(commits.len(), 1);
     }
 
     #[test]
