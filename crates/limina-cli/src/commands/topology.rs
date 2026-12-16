@@ -10,7 +10,7 @@ use limina_proto::{
 use crate::cli::{SideArg, TopologyCommand};
 use crate::support::{
     fail, fail_for, fail_json_value, fail_reply_for, fetch_status_detailed, hex, json_or_fail,
-    parse_peer_id, print_reply, send, send_and_print, send_reply, short_id,
+    output_scale_label, parse_peer_id, print_reply, send, send_and_print, send_reply, short_id,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,7 +182,15 @@ fn node_outputs_summary(status: &Status, peer: PeerId) -> String {
     }
     outputs
         .iter()
-        .map(|output| format!("{} ({}x{})", output.id, output.width, output.height))
+        .map(|output| {
+            format!(
+                "{} ({}x{}@{})",
+                output.id,
+                output.width,
+                output.height,
+                output_scale_label(output.scale_milli)
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -578,7 +586,7 @@ fn unique_unlink_side(
 fn candidate_list<'a>(nodes: impl IntoIterator<Item = &'a TopologyNode>) -> String {
     let candidates: Vec<String> = nodes
         .into_iter()
-        .map(|node| format!("{} ({})", node.name, hex(&node.peer.0)))
+        .map(|node| format!("{} ({})", node.name, short_peer(node.peer)))
         .collect();
     if candidates.is_empty() {
         "none".to_owned()
@@ -875,7 +883,7 @@ mod tests {
             y: 0,
             width,
             height,
-            scale_milli: 1000,
+            scale_milli: 1500,
             seat: "seat0".to_owned(),
         };
         let status = Status {
@@ -912,14 +920,14 @@ mod tests {
             .expect("local node line");
         assert!(local_line.contains('*'));
         assert!(local_line.contains("(this device)"));
-        assert!(local_line.contains("0 (1920x1080)"));
-        assert!(local_line.contains("1 (2560x1440)"));
+        assert!(local_line.contains("0 (1920x1080@150%)"));
+        assert!(local_line.contains("1 (2560x1440@150%)"));
         let desk_line = lines
             .iter()
             .find(|line| line.contains("desk") && line.contains("(1920, 0)"))
             .expect("desk node line");
         assert!(!desk_line.contains('*'));
-        assert!(desk_line.contains("0 (1280x720)"));
+        assert!(desk_line.contains("0 (1280x720@150%)"));
         let tablet_line = lines
             .iter()
             .find(|line| line.contains("tablet"))
@@ -1189,8 +1197,9 @@ mod tests {
         graph.nodes[3].name = "desk".to_owned();
         let err = resolve_node(&graph, "desk").expect_err("ambiguous name");
         assert!(err.contains("ambiguous"));
-        assert!(err.contains(&hex(&peer(2).0)));
-        assert!(err.contains(&hex(&peer(0xac).0)));
+        assert!(err.contains(&short_peer(peer(2))));
+        assert!(err.contains(&short_peer(peer(0xac))));
+        assert!(!err.contains(&hex(&peer(2).0)));
     }
 
     #[test]
@@ -1198,8 +1207,8 @@ mod tests {
         let graph = topology_graph();
         let err = resolve_node(&graph, "a").expect_err("ambiguous prefix");
         assert!(err.contains("ambiguous"));
-        assert!(err.contains(&hex(&peer(0xab).0)));
-        assert!(err.contains(&hex(&peer(0xac).0)));
+        assert!(err.contains(&short_peer(peer(0xab))));
+        assert!(err.contains(&short_peer(peer(0xac))));
     }
 
     #[test]
@@ -1208,7 +1217,8 @@ mod tests {
         let err = resolve_node(&graph, "phone").expect_err("unknown name");
         assert!(err.contains("unknown"));
         assert!(err.contains("desk"));
-        assert!(err.contains(&hex(&peer(2).0)));
+        assert!(err.contains(&short_peer(peer(2))));
+        assert!(!err.contains(&hex(&peer(2).0)));
         let err = resolve_node(&graph, "ffff").expect_err("unknown prefix");
         assert!(err.contains("unknown"));
         assert!(err.contains("tablet"));

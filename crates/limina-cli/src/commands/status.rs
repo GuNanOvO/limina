@@ -62,14 +62,7 @@ pub(crate) fn status_command(socket: &Path, json: bool, verbose: bool) -> ExitCo
 }
 
 fn status_json(status: &Status) -> Result<String, serde_json::Error> {
-    let mut value = serde_json::to_value(status)?;
-    if let Some(object) = value.as_object_mut() {
-        object.insert(
-            "capabilities".to_owned(),
-            crate::commands::diag::capability_json(),
-        );
-    }
-    serde_json::to_string_pretty(&value)
+    serde_json::to_string_pretty(status)
 }
 
 pub(crate) fn peers_command(socket: &Path, json: bool) -> ExitCode {
@@ -295,16 +288,16 @@ mod tests {
         assert!(verbose.contains("role:        node"));
         assert!(verbose.contains(&local_id));
         assert!(verbose.contains(&remote_id));
-        assert!(verbose.contains("capabilities:"));
+        assert!(!verbose.contains("capabilities:"));
 
         let json = status_json(&status).expect("status json");
         let value: serde_json::Value = serde_json::from_str(&json).expect("json value");
         assert_eq!(value["role"], "node");
-        assert!(value.get("capabilities").is_some());
+        assert!(value.get("capabilities").is_none());
     }
 
     #[test]
-    fn status_detail_preserves_raw_fields_ids_and_capabilities() {
+    fn status_detail_preserves_raw_fields_and_ids() {
         let local_id = hex(&peer(1).0);
         let remote_id = hex(&peer(2).0);
         let status = Status {
@@ -320,7 +313,7 @@ mod tests {
         assert!(text.contains("role:        node"));
         assert!(text.contains(&local_id));
         assert!(text.contains(&remote_id));
-        assert!(text.contains("capabilities:"));
+        assert!(!text.contains("capabilities:"));
         assert!(text.contains("last action none"));
         assert!(!text.contains("last action \"\""));
     }
@@ -336,6 +329,11 @@ mod tests {
         };
         let text = status_json(&status).expect("status json");
         let value: serde_json::Value = serde_json::from_str(&text).expect("json value");
+        assert_eq!(
+            value,
+            serde_json::to_value(&status).expect("expected status object")
+        );
+        assert!(value.get("capabilities").is_none());
         assert_eq!(
             value.get("role").and_then(|value| value.as_str()),
             Some("node")

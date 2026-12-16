@@ -42,11 +42,11 @@ async fn main() -> ExitCode {
             let socket = resolve_socket(cli.control_socket).ok();
             diag::diag_command(socket.as_deref(), json)
         }
-        command => run_control(cli.control_socket, command),
+        command => run_control(cli.control_socket, command).await,
     }
 }
 
-fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCode {
+async fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCode {
     let command = match command {
         CommandLine::Layout {
             revision,
@@ -98,7 +98,7 @@ fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCod
             connect,
             code,
             name,
-        } => pair::pair_command(&socket, action, connect, code, name),
+        } => pair::pair_command(&socket, action, connect, code, name).await,
         CommandLine::Focus { action, json } => {
             let json = json
                 || match &action {

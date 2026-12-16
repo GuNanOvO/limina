@@ -528,9 +528,39 @@ fn remote_unlock_grace_json_patches_only_supplied_grace() {
     assert!(output.status.success());
     assert_eq!(captured[0]["cmd"], "update_settings");
     assert!(captured[0]["patch"].get("remote_unlock_grace_ms").is_none());
-    assert_eq!(
-        captured[0]["patch"]["remote_unlock_keep_after_unlock"],
-        false
+    assert!(
+        captured[0]["patch"]
+            .get("remote_unlock_keep_after_unlock")
+            .is_none(),
+        "omitting --keep-after-unlock must preserve the daemon value"
+    );
+}
+
+#[test]
+fn remote_unlock_grace_alone_preserves_keep_after_unlock() {
+    let path = temp_socket("remote-unlock-grace-only");
+    let path_text = path.to_string_lossy().into_owned();
+    let server = capture_requests_server(path.clone(), 1, false);
+    let output = run_limina(&[
+        "--control-socket",
+        &path_text,
+        "remote-unlock",
+        "on",
+        "--grace-ms",
+        "5000",
+        "--json",
+    ]);
+    let captured = server.join().expect("join capture server");
+    let _ = fs::remove_file(&path);
+    assert!(output.status.success());
+    assert_eq!(captured[0]["cmd"], "update_settings");
+    assert_eq!(captured[0]["patch"]["remote_unlock"], true);
+    assert_eq!(captured[0]["patch"]["remote_unlock_grace_ms"], 5000);
+    assert!(
+        captured[0]["patch"]
+            .get("remote_unlock_keep_after_unlock")
+            .is_none(),
+        "grace-only update must not reset keep_after_unlock"
     );
 }
 
@@ -569,6 +599,35 @@ fn remote_unlock_grace_rejects_invalid_values_without_connecting() {
         let error = parse_single_json(&String::from_utf8_lossy(&output.stderr));
         assert_eq!(error["ok"], false);
     }
+}
+
+#[test]
+fn status_json_is_exactly_the_status_object_and_help_is_grouped() {
+    let path = temp_socket("status-exact-json");
+    let (stop, handle) =
+        mock_control_server(path.clone(), base_status(), pair_start_status(), None, None);
+    let path_text = path.to_string_lossy().into_owned();
+    let output = run_limina(&["--control-socket", &path_text, "status", "--json"]);
+    stop_server(&path, stop, handle);
+    assert!(output.status.success(), "status failed");
+    let actual: serde_json::Value = serde_json::from_slice(&output.stdout).expect("status JSON");
+    let expected = serde_json::to_value(base_status()).expect("expected status");
+    assert_eq!(actual, expected);
+    assert!(actual.get("capabilities").is_none());
+
+    let help = run_limina(&["--help"]);
+    assert!(help.status.success());
+    let text = String::from_utf8_lossy(&help.stdout);
+    for heading in [
+        "STATUS & DIAGNOSTICS",
+        "PAIRING & NETWORKS",
+        "TOPOLOGY & SWITCHING",
+        "SETTINGS",
+    ] {
+        assert!(text.contains(heading), "help missing {heading}: {text}");
+    }
+    assert!(text.contains("limina pair join 12345678"));
+    assert!(!text.contains("privileged helper"));
 }
 
 #[test]

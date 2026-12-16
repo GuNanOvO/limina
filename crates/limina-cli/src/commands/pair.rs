@@ -1,17 +1,20 @@
+use std::collections::HashSet;
+use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use limina_discovery::{DiscoverOptions, Discovered, InterfaceFilter};
 use limina_ipc::{Command, PairingTarget, Reply};
 
 use crate::cli::PairCommand;
 use crate::support::{
     fail, fail_for, fail_json, fail_json_value, fail_reply_for, fetch_status,
-    fetch_status_detailed, json_or_fail, send, send_and_print, send_reply,
+    fetch_status_detailed, hex, json_or_fail, send, send_and_print, send_reply, short_id,
 };
 
-pub(crate) fn pair_command(
+pub(crate) async fn pair_command(
     socket: &Path,
     action: Option<PairCommand>,
     connect: String,
@@ -60,21 +63,26 @@ pub(crate) fn pair_command(
             code_stdin,
             name,
             json,
-        }) => match resolve_pair_join(address, join_code, connect, code, code_stdin) {
-            Ok((connect, code)) => send_reply(
-                socket,
-                &Command::PairConnect {
-                    connect,
-                    code,
-                    name,
-                    expected_peer_id: None,
-                    expected_session_id: None,
-                    intent: PairingTarget::Auto,
-                },
-                json,
-            ),
-            Err(err) => fail_for(json, err),
-        },
+        }) => {
+            let (address, join_code) = normalize_join_positional(address, join_code);
+            match resolve_pair_join_or_discover(address, join_code, connect, code, code_stdin, json)
+                .await
+            {
+                Ok((connect, code)) => send_reply(
+                    socket,
+                    &Command::PairConnect {
+                        connect,
+                        code,
+                        name,
+                        expected_peer_id: None,
+                        expected_session_id: None,
+                        intent: PairingTarget::Auto,
+                    },
+                    json,
+                ),
+                Err(err) => fail_for(json, err),
+            }
+        }
         Some(PairCommand::Cancel { json }) => send_reply(socket, &Command::PairCancel, json),
         None => match legacy_pair_command(connect, code, name) {
             Ok(command) => send_and_print(socket, &command),
@@ -90,7 +98,7 @@ fn legacy_pair_command(
 ) -> Result<Command, String> {
     let Some(code) = code else {
         return Err(
-            "pair requires a subcommand: use `limina pair start` to show a code, or `limina pair join <ADDRESS> <CODE>`"
+            "pair requires a subcommand: use `limina pair start` to show a code, or `limina pair join <CODE>`"
                 .to_owned(),
         );
     };
@@ -102,6 +110,160 @@ fn legacy_pair_command(
         expected_session_id: None,
         intent: PairingTarget::Auto,
     })
+}
+
+const PAIR_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PairingCandidate {
+    peer_id: String,
+    name: String,
+    address: SocketAddr,
+}
+
+fn is_pair_code(value: &str) -> bool {
+    value.len() == 8 && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn normalize_join_positional(
+    address: Option<String>,
+    join_code: Option<String>,
+) -> (Option<String>, Option<String>) {
+    if join_code.is_none() && address.as_deref().is_some_and(is_pair_code) {
+        (None, address)
+    } else {
+        (address, join_code)
+    }
+}
+
+async fn resolve_pair_join_or_discover(
+    address: Option<String>,
+    join_code: Option<String>,
+    connect: Option<String>,
+    code: Option<String>,
+    code_stdin: bool,
+    json: bool,
+) -> Result<(String, String), String> {
+    if address.is_some() || connect.is_some() {
+        return resolve_pair_join(address, join_code, connect, code, code_stdin);
+    }
+    if join_code.is_some() && code.is_some() {
+        return Err("provide exactly one pairing code source".to_owned());
+    }
+    let code = resolve_pair_code(join_code.or(code), code_stdin)?;
+    let address = discover_pairing_address(json).await?;
+    Ok((address.to_string(), code))
+}
+
+fn pairing_candidates(peers: &[Discovered]) -> Vec<PairingCandidate> {
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    for peer in peers {
+        let announcement = &peer.announcement;
+        if !announcement.pairing_active
+            || announcement.pair_port == 0
+            || announcement.pairing_expires_in_secs == Some(0)
+        {
+            continue;
+        }
+        let peer_id = hex(&announcement.peer_id.0);
+        if !seen.insert(peer_id.clone()) {
+            continue;
+        }
+        let name = announcement.name.trim();
+        candidates.push(PairingCandidate {
+            peer_id: peer_id.clone(),
+            name: if name.is_empty() {
+                short_id(&peer_id).to_owned()
+            } else {
+                name.to_owned()
+            },
+            address: SocketAddr::new(peer.address.ip(), announcement.pair_port),
+        });
+    }
+    candidates
+}
+
+fn pairing_candidate_lines(candidates: &[PairingCandidate]) -> Vec<String> {
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            format!(
+                "{}. {}  pair {}  {}",
+                index + 1,
+                candidate.name,
+                candidate.address,
+                short_id(&candidate.peer_id)
+            )
+        })
+        .collect()
+}
+
+fn choose_pairing_candidate(
+    candidates: &[PairingCandidate],
+    selection: Option<&str>,
+) -> Result<SocketAddr, String> {
+    match candidates {
+        [] => Err(
+            "no device is showing a pairing code; run `limina pair start` on the other device or pass an address"
+                .to_owned(),
+        ),
+        [candidate] if selection.is_none() => Ok(candidate.address),
+        _ => {
+            let selection = selection.ok_or_else(|| {
+                format!(
+                    "multiple devices are showing a pairing code; choose one:\n{}\nuse `limina pair join --connect <ADDRESS> <CODE>` or select a device",
+                    pairing_candidate_lines(candidates).join("\n")
+                )
+            })?;
+            let index = selection
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|index| (1..=candidates.len()).contains(index))
+                .ok_or_else(|| {
+                    format!(
+                        "choose a device number from 1 to {}",
+                        candidates.len()
+                    )
+                })?;
+            Ok(candidates[index - 1].address)
+        }
+    }
+}
+
+async fn discover_pairing_address(json: bool) -> Result<SocketAddr, String> {
+    let peers = limina_discovery::discover_with(DiscoverOptions {
+        timeout: PAIR_DISCOVERY_TIMEOUT,
+        target: None,
+        filter: InterfaceFilter::from_env(),
+    })
+    .await
+    .map_err(|err| format!("pairing discovery failed: {err}"))?;
+    let candidates = pairing_candidates(&peers);
+    if candidates.len() > 1 && json {
+        return Err(format!(
+            "multiple devices are showing a pairing code; pass an address:\n{}",
+            pairing_candidate_lines(&candidates).join("\n")
+        ));
+    }
+    if candidates.len() > 1 {
+        for line in pairing_candidate_lines(&candidates) {
+            eprintln!("{line}");
+        }
+        print!("choose device [1-{}]: ", candidates.len());
+        std::io::stdout()
+            .flush()
+            .map_err(|err| format!("cannot write pairing prompt: {err}"))?;
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|err| format!("cannot read pairing selection: {err}"))?;
+        choose_pairing_candidate(&candidates, Some(&line))
+    } else {
+        choose_pairing_candidate(&candidates, None)
+    }
 }
 
 fn resolve_pair_join(
@@ -460,16 +622,7 @@ fn pair_join_hint(
         address.ip()
     };
     let local_address = SocketAddr::new(ip, address.port()).to_string();
-    let host = match ip {
-        IpAddr::V4(ip) => ip.to_string(),
-        IpAddr::V6(ip) => format!("[{ip}]"),
-    };
-    let host = if address.port() == 7382 {
-        host
-    } else {
-        format!("{host}:{}", address.port())
-    };
-    Some((local_address, format!("limina pair join {host} {code}")))
+    Some((local_address, format!("limina pair join {code}")))
 }
 
 fn detect_local_lan_ip(address: &str) -> Option<IpAddr> {
@@ -590,7 +743,7 @@ fn pairing_address(address: &str) -> String {
 mod tests {
     use super::*;
     use crate::cli::CommandLine;
-    use crate::test_support::parse_cli;
+    use crate::test_support::{parse_cli, peer};
     use limina_ipc::{PairingInfo, Status};
 
     #[test]
@@ -823,8 +976,64 @@ mod tests {
         let request = legacy_pair_command("127.0.0.1:7382".to_owned(), None, None);
         let err = request.expect_err("missing code").to_string();
         assert!(err.contains("limina pair start"));
-        assert!(err.contains("limina pair join <ADDRESS> <CODE>"));
+        assert!(err.contains("limina pair join <CODE>"));
         assert!(!err.contains("--code-stdin"));
+    }
+
+    #[test]
+    fn joins_with_code_only_and_chooses_a_unique_pairing_device() {
+        assert_eq!(
+            normalize_join_positional(Some("12345678".to_owned()), None),
+            (None, Some("12345678".to_owned()))
+        );
+        assert_eq!(
+            normalize_join_positional(Some("192.0.2.20".to_owned()), None),
+            (Some("192.0.2.20".to_owned()), None)
+        );
+        let mut first =
+            limina_discovery::Announcement::node(peer(2), "desk", 7381).with_pair_port(7382);
+        first.pairing_active = true;
+        first.pairing_expires_in_secs = Some(30);
+        let mut second =
+            limina_discovery::Announcement::node(peer(3), "tablet", 7381).with_pair_port(7383);
+        second.pairing_active = true;
+        second.pairing_expires_in_secs = Some(30);
+        let peers = vec![
+            Discovered {
+                announcement: first.clone(),
+                address: "192.0.2.20:7384".parse().expect("address"),
+            },
+            Discovered {
+                announcement: first,
+                address: "198.51.100.20:7384".parse().expect("duplicate address"),
+            },
+            Discovered {
+                announcement: second,
+                address: "192.0.2.21:7384".parse().expect("address"),
+            },
+        ];
+        let candidates = pairing_candidates(&peers);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].name, "desk");
+        assert_eq!(candidates[0].address, "192.0.2.20:7382".parse().unwrap());
+        assert_eq!(
+            choose_pairing_candidate(&candidates[..1], None).expect("unique"),
+            "192.0.2.20:7382".parse().unwrap()
+        );
+        let err = choose_pairing_candidate(&candidates, None).expect_err("multiple");
+        assert!(err.contains("desk"));
+        assert!(err.contains("tablet"));
+        assert_eq!(
+            choose_pairing_candidate(&candidates, Some("2")).expect("second"),
+            "192.0.2.21:7383".parse().unwrap()
+        );
+        assert!(choose_pairing_candidate(&candidates, Some("3")).is_err());
+        assert!(pairing_candidates(&[]).is_empty());
+        assert!(
+            choose_pairing_candidate(&[], None)
+                .expect_err("missing code")
+                .contains("pair start")
+        );
     }
 
     #[test]
@@ -850,7 +1059,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("limina pair join 127.0.0.1 12345678"))
+                .any(|line| line.contains("limina pair join 12345678"))
         );
         assert!(lines.iter().any(|line| line.contains("home")));
         assert!(lines.iter().any(|line| line.contains("single use")));
@@ -890,7 +1099,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("limina pair join 192.0.2.50 12345678"))
+                .any(|line| line.contains("limina pair join 12345678"))
         );
 
         let without_lan = pair_start_lines_with_lan(&wildcard, None).expect("no LAN lines");
@@ -919,7 +1128,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("limina pair join 192.0.2.50:9000 12345678"))
+                .any(|line| line.contains("limina pair join 12345678"))
         );
 
         let ipv6_wildcard = Reply::ok(
@@ -955,7 +1164,7 @@ mod tests {
         assert!(
             ipv6_lines
                 .iter()
-                .any(|line| line.contains("limina pair join [2001:db8::1] 12345678"))
+                .any(|line| line.contains("limina pair join 12345678"))
         );
     }
 

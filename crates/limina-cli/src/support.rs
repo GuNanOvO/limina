@@ -464,9 +464,9 @@ fn device_candidates(entries: &[&(String, String)]) -> String {
         .iter()
         .map(|(id, name)| {
             if name.is_empty() {
-                (*id).clone()
+                short_id(id).to_owned()
             } else {
-                format!("{name} ({id})")
+                format!("{name} ({})", short_id(id))
             }
         })
         .collect::<Vec<_>>()
@@ -716,6 +716,14 @@ pub(crate) fn print_status_summary(status: &Status) {
     }
 }
 
+pub(crate) fn output_scale_label(scale_milli: u16) -> String {
+    if scale_milli % 10 == 0 {
+        format!("{}%", scale_milli / 10)
+    } else {
+        format!("{:.1}%", f64::from(scale_milli) / 10.0)
+    }
+}
+
 pub(crate) fn output_summary_lines(status: &Status, peer_id: &str) -> Vec<String> {
     let local = status
         .local_peer_id
@@ -747,14 +755,12 @@ pub(crate) fn output_summary_lines(status: &Status, peer_id: &str) -> Vec<String
     outputs
         .iter()
         .map(|output: &OutputAnnounce| {
-            let scale = if output.scale_milli % 10 == 0 {
-                (output.scale_milli / 10).to_string()
-            } else {
-                format!("{:.1}", f64::from(output.scale_milli) / 10.0)
-            };
             format!(
-                "output {}: {}x{}@{}%",
-                output.id, output.width, output.height, scale
+                "output {}: {}x{}@{}",
+                output.id,
+                output.width,
+                output.height,
+                output_scale_label(output.scale_milli)
             )
         })
         .collect()
@@ -880,7 +886,6 @@ pub(crate) fn status_detail_lines(status: &Status) -> Vec<String> {
     if status.arm_required {
         lines.push(format!("armed:       {}", status.armed));
     }
-    lines.extend(crate::commands::diag::capability_lines());
     lines
 }
 
@@ -1006,7 +1011,8 @@ mod tests {
         let err = resolve_operate_target(&status, "phone").expect_err("unknown device");
         assert!(err.contains("unknown"));
         assert!(err.contains("desk"));
-        assert!(err.contains(&hex(&[2; 16])));
+        assert!(err.contains(short_id(&hex(&[2; 16]))));
+        assert!(!err.contains(&hex(&[2; 16])));
     }
 
     #[test]
@@ -1023,13 +1029,13 @@ mod tests {
         };
         let err = resolve_operate_target(&status, "desk").expect_err("duplicate names");
         assert!(err.contains("ambiguous"));
-        assert!(err.contains(&hex(&[2; 16])));
-        assert!(err.contains(&hex(&[0xab; 16])));
+        assert!(err.contains(short_id(&hex(&[2; 16]))));
+        assert!(err.contains(short_id(&hex(&[0xab; 16]))));
 
         let err = resolve_operate_target(&status, "a").expect_err("ambiguous prefix");
         assert!(err.contains("ambiguous"));
-        assert!(err.contains(&hex(&[0xab; 16])));
-        assert!(err.contains(&hex(&[0xac; 16])));
+        assert!(err.contains(short_id(&hex(&[0xab; 16]))));
+        assert!(err.contains(short_id(&hex(&[0xac; 16]))));
     }
 
     #[test]

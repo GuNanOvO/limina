@@ -11,49 +11,44 @@ use limina_proto::Side;
     name = "limina",
     version = env!("LIMINA_VERSION_DISPLAY"),
     about = "The threshold between machines",
-    after_help = "CORE SETUP & USE
-  limina setup                 Run the one-time system setup
-  limina status [--json|--verbose]
-                                Show connection and input status
-  limina peers                  List this device and known devices
-  limina pair <COMMAND>         Add or connect to another device
-  limina name set <NAME>        Rename this device
+    after_help = "STATUS & DIAGNOSTICS
+  limina status [--json|--verbose]   Show connection and input status
+  limina peers                       List this device and known devices
+  limina diag [--json]               Print a redacted diagnostics report
+  limina discover                    Find Limina devices on the local network
 
-DAILY CONTROL
-  limina capture on|off         Turn local capture on or off
-  limina focus [claim|status]   Show or take input on this device
-  limina operate <DEVICE>       Send input to another device
-  limina operate --release      Release the remote target
-  limina reconnect              Reconnect to the network
-  limina network pause|resume   Pause or resume the active network
-  limina remote-unlock on|off [--keep-after-unlock] [--grace-ms MS]
-                                Accept input while locked (grace 0..=300000ms)
-  limina admin-windows on|off [--json]
-                                Enable the Windows service privileged helper
+PAIRING & NETWORKS
+  limina pair start [--wait]         Show a one-time pairing code
+  limina pair join <CODE>            Discover the unique device showing a code
+  limina pair join <ADDRESS> <CODE>  Connect to a known pairing address
+  limina pair status                 Show current pairing state
+  limina network <COMMAND>           Create, activate, pause, or remove networks
 
-LOCAL SETTINGS
-  limina name show|set          Show or change this device's name
-  limina conflict get|set       Show or change input conflict policy
-  limina emergency get|set      Show or change the emergency shortcut
-  limina watchdog get|set       Show or change automatic focus recovery
-  limina tuning get|set         Show or change motion tuning
-  limina block add|remove|list  Manage shortcuts from other devices
-  limina lock | unlock          Allow or block edge handoff
+TOPOLOGY & SWITCHING
+  limina topology <COMMAND>          Show or edit the active network layout
+  limina focus [claim|status]        Show or take input on this device
+  limina operate <DEVICE>            Send input to another device
+  limina operate --release           Release the remote target
+  limina capture on|off              Turn local capture on or off
+  limina reconnect                   Reconnect to the network
+  limina remote-unlock on|off        Accept input while locked
+  limina lock | unlock               Block or allow edge handoff
 
-DIAGNOSTICS & ADMIN
-  limina diag [--json]          Print a redacted diagnostics report
-  limina discover [--timeout-secs SECONDS]
-                                Find Limina devices on the local network
-  limina topology <COMMAND>     Show or edit the active network layout
-  limina network <COMMAND>      Create, activate, pause, or remove networks
-  limina shutdown [--yes]       Stop capture and exit Limina cleanly
+SETTINGS
+  limina setup                       Run the one-time system setup
+  limina name show|set               Show or change this device's name
+  limina conflict get|set            Show or change input conflict policy
+  limina emergency get|set           Show or change the emergency shortcut
+  limina watchdog get|set            Show or change automatic focus recovery
+  limina tuning get|set              Show or change motion tuning
+  limina block add|remove|list       Manage shortcuts from other devices
+  limina admin-windows on|off        Allow lock-screen and admin-window control
+  limina shutdown [--yes]            Stop capture and exit Limina cleanly
 
 EXAMPLES
   limina status
-  limina pair join 192.0.2.20 12345678
-  limina pair join --connect 192.0.2.20:7382 --code 12345678
-  limina operate desk
-  limina name set Studio
+  limina pair start --wait
+  limina pair join 12345678
   limina topology move desk --x 1920 --y 0
   limina remote-unlock on --grace-ms 60000
   limina capture off
@@ -75,7 +70,7 @@ pub(crate) enum CommandLine {
         /// Print the status as pretty JSON instead of the human summary.
         #[arg(long, conflicts_with = "verbose")]
         json: bool,
-        /// Include detailed role, field, ID, and capability information.
+        /// Include detailed role, field, and ID information.
         #[arg(long)]
         verbose: bool,
     },
@@ -207,8 +202,13 @@ pub(crate) enum CommandLine {
         #[arg(value_enum)]
         action: ToggleAction,
         /// Keep the authenticated remote input source after unlock (valid with `on`).
-        #[arg(long)]
-        keep_after_unlock: bool,
+        #[arg(
+            long,
+            value_name = "BOOL",
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        keep_after_unlock: Option<bool>,
         /// Remote-unlock grace in milliseconds (0..=300000, valid with `on`).
         #[arg(long, value_name = "MS")]
         grace_ms: Option<u64>,
@@ -216,9 +216,9 @@ pub(crate) enum CommandLine {
         #[arg(long)]
         json: bool,
     },
-    /// Enable the installed Windows service's privileged helper for lock/UAC.
+    /// Allow lock-screen and admin-window control on Windows.
     AdminWindows {
-        /// Accept (`on`) or refuse (`off`) privileged helper mode.
+        /// Accept (`on`) or refuse (`off`) Windows system control.
         #[arg(value_enum)]
         action: ToggleAction,
         /// Emit machine-readable JSON.
@@ -607,10 +607,10 @@ pub(crate) enum PairCommand {
     },
     /// Connect to another device with a pairing code (alias for connect).
     Join {
-        /// Pairing address; port 7382 is used when omitted.
+        /// Pairing address; omit it to find the device currently showing a code.
         #[arg(value_name = "ADDRESS", conflicts_with = "connect")]
         address: Option<String>,
-        /// The 8-digit code shown by the other device.
+        /// The 8-digit code shown by the other device. A lone 8-digit positional is treated as the code.
         #[arg(value_name = "CODE", conflicts_with_all = ["code", "code_stdin"])]
         join_code: Option<String>,
         /// Pairing address (loopback or LAN).
@@ -916,7 +916,7 @@ mod tests {
             parse_cli(&["limina", "remote-unlock", "on"]),
             CommandLine::RemoteUnlock {
                 action: ToggleAction::On,
-                keep_after_unlock: false,
+                keep_after_unlock: None,
                 grace_ms: None,
                 json: false
             }
@@ -925,7 +925,7 @@ mod tests {
             parse_cli(&["limina", "remote-unlock", "on", "--keep-after-unlock"]),
             CommandLine::RemoteUnlock {
                 action: ToggleAction::On,
-                keep_after_unlock: true,
+                keep_after_unlock: Some(true),
                 grace_ms: None,
                 json: false
             }
@@ -934,7 +934,7 @@ mod tests {
             parse_cli(&["limina", "remote-unlock", "off"]),
             CommandLine::RemoteUnlock {
                 action: ToggleAction::Off,
-                keep_after_unlock: false,
+                keep_after_unlock: None,
                 grace_ms: None,
                 json: false
             }
@@ -951,9 +951,33 @@ mod tests {
             ]),
             CommandLine::RemoteUnlock {
                 action: ToggleAction::On,
-                keep_after_unlock: true,
+                keep_after_unlock: Some(true),
                 grace_ms: Some(60_000),
                 json: true
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&[
+                "limina",
+                "remote-unlock",
+                "on",
+                "--keep-after-unlock",
+                "false"
+            ]),
+            CommandLine::RemoteUnlock {
+                action: ToggleAction::On,
+                keep_after_unlock: Some(false),
+                grace_ms: None,
+                json: false
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "remote-unlock", "on", "--grace-ms", "5000"]),
+            CommandLine::RemoteUnlock {
+                action: ToggleAction::On,
+                keep_after_unlock: None,
+                grace_ms: Some(5_000),
+                json: false
             }
         ));
         assert!(
@@ -1516,16 +1540,18 @@ mod tests {
         let mut command = Cli::command();
         let help = command.render_help().to_string();
         for heading in [
-            "CORE SETUP & USE",
-            "DAILY CONTROL",
-            "LOCAL SETTINGS",
-            "DIAGNOSTICS & ADMIN",
+            "STATUS & DIAGNOSTICS",
+            "PAIRING & NETWORKS",
+            "TOPOLOGY & SWITCHING",
+            "SETTINGS",
             "EXAMPLES",
         ] {
             assert!(help.contains(heading), "help missing heading {heading}");
         }
-        assert!(help.contains("limina pair join --connect"));
+        assert!(help.contains("limina pair join <CODE>"));
+        assert!(help.contains("limina pair join 12345678"));
         assert!(help.contains("limina capture off"));
+        assert!(!help.contains("privileged helper"));
         for hidden in [
             "edge",
             "layout",

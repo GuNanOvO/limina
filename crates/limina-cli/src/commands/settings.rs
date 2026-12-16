@@ -126,10 +126,10 @@ pub(crate) fn update_focus_lock(socket: &Path, locked: bool, json: bool) -> Exit
 
 fn remote_unlock_patch(
     enabled: bool,
-    keep_after_unlock: bool,
+    keep_after_unlock: Option<bool>,
     grace_ms: Option<u64>,
 ) -> Result<SettingsPatch, String> {
-    if !enabled && keep_after_unlock {
+    if !enabled && keep_after_unlock == Some(true) {
         return Err("--keep-after-unlock is only valid with `remote-unlock on`".to_owned());
     }
     if !enabled && grace_ms.is_some() {
@@ -138,10 +138,18 @@ fn remote_unlock_patch(
     if grace_ms.is_some_and(|milliseconds| milliseconds > 300_000) {
         return Err("--grace-ms must be between 0 and 300000 milliseconds".to_owned());
     }
+    // Omitted means "leave the existing value alone". Turning remote unlock
+    // off always clears the follow-up option in the daemon; keep the patch
+    // explicit so a later `on` cannot resurrect it.
+    let keep_after_unlock = if enabled {
+        keep_after_unlock
+    } else {
+        Some(false)
+    };
     Ok(SettingsPatch {
         remote_unlock: Some(enabled),
         remote_unlock_grace_ms: grace_ms,
-        remote_unlock_keep_after_unlock: Some(enabled && keep_after_unlock),
+        remote_unlock_keep_after_unlock: keep_after_unlock,
         ..SettingsPatch::default()
     })
 }
@@ -149,7 +157,7 @@ fn remote_unlock_patch(
 pub(crate) fn update_remote_unlock(
     socket: &Path,
     enabled: bool,
-    keep_after_unlock: bool,
+    keep_after_unlock: Option<bool>,
     grace_ms: Option<u64>,
     json: bool,
 ) -> ExitCode {
@@ -200,9 +208,25 @@ pub(crate) fn name_command(socket: &Path, action: NameCommand) -> ExitCode {
     }
 }
 
+fn shown_or_none(value: &str) -> &str {
+    let value = value.trim();
+    if value.is_empty() { "none" } else { value }
+}
+
+fn conflict_lines(status: &limina_ipc::Status) -> Vec<String> {
+    vec![
+        format!(
+            "mode:              {}",
+            shown_or_none(&status.conflict_mode)
+        ),
+        format!("cooldown_ms:       {} ms", status.conflict_cooldown_ms),
+        format!("pointer_preempts:  {}", status.conflict_pointer_preempts),
+    ]
+}
+
 fn conflict_json(status: &limina_ipc::Status) -> serde_json::Value {
     serde_json::json!({
-        "mode": status.conflict_mode,
+        "mode": shown_or_none(&status.conflict_mode),
         "cooldown_ms": status.conflict_cooldown_ms,
         "pointer_preempts": status.conflict_pointer_preempts,
     })
@@ -216,9 +240,9 @@ pub(crate) fn conflict_command(socket: &Path, action: ConflictCommand) -> ExitCo
                 if json {
                     json_or_fail(&value)
                 } else {
-                    println!("mode:              {}", status.conflict_mode);
-                    println!("cooldown_ms:       {}", status.conflict_cooldown_ms);
-                    println!("pointer_preempts:  {}", status.conflict_pointer_preempts);
+                    for line in conflict_lines(&status) {
+                        println!("{line}");
+                    }
                     ExitCode::SUCCESS
                 }
             }
@@ -249,17 +273,34 @@ pub(crate) fn conflict_command(socket: &Path, action: ConflictCommand) -> ExitCo
     }
 }
 
+fn emergency_lines(status: &limina_ipc::Status) -> Vec<String> {
+    vec![
+        format!("shortcut:      {}", emergency_shortcut_label(status)),
+        format!("single_key:    {}", status.emergency_single_key),
+        format!("hold_ms:       {} ms", status.emergency_hold_ms),
+        format!("double_tap_ms: {} ms", status.emergency_double_tap_ms),
+        format!(
+            "trigger_mode:  {}",
+            shown_or_none(&status.emergency_trigger_mode)
+        ),
+        format!("tap_count:     {}", status.emergency_tap_count),
+        format!("allow_inactive: {}", status.emergency_allow_inactive),
+        "behavior:      active".to_owned(),
+    ]
+}
+
 pub(crate) fn emergency_command(socket: &Path, action: EmergencyCommand) -> ExitCode {
     match action {
         EmergencyCommand::Get { json } => match fetch_status_detailed(socket) {
             Ok(status) => {
+                let trigger_mode = shown_or_none(&status.emergency_trigger_mode);
                 let value = serde_json::json!({
                     "shortcut": status.emergency_shortcut,
                     "effective_shortcut": emergency_shortcut_label(&status),
                     "single_key": status.emergency_single_key,
                     "hold_ms": status.emergency_hold_ms,
                     "double_tap_ms": status.emergency_double_tap_ms,
-                    "trigger_mode": status.emergency_trigger_mode,
+                    "trigger_mode": trigger_mode,
                     "tap_count": status.emergency_tap_count,
                     "allow_inactive": status.emergency_allow_inactive,
                     "behavior": "active",
@@ -267,14 +308,9 @@ pub(crate) fn emergency_command(socket: &Path, action: EmergencyCommand) -> Exit
                 if json {
                     json_or_fail(&value)
                 } else {
-                    println!("shortcut:      {}", emergency_shortcut_label(&status));
-                    println!("single_key:    {}", status.emergency_single_key);
-                    println!("hold_ms:       {}", status.emergency_hold_ms);
-                    println!("double_tap_ms: {}", status.emergency_double_tap_ms);
-                    println!("trigger_mode:  {}", status.emergency_trigger_mode);
-                    println!("tap_count:     {}", status.emergency_tap_count);
-                    println!("allow_inactive: {}", status.emergency_allow_inactive);
-                    println!("behavior:      active");
+                    for line in emergency_lines(&status) {
+                        println!("{line}");
+                    }
                     ExitCode::SUCCESS
                 }
             }
@@ -416,7 +452,7 @@ fn watchdog_json(status: &limina_ipc::Status) -> serde_json::Value {
         "enabled": status.watchdog_enabled,
         "timeout_ms": status.watchdog_timeout_ms,
         "threshold": status.watchdog_threshold,
-        "last_action": status.watchdog_last_action,
+        "last_action": shown_or_none(&status.watchdog_last_action),
         "behavior": watchdog_behavior(status),
     })
 }
@@ -424,9 +460,12 @@ fn watchdog_json(status: &limina_ipc::Status) -> serde_json::Value {
 fn watchdog_lines(status: &limina_ipc::Status) -> Vec<String> {
     vec![
         format!("enabled:    {}", status.watchdog_enabled),
-        format!("timeout_ms: {}", status.watchdog_timeout_ms),
+        format!("timeout_ms: {} ms", status.watchdog_timeout_ms),
         format!("threshold:  {}", status.watchdog_threshold),
-        format!("last_action: {}", status.watchdog_last_action),
+        format!(
+            "last_action: {}",
+            shown_or_none(&status.watchdog_last_action)
+        ),
         format!("behavior:   {}", watchdog_behavior(status)),
     ]
 }
@@ -487,6 +526,11 @@ mod tests {
         assert_eq!(value["mode"], "blend");
         assert_eq!(value["cooldown_ms"], 1500);
         assert_eq!(value["pointer_preempts"], true);
+        let empty = limina_ipc::Status::default();
+        assert_eq!(conflict_json(&empty)["mode"], "none");
+        let lines = conflict_lines(&empty).join("\n");
+        assert!(lines.contains("mode:              none"));
+        assert!(lines.contains("cooldown_ms:       0 ms"));
     }
 
     #[test]
@@ -501,7 +545,16 @@ mod tests {
         assert_eq!(watchdog_json(&status)["behavior"], "disabled");
         let lines = watchdog_lines(&status).join("\n");
         assert!(lines.contains("behavior:   disabled"));
+        assert!(lines.contains("timeout_ms: 2000 ms"));
         assert!(!lines.contains("behavior:   active"));
+
+        status.watchdog_last_action.clear();
+        assert_eq!(watchdog_json(&status)["last_action"], "none");
+        assert!(
+            watchdog_lines(&status)
+                .join("\n")
+                .contains("last_action: none")
+        );
 
         status.watchdog_enabled = true;
         assert_eq!(watchdog_json(&status)["behavior"], "active");
@@ -513,35 +566,51 @@ mod tests {
     }
 
     #[test]
+    fn emergency_get_formats_units_and_none_placeholders() {
+        let lines = emergency_lines(&limina_ipc::Status::default()).join("\n");
+        assert!(lines.contains("hold_ms:       0 ms"));
+        assert!(lines.contains("double_tap_ms: 0 ms"));
+        assert!(lines.contains("trigger_mode:  none"));
+    }
+
+    #[test]
     fn remote_unlock_patch_round_trips_keep_after_unlock_and_rejects_off_flag() {
-        let patch = remote_unlock_patch(true, true, None).expect("keep enabled");
+        let patch = remote_unlock_patch(true, Some(true), None).expect("keep enabled");
         assert_eq!(patch.remote_unlock, Some(true));
         assert_eq!(patch.remote_unlock_keep_after_unlock, Some(true));
         assert_eq!(patch.remote_unlock_grace_ms, None);
-        let patch = remote_unlock_patch(false, false, None).expect("off path");
+        let patch = remote_unlock_patch(true, None, None).expect("preserve keep");
+        assert_eq!(patch.remote_unlock_keep_after_unlock, None);
+        let patch = remote_unlock_patch(false, None, None).expect("off path");
         assert_eq!(patch.remote_unlock, Some(false));
         assert_eq!(patch.remote_unlock_keep_after_unlock, Some(false));
         assert_eq!(patch.remote_unlock_grace_ms, None);
-        let error = remote_unlock_patch(false, true, None).expect_err("off with keep flag");
+        let error = remote_unlock_patch(false, Some(true), None).expect_err("off with keep flag");
         assert!(error.contains("--keep-after-unlock"));
+        let patch =
+            remote_unlock_patch(false, Some(false), None).expect("off with explicit keep false");
+        assert_eq!(patch.remote_unlock_keep_after_unlock, Some(false));
     }
 
     #[test]
     fn remote_unlock_grace_is_optional_bounded_and_rejected_with_off() {
-        let patch = remote_unlock_patch(true, false, Some(0)).expect("zero grace");
+        let patch = remote_unlock_patch(true, Some(false), Some(0)).expect("zero grace");
         assert_eq!(patch.remote_unlock, Some(true));
         assert_eq!(patch.remote_unlock_keep_after_unlock, Some(false));
         assert_eq!(patch.remote_unlock_grace_ms, Some(0));
-        let patch = remote_unlock_patch(true, true, Some(300_000)).expect("maximum grace");
+        let patch = remote_unlock_patch(true, Some(true), Some(300_000)).expect("maximum grace");
         assert_eq!(patch.remote_unlock, Some(true));
         assert_eq!(patch.remote_unlock_keep_after_unlock, Some(true));
         assert_eq!(patch.remote_unlock_grace_ms, Some(300_000));
-        let patch = remote_unlock_patch(true, false, None).expect("preserve grace");
+        let patch = remote_unlock_patch(true, None, Some(5_000)).expect("preserve keep");
+        assert_eq!(patch.remote_unlock_keep_after_unlock, None);
+        assert_eq!(patch.remote_unlock_grace_ms, Some(5_000));
+        let patch = remote_unlock_patch(true, Some(false), None).expect("preserve grace");
         assert_eq!(patch.remote_unlock_grace_ms, None);
-        let error = remote_unlock_patch(true, false, Some(300_001)).expect_err("too large");
+        let error = remote_unlock_patch(true, Some(false), Some(300_001)).expect_err("too large");
         assert!(error.contains("--grace-ms"));
         assert!(error.contains("300000"));
-        let error = remote_unlock_patch(false, false, Some(1000)).expect_err("off with grace");
+        let error = remote_unlock_patch(false, None, Some(1000)).expect_err("off with grace");
         assert!(error.contains("--grace-ms"));
         assert!(error.contains("remote-unlock on"));
     }
