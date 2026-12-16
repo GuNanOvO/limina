@@ -11,6 +11,7 @@ const CLIPBOARD_ACTIVE_LIMIT: usize = 64;
 const CLIPBOARD_INCOMING_LIMIT: usize = 8;
 pub(super) const CLIPBOARD_INCOMING_BYTES_LIMIT: usize = CLIPBOARD_MAX_BYTES * 2;
 const CLIPBOARD_INCOMING_TTL: Duration = Duration::from_secs(30);
+pub(super) const CLIPBOARD_APPLIED_TTL: Duration = Duration::from_secs(3);
 const CLIPBOARD_APPLIED_HASH_LIMIT: usize = 64;
 
 pub(super) struct PendingRemoteClipboard {
@@ -71,18 +72,35 @@ impl Runtime {
             .fold(0usize, usize::saturating_add)
     }
 
-    fn remember_applied_clipboard_hash(&mut self, hash: [u8; 32]) {
-        if self.clipboard_applied.contains(&hash) {
-            return;
+    fn expire_applied_clipboard_hashes(&mut self, now: Instant) {
+        while self.clipboard_applied.front().is_some_and(|(_, recorded)| {
+            now.saturating_duration_since(*recorded) >= CLIPBOARD_APPLIED_TTL
+        }) {
+            self.clipboard_applied.pop_front();
         }
+    }
+
+    fn remember_applied_clipboard_hash(&mut self, hash: [u8; 32]) {
+        let now = Instant::now();
+        self.expire_applied_clipboard_hashes(now);
+        self.clipboard_applied.retain(|(seen, _)| *seen != hash);
         if self.clipboard_applied.len() >= CLIPBOARD_APPLIED_HASH_LIMIT {
             self.clipboard_applied.pop_front();
         }
-        self.clipboard_applied.push_back(hash);
+        self.clipboard_applied.push_back((hash, now));
     }
 
-    fn applied_clipboard_hash(&self, hash: &[u8; 32]) -> bool {
-        self.clipboard_applied.contains(hash)
+    fn take_applied_clipboard_hash(&mut self, hash: &[u8; 32]) -> bool {
+        self.expire_applied_clipboard_hashes(Instant::now());
+        let Some(index) = self
+            .clipboard_applied
+            .iter()
+            .position(|(seen, _)| seen == hash)
+        else {
+            return false;
+        };
+        self.clipboard_applied.remove(index);
+        true
     }
 
     pub(super) fn expire_clipboard_incoming(&mut self, now: Instant) {
@@ -126,10 +144,10 @@ impl Runtime {
         self.remember_applied_clipboard_hash(pending.offer.sha256);
     }
 
-    /// Forward text captured by a helper (for example the Windows clipboard
-    /// listener) into the normal mesh clipboard transfer path. Remote text is
-    /// filtered by the shared hash/transfer latch and bounded applied-hash
-    /// history so it never echoes back even when another offer interleaves.
+    /// Forward text captured by a helper into the normal mesh clipboard
+    /// transfer path. Text just applied from a remote peer is suppressed once
+    /// within the short echo window so the helper's clipboard notification
+    /// does not echo back, while a later deliberate re-copy still syncs.
     pub(super) async fn on_helper_clipboard_text(&mut self, text: String) -> bool {
         if !self.clipboard_enabled {
             return false;
@@ -141,7 +159,7 @@ impl Runtime {
         self.expire_clipboard_incoming(Instant::now());
         let bytes = text.as_bytes();
         let digest = clipboard_sha256(bytes);
-        if self.applied_clipboard_hash(&digest) {
+        if self.take_applied_clipboard_hash(&digest) {
             return false;
         }
         let mut offer = None;
@@ -252,7 +270,15 @@ impl Runtime {
             {
                 self.forget_clipboard_transfer(*transfer_id);
             }
-            ClipboardMessage::Complete { .. } | ClipboardMessage::Cancel { .. } => return,
+            ClipboardMessage::Complete { .. } => return,
+            ClipboardMessage::Cancel { transfer_id, .. } => {
+                // A local bridge may cancel an inbound remote transfer after
+                // its assembly times out; Cancel carries no payload.
+                if !self.clipboard_active.contains_key(transfer_id) {
+                    return;
+                }
+                self.forget_clipboard_transfer(*transfer_id);
+            }
             ClipboardMessage::Chunk(_) => {}
         }
         self.mesh
@@ -329,7 +355,7 @@ impl Runtime {
                             || next.is_none_or(|next| {
                                 next > pending.offer.total as usize
                                     || next > CLIPBOARD_MAX_BYTES
-                                    || other_bytes.saturating_add(chunk.data.len())
+                                    || other_bytes.saturating_add(next)
                                         > CLIPBOARD_INCOMING_BYTES_LIMIT
                             })
                         {
@@ -360,7 +386,9 @@ impl Runtime {
                 }
             }
             ClipboardMessage::Cancel { transfer_id, .. } => {
-                if self.clipboard_active.get(transfer_id) != Some(&peer) {
+                let owned_inbound = self.clipboard_active.get(transfer_id) == Some(&peer);
+                let owned_outbound = self.clipboard_active.get(transfer_id) == Some(&self.local);
+                if !owned_inbound && !owned_outbound {
                     return;
                 }
                 self.forget_clipboard_transfer(*transfer_id);

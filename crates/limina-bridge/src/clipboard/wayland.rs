@@ -233,10 +233,7 @@ impl ClipboardState {
     }
 
     pub(super) fn tick(&mut self) {
-        let expired = self.assembly.expire(Instant::now());
-        for id in expired {
-            eprintln!("limina-bridge: clipboard transfer {} timed out", hex_id(id));
-        }
+        cancel_expired_assemblies(&mut self.assembly, &self.outbound, Instant::now());
         self.capture_threads.retain(|handle| !handle.is_finished());
         self.serve_threads.retain(|handle| !handle.is_finished());
         if self.stop.load(Ordering::Relaxed) {
@@ -694,6 +691,31 @@ impl Dispatch<WlrSource, ()> for ClipboardState {
     }
 }
 
+fn cancel_expired_assemblies(
+    assembly: &mut Assembler,
+    outbound: &SyncSender<ClipboardMessage>,
+    now: Instant,
+) {
+    for transfer_id in assembly.expire(now) {
+        eprintln!(
+            "limina-bridge: clipboard transfer {} timed out",
+            hex_id(transfer_id)
+        );
+        let cancel = ClipboardMessage::Cancel {
+            transfer_id,
+            reason: "clipboard transfer timed out".to_owned(),
+        };
+        match outbound.try_send(cancel) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => eprintln!(
+                "limina-bridge: clipboard cancel queue full; dropping cancel for {}",
+                hex_id(transfer_id)
+            ),
+            Err(TrySendError::Disconnected(_)) => {}
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Data transfer threads
 // ---------------------------------------------------------------------------
@@ -856,4 +878,48 @@ fn serve_source(fd: OwnedFd, payload: &[u8], stop: &AtomicBool) {
 fn set_nonblocking(fd: &File) -> io::Result<()> {
     let flags = fcntl_getfl(fd).map_err(io::Error::from)?;
     fcntl_setfl(fd, flags | OFlags::NONBLOCK).map_err(io::Error::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use limina_proto::{ClipboardKind, ClipboardOffer, PeerId};
+
+    #[test]
+    fn assembly_timeout_sends_cancel_and_removes_the_transfer() {
+        let id = [0x71; 16];
+        let offer = ClipboardOffer {
+            transfer_id: id,
+            origin: PeerId([0x22; 16]),
+            kind: ClipboardKind::Text,
+            mime: "text/plain".to_owned(),
+            mimes: vec!["text/plain".to_owned()],
+            total: 4,
+            sha256: [0x33; 32],
+            files: Vec::new(),
+        };
+        let now = Instant::now();
+        let mut assembly = Assembler::default();
+        assembly.begin(offer, now).expect("offer admitted");
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+
+        cancel_expired_assemblies(&mut assembly, &tx, now);
+        assert!(rx.try_recv().is_err(), "live transfer must not cancel");
+
+        cancel_expired_assemblies(&mut assembly, &tx, now + Duration::from_secs(31));
+        match rx.try_recv().expect("timeout cancel sent") {
+            ClipboardMessage::Cancel {
+                transfer_id,
+                reason,
+            } => {
+                assert_eq!(transfer_id, id);
+                assert!(reason.contains("timed out"), "reason was {reason:?}");
+            }
+            other => panic!("expected cancel, got {other:?}"),
+        }
+        assert_eq!(
+            assembly.expire(now + Duration::from_secs(32)),
+            Vec::<[u8; 16]>::new()
+        );
+    }
 }

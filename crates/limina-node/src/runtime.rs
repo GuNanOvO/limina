@@ -800,7 +800,7 @@ struct Runtime {
     clipboard_enabled: bool,
     clipboard_tx: broadcast::Sender<ClipboardMessage>,
     clipboard_dedupe: ClipboardDedupe,
-    clipboard_applied: std::collections::VecDeque<[u8; 32]>,
+    clipboard_applied: std::collections::VecDeque<([u8; 32], Instant)>,
     clipboard_active: HashMap<[u8; 16], PeerId>,
     clipboard_incoming: HashMap<[u8; 16], clipboard::PendingRemoteClipboard>,
     shutdown_requested: bool,
@@ -8223,7 +8223,7 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
-    async fn completed_clipboard_text_is_single_use_and_echo_is_suppressed() {
+    async fn completed_clipboard_text_suppresses_one_echo_then_allows_recopy() {
         let FakeHelper {
             handle, clipboard, ..
         } = fake_helper();
@@ -8284,8 +8284,8 @@ mod runtime_event_tests {
             .await;
         let _ = rx.try_recv();
         assert!(
-            !runtime.on_helper_clipboard_text(text.to_owned()).await,
-            "applied remote text must stay suppressed after an intervening offer"
+            runtime.on_helper_clipboard_text(text.to_owned()).await,
+            "a deliberate re-copy after the consumed echo must sync"
         );
         assert!(
             runtime
@@ -8293,6 +8293,177 @@ mod runtime_event_tests {
                 .await
         );
         assert_eq!(runtime.clipboard_active.get(&interleave), Some(&peer));
+    }
+
+    #[tokio::test]
+    async fn applied_clipboard_echo_window_expires_for_deliberate_recopy() {
+        let FakeHelper {
+            handle, clipboard, ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard_enabled = true;
+        let mut rx = runtime.clipboard_tx.subscribe();
+        let peer = PeerId([0x99; 16]);
+        let id = [0x53; 16];
+        let text = "window text";
+
+        runtime
+            .on_remote_clipboard(peer, clipboard_text_offer(id, peer, text))
+            .await;
+        let _ = rx.try_recv();
+        runtime
+            .on_remote_clipboard(
+                peer,
+                ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
+                    transfer_id: id,
+                    offset: 0,
+                    data: text.as_bytes().to_vec(),
+                }),
+            )
+            .await;
+        let _ = rx.try_recv();
+        runtime
+            .on_remote_clipboard(peer, ClipboardMessage::Complete { transfer_id: id })
+            .await;
+        let _ = rx.try_recv();
+        assert_eq!(clipboard.take().as_deref(), Some(text));
+        assert_eq!(runtime.clipboard_applied.len(), 1);
+
+        for (_, recorded_at) in &mut runtime.clipboard_applied {
+            *recorded_at =
+                Instant::now() - super::clipboard::CLIPBOARD_APPLIED_TTL - Duration::from_millis(1);
+        }
+        let other = [0x54; 16];
+        runtime
+            .on_remote_clipboard(peer, clipboard_text_offer(other, peer, "other"))
+            .await;
+        let _ = rx.try_recv();
+        assert!(
+            runtime.on_helper_clipboard_text(text.to_owned()).await,
+            "re-copy after the echo window must sync"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_bridge_cancel_releases_remote_transfer() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard_enabled = true;
+        let mut rx = runtime.clipboard_tx.subscribe();
+        let peer = PeerId([0x9a; 16]);
+        let id = [0x55; 16];
+        runtime
+            .on_remote_clipboard(peer, clipboard_text_offer(id, peer, "data"))
+            .await;
+        let _ = rx.try_recv();
+        assert_eq!(runtime.clipboard_active.get(&id), Some(&peer));
+        runtime
+            .on_clipboard_local(ClipboardMessage::Cancel {
+                transfer_id: id,
+                reason: "assembly timed out".to_owned(),
+            })
+            .await;
+        assert!(!runtime.clipboard_active.contains_key(&id));
+        assert!(!runtime.clipboard_incoming.contains_key(&id));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_cancel_releases_local_transfer_and_notifies_subscribers() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard_enabled = true;
+        let mut rx = runtime.clipboard_tx.subscribe();
+        let peer = PeerId([0x9b; 16]);
+        let id = [0x56; 16];
+        runtime
+            .on_clipboard_local(clipboard_text_offer(id, peer, "local"))
+            .await;
+        assert_eq!(runtime.clipboard_active.get(&id), Some(&runtime.local));
+        runtime
+            .on_remote_clipboard(
+                peer,
+                ClipboardMessage::Cancel {
+                    transfer_id: id,
+                    reason: "receiver timed out".to_owned(),
+                },
+            )
+            .await;
+        assert!(!runtime.clipboard_active.contains_key(&id));
+        assert!(matches!(
+            rx.try_recv().expect("cancel forwarded"),
+            ClipboardMessage::Cancel { transfer_id, .. } if transfer_id == id
+        ));
+    }
+
+    #[tokio::test]
+    async fn incoming_clipboard_budget_counts_existing_transfer_bytes() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard_enabled = true;
+        let peer = PeerId([0x9c; 16]);
+        let other_a = [0x57; 16];
+        let other_b = [0x58; 16];
+        let target = [0x59; 16];
+        let six_mib = 6 * 1024 * 1024usize;
+        let four_mib = 4 * 1024 * 1024usize;
+        let offer = |id: [u8; 16], total: usize| limina_proto::ClipboardOffer {
+            transfer_id: id,
+            origin: peer,
+            kind: limina_proto::ClipboardKind::Text,
+            mime: "text/plain".to_owned(),
+            mimes: vec!["text/plain".to_owned()],
+            total: total as u32,
+            sha256: [0; 32],
+            files: Vec::new(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for id in [other_a, other_b] {
+            runtime.clipboard_active.insert(id, peer);
+            runtime.clipboard_incoming.insert(
+                id,
+                super::clipboard::PendingRemoteClipboard {
+                    owner: peer,
+                    offer: offer(id, 4),
+                    data: vec![0; six_mib],
+                    deadline,
+                },
+            );
+        }
+        runtime.clipboard_active.insert(target, peer);
+        runtime.clipboard_incoming.insert(
+            target,
+            super::clipboard::PendingRemoteClipboard {
+                owner: peer,
+                offer: offer(target, four_mib + 2),
+                data: vec![0; four_mib],
+                deadline,
+            },
+        );
+        runtime
+            .on_remote_clipboard(
+                peer,
+                ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
+                    transfer_id: target,
+                    offset: four_mib as u32,
+                    data: vec![1; 2],
+                }),
+            )
+            .await;
+        let total: usize = runtime
+            .clipboard_incoming
+            .values()
+            .map(|pending| pending.data.len())
+            .sum();
+        assert!(
+            total <= super::clipboard::CLIPBOARD_INCOMING_BYTES_LIMIT,
+            "incoming clipboard exceeded 16 MiB: {total}"
+        );
+        assert!(!runtime.clipboard_active.contains_key(&target));
+        assert!(!runtime.clipboard_incoming.contains_key(&target));
+        assert!(runtime.clipboard_incoming.contains_key(&other_a));
+        assert!(runtime.clipboard_incoming.contains_key(&other_b));
     }
 
     #[tokio::test]

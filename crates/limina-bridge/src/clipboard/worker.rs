@@ -25,13 +25,15 @@ use super::wayland::{
     CaptureResult, ClipboardState, DeviceHandle, ExtManager, ManagerHandle, WlrManager,
 };
 
-const REMOTE_QUEUE_CAPACITY: usize = 64;
+const REMOTE_QUEUE_CAPACITY: usize = 512;
 const CAPTURE_QUEUE_CAPACITY: usize = 4;
 const OUTBOUND_QUEUE_CAPACITY: usize = 1024;
 const EVENT_TICK: Duration = Duration::from_millis(100);
 pub(super) const READ_POLL: Duration = Duration::from_millis(100);
 const DAEMON_POLL: Duration = Duration::from_millis(250);
 const DAEMON_TIMEOUT: Duration = Duration::from_millis(500);
+const REMOTE_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+const REMOTE_ENQUEUE_POLL: Duration = Duration::from_millis(1);
 const SUBSCRIBE_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_CONTROL_LINE: usize = 8 * 1024;
@@ -298,15 +300,47 @@ fn subscribe_once(
                 if !event.message.validate() {
                     continue;
                 }
-                match tx.try_send(event.message) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) => {}
-                    Err(TrySendError::Disconnected(_)) => return Ok(()),
+                enqueue_remote(tx, event.message, stop)?;
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
                 }
             }
             Ok(None) => return Ok(()),
             Err(err) if is_timeout(&err) => {}
             Err(err) => return Err(err),
+        }
+    }
+}
+
+fn enqueue_remote(
+    tx: &calloop::channel::SyncSender<ClipboardMessage>,
+    mut message: ClipboardMessage,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let deadline = Instant::now() + REMOTE_ENQUEUE_TIMEOUT;
+    loop {
+        match tx.try_send(message) {
+            Ok(()) => return Ok(()),
+            Err(TrySendError::Disconnected(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "clipboard event receiver closed",
+                ));
+            }
+            Err(TrySendError::Full(returned)) => {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "clipboard event queue remained full",
+                    ));
+                }
+                message = returned;
+                sleep_interruptible(stop, REMOTE_ENQUEUE_POLL.min(deadline - now));
+            }
         }
     }
 }
@@ -453,7 +487,90 @@ pub(super) fn is_interrupted(err: &io::Error) -> bool {
 
 fn sleep_interruptible(stop: &AtomicBool, duration: Duration) {
     let deadline = Instant::now() + duration;
-    while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(50));
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{REMOTE_QUEUE_CAPACITY, calloop, enqueue_remote, sleep_interruptible};
+    use limina_proto::{CLIPBOARD_CHUNK_BYTES, CLIPBOARD_MAX_BYTES, ClipboardMessage};
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    fn cancel(id: [u8; 16]) -> ClipboardMessage {
+        ClipboardMessage::Cancel {
+            transfer_id: id,
+            reason: "test".to_owned(),
+        }
+    }
+
+    fn cancel_id(message: &ClipboardMessage) -> [u8; 16] {
+        match message {
+            ClipboardMessage::Cancel { transfer_id, .. } => *transfer_id,
+            other => panic!("expected cancel, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_queue_holds_a_full_clipboard_transfer() {
+        assert!(REMOTE_QUEUE_CAPACITY >= CLIPBOARD_MAX_BYTES.div_ceil(CLIPBOARD_CHUNK_BYTES) + 2);
+    }
+
+    #[test]
+    fn sleep_interruptible_honors_short_durations() {
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        sleep_interruptible(&stop, Duration::from_millis(1));
+        assert!(
+            started.elapsed() < Duration::from_millis(10),
+            "1ms sleep took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn sleep_interruptible_returns_immediately_when_stopped() {
+        let stop = AtomicBool::new(true);
+        let started = Instant::now();
+        sleep_interruptible(&stop, Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn remote_enqueue_waits_for_space_instead_of_dropping() {
+        let (tx, rx) = calloop::channel::sync_channel::<ClipboardMessage>(1);
+        tx.try_send(cancel([1; 16])).expect("prefill queue");
+        let drain = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let first = rx.recv().expect("first message");
+            let second = rx.recv().expect("second message");
+            (cancel_id(&first), cancel_id(&second))
+        });
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        enqueue_remote(&tx, cancel([2; 16]), &stop).expect("enqueue after wait");
+        assert!(started.elapsed() >= Duration::from_millis(10));
+        assert_eq!(drain.join().expect("drain thread"), ([1; 16], [2; 16]));
+    }
+
+    #[test]
+    fn remote_enqueue_stops_waiting_when_stop_is_set() {
+        let (tx, rx) = calloop::channel::sync_channel::<ClipboardMessage>(1);
+        tx.try_send(cancel([3; 16])).expect("prefill queue");
+        let stop = AtomicBool::new(true);
+        let started = Instant::now();
+        enqueue_remote(&tx, cancel([4; 16]), &stop).expect("stop cancels wait");
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert!(rx.try_recv().is_ok());
+        assert!(stop.load(std::sync::atomic::Ordering::Relaxed));
     }
 }
