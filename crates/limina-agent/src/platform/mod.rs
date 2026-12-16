@@ -10,9 +10,13 @@ mod unix;
 mod windows;
 
 #[cfg(unix)]
-pub(crate) use unix::{autostart, control, diagnostics, paths, service, setup, shutdown};
+pub(crate) use unix::{
+    autostart, control, diagnostics, paths, service, setup, shortcut_modifier_poll, shutdown,
+};
 #[cfg(windows)]
-pub(crate) use windows::{autostart, control, diagnostics, paths, service, setup, shutdown};
+pub(crate) use windows::{
+    autostart, control, diagnostics, paths, service, setup, shortcut_modifier_poll, shutdown,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SetupError {

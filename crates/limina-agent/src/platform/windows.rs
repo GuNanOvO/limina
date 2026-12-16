@@ -1,4 +1,34 @@
 #[cfg(windows)]
+pub(crate) fn shortcut_modifier_poll() -> (Vec<&'static str>, bool) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    const KEYS: &[(i32, &str)] = &[
+        (0xA0, "leftshift"),
+        (0xA1, "rshift"),
+        (0xA2, "leftctrl"),
+        (0xA3, "rctrl"),
+        (0xA4, "leftalt"),
+        (0xA5, "ralt"),
+        (0x5B, "leftsuper"),
+        (0x5C, "rsuper"),
+    ];
+    let mut pressed = Vec::new();
+    let mut any_down = false;
+    for &(vk, name) in KEYS {
+        // SAFETY: GetAsyncKeyState accepts any virtual-key code and has no
+        // pointer arguments; low bit reports a press since the previous call,
+        // high bit reports the current down state.
+        let state = unsafe { GetAsyncKeyState(vk) } as u16;
+        if state & 0x0001 != 0 {
+            pressed.push(name);
+        }
+        if state & 0x8000 != 0 {
+            any_down = true;
+        }
+    }
+    (pressed, any_down)
+}
+
+#[cfg(windows)]
 pub(crate) mod control {
     use std::io;
     use std::path::{Path, PathBuf};

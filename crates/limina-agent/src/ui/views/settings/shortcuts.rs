@@ -217,17 +217,25 @@ fn shortcut_candidate_names(filter: &str) -> Vec<&'static str> {
         .collect()
 }
 
-fn candidate_choice(captured: &[String], name: &str) -> Vec<String> {
-    let mut choice = captured.to_vec();
+fn record_precise_modifier(captured: &mut Vec<String>, name: &str) {
     if let Some(family) = modifier_family(name) {
-        if let Some(existing) = choice
+        if let Some(existing) = captured
             .iter_mut()
             .find(|slot| modifier_family(slot) == Some(family))
         {
             *existing = name.to_owned();
-        } else {
-            choice.push(name.to_owned());
+            return;
         }
+    }
+    if !captured.iter().any(|slot| slot == name) {
+        captured.push(name.to_owned());
+    }
+}
+
+fn candidate_choice(captured: &[String], name: &str) -> Vec<String> {
+    let mut choice = captured.to_vec();
+    if modifier_family(name).is_some() {
+        record_precise_modifier(&mut choice, name);
     } else if !choice.iter().any(|slot| slot.eq_ignore_ascii_case(name)) {
         choice.push(name.to_owned());
     }
@@ -241,6 +249,12 @@ fn capture_widget(
 ) -> (Option<Vec<String>>, bool) {
     let modifiers_id = egui::Id::new((
         "shortcut-capture-modifiers",
+        id_salt,
+        capture.row,
+        capture.slot,
+    ));
+    let side_modifiers_id = egui::Id::new((
+        "shortcut-capture-side-modifiers",
         id_salt,
         capture.row,
         capture.slot,
@@ -261,9 +275,12 @@ fn capture_widget(
                     .desired_width(f32::INFINITY),
             );
             if filter_response.has_focus() {
+                ui.label(secondary(t(Key::SettingsShortcutFilterHint)));
                 let current = ui.input(|input| input.modifiers);
-                ui.ctx()
-                    .data_mut(|data| data.insert_temp(modifiers_id, current));
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(modifiers_id, current);
+                    data.insert_temp(side_modifiers_id, false);
+                });
             } else {
                 let current = ui.input(|input| input.modifiers);
                 let previous = ui.ctx().data_mut(|data| {
@@ -308,22 +325,38 @@ fn capture_widget(
                         break;
                     }
                 }
-                if !finish && !had_key_event {
-                    for name in modifier_transitions(previous, current) {
-                        if let Some(family) = modifier_family(name) {
-                            if capture
-                                .captured
-                                .iter()
-                                .any(|slot| modifier_family(slot) == Some(family))
-                            {
-                                continue;
+                if !finish {
+                    let (new_side, side_any) = crate::platform::shortcut_modifier_poll();
+                    for name in &new_side {
+                        record_precise_modifier(&mut capture.captured, name);
+                    }
+                    if !had_key_event {
+                        for name in modifier_transitions(previous, current) {
+                            if let Some(family) = modifier_family(name) {
+                                if capture
+                                    .captured
+                                    .iter()
+                                    .any(|slot| modifier_family(slot) == Some(family))
+                                {
+                                    continue;
+                                }
+                            }
+                            if !capture.captured.iter().any(|slot| slot == name) {
+                                capture.captured.push(name.to_owned());
                             }
                         }
-                        if !capture.captured.iter().any(|slot| slot == name) {
-                            capture.captured.push(name.to_owned());
-                        }
                     }
-                    if !capture.captured.is_empty() && previous.any() && current.is_none() {
+                    let previous_side_any = ui.ctx().data_mut(|data| {
+                        let previous = data.get_temp::<bool>(side_modifiers_id).unwrap_or(false);
+                        data.insert_temp(side_modifiers_id, side_any);
+                        previous
+                    });
+                    let was_active = previous.any() || previous_side_any;
+                    let now_active = current.any() || side_any;
+                    if !capture.captured.is_empty()
+                        && !now_active
+                        && (was_active || !new_side.is_empty())
+                    {
                         chosen = Some(capture.captured.clone());
                         finish = true;
                     }
@@ -371,6 +404,7 @@ fn capture_widget(
     if finish || chosen.is_some() {
         ui.ctx().data_mut(|data| {
             data.remove_temp::<egui::Modifiers>(modifiers_id);
+            data.remove_temp::<bool>(side_modifiers_id);
         });
     }
     (chosen, finish)
@@ -586,6 +620,18 @@ mod tests {
         model.receiver.emergency_shortcut = crate::model::ShortcutRow::from_chord("Ctrl+Alt+F12");
         apply_emergency_capture(&mut model, 1, &["Shift".to_owned()]);
         assert_eq!(model.receiver.emergency_shortcut.chord(), "Ctrl+Shift+F12");
+    }
+
+    #[test]
+    fn precise_side_modifier_replaces_generic_family_slot() {
+        let mut captured = vec!["Ctrl".to_owned(), "a".to_owned()];
+        record_precise_modifier(&mut captured, "rctrl");
+        assert_eq!(captured, vec!["rctrl".to_owned(), "a".to_owned()]);
+        record_precise_modifier(&mut captured, "rshift");
+        assert_eq!(
+            captured,
+            vec!["rctrl".to_owned(), "a".to_owned(), "rshift".to_owned()]
+        );
     }
 
     #[test]
