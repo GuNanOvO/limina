@@ -355,6 +355,31 @@ mod tests {
     }
 
     #[test]
+    fn max_tombstone_epoch_round_trips_and_allows_activation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("networks.toml");
+        let mut store = NetworkStore::load(&path).expect("load");
+        store.ensure("closed", "Closed").expect("network");
+        store
+            .mark_closed("closed", u64::MAX)
+            .expect("authoritative tombstone must persist");
+        store.ensure("open", "Open").expect("open network");
+        store
+            .set_active(Some("open".to_owned()))
+            .expect("activation must survive a max-epoch tombstone");
+        assert_eq!(store.active(), Some("open"));
+        drop(store);
+        let reloaded = NetworkStore::load(&path).expect("reload");
+        assert_eq!(reloaded.active(), Some("open"));
+        assert_eq!(
+            reloaded
+                .get("closed")
+                .map(|network| network.membership_epoch),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
     fn legacy_placeholder_peer_names_migrate_to_unnamed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("peers.toml");

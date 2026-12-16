@@ -324,13 +324,55 @@ impl PeerStore {
     }
 }
 
+/// TOML integers are signed 64-bit, while authoritative tombstones use
+/// `u64::MAX` on the wire. Persist ordinary epochs as integers and values
+/// above `i64::MAX` as decimal strings so one closed network cannot make the
+/// whole store unwritable.
+mod epoch_serde {
+    use serde::de::{self, Visitor};
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        if *value <= i64::MAX as u64 {
+            serializer.serialize_u64(*value)
+        } else {
+            serializer.serialize_str(&value.to_string())
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+        struct EpochVisitor;
+        impl Visitor<'_> for EpochVisitor {
+            type Value = u64;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a u64 epoch or decimal string")
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<u64, E> {
+                Ok(value)
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<u64, E> {
+                u64::try_from(value).map_err(E::custom)
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<u64, E> {
+                value.parse::<u64>().map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(EpochVisitor)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkRecord {
     pub id: String,
     pub name: String,
     #[serde(default)]
     pub closed: bool,
-    #[serde(default)]
+    #[serde(default, with = "epoch_serde")]
     pub membership_epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<TopologyAnnounce>,
@@ -434,8 +476,13 @@ impl NetworkStore {
                 return Err(ConfigError::NetworkClosed);
             }
         }
+        let previous = self.active.clone();
         self.active = id;
-        self.save()
+        if let Err(err) = self.save() {
+            self.active = previous;
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn ensure(
@@ -492,18 +539,26 @@ impl NetworkStore {
     }
 
     pub fn mark_closed(&mut self, id: &str, epoch: u64) -> Result<(), ConfigError> {
-        let network = self
+        let index = self
             .networks
-            .iter_mut()
-            .find(|network| network.id == id)
+            .iter()
+            .position(|network| network.id == id)
             .ok_or(ConfigError::UnknownNetwork)?;
+        let previous = self.networks[index].clone();
+        let previous_active = self.active.clone();
+        let network = &mut self.networks[index];
         network.closed = true;
         network.membership_epoch = network.membership_epoch.max(epoch);
         network.topology = None;
         if self.active.as_deref() == Some(id) {
             self.active = None;
         }
-        self.save()
+        if let Err(err) = self.save() {
+            self.networks[index] = previous;
+            self.active = previous_active;
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn validate(&mut self) -> Result<(), ConfigError> {
