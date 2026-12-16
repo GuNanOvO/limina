@@ -100,6 +100,14 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 const SD_LISTEN_FDS_START: RawFd = 3;
+const LOCAL_POINTER_ACTIVITY_INTERVAL: Duration = Duration::from_millis(40);
+
+fn local_pointer_activity_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| {
+        now.checked_duration_since(last)
+            .is_none_or(|elapsed| elapsed >= LOCAL_POINTER_ACTIVITY_INTERVAL)
+    })
+}
 
 fn socket_activation_fd(
     listen_pid: Option<&str>,
@@ -247,6 +255,7 @@ struct ClientState {
     capture_events: Option<mpsc::Receiver<InputEvent>>,
     monitor: Option<LocalMonitor>,
     local_activity: Option<mpsc::Receiver<LocalMonitorEvent>>,
+    last_local_pointer_activity: Option<Instant>,
     monitor_requested: bool,
     /// Latest confidently observed physical input-device presence. `None`
     /// means unknown after a monitor failure, discovery error, or stop.
@@ -433,6 +442,7 @@ pub(crate) async fn handle_client(stream: UnixStream) -> io::Result<()> {
         capture_events: None,
         monitor: None,
         local_activity: None,
+        last_local_pointer_activity: None,
         monitor_requested: false,
         input_presence: None,
     };
@@ -596,6 +606,7 @@ async fn handle_monitor_local(state: &mut ClientState) -> Reply {
         old.stop();
     }
     state.local_activity = None;
+    state.last_local_pointer_activity = None;
     state.monitor_requested = true;
     state.input_presence = None;
     match discover() {
@@ -611,6 +622,7 @@ async fn handle_monitor_local(state: &mut ClientState) -> Reply {
         Ok(devices) => match LocalMonitor::start(&devices).await {
             Ok(mut new_monitor) => {
                 state.local_activity = new_monitor.take_activity();
+                state.last_local_pointer_activity = None;
                 state.monitor = Some(new_monitor);
                 state.input_presence = Some(true);
                 monitor_local_ready_reply("monitoring local input", true)
@@ -627,6 +639,7 @@ async fn handle_monitor_stop(state: &mut ClientState) -> Reply {
         old.stop();
     }
     state.local_activity = None;
+    state.last_local_pointer_activity = None;
     state.input_presence = None;
     Reply::ok("monitor stopped")
 }
@@ -805,6 +818,7 @@ async fn handle_monitor_tick(state: &mut ClientState, out: &mpsc::Sender<WireMes
                 old.stop();
             }
             state.local_activity = None;
+            state.last_local_pointer_activity = None;
             state.input_presence = None;
             if notify
                 && tokio::time::timeout(
@@ -825,6 +839,7 @@ async fn handle_monitor_tick(state: &mut ClientState, out: &mpsc::Sender<WireMes
             old.stop();
         }
         state.local_activity = None;
+        state.last_local_pointer_activity = None;
         for frame in frames {
             if tokio::time::timeout(std::time::Duration::from_secs(2), out.send(frame))
                 .await
@@ -841,6 +856,7 @@ async fn handle_monitor_tick(state: &mut ClientState, out: &mpsc::Sender<WireMes
                     old.stop();
                 }
                 state.local_activity = new_monitor.take_activity();
+                state.last_local_pointer_activity = None;
                 state.monitor = Some(new_monitor);
                 let frames = tick_presence_plan(state.input_presence, false, true);
                 state.input_presence = Some(true);
@@ -860,6 +876,7 @@ async fn handle_monitor_tick(state: &mut ClientState, out: &mpsc::Sender<WireMes
                     old.stop();
                 }
                 state.local_activity = None;
+                state.last_local_pointer_activity = None;
                 if tokio::time::timeout(
                     std::time::Duration::from_secs(2),
                     out.send(WireMessage::MonitorLost),
@@ -881,31 +898,45 @@ async fn handle_local_activity(
     activity: Option<LocalMonitorEvent>,
 ) -> bool {
     match activity {
-        Some(event) => {
-            let key = matches!(event, LocalMonitorEvent::Key(_));
+        Some(LocalMonitorEvent::Key(event)) => {
             if tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                out.send(WireMessage::LocalActivity { key }),
+                out.send(WireMessage::LocalActivity { key: true }),
             )
             .await
             .is_err()
             {
                 return false;
             }
-            if let LocalMonitorEvent::Key(event) = event {
-                if tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    out.send(WireMessage::LocalKey { event }),
-                )
-                .await
-                .is_err()
-                {
-                    return false;
-                }
+            if tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                out.send(WireMessage::LocalKey { event }),
+            )
+            .await
+            .is_err()
+            {
+                return false;
+            }
+        }
+        Some(LocalMonitorEvent::Pointer) => {
+            let now = Instant::now();
+            if !local_pointer_activity_due(state.last_local_pointer_activity, now) {
+                return true;
+            }
+            state.last_local_pointer_activity = Some(now);
+            if tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                out.send(WireMessage::LocalActivity { key: false }),
+            )
+            .await
+            .is_err()
+            {
+                return false;
             }
         }
         None => {
             state.local_activity = None;
+            state.last_local_pointer_activity = None;
             state.monitor = None;
             state.input_presence = None;
             if state.monitor_requested
@@ -986,6 +1017,7 @@ mod tests {
                 capture_events: None,
                 monitor: None,
                 local_activity: None,
+                last_local_pointer_activity: None,
                 monitor_requested: false,
                 input_presence: None,
             },
@@ -1016,6 +1048,63 @@ mod tests {
             }
             other => panic!("unexpected update: {other:?}"),
         }
+    }
+
+    #[test]
+    fn pointer_activity_window_bounds_idle_rate() {
+        let start = Instant::now();
+        let mut last = None;
+        let mut emitted = 0;
+        for offset_ms in 0..1000u64 {
+            let now = start + Duration::from_millis(offset_ms);
+            if local_pointer_activity_due(last, now) {
+                emitted += 1;
+                last = Some(now);
+            }
+        }
+        assert!(
+            emitted <= 25,
+            "emitted {emitted} pointer activities in one second"
+        );
+        assert!(local_pointer_activity_due(None, start));
+        assert!(!local_pointer_activity_due(
+            Some(start),
+            start + LOCAL_POINTER_ACTIVITY_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(local_pointer_activity_due(
+            Some(start),
+            start + LOCAL_POINTER_ACTIVITY_INTERVAL
+        ));
+        assert!(local_pointer_activity_due(
+            Some(start + Duration::from_millis(1)),
+            start
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_activity_throttles_pointer_but_not_keys() {
+        let (mut state, _prewarm_rx) = test_state(false, false);
+        let (tx, mut rx) = mpsc::channel(8);
+        assert!(handle_local_activity(&mut state, &tx, Some(LocalMonitorEvent::Pointer)).await);
+        assert_eq!(rx.try_recv(), Ok(WireMessage::LocalActivity { key: false }));
+        assert!(handle_local_activity(&mut state, &tx, Some(LocalMonitorEvent::Pointer)).await);
+        assert!(
+            rx.try_recv().is_err(),
+            "pointer inside window must be suppressed"
+        );
+
+        let key = InputEvent {
+            kind: 1,
+            code: 30,
+            value: 1,
+        };
+        assert!(handle_local_activity(&mut state, &tx, Some(LocalMonitorEvent::Key(key))).await);
+        assert_eq!(rx.try_recv(), Ok(WireMessage::LocalActivity { key: true }));
+        assert_eq!(rx.try_recv(), Ok(WireMessage::LocalKey { event: key }));
+
+        state.last_local_pointer_activity = Some(Instant::now() - LOCAL_POINTER_ACTIVITY_INTERVAL);
+        assert!(handle_local_activity(&mut state, &tx, Some(LocalMonitorEvent::Pointer)).await);
+        assert_eq!(rx.try_recv(), Ok(WireMessage::LocalActivity { key: false }));
     }
 
     #[test]

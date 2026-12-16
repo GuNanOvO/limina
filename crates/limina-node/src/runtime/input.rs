@@ -886,13 +886,13 @@ impl Runtime {
         pointer_seq: u64,
         events: Vec<InputEvent>,
     ) {
-        let active = self
+        let active_matches = self
             .network_state
             .lock()
             .expect("network state mutex")
             .active()
-            .map(ToOwned::to_owned);
-        if active.as_deref() != Some(network.as_str()) || !self.connected.contains(&peer) {
+            == Some(network.as_str());
+        if !active_matches || !self.connected.contains(&peer) {
             return;
         }
         if !self
@@ -953,28 +953,15 @@ impl Runtime {
             .refresh_inbound(peer, lease.epoch, now, LEASE_TTL_MS);
         self.session.note_remote_unlock_source(peer);
         self.clear_rejection();
-        self.mesh
-            .send(
-                peer,
-                MeshMessage::InputApplied {
-                    target: hex(&self.local.0),
-                    source: hex(&peer.0),
-                    epoch: lease.epoch,
-                    seq: pointer_seq as u32,
-                },
-            )
-            .await;
-        // UDP has its own replay window and relative motion is
-        // additive; the strict TCP sequence ordering below
-        // must not discard an out-of-order UDP frame. Doing so
-        // drops real relative displacement.
+        // UDP pointer batches are pure motion/EV_SYN (validated above). They
+        // need no TCP InputApplied confirmation, no held-key bookkeeping, and
+        // no shared-release filtering; keep this path allocation-free beyond
+        // the scaled event vector.
         if self.warp_pending {
             let room = 2048usize.saturating_sub(self.deferred_pointer.len());
             self.deferred_pointer.extend(events.into_iter().take(room));
             return;
         }
-        self.observe_inbound_held(peer, &events);
-        let events = self.filter_shared_inbound_releases(peer, now, events);
         if events.is_empty() {
             return;
         }

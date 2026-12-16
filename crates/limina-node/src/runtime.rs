@@ -1112,6 +1112,7 @@ impl Runtime {
         &mut self,
         mut helper_restart: Option<HelperRestart>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut last_status_refresh: Option<Instant> = None;
         loop {
             if self
                 .shutdown
@@ -1138,6 +1139,12 @@ impl Runtime {
                     }
                 } => Wake::HelperRestart(request),
             };
+            let hot_status_path = matches!(
+                &wake,
+                Wake::Input(Some(_))
+                    | Wake::Mesh(Some(MeshEvent::Pointer { .. }))
+                    | Wake::Control(Some(Event::LocalActivity { .. }))
+            );
             match wake {
                 Wake::Watchdog => {
                     #[cfg(unix)]
@@ -1167,7 +1174,7 @@ impl Runtime {
                 }
             }
             self.flush_focus_recovery().await;
-            self.refresh_runtime_status();
+            self.maybe_refresh_runtime_status(&mut last_status_refresh, hot_status_path);
         }
         Ok(())
     }
@@ -2264,6 +2271,82 @@ mod runtime_event_tests {
         })
         .await
         .expect("mesh connection timeout");
+    }
+
+    struct RemoteMesh {
+        peer: PeerId,
+        events: mpsc::Receiver<MeshEvent>,
+        handle: MeshHandle,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn start_remote_mesh(
+        runtime: &mut Runtime,
+        local_listen: String,
+        network: &str,
+    ) -> RemoteMesh {
+        let remote_dir = tempfile::tempdir().expect("remote tempdir");
+        let remote_identity =
+            Arc::new(Identity::load_or_create(remote_dir.path()).expect("remote identity"));
+        let remote_peer = remote_identity.peer_id();
+        let remote_listen = free_loopback_addr();
+        let remote_store = Arc::new(Mutex::new(
+            PeerStore::load(remote_dir.path().join("peers.toml")).expect("remote peer store"),
+        ));
+        let local_record = PeerRecord::new_with_cert(
+            runtime.local,
+            "local",
+            None,
+            Some(runtime.identity.tls().cert_der().to_vec()),
+        )
+        .expect("local peer record")
+        .with_address(local_listen)
+        .expect("local peer address")
+        .with_network(network)
+        .expect("local peer network");
+        remote_store
+            .lock()
+            .expect("remote peer store")
+            .upsert(local_record)
+            .expect("store local peer");
+        let remote_record = PeerRecord::new_with_cert(
+            remote_peer,
+            "remote",
+            None,
+            Some(remote_identity.tls().cert_der().to_vec()),
+        )
+        .expect("remote peer record")
+        .with_address(remote_listen.clone())
+        .expect("remote peer address")
+        .with_network(network)
+        .expect("remote peer network");
+        runtime
+            .peer_store
+            .lock()
+            .expect("peer store")
+            .upsert(remote_record)
+            .expect("store remote peer");
+        let (remote_events_tx, mut events) = mpsc::channel(64);
+        let handle = start_mesh(
+            remote_identity,
+            "remote".to_owned(),
+            network.to_owned(),
+            remote_store,
+            remote_listen.parse().expect("remote listen address"),
+            0,
+            None,
+            remote_events_tx,
+        )
+        .await
+        .expect("remote mesh starts");
+        wait_for_mesh_connected(&mut runtime.mesh_rx, remote_peer).await;
+        wait_for_mesh_connected(&mut events, runtime.local).await;
+        RemoteMesh {
+            peer: remote_peer,
+            events,
+            handle,
+            _dir: remote_dir,
+        }
     }
 
     fn allow_session(runtime: &mut Runtime) {
@@ -7042,62 +7125,12 @@ mod runtime_event_tests {
         let local_listen = free_loopback_addr();
         let mut node = test_node_with_network(None, "net", &local_listen).await;
         let runtime = &mut node.runtime;
-        let remote_dir = tempfile::tempdir().expect("remote tempdir");
-        let remote_identity =
-            Arc::new(Identity::load_or_create(remote_dir.path()).expect("remote identity"));
-        let remote_peer = remote_identity.peer_id();
-        let remote_listen = free_loopback_addr();
-        let remote_store = Arc::new(Mutex::new(
-            PeerStore::load(remote_dir.path().join("peers.toml")).expect("remote peer store"),
-        ));
-        let local_record = PeerRecord::new_with_cert(
-            runtime.local,
-            "local",
-            None,
-            Some(runtime.identity.tls().cert_der().to_vec()),
-        )
-        .expect("local peer record")
-        .with_address(local_listen)
-        .expect("local peer address")
-        .with_network("net")
-        .expect("local peer network");
-        remote_store
-            .lock()
-            .expect("remote peer store")
-            .upsert(local_record)
-            .expect("store local peer");
-        let remote_record = PeerRecord::new_with_cert(
-            remote_peer,
-            "remote",
-            None,
-            Some(remote_identity.tls().cert_der().to_vec()),
-        )
-        .expect("remote peer record")
-        .with_address(remote_listen.clone())
-        .expect("remote peer address")
-        .with_network("net")
-        .expect("remote peer network");
-        runtime
-            .peer_store
-            .lock()
-            .expect("peer store")
-            .upsert(remote_record)
-            .expect("store remote peer");
-        let (remote_events_tx, mut remote_events_rx) = mpsc::channel(64);
-        let remote_mesh = start_mesh(
-            remote_identity,
-            "remote".to_owned(),
-            "net".to_owned(),
-            remote_store,
-            remote_listen.parse().expect("remote listen address"),
-            0,
-            None,
-            remote_events_tx,
-        )
-        .await
-        .expect("remote mesh starts");
-        wait_for_mesh_connected(&mut runtime.mesh_rx, remote_peer).await;
-        wait_for_mesh_connected(&mut remote_events_rx, runtime.local).await;
+        let RemoteMesh {
+            peer: remote_peer,
+            events: mut remote_events_rx,
+            handle: remote_mesh,
+            _dir: _remote_dir,
+        } = start_remote_mesh(runtime, local_listen, "net").await;
 
         let (reply, _reply_rx) = oneshot::channel();
         runtime.pending_lease = Some(PendingLease {
@@ -7145,6 +7178,76 @@ mod runtime_event_tests {
         assert_eq!(released.3, None);
         assert_eq!(released.4, 0);
         drop(remote_mesh);
+    }
+
+    #[tokio::test]
+    async fn pointer_packets_skip_tcp_ack_and_held_allocations() {
+        let local_listen = free_loopback_addr();
+        let mut node = test_node_with_network(None, "net", &local_listen).await;
+        let runtime = &mut node.runtime;
+        let network_id = runtime
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .create_active("net")
+            .expect("active network");
+        let RemoteMesh {
+            peer,
+            events: mut remote_events,
+            handle: _remote_mesh,
+            _dir: _remote_dir,
+        } = start_remote_mesh(runtime, local_listen, "net").await;
+        allow_session(runtime);
+        runtime.connected.insert(peer);
+        runtime
+            .leases
+            .accept_claim(runtime.local, peer, 7, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("inbound lease");
+        for seq in 1..=1000u64 {
+            runtime
+                .on_pointer(peer, network_id.clone(), 7, seq, vec![rel_event(0, 1)])
+                .await;
+        }
+        assert!(
+            runtime.inbound_held.is_empty(),
+            "pure pointer packets must not allocate held-input entries"
+        );
+        let got_input_applied = tokio::time::timeout(Duration::from_millis(100), async {
+            loop {
+                match remote_events.recv().await {
+                    Some(MeshEvent::Message {
+                        message: MeshMessage::InputApplied { .. },
+                        ..
+                    }) => break true,
+                    Some(_) => {}
+                    None => break false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            !got_input_applied,
+            "pure pointer packets must not emit TCP InputApplied"
+        );
+    }
+
+    #[tokio::test]
+    async fn hot_input_wakes_do_not_rebuild_status_every_event() {
+        let node = test_node(None).await;
+        let runtime = &node.runtime;
+        let before = super::status::status_refresh_calls();
+        let mut last = Some(Instant::now());
+        for _ in 0..1000 {
+            runtime.maybe_refresh_runtime_status(&mut last, true);
+        }
+        assert_eq!(
+            super::status::status_refresh_calls(),
+            before,
+            "hot pointer wakes inside the throttle window must not rebuild status"
+        );
+        runtime.maybe_refresh_runtime_status(&mut last, false);
+        assert_eq!(super::status::status_refresh_calls(), before + 1);
     }
 
     #[tokio::test]

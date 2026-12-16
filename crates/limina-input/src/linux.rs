@@ -10,6 +10,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use evdev::uinput::VirtualDevice;
 use evdev::{
@@ -127,6 +128,15 @@ impl Drop for GrabbedDevice {
     }
 }
 
+const LOCAL_POINTER_ACTIVITY_INTERVAL: Duration = Duration::from_millis(40);
+
+fn pointer_activity_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| {
+        now.checked_duration_since(last)
+            .is_none_or(|elapsed| elapsed >= LOCAL_POINTER_ACTIVITY_INTERVAL)
+    })
+}
+
 /// Read-only local activity watcher. It never grabs a device, so the
 /// compositor keeps receiving local input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,10 +160,12 @@ impl LocalMonitor {
         }
         let sender = Arc::new(tokio::sync::Mutex::new(Some(activity)));
         let active = Arc::new(AtomicUsize::new(streams.len()));
+        let pointer_activity = Arc::new(StdMutex::new(None::<Instant>));
         let mut tasks = Vec::with_capacity(streams.len());
         for stream in streams {
             let sender = sender.clone();
             let active = active.clone();
+            let pointer_activity = pointer_activity.clone();
             tasks.push(tokio::spawn(async move {
                 let mut stream = stream;
                 while let Ok(event) = stream.next_event().await {
@@ -163,7 +175,16 @@ impl LocalMonitor {
                         // Absolute pointers (tablets, touchpads) count as
                         // local pointer activity too; `is_pointer_motion`
                         // treats EV_ABS the same way for remote injection.
-                        EV_REL | EV_ABS => LocalMonitorEvent::Pointer,
+                        EV_REL | EV_ABS => {
+                            let now = Instant::now();
+                            let mut last = pointer_activity.lock().expect("pointer activity mutex");
+                            if !pointer_activity_due(*last, now) {
+                                continue;
+                            }
+                            *last = Some(now);
+                            drop(last);
+                            LocalMonitorEvent::Pointer
+                        }
                         _ => continue,
                     };
                     let tx = sender.lock().await.clone();
@@ -1020,6 +1041,36 @@ mod tests {
         let axes = pointer_relative_axes();
         assert!(axes.contains(RelativeAxisCode(REL_WHEEL_HI_RES)));
         assert!(axes.contains(RelativeAxisCode(REL_HWHEEL_HI_RES)));
+    }
+
+    #[test]
+    fn pointer_activity_is_coalesced_to_at_most_25hz() {
+        let start = Instant::now();
+        let mut last = None;
+        let mut emitted = 0;
+        for offset_ms in 0..1000u64 {
+            let now = start + Duration::from_millis(offset_ms);
+            if pointer_activity_due(last, now) {
+                emitted += 1;
+                last = Some(now);
+            }
+        }
+        assert!(
+            emitted <= 25,
+            "emitted {emitted} pointer activities in one second"
+        );
+        assert!(!pointer_activity_due(
+            Some(start),
+            start + Duration::from_millis(39)
+        ));
+        assert!(pointer_activity_due(
+            Some(start),
+            start + LOCAL_POINTER_ACTIVITY_INTERVAL
+        ));
+        assert!(pointer_activity_due(
+            Some(start + Duration::from_millis(1)),
+            start
+        ));
     }
 
     #[test]

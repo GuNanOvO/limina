@@ -2,8 +2,40 @@
 
 use super::*;
 
+pub(super) const HOT_STATUS_REFRESH_INTERVAL: Duration = Duration::from_millis(200);
+
+pub(super) fn status_refresh_due(hot: bool, last: Option<Instant>, now: Instant) -> bool {
+    !hot || last
+        .is_none_or(|last| now.saturating_duration_since(last) >= HOT_STATUS_REFRESH_INTERVAL)
+}
+
+#[cfg(test)]
+thread_local! {
+    static STATUS_REFRESH_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn status_refresh_calls() -> u64 {
+    STATUS_REFRESH_CALLS.with(|calls| calls.get())
+}
+
 impl Runtime {
+    pub(super) fn maybe_refresh_runtime_status(
+        &self,
+        last_refresh: &mut Option<Instant>,
+        hot: bool,
+    ) {
+        let now = Instant::now();
+        if !status_refresh_due(hot, *last_refresh, now) {
+            return;
+        }
+        self.refresh_runtime_status();
+        *last_refresh = Some(now);
+    }
+
     pub(super) fn refresh_runtime_status(&self) {
+        #[cfg(test)]
+        STATUS_REFRESH_CALLS.with(|calls| calls.set(calls.get() + 1));
         let presence = match self.network_presence {
             NetworkPresence::Active => "active",
             NetworkPresence::Away => "away",
@@ -109,5 +141,28 @@ impl Runtime {
             status.watchdog_threshold = self.settings.watchdog_threshold;
             status.local_name = Some(self.name.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hot_status_refreshes_are_throttled_to_the_interval() {
+        let now = Instant::now();
+        assert!(status_refresh_due(true, None, now));
+        assert!(!status_refresh_due(true, Some(now), now));
+        assert!(!status_refresh_due(
+            true,
+            Some(now),
+            now + HOT_STATUS_REFRESH_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(status_refresh_due(
+            true,
+            Some(now),
+            now + HOT_STATUS_REFRESH_INTERVAL
+        ));
+        assert!(status_refresh_due(false, Some(now), now));
     }
 }
