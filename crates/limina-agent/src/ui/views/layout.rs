@@ -41,7 +41,7 @@ fn draw_legend_swatch(ui: &mut egui::Ui, solid: bool) {
                 egui::pos2(rect.left() + 2.0, y),
                 egui::pos2(rect.right() - 2.0, y),
             ],
-            egui::Stroke::new(2.0_f32, ACCENT),
+            egui::Stroke::new(2.0_f32, accent()),
         );
     } else {
         let card = rect.shrink(2.0);
@@ -54,7 +54,7 @@ fn draw_legend_swatch(ui: &mut egui::Ui, solid: bool) {
         for (start, end) in points {
             painter.add(egui::Shape::dashed_line(
                 &[start, end],
-                egui::Stroke::new(1.0_f32, MUTED),
+                egui::Stroke::new(1.0_f32, muted_tone()),
                 4.0,
                 3.0,
             ));
@@ -80,30 +80,40 @@ fn copy_id_button(ui: &mut egui::Ui, id: &str) -> bool {
         egui::Id::new(("copy-id-button", id)),
         egui::Sense::click(),
     );
-    let hovered = response.hovered();
-    let border = if hovered { ACCENT } else { MUTED };
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, t(Key::CommonCopyId))
+    });
+    let hovered = response.hovered() || response.has_focus();
+    let border = if hovered { accent() } else { ink() };
     let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        0.0,
-        if hovered {
-            egui::Color32::from_rgb(251, 244, 245)
-        } else {
-            CANVAS
-        },
-    );
+    painter.rect_filled(rect, 0.0, if hovered { accent_soft() } else { card_bg() });
     painter.rect_stroke(
         rect,
         0.0,
-        egui::Stroke::new(1.0_f32, border),
+        egui::Stroke::new(
+            if response.has_focus() {
+                2.5_f32
+            } else {
+                1.5_f32
+            },
+            border,
+        ),
         egui::StrokeKind::Inside,
     );
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            0.0,
+            egui::Stroke::new(2.5_f32, focus_ring()),
+            egui::StrokeKind::Inside,
+        );
+    }
     let center = rect.center();
     let back = egui::Rect::from_min_size(center + egui::vec2(-6.0, -6.0), egui::vec2(8.0, 8.0));
     let front = egui::Rect::from_min_size(center + egui::vec2(-2.0, -2.0), egui::vec2(8.0, 8.0));
-    let icon = egui::Stroke::new(1.2_f32, if hovered { INK } else { MUTED });
+    let icon = egui::Stroke::new(1.2_f32, if hovered { ink() } else { muted_tone() });
     painter.rect_stroke(back, 1.0, icon, egui::StrokeKind::Inside);
-    painter.rect_filled(front, 1.0, CANVAS);
+    painter.rect_filled(front, 1.0, card_bg());
     painter.rect_stroke(front, 1.0, icon, egui::StrokeKind::Inside);
     response.on_hover_text(t(Key::CommonCopyId)).clicked()
 }
@@ -337,8 +347,8 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     ui.add_space(12.0);
     let Some(active) = model.server.status.active_network.clone() else {
         egui::Frame::new()
-            .fill(CANVAS)
-            .stroke(egui::Stroke::new(1.5_f32, INK))
+            .fill(card_bg())
+            .stroke(egui::Stroke::new(1.0_f32, divider()))
             .corner_radius(0)
             .inner_margin(egui::Margin::same(20))
             .show(ui, |ui| {
@@ -454,7 +464,7 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
     let topology = match limina_layout::Topology::from_announcement(announce) {
         Ok(topology) => topology,
         Err(_) => {
-            ui.label(egui::RichText::new(t(Key::LayoutInvalid)).color(ERROR));
+            ui.label(egui::RichText::new(t(Key::LayoutInvalid)).color(error_tone()));
             return;
         }
     };
@@ -520,15 +530,15 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             let full_id = peer_hex(node.peer);
             egui::Frame::new()
                 .fill(if !available {
-                    egui::Color32::from_rgb(238, 236, 237)
+                    disabled_bg()
                 } else if is_local {
-                    egui::Color32::from_rgb(251, 244, 245)
+                    accent_soft()
                 } else {
-                    CANVAS
+                    card_bg()
                 })
                 .stroke(egui::Stroke::new(
                     if is_local { 2.0_f32 } else { 1.2_f32 },
-                    if is_local { ACCENT } else { INK },
+                    if is_local { accent() } else { ink() },
                 ))
                 .corner_radius(0)
                 .inner_margin(egui::Margin::same(14))
@@ -551,67 +561,78 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
                         ui.label(secondary(status));
                     });
                     ui.add_space(6.0);
-                    egui::Grid::new(("device-sides", node.peer.0))
-                        .num_columns(4)
-                        .spacing(egui::vec2(8.0, 8.0))
-                        .show(ui, |ui| {
-                            for pair in [
-                                [limina_proto::Side::Left, limina_proto::Side::Right],
-                                [limina_proto::Side::Top, limina_proto::Side::Bottom],
-                            ] {
-                                for side in pair {
-                                    ui.label(label(t(side_display(side))));
-                                    let current = topology_neighbour(&topology, node.peer, side);
-                                    let current_label = current
-                                        .map(|peer| names.label(&peer_hex(peer)))
-                                        .unwrap_or_else(|| t(Key::CommonUnassigned).to_owned());
-                                    ui.scope(|ui| {
-                                        AgentApp::style_combo(ui);
-                                        egui::ComboBox::from_id_salt((
-                                            "device-side",
-                                            node.peer.0,
-                                            side as u8,
-                                        ))
-                                        .selected_text(current_label.clone())
-                                        .width(175.0)
-                                        .show_ui(
-                                            ui,
-                                            |ui| {
-                                                AgentApp::style_combo(ui);
-                                                if ui
-                                                    .selectable_label(
-                                                        current.is_none(),
-                                                        t(Key::CommonUnassigned),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    edit = Some((node.peer, side, None));
-                                                }
-                                                for other in &nodes {
-                                                    if other.peer == node.peer {
-                                                        continue;
-                                                    }
-                                                    if ui
-                                                        .selectable_label(
-                                                            current == Some(other.peer),
-                                                            names.label(&peer_hex(other.peer)),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        edit = Some((
-                                                            node.peer,
-                                                            side,
-                                                            Some(other.peer),
-                                                        ));
-                                                    }
-                                                }
-                                            },
-                                        );
-                                    });
-                                }
-                                ui.end_row();
-                            }
+                    let available = ui.available_width();
+                    let compact = available < 560.0;
+                    let mut side_combo = |ui: &mut egui::Ui,
+                                          side: limina_proto::Side,
+                                          width: f32| {
+                        let current = topology_neighbour(&topology, node.peer, side);
+                        let current_label = current
+                            .map(|peer| names.label(&peer_hex(peer)))
+                            .unwrap_or_else(|| t(Key::CommonUnassigned).to_owned());
+                        ui.scope(|ui| {
+                            AgentApp::style_combo(ui);
+                            egui::ComboBox::from_id_salt(("device-side", node.peer.0, side as u8))
+                                .selected_text(current_label.clone())
+                                .width(width)
+                                .show_ui(ui, |ui| {
+                                    AgentApp::style_combo(ui);
+                                    if ui
+                                        .selectable_label(
+                                            current.is_none(),
+                                            t(Key::CommonUnassigned),
+                                        )
+                                        .clicked()
+                                    {
+                                        edit = Some((node.peer, side, None));
+                                    }
+                                    for other in &nodes {
+                                        if other.peer == node.peer {
+                                            continue;
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                current == Some(other.peer),
+                                                names.label(&peer_hex(other.peer)),
+                                            )
+                                            .clicked()
+                                        {
+                                            edit = Some((node.peer, side, Some(other.peer)));
+                                        }
+                                    }
+                                });
                         });
+                    };
+                    if compact {
+                        for side in [
+                            limina_proto::Side::Left,
+                            limina_proto::Side::Right,
+                            limina_proto::Side::Top,
+                            limina_proto::Side::Bottom,
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.label(label(t(side_display(side))));
+                                let width = (ui.available_width() - 8.0).max(120.0);
+                                side_combo(ui, side, width);
+                            });
+                        }
+                    } else {
+                        egui::Grid::new(("device-sides", node.peer.0))
+                            .num_columns(4)
+                            .spacing(egui::vec2(8.0, 8.0))
+                            .show(ui, |ui| {
+                                for pair in [
+                                    [limina_proto::Side::Left, limina_proto::Side::Right],
+                                    [limina_proto::Side::Top, limina_proto::Side::Bottom],
+                                ] {
+                                    for side in pair {
+                                        ui.label(label(t(side_display(side))));
+                                        side_combo(ui, side, 175.0);
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    }
                     if let Some(action) = manual_control_action(
                         is_local,
                         connected,
@@ -875,9 +896,9 @@ mod tests {
     fn count_legend_strokes(shape: &egui::Shape, solid: &mut usize, dashed: &mut usize) {
         match shape {
             egui::Shape::LineSegment { stroke, .. } => {
-                if stroke.color == ACCENT && stroke.width >= 2.0 {
+                if stroke.color == accent() && stroke.width >= 2.0 {
                     *solid += 1;
-                } else if stroke.color == MUTED && stroke.width <= 1.0 {
+                } else if stroke.color == muted_tone() && stroke.width <= 1.0 {
                     *dashed += 1;
                 }
             }

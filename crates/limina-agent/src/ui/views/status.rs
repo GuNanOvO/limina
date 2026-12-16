@@ -435,7 +435,7 @@ fn emergency_footer(ui: &mut egui::Ui, model: &Model) {
             egui::RichText::new(emergency_summary_label(&model.server.status))
                 .family(semibold_family())
                 .size(SECONDARY_SIZE)
-                .color(MUTED),
+                .color(muted_tone()),
         );
     });
 }
@@ -643,11 +643,11 @@ impl AgentApp {
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 150.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, CANVAS);
+        painter.rect_filled(rect, 0.0, canvas());
         painter.rect_stroke(
             rect,
             0.0,
-            egui::Stroke::new(1.5_f32, INK),
+            egui::Stroke::new(1.5_f32, ink()),
             egui::StrokeKind::Inside,
         );
         let focus_peer = model.server.status.peer.as_deref();
@@ -675,16 +675,16 @@ impl AgentApp {
         let end = remote.left_center();
         let time = ui.ctx().input(|i| i.time) as f32;
         if remote_focus {
-            painter.line_segment([start, end], egui::Stroke::new(1.5_f32, INK));
+            painter.line_segment([start, end], egui::Stroke::new(1.5_f32, ink()));
             let t = (time * 0.55).fract();
             let p = start + (end - start) * t;
-            painter.circle_filled(p, 4.0, ACCENT);
+            painter.circle_filled(p, 4.0, accent());
             let pulse = 2.5 + (time * 3.0).sin().abs() * 2.0;
-            painter.circle_stroke(p, pulse, egui::Stroke::new(1.0_f32, ACCENT));
+            painter.circle_stroke(p, pulse, egui::Stroke::new(1.0_f32, accent()));
         } else {
             painter.add(egui::Shape::dashed_line(
                 &[start, end],
-                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(190, 182, 182)),
+                egui::Stroke::new(1.0_f32, divider()),
                 5.0,
                 5.0,
             ));
@@ -726,7 +726,7 @@ impl AgentApp {
             egui::Align2::LEFT_TOP,
             t(caption),
             egui::FontId::new(LABEL_SIZE, semibold_family()),
-            MUTED,
+            muted_tone(),
         );
         // Keep the active node visibly alive without a decorative glow.
         let active = if remote_focus { remote } else { local };
@@ -734,7 +734,7 @@ impl AgentApp {
         painter.rect_stroke(
             active.expand(4.0),
             0.0,
-            egui::Stroke::new(pulse, ACCENT.gamma_multiply(0.8)),
+            egui::Stroke::new(pulse, accent().gamma_multiply(0.8)),
             egui::StrokeKind::Outside,
         );
     }
@@ -746,13 +746,13 @@ impl AgentApp {
         eyebrow: &str,
         value: &str,
     ) {
-        let fill = if active { ACCENT } else { CANVAS };
-        let text = INK;
+        let fill = if active { accent() } else { canvas() };
+        let text = ink();
         painter.rect_filled(rect, 0.0, fill);
         painter.rect_stroke(
             rect,
             0.0,
-            egui::Stroke::new(1.5_f32, if active { ACCENT } else { INK }),
+            egui::Stroke::new(1.5_f32, if active { accent() } else { ink() }),
             egui::StrokeKind::Inside,
         );
         painter.text(
@@ -760,7 +760,7 @@ impl AgentApp {
             egui::Align2::LEFT_TOP,
             eyebrow,
             egui::FontId::new(LABEL_SIZE, semibold_family()),
-            if active { INK } else { MUTED },
+            if active { ink() } else { muted_tone() },
         );
         painter.text(
             egui::pos2(rect.left() + 10.0, rect.top() + 28.0),

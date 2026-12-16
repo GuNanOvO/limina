@@ -1,3 +1,28 @@
+/// Extend the client frame by one pixel into the DWM non-client area so the
+/// frameless window still receives a system shadow and resize border.
+#[cfg(windows)]
+pub(crate) fn enable_dwm_shadow(window: &winit::window::Window) {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, MARGINS};
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let margins = MARGINS {
+        cxLeftWidth: 1,
+        cxRightWidth: 1,
+        cyTopHeight: 1,
+        cyBottomHeight: 1,
+    };
+    // SAFETY: win32.hwnd belongs to the live window, and margins is a valid
+    // input struct for the duration of the call.
+    unsafe {
+        DwmExtendFrameIntoClientArea(win32.hwnd.get() as _, &margins);
+    }
+}
+
 #[cfg(windows)]
 fn wide_os(value: &std::ffi::OsStr) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;

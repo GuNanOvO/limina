@@ -7,7 +7,9 @@ use limina_ipc::{Command, PairingInfo, Reply, ReplyCode, SettingsPatch, Status};
 use limina_proto::PeerId;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use limina_input::shortcuts::{Shortcut, is_modifier_key, parse_shortcut};
+use limina_input::shortcuts::{
+    Shortcut, is_modifier_key, is_safe_single_key, parse_shortcut, shortcuts_conflict,
+};
 
 use crate::i18n::{self, Key, t};
 use crate::platform::setup::SetupError;
@@ -504,10 +506,18 @@ impl ReceiverSettings {
             emergency_tap_count: if status.emergency_tap_count == 0 {
                 2
             } else {
-                status.emergency_tap_count
+                status.emergency_tap_count.clamp(2, 5)
             },
-            emergency_hold_ms: status.emergency_hold_ms,
-            emergency_double_tap_ms: status.emergency_double_tap_ms,
+            emergency_hold_ms: if status.emergency_hold_ms == 0 {
+                1200
+            } else {
+                status.emergency_hold_ms.clamp(300, 3000)
+            },
+            emergency_double_tap_ms: if status.emergency_double_tap_ms == 0 {
+                350
+            } else {
+                status.emergency_double_tap_ms.clamp(100, 1000)
+            },
             emergency_allow_inactive: status.emergency_allow_inactive,
             corner_deadzone_px: status.corner_deadzone_px,
             edge_dwell_ms: status.edge_dwell_ms,
@@ -540,14 +550,20 @@ impl ReceiverSettings {
             return Some(t(Key::SettingsShortcutIncomplete).to_owned());
         }
         let input = slots.join("+");
-        if let Err(err) = parse_shortcut(&input) {
-            return Some(i18n::format(
-                Key::SettingsShortcutInvalid,
-                &[("error", &shortcut_reason_text(err.reason))],
-            ));
-        }
+        let shortcut = match parse_shortcut(&input) {
+            Ok(shortcut) => shortcut,
+            Err(err) => {
+                return Some(i18n::format(
+                    Key::SettingsShortcutInvalid,
+                    &[("error", &shortcut_reason_text(err.reason))],
+                ));
+            }
+        };
         if self.emergency_single_key && !shortcut_is_single_key(&input) {
             return Some(t(Key::SettingsEmergencySingleKeyError).to_owned());
+        }
+        if shortcut.keys.len() == 1 && !is_safe_single_key(&shortcut) {
+            return Some(t(Key::SettingsShortcutsSingleKeyForbidden).to_owned());
         }
         if !matches!(
             self.emergency_trigger_mode.as_str(),
@@ -558,12 +574,10 @@ impl ReceiverSettings {
         if !(2..=5).contains(&self.emergency_tap_count) {
             return Some(t(Key::SettingsEmergencyTapRange).to_owned());
         }
-        if self.emergency_hold_ms != 0 && !(250..=5000).contains(&self.emergency_hold_ms) {
+        if !(300..=3000).contains(&self.emergency_hold_ms) {
             return Some(t(Key::SettingsEmergencyHoldRange).to_owned());
         }
-        if self.emergency_double_tap_ms != 0
-            && !(100..=1000).contains(&self.emergency_double_tap_ms)
-        {
+        if !(100..=1000).contains(&self.emergency_double_tap_ms) {
             return Some(t(Key::SettingsEmergencyDoubleTapRange).to_owned());
         }
         None
@@ -583,6 +597,19 @@ impl ReceiverSettings {
             emergency_allow_inactive: Some(self.emergency_allow_inactive),
             ..SettingsPatch::default()
         })
+    }
+
+    pub fn boundary_settings_error(&self) -> Option<String> {
+        if self.corner_deadzone_px > 128 {
+            return Some(t(Key::SettingsBoundaryDeadzoneRange).to_owned());
+        }
+        if !(200..=5000).contains(&self.pointer_scale_milli) {
+            return Some(t(Key::SettingsBoundaryPointerRange).to_owned());
+        }
+        if self.edge_dwell_ms > 5000 {
+            return Some(t(Key::SettingsBoundaryDwellRange).to_owned());
+        }
+        None
     }
 
     pub fn conflict_watchdog_settings_error(&self) -> Option<String> {
@@ -836,7 +863,16 @@ fn shortcut_reason_text(reason: &str) -> String {
 
 /// Immediate validation for the structured editor. A trailing empty slot is
 /// an editing affordance; an empty slot in the middle is incomplete.
+#[cfg(test)]
 pub fn shortcut_row_errors(rows: &[ShortcutRow]) -> Vec<Option<String>> {
+    shortcut_row_errors_with_emergency(rows, None)
+}
+
+pub fn shortcut_row_errors_with_emergency(
+    rows: &[ShortcutRow],
+    emergency_chord: Option<&str>,
+) -> Vec<Option<String>> {
+    let emergency = emergency_chord.and_then(|chord| parse_shortcut(chord.trim()).ok());
     let mut errors = Vec::with_capacity(rows.len());
     let mut seen: Vec<Shortcut> = Vec::new();
     for row in rows {
@@ -857,6 +893,15 @@ pub fn shortcut_row_errors(rows: &[ShortcutRow]) -> Vec<Option<String>> {
                         Key::SettingsShortcutReserved,
                         &[("reason", &shortcut_reason_text(reason))],
                     )));
+                } else if shortcut.keys.len() == 1 && !is_safe_single_key(&shortcut) {
+                    errors.push(Some(t(Key::SettingsShortcutsSingleKeyForbidden).to_owned()));
+                } else if emergency
+                    .as_ref()
+                    .is_some_and(|emergency| shortcuts_conflict(&shortcut, emergency))
+                {
+                    errors.push(Some(
+                        t(Key::SettingsShortcutsErrorEmergencyConflict).to_owned(),
+                    ));
                 } else if seen.iter().any(|existing| existing.same_chord(&shortcut)) {
                     errors.push(Some(t(Key::SettingsShortcutDuplicate).to_owned()));
                 } else {
@@ -1351,11 +1396,13 @@ pub fn service_online(model: &Model) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
 pub enum FeedbackBanner {
     Error(String),
     Notice(String),
 }
 
+#[cfg(test)]
 pub fn feedback_banner(model: &Model) -> Option<FeedbackBanner> {
     if let Some(error) = model
         .error
@@ -4017,7 +4064,7 @@ mod tests {
     fn model_sync_builds_emergency_patch_and_preserves_active_edits() {
         set_lang(Lang::En);
         let status = Status {
-            emergency_shortcut: "RShift".to_owned(),
+            emergency_shortcut: "F12".to_owned(),
             emergency_single_key: true,
             emergency_trigger_mode: "multi_tap".to_owned(),
             emergency_tap_count: 3,
@@ -4027,10 +4074,10 @@ mod tests {
             ..Status::default()
         };
         let mut receiver = ReceiverSettings::from_status(&status);
-        assert_eq!(receiver.emergency_shortcut.chord(), "RShift");
+        assert_eq!(receiver.emergency_shortcut.chord(), "F12");
         assert_eq!(receiver.emergency_trigger_mode, "multi_tap");
         let patch = receiver.emergency_patch().expect("valid emergency patch");
-        assert_eq!(patch.emergency_shortcut.as_deref(), Some("RShift"));
+        assert_eq!(patch.emergency_shortcut.as_deref(), Some("F12"));
         assert_eq!(patch.emergency_single_key, Some(true));
         assert_eq!(patch.emergency_trigger_mode.as_deref(), Some("multi_tap"));
         assert_eq!(patch.emergency_tap_count, Some(3));
@@ -4040,7 +4087,7 @@ mod tests {
 
         let mut inconsistent = receiver.clone();
         inconsistent.emergency_single_key = true;
-        inconsistent.emergency_shortcut = ShortcutRow::from_chord("Ctrl+RShift");
+        inconsistent.emergency_shortcut = ShortcutRow::from_chord("Ctrl+F12");
         assert!(inconsistent.emergency_settings_error().is_some());
 
         receiver.emergency_hold_ms = 900;
@@ -4092,6 +4139,68 @@ mod tests {
         newer.allow_admin_windows = false;
         newer.sync_after_patch(&updated, &patch);
         assert!(!newer.allow_admin_windows, "newer local edit is preserved");
+    }
+
+    #[test]
+    fn emergency_and_blocked_guardrails_reject_unsafe_and_conflicting_shortcuts() {
+        set_lang(Lang::En);
+        let mut receiver = ReceiverSettings {
+            emergency_shortcut: ShortcutRow::from_chord("Ctrl+Alt+Shift+F12"),
+            ..ReceiverSettings::default()
+        };
+        for key in ["a", "1", "space", "enter", "backspace", "tab", "esc", "up"] {
+            receiver.emergency_shortcut = ShortcutRow::from_chord(key);
+            assert!(
+                receiver.emergency_settings_error().is_some(),
+                "single-key emergency {key} must be rejected"
+            );
+        }
+        receiver.emergency_shortcut = ShortcutRow::from_chord("F12");
+        assert!(receiver.emergency_settings_error().is_none());
+        receiver.emergency_shortcut = ShortcutRow::from_chord("Ctrl+Alt+Shift+F12");
+        assert!(receiver.emergency_settings_error().is_none());
+        for bad_hold in [299, 3001] {
+            let mut invalid = receiver.clone();
+            invalid.emergency_hold_ms = bad_hold;
+            assert!(invalid.emergency_settings_error().is_some());
+        }
+        for bad_taps in [1, 6] {
+            let mut invalid = receiver.clone();
+            invalid.emergency_tap_count = bad_taps;
+            assert!(invalid.emergency_settings_error().is_some());
+        }
+        let emergency_chord = receiver.emergency_shortcut.chord();
+        let rows = vec![
+            ShortcutRow::from_chord("a"),
+            ShortcutRow::from_chord("Ctrl+Alt+Shift+F12"),
+            ShortcutRow::from_chord("F12"),
+            ShortcutRow::from_chord("Ctrl+Shift+A"),
+        ];
+        let errors = shortcut_row_errors_with_emergency(&rows, Some(&emergency_chord));
+        assert!(
+            errors[0].is_some(),
+            "single-key letter blocked shortcut must be rejected"
+        );
+        assert!(
+            errors[1].is_some(),
+            "equal emergency shortcut must be rejected"
+        );
+        assert!(
+            errors[2].is_some(),
+            "covering emergency shortcut must be rejected"
+        );
+        assert!(errors[3].is_none());
+        let mut boundary = ReceiverSettings::default();
+        for bad_pointer in [0, 199, 5001] {
+            boundary.pointer_scale_milli = bad_pointer;
+            assert!(boundary.boundary_settings_error().is_some());
+        }
+        boundary.pointer_scale_milli = 200;
+        assert!(boundary.boundary_settings_error().is_none());
+        boundary.pointer_scale_milli = 5000;
+        assert!(boundary.boundary_settings_error().is_none());
+        boundary.corner_deadzone_px = 129;
+        assert!(boundary.boundary_settings_error().is_some());
     }
 
     #[test]

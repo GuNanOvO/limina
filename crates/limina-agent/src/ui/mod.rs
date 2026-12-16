@@ -10,12 +10,29 @@ use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};
-use crate::model::{Action, FeedbackBanner, Model, View};
+use crate::model::{Action, Model, ReceiverSettings, View};
 use crate::settings::Settings;
 
-#[cfg(windows)]
-use theme::WINDOW_BORDER;
-use theme::{BODY_SIZE, CANVAS, ERROR, INK, semibold};
+use theme::{BODY_SIZE, CONTENT_MAX_WIDTH, canvas, divider, ink, semibold, shadow_tone};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShortcutSettingsTab {
+    Emergency,
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToastKind {
+    Success,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+struct Toast {
+    text: String,
+    kind: ToastKind,
+    expires_at: Option<f64>,
+}
 
 pub struct AgentApp {
     model: Arc<Mutex<Model>>,
@@ -26,6 +43,14 @@ pub struct AgentApp {
     quitting: bool,
     was_visible: bool,
     native_wayland: bool,
+    focused: bool,
+    shortcuts_modal_open: bool,
+    shortcuts_tab: ShortcutSettingsTab,
+    shortcut_snapshot: Option<ReceiverSettings>,
+    toasts: Vec<Toast>,
+    last_error: Option<String>,
+    last_notice: Option<String>,
+    scroll_offset_y: f32,
 }
 
 impl AgentApp {
@@ -45,37 +70,197 @@ impl AgentApp {
             quitting: false,
             was_visible: initially_visible,
             native_wayland,
+            focused: false,
+            shortcuts_modal_open: false,
+            shortcuts_tab: ShortcutSettingsTab::Emergency,
+            shortcut_snapshot: None,
+            toasts: Vec::new(),
+            last_error: None,
+            last_notice: None,
+            scroll_offset_y: 0.0,
+        }
+    }
+
+    fn sync_toasts(&mut self, ctx: &egui::Context, model: &mut Model) {
+        let now = ctx.input(|input| input.time);
+        match model.error.as_deref().map(str::trim) {
+            Some(text) if !text.is_empty() => {
+                if self.last_error.as_deref() != Some(text) {
+                    self.toasts.retain(|toast| toast.kind != ToastKind::Error);
+                    self.toasts.push(Toast {
+                        text: text.to_owned(),
+                        kind: ToastKind::Error,
+                        expires_at: None,
+                    });
+                    self.last_error = Some(text.to_owned());
+                }
+            }
+            _ => self.last_error = None,
+        }
+        match model.notice.as_deref().map(str::trim) {
+            Some(text) if !text.is_empty() => {
+                if self.last_notice.as_deref() != Some(text) {
+                    self.toasts.push(Toast {
+                        text: text.to_owned(),
+                        kind: ToastKind::Success,
+                        expires_at: Some(now + 3.5),
+                    });
+                    self.last_notice = Some(text.to_owned());
+                }
+                model.notice = None;
+            }
+            _ => self.last_notice = None,
+        }
+        self.toasts
+            .retain(|toast| toast.expires_at.is_none_or(|expires| expires > now));
+    }
+
+    fn render_toasts(&mut self, ctx: &egui::Context, below_nav: bool) {
+        if self.toasts.is_empty() {
+            return;
+        }
+        let top = if below_nav { 88.0 } else { 44.0 };
+        let screen_width = ctx.screen_rect().width();
+        let max_width = (screen_width - 32.0).clamp(220.0, 420.0);
+        let mut dismiss: Option<usize> = None;
+        egui::Area::new(egui::Id::new("limina-toasts"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, top))
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.set_max_width(max_width);
+                for (index, toast) in self.toasts.iter().enumerate() {
+                    let stroke = match toast.kind {
+                        ToastKind::Success => theme::success(),
+                        ToastKind::Error => theme::error_tone(),
+                    };
+                    egui::Frame::new()
+                        .fill(theme::card_bg())
+                        .stroke(egui::Stroke::new(1.5_f32, stroke))
+                        .corner_radius(0)
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.set_max_width((max_width - 44.0).max(120.0));
+                                ui.label(
+                                    egui::RichText::new(&toast.text)
+                                        .size(BODY_SIZE)
+                                        .color(ink()),
+                                );
+                                let close = ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new("×")
+                                            .size(16.0)
+                                            .color(theme::muted_tone()),
+                                    )
+                                    .frame(false)
+                                    .min_size(egui::vec2(24.0, 24.0)),
+                                );
+                                theme::paint_focus_ring(ui, &close);
+                                if close.clicked() {
+                                    dismiss = Some(index);
+                                }
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+            });
+        if let Some(index) = dismiss {
+            if index < self.toasts.len() {
+                self.toasts.remove(index);
+            }
+        }
+        let next_expiry = self
+            .toasts
+            .iter()
+            .filter_map(|toast| toast.expires_at)
+            .min_by(|a, b| a.total_cmp(b));
+        if let Some(expires) = next_expiry {
+            let now = ctx.input(|input| input.time);
+            let delay = (expires - now).max(0.0);
+            ctx.request_repaint_after(Duration::from_secs_f64(delay.min(1.0)));
+        }
+    }
+
+    fn paint_scroll_shadow(ui: &egui::Ui, rect: egui::Rect) {
+        let painter = ui.painter();
+        let base = shadow_tone();
+        let height = 24.0;
+        let bands = 12;
+        for index in 0..bands {
+            let t = index as f32 / bands as f32;
+            let alpha = (base.a() as f32 * (1.0 - t)).round().max(1.0) as u8;
+            let color = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
+            let band = egui::Rect::from_min_size(
+                egui::pos2(rect.left(), rect.top() + t * height),
+                egui::vec2(rect.width(), height / bands as f32 + 0.5),
+            );
+            painter.rect_filled(band, 0.0, color);
+        }
+        painter.line_segment(
+            [
+                egui::pos2(rect.left(), rect.top()),
+                egui::pos2(rect.right(), rect.top()),
+            ],
+            egui::Stroke::new(1.0_f32, divider()),
+        );
+    }
+
+    fn paint_window_frame(ctx: &egui::Context, focused: bool) {
+        let rect = ctx.screen_rect();
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("limina-window-frame"),
+        ));
+        let outer = if focused {
+            theme::outline_outer()
+        } else {
+            theme::outline_outer_unfocused()
+        };
+        let inner = if focused {
+            theme::outline_inner()
+        } else {
+            theme::outline_inner_unfocused()
+        };
+        if cfg!(windows) {
+            painter.rect_stroke(
+                rect,
+                0.0,
+                egui::Stroke::new(1.0_f32, outer),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            painter.rect_stroke(
+                rect,
+                0.0,
+                egui::Stroke::new(1.0_f32, outer),
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                rect.shrink(1.0),
+                0.0,
+                egui::Stroke::new(1.0_f32, inner),
+                egui::StrokeKind::Inside,
+            );
         }
     }
 }
 
 impl AgentApp {
-    fn feedback_banner(ui: &mut egui::Ui, model: &Model) {
-        let Some(banner) = crate::model::feedback_banner(model) else {
-            return;
-        };
-        let (text, color) = match banner {
-            FeedbackBanner::Error(text) => (text, ERROR),
-            FeedbackBanner::Notice(text) => (text, INK),
-        };
-        ui.add_space(8.0);
-        egui::Frame::new()
-            .fill(CANVAS)
-            .stroke(egui::Stroke::new(1.5_f32, color))
-            .corner_radius(0)
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new(text).size(BODY_SIZE).color(color));
-            });
-        ui.add_space(4.0);
-    }
-}
-
-impl AgentApp {
-    pub fn update(&mut self, ctx: &egui::Context, settings: &mut Settings, modifier_mask: u8) {
+    pub fn update_with_focus(
+        &mut self,
+        ctx: &egui::Context,
+        settings: &mut Settings,
+        modifier_mask: u8,
+        focused: bool,
+        system_dark: bool,
+    ) {
         crate::platform::store_shortcut_modifier_mask(ctx, modifier_mask);
-        let Ok(mut model) = self.model.lock() else {
+        theme::begin_modal_frame(ctx);
+        self.focused = focused;
+        Self::apply_theme(ctx, settings.theme, system_dark);
+        let model_arc = Arc::clone(&self.model);
+        let Ok(mut model) = model_arc.lock() else {
             return;
         };
         if ctx.input(|input| input.viewport().close_requested()) {
@@ -130,69 +315,133 @@ impl AgentApp {
         if !model.visible {
             return;
         }
-        // A frameless Windows window has no desktop-drawn edge or shadow;
-        // a hairline outline keeps the white canvas distinct from the
-        // background.
-        #[cfg(windows)]
-        let panel = egui::Frame::NONE
-            .fill(CANVAS)
-            .stroke(egui::Stroke::new(1.0_f32, WINDOW_BORDER))
-            .inner_margin(egui::Margin::same(28));
-        #[cfg(not(windows))]
-        let panel = egui::Frame::NONE
-            .fill(CANVAS)
-            .inner_margin(egui::Margin::same(28));
-        egui::CentralPanel::default().frame(panel).show(ctx, |ui| {
-            Self::title_bar(ui, ctx, &model, &self.actions, self.native_wayland);
-            if !matches!(model.view, View::Pairing) {
-                Self::nav_bar(ui, &model, &self.actions);
-            }
-            Self::feedback_banner(ui, &model);
-            egui::ScrollArea::vertical()
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    match model.view {
-                        View::Pairing => Self::pairing_view(ui, &mut model, &self.actions),
-                        View::Layout => views::layout::layout_view(ui, &mut model, &self.actions),
-                        View::Networks => {
-                            views::networks::networks_view(ui, &mut model, &self.actions)
-                        }
-                        View::Settings => {
-                            Self::settings_view(ui, &mut model, settings, &self.actions)
-                        }
-                        View::About => {
-                            views::about::about_view(ui, &mut model, &self.actions, &self.log_path)
-                        }
-                        View::Status => Self::status_view(ui, &mut model, &self.actions),
-                    }
+        self.sync_toasts(ctx, &mut model);
+
+        let show_nav = !matches!(model.view, View::Pairing);
+        egui::TopBottomPanel::top("limina-titlebar")
+            .exact_height(36.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::topbar())
+                    .inner_margin(egui::Margin::same(0)),
+            )
+            .show(ctx, |ui| {
+                Self::title_bar(ui, ctx, &model, &self.actions, self.native_wayland);
+            });
+        if show_nav {
+            egui::TopBottomPanel::top("limina-nav")
+                .exact_height(44.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::topbar())
+                        .inner_margin(egui::Margin::same(0)),
+                )
+                .show(ctx, |ui| {
+                    Self::nav_bar(ui, &model, &self.actions);
                 });
-        });
+        }
+        let mut scroll_offset = 0.0_f32;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(canvas()))
+            .show(ctx, |ui| {
+                let body_rect = ui.max_rect();
+                let horizontal_pad = if body_rect.width() >= 600.0 {
+                    28.0
+                } else {
+                    16.0
+                };
+                let content_width =
+                    (body_rect.width() - horizontal_pad * 2.0).clamp(200.0, CONTENT_MAX_WIDTH);
+                let left = ((body_rect.width() - content_width) / 2.0).max(horizontal_pad);
+                let scroll_output = egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add_space(left);
+                            ui.vertical(|ui| {
+                                ui.set_width(content_width);
+                                match model.view {
+                                    View::Pairing => {
+                                        Self::pairing_view(ui, &mut model, &self.actions)
+                                    }
+                                    View::Layout => {
+                                        views::layout::layout_view(ui, &mut model, &self.actions)
+                                    }
+                                    View::Networks => views::networks::networks_view(
+                                        ui,
+                                        &mut model,
+                                        &self.actions,
+                                    ),
+                                    View::Settings => Self::settings_view(
+                                        ui,
+                                        &mut model,
+                                        settings,
+                                        &self.actions,
+                                        ctx,
+                                        system_dark,
+                                        &mut self.shortcuts_modal_open,
+                                        &mut self.shortcut_snapshot,
+                                    ),
+                                    View::About => views::about::about_view(
+                                        ui,
+                                        &mut model,
+                                        &self.actions,
+                                        &self.log_path,
+                                    ),
+                                    View::Status => {
+                                        Self::status_view(ui, &mut model, &self.actions)
+                                    }
+                                }
+                                ui.add_space(20.0);
+                            });
+                        });
+                    });
+                scroll_offset = scroll_output.state.offset.y;
+                if scroll_offset > 1.0 {
+                    Self::paint_scroll_shadow(ui, body_rect);
+                }
+            });
+        self.scroll_offset_y = scroll_offset;
         modals::network_confirm_dialog(ctx, &mut model, &self.actions);
         modals::network_switcher_modal(ctx, &mut model, &self.actions);
         modals::diagnostics_dialog(&self.log_path, &mut self.diagnostics_error, ctx, &mut model);
+        views::settings::shortcuts::shortcut_settings_modal(
+            ctx,
+            &mut model,
+            &self.actions,
+            &mut self.shortcuts_modal_open,
+            &mut self.shortcuts_tab,
+            &mut self.shortcut_snapshot,
+        );
         if self.quitting {
+            let width = (ctx.screen_rect().width() - 32.0).clamp(240.0, 300.0);
             egui::Modal::new(egui::Id::new("quitting-modal"))
+                .backdrop_color(shadow_tone())
                 .frame(
                     egui::Frame::new()
-                        .fill(CANVAS)
-                        .stroke(egui::Stroke::new(1.5_f32, INK))
+                        .fill(theme::card_bg())
+                        .stroke(egui::Stroke::new(1.5_f32, ink()))
                         .inner_margin(egui::Margin::same(20)),
                 )
                 .show(ctx, |ui| {
-                    ui.set_width(300.0);
+                    ui.set_width(width);
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(semibold(t(Key::AppStopping), 15.0));
                     });
                 });
         }
+        Self::paint_window_frame(ctx, focused);
+        self.render_toasts(ctx, show_nav);
+        theme::enforce_modal_focus_trap(ctx);
         let busy = model.busy;
+        let has_success_toast = self.toasts.iter().any(|toast| toast.expires_at.is_some());
         drop(model);
         if self.close_prompt {
             self.close_dialog(ctx);
         }
-        if self.quitting || busy {
+        if self.quitting || busy || has_success_toast {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -442,8 +691,19 @@ mod tests {
             captured: Vec::new(),
         });
         let mut settings = Settings::default();
+        let mut shortcuts_open = false;
+        let mut shortcut_snapshot = None;
         let output = run_view(&ctx, |ui| {
-            AgentApp::settings_view(ui, &mut model, &mut settings, &actions);
+            AgentApp::settings_view(
+                ui,
+                &mut model,
+                &mut settings,
+                &actions,
+                &ctx,
+                false,
+                &mut shortcuts_open,
+                &mut shortcut_snapshot,
+            );
         });
         assert_text_fits_horizontally(&output, "narrow settings");
         model.shortcut_capture = Some(crate::model::ShortcutCapture {
@@ -453,9 +713,90 @@ mod tests {
             captured: Vec::new(),
         });
         let output = run_view(&ctx, |ui| {
-            AgentApp::settings_view(ui, &mut model, &mut settings, &actions);
+            AgentApp::settings_view(
+                ui,
+                &mut model,
+                &mut settings,
+                &actions,
+                &ctx,
+                false,
+                &mut shortcuts_open,
+                &mut shortcut_snapshot,
+            );
         });
         assert_text_fits_horizontally(&output, "narrow settings capture");
+    }
+
+    #[test]
+    fn toast_queue_keeps_errors_and_expires_success() {
+        let model = Arc::new(Mutex::new(Model::default()));
+        let (actions, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = AgentApp::new(
+            Arc::clone(&model),
+            actions,
+            std::path::PathBuf::from("limina-test.log"),
+            true,
+            false,
+        );
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        {
+            let mut model = model.lock().expect("model");
+            model.notice = Some("Saved".to_owned());
+            model.error = Some("Could not save".to_owned());
+        }
+        fn run(ctx: &egui::Context, when: f64, model: &Arc<Mutex<Model>>, app: &mut AgentApp) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(540.0, 560.0),
+                )),
+                time: Some(when),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                let mut model = model.lock().expect("model");
+                app.sync_toasts(ctx, &mut model);
+            });
+        }
+        run(&ctx, 10.0, &model, &mut app);
+        assert_eq!(app.toasts.len(), 2);
+        assert!(
+            app.toasts
+                .iter()
+                .any(|toast| toast.kind == ToastKind::Error && toast.expires_at.is_none())
+        );
+        assert!(
+            app.toasts
+                .iter()
+                .any(|toast| toast.kind == ToastKind::Success && toast.expires_at == Some(13.5))
+        );
+        run(&ctx, 13.6, &model, &mut app);
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].kind, ToastKind::Error);
+        {
+            let mut model = model.lock().expect("model");
+            model.error = None;
+            model.notice = None;
+        }
+        run(&ctx, 14.0, &model, &mut app);
+        assert_eq!(app.toasts.len(), 1, "errors stay until dismissed manually");
+    }
+
+    #[test]
+    fn modal_width_clamps_to_viewport() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(320.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            assert_eq!(theme::modal_content_width(ctx, 760.0), 248.0);
+            assert_eq!(theme::modal_content_width(ctx, 220.0), 220.0);
+        });
     }
 
     #[test]

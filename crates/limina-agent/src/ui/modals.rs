@@ -11,8 +11,9 @@ use super::views::status::{
 
 use super::AgentApp;
 use super::theme::{
-    BODY_SIZE, CANVAS, ERROR, INK, SECONDARY_SIZE, VERSION, body, display, label, secondary,
-    semibold, semibold_family,
+    BODY_SIZE, SECONDARY_SIZE, VERSION, body, canvas, card_bg, display, error_tone, focus_ring,
+    ink, label, modal_content_width, paint_focus_ring, request_initial_focus, reset_initial_focus,
+    secondary, semibold, semibold_family, set_modal_focus_trap, shadow_tone,
 };
 
 pub(crate) fn danger_button(
@@ -20,32 +21,35 @@ pub(crate) fn danger_button(
     text: impl Into<String>,
     min_width: f32,
 ) -> egui::Response {
-    ui.scope(|ui| {
-        let mut visuals = ui.visuals().clone();
-        visuals.widgets.inactive.bg_fill = CANVAS;
-        visuals.widgets.inactive.weak_bg_fill = CANVAS;
-        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.5_f32, ERROR);
-        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.5_f32, ERROR);
-        visuals.widgets.hovered.bg_fill = ERROR;
-        visuals.widgets.hovered.weak_bg_fill = ERROR;
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, ERROR);
-        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.5_f32, CANVAS);
-        visuals.widgets.active.bg_fill = ERROR;
-        visuals.widgets.active.weak_bg_fill = ERROR;
-        visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5_f32, ERROR);
-        visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, CANVAS);
-        ui.style_mut().visuals = visuals;
-        ui.add(
-            egui::Button::new(
-                egui::RichText::new(text)
-                    .family(semibold_family())
-                    .size(BODY_SIZE),
+    let response = ui
+        .scope(|ui| {
+            let mut visuals = ui.visuals().clone();
+            visuals.widgets.inactive.bg_fill = card_bg();
+            visuals.widgets.inactive.weak_bg_fill = canvas();
+            visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.5_f32, error_tone());
+            visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.5_f32, error_tone());
+            visuals.widgets.hovered.bg_fill = error_tone();
+            visuals.widgets.hovered.weak_bg_fill = error_tone();
+            visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, error_tone());
+            visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.5_f32, canvas());
+            visuals.widgets.active.bg_fill = error_tone();
+            visuals.widgets.active.weak_bg_fill = error_tone();
+            visuals.widgets.active.bg_stroke = egui::Stroke::new(3.0_f32, focus_ring());
+            visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, canvas());
+            ui.style_mut().visuals = visuals;
+            ui.add(
+                egui::Button::new(
+                    egui::RichText::new(text)
+                        .family(semibold_family())
+                        .size(BODY_SIZE),
+                )
+                .corner_radius(0)
+                .min_size(egui::vec2(min_width, 40.0)),
             )
-            .corner_radius(0)
-            .min_size(egui::vec2(min_width, 40.0)),
-        )
-    })
-    .inner
+        })
+        .inner;
+    paint_focus_ring(ui, &response);
+    response
 }
 
 impl AgentApp {
@@ -58,16 +62,20 @@ impl AgentApp {
         let can_hide = tray_available && !self.native_wayland;
         let copy = quit_dialog_copy(control_backend, can_hide, tray_available);
         let mut choice = None;
+        let mut first_focus = None;
+        let mut last_focus = None;
+        let width = modal_content_width(ctx, 360.0);
         let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
-        egui::Modal::new(egui::Id::new("close-limina-modal"))
+        let modal = egui::Modal::new(egui::Id::new("close-limina-modal"))
             .frame(
                 egui::Frame::new()
-                    .fill(CANVAS)
-                    .stroke(egui::Stroke::new(1.5_f32, INK))
+                    .fill(card_bg())
+                    .stroke(egui::Stroke::new(1.5_f32, ink()))
                     .inner_margin(egui::Margin::same(20)),
             )
+            .backdrop_color(shadow_tone())
             .show(ctx, |ui| {
-                ui.set_width(360.0);
+                ui.set_width(width);
                 ui.label(display(t(Key::DialogCloseTitle), 24.0));
                 ui.add_space(6.0);
                 ui.label(body(t(copy.detail)));
@@ -78,25 +86,46 @@ impl AgentApp {
                 ui.add_space(16.0);
                 ui.vertical(|ui| {
                     if can_hide {
-                        if AgentApp::primary_button(ui, t(Key::DialogKeepInTray), 360.0).clicked() {
+                        let first = AgentApp::primary_button(ui, t(Key::DialogKeepInTray), width);
+                        first_focus = Some(first.id);
+                        request_initial_focus(ctx, "close-limina-modal", &first);
+                        if first.clicked() {
                             choice = Some(false);
                         }
-                    } else if AgentApp::primary_button(ui, t(Key::CommonCancel), 360.0).clicked()
-                        || escape
-                    {
-                        self.close_prompt = false;
+                    } else {
+                        let first = AgentApp::primary_button(ui, t(Key::CommonCancel), width);
+                        first_focus = Some(first.id);
+                        request_initial_focus(ctx, "close-limina-modal", &first);
+                        if first.clicked() || escape {
+                            self.close_prompt = false;
+                        }
                     }
                     ui.add_space(4.0);
-                    if danger_button(ui, t(copy.quit), 360.0).clicked() {
+                    let quit = danger_button(ui, t(copy.quit), width);
+                    if !can_hide {
+                        last_focus = Some(quit.id);
+                    }
+                    if quit.clicked() {
                         choice = Some(true);
                     }
-                    if can_hide
-                        && (Self::ghost_button(ui, t(Key::CommonCancel)).clicked() || escape)
-                    {
-                        self.close_prompt = false;
+                    if can_hide {
+                        let cancel = Self::ghost_button(ui, t(Key::CommonCancel));
+                        last_focus = Some(cancel.id);
+                        if cancel.clicked() || escape {
+                            self.close_prompt = false;
+                        }
                     }
                 });
             });
+        if let (Some(first), Some(last)) = (first_focus, last_focus) {
+            set_modal_focus_trap(ctx, modal.response.layer_id, first, last);
+        }
+        if modal.should_close() {
+            self.close_prompt = false;
+        }
+        if !self.close_prompt {
+            reset_initial_focus(ctx, "close-limina-modal");
+        }
         match choice {
             Some(true) => {
                 self.close_prompt = false;
@@ -220,23 +249,28 @@ pub(crate) fn diagnostics_dialog(
     model: &mut Model,
 ) {
     if !model.diagnostics_open {
+        reset_initial_focus(ctx, "limina-diagnostics-modal");
         return;
     }
+    let width = modal_content_width(ctx, 440.0);
     let status = &model.server.status;
     let fields = diagnostics_fields(status, model.link_error.as_deref(), log_path);
     let summary = diagnostics_summary(&fields);
     let tail = read_log_tail(log_path, 64 * 1024, 160)
         .unwrap_or_else(|| t(Key::DiagnosticsNoLog).to_owned());
-    let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
-    egui::Modal::new(egui::Id::new("limina-diagnostics-modal"))
+    let mut close = false;
+    let mut first_focus = None;
+    let mut last_focus = None;
+    let modal = egui::Modal::new(egui::Id::new("limina-diagnostics-modal"))
         .frame(
             egui::Frame::new()
-                .fill(CANVAS)
-                .stroke(egui::Stroke::new(1.5_f32, INK))
+                .fill(card_bg())
+                .stroke(egui::Stroke::new(1.5_f32, ink()))
                 .inner_margin(egui::Margin::same(20)),
         )
+        .backdrop_color(shadow_tone())
         .show(ctx, |ui| {
-            ui.set_width(440.0);
+            ui.set_width(width);
             ui.label(display(t(Key::DiagnosticsTitle), 24.0));
             ui.add_space(6.0);
             ui.label(body(t(Key::DiagnosticsDescription)));
@@ -255,8 +289,8 @@ pub(crate) fn diagnostics_dialog(
             ui.label(label(t(Key::DiagnosticsRecentLog)));
             ui.add_space(4.0);
             egui::Frame::new()
-                .fill(CANVAS)
-                .stroke(egui::Stroke::new(1.0_f32, INK))
+                .fill(canvas())
+                .stroke(egui::Stroke::new(1.0_f32, ink()))
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
@@ -282,8 +316,8 @@ pub(crate) fn diagnostics_dialog(
             };
             ui.add_space(4.0);
             egui::Frame::new()
-                .fill(CANVAS)
-                .stroke(egui::Stroke::new(1.0_f32, INK))
+                .fill(canvas())
+                .stroke(egui::Stroke::new(1.0_f32, ink()))
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
@@ -301,11 +335,18 @@ pub(crate) fn diagnostics_dialog(
                 });
             if let Some(error) = diagnostics_error.as_ref() {
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new(error).size(SECONDARY_SIZE).color(ERROR));
+                ui.label(
+                    egui::RichText::new(error)
+                        .size(SECONDARY_SIZE)
+                        .color(error_tone()),
+                );
             }
             ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {
-                if AgentApp::primary_button(ui, t(Key::DiagnosticsCopy), 150.0).clicked() {
+                let copy = AgentApp::primary_button(ui, t(Key::DiagnosticsCopy), 150.0);
+                first_focus = Some(copy.id);
+                request_initial_focus(ctx, "limina-diagnostics-modal", &copy);
+                if copy.clicked() {
                     ctx.copy_text(format!(
                         "{summary}\n\n{}\n{tail}\n\n{}\n{service_tail}",
                         t(Key::DiagnosticsRecentLog),
@@ -326,14 +367,23 @@ pub(crate) fn diagnostics_dialog(
                         ));
                     }
                 }
-                if AgentApp::ghost_button(ui, t(Key::DiagnosticsClose)).clicked() {
+                let close_button = AgentApp::ghost_button(ui, t(Key::DiagnosticsClose));
+                last_focus = Some(close_button.id);
+                if close_button.clicked() {
                     close = true;
                 }
             });
         });
+    if let (Some(first), Some(last)) = (first_focus, last_focus) {
+        set_modal_focus_trap(ctx, modal.response.layer_id, first, last);
+    }
+    if modal.should_close() {
+        close = true;
+    }
     if close {
         model.diagnostics_open = false;
         *diagnostics_error = None;
+        reset_initial_focus(ctx, "limina-diagnostics-modal");
     }
 }
 
@@ -343,8 +393,10 @@ pub(crate) fn network_switcher_modal(
     actions: &UnboundedSender<Action>,
 ) {
     if !model.network_switcher_open {
+        reset_initial_focus(ctx, "network-switcher-modal");
         return;
     }
+    let width = modal_content_width(ctx, 360.0);
     let networks: Vec<_> = model
         .server
         .status
@@ -354,16 +406,19 @@ pub(crate) fn network_switcher_modal(
         .cloned()
         .collect();
     let mut activate: Option<String> = None;
-    let mut close = ctx.input(|input| input.key_pressed(egui::Key::Escape));
-    egui::Modal::new(egui::Id::new("network-switcher-modal"))
+    let mut close = false;
+    let mut first_focus = None;
+    let mut last_focus = None;
+    let modal = egui::Modal::new(egui::Id::new("network-switcher-modal"))
         .frame(
             egui::Frame::new()
-                .fill(CANVAS)
-                .stroke(egui::Stroke::new(1.5_f32, INK))
+                .fill(card_bg())
+                .stroke(egui::Stroke::new(1.5_f32, ink()))
                 .inner_margin(egui::Margin::same(20)),
         )
+        .backdrop_color(shadow_tone())
         .show(ctx, |ui| {
-            ui.set_width(360.0);
+            ui.set_width(width);
             ui.label(display(t(Key::NetworksSelectorTitle), 24.0));
             ui.add_space(4.0);
             ui.label(body(t(Key::NetworksSelectorDescription)));
@@ -372,7 +427,7 @@ pub(crate) fn network_switcher_modal(
                 ui.label(body(t(Key::NetworksEmptyDetail)));
             } else {
                 for network in &networks {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(semibold(
                             i18n::display_network_name(&network.name),
                             BODY_SIZE,
@@ -382,20 +437,40 @@ pub(crate) fn network_switcher_modal(
                                 == Some(network.id.as_str());
                         if active {
                             ui.label(secondary(t(Key::NetworksInUse)));
-                        } else if AgentApp::secondary_button(ui, t(Key::NetworksSwitch), 100.0)
-                            .clicked()
-                        {
-                            activate = Some(network.id.clone());
+                        } else {
+                            let switch =
+                                AgentApp::secondary_button(ui, t(Key::NetworksSwitch), 100.0);
+                            if first_focus.is_none() {
+                                first_focus = Some(switch.id);
+                            }
+                            if switch.clicked() {
+                                activate = Some(network.id.clone());
+                            }
                         }
                     });
                     ui.add_space(4.0);
                 }
             }
             ui.add_space(10.0);
-            if AgentApp::ghost_button(ui, t(Key::CommonCancel)).clicked() {
+            let cancel = AgentApp::ghost_button(ui, t(Key::CommonCancel));
+            if first_focus.is_none() {
+                first_focus = Some(cancel.id);
+            }
+            last_focus = Some(cancel.id);
+            request_initial_focus(ctx, "network-switcher-modal", &cancel);
+            if cancel.clicked() {
                 close = true;
             }
         });
+    if let (Some(first), Some(last)) = (first_focus, last_focus) {
+        set_modal_focus_trap(ctx, modal.response.layer_id, first, last);
+    }
+    if modal.should_close() {
+        close = true;
+    }
+    if activate.is_some() || close {
+        reset_initial_focus(ctx, "network-switcher-modal");
+    }
     if let Some(id) = activate {
         let _ = actions.send(Action::NetworkActivate(id));
         model.network_switcher_open = false;
@@ -496,17 +571,21 @@ pub(crate) fn network_confirm_dialog(
             ConfirmSend::Leave(id),
         ),
     };
+    let width = modal_content_width(ctx, 380.0);
     let mut confirmed = false;
-    let mut cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
-    egui::Modal::new(egui::Id::new("network-confirm-modal"))
+    let mut cancel = false;
+    let mut first_focus = None;
+    let mut last_focus = None;
+    let modal = egui::Modal::new(egui::Id::new("network-confirm-modal"))
         .frame(
             egui::Frame::new()
-                .fill(CANVAS)
-                .stroke(egui::Stroke::new(1.5_f32, INK))
+                .fill(card_bg())
+                .stroke(egui::Stroke::new(1.5_f32, ink()))
                 .inner_margin(egui::Margin::same(20)),
         )
+        .backdrop_color(shadow_tone())
         .show(ctx, |ui| {
-            ui.set_width(380.0);
+            ui.set_width(width);
             ui.label(display(t(title), 24.0));
             ui.add_space(6.0);
             ui.label(semibold(&name, 15.0));
@@ -514,14 +593,28 @@ pub(crate) fn network_confirm_dialog(
             ui.label(body(detail));
             ui.add_space(16.0);
             ui.vertical(|ui| {
-                if danger_button(ui, t(action), 380.0).clicked() {
+                let confirm = danger_button(ui, t(action), width);
+                first_focus = Some(confirm.id);
+                request_initial_focus(ctx, "network-confirm-modal", &confirm);
+                if confirm.clicked() {
                     confirmed = true;
                 }
-                if AgentApp::ghost_button(ui, t(Key::CommonCancel)).clicked() {
+                let cancel_button = AgentApp::ghost_button(ui, t(Key::CommonCancel));
+                last_focus = Some(cancel_button.id);
+                if cancel_button.clicked() {
                     cancel = true;
                 }
             });
         });
+    if let (Some(first), Some(last)) = (first_focus, last_focus) {
+        set_modal_focus_trap(ctx, modal.response.layer_id, first, last);
+    }
+    if modal.should_close() {
+        cancel = true;
+    }
+    if confirmed || cancel {
+        reset_initial_focus(ctx, "network-confirm-modal");
+    }
     if confirmed {
         match send {
             ConfirmSend::Leave(id) => {

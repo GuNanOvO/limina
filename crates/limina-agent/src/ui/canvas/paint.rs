@@ -11,11 +11,11 @@ use super::geometry::{CanvasViewport, DeviceShape};
 use super::state::{CanvasDrag, CanvasPending, CanvasUndo};
 
 pub(super) fn paint_background(painter: &egui::Painter, rect: egui::Rect) {
-    painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(248, 245, 246));
+    painter.rect_filled(rect, 0.0, topbar());
     painter.rect_stroke(
         rect,
         0.0,
-        egui::Stroke::new(1.0_f32, INK),
+        egui::Stroke::new(1.0_f32, ink()),
         egui::StrokeKind::Inside,
     );
 }
@@ -93,24 +93,16 @@ pub(super) fn paint_nodes(
         );
         if dragging {
             let shadow = card.translate(egui::vec2(4.0, 5.0));
-            painter.rect_filled(shadow.expand(2.0), 3.0, egui::Color32::from_black_alpha(36));
+            painter.rect_filled(shadow.expand(2.0), 3.0, shadow_tone());
         }
-        let bezel = if dimmed {
-            egui::Color32::from_rgb(118, 116, 120)
-        } else {
-            egui::Color32::from_rgb(42, 41, 45)
-        };
+        let bezel = if dimmed { muted_tone() } else { ink() };
         painter.rect_filled(card, 2.0, bezel);
         let placed = topology
             .edges()
             .iter()
             .any(|edge| edge.from == node.peer || edge.to == node.peer);
         if !placed || dimmed {
-            dashed_rect(
-                painter,
-                card.shrink(3.0),
-                egui::Color32::from_rgb(225, 220, 224),
-            );
+            dashed_rect(painter, card.shrink(3.0), divider());
         }
         for (ox, oy, ow, oh) in &shape.outputs {
             let output_rect = egui::Rect::from_min_size(
@@ -125,17 +117,24 @@ pub(super) fn paint_nodes(
                 output_rect,
                 1.0,
                 if dimmed {
-                    egui::Color32::from_rgb(222, 220, 222)
+                    disabled_bg()
                 } else if active {
-                    egui::Color32::from_rgb(255, 247, 249)
+                    accent_soft()
                 } else {
-                    egui::Color32::from_rgb(250, 249, 249)
+                    card_bg()
                 },
             );
             painter.rect_stroke(
                 output_rect,
                 1.0,
-                egui::Stroke::new(1.0_f32, if active && !dimmed { ACCENT } else { MUTED }),
+                egui::Stroke::new(
+                    1.0_f32,
+                    if active && !dimmed {
+                        accent()
+                    } else {
+                        muted_tone()
+                    },
+                ),
                 egui::StrokeKind::Inside,
             );
         }
@@ -148,33 +147,29 @@ pub(super) fn paint_nodes(
                     egui::vec2(label_band_width, label_band_height),
                 ),
                 1.0,
-                if dimmed {
-                    egui::Color32::from_rgb(238, 236, 237)
-                } else {
-                    egui::Color32::from_rgb(255, 255, 255)
-                },
+                if dimmed { disabled_bg() } else { card_bg() },
             );
         }
         let normal_border = if active {
             egui::Stroke::new(
                 if active && !dimmed { 2.0_f32 } else { 1.2_f32 },
                 if active && !dimmed {
-                    ACCENT
+                    accent()
                 } else if dimmed {
-                    MUTED
+                    muted_tone()
                 } else {
-                    INK
+                    ink()
                 },
             )
         } else if dimmed {
-            egui::Stroke::new(1.2_f32, MUTED)
+            egui::Stroke::new(1.2_f32, muted_tone())
         } else {
-            egui::Stroke::new(1.2_f32, INK)
+            egui::Stroke::new(1.2_f32, ink())
         };
         let border = if dragging {
-            egui::Stroke::new(2.4_f32, ACCENT_DARK)
+            egui::Stroke::new(2.4_f32, accent_dark())
         } else if hovered {
-            egui::Stroke::new(2.0_f32, ACCENT_DARK)
+            egui::Stroke::new(2.0_f32, accent_dark())
         } else {
             normal_border
         };
@@ -182,21 +177,25 @@ pub(super) fn paint_nodes(
         paint_grip_dots(
             painter,
             card,
-            if dragging || hovered { ACCENT } else { MUTED },
+            if dragging || hovered {
+                accent()
+            } else {
+                muted_tone()
+            },
         );
         painter.text(
             node_label_origin(card),
             egui::Align2::LEFT_TOP,
             topology_name(topology, node.peer),
             egui::FontId::new(BODY_SIZE, semibold_family()),
-            if dimmed { MUTED } else { INK },
+            if dimmed { muted_tone() } else { ink() },
         );
         painter.text(
             card.left_bottom() + egui::vec2(5.0, -13.0),
             egui::Align2::LEFT_TOP,
             format!("{}×{}", shape.width, shape.height),
             egui::FontId::new(SECONDARY_SIZE, egui::FontFamily::Monospace),
-            MUTED,
+            muted_tone(),
         );
     }
 }
@@ -300,7 +299,7 @@ pub(super) fn paint_seams(
         }
         painter.line_segment(
             [viewport.screen(start), viewport.screen(end)],
-            egui::Stroke::new(2.0_f32, ACCENT),
+            egui::Stroke::new(2.0_f32, accent()),
         );
     }
 }
@@ -319,7 +318,7 @@ pub(super) fn paint_guides(
                 egui::pos2(line_x, rect.top() + 4.0),
                 egui::pos2(line_x, rect.bottom() - 4.0),
             ],
-            egui::Stroke::new(1.0_f32, ACCENT),
+            egui::Stroke::new(1.0_f32, accent()),
         );
     }
     if let Some(y) = guide_y {
@@ -329,7 +328,7 @@ pub(super) fn paint_guides(
                 egui::pos2(rect.left() + 4.0, line_y),
                 egui::pos2(rect.right() - 4.0, line_y),
             ],
-            egui::Stroke::new(1.0_f32, ACCENT),
+            egui::Stroke::new(1.0_f32, accent()),
         );
     }
 }

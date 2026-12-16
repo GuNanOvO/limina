@@ -86,8 +86,8 @@ pub(crate) fn about_view(
                     ui.add_space(6.0);
                     ui.label(label(t(Key::AboutUpdateNotes)));
                     egui::Frame::new()
-                        .fill(CANVAS)
-                        .stroke(egui::Stroke::new(1.0_f32, MUTED))
+                        .fill(canvas())
+                        .stroke(egui::Stroke::new(1.0_f32, muted_tone()))
                         .inner_margin(egui::Margin::same(8))
                         .show(ui, |ui| {
                             egui::ScrollArea::vertical()
@@ -103,7 +103,11 @@ pub(crate) fn about_view(
                 }
             }
             crate::update::UpdateCheckState::Failed(error) => {
-                ui.label(egui::RichText::new(error).size(SECONDARY_SIZE).color(ERROR));
+                ui.label(
+                    egui::RichText::new(error)
+                        .size(SECONDARY_SIZE)
+                        .color(error_tone()),
+                );
             }
         }
         ui.add_space(8.0);

@@ -18,8 +18,8 @@ pub(crate) use unix::{
 };
 #[cfg(windows)]
 pub(crate) use windows::{
-    autostart, control, diagnostics, limina_service_installed, open_network_settings, paths,
-    public_network_active, run_elevated_cli, service, setup,
+    autostart, control, diagnostics, enable_dwm_shadow, limina_service_installed,
+    open_network_settings, paths, public_network_active, run_elevated_cli, service, setup,
     shortcuts_inhibitor::ShortcutsInhibitor, shutdown, start_portable_node,
 };
 #[cfg(windows)]

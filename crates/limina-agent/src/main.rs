@@ -145,6 +145,8 @@ struct WinitApp {
     pending_repaint: Option<Instant>,
     pending_size_save: Option<Instant>,
     pending_show: bool,
+    focused: bool,
+    system_dark: bool,
 }
 
 impl WinitApp {
@@ -186,6 +188,8 @@ impl WinitApp {
             pending_repaint: None,
             pending_size_save: None,
             pending_show: initially_visible,
+            focused: false,
+            system_dark: false,
         }
     }
 
@@ -230,6 +234,9 @@ impl WinitApp {
             .map_err(|err| format!("OpenGL display setup failed: {err}"))?;
         let window = window.ok_or("OpenGL window was not created")?;
         egui_winit::apply_viewport_builder_to_window(&self.egui_ctx, &window, &viewport_builder);
+        self.system_dark = matches!(event_loop.system_theme(), Some(winit::window::Theme::Dark));
+        #[cfg(windows)]
+        platform::enable_dwm_shadow(&window);
         let raw_window_handle = window
             .window_handle()
             .map_err(|err| format!("window raw handle: {err}"))?
@@ -327,10 +334,12 @@ impl WinitApp {
             .viewports
             .insert(egui::ViewportId::ROOT, self.viewport_info.clone());
         let modifier_mask = self.modifiers;
+        let focused = self.focused;
+        let system_dark = self.system_dark;
         let app = &mut self.app;
         let settings = &mut self.settings;
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
-            app.update(ctx, settings, modifier_mask);
+            app.update_with_focus(ctx, settings, modifier_mask, focused, system_dark);
         });
         self.viewport_info.events.clear();
         let egui::FullOutput {
@@ -441,9 +450,14 @@ impl WinitApp {
         } else {
             self.cursor_pos.and_then(|position| {
                 let scale = window.scale_factor() as f32;
+                let logical = (position.x as f32 / scale, position.y as f32 / scale);
+                if logical.1 < 1.0 {
+                    // Keep the very top pixel draggable by the title bar.
+                    return None;
+                }
                 let size = window.inner_size();
                 platform::ResizeEdge::hit_test(
-                    (position.x as f32 / scale, position.y as f32 / scale),
+                    logical,
                     (size.width as f32 / scale, size.height as f32 / scale),
                     platform::RESIZE_EDGE_WIDTH,
                 )
@@ -585,6 +599,7 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
                 window.set_cursor(egui_winit::winit::window::CursorIcon::Default);
             }
             WindowEvent::Focused(false) => {
+                self.focused = false;
                 self.modifiers = 0;
                 self.cursor_pos = None;
                 self.resize_edge = None;
@@ -592,7 +607,13 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
                 self.shortcuts.release();
             }
             WindowEvent::Focused(true) => {
+                self.focused = true;
                 self.last_capture_activity = Instant::now();
+                self.request_repaint();
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                self.system_dark = matches!(theme, winit::window::Theme::Dark);
+                self.request_repaint();
             }
             WindowEvent::MouseInput { .. }
             | WindowEvent::MouseWheel { .. }

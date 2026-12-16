@@ -2,7 +2,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, Lang, set_lang, t};
 use crate::model::Action;
-use crate::settings::Settings;
+use crate::settings::{Settings, ThemePreference};
 use crate::ui::AgentApp;
 use crate::ui::theme::*;
 
@@ -13,8 +13,8 @@ pub(super) fn section(
 ) -> bool {
     let mut changed = false;
     egui::Frame::new()
-        .fill(CANVAS)
-        .stroke(egui::Stroke::new(1.5_f32, INK))
+        .fill(card_bg())
+        .stroke(egui::Stroke::new(1.0_f32, divider()))
         .corner_radius(0)
         .inner_margin(egui::Margin::same(18))
         .show(ui, |ui| {
@@ -34,6 +34,23 @@ pub(super) fn section(
             {
                 changed = true;
             }
+            ui.add_space(12.0);
+            ui.label(label(t(Key::SettingsTheme)));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (preference, key) in [
+                    (ThemePreference::System, Key::SettingsThemeSystem),
+                    (ThemePreference::Light, Key::SettingsThemeLight),
+                    (ThemePreference::Dark, Key::SettingsThemeDark),
+                ] {
+                    if AgentApp::choice(ui, settings.theme == preference, t(key)).clicked()
+                        && settings.theme != preference
+                    {
+                        settings.theme = preference;
+                        changed = true;
+                    }
+                }
+            });
             ui.add_space(12.0);
             ui.label(label(t(Key::SettingsLanguage)));
             ui.add_space(6.0);
@@ -58,7 +75,7 @@ pub(super) fn section(
                 ui.label(
                     egui::RichText::new(t(Key::SettingsAutostartFailed))
                         .size(SECONDARY_SIZE)
-                        .color(ERROR),
+                        .color(error_tone()),
                 );
             }
         });

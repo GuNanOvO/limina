@@ -1,13 +1,8 @@
+use std::cell::Cell;
 use std::sync::Arc;
 
 use super::AgentApp;
 
-pub(crate) const CANVAS: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);
-pub(crate) const INK: egui::Color32 = egui::Color32::from_rgb(17, 17, 17);
-pub(crate) const MUTED: egui::Color32 = egui::Color32::from_rgb(92, 88, 88);
-pub(crate) const ACCENT: egui::Color32 = egui::Color32::from_rgb(199, 90, 107);
-pub(crate) const ACCENT_DARK: egui::Color32 = egui::Color32::from_rgb(166, 66, 82);
-pub(crate) const ERROR: egui::Color32 = egui::Color32::from_rgb(157, 38, 44);
 pub(crate) const VERSION: &str = env!("LIMINA_VERSION_DISPLAY");
 
 /// Shared type scale for the agent's primary surfaces. Hierarchy comes from
@@ -16,19 +11,187 @@ pub(crate) const LABEL_SIZE: f32 = 12.0;
 pub(crate) const SECONDARY_SIZE: f32 = 12.0;
 pub(crate) const BODY_SIZE: f32 = 14.0;
 pub(crate) const DEVICE_NAME_SIZE: f32 = 16.0;
+pub(crate) const CONTENT_MAX_WIDTH: f32 = 880.0;
 
 const _: () = assert!(LABEL_SIZE >= 12.0);
 const _: () = assert!(SECONDARY_SIZE >= 11.5);
 const _: () = assert!(BODY_SIZE >= 13.5 && BODY_SIZE <= 14.0);
 const _: () = assert!(DEVICE_NAME_SIZE > BODY_SIZE);
-/// Border drawn around the frameless window on Windows, where the desktop
-/// otherwise shows no window edge or shadow against a light background.
-#[cfg(windows)]
-pub(crate) const WINDOW_BORDER: egui::Color32 = egui::Color32::from_rgb(201, 197, 194);
 
-/// Font files that carry the CJK glyphs the Chinese interface needs. The
-/// first readable file is appended to every family so Latin text keeps using
-/// Inter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolvedTheme {
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ThemeTokens {
+    pub(crate) canvas: egui::Color32,
+    pub(crate) topbar: egui::Color32,
+    pub(crate) card: egui::Color32,
+    pub(crate) ink: egui::Color32,
+    pub(crate) muted: egui::Color32,
+    pub(crate) accent: egui::Color32,
+    pub(crate) accent_dark: egui::Color32,
+    pub(crate) accent_soft: egui::Color32,
+    pub(crate) on_accent: egui::Color32,
+    pub(crate) error: egui::Color32,
+    pub(crate) success: egui::Color32,
+    pub(crate) divider: egui::Color32,
+    pub(crate) shadow: egui::Color32,
+    pub(crate) focus_ring: egui::Color32,
+    pub(crate) disabled_bg: egui::Color32,
+    pub(crate) disabled_text: egui::Color32,
+    pub(crate) outline_outer: egui::Color32,
+    pub(crate) outline_inner: egui::Color32,
+    pub(crate) outline_outer_unfocused: egui::Color32,
+    pub(crate) outline_inner_unfocused: egui::Color32,
+}
+
+impl ThemeTokens {
+    pub(crate) const LIGHT: Self = Self {
+        canvas: egui::Color32::from_rgb(244, 241, 242),
+        topbar: egui::Color32::from_rgb(234, 228, 231),
+        card: egui::Color32::from_rgb(255, 255, 255),
+        ink: egui::Color32::from_rgb(17, 17, 17),
+        muted: egui::Color32::from_rgb(88, 82, 85),
+        accent: egui::Color32::from_rgb(199, 90, 107),
+        accent_dark: egui::Color32::from_rgb(158, 53, 71),
+        accent_soft: egui::Color32::from_rgb(251, 240, 242),
+        on_accent: egui::Color32::from_rgb(17, 17, 17),
+        error: egui::Color32::from_rgb(157, 38, 44),
+        success: egui::Color32::from_rgb(30, 107, 58),
+        divider: egui::Color32::from_rgb(130, 122, 126),
+        shadow: egui::Color32::from_black_alpha(48),
+        focus_ring: egui::Color32::from_rgb(11, 87, 208),
+        disabled_bg: egui::Color32::from_rgb(229, 224, 226),
+        disabled_text: egui::Color32::from_rgb(122, 115, 118),
+        outline_outer: egui::Color32::from_rgb(64, 60, 62),
+        outline_inner: egui::Color32::from_rgb(255, 255, 255),
+        outline_outer_unfocused: egui::Color32::from_rgb(120, 114, 117),
+        outline_inner_unfocused: egui::Color32::from_rgb(234, 228, 231),
+    };
+    pub(crate) const DARK: Self = Self {
+        canvas: egui::Color32::from_rgb(20, 17, 18),
+        topbar: egui::Color32::from_rgb(29, 26, 28),
+        card: egui::Color32::from_rgb(37, 33, 36),
+        ink: egui::Color32::from_rgb(245, 240, 242),
+        muted: egui::Color32::from_rgb(189, 181, 184),
+        accent: egui::Color32::from_rgb(231, 144, 160),
+        accent_dark: egui::Color32::from_rgb(242, 169, 182),
+        accent_soft: egui::Color32::from_rgb(58, 37, 43),
+        on_accent: egui::Color32::from_rgb(26, 17, 20),
+        error: egui::Color32::from_rgb(255, 154, 154),
+        success: egui::Color32::from_rgb(143, 217, 168),
+        divider: egui::Color32::from_rgb(130, 122, 125),
+        shadow: egui::Color32::from_black_alpha(120),
+        focus_ring: egui::Color32::from_rgb(143, 193, 255),
+        disabled_bg: egui::Color32::from_rgb(51, 45, 48),
+        disabled_text: egui::Color32::from_rgb(138, 131, 134),
+        outline_outer: egui::Color32::from_rgb(8, 7, 7),
+        outline_inner: egui::Color32::from_rgb(92, 85, 88),
+        outline_outer_unfocused: egui::Color32::from_rgb(20, 17, 18),
+        outline_inner_unfocused: egui::Color32::from_rgb(62, 56, 59),
+    };
+}
+
+thread_local! {
+    static ACTIVE_THEME: Cell<ResolvedTheme> = const { Cell::new(ResolvedTheme::Light) };
+}
+
+pub(crate) fn resolve_theme(
+    preference: crate::settings::ThemePreference,
+    system_dark: bool,
+) -> ResolvedTheme {
+    use crate::settings::ThemePreference;
+    match preference {
+        ThemePreference::Light => ResolvedTheme::Light,
+        ThemePreference::Dark => ResolvedTheme::Dark,
+        ThemePreference::System if system_dark => ResolvedTheme::Dark,
+        ThemePreference::System => ResolvedTheme::Light,
+    }
+}
+
+pub(crate) fn active_theme() -> ResolvedTheme {
+    ACTIVE_THEME.with(Cell::get)
+}
+
+pub(crate) fn set_active_theme(theme: ResolvedTheme) -> bool {
+    ACTIVE_THEME.with(|active| {
+        let changed = active.get() != theme;
+        active.set(theme);
+        changed
+    })
+}
+
+pub(crate) fn tokens() -> ThemeTokens {
+    match active_theme() {
+        ResolvedTheme::Light => ThemeTokens::LIGHT,
+        ResolvedTheme::Dark => ThemeTokens::DARK,
+    }
+}
+
+pub(crate) fn canvas() -> egui::Color32 {
+    tokens().canvas
+}
+pub(crate) fn topbar() -> egui::Color32 {
+    tokens().topbar
+}
+pub(crate) fn card_bg() -> egui::Color32 {
+    tokens().card
+}
+pub(crate) fn ink() -> egui::Color32 {
+    tokens().ink
+}
+pub(crate) fn muted_tone() -> egui::Color32 {
+    tokens().muted
+}
+pub(crate) fn accent() -> egui::Color32 {
+    tokens().accent
+}
+pub(crate) fn accent_dark() -> egui::Color32 {
+    tokens().accent_dark
+}
+pub(crate) fn accent_soft() -> egui::Color32 {
+    tokens().accent_soft
+}
+pub(crate) fn on_accent() -> egui::Color32 {
+    tokens().on_accent
+}
+pub(crate) fn error_tone() -> egui::Color32 {
+    tokens().error
+}
+pub(crate) fn success() -> egui::Color32 {
+    tokens().success
+}
+pub(crate) fn divider() -> egui::Color32 {
+    tokens().divider
+}
+pub(crate) fn shadow_tone() -> egui::Color32 {
+    tokens().shadow
+}
+pub(crate) fn focus_ring() -> egui::Color32 {
+    tokens().focus_ring
+}
+pub(crate) fn disabled_bg() -> egui::Color32 {
+    tokens().disabled_bg
+}
+pub(crate) fn outline_outer() -> egui::Color32 {
+    tokens().outline_outer
+}
+pub(crate) fn outline_inner() -> egui::Color32 {
+    tokens().outline_inner
+}
+pub(crate) fn outline_outer_unfocused() -> egui::Color32 {
+    tokens().outline_outer_unfocused
+}
+pub(crate) fn outline_inner_unfocused() -> egui::Color32 {
+    tokens().outline_inner_unfocused
+}
+
+// Font files that carry the CJK glyphs the Chinese interface needs. The
+// first readable file is appended to every family so Latin text keeps using
+// Inter.
 fn cjk_candidates() -> Vec<std::path::PathBuf> {
     #[cfg(windows)]
     {
@@ -87,25 +250,25 @@ pub(crate) fn semibold(text: impl Into<String>, size: f32) -> egui::RichText {
     egui::RichText::new(text)
         .family(semibold_family())
         .size(size)
-        .color(INK)
+        .color(ink())
 }
 
 pub(crate) fn display(text: impl Into<String>, size: f32) -> egui::RichText {
     egui::RichText::new(text)
         .family(display_family())
         .size(size)
-        .color(INK)
+        .color(ink())
 }
 
 pub(crate) fn muted(text: impl Into<String>, size: f32) -> egui::RichText {
-    egui::RichText::new(text).size(size).color(MUTED)
+    egui::RichText::new(text).size(size).color(muted_tone())
 }
 
 pub(crate) fn label(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text)
         .family(semibold_family())
         .size(LABEL_SIZE)
-        .color(MUTED)
+        .color(muted_tone())
 }
 
 pub(crate) fn secondary(text: impl Into<String>) -> egui::RichText {
@@ -116,9 +279,95 @@ pub(crate) fn body(text: impl Into<String>) -> egui::RichText {
     muted(text, BODY_SIZE)
 }
 
+pub(crate) fn paint_focus_ring(ui: &egui::Ui, response: &egui::Response) {
+    if response.has_focus() {
+        let rect = response.rect.expand(2.0);
+        ui.painter().rect_stroke(
+            rect,
+            0.0,
+            egui::Stroke::new(2.5_f32, focus_ring()),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+pub(crate) fn modal_content_width(ctx: &egui::Context, desired: f32) -> f32 {
+    // Reserve the modal frame's 20 px horizontal padding on both sides plus
+    // a 16 px viewport gutter so the outer dialog never touches the edge.
+    let available = (ctx.screen_rect().width() - 72.0).max(200.0);
+    desired.min(available)
+}
+
+pub(crate) fn request_initial_focus(
+    ctx: &egui::Context,
+    modal_id: &str,
+    response: &egui::Response,
+) {
+    let key = egui::Id::new((modal_id, "initial-focus"));
+    let seen = ctx.data(|data| data.get_temp::<bool>(key).unwrap_or(false));
+    if !seen {
+        response.request_focus();
+        ctx.data_mut(|data| data.insert_temp(key, true));
+        ctx.request_repaint();
+    }
+}
+
+pub(crate) fn reset_initial_focus(ctx: &egui::Context, modal_id: &str) {
+    let key = egui::Id::new((modal_id, "initial-focus"));
+    ctx.data_mut(|data| data.remove_temp::<bool>(key));
+}
+
+const MODAL_FOCUS_TRAP_KEY: &str = "limina-modal-focus-trap";
+
+pub(crate) fn begin_modal_frame(ctx: &egui::Context) {
+    ctx.data_mut(|data| {
+        data.remove_temp::<Option<(egui::LayerId, egui::Id, egui::Id)>>(egui::Id::new(
+            MODAL_FOCUS_TRAP_KEY,
+        ))
+    });
+}
+
+pub(crate) fn set_modal_focus_trap(
+    ctx: &egui::Context,
+    layer: egui::LayerId,
+    first: egui::Id,
+    last: egui::Id,
+) {
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            egui::Id::new(MODAL_FOCUS_TRAP_KEY),
+            Some((layer, first, last)),
+        )
+    });
+}
+
+/// Keep Tab/Shift+Tab inside the top modal. egui moves focus through widgets
+/// in creation order; when traversal escapes the modal layer, wrap to its
+/// first or last control instead of reaching the dimmed page underneath.
+pub(crate) fn enforce_modal_focus_trap(ctx: &egui::Context) {
+    let Some(Some((layer, first, last))) = ctx.data(|data| {
+        data.get_temp::<Option<(egui::LayerId, egui::Id, egui::Id)>>(egui::Id::new(
+            MODAL_FOCUS_TRAP_KEY,
+        ))
+    }) else {
+        return;
+    };
+    let focused = ctx.memory(|memory| memory.focused());
+    let inside = focused
+        .and_then(|id| ctx.read_response(id))
+        .is_some_and(|response| response.layer_id == layer);
+    if inside {
+        return;
+    }
+    let shift = ctx.input(|input| input.modifiers.shift);
+    let target = if shift { last } else { first };
+    ctx.memory_mut(|memory| memory.request_focus(target));
+}
+
 impl AgentApp {
     /// Install the visual system once, before the first frame.
     pub fn install_style(ctx: &egui::Context) {
+        set_active_theme(ResolvedTheme::Light);
         let mut fonts = egui::FontDefinitions::default();
         fonts.font_data.insert(
             "inter".to_owned(),
@@ -205,20 +454,49 @@ impl AgentApp {
         });
     }
 
+    pub(crate) fn apply_theme(
+        ctx: &egui::Context,
+        preference: crate::settings::ThemePreference,
+        system_dark: bool,
+    ) -> bool {
+        Self::apply_resolved_theme(ctx, resolve_theme(preference, system_dark))
+    }
+
+    pub(crate) fn apply_resolved_theme(ctx: &egui::Context, resolved: ResolvedTheme) -> bool {
+        let changed = set_active_theme(resolved);
+        if changed {
+            ctx.set_visuals(Self::visuals());
+            ctx.request_repaint();
+        }
+        changed
+    }
+
     fn visuals() -> egui::Visuals {
-        let mut visuals = egui::Visuals::light();
-        visuals.panel_fill = CANVAS;
-        visuals.window_fill = CANVAS;
-        visuals.extreme_bg_color = CANVAS;
-        visuals.faint_bg_color = CANVAS;
-        visuals.weak_text_color = Some(MUTED);
-        visuals.selection.bg_fill = ACCENT;
-        visuals.selection.stroke = egui::Stroke::new(1.0_f32, INK);
-        visuals.hyperlink_color = ACCENT_DARK;
+        let tok = tokens();
+        let dark = matches!(active_theme(), ResolvedTheme::Dark);
+        let mut visuals = if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
+        visuals.dark_mode = dark;
+        visuals.panel_fill = tok.canvas;
+        visuals.window_fill = tok.card;
+        visuals.extreme_bg_color = tok.card;
+        visuals.text_edit_bg_color = Some(tok.card);
+        visuals.faint_bg_color = tok.topbar;
+        visuals.code_bg_color = tok.disabled_bg;
+        visuals.weak_text_color = Some(tok.muted);
+        visuals.selection.bg_fill = tok.accent;
+        visuals.selection.stroke = egui::Stroke::new(2.5_f32, tok.focus_ring);
+        visuals.hyperlink_color = tok.accent_dark;
+        visuals.warn_fg_color = tok.accent_dark;
+        visuals.error_fg_color = tok.error;
         visuals.window_corner_radius = egui::CornerRadius::same(0);
         visuals.menu_corner_radius = egui::CornerRadius::same(0);
         visuals.window_shadow = egui::Shadow::NONE;
         visuals.popup_shadow = egui::Shadow::NONE;
+        visuals.window_stroke = egui::Stroke::new(1.0_f32, tok.outline_outer);
         for widget in [
             &mut visuals.widgets.noninteractive,
             &mut visuals.widgets.inactive,
@@ -228,26 +506,26 @@ impl AgentApp {
         ] {
             widget.corner_radius = egui::CornerRadius::same(0);
         }
-        visuals.widgets.noninteractive.bg_fill = CANVAS;
-        visuals.widgets.noninteractive.weak_bg_fill = CANVAS;
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, INK);
-        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, INK);
-        visuals.widgets.inactive.bg_fill = CANVAS;
-        visuals.widgets.inactive.weak_bg_fill = CANVAS;
-        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.5_f32, INK);
-        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.5_f32, INK);
-        visuals.widgets.hovered.bg_fill = INK;
-        visuals.widgets.hovered.weak_bg_fill = INK;
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.5_f32, INK);
-        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.5_f32, CANVAS);
-        visuals.widgets.active.bg_fill = ACCENT_DARK;
-        visuals.widgets.active.weak_bg_fill = ACCENT_DARK;
-        visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, ACCENT_DARK);
-        visuals.widgets.active.fg_stroke = egui::Stroke::new(2.0_f32, CANVAS);
-        visuals.widgets.open.bg_fill = INK;
-        visuals.widgets.open.weak_bg_fill = INK;
-        visuals.widgets.open.bg_stroke = egui::Stroke::new(1.5_f32, INK);
-        visuals.widgets.open.fg_stroke = egui::Stroke::new(1.5_f32, CANVAS);
+        visuals.widgets.noninteractive.bg_fill = tok.canvas;
+        visuals.widgets.noninteractive.weak_bg_fill = tok.canvas;
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, tok.ink);
+        visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, tok.ink);
+        visuals.widgets.inactive.bg_fill = tok.card;
+        visuals.widgets.inactive.weak_bg_fill = tok.card;
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.5_f32, tok.ink);
+        visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.5_f32, tok.ink);
+        visuals.widgets.hovered.bg_fill = tok.ink;
+        visuals.widgets.hovered.weak_bg_fill = tok.ink;
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.8_f32, tok.ink);
+        visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.8_f32, tok.canvas);
+        visuals.widgets.active.bg_fill = tok.accent_dark;
+        visuals.widgets.active.weak_bg_fill = tok.accent_dark;
+        visuals.widgets.active.bg_stroke = egui::Stroke::new(3.0_f32, tok.focus_ring);
+        visuals.widgets.active.fg_stroke = egui::Stroke::new(2.0_f32, tok.canvas);
+        visuals.widgets.open.bg_fill = tok.ink;
+        visuals.widgets.open.weak_bg_fill = tok.ink;
+        visuals.widgets.open.bg_stroke = egui::Stroke::new(1.5_f32, tok.ink);
+        visuals.widgets.open.fg_stroke = egui::Stroke::new(1.5_f32, tok.canvas);
         visuals
     }
 }
@@ -302,6 +580,83 @@ mod tests {
         assert_eq!(
             style.text_styles[&egui::TextStyle::Small].size,
             SECONDARY_SIZE
+        );
+    }
+
+    fn relative_luminance(color: egui::Color32) -> f32 {
+        let channel = |value: u8| {
+            let value = f32::from(value) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+    }
+
+    fn contrast_ratio(first: egui::Color32, second: egui::Color32) -> f32 {
+        let a = relative_luminance(first);
+        let b = relative_luminance(second);
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn light_and_dark_tokens_meet_wcag_aa_contrast() {
+        for tokens in [ThemeTokens::LIGHT, ThemeTokens::DARK] {
+            for surface in [tokens.canvas, tokens.card, tokens.topbar] {
+                for text in [
+                    tokens.ink,
+                    tokens.muted,
+                    tokens.accent_dark,
+                    tokens.error,
+                    tokens.success,
+                ] {
+                    assert!(
+                        contrast_ratio(text, surface) >= 4.5,
+                        "body text {text:?} on surface {surface:?} is {:.2}:1",
+                        contrast_ratio(text, surface)
+                    );
+                }
+                for non_text in [tokens.focus_ring, tokens.ink, tokens.accent, tokens.divider] {
+                    assert!(
+                        contrast_ratio(non_text, surface) >= 3.0,
+                        "non-text {non_text:?} on surface {surface:?} is {:.2}:1",
+                        contrast_ratio(non_text, surface)
+                    );
+                }
+            }
+            assert!(
+                contrast_ratio(tokens.on_accent, tokens.accent) >= 4.5,
+                "on-accent label is {:.2}:1",
+                contrast_ratio(tokens.on_accent, tokens.accent)
+            );
+            assert!(
+                contrast_ratio(tokens.focus_ring, tokens.accent_soft) >= 3.0,
+                "focus ring on selected surface is {:.2}:1",
+                contrast_ratio(tokens.focus_ring, tokens.accent_soft)
+            );
+        }
+    }
+
+    #[test]
+    fn theme_preference_resolves_light_dark_and_system() {
+        use crate::settings::ThemePreference;
+        assert_eq!(
+            resolve_theme(ThemePreference::System, false),
+            ResolvedTheme::Light
+        );
+        assert_eq!(
+            resolve_theme(ThemePreference::System, true),
+            ResolvedTheme::Dark
+        );
+        assert_eq!(
+            resolve_theme(ThemePreference::Light, true),
+            ResolvedTheme::Light
+        );
+        assert_eq!(
+            resolve_theme(ThemePreference::Dark, false),
+            ResolvedTheme::Dark
         );
     }
 

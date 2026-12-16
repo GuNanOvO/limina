@@ -5,10 +5,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::{Lang, set_lang};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default = "default_language")]
     pub language: String,
+    #[serde(default)]
+    pub theme: ThemePreference,
     #[serde(default)]
     pub autostart: bool,
     #[serde(default)]
@@ -32,6 +43,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             language: default_language(),
+            theme: ThemePreference::System,
             autostart: false,
             auto_resume: false,
             window_size: None,
@@ -222,6 +234,26 @@ mod tests {
         };
         let text = serde_json::to_string(&settings).expect("json");
         assert!(!text.contains("autostart_error"));
+    }
+
+    #[test]
+    fn theme_preference_defaults_and_round_trips() {
+        let settings = Settings::default();
+        assert_eq!(settings.theme, ThemePreference::System);
+        let encoded = serde_json::to_string(&settings).expect("encode settings");
+        let decoded: Settings = serde_json::from_str(&encoded).expect("decode settings");
+        assert_eq!(decoded.theme, ThemePreference::System);
+        for theme in [ThemePreference::Light, ThemePreference::Dark] {
+            let encoded = serde_json::to_string(&Settings {
+                theme,
+                ..Default::default()
+            })
+            .expect("encode theme");
+            let decoded: Settings = serde_json::from_str(&encoded).expect("decode theme");
+            assert_eq!(decoded.theme, theme);
+        }
+        let legacy: Settings = serde_json::from_str(r#"{"language":"zh"}"#).expect("legacy");
+        assert_eq!(legacy.theme, ThemePreference::System);
     }
 
     #[test]

@@ -2,25 +2,9 @@ use limina_ipc::SettingsPatch;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};
-use crate::model::{
-    Action, ControlBackend, Model, ShortcutCapture, ShortcutRow, pretty_key, shortcut_row_errors,
-};
+use crate::model::{Action, ControlBackend, Model, ReceiverSettings, pretty_key};
 use crate::ui::AgentApp;
 use crate::ui::theme::*;
-
-use super::shortcuts::{capture_panel, emergency_capture_panel};
-
-fn shortcut_slot_button(ui: &mut egui::Ui, text: String, active: bool) -> egui::Response {
-    let mut button = egui::Button::new(egui::RichText::new(text).size(SECONDARY_SIZE))
-        .corner_radius(0)
-        .min_size(egui::vec2(34.0, 28.0));
-    if active {
-        button = button
-            .fill(egui::Color32::from_rgb(251, 244, 245))
-            .stroke(egui::Stroke::new(1.5_f32, ACCENT));
-    }
-    ui.add(button)
-}
 
 fn send_conflict_watchdog_patch(model: &Model, actions: &UnboundedSender<Action>) {
     if let Ok(patch) = model.draft.receiver.conflict_watchdog_patch() {
@@ -51,8 +35,8 @@ pub(super) fn conflict_and_watchdog_section(
     online: bool,
 ) {
     egui::Frame::new()
-        .fill(CANVAS)
-        .stroke(egui::Stroke::new(1.5_f32, INK))
+        .fill(card_bg())
+        .stroke(egui::Stroke::new(1.0_f32, divider()))
         .corner_radius(0)
         .inner_margin(egui::Margin::same(18))
         .show(ui, |ui| {
@@ -163,7 +147,30 @@ pub(super) fn conflict_and_watchdog_section(
                     }
                 });
                 if let Some(error) = model.draft.receiver.conflict_watchdog_settings_error() {
-                    ui.label(egui::RichText::new(error).size(SECONDARY_SIZE).color(ERROR));
+                    ui.label(
+                        egui::RichText::new(error)
+                            .size(SECONDARY_SIZE)
+                            .color(error_tone()),
+                    );
+                }
+                ui.add_space(6.0);
+                if AgentApp::secondary_button_enabled(
+                    ui,
+                    t(Key::SettingsShortcutsReset),
+                    160.0,
+                    online,
+                )
+                .clicked()
+                {
+                    let defaults = ReceiverSettings::default();
+                    model.draft.receiver.conflict_mode = defaults.conflict_mode;
+                    model.draft.receiver.conflict_cooldown_ms = defaults.conflict_cooldown_ms;
+                    model.draft.receiver.conflict_pointer_preempts =
+                        defaults.conflict_pointer_preempts;
+                    model.draft.receiver.watchdog_enabled = defaults.watchdog_enabled;
+                    model.draft.receiver.watchdog_timeout_ms = defaults.watchdog_timeout_ms;
+                    model.draft.receiver.watchdog_threshold = defaults.watchdog_threshold;
+                    send_conflict_watchdog_patch(model, actions);
                 }
             });
             if !online {
@@ -180,8 +187,8 @@ pub(super) fn security_section(
     online: bool,
 ) {
     egui::Frame::new()
-        .fill(CANVAS)
-        .stroke(egui::Stroke::new(1.5_f32, INK))
+        .fill(card_bg())
+        .stroke(egui::Stroke::new(1.0_f32, divider()))
         .corner_radius(0)
         .inner_margin(egui::Margin::same(18))
         .show(ui, |ui| {
@@ -314,326 +321,65 @@ pub(super) fn security_section(
         });
 }
 
+fn summary_chord(row: &crate::model::ShortcutRow) -> String {
+    let chord = row.chord();
+    if chord.is_empty() {
+        return "…".to_owned();
+    }
+    chord
+        .split('+')
+        .map(|part| pretty_key(part.trim()))
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
 pub(super) fn sharing_shortcuts_section(
     ui: &mut egui::Ui,
     model: &mut Model,
-    actions: &UnboundedSender<Action>,
+    _actions: &UnboundedSender<Action>,
     online: bool,
+    shortcuts_modal_open: &mut bool,
+    shortcut_snapshot: &mut Option<ReceiverSettings>,
 ) {
     egui::Frame::new()
-        .fill(CANVAS)
-        .stroke(egui::Stroke::new(1.5_f32, INK))
+        .fill(card_bg())
+        .stroke(egui::Stroke::new(1.0_f32, divider()))
         .corner_radius(0)
-        .inner_margin(egui::Margin::same(18))
+        .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(label(t(Key::SettingsGroupSharing)));
             ui.add_space(6.0);
-            ui.add_enabled_ui(online, |ui| {
-                ui.label(label(t(Key::SettingsEmergencyFocus)));
-                ui.label(muted(t(Key::SettingsEmergencyHint), SECONDARY_SIZE));
-                ui.add_space(6.0);
-                let mut start_emergency_capture: Option<usize> = None;
-                let active_emergency_slot =
-                    model.emergency_capture.as_ref().map(|capture| capture.slot);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(muted(t(Key::SettingsEmergencyShortcut), SECONDARY_SIZE));
-                    for (slot_index, slot) in model
-                        .draft
-                        .receiver
-                        .emergency_shortcut
-                        .slots
-                        .iter()
-                        .enumerate()
-                    {
-                        if slot_index > 0 {
-                            ui.label(semibold("+", 12.0));
-                        }
-                        let text = if slot.trim().is_empty() {
-                            "…".to_owned()
-                        } else {
-                            pretty_key(slot)
-                        };
-                        if shortcut_slot_button(ui, text, active_emergency_slot == Some(slot_index))
-                            .clicked()
-                        {
-                            start_emergency_capture = Some(slot_index);
-                        }
-                    }
-                });
-                if AgentApp::secondary_button(ui, t(Key::SettingsEmergencyCapture), 160.0).clicked()
-                {
-                    start_emergency_capture = Some(0);
-                }
-                if let Some(slot) = start_emergency_capture {
-                    model.emergency_capture = Some(ShortcutCapture {
-                        row: 0,
-                        slot,
-                        filter: String::new(),
-                        captured: Vec::new(),
-                    });
-                }
-                if emergency_capture_panel(ui, model) {
-                    if let Ok(patch) = model.draft.receiver.emergency_patch() {
-                        let _ = actions.send(Action::UpdateSettings(patch));
-                    }
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(muted(t(Key::SettingsEmergencyTriggerMode), SECONDARY_SIZE));
-                    let mode_label = match model.draft.receiver.emergency_trigger_mode.as_str() {
-                        "hold" => t(Key::SettingsEmergencyModeHold),
-                        "multi_tap" => t(Key::SettingsEmergencyModeMultiTap),
-                        _ => t(Key::SettingsEmergencyModePress),
-                    };
-                    let mut selected = model.draft.receiver.emergency_trigger_mode.clone();
-                    ui.scope(|ui| {
-                        AgentApp::style_combo(ui);
-                        egui::ComboBox::from_id_salt("emergency-trigger-mode")
-                            .selected_text(mode_label)
-                            .width(150.0)
-                            .show_ui(ui, |ui| {
-                                AgentApp::style_combo(ui);
-                                for (value, label) in [
-                                    ("press", t(Key::SettingsEmergencyModePress)),
-                                    ("hold", t(Key::SettingsEmergencyModeHold)),
-                                    ("multi_tap", t(Key::SettingsEmergencyModeMultiTap)),
-                                ] {
-                                    ui.selectable_value(&mut selected, value.to_owned(), label);
-                                }
-                            });
-                    });
-                    if selected != model.draft.receiver.emergency_trigger_mode {
-                        model.draft.receiver.emergency_trigger_mode = selected;
-                        if let Ok(patch) = model.draft.receiver.emergency_patch() {
-                            let _ = actions.send(Action::UpdateSettings(patch));
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(muted(t(Key::SettingsEmergencyTapCount), SECONDARY_SIZE));
-                    let mut taps = model.draft.receiver.emergency_tap_count;
-                    if ui
-                        .add(egui::DragValue::new(&mut taps).range(2..=5))
-                        .changed()
-                    {
-                        model.draft.receiver.emergency_tap_count = taps;
-                        if let Ok(patch) = model.draft.receiver.emergency_patch() {
-                            let _ = actions.send(Action::UpdateSettings(patch));
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(muted(t(Key::SettingsEmergencyHoldMs), SECONDARY_SIZE));
-                    let mut hold = model.draft.receiver.emergency_hold_ms;
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut hold)
-                                .range(0..=5000)
-                                .speed(50.0)
-                                .suffix(" ms"),
-                        )
-                        .changed()
-                    {
-                        model.draft.receiver.emergency_hold_ms = hold;
-                        if let Ok(patch) = model.draft.receiver.emergency_patch() {
-                            let _ = actions.send(Action::UpdateSettings(patch));
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(muted(t(Key::SettingsEmergencyDoubleTapMs), SECONDARY_SIZE));
-                    let mut window = model.draft.receiver.emergency_double_tap_ms;
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut window)
-                                .range(0..=1000)
-                                .speed(25.0)
-                                .suffix(" ms"),
-                        )
-                        .changed()
-                    {
-                        model.draft.receiver.emergency_double_tap_ms = window;
-                        if let Ok(patch) = model.draft.receiver.emergency_patch() {
-                            let _ = actions.send(Action::UpdateSettings(patch));
-                        }
-                    }
-                });
-                let mut allow_inactive = model.draft.receiver.emergency_allow_inactive;
-                if AgentApp::checkbox(
-                    ui,
-                    &mut allow_inactive,
-                    t(Key::SettingsEmergencyAllowInactive),
-                )
-                .changed()
-                {
-                    model.draft.receiver.emergency_allow_inactive = allow_inactive;
-                    if let Ok(patch) = model.draft.receiver.emergency_patch() {
-                        let _ = actions.send(Action::UpdateSettings(patch));
-                    }
-                }
-                if let Some(error) = model.draft.receiver.emergency_settings_error() {
-                    ui.label(egui::RichText::new(error).size(SECONDARY_SIZE).color(ERROR));
-                }
-                ui.add_space(10.0);
-                ui.label(label(t(Key::SettingsBlockedShortcuts)));
-                ui.add_space(2.0);
-                ui.label(muted(t(Key::SettingsShortcutRemoteOnly), SECONDARY_SIZE));
-                ui.add_space(6.0);
-                let mut start_capture: Option<(usize, usize)> = None;
-                let mut remove_row: Option<usize> = None;
-                let mut remove_slot: Option<(usize, usize)> = None;
-                let active_shortcut_slot = model
-                    .shortcut_capture
-                    .as_ref()
-                    .map(|capture| (capture.row, capture.slot));
-                let errors = shortcut_row_errors(&model.draft.receiver.blocked_shortcuts);
-                for (row_index, row) in model
-                    .draft
-                    .receiver
-                    .blocked_shortcuts
-                    .iter_mut()
-                    .enumerate()
-                {
-                    egui::Frame::new()
-                        .fill(CANVAS)
-                        .stroke(egui::Stroke::new(1.0_f32, MUTED))
-                        .corner_radius(0)
-                        .inner_margin(egui::Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(muted(format!("{}", row_index + 1), SECONDARY_SIZE));
-                                for (slot_index, slot) in row.slots.iter().enumerate() {
-                                    if slot_index > 0 {
-                                        ui.label(semibold("+", 12.0));
-                                    }
-                                    let text = if slot.trim().is_empty() {
-                                        "…".to_owned()
-                                    } else {
-                                        pretty_key(slot)
-                                    };
-                                    if shortcut_slot_button(
-                                        ui,
-                                        text,
-                                        active_shortcut_slot == Some((row_index, slot_index)),
-                                    )
-                                    .clicked()
-                                    {
-                                        start_capture = Some((row_index, slot_index));
-                                    }
-                                    if AgentApp::borderless_button(
-                                        ui,
-                                        egui::RichText::new("×").size(SECONDARY_SIZE),
-                                        egui::vec2(18.0, 28.0),
-                                    )
-                                    .on_hover_text(t(Key::SettingsShortcutRemove))
-                                    .clicked()
-                                    {
-                                        remove_slot = Some((row_index, slot_index));
-                                    }
-                                }
-                                if AgentApp::borderless_button(
-                                    ui,
-                                    egui::RichText::new("+").size(14.0),
-                                    egui::vec2(24.0, 28.0),
-                                )
-                                .on_hover_text(t(Key::SettingsShortcutCapture))
-                                .clicked()
-                                {
-                                    row.slots.push(String::new());
-                                    start_capture = Some((row_index, row.slots.len() - 1));
-                                }
-                                if AgentApp::borderless_button(
-                                    ui,
-                                    egui::RichText::new("×").size(13.0),
-                                    egui::vec2(24.0, 28.0),
-                                )
-                                .on_hover_text(t(Key::SettingsShortcutRemove))
-                                .clicked()
-                                {
-                                    remove_row = Some(row_index);
-                                }
-                            });
-                            if let Some(error) =
-                                errors.get(row_index).and_then(|error| error.as_ref())
-                            {
-                                ui.label(
-                                    egui::RichText::new(error).size(SECONDARY_SIZE).color(ERROR),
-                                );
-                            }
-                        });
-                    ui.add_space(4.0);
-                }
-                if let Some((row_index, slot_index)) = remove_slot {
-                    if let Some(row) = model.draft.receiver.blocked_shortcuts.get_mut(row_index) {
-                        row.remove_slot(slot_index);
-                    }
-                    let mut clear_capture = false;
-                    if let Some(capture) = model.shortcut_capture.as_mut() {
-                        if capture.row == row_index {
-                            if capture.slot == slot_index {
-                                clear_capture = true;
-                            } else if capture.slot > slot_index {
-                                capture.slot -= 1;
-                            }
-                        }
-                    }
-                    if clear_capture {
-                        model.shortcut_capture = None;
-                    }
-                }
-                if let Some(index) = remove_row {
-                    model.draft.receiver.blocked_shortcuts.remove(index);
-                    model.shortcut_capture = None;
-                }
-                if AgentApp::secondary_button(ui, t(Key::SettingsShortcutAdd), 140.0).clicked() {
-                    model
-                        .draft
-                        .receiver
-                        .blocked_shortcuts
-                        .push(ShortcutRow::default());
-                    start_capture = Some((model.draft.receiver.blocked_shortcuts.len() - 1, 0));
-                }
-                if let Some((row, slot)) = start_capture {
-                    model.shortcut_capture = Some(ShortcutCapture {
-                        row,
-                        slot,
-                        filter: String::new(),
-                        captured: Vec::new(),
-                    });
-                }
-                capture_panel(ui, model);
-                let errors = shortcut_row_errors(&model.draft.receiver.blocked_shortcuts);
-                let valid = errors.iter().all(Option::is_none);
-                if !valid {
-                    ui.add_space(4.0);
-                    ui.label(muted(t(Key::SettingsShortcutFixBeforeSave), SECONDARY_SIZE));
-                }
-                ui.add_space(6.0);
-                if AgentApp::primary_button_enabled(
-                    ui,
-                    t(Key::SettingsShortcutSave),
-                    150.0,
-                    online && valid && model.shortcut_capture.is_none(),
-                )
+            ui.label(semibold(t(Key::SettingsEmergencyFocus), BODY_SIZE));
+            let emergency = summary_chord(&model.draft.receiver.emergency_shortcut);
+            let trigger = match model.draft.receiver.emergency_trigger_mode.as_str() {
+                "hold" => t(Key::SettingsEmergencyModeHold),
+                "multi_tap" => t(Key::SettingsEmergencyModeMultiTap),
+                _ => t(Key::SettingsEmergencyModePress),
+            };
+            ui.label(secondary(format!(
+                "{}: {emergency} · {trigger}",
+                t(Key::SettingsEmergencyShortcut)
+            )));
+            let blocked = model.draft.receiver.blocked_shortcuts.len();
+            ui.label(secondary(format!(
+                "{}: {blocked}",
+                t(Key::SettingsBlockedShortcuts)
+            )));
+            ui.label(secondary(t(Key::SettingsShortcutsSummary)));
+            ui.add_space(8.0);
+            if AgentApp::secondary_button_enabled(ui, t(Key::SettingsShortcutsEdit), 170.0, online)
                 .clicked()
-                {
-                    let shortcuts = model
-                        .draft
-                        .receiver
-                        .blocked_shortcuts
-                        .iter()
-                        .map(ShortcutRow::chord)
-                        .collect();
-                    model.shortcut_capture = None;
-                    let _ = actions.send(Action::UpdateSettings(SettingsPatch {
-                        blocked_shortcuts: Some(shortcuts),
-                        ..Default::default()
-                    }));
+            {
+                if !*shortcuts_modal_open {
+                    *shortcut_snapshot = Some(model.draft.receiver.clone());
                 }
-                ui.add_space(6.0);
-                ui.label(muted(t(Key::SettingsBlockedShortcutsHint), SECONDARY_SIZE));
-            });
+                *shortcuts_modal_open = true;
+            }
+            if !*shortcuts_modal_open {
+                model.shortcut_capture = None;
+                model.emergency_capture = None;
+            }
             if !online {
                 ui.add_space(6.0);
                 ui.label(muted(t(Key::SettingsReceiverOffline), SECONDARY_SIZE));
@@ -648,10 +394,10 @@ pub(super) fn advanced_boundary_section(
     online: bool,
 ) {
     egui::Frame::new()
-        .fill(CANVAS)
-        .stroke(egui::Stroke::new(1.5_f32, INK))
+        .fill(card_bg())
+        .stroke(egui::Stroke::new(1.0_f32, divider()))
         .corner_radius(0)
-        .inner_margin(egui::Margin::same(18))
+        .inner_margin(egui::Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(label(t(Key::SettingsAdvancedBoundary)));
@@ -663,7 +409,7 @@ pub(super) fn advanced_boundary_section(
                     if ui
                         .add(
                             egui::DragValue::new(&mut deadzone)
-                                .range(0..=512)
+                                .range(0..=128)
                                 .suffix(" px"),
                         )
                         .changed()
@@ -699,7 +445,7 @@ pub(super) fn advanced_boundary_section(
                     if ui
                         .add(
                             egui::DragValue::new(&mut milli)
-                                .range(100..=4000)
+                                .range(200..=5000)
                                 .speed(10.0)
                                 .custom_formatter(|value, _| format!("{:.2}×", value / 1000.0))
                                 .custom_parser(|text| {
@@ -719,6 +465,33 @@ pub(super) fn advanced_boundary_section(
                         }));
                     }
                 });
+                if let Some(error) = model.draft.receiver.boundary_settings_error() {
+                    ui.label(
+                        egui::RichText::new(error)
+                            .size(SECONDARY_SIZE)
+                            .color(error_tone()),
+                    );
+                }
+                ui.add_space(6.0);
+                if AgentApp::secondary_button_enabled(
+                    ui,
+                    t(Key::SettingsShortcutsReset),
+                    160.0,
+                    online,
+                )
+                .clicked()
+                {
+                    let defaults = ReceiverSettings::default();
+                    model.draft.receiver.corner_deadzone_px = defaults.corner_deadzone_px;
+                    model.draft.receiver.edge_dwell_ms = defaults.edge_dwell_ms;
+                    model.draft.receiver.pointer_scale_milli = defaults.pointer_scale_milli;
+                    let _ = actions.send(Action::UpdateSettings(SettingsPatch {
+                        corner_deadzone_px: Some(defaults.corner_deadzone_px),
+                        edge_dwell_ms: Some(defaults.edge_dwell_ms),
+                        pointer_scale_milli: Some(defaults.pointer_scale_milli),
+                        ..Default::default()
+                    }));
+                }
             });
             if !online {
                 ui.add_space(6.0);

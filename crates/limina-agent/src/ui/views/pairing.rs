@@ -194,16 +194,16 @@ fn draw_progress_bar(ui: &mut egui::Ui, progress: f32) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 8.0), egui::Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, CANVAS);
+    painter.rect_filled(rect, 0.0, canvas());
     let filled = egui::Rect::from_min_size(
         rect.min,
         egui::vec2(rect.width() * progress.clamp(0.0, 1.0), rect.height()),
     );
-    painter.rect_filled(filled, 0.0, INK);
+    painter.rect_filled(filled, 0.0, ink());
     painter.rect_stroke(
         rect,
         0.0,
-        egui::Stroke::new(1.0_f32, INK),
+        egui::Stroke::new(1.0_f32, ink()),
         egui::StrokeKind::Inside,
     );
 }
@@ -286,8 +286,8 @@ impl AgentApp {
             expired_state = expired;
             if expired {
                 egui::Frame::new()
-                    .fill(CANVAS)
-                    .stroke(egui::Stroke::new(1.5_f32, ERROR))
+                    .fill(card_bg())
+                    .stroke(egui::Stroke::new(1.5_f32, error_tone()))
                     .corner_radius(0)
                     .inner_margin(egui::Margin::same(24))
                     .show(ui, |ui| {
@@ -295,12 +295,12 @@ impl AgentApp {
                         ui.label(
                             egui::RichText::new(t(Key::PairingCodeExpired))
                                 .size(BODY_SIZE)
-                                .color(ERROR),
+                                .color(error_tone()),
                         );
                     });
             } else {
                 egui::Frame::new()
-                    .fill(ACCENT)
+                    .fill(accent())
                     .corner_radius(0)
                     .inner_margin(egui::Margin::same(24))
                     .show(ui, |ui| {
@@ -309,14 +309,14 @@ impl AgentApp {
                             egui::RichText::new(t(Key::PairingShowCode))
                                 .family(semibold_family())
                                 .size(BODY_SIZE)
-                                .color(INK),
+                                .color(ink()),
                         );
                         ui.add_space(10.0);
                         ui.label(
                             egui::RichText::new(grouped_code(&pairing.code))
                                 .monospace()
                                 .size(40.0)
-                                .color(INK),
+                                .color(ink()),
                         );
                         ui.add_space(10.0);
                         if let Some(progress) =
@@ -334,7 +334,7 @@ impl AgentApp {
                                     &[("seconds", &seconds.to_string())],
                                 ))
                                 .size(SECONDARY_SIZE)
-                                .color(INK),
+                                .color(ink()),
                             );
                         }
                         ui.add_space(8.0);
@@ -343,7 +343,7 @@ impl AgentApp {
                             ui.label(
                                 egui::RichText::new(t(Key::PairingWaiting))
                                     .size(BODY_SIZE)
-                                    .color(INK),
+                                    .color(ink()),
                             );
                         });
                     });
@@ -466,14 +466,14 @@ impl AgentApp {
         ui.label(label(t(Key::PairingCode)));
         ui.add_space(4.0);
         egui::Frame::new()
-            .fill(CANVAS)
-            .stroke(egui::Stroke::new(1.5_f32, INK))
+            .fill(canvas())
+            .stroke(egui::Stroke::new(1.5_f32, ink()))
             .corner_radius(0)
             .inner_margin(egui::Margin::symmetric(10, 7))
             .show(ui, |ui| {
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut model.code)
-                        .hint_text(egui::RichText::new("1234 5678").color(MUTED))
+                        .hint_text(egui::RichText::new("1234 5678").color(muted_tone()))
                         .char_limit(12)
                         .font(egui::FontId::new(15.0, egui::FontFamily::Monospace))
                         .frame(false)
@@ -513,15 +513,15 @@ impl AgentApp {
                 ui.label(label(t(Key::PairingAddress)));
                 ui.add_space(4.0);
                 egui::Frame::new()
-                    .fill(CANVAS)
-                    .stroke(egui::Stroke::new(1.5_f32, INK))
+                    .fill(canvas())
+                    .stroke(egui::Stroke::new(1.5_f32, ink()))
                     .corner_radius(0)
                     .inner_margin(egui::Margin::symmetric(10, 7))
                     .show(ui, |ui| {
                         let response = ui.add(
                             egui::TextEdit::singleline(&mut model.address)
                                 .id(egui::Id::new("pairing-manual-address"))
-                                .hint_text(egui::RichText::new("host").color(MUTED))
+                                .hint_text(egui::RichText::new("host").color(muted_tone()))
                                 .frame(false)
                                 .desired_width(f32::INFINITY),
                         );

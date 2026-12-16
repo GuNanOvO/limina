@@ -39,8 +39,23 @@ pub(super) fn drag_nodes(
         let response = ui.interact(
             card,
             egui::Id::new(("topology-node", node.peer.0)),
-            egui::Sense::drag(),
+            egui::Sense::click_and_drag(),
         );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                crate::model::peer_hex(node.peer),
+            )
+        });
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                card.expand(2.0),
+                0.0,
+                egui::Stroke::new(2.5_f32, crate::ui::theme::focus_ring()),
+                egui::StrokeKind::Inside,
+            );
+        }
         if response.hovered() {
             hovered = Some(node.peer.0);
         }

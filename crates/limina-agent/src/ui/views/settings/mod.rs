@@ -1,22 +1,27 @@
 mod receiver;
-mod shortcuts;
+pub(crate) mod shortcuts;
 mod startup;
 
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};
-use crate::model::{Action, Model};
+use crate::model::{Action, Model, ReceiverSettings};
 use crate::settings::Settings;
 
 use super::super::AgentApp;
 use super::super::theme::*;
 
 impl AgentApp {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn settings_view(
         ui: &mut egui::Ui,
         model: &mut Model,
         settings: &mut Settings,
         actions: &UnboundedSender<Action>,
+        ctx: &egui::Context,
+        system_dark: bool,
+        shortcuts_modal_open: &mut bool,
+        shortcut_snapshot: &mut Option<ReceiverSettings>,
     ) {
         ui.add_space(20.0);
         ui.label(display(t(Key::SettingsTitle), 29.0));
@@ -26,11 +31,19 @@ impl AgentApp {
 
         if startup::section(ui, settings, actions) {
             settings.apply_language();
+            AgentApp::apply_theme(ctx, settings.theme, system_dark);
             let _ = settings.save();
         }
         ui.add_space(14.0);
         let online = model.link_error.is_none() && !model.server.status.role.is_empty();
-        receiver::sharing_shortcuts_section(ui, model, actions, online);
+        receiver::sharing_shortcuts_section(
+            ui,
+            model,
+            actions,
+            online,
+            shortcuts_modal_open,
+            shortcut_snapshot,
+        );
         ui.add_space(14.0);
         receiver::security_section(ui, model, actions, online);
         ui.add_space(14.0);
