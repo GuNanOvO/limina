@@ -18,12 +18,10 @@ use tokio::task::JoinHandle;
 
 /// Helper wire-protocol version. A daemon refuses a helper with a different
 /// value rather than interpreting an incompatible request stream.
-pub const PROTOCOL_VERSION: &str = "7";
+pub const PROTOCOL_VERSION: &str = "8";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Maximum JSON line accepted from either side of the helper protocol. The
-/// largest legitimate payload is an 8 MiB clipboard string, whose worst-case
-/// JSON escaping is six bytes per input byte.
-pub const MAX_HELPER_LINE_BYTES: usize = limina_proto::CLIPBOARD_MAX_BYTES * 6 + 64 * 1024;
+/// Maximum JSON line accepted from either side of the helper protocol.
+pub const MAX_HELPER_LINE_BYTES: usize = 64 * 1024;
 
 pub fn wire_version() -> String {
     format!("protocol={PROTOCOL_VERSION};package={PACKAGE_VERSION}")
@@ -39,9 +37,6 @@ pub enum Request {
     Grab,
     MonitorLocal,
     MonitorStop,
-    ClipboardStart,
-    ClipboardStop,
-    ClipboardWrite { text: String },
     Release,
     Apply { batch: InputBatch },
     ApplyFast { batch: InputBatch },
@@ -124,10 +119,6 @@ pub enum WireMessage {
     },
     /// The pointer left the outer edge before a dwell completed.
     EdgeCancel,
-    /// Local clipboard text observed on the helper's desktop.
-    ClipboardText {
-        text: String,
-    },
 }
 
 /// Control events share one bounded channel so their wire order survives. The
@@ -173,9 +164,6 @@ pub enum HelperEvent {
         generation: u32,
     },
     EdgeCancel,
-    ClipboardText {
-        text: String,
-    },
 }
 
 /// Result of a grab that the helper completed after acknowledging it.
@@ -439,15 +427,6 @@ impl HelperClient {
                                 break;
                             }
                         }
-                        Ok(WireMessage::ClipboardText { text }) => {
-                            if control_tx
-                                .send(HelperEvent::ClipboardText { text })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
                         Err(err) => {
                             eprintln!("limina-helper-client: bad line: {err}");
                             break;
@@ -501,22 +480,6 @@ impl HelperClient {
 
     pub async fn stop_local_monitor(&mut self) -> io::Result<()> {
         self.request(Request::MonitorStop).await.map(|_| ())
-    }
-
-    pub async fn clipboard_start(&mut self) -> io::Result<()> {
-        self.request(Request::ClipboardStart).await.map(|_| ())
-    }
-
-    pub async fn clipboard_stop(&mut self) -> io::Result<()> {
-        self.request(Request::ClipboardStop).await.map(|_| ())
-    }
-
-    pub async fn clipboard_write(&mut self, text: &str) -> io::Result<()> {
-        self.request(Request::ClipboardWrite {
-            text: text.to_owned(),
-        })
-        .await
-        .map(|_| ())
     }
 
     pub async fn ping(&mut self) -> io::Result<()> {
@@ -582,8 +545,7 @@ impl HelperClient {
                 | Ok(Some(WireMessage::Edge { .. }))
                 | Ok(Some(WireMessage::CaptureBlocked { .. }))
                 | Ok(Some(WireMessage::CaptureReady { .. }))
-                | Ok(Some(WireMessage::EdgeCancel))
-                | Ok(Some(WireMessage::ClipboardText { .. })) => continue,
+                | Ok(Some(WireMessage::EdgeCancel)) => continue,
                 Ok(None) => return Err(io::Error::other("helper closed the connection")),
                 Err(_) => {
                     return Err(io::Error::new(
@@ -604,50 +566,21 @@ impl Drop for HelperClient {
 
 #[cfg(test)]
 mod protocol_version_tests {
-    use super::{
-        EdgeCandidate, PACKAGE_VERSION, PROTOCOL_VERSION, Request, WireMessage, wire_version,
-    };
+    use super::{EdgeCandidate, PACKAGE_VERSION, PROTOCOL_VERSION, WireMessage, wire_version};
     use limina_proto::OutputAnnounce;
 
     #[test]
     fn wire_version_carries_protocol_and_package_versions() {
         let version = wire_version();
-        assert_eq!(version, format!("protocol=7;package={PACKAGE_VERSION}"));
+        assert_eq!(version, format!("protocol=8;package={PACKAGE_VERSION}"));
         assert!(version.contains(&format!("package={PACKAGE_VERSION}")));
     }
 
     #[test]
     fn old_protocol_is_rejected_by_exact_comparison() {
-        let old = format!("protocol=6;package={PACKAGE_VERSION}");
-        assert_eq!(PROTOCOL_VERSION, "7");
+        let old = format!("protocol=7;package={PACKAGE_VERSION}");
+        assert_eq!(PROTOCOL_VERSION, "8");
         assert_ne!(wire_version(), old);
-    }
-
-    #[test]
-    fn clipboard_wire_events_and_requests_round_trip() {
-        let message = WireMessage::ClipboardText {
-            text: "hello".to_owned(),
-        };
-        let line = serde_json::to_string(&message).unwrap();
-        assert_eq!(line, r#"{"type":"clipboard_text","text":"hello"}"#);
-        let decoded: WireMessage = serde_json::from_str(&line).unwrap();
-        assert_eq!(decoded, message);
-
-        for (request, expected) in [
-            (Request::ClipboardStart, r#"{"cmd":"clipboard_start"}"#),
-            (Request::ClipboardStop, r#"{"cmd":"clipboard_stop"}"#),
-            (
-                Request::ClipboardWrite {
-                    text: "hello".to_owned(),
-                },
-                r#"{"cmd":"clipboard_write","text":"hello"}"#,
-            ),
-        ] {
-            let line = serde_json::to_string(&request).unwrap();
-            assert_eq!(line, expected);
-            let decoded: Request = serde_json::from_str(&line).unwrap();
-            assert_eq!(serde_json::to_string(&decoded).unwrap(), expected);
-        }
     }
 
     #[test]

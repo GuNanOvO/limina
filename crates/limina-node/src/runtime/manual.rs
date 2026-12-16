@@ -21,6 +21,7 @@ impl Runtime {
             return;
         }
         if self
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -33,25 +34,29 @@ impl Runtime {
             ));
             return;
         }
-        if !self.connected.contains(&target) {
+        if !self.network.connected.contains(&target) {
             let _ = reply.send(Reply::coded(
                 ReplyCode::EdgePeerDisconnected,
                 "target peer is not connected",
             ));
             return;
         }
-        if self.session.capture_intent == CaptureIntent::Off {
+        if self.session_state.session.capture_intent == CaptureIntent::Off {
             let _ = reply.send(Reply::coded(ReplyCode::CaptureSuspended, "capture is off"));
             return;
         }
-        if !self.session.session_enabled(self.network_presence) {
+        if !self
+            .session_state
+            .session
+            .session_enabled(self.network.network_presence)
+        {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,
                 "capture is suspended",
             ));
             return;
         }
-        if self.pending_edge.is_some() {
+        if self.edge_state.pending_edge.is_some() {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,
                 "edge dwell is pending",
@@ -82,7 +87,7 @@ impl Runtime {
             );
             return;
         }
-        let epoch = next_generation(self.generation);
+        let epoch = next_generation(self.focus_state.generation);
         if let Err(reason) = self
             .leases
             .begin_outbound(target, epoch, Self::now_ms(), LEASE_TTL_MS)
@@ -146,7 +151,7 @@ impl Runtime {
         }
     }
     pub(super) async fn on_take_focus(&mut self, reply: oneshot::Sender<Reply>) {
-        if self.session.logind_lockdown {
+        if self.session_state.session.logind_lockdown {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,
                 "capture blocked: the session is locked, inactive, or another user is active",
@@ -154,6 +159,7 @@ impl Runtime {
             return;
         }
         if self
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -166,7 +172,9 @@ impl Runtime {
             ));
             return;
         }
-        self.session.recover_unlock_from_explicit_command();
+        self.session_state
+            .session
+            .recover_unlock_from_explicit_command();
         self.reclaim_local_focus().await;
         let _ = reply.send(Reply::ok("focus claimed", None));
     }

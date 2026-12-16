@@ -7,9 +7,9 @@
 
 use limina_ipc::ReplyCode;
 use limina_node::input_state::{
-    EdgeDecision, LeaseBook, OutboundState, RejectReason, TargetHandoff, TargetHandoffSlot,
-    handoff_already_resolved, handoff_candidate_matches, handoff_candidate_matches_wire,
-    target_edge_decision, validate_handoff_request,
+    EdgeDecision, LeaseBook, OutboundState, RejectPeers, RejectReason, TargetHandoff,
+    TargetHandoffSlot, handoff_already_resolved, handoff_candidate_matches,
+    handoff_candidate_matches_wire, target_edge_decision, validate_handoff_request,
 };
 use limina_proto::{PeerId, Side};
 
@@ -241,10 +241,17 @@ fn handoff_reject_requires_the_full_target_correlation() {
         handoff_id: 21,
         deadline_ms: 2_000,
     };
-    assert!(pending.matches_reject(A, A, B, B, C, 7, 21));
-    assert!(!pending.matches_reject(B, A, B, B, C, 7, 21));
-    assert!(!pending.matches_reject(A, A, B, C, C, 7, 21));
-    assert!(!pending.matches_reject(A, A, B, B, D, 7, 21));
-    assert!(!pending.matches_reject(A, A, B, B, C, 8, 21));
-    assert!(!pending.matches_reject(A, A, B, B, C, 7, 22));
+    let peers = |transport_peer, owner, local, from, to| RejectPeers {
+        transport_peer,
+        owner,
+        local,
+        from,
+        to,
+    };
+    assert!(pending.matches_reject(peers(A, A, B, B, C), 7, 21));
+    assert!(!pending.matches_reject(peers(B, A, B, B, C), 7, 21));
+    assert!(!pending.matches_reject(peers(A, A, B, C, C), 7, 21));
+    assert!(!pending.matches_reject(peers(A, A, B, B, D), 7, 21));
+    assert!(!pending.matches_reject(peers(A, A, B, B, C), 8, 21));
+    assert!(!pending.matches_reject(peers(A, A, B, B, C), 7, 22));
 }

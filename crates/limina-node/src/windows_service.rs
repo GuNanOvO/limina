@@ -218,16 +218,16 @@ fn run_service(
     let supervisor = std::thread::Builder::new()
         .name("limina-session-helpers".to_owned())
         .spawn(move || {
-            supervise_helpers(
-                helper_stop,
-                helper_reconcile,
+            supervise_helpers(SuperviseHelpers {
+                stop: helper_stop,
+                reconcile: helper_reconcile,
                 helper_exe,
                 helper_pipe_prefix,
-                helper_drained,
+                drained: helper_drained,
                 require_signature,
-                helper_settings_path,
+                settings_path: helper_settings_path,
                 helper_restart_tx,
-            )
+            })
         })
         .map_err(windows_service::Error::Winapi)?;
 
@@ -372,8 +372,7 @@ fn current_helper_mode(settings_path: &Path) -> HelperMode {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn supervise_helpers(
+struct SuperviseHelpers {
     stop: Arc<AtomicBool>,
     reconcile: Arc<AtomicBool>,
     helper_exe: Option<PathBuf>,
@@ -382,7 +381,19 @@ fn supervise_helpers(
     require_signature: bool,
     settings_path: PathBuf,
     helper_restart_tx: tokio::sync::mpsc::UnboundedSender<()>,
-) {
+}
+
+fn supervise_helpers(args: SuperviseHelpers) {
+    let SuperviseHelpers {
+        stop,
+        reconcile,
+        helper_exe,
+        helper_pipe_prefix,
+        drained,
+        require_signature,
+        settings_path,
+        helper_restart_tx,
+    } = args;
     let node_exe = std::env::current_exe().ok();
     let Some(node_exe) = node_exe else {
         tracing::error!("service cannot resolve its own executable");

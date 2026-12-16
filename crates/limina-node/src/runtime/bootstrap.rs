@@ -336,7 +336,6 @@ pub(super) async fn run_inner(
     let (helper_tx, helper_rx) = mpsc::channel::<HelperCommand>(1024);
     let (helper_critical_tx, helper_critical_rx) = mpsc::unbounded_channel::<HelperCommand>();
     let (helper_warp_tx, helper_warp_rx) = mpsc::channel::<HelperCommand>(4);
-    let helper_clipboard = Arc::new(crate::helper_bridge::ClipboardSlot::new());
     #[cfg(windows)]
     let mut portable_helper_guard: Option<Arc<Mutex<PortableHelper>>> = None;
     let helper = if args.dry_run_input {
@@ -356,25 +355,26 @@ pub(super) async fn run_inner(
         #[cfg(not(windows))]
         let require_signature = false;
         tokio::spawn(helper_loop(
-            path,
-            helper_exe,
-            helper_pipe_prefix,
-            require_signature,
-            HelperSessionSource::Active,
-            None,
-            args.clipboard,
-            input_tx,
-            helper_rx,
-            helper_critical_rx,
-            helper_warp_rx,
-            Arc::clone(&helper_clipboard),
-            events_tx.clone(),
+            HelperLoopConfig {
+                path,
+                expected_exe: helper_exe,
+                pipe_prefix: helper_pipe_prefix,
+                require_signature,
+                session_source: HelperSessionSource::Active,
+                portable_helper: None,
+            },
+            HelperLoopChannels {
+                input_tx,
+                commands: helper_rx,
+                critical: helper_critical_rx,
+                warps: helper_warp_rx,
+                node_events: events_tx.clone(),
+            },
         ));
         Some(HelperHandle {
             apply: helper_tx,
             critical: helper_critical_tx,
             warp: helper_warp_tx,
-            clipboard: helper_clipboard,
         })
     } else {
         #[cfg(windows)]
@@ -410,25 +410,26 @@ pub(super) async fn run_inner(
                 portable_helper_guard = Some(Arc::clone(&portable));
                 let input_tx = input_tx.clone();
                 tokio::spawn(helper_loop(
-                    path,
-                    helper_exe,
-                    None,
-                    false,
-                    HelperSessionSource::Current,
-                    Some(portable),
-                    args.clipboard,
-                    input_tx,
-                    helper_rx,
-                    helper_critical_rx,
-                    helper_warp_rx,
-                    Arc::clone(&helper_clipboard),
-                    events_tx.clone(),
+                    HelperLoopConfig {
+                        path,
+                        expected_exe: helper_exe,
+                        pipe_prefix: None,
+                        require_signature: false,
+                        session_source: HelperSessionSource::Current,
+                        portable_helper: Some(portable),
+                    },
+                    HelperLoopChannels {
+                        input_tx,
+                        commands: helper_rx,
+                        critical: helper_critical_rx,
+                        warps: helper_warp_rx,
+                        node_events: events_tx.clone(),
+                    },
                 ));
                 Some(HelperHandle {
                     apply: helper_tx,
                     critical: helper_critical_tx,
                     warp: helper_warp_tx,
-                    clipboard: helper_clipboard,
                 })
             } else {
                 None
@@ -460,18 +461,24 @@ pub(super) async fn run_inner(
         settings.watchdog_threshold,
     );
     let mut runtime = Runtime {
-        peer_store: store,
-        layout,
-        layout_path,
+        network: network_state::NetworkRuntimeState {
+            peer_store: store,
+            layout,
+            layout_path,
+            local,
+            name,
+            network_state,
+            identity,
+            pairing: pairing.clone(),
+            peer_outputs,
+            discovery_announcement,
+            away_network: None,
+            network_presence: initial_presence,
+            connected: HashSet::new(),
+        },
         local,
-        name,
-        network_state,
-        shared_status: status,
-        identity,
-        pairing: pairing.clone(),
-        peer_outputs,
-        discovery_announcement,
-        mesh,
+        shared_status: status.clone(),
+        mesh: mesh.clone(),
         helper,
         events_rx,
         mesh_rx,
@@ -480,54 +487,37 @@ pub(super) async fn run_inner(
         // receiver becomes permanently ready with None and can starve the
         // focus timers.
         _input_keepalive: input_tx,
-        focus: local,
-        generation,
-        focus_generation_path,
-        focus_initialized: false,
-        connected: HashSet::new(),
+        focus_state: focus::FocusWatchdogCoordinator::new(
+            local,
+            status,
+            generation,
+            focus_generation_path,
+            focus_watchdog,
+        ),
         seq: 0,
         pending: Vec::new(),
         last_input: HashMap::new(),
         watchdog,
         focus_announce,
         outputs_announce,
-        edge_suppressed_until: None,
-        entry_edge: None,
-        entry_edge_armed: false,
-        entry_edge_source: None,
-        entry_edges: HashMap::new(),
-        last_remote_pointer_source: None,
-        pending_handoff_source: None,
+        edge_state: edge::EdgeCoordinator::new(emergency),
         inbound_held: HashMap::new(),
-        last_warp: None,
-        warp_pending: false,
-        deferred_pointer: Vec::new(),
-        early_pointer: Vec::new(),
-        emergency,
-        focus_watchdog,
-        focus_recovery_pending: None,
-        watchdog_last_action: String::new(),
         // Safe boot state: no capture and no forwarding until the user
         // explicitly presses Resume. This prevents a headless/background
         // daemon from stealing input before the GUI exists.
-        network_presence: initial_presence,
-        away_network: None,
-        session: SessionGate::default(),
-        capture_block_reason: None,
+        session_state: session_state::SessionGateCoordinator::new(SessionGate::default(), uid),
         leases: LeaseBook::with_conflict_mode(settings.conflict_mode),
         last_input_reject: None,
-        local_capture: false,
-        target_uid: uid,
         seat: args.seat.clone(),
         conflict_cooldown_ms: settings.conflict_cooldown_ms,
         conflict_pointer_preempts: settings.conflict_pointer_preempts,
         conflict_mode: settings.conflict_mode,
-        clipboard_enabled: args.clipboard,
-        clipboard_tx,
-        clipboard_dedupe: ClipboardDedupe::default(),
-        clipboard_applied: std::collections::VecDeque::new(),
-        clipboard_active: HashMap::new(),
-        clipboard_incoming: HashMap::new(),
+        clipboard: clipboard::ClipboardCoordinator::new(
+            local,
+            mesh.clone(),
+            args.clipboard,
+            clipboard_tx,
+        ),
         shutdown_requested: false,
         shutdown,
         drained,
@@ -536,16 +526,11 @@ pub(super) async fn run_inner(
         shortcut_filter: InboundShortcutFilter::new(shortcut_rules),
         pointer_scaler,
         events_tx: events_tx.clone(),
-        pending_edge: None,
         pending_lease: None,
         last_input_applied: None,
         pending_input_ack: None,
-        handoff: HandoffState::default(),
         last_remote_pointer_at: None,
         last_local_pointer_at: None,
-        local_monitor_available: false,
-        local_input_presence: None,
-        edge_token: 0,
         #[cfg(test)]
         released_outbounds: Vec::new(),
         #[cfg(test)]

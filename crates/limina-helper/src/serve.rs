@@ -7,6 +7,7 @@
 //! fairness between requests and events, and device teardown stay in the
 //! platform modules behind [`RequestReader`] and [`Session`].
 
+#[cfg(any(windows, test))]
 use std::collections::VecDeque;
 use std::io;
 #[cfg(any(windows, test))]
@@ -14,16 +15,18 @@ use std::sync::Arc;
 #[cfg(any(windows, test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(any(windows, test))]
+use limina_helper::WireMessage;
 use limina_helper::dispatch::{self, HelperBackend, Reply};
-use limina_helper::{MAX_HELPER_LINE_BYTES, Request, WireMessage};
+use limina_helper::{MAX_HELPER_LINE_BYTES, Request};
 use limina_ipc::{BoundedLine, read_bounded_line};
 use tokio::io::AsyncBufRead;
 use tokio::sync::mpsc;
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 pub(crate) struct PendingFrames(VecDeque<WireMessage>);
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 impl PendingFrames {
     pub(crate) fn new() -> Self {
         Self(VecDeque::new())

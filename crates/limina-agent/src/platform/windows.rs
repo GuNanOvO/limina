@@ -232,6 +232,7 @@ pub(crate) mod paths {
 }
 
 pub(crate) mod autostart {
+    #[cfg(windows)]
     use std::io;
 
     #[cfg(windows)]
@@ -249,7 +250,7 @@ pub(crate) mod autostart {
     #[cfg(windows)]
     const VALUE_NAME: &str = "Limina";
 
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(windows)]
     pub(crate) fn is_enabled() -> io::Result<bool> {
         #[cfg(windows)]
         {
@@ -288,7 +289,7 @@ pub(crate) mod autostart {
         }
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(windows)]
     pub(crate) fn set(enabled: bool) -> io::Result<()> {
         #[cfg(windows)]
         {

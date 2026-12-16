@@ -956,7 +956,7 @@ mod tests {
             name: "vEthernet (WSL)".to_owned(),
             aliases: vec!["{11111111-1111-1111-1111-111111111111}".to_owned()],
             address: Ipv4Addr::new(192, 0, 2, 1),
-            prefix_len: 20,
+            prefix_len: 24,
             broadcast: Some(Ipv4Addr::new(192, 0, 2, 255)),
         }];
         // The friendly name matches `veth*`, so the default filter skips the

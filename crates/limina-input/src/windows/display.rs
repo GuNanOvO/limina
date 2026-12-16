@@ -248,7 +248,7 @@ impl<C: CursorControl> CursorPark<C> {
         self.saved.is_some()
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg(target_os = "windows")]
     pub(crate) fn restore_pending(&self) -> bool {
         self.restore_pending
     }

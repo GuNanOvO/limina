@@ -3,10 +3,51 @@
 
 use super::*;
 
-impl Runtime {
-    fn active_inbound_lease_for_edge(&self, now: u64) -> Option<InboundLease> {
-        let active_leases: Vec<_> = self
-            .leases
+pub(super) struct EdgeCoordinator {
+    pub(super) edge_suppressed_until: Option<Instant>,
+    pub(super) entry_edge: Option<Side>,
+    pub(super) entry_edge_armed: bool,
+    pub(super) entry_edge_source: Option<PeerId>,
+    pub(super) entry_edges: HashMap<PeerId, (Side, bool)>,
+    pub(super) last_remote_pointer_source: Option<PeerId>,
+    pub(super) pending_handoff_source: Option<PeerId>,
+    pub(super) handoff: HandoffState,
+    pub(super) last_warp: Option<(Instant, String)>,
+    pub(super) warp_pending: bool,
+    pub(super) deferred_pointer: Vec<InputEvent>,
+    pub(super) early_pointer: Vec<(u32, PeerId, Instant, Vec<InputEvent>)>,
+    pub(super) emergency: Option<EmergencyRouter>,
+    pub(super) pending_edge: Option<PendingEdge>,
+    pub(super) edge_token: u64,
+}
+
+impl EdgeCoordinator {
+    pub(super) fn new(emergency: Option<EmergencyRouter>) -> Self {
+        Self {
+            edge_suppressed_until: None,
+            entry_edge: None,
+            entry_edge_armed: false,
+            entry_edge_source: None,
+            entry_edges: HashMap::new(),
+            last_remote_pointer_source: None,
+            pending_handoff_source: None,
+            handoff: HandoffState::default(),
+            last_warp: None,
+            warp_pending: false,
+            deferred_pointer: Vec::new(),
+            early_pointer: Vec::new(),
+            emergency,
+            pending_edge: None,
+            edge_token: 0,
+        }
+    }
+
+    pub(super) fn active_inbound_lease_for_edge(
+        &self,
+        leases: &LeaseBook,
+        now: u64,
+    ) -> Option<InboundLease> {
+        let active_leases: Vec<_> = leases
             .inbounds()
             .iter()
             .copied()
@@ -35,6 +76,72 @@ impl Runtime {
         )
     }
 
+    pub(super) fn entry_edge_for(&self, source: PeerId) -> (Option<Side>, bool) {
+        if let Some((edge, armed)) = self.entry_edges.get(&source) {
+            return (Some(*edge), *armed);
+        }
+        if self.entry_edge_source.is_none() || self.entry_edge_source == Some(source) {
+            (self.entry_edge, self.entry_edge_armed)
+        } else {
+            (None, false)
+        }
+    }
+
+    pub(super) fn clear_entry_edge_for(&mut self, source: PeerId) {
+        self.entry_edges.remove(&source);
+        if self.entry_edge_source == Some(source) {
+            self.entry_edge = None;
+            self.entry_edge_armed = false;
+            self.entry_edge_source = None;
+        }
+    }
+
+    pub(super) fn reject_target_handoff(&mut self, reason: &str) -> bool {
+        if let Some(source) = self.pending_handoff_source.take() {
+            self.clear_entry_edge_for(source);
+        } else {
+            self.entry_edge = None;
+            self.entry_edge_armed = false;
+            self.entry_edge_source = None;
+        }
+        self.handoff.target.reject(reason)
+    }
+
+    pub(super) fn cancel_target_handoff_for_lease(&mut self, source: PeerId, epoch: u64) {
+        let Some(pending) = self.handoff.target.pending() else {
+            return;
+        };
+        let belongs = match self.pending_handoff_source {
+            Some(pending_source) => pending_source == source,
+            None => pending.epoch == epoch,
+        };
+        if belongs {
+            self.reject_target_handoff("inbound lease removed");
+        }
+    }
+
+    pub(super) fn clear_entry_edge(&mut self) {
+        self.entry_edge = None;
+        self.entry_edge_armed = false;
+        self.entry_edge_source = None;
+        self.entry_edges.clear();
+        self.pending_handoff_source = None;
+        // Any lease/release/handoff change invalidates a pending retarget
+        // request on the target side. The held bridge reply must be answered
+        // non-ok; dropping it would leave KWin latched on an accepted edge.
+        self.handoff
+            .target
+            .reject("entry edge or lease state changed");
+    }
+
+    pub(super) fn reset_emergency_gesture(&mut self) {
+        if let Some(router) = self.emergency.as_mut() {
+            router.reset();
+        }
+    }
+}
+
+impl Runtime {
     /// A Windows corner can report more than one outer edge at once. Choose
     /// the first candidate that is not in the corner deadzone and is eligible
     /// for the current entry-edge/session context; an unusable first candidate
@@ -48,6 +155,7 @@ impl Runtime {
                 continue;
             }
             let resolved = self
+                .network
                 .layout
                 .lock()
                 .expect("layout mutex")
@@ -55,11 +163,14 @@ impl Runtime {
             let Some((target, _)) = resolved else {
                 continue;
             };
-            if target == self.local || !self.connected.contains(&target) {
+            if target == self.local || !self.network.connected.contains(&target) {
                 continue;
             }
-            if let Some(lease) = self.active_inbound_lease_for_edge(now) {
-                let (entry_edge, entry_armed) = self.entry_edge_for(lease.source);
+            if let Some(lease) = self
+                .edge_state
+                .active_inbound_lease_for_edge(&self.leases, now)
+            {
+                let (entry_edge, entry_armed) = self.edge_state.entry_edge_for(lease.source);
                 if target_edge_decision(
                     entry_edge,
                     entry_armed,
@@ -105,7 +216,7 @@ impl Runtime {
         reply: oneshot::Sender<Reply>,
         allow_dwell: bool,
     ) {
-        if self.network_presence != NetworkPresence::Active {
+        if self.network.network_presence != NetworkPresence::Active {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,
                 "capture is suspended",
@@ -113,6 +224,7 @@ impl Runtime {
             return;
         }
         if self
+            .edge_state
             .edge_suppressed_until
             .is_some_and(|until| Instant::now() < until)
         {
@@ -142,6 +254,7 @@ impl Runtime {
             return;
         }
         let target = self
+            .network
             .layout
             .lock()
             .expect("layout mutex")
@@ -154,7 +267,7 @@ impl Runtime {
             );
             return;
         };
-        if target == self.local || !self.connected.contains(&target) {
+        if target == self.local || !self.network.connected.contains(&target) {
             let _ = reply.send(
                 Reply::coded(
                     ReplyCode::EdgePeerDisconnected,
@@ -173,14 +286,15 @@ impl Runtime {
             let remaining = self.leases.has_active_inbound(now);
             if !remaining {
                 self.inbound_held.clear();
-                self.clear_entry_edge();
+                self.edge_state.clear_entry_edge();
                 self.shortcut_filter.reset();
                 send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-                self.note_focus_transition();
+                self.focus_state.note_focus_transition();
             }
             for lease in &expired {
-                self.cancel_target_handoff_for_lease(lease.source, lease.epoch);
-                self.clear_entry_edge_for(lease.source);
+                self.edge_state
+                    .cancel_target_handoff_for_lease(lease.source, lease.epoch);
+                self.edge_state.clear_entry_edge_for(lease.source);
                 if remaining {
                     self.release_inbound_source_input(lease.source).await;
                 }
@@ -192,10 +306,13 @@ impl Runtime {
                 )
                 .await;
             }
-            self.sync_focus_projection();
+            self.focus_state.sync_projection(&self.leases);
         }
-        if let Some(lease) = self.active_inbound_lease_for_edge(now) {
-            let (entry_edge, entry_armed) = self.entry_edge_for(lease.source);
+        if let Some(lease) = self
+            .edge_state
+            .active_inbound_lease_for_edge(&self.leases, now)
+        {
+            let (entry_edge, entry_armed) = self.edge_state.entry_edge_for(lease.source);
             match target_edge_decision(entry_edge, entry_armed, side, lease.source, target) {
                 EdgeDecision::Suppressed => {
                     let _ = reply.send(Reply::coded(
@@ -235,8 +352,8 @@ impl Runtime {
         // target has no inbound lease any more, so its local edge must claim
         // a new target normally even if injected motion was recent.
         if limina_node::input_state::edge_allowed(
-            self.network_presence,
-            self.session.capture_intent,
+            self.network.network_presence,
+            self.session_state.session.capture_intent,
             InputOrigin::LocalPhysical,
         )
         .is_err()
@@ -254,7 +371,11 @@ impl Runtime {
             ));
             return;
         }
-        if !self.session.session_enabled(self.network_presence) {
+        if !self
+            .session_state
+            .session
+            .session_enabled(self.network.network_presence)
+        {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,
                 "capture is suspended",
@@ -272,14 +393,14 @@ impl Runtime {
             return;
         }
         if allow_dwell && self.settings.edge_dwell_ms > 0 {
-            self.edge_token = self.edge_token.wrapping_add(1);
-            let token = self.edge_token;
+            self.edge_state.edge_token = self.edge_state.edge_token.wrapping_add(1);
+            let token = self.edge_state.edge_token;
             // The desktop bridge uses a 500ms request timeout. A dwell must
             // not hold that connection open, so acknowledge now and keep the
             // actual switch on a receiver-less reply channel.
             let _ = reply.send(Reply::ok("edge dwell pending", None));
             let (dummy_reply, _) = oneshot::channel();
-            if let Some(previous) = self.pending_edge.replace(PendingEdge {
+            if let Some(previous) = self.edge_state.pending_edge.replace(PendingEdge {
                 token,
                 output,
                 side,
@@ -308,9 +429,9 @@ impl Runtime {
         }
         // A new outgoing edge invalidates any warp still in
         // flight for the old direction.
-        self.pending_edge = None;
-        self.warp_pending = false;
-        self.deferred_pointer.clear();
+        self.edge_state.pending_edge = None;
+        self.edge_state.warp_pending = false;
+        self.edge_state.deferred_pointer.clear();
         // Input already queued before the handoff belongs to
         // the old local cursor. Forwarding it after warp makes
         // the target overshoot and can immediately re-trigger
@@ -318,7 +439,11 @@ impl Runtime {
         self.pending.clear();
         while self.input_rx.try_recv().is_ok() {}
         let (source_x, source_y, aligned) = {
-            let state = self.network_state.lock().expect("network state mutex");
+            let state = self
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
             state
                 .topology()
                 .and_then(|topology| {
@@ -330,13 +455,13 @@ impl Runtime {
                 })
                 .unwrap_or((0, 0, false))
         };
-        let source_output =
-            output_rect(&self.layout, output).unwrap_or_else(|| workspace_geometry(&self.layout));
+        let source_output = output_rect(&self.network.layout, output)
+            .unwrap_or_else(|| workspace_geometry(&self.network.layout));
         let local_x = i32::from(along.min(1000)) * i32::from(source_output.2) / 1000;
         let local_y = i32::from(along.min(1000)) * i32::from(source_output.3) / 1000;
         let global_x = source_x + source_output.0 + local_x;
         let global_y = source_y + source_output.1 + local_y;
-        let epoch = next_generation(self.generation);
+        let epoch = next_generation(self.focus_state.generation);
         if let Err(reason) = self
             .leases
             .begin_outbound(target, epoch, Self::now_ms(), LEASE_TTL_MS)

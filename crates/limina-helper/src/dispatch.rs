@@ -89,15 +89,6 @@ pub trait HelperBackend {
     async fn release_all(&mut self) -> Reply;
     async fn monitor_local(&mut self) -> Reply;
     async fn monitor_stop(&mut self) -> Reply;
-    async fn clipboard_start(&mut self) -> Reply {
-        Reply::error("clipboard is not supported by this helper")
-    }
-    async fn clipboard_stop(&mut self) -> Reply {
-        Reply::ok("clipboard stopped")
-    }
-    async fn clipboard_write(&mut self, _text: &str) -> Reply {
-        Reply::error("clipboard is not supported by this helper")
-    }
     async fn apply(&mut self, batch: &InputBatch) -> Reply;
     async fn apply_fast(&mut self, batch: &InputBatch) -> Option<Reply>;
 
@@ -125,9 +116,6 @@ pub async fn handle<B: HelperBackend>(request: Request, backend: &mut B) -> Opti
         Request::ReleaseAll => Some(backend.release_all().await),
         Request::MonitorLocal => Some(backend.monitor_local().await),
         Request::MonitorStop => Some(backend.monitor_stop().await),
-        Request::ClipboardStart => Some(backend.clipboard_start().await),
-        Request::ClipboardStop => Some(backend.clipboard_stop().await),
-        Request::ClipboardWrite { text } => Some(backend.clipboard_write(&text).await),
         Request::Apply { batch } => Some(backend.apply(&batch).await),
         Request::ApplyFast { batch } => {
             drop(backend.apply_fast(&batch).await);

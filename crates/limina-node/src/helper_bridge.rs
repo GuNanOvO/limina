@@ -88,7 +88,6 @@ pub(crate) enum HelperCommand {
     ReleaseLocalAck(oneshot::Sender<bool>),
     PrepareLocal,
     GrabLocal,
-    ClipboardWrite(String),
     Shutdown,
     Warp {
         side: String,
@@ -100,39 +99,11 @@ pub(crate) enum HelperCommand {
     },
 }
 
-#[derive(Default)]
-pub(crate) struct ClipboardSlot {
-    latest: Mutex<Option<String>>,
-    notify: tokio::sync::Notify,
-}
-
-impl ClipboardSlot {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    fn store(&self, text: String) {
-        *self
-            .latest
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text);
-        self.notify.notify_one();
-    }
-
-    pub(crate) fn take(&self) -> Option<String> {
-        self.latest
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct HelperHandle {
     pub(crate) apply: mpsc::Sender<HelperCommand>,
     pub(crate) critical: mpsc::UnboundedSender<HelperCommand>,
     pub(crate) warp: mpsc::Sender<HelperCommand>,
-    pub(crate) clipboard: Arc<ClipboardSlot>,
 }
 
 pub(crate) fn helper_has_no_devices(err: &io::Error) -> bool {
@@ -370,100 +341,180 @@ pub(crate) fn helper_path(base: &std::path::Path, prefix: Option<&str>) -> PathB
     base.to_path_buf()
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn helper_loop(
-    path: PathBuf,
-    expected_exe: Option<PathBuf>,
-    pipe_prefix: Option<String>,
-    require_signature: bool,
-    session_source: HelperSessionSource,
-    portable_helper: Option<PortableHelperHandle>,
-    clipboard_enabled: bool,
-    input_tx: mpsc::Sender<InputEvent>,
-    mut commands: mpsc::Receiver<HelperCommand>,
-    mut critical: mpsc::UnboundedReceiver<HelperCommand>,
-    mut warps: mpsc::Receiver<HelperCommand>,
-    clipboard: Arc<ClipboardSlot>,
-    node_events: mpsc::Sender<Event>,
-) {
-    #[cfg(not(windows))]
-    let _ = (&portable_helper, require_signature);
-    let mut capture_requested = false;
-    let mut pending_input = VecDeque::new();
-    let mut frame_has_key = false;
-    loop {
-        #[cfg(windows)]
-        let active_session = match session_source {
-            HelperSessionSource::Active => limina_ipc::active_session_id(),
-            HelperSessionSource::Current => match limina_ipc::current_session_id() {
-                Some(session) if session != 0 => Some(session),
-                _ => {
-                    tracing::warn!(
-                        "current Windows session unavailable; retrying helper connection"
-                    );
+pub(crate) struct HelperLoopConfig {
+    pub(crate) path: PathBuf,
+    pub(crate) expected_exe: Option<PathBuf>,
+    pub(crate) pipe_prefix: Option<String>,
+    pub(crate) require_signature: bool,
+    pub(crate) session_source: HelperSessionSource,
+    pub(crate) portable_helper: Option<PortableHelperHandle>,
+}
+
+pub(crate) struct HelperLoopChannels {
+    pub(crate) input_tx: mpsc::Sender<InputEvent>,
+    pub(crate) commands: mpsc::Receiver<HelperCommand>,
+    pub(crate) critical: mpsc::UnboundedReceiver<HelperCommand>,
+    pub(crate) warps: mpsc::Receiver<HelperCommand>,
+    pub(crate) node_events: mpsc::Sender<Event>,
+}
+
+pub(crate) async fn helper_loop(config: HelperLoopConfig, channels: HelperLoopChannels) {
+    HelperLoopState {
+        config,
+        channels,
+        capture_requested: false,
+        pending_input: VecDeque::new(),
+        frame_has_key: false,
+    }
+    .run()
+    .await;
+}
+
+struct HelperLoopState {
+    config: HelperLoopConfig,
+    channels: HelperLoopChannels,
+    capture_requested: bool,
+    pending_input: VecDeque<InputEvent>,
+    frame_has_key: bool,
+}
+
+impl HelperLoopState {
+    async fn run(mut self) {
+        loop {
+            let Some((helper, active_path)) = self.connect().await else {
+                continue;
+            };
+            let mut session = HelperSession::new(helper, self.capture_requested);
+            match session.start(&self.channels.node_events).await {
+                Ok(()) => {}
+                Err(StartFailure::Retry) => {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
-            },
-        };
-        #[cfg(not(windows))]
-        let active_session = {
-            let _ = session_source;
-            None
-        };
-        let active_path = helper_path(&path, pipe_prefix.as_deref());
-        #[cfg(windows)]
-        let connect_result = if limina_ipc::privileged_helper_enabled() {
-            HelperClient::connect_privileged_with_expected(
-                &active_path,
-                expected_exe.as_deref(),
-                active_session,
-                require_signature,
-            )
-            .await
-        } else {
-            HelperClient::connect_with_expected(
-                &active_path,
-                expected_exe.as_deref(),
-                active_session,
-            )
-            .await
-        };
-        #[cfg(not(windows))]
-        let connect_result = HelperClient::connect_with_expected(
-            &active_path,
-            expected_exe.as_deref(),
-            active_session,
-        )
-        .await;
-        let helper = match connect_result {
-            Ok(helper) => helper,
-            Err(err) => {
-                tracing::warn!(%err, "helper connect failed; retrying");
-                #[cfg(windows)]
-                ensure_portable_helper_running(&portable_helper);
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
+                Err(StartFailure::Fatal) => {
+                    let _ = self
+                        .channels
+                        .node_events
+                        .send(Event::HelperDisconnected)
+                        .await;
+                    return;
+                }
             }
-        };
-        let mut session = HelperSession::new(helper, capture_requested, clipboard_enabled);
-        match session.start(&node_events).await {
-            Ok(()) => {}
-            Err(StartFailure::Retry) => {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            }
-            Err(StartFailure::Fatal) => {
-                let _ = node_events.send(Event::HelperDisconnected).await;
+            // The helper reports its first capture block/ready generation
+            // immediately after connecting. Drop the previous connection's
+            // high-water mark before that frame can arrive.
+            if self
+                .channels
+                .node_events
+                .send(Event::HelperConnected)
+                .await
+                .is_err()
+            {
                 return;
             }
+            match self.run_connection(&mut session, &active_path).await {
+                Flow::Exit => return,
+                Flow::Reconnect | Flow::Continue => {}
+            }
+            tracing::warn!("helper connection lost; reconnecting");
+            if self
+                .channels
+                .node_events
+                .send(Event::HelperDisconnected)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            // A reconnect has to re-establish the monitor before remote edge
+            // attribution becomes trustworthy again.
+            self.capture_requested = session.capture_requested;
+            if session.monitor_available {
+                let _ = self
+                    .channels
+                    .node_events
+                    .send(Event::LocalMonitor { available: false })
+                    .await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        // The helper reports its first capture block/ready generation
-        // immediately after connecting. Drop the previous connection's
-        // high-water mark before that frame can arrive.
-        if node_events.send(Event::HelperConnected).await.is_err() {
-            return;
+    }
+
+    async fn connect(&self) -> Option<(HelperClient, PathBuf)> {
+        #[cfg(not(windows))]
+        let _ = (&self.config.portable_helper, self.config.require_signature);
+        loop {
+            #[cfg(windows)]
+            let active_session = match self.config.session_source {
+                HelperSessionSource::Active => limina_ipc::active_session_id(),
+                HelperSessionSource::Current => match limina_ipc::current_session_id() {
+                    Some(session) if session != 0 => Some(session),
+                    _ => {
+                        tracing::warn!(
+                            "current Windows session unavailable; retrying helper connection"
+                        );
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                },
+            };
+            #[cfg(not(windows))]
+            let active_session = {
+                let _ = self.config.session_source;
+                None
+            };
+            let active_path = helper_path(&self.config.path, self.config.pipe_prefix.as_deref());
+            #[cfg(windows)]
+            let connect_result = if limina_ipc::privileged_helper_enabled() {
+                HelperClient::connect_privileged_with_expected(
+                    &active_path,
+                    self.config.expected_exe.as_deref(),
+                    active_session,
+                    self.config.require_signature,
+                )
+                .await
+            } else {
+                HelperClient::connect_with_expected(
+                    &active_path,
+                    self.config.expected_exe.as_deref(),
+                    active_session,
+                )
+                .await
+            };
+            #[cfg(not(windows))]
+            let connect_result = HelperClient::connect_with_expected(
+                &active_path,
+                self.config.expected_exe.as_deref(),
+                active_session,
+            )
+            .await;
+            match connect_result {
+                Ok(helper) => return Some((helper, active_path)),
+                Err(err) => {
+                    tracing::warn!(%err, "helper connect failed; retrying");
+                    #[cfg(windows)]
+                    ensure_portable_helper_running(&self.config.portable_helper);
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
         }
+    }
+
+    async fn run_connection(&mut self, session: &mut HelperSession, active_path: &PathBuf) -> Flow {
+        let HelperLoopState {
+            config,
+            channels,
+            pending_input,
+            frame_has_key,
+            ..
+        } = self;
+        let HelperLoopChannels {
+            input_tx,
+            commands,
+            critical,
+            warps,
+            node_events,
+        } = channels;
         // A helper can disappear while this loop is idle (device removal,
         // service restart). Detect the dead reader and reconnect even when no
         // command is queued. Otherwise the daemon keeps a stale helper handle
@@ -485,36 +536,36 @@ pub(crate) async fn helper_loop(
                         pending_input.push_front(event);
                         break;
                     }
-                    Err(mpsc::error::TrySendError::Closed(_)) => return,
+                    Err(mpsc::error::TrySendError::Closed(_)) => return Flow::Exit,
                 }
             }
             let flow = tokio::select! {
                 biased;
                 command = warps.recv(), if critical.is_empty() => {
-                    session.handle_warp(command, false, true, &node_events).await
+                    session.handle_warp(command, false, true, node_events).await
                 }
                 command = commands.recv(), if critical.is_empty() => {
-                    let Some(command) = command else { return; };
+                    let Some(command) = command else { return Flow::Exit; };
                     if matches!(command, HelperCommand::Shutdown) {
                         #[cfg(windows)]
-                        disable_portable_respawn(&portable_helper);
+                        disable_portable_respawn(&config.portable_helper);
                     }
                     session
-                        .handle_command(command, false, &mut commands, &node_events)
+                        .handle_command(command, false, commands, node_events)
                         .await
                 }
                 command = critical.recv() => {
-                    let Some(command) = command else { return; };
+                    let Some(command) = command else { return Flow::Exit; };
                     if matches!(command, HelperCommand::Shutdown) {
                         #[cfg(windows)]
-                        disable_portable_respawn(&portable_helper);
+                        disable_portable_respawn(&config.portable_helper);
                     }
                     session
-                        .handle_command(command, true, &mut commands, &node_events)
+                        .handle_command(command, true, commands, node_events)
                         .await
                 }
                 permit = input_tx.reserve(), if !pending_input.is_empty() => {
-                    let Ok(permit) = permit else { return; };
+                    let Ok(permit) = permit else { return Flow::Exit; };
                     if let Some(event) = pending_input.pop_front() {
                         permit.send(event);
                     }
@@ -528,9 +579,9 @@ pub(crate) async fn helper_loop(
                 } => match event {
                     Some(event) => {
                         match queue_input_event(
-                            &mut pending_input,
-                            &mut frame_has_key,
-                            &input_tx,
+                            pending_input,
+                            frame_has_key,
+                            input_tx,
                             event,
                         ) {
                             InputQueueState::Continue => Flow::Continue,
@@ -538,7 +589,7 @@ pub(crate) async fn helper_loop(
                                 tracing::warn!("local key queue overflow; reconnecting helper");
                                 Flow::Reconnect
                             }
-                            InputQueueState::Closed => return,
+                            InputQueueState::Closed => return Flow::Exit,
                         }
                     }
                     None => Flow::Reconnect,
@@ -549,23 +600,9 @@ pub(crate) async fn helper_loop(
                         None => std::future::pending().await,
                     }
                 } => match event {
-                    Some(event) => session.handle_control_event(event, &node_events).await,
+                    Some(event) => session.handle_control_event(event, node_events).await,
                     None => Flow::Reconnect,
                 },
-                _ = clipboard.notify.notified() => {
-                    if let Some(text) = clipboard.take() {
-                        session
-                            .handle_command(
-                                HelperCommand::ClipboardWrite(text),
-                                false,
-                                &mut commands,
-                                &node_events,
-                            )
-                            .await
-                    } else {
-                        Flow::Continue
-                    }
-                }
                 _ = async {
                     match session.release_deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -583,7 +620,7 @@ pub(crate) async fn helper_loop(
                     }
                 }
                 _ = session_tick.tick(), if cfg!(windows) => {
-                    if helper_path(&path, pipe_prefix.as_deref()) != active_path {
+                    if helper_path(&config.path, config.pipe_prefix.as_deref()) != *active_path {
                         tracing::info!("active Windows session changed; reconnecting helper");
                         Flow::Reconnect
                     } else {
@@ -591,36 +628,23 @@ pub(crate) async fn helper_loop(
                     }
                 }
                 _ = regrab.tick(), if session.capture_requested && !session.captured => {
-                    session.regrab(&node_events).await
+                    session.regrab(node_events).await
                 }
             };
             match flow {
                 Flow::Continue => {}
                 Flow::Reconnect => {
                     pending_input.clear();
-                    frame_has_key = false;
-                    break;
+                    *frame_has_key = false;
+                    return Flow::Reconnect;
                 }
                 Flow::Exit => {
                     pending_input.clear();
                     let _ = node_events.send(Event::HelperDisconnected).await;
-                    return;
+                    return Flow::Exit;
                 }
             }
         }
-        tracing::warn!("helper connection lost; reconnecting");
-        if node_events.send(Event::HelperDisconnected).await.is_err() {
-            return;
-        }
-        // A reconnect has to re-establish the monitor before remote edge
-        // attribution becomes trustworthy again.
-        capture_requested = session.capture_requested;
-        if session.monitor_available {
-            let _ = node_events
-                .send(Event::LocalMonitor { available: false })
-                .await;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -824,12 +848,6 @@ pub(crate) async fn send_helper(helper: &Option<HelperHandle>, command: HelperCo
             } else {
                 true
             }
-        }
-        HelperCommand::ClipboardWrite(text) => {
-            // Latest write wins; never let clipboard churn grow memory or
-            // place remote text ahead of input release/focus work.
-            helper.clipboard.store(text);
-            true
         }
         command => helper.critical.send(command).is_ok(),
     }
@@ -1057,57 +1075,19 @@ mod inbound_input_tests {
 }
 
 #[cfg(test)]
-mod clipboard_queue_tests {
-    use super::{ClipboardSlot, HelperCommand, HelperHandle, send_helper};
-    use std::sync::Arc;
-    use tokio::sync::mpsc;
-
-    #[tokio::test]
-    async fn clipboard_writes_are_latest_wins_and_never_fill_critical_queue() {
-        let (apply, _apply_rx) = mpsc::channel(8);
-        let (critical, mut critical_rx) = mpsc::unbounded_channel();
-        let (warp, _warp_rx) = mpsc::channel(8);
-        let clipboard = Arc::new(ClipboardSlot::new());
-        let helper = Some(HelperHandle {
-            apply,
-            critical,
-            warp,
-            clipboard: Arc::clone(&clipboard),
-        });
-        for index in 0..100 {
-            assert!(
-                send_helper(
-                    &helper,
-                    HelperCommand::ClipboardWrite(format!("clipboard-{index}"))
-                )
-                .await
-            );
-        }
-        assert_eq!(clipboard.take().as_deref(), Some("clipboard-99"));
-        assert!(clipboard.take().is_none());
-        assert!(critical_rx.try_recv().is_err());
-    }
-}
-
-#[cfg(test)]
 mod capture_release_tests {
-    use super::{
-        ClipboardSlot, HelperCommand, HelperHandle, capture_update_applies, set_local_capture,
-    };
-    use std::sync::Arc;
+    use super::{HelperCommand, HelperHandle, capture_update_applies, set_local_capture};
     use tokio::sync::mpsc;
 
     fn fake_helper() -> (Option<HelperHandle>, mpsc::UnboundedReceiver<HelperCommand>) {
         let (apply, _apply_rx) = mpsc::channel(8);
         let (critical, critical_rx) = mpsc::unbounded_channel();
         let (warp, _warp_rx) = mpsc::channel(8);
-        let clipboard = Arc::new(ClipboardSlot::new());
         (
             Some(HelperHandle {
                 apply,
                 critical,
                 warp,
-                clipboard,
             }),
             critical_rx,
         )
@@ -1157,7 +1137,6 @@ mod capture_release_tests {
 // harness rather than carrying a second socket implementation.
 #[cfg(all(test, unix))]
 mod helper_loop_ordering_tests {
-    use std::sync::Arc;
     use std::time::Duration;
 
     use limina_helper::{Request, WireMessage, wire_version};
@@ -1166,7 +1145,7 @@ mod helper_loop_ordering_tests {
     use tokio::net::UnixListener;
     use tokio::sync::mpsc;
 
-    use super::{ClipboardSlot, HelperCommand, helper_loop};
+    use super::{HelperCommand, helper_loop};
     use crate::events::Event;
 
     const WAIT: Duration = Duration::from_secs(3);
@@ -1247,9 +1226,6 @@ mod helper_loop_ordering_tests {
                         Request::Warmup => ("warmup", None),
                         Request::MonitorLocal => ("monitor_local", None),
                         Request::MonitorStop => ("monitor_stop", None),
-                        Request::ClipboardStart => ("clipboard_start", None),
-                        Request::ClipboardStop => ("clipboard_stop", None),
-                        Request::ClipboardWrite { .. } => ("clipboard_write", None),
                         Request::Prepare => ("prepare", None),
                         Request::Grab => ("grab", None),
                         Request::Release => ("release", None),
@@ -1294,7 +1270,6 @@ mod helper_loop_ordering_tests {
         commands: mpsc::Sender<HelperCommand>,
         critical: mpsc::UnboundedSender<HelperCommand>,
         warps: mpsc::Sender<HelperCommand>,
-        clipboard: Arc<ClipboardSlot>,
         scripted: mpsc::UnboundedSender<WireMessage>,
         observed: mpsc::UnboundedReceiver<Observed>,
         node_events: mpsc::Receiver<Event>,
@@ -1331,29 +1306,29 @@ mod helper_loop_ordering_tests {
         let (commands, commands_rx) = mpsc::channel(8);
         let (critical, critical_rx) = mpsc::unbounded_channel();
         let (warps, warp_rx) = mpsc::channel(4);
-        let clipboard = Arc::new(ClipboardSlot::new());
         let (node_tx, node_rx) = mpsc::channel(16);
         let task = tokio::spawn(helper_loop(
-            path,
-            None,
-            None,
-            false,
-            super::HelperSessionSource::Active,
-            None,
-            false,
-            input_tx,
-            commands_rx,
-            critical_rx,
-            warp_rx,
-            Arc::clone(&clipboard),
-            node_tx,
+            super::HelperLoopConfig {
+                path,
+                expected_exe: None,
+                pipe_prefix: None,
+                require_signature: false,
+                session_source: super::HelperSessionSource::Active,
+                portable_helper: None,
+            },
+            super::HelperLoopChannels {
+                input_tx,
+                commands: commands_rx,
+                critical: critical_rx,
+                warps: warp_rx,
+                node_events: node_tx,
+            },
         ));
 
         let mut fixture = Fixture {
             commands,
             critical,
             warps,
-            clipboard,
             scripted,
             observed,
             node_events: node_rx,
@@ -1886,65 +1861,6 @@ mod helper_loop_ordering_tests {
     }
 
     #[tokio::test]
-    async fn clipboard_text_event_reaches_node_events() {
-        let mut fixture = start().await;
-        fixture.script(WireMessage::ClipboardText {
-            text: "from helper".to_owned(),
-        });
-        assert!(matches!(
-            next_node_event(&mut fixture.node_events).await,
-            Event::HelperClipboardText { text } if text == "from helper"
-        ));
-        let rest = shutdown(fixture).await;
-        assert!(rest.iter().all(|item| item.kind == "shutdown"));
-    }
-
-    #[tokio::test]
-    async fn clipboard_writes_do_not_starve_helper_events() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        let mut fixture = start().await;
-        let clipboard = Arc::clone(&fixture.clipboard);
-        let stop = Arc::new(AtomicBool::new(false));
-        let spam_stop = Arc::clone(&stop);
-        let spam = tokio::spawn(async move {
-            let mut index = 0usize;
-            while !spam_stop.load(Ordering::Relaxed) {
-                clipboard.store(format!("clipboard-{index}"));
-                index = index.wrapping_add(1);
-                tokio::task::yield_now().await;
-            }
-        });
-        fixture.script(WireMessage::ClipboardText {
-            text: "must-drain".to_owned(),
-        });
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let mut seen = false;
-        while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(
-                Duration::from_millis(100),
-                next_node_event(&mut fixture.node_events),
-            )
-            .await
-            {
-                Ok(Event::HelperClipboardText { text }) if text == "must-drain" => {
-                    seen = true;
-                    break;
-                }
-                _ => {}
-            }
-        }
-        stop.store(true, Ordering::Relaxed);
-        let _ = spam.await;
-        assert!(
-            seen,
-            "helper control events must drain while clipboard writes are pending"
-        );
-        let rest = shutdown(fixture).await;
-        assert!(rest.iter().any(|item| item.kind == "shutdown"));
-    }
-
-    #[tokio::test]
     async fn stale_capture_update_releases_and_failure_reports_unavailable() {
         let mut fixture = start().await;
 
@@ -2060,22 +1976,23 @@ mod helper_loop_ordering_tests {
         let (commands, commands_rx) = mpsc::channel(8);
         let (_critical, critical_rx) = mpsc::unbounded_channel();
         let (_warps, warp_rx) = mpsc::channel(4);
-        let clipboard = Arc::new(ClipboardSlot::new());
         let (node_tx, mut node_events) = mpsc::channel(32);
         let task = tokio::spawn(helper_loop(
-            path,
-            None,
-            None,
-            false,
-            super::HelperSessionSource::Active,
-            None,
-            false,
-            input_tx,
-            commands_rx,
-            critical_rx,
-            warp_rx,
-            clipboard,
-            node_tx,
+            super::HelperLoopConfig {
+                path,
+                expected_exe: None,
+                pipe_prefix: None,
+                require_signature: false,
+                session_source: super::HelperSessionSource::Active,
+                portable_helper: None,
+            },
+            super::HelperLoopChannels {
+                input_tx,
+                commands: commands_rx,
+                critical: critical_rx,
+                warps: warp_rx,
+                node_events: node_tx,
+            },
         ));
         commands
             .send(HelperCommand::GrabLocal)

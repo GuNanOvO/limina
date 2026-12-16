@@ -2,13 +2,13 @@ use super::*;
 
 impl Runtime {
     pub(super) async fn on_edge_dwell(&mut self, token: u64) {
-        let Some(pending) = self.pending_edge.as_ref() else {
+        let Some(pending) = self.edge_state.pending_edge.as_ref() else {
             return;
         };
         if pending.token != token {
             return;
         }
-        let Some(pending) = self.pending_edge.take() else {
+        let Some(pending) = self.edge_state.pending_edge.take() else {
             return;
         };
         self.on_edge_command_inner(
@@ -35,30 +35,39 @@ impl Runtime {
         aligned: bool,
     ) {
         let entry = claim_entry_edge(side);
-        self.entry_edge = entry;
-        self.entry_edge_armed = false;
-        self.entry_edge_source = entry.map(|_| source);
+        self.edge_state.entry_edge = entry;
+        self.edge_state.entry_edge_armed = false;
+        self.edge_state.entry_edge_source = entry.map(|_| source);
         if let Some(edge) = entry {
-            self.entry_edges.insert(source, (edge, false));
+            self.edge_state.entry_edges.insert(source, (edge, false));
         } else {
-            self.entry_edges.remove(&source);
+            self.edge_state.entry_edges.remove(&source);
         }
         let Some(side) = side else {
             return;
         };
-        let duplicate_warp = self.last_warp.as_ref().is_some_and(|(at, previous)| {
-            previous == side && at.elapsed() < Duration::from_millis(40)
-        });
+        let duplicate_warp = self
+            .edge_state
+            .last_warp
+            .as_ref()
+            .is_some_and(|(at, previous)| {
+                previous == side && at.elapsed() < Duration::from_millis(40)
+            });
         if duplicate_warp {
-            self.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
+            self.edge_state.edge_suppressed_until =
+                Some(Instant::now() + Duration::from_millis(80));
             return;
         }
-        self.deferred_pointer.clear();
-        let workspace = workspace_geometry(&self.layout);
-        let output = output_rect(&self.layout, to_output).unwrap_or(workspace);
+        self.edge_state.deferred_pointer.clear();
+        let workspace = workspace_geometry(&self.network.layout);
+        let output = output_rect(&self.network.layout, to_output).unwrap_or(workspace);
         let entry = if aligned {
             let (node_x, node_y) = {
-                let state = self.network_state.lock().expect("network state mutex");
+                let state = self
+                    .network
+                    .network_state
+                    .lock()
+                    .expect("network state mutex");
                 state
                     .topology()
                     .and_then(|topology| {
@@ -93,16 +102,16 @@ impl Runtime {
             HelperCommand::Warp {
                 side: side.to_owned(),
                 along,
-                generation: self.generation as u32,
+                generation: self.focus_state.generation as u32,
                 output,
                 workspace,
                 entry,
             },
         )
         .await;
-        self.warp_pending = queued;
+        self.edge_state.warp_pending = queued;
         if queued {
-            self.last_warp = Some((Instant::now(), side.to_owned()));
+            self.edge_state.last_warp = Some((Instant::now(), side.to_owned()));
         } else {
             tracing::warn!(target: "limina_node::runtime", "warp not queued; cursor stays on the source edge");
         }
@@ -113,10 +122,10 @@ impl Runtime {
     /// real edge. The helper's existing warp path places the cursor on the
     /// edge opposite the supplied exit side using the normalized along value.
     pub(super) async fn warp_local_return(&mut self, target: PeerId, side: Side, along: u16) {
-        let workspace = workspace_geometry(&self.layout);
+        let workspace = workspace_geometry(&self.network.layout);
         let source_side = side.opposite();
         let output = {
-            let layout = self.layout.lock().expect("layout mutex");
+            let layout = self.network.layout.lock().expect("layout mutex");
             layout
                 .outputs()
                 .iter()
@@ -128,24 +137,24 @@ impl Runtime {
                 .map(|output| (output.x, output.y, output.width, output.height))
         }
         .unwrap_or(workspace);
-        self.deferred_pointer.clear();
-        self.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
+        self.edge_state.deferred_pointer.clear();
+        self.edge_state.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
         let side = side.as_str().to_owned();
         let queued = send_helper(
             &self.helper,
             HelperCommand::Warp {
                 side: side.clone(),
                 along: along.min(1000),
-                generation: self.generation as u32,
+                generation: self.focus_state.generation as u32,
                 output,
                 workspace,
                 entry: None,
             },
         )
         .await;
-        self.warp_pending = queued;
+        self.edge_state.warp_pending = queued;
         if queued {
-            self.last_warp = Some((Instant::now(), side));
+            self.edge_state.last_warp = Some((Instant::now(), side));
         } else {
             tracing::warn!(target: "limina_node::runtime", "return warp not queued; cursor stays on the source edge");
         }
@@ -155,7 +164,11 @@ impl Runtime {
     /// topology is aligned enough for the target to place the entry precisely.
     pub(super) fn edge_geometry(&self, output: u16, along: u16) -> (i32, i32, bool) {
         let (node_x, node_y, aligned) = {
-            let state = self.network_state.lock().expect("network state mutex");
+            let state = self
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
             state
                 .topology()
                 .and_then(|topology| {
@@ -167,8 +180,8 @@ impl Runtime {
                 })
                 .unwrap_or((0, 0, false))
         };
-        let source_output =
-            output_rect(&self.layout, output).unwrap_or_else(|| workspace_geometry(&self.layout));
+        let source_output = output_rect(&self.network.layout, output)
+            .unwrap_or_else(|| workspace_geometry(&self.network.layout));
         let local_x = i32::from(along.min(1000)) * i32::from(source_output.2) / 1000;
         let local_y = i32::from(along.min(1000)) * i32::from(source_output.3) / 1000;
         (
@@ -214,8 +227,9 @@ impl Runtime {
         epoch: u64,
         reply: oneshot::Sender<Reply>,
     ) {
-        if self.network_presence != NetworkPresence::Active
+        if self.network.network_presence != NetworkPresence::Active
             || self
+                .edge_state
                 .edge_suppressed_until
                 .is_some_and(|until| Instant::now() < until)
         {
@@ -226,6 +240,7 @@ impl Runtime {
             return;
         }
         let target = self
+            .network
             .layout
             .lock()
             .expect("layout mutex")
@@ -237,7 +252,7 @@ impl Runtime {
             ));
             return;
         };
-        if target == self.local || !self.connected.contains(&target) {
+        if target == self.local || !self.network.connected.contains(&target) {
             let _ = reply.send(Reply::coded(
                 ReplyCode::EdgePeerDisconnected,
                 "edge peer is not connected after the attribution hold",
@@ -259,7 +274,7 @@ impl Runtime {
             ));
             return;
         }
-        let (entry_edge, entry_armed) = self.entry_edge_for(lease.source);
+        let (entry_edge, entry_armed) = self.edge_state.entry_edge_for(lease.source);
         if target_edge_decision(entry_edge, entry_armed, side, lease.source, target)
             != EdgeDecision::RequestHandoff
         {
@@ -283,8 +298,17 @@ impl Runtime {
     }
 
     pub(super) async fn apply_capture(&mut self, desired: bool) {
-        let enabled = self.session.session_enabled(self.network_presence);
-        set_local_capture(&self.helper, &mut self.local_capture, desired, enabled).await;
+        let enabled = self
+            .session_state
+            .session
+            .session_enabled(self.network.network_presence);
+        set_local_capture(
+            &self.helper,
+            &mut self.session_state.local_capture,
+            desired,
+            enabled,
+        )
+        .await;
     }
 
     pub(super) fn on_warp_started(&mut self, warp_generation: u32) {
@@ -292,11 +316,12 @@ impl Runtime {
         // compositor may report the perpendicular edge first, so suppressing
         // only the side opposite the source is not enough. The entry-edge
         // arming rule then decides when a real return is allowed.
-        if warp_generation == self.generation as u32 {
+        if warp_generation == self.focus_state.generation as u32 {
             // Re-arm on the actual helper start as well as queue time: a
             // delayed or reconnected helper can otherwise execute the warp
             // after the initial 80 ms guard has expired.
-            self.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
+            self.edge_state.edge_suppressed_until =
+                Some(Instant::now() + Duration::from_millis(80));
         }
     }
 
@@ -304,15 +329,22 @@ impl Runtime {
         // focus_lock only blocks local edge auto-handoff preparation; manual
         // Operate/TakeFocus and remote relay handoff remain available.
         if self.settings.focus_lock
-            || self.warp_pending
+            || self.edge_state.warp_pending
             || self
+                .edge_state
                 .edge_suppressed_until
                 .is_some_and(|until| Instant::now() < until)
         {
             return;
         }
-        if self.session.session_enabled(self.network_presence) && self.focus == self.local {
+        if self
+            .session_state
+            .session
+            .session_enabled(self.network.network_presence)
+            && self.focus_state.focus == self.local
+        {
             let active = self
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
@@ -329,20 +361,22 @@ impl Runtime {
         let expected = epoch as u32;
         let mut early = Vec::new();
         let mut remaining = Vec::new();
-        for (candidate, peer, at, events) in std::mem::take(&mut self.early_pointer) {
+        for (candidate, peer, at, events) in std::mem::take(&mut self.edge_state.early_pointer) {
             if candidate == expected && peer == source {
                 early.extend(events);
             } else {
                 remaining.push((candidate, peer, at, events));
             }
         }
-        self.early_pointer = remaining;
+        self.edge_state.early_pointer = remaining;
         if early.is_empty() {
             return;
         }
-        if self.warp_pending {
-            let room = 2048usize.saturating_sub(self.deferred_pointer.len());
-            self.deferred_pointer.extend(early.into_iter().take(room));
+        if self.edge_state.warp_pending {
+            let room = 2048usize.saturating_sub(self.edge_state.deferred_pointer.len());
+            self.edge_state
+                .deferred_pointer
+                .extend(early.into_iter().take(room));
         } else {
             send_helper(
                 &self.helper,
@@ -357,7 +391,7 @@ impl Runtime {
     }
 
     pub(super) fn corner_deadzone_hit(&self, output: u16, side: Side, along: u16) -> bool {
-        let Some((_, _, width, height)) = output_rect(&self.layout, output) else {
+        let Some((_, _, width, height)) = output_rect(&self.network.layout, output) else {
             return false;
         };
         let extent = i32::from(match side {
@@ -373,19 +407,22 @@ impl Runtime {
             // attribution even when it does not preempt the inbound lease.
             self.last_local_pointer_at = Some(Instant::now());
         }
-        self.session.recover_unlock_from_physical_input();
+        self.session_state
+            .session
+            .recover_unlock_from_physical_input();
         // A local pointer frame that lands while a remote handoff is waiting
         // for its source is ambiguous: the compositor Edge may have come from
         // that local device. Cancel the handoff and take the target local
         // instead of retargeting the source to a screen the user did not aim
         // at. Normal local pointer behavior is unchanged outside this window.
-        let pointer_cancels_handoff = !key && self.handoff.target.is_pending();
+        let pointer_cancels_handoff = !key && self.edge_state.handoff.target.is_pending();
         if self.conflict_mode == limina_config::ConflictMode::BlendConcurrent {
             if pointer_cancels_handoff {
                 // A local pointer frame makes a pending retarget ambiguous.
                 // Cancel the held bridge reply without revoking the inbound
                 // lease, rejecting input as LocalInput, or arming cooldown.
-                self.reject_target_handoff("local pointer activity");
+                self.edge_state
+                    .reject_target_handoff("local pointer activity");
             }
             return;
         }
@@ -400,13 +437,16 @@ impl Runtime {
         if leases.is_empty() {
             return;
         }
-        self.clear_entry_edge();
+        self.edge_state.clear_entry_edge();
         self.inbound_held.clear();
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        self.sync_focus_projection();
-        self.note_focus_transition();
-        let desired = self.session.capture_desired(self.focus, self.local);
+        self.focus_state.sync_projection(&self.leases);
+        self.focus_state.note_focus_transition();
+        let desired = self
+            .session_state
+            .session
+            .capture_desired(self.focus_state.focus, self.local);
         self.apply_capture(desired).await;
         self.clear_rejection();
         for lease in &leases {
@@ -427,7 +467,7 @@ impl Runtime {
     }
 
     pub(super) fn cancel_pending_edge(&mut self) {
-        if let Some(pending) = self.pending_edge.take() {
+        if let Some(pending) = self.edge_state.pending_edge.take() {
             let _ = pending.reply.send(Reply::coded(
                 ReplyCode::EdgeDwellCancelled,
                 "edge dwell cancelled",
@@ -439,7 +479,7 @@ impl Runtime {
     /// pending lease. A zero-dwell edge claim is already in the network
     /// handshake and must not be torn down by the physical edge bounce.
     pub(super) async fn on_edge_cancel(&mut self) {
-        if self.pending_edge.is_some() {
+        if self.edge_state.pending_edge.is_some() {
             self.cancel_pending_edge();
         }
         if self
@@ -452,16 +492,16 @@ impl Runtime {
     }
 
     pub(super) async fn on_warp_completed(&mut self, warp_generation: u32) {
-        if warp_generation != self.generation as u32 {
+        if warp_generation != self.focus_state.generation as u32 {
             return;
         }
-        self.warp_pending = false;
-        if !self.deferred_pointer.is_empty() {
-            let events = std::mem::take(&mut self.deferred_pointer);
+        self.edge_state.warp_pending = false;
+        if !self.edge_state.deferred_pointer.is_empty() {
+            let events = std::mem::take(&mut self.edge_state.deferred_pointer);
             send_helper(
                 &self.helper,
                 HelperCommand::ApplyNow(InputBatch {
-                    epoch: self.generation as u32,
+                    epoch: self.focus_state.generation as u32,
                     seq: 0,
                     events,
                 }),
@@ -471,16 +511,18 @@ impl Runtime {
     }
 
     pub(super) async fn on_local_key(&mut self, event: InputEvent) {
-        self.session.recover_unlock_from_physical_input();
+        self.session_state
+            .session
+            .recover_unlock_from_physical_input();
         let now = Instant::now();
-        let focus_local = self.focus == self.local;
+        let focus_local = self.focus_state.focus == self.local;
         let lease_active = self.leases.has_active_inbound(Self::now_ms());
-        let outcome = self.emergency.as_mut().map(|router| {
+        let outcome = self.edge_state.emergency.as_mut().map(|router| {
             router.observe(
                 event,
                 now,
-                self.network_presence,
-                self.session.platform_session,
+                self.network.network_presence,
+                self.session_state.session.platform_session,
                 focus_local,
                 lease_active,
             )
@@ -522,13 +564,16 @@ impl Runtime {
                 .await;
             return;
         }
-        if !self
-            .session
-            .inbound_allowed(self.network_presence, source, Self::now_ms())
-        {
-            let reason =
-                self.session
-                    .inbound_reject_reason(self.network_presence, source, Self::now_ms());
+        if !self.session_state.session.inbound_allowed(
+            self.network.network_presence,
+            source,
+            Self::now_ms(),
+        ) {
+            let reason = self.session_state.session.inbound_reject_reason(
+                self.network.network_presence,
+                source,
+                Self::now_ms(),
+            );
             self.reject_input(peer, epoch, input_seq, reason).await;
             return;
         }
@@ -559,12 +604,12 @@ impl Runtime {
         }
         if events.iter().any(is_pointer_motion) {
             self.last_remote_pointer_at = Some(Instant::now());
-            self.last_remote_pointer_source = Some(source);
+            self.edge_state.last_remote_pointer_source = Some(source);
         }
         self.observe_inbound_motion(source, &events);
         self.leases
             .refresh_inbound(source, lease.epoch, now, LEASE_TTL_MS);
-        self.session.note_remote_unlock_source(source);
+        self.session_state.session.note_remote_unlock_source(source);
         self.clear_rejection();
         self.mesh
             .send(
@@ -579,13 +624,15 @@ impl Runtime {
             .await;
         let mut events = self.shortcut_filter.filter(source, &events);
         self.pointer_scaler.apply(&mut events);
-        if self.warp_pending
+        if self.edge_state.warp_pending
             && events
                 .iter()
                 .all(|event| event.kind == 0 || event.kind == 2)
         {
-            let room = 2048usize.saturating_sub(self.deferred_pointer.len());
-            self.deferred_pointer.extend(events.into_iter().take(room));
+            let room = 2048usize.saturating_sub(self.edge_state.deferred_pointer.len());
+            self.edge_state
+                .deferred_pointer
+                .extend(events.into_iter().take(room));
             return;
         }
         let last = self.last_input.entry(source).or_insert((epoch, 0));
@@ -610,7 +657,7 @@ impl Runtime {
     }
 
     pub(super) async fn on_input_event(&mut self, event: InputEvent) {
-        if event.kind == 2 && self.pending_edge.is_some() {
+        if event.kind == 2 && self.edge_state.pending_edge.is_some() {
             self.cancel_pending_edge();
         }
         self.pending.push(event);
@@ -624,21 +671,25 @@ impl Runtime {
         }
         let events = std::mem::take(&mut self.pending);
         self.seq = self.seq.wrapping_add(1);
-        if self.handoff.pending.is_some() {
+        if self.edge_state.handoff.pending.is_some() {
             // Physical input during a retarget belongs to neither the old nor
             // the new target yet. Keep it ordered and bounded; the commit or
             // abort path replays it to whichever target wins.
-            push_handoff_events(&mut self.handoff.buffer, events);
+            push_handoff_events(&mut self.edge_state.handoff.buffer, events);
             return;
         }
-        if !self.session.session_enabled(self.network_presence) {
+        if !self
+            .session_state
+            .session
+            .session_enabled(self.network.network_presence)
+        {
             return;
         }
-        if self.session.capture_intent != CaptureIntent::On {
+        if self.session_state.session.capture_intent != CaptureIntent::On {
             send_helper(
                 &self.helper,
                 HelperCommand::Apply(InputBatch {
-                    epoch: self.generation as u32,
+                    epoch: self.focus_state.generation as u32,
                     seq: self.seq,
                     events,
                 }),
@@ -648,7 +699,7 @@ impl Runtime {
         }
         let outbound = self
             .outbound_active()
-            .filter(|lease| self.connected.contains(&lease.target));
+            .filter(|lease| self.network.connected.contains(&lease.target));
         if outbound.is_none() && self.outbound_active().is_some() {
             // The target vanished without a disconnect event. Never drop
             // physical input silently; return to local consumption.
@@ -659,14 +710,14 @@ impl Runtime {
             let lease_active = self.leases.has_active_inbound(Self::now_ms());
             let mut consumed = false;
             let mut reclaimed = false;
-            if let Some(router) = self.emergency.as_mut() {
+            if let Some(router) = self.edge_state.emergency.as_mut() {
                 for event in &events {
                     consumed |= router.consumes(event);
                     if router.observe(
                         *event,
                         now,
-                        self.network_presence,
-                        self.session.platform_session,
+                        self.network.network_presence,
+                        self.session_state.session.platform_session,
                         false,
                         lease_active,
                     ) == EmergencyOutcome::Reclaimed
@@ -720,7 +771,7 @@ impl Runtime {
         send_helper(
             &self.helper,
             HelperCommand::Apply(InputBatch {
-                epoch: self.generation as u32,
+                epoch: self.focus_state.generation as u32,
                 seq: self.seq,
                 events,
             }),
@@ -729,7 +780,12 @@ impl Runtime {
     }
 
     pub(super) fn note_outbound_input(&mut self, peer: PeerId, epoch: u64, seq: u32) {
-        if !self.settings.watchdog_enabled || !self.session.session_enabled(self.network_presence) {
+        if !self.settings.watchdog_enabled
+            || !self
+                .session_state
+                .session
+                .session_enabled(self.network.network_presence)
+        {
             self.pending_input_ack = None;
             return;
         }
@@ -748,14 +804,16 @@ impl Runtime {
         events: Vec<InputEvent>,
     ) {
         if let Some(entry) = self
+            .edge_state
             .early_pointer
             .iter_mut()
             .find(|(candidate, source, _, _)| *candidate == epoch && *source == peer)
         {
             let room = 2048usize.saturating_sub(entry.3.len());
             entry.3.extend(events.into_iter().take(room));
-        } else if self.early_pointer.len() < 16 {
-            self.early_pointer
+        } else if self.edge_state.early_pointer.len() < 16 {
+            self.edge_state
+                .early_pointer
                 .push((epoch, peer, Instant::now(), events));
         }
     }
@@ -846,7 +904,7 @@ impl Runtime {
         send_helper(
             &self.helper,
             HelperCommand::Apply(InputBatch {
-                epoch: self.generation as u32,
+                epoch: self.focus_state.generation as u32,
                 seq: 0,
                 events,
             }),
@@ -855,26 +913,26 @@ impl Runtime {
     }
 
     pub(super) fn observe_inbound_motion(&mut self, source: PeerId, events: &[InputEvent]) {
-        if let Some((edge, armed)) = self.entry_edges.get_mut(&source) {
+        if let Some((edge, armed)) = self.edge_state.entry_edges.get_mut(&source) {
             if *armed {
                 return;
             }
             if entry_motion_arms(*edge, events) {
                 *armed = true;
-                if self.entry_edge_source == Some(source) {
-                    self.entry_edge_armed = true;
+                if self.edge_state.entry_edge_source == Some(source) {
+                    self.edge_state.entry_edge_armed = true;
                 }
             }
             return;
         }
-        if self.entry_edge_armed {
+        if self.edge_state.entry_edge_armed {
             return;
         }
-        let Some(edge) = self.entry_edge else {
+        let Some(edge) = self.edge_state.entry_edge else {
             return;
         };
         if entry_motion_arms(edge, events) {
-            self.entry_edge_armed = true;
+            self.edge_state.entry_edge_armed = true;
         }
     }
 
@@ -887,21 +945,25 @@ impl Runtime {
         events: Vec<InputEvent>,
     ) {
         let active_matches = self
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
             .active()
             == Some(network.as_str());
-        if !active_matches || !self.connected.contains(&peer) {
+        if !active_matches || !self.network.connected.contains(&peer) {
             return;
         }
-        if !self
-            .session
-            .inbound_allowed(self.network_presence, peer, Self::now_ms())
-        {
-            let reason =
-                self.session
-                    .inbound_reject_reason(self.network_presence, peer, Self::now_ms());
+        if !self.session_state.session.inbound_allowed(
+            self.network.network_presence,
+            peer,
+            Self::now_ms(),
+        ) {
+            let reason = self.session_state.session.inbound_reject_reason(
+                self.network.network_presence,
+                peer,
+                Self::now_ms(),
+            );
             self.reject_input(peer, epoch, pointer_seq as u32, reason)
                 .await;
             return;
@@ -945,21 +1007,23 @@ impl Runtime {
             return;
         }
         self.last_remote_pointer_at = Some(Instant::now());
-        self.last_remote_pointer_source = Some(peer);
+        self.edge_state.last_remote_pointer_source = Some(peer);
         let mut events = events;
         self.pointer_scaler.apply(&mut events);
         self.observe_inbound_motion(peer, &events);
         self.leases
             .refresh_inbound(peer, lease.epoch, now, LEASE_TTL_MS);
-        self.session.note_remote_unlock_source(peer);
+        self.session_state.session.note_remote_unlock_source(peer);
         self.clear_rejection();
         // UDP pointer batches are pure motion/EV_SYN (validated above). They
         // need no TCP InputApplied confirmation, no held-key bookkeeping, and
         // no shared-release filtering; keep this path allocation-free beyond
         // the scaled event vector.
-        if self.warp_pending {
-            let room = 2048usize.saturating_sub(self.deferred_pointer.len());
-            self.deferred_pointer.extend(events.into_iter().take(room));
+        if self.edge_state.warp_pending {
+            let room = 2048usize.saturating_sub(self.edge_state.deferred_pointer.len());
+            self.edge_state
+                .deferred_pointer
+                .extend(events.into_iter().take(room));
             return;
         }
         if events.is_empty() {

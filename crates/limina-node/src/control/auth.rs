@@ -3,17 +3,29 @@ use std::ffi::OsStr;
 use super::*;
 
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(windows, allow(dead_code))]
 pub(crate) enum ControlReject {
-    Uid { uid: u32 },
-    PidUnavailable { uid: u32 },
-    ExeUnavailable { uid: u32, pid: u32 },
-    ExeNotAllowed { uid: u32, pid: u32, exe: PathBuf },
+    #[cfg(unix)]
+    Uid {
+        uid: u32,
+    },
+    PidUnavailable {
+        uid: u32,
+    },
+    ExeUnavailable {
+        uid: u32,
+        pid: u32,
+    },
+    ExeNotAllowed {
+        uid: u32,
+        pid: u32,
+        exe: PathBuf,
+    },
 }
 
 impl fmt::Display for ControlReject {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(unix)]
             Self::Uid { uid } => write!(f, "uid {uid} is neither root nor the target user"),
             Self::PidUnavailable { uid } => write!(f, "peer pid unavailable for uid {uid}"),
             Self::ExeUnavailable { uid, pid } => {

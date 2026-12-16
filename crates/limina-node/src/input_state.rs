@@ -210,6 +210,16 @@ pub struct TargetHandoff {
     pub deadline_ms: u64,
 }
 
+/// Peers and local identity carried by a handoff rejection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RejectPeers {
+    pub transport_peer: PeerId,
+    pub owner: PeerId,
+    pub local: PeerId,
+    pub from: PeerId,
+    pub to: PeerId,
+}
+
 impl TargetHandoff {
     pub fn is_expired(self, now_ms: u64) -> bool {
         now_ms >= self.deadline_ms
@@ -218,20 +228,10 @@ impl TargetHandoff {
     /// A `LeaseHandoffReject` clears the request only when every correlator
     /// matches: the authenticated owner, this node as `from`, the candidate,
     /// the inbound epoch, and the target-generated id.
-    #[allow(clippy::too_many_arguments)]
-    pub fn matches_reject(
-        self,
-        transport_peer: PeerId,
-        owner: PeerId,
-        local: PeerId,
-        from: PeerId,
-        to: PeerId,
-        epoch: u64,
-        handoff_id: u64,
-    ) -> bool {
-        owner == transport_peer
-            && from == local
-            && self.next == to
+    pub fn matches_reject(self, peers: RejectPeers, epoch: u64, handoff_id: u64) -> bool {
+        peers.owner == peers.transport_peer
+            && peers.from == peers.local
+            && self.next == peers.to
             && self.epoch == epoch
             && self.handoff_id == handoff_id
     }
@@ -1713,14 +1713,21 @@ mod tests {
             handoff_id: 42,
             deadline_ms: 1_000,
         };
-        assert!(pending.matches_reject(A, A, B, B, C, 11, 42));
+        let peers = |transport_peer, owner, local, from, to| RejectPeers {
+            transport_peer,
+            owner,
+            local,
+            from,
+            to,
+        };
+        assert!(pending.matches_reject(peers(A, A, B, B, C), 11, 42));
         // Spoofed transport peer, wrong owner, wrong from/to/epoch/id all fail.
-        assert!(!pending.matches_reject(C, A, B, B, C, 11, 42));
-        assert!(!pending.matches_reject(A, C, B, B, C, 11, 42));
-        assert!(!pending.matches_reject(A, A, B, C, C, 11, 42));
-        assert!(!pending.matches_reject(A, A, B, B, A, 11, 42));
-        assert!(!pending.matches_reject(A, A, B, B, C, 10, 42));
-        assert!(!pending.matches_reject(A, A, B, B, C, 11, 41));
+        assert!(!pending.matches_reject(peers(C, A, B, B, C), 11, 42));
+        assert!(!pending.matches_reject(peers(A, C, B, B, C), 11, 42));
+        assert!(!pending.matches_reject(peers(A, A, B, C, C), 11, 42));
+        assert!(!pending.matches_reject(peers(A, A, B, B, A), 11, 42));
+        assert!(!pending.matches_reject(peers(A, A, B, B, C), 10, 42));
+        assert!(!pending.matches_reject(peers(A, A, B, B, C), 11, 41));
         assert!(!pending.is_expired(999));
         assert!(pending.is_expired(1_000));
     }

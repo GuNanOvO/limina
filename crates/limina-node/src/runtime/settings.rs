@@ -196,8 +196,8 @@ impl Runtime {
         }
         self.settings = settings.clone();
         self.pending_input_ack = None;
-        self.emergency = Some(emergency);
-        self.focus_watchdog.configure(
+        self.edge_state.emergency = Some(emergency);
+        self.focus_state.focus_watchdog.configure(
             settings.watchdog_enabled,
             settings.watchdog_timeout_ms,
             settings.watchdog_threshold,
@@ -248,25 +248,31 @@ impl Runtime {
                     } else {
                         RejectReason::LeaseBusy
                     };
-                    self.clear_entry_edge_for(lease.source);
-                    self.cancel_target_handoff_for_lease(lease.source, lease.epoch);
+                    self.edge_state.clear_entry_edge_for(lease.source);
+                    self.edge_state
+                        .cancel_target_handoff_for_lease(lease.source, lease.epoch);
                     self.release_inbound_source_input(lease.source).await;
                     self.reject_input(lease.source, lease.epoch as u32, 0, reason)
                         .await;
                 }
                 if self.leases.inbounds().is_empty() {
                     self.inbound_held.clear();
-                    self.clear_entry_edge();
+                    self.edge_state.clear_entry_edge();
                     self.shortcut_filter.reset();
                     send_helper(&self.helper, HelperCommand::ReleaseAll).await;
                 }
-                self.sync_focus_projection();
+                self.focus_state.sync_projection(&self.leases);
                 self.refresh_runtime_status();
             }
         }
-        self.session.remote_lock_allowed = self.session.last_logind.is_some_and(|state| {
-            remote_lock_input_allowed(&state, self.target_uid, settings.remote_unlock)
-        });
+        self.session_state.session.remote_lock_allowed =
+            self.session_state.session.last_logind.is_some_and(|state| {
+                remote_lock_input_allowed(
+                    &state,
+                    self.session_state.target_uid,
+                    settings.remote_unlock,
+                )
+            });
         if let Ok(mut status) = self.shared_status.lock() {
             status.remote_unlock = settings.remote_unlock;
             status.remote_unlock_keep_after_unlock = settings.remote_unlock_keep_after_unlock;
@@ -274,17 +280,21 @@ impl Runtime {
             status.allow_admin_windows = settings.allow_admin_windows;
         }
         if !settings.remote_unlock {
-            self.session.recover_unlock_from_explicit_command();
+            self.session_state
+                .session
+                .recover_unlock_from_explicit_command();
         } else if !settings.remote_unlock_keep_after_unlock {
-            self.session.clear_kept_continuity();
+            self.session_state.session.clear_kept_continuity();
         }
-        if !self.session.remote_lock_allowed && self.session.logind_lockdown {
+        if !self.session_state.session.remote_lock_allowed
+            && self.session_state.session.logind_lockdown
+        {
             // Turning the opt-in off while locked must not leave synthetic
             // keys held on the lock screen.
             self.shortcut_filter.reset();
             send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-            self.deferred_pointer.clear();
-            self.warp_pending = false;
+            self.edge_state.deferred_pointer.clear();
+            self.edge_state.warp_pending = false;
         }
         let _ = reply.send(Reply::ok("settings updated", None));
     }

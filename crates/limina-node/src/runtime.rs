@@ -18,8 +18,8 @@ use limina_node::focus::{next_generation, project_focus, set_focus, takeover_gen
 use limina_node::hex;
 use limina_node::input_state::{
     CaptureIntent, EDGE_ATTRIBUTION_HOLD, EdgeDecision, InboundLease, InputOrigin, LeaseBook,
-    NetworkPresence, OutboundLease, OutboundState, PlatformSession, RejectReason, TargetHandoff,
-    TargetHandoffSlot, UnlockContinuity, claim_entry_edge, entry_motion_arms,
+    NetworkPresence, OutboundLease, OutboundState, PlatformSession, RejectPeers, RejectReason,
+    TargetHandoff, TargetHandoffSlot, UnlockContinuity, claim_entry_edge, entry_motion_arms,
     handoff_already_resolved, handoff_candidate_matches, handoff_candidate_matches_wire,
     is_pointer_motion, lease_epoch_matches_wire, push_handoff_events, remote_pointer_attributed,
     target_edge_decision, validate_handoff_request,
@@ -37,8 +37,8 @@ use crate::consts::SESSION_PORT;
 use crate::control::{ControlMode, serve_control};
 use crate::events::{Event, HelperEdgeCandidate};
 use crate::helper_bridge::{
-    HelperCommand, HelperHandle, helper_loop, inbound_input_allowed, output_rect, send_helper,
-    set_local_capture, workspace_geometry,
+    HelperCommand, HelperHandle, HelperLoopChannels, HelperLoopConfig, helper_loop,
+    inbound_input_allowed, output_rect, send_helper, set_local_capture, workspace_geometry,
 };
 use crate::layout_store::{load_layout, sync_layout_from_topology};
 use crate::pairing::PairingService;
@@ -49,12 +49,16 @@ use limina_node::watchdog::FocusWatchdog;
 
 mod bootstrap;
 mod clipboard;
+mod dispatch;
 mod edge;
+mod focus;
 mod input;
 mod lease;
 mod manual;
 mod network;
+mod network_state;
 mod session;
+mod session_state;
 mod settings;
 mod status;
 
@@ -739,70 +743,33 @@ impl InboundShortcutFilter {
 }
 
 struct Runtime {
-    peer_store: Arc<Mutex<PeerStore>>,
-    layout: Arc<Mutex<Layout>>,
-    layout_path: PathBuf,
+    network: network_state::NetworkRuntimeState,
     local: PeerId,
-    name: String,
-    network_state: Arc<Mutex<NetworkState>>,
     shared_status: Arc<Mutex<Status>>,
-    identity: Arc<Identity>,
-    pairing: Arc<PairingService>,
-    peer_outputs: HashMap<PeerId, (u64, Vec<OutputAnnounce>)>,
-    discovery_announcement: Option<Arc<Mutex<limina_discovery::Announcement>>>,
     mesh: MeshHandle,
     helper: Option<HelperHandle>,
     events_rx: mpsc::Receiver<Event>,
     mesh_rx: mpsc::Receiver<MeshEvent>,
     input_rx: mpsc::Receiver<InputEvent>,
     _input_keepalive: mpsc::Sender<InputEvent>,
-    focus: PeerId,
-    generation: u64,
-    focus_generation_path: PathBuf,
-    focus_initialized: bool,
-    connected: HashSet<PeerId>,
+    focus_state: focus::FocusWatchdogCoordinator,
     seq: u32,
     pending: Vec<InputEvent>,
     last_input: HashMap<PeerId, (u32, u32)>,
     watchdog: tokio::time::Interval,
     focus_announce: tokio::time::Interval,
     outputs_announce: tokio::time::Interval,
-    edge_suppressed_until: Option<Instant>,
-    entry_edge: Option<Side>,
-    entry_edge_armed: bool,
-    entry_edge_source: Option<PeerId>,
-    entry_edges: HashMap<PeerId, (Side, bool)>,
-    last_remote_pointer_source: Option<PeerId>,
-    pending_handoff_source: Option<PeerId>,
+    edge_state: edge::EdgeCoordinator,
     inbound_held: HashMap<PeerId, HeldInput>,
-    last_warp: Option<(Instant, String)>,
-    warp_pending: bool,
-    deferred_pointer: Vec<InputEvent>,
-    early_pointer: Vec<(u32, PeerId, Instant, Vec<InputEvent>)>,
-    emergency: Option<EmergencyRouter>,
-    focus_watchdog: FocusWatchdog,
-    focus_recovery_pending: Option<&'static str>,
-    watchdog_last_action: String,
-    network_presence: NetworkPresence,
-    away_network: Option<String>,
-    session: SessionGate,
-    /// Why the Windows helper paused capture at an integrity boundary.
-    capture_block_reason: Option<String>,
+    session_state: session_state::SessionGateCoordinator,
     leases: LeaseBook,
     last_input_reject: Option<(PeerId, u32, String)>,
-    local_capture: bool,
-    target_uid: u32,
     #[cfg_attr(windows, allow(dead_code))]
     seat: String,
     conflict_cooldown_ms: u64,
     conflict_pointer_preempts: bool,
     conflict_mode: limina_config::ConflictMode,
-    clipboard_enabled: bool,
-    clipboard_tx: broadcast::Sender<ClipboardMessage>,
-    clipboard_dedupe: ClipboardDedupe,
-    clipboard_applied: std::collections::VecDeque<([u8; 32], Instant)>,
-    clipboard_active: HashMap<[u8; 16], PeerId>,
-    clipboard_incoming: HashMap<[u8; 16], clipboard::PendingRemoteClipboard>,
+    clipboard: clipboard::ClipboardCoordinator,
     shutdown_requested: bool,
     shutdown: Option<Arc<AtomicBool>>,
     drained: Option<Arc<AtomicBool>>,
@@ -811,22 +778,11 @@ struct Runtime {
     shortcut_filter: InboundShortcutFilter,
     pointer_scaler: PointerScaler,
     events_tx: mpsc::Sender<Event>,
-    pending_edge: Option<PendingEdge>,
     pending_lease: Option<PendingLease>,
     last_input_applied: Option<(PeerId, u64, u32)>,
     pending_input_ack: Option<PendingInputAck>,
-    handoff: HandoffState,
     last_remote_pointer_at: Option<Instant>,
     last_local_pointer_at: Option<Instant>,
-    /// `false` until the helper confirms a trustworthy attribution state: a
-    /// live local activity monitor, or no local pointer devices at all.
-    /// Without it a local crossing can never be attributed remotely.
-    local_monitor_available: bool,
-    /// Latest confident physical input-device presence reported by the
-    /// helper. `None` is unknown; only `Some(false)` allows automatic kept
-    /// continuity after remote unlock.
-    local_input_presence: Option<bool>,
-    edge_token: u64,
     #[cfg(test)]
     released_outbounds: Vec<(PeerId, u64)>,
     #[cfg(test)]
@@ -887,121 +843,6 @@ enum Wake {
 }
 
 impl Runtime {
-    fn refresh_discovery_announcement(&self) {
-        let Some(shared) = self.discovery_announcement.as_ref() else {
-            return;
-        };
-        let (network_id, network_name) = {
-            let state = self.network_state.lock().expect("network state mutex");
-            let network_id = state.active().map(ToOwned::to_owned);
-            let network_name = network_id.as_ref().and_then(|id| {
-                state
-                    .store()
-                    .get(id)
-                    .map(|record| limina_node::naming::network_display_name(Some(&record.name)))
-            });
-            (network_id, network_name)
-        };
-        if let Ok(mut announcement) = shared.lock() {
-            announcement.name = self.name.clone();
-            announcement.network_id = network_id;
-            announcement.network_name = network_name;
-        }
-    }
-
-    fn clear_discovery_announcement_network(&self) {
-        let Some(shared) = self.discovery_announcement.as_ref() else {
-            return;
-        };
-        if let Ok(mut announcement) = shared.lock() {
-            announcement.network_id = None;
-            announcement.network_name = None;
-        }
-    }
-
-    /// Keep `focus`/`generation` as a pure projection of the outbound lease.
-    /// The inbound lease never changes local ownership.
-    fn sync_focus_projection(&mut self) {
-        let now = Self::now_ms();
-        let inbound = self
-            .leases
-            .inbounds()
-            .iter()
-            .copied()
-            .find(|lease| !lease.is_expired(now));
-        let projection = project_focus(
-            self.local,
-            self.generation,
-            self.leases
-                .outbound()
-                .filter(|lease| !lease.is_expired(now)),
-            inbound,
-        );
-        if self.focus == projection.owner && self.generation == projection.epoch {
-            return;
-        }
-        let owner_changed = self.focus != projection.owner;
-        self.focus = projection.owner;
-        self.generation = projection.epoch;
-        set_focus(
-            &self.shared_status,
-            self.focus,
-            self.generation,
-            self.local,
-            &self.focus_generation_path,
-        );
-        if owner_changed {
-            self.note_focus_transition();
-        }
-    }
-
-    fn note_focus_transition(&mut self) {
-        if self.focus_recovery_pending.is_some() {
-            return;
-        }
-        if let Some(reason) = self.focus_watchdog.note_focus_change(Instant::now()) {
-            self.focus_recovery_pending = Some(reason);
-        }
-    }
-
-    async fn flush_focus_recovery(&mut self) {
-        if let Some(reason) = self.focus_recovery_pending.take() {
-            self.recover_focus_ping_pong(reason).await;
-            self.refresh_runtime_status();
-        }
-    }
-
-    async fn recover_focus_ping_pong(&mut self, reason: &'static str) {
-        self.note_watchdog_action(reason);
-        // Recovery runs after the triggering handler has finished. Publish
-        // local ownership before clearing leases so cleanup cannot count as
-        // another ping-pong transition.
-        self.focus = self.local;
-        self.generation = takeover_generation(self.generation);
-        set_focus(
-            &self.shared_status,
-            self.local,
-            self.generation,
-            self.local,
-            &self.focus_generation_path,
-        );
-        self.warp_pending = false;
-        self.deferred_pointer.clear();
-        self.early_pointer.clear();
-        self.release_all_leases(RejectReason::LocalInput).await;
-        self.clear_entry_edge();
-        self.pending_input_ack = None;
-        self.clear_rejection();
-        self.shortcut_filter.reset();
-        let desired = self.session.capture_desired(self.focus, self.local);
-        self.apply_capture(desired).await;
-        tracing::warn!(
-            target: "limina_node::runtime",
-            reason,
-            "focus watchdog forced local ownership"
-        );
-    }
-
     fn record_rejection(&mut self, peer: PeerId, epoch: u64, reason: RejectReason) {
         self.record_rejection_text(peer, epoch, format!("{reason:?}"));
     }
@@ -1014,64 +855,6 @@ impl Runtime {
     fn clear_rejection(&mut self) {
         self.leases.clear_rejection();
         self.last_input_reject = None;
-    }
-
-    fn entry_edge_for(&self, source: PeerId) -> (Option<Side>, bool) {
-        if let Some((edge, armed)) = self.entry_edges.get(&source) {
-            return (Some(*edge), *armed);
-        }
-        if self.entry_edge_source.is_none() || self.entry_edge_source == Some(source) {
-            (self.entry_edge, self.entry_edge_armed)
-        } else {
-            (None, false)
-        }
-    }
-
-    fn clear_entry_edge_for(&mut self, source: PeerId) {
-        self.entry_edges.remove(&source);
-        if self.entry_edge_source == Some(source) {
-            self.entry_edge = None;
-            self.entry_edge_armed = false;
-            self.entry_edge_source = None;
-        }
-    }
-
-    fn reject_target_handoff(&mut self, reason: &str) -> bool {
-        if let Some(source) = self.pending_handoff_source.take() {
-            self.clear_entry_edge_for(source);
-        } else {
-            self.entry_edge = None;
-            self.entry_edge_armed = false;
-            self.entry_edge_source = None;
-        }
-        self.handoff.target.reject(reason)
-    }
-
-    fn cancel_target_handoff_for_lease(&mut self, source: PeerId, epoch: u64) {
-        let Some(pending) = self.handoff.target.pending() else {
-            return;
-        };
-        let belongs = match self.pending_handoff_source {
-            Some(pending_source) => pending_source == source,
-            None => pending.epoch == epoch,
-        };
-        if belongs {
-            self.reject_target_handoff("inbound lease removed");
-        }
-    }
-
-    fn clear_entry_edge(&mut self) {
-        self.entry_edge = None;
-        self.entry_edge_armed = false;
-        self.entry_edge_source = None;
-        self.entry_edges.clear();
-        self.pending_handoff_source = None;
-        // Any lease/release/handoff change invalidates a pending retarget
-        // request on the target side. The held bridge reply must be answered
-        // non-ok; dropping it would leave KWin latched on an accepted edge.
-        self.handoff
-            .target
-            .reject("entry edge or lease state changed");
     }
 
     fn now_ms() -> u64 {
@@ -1151,10 +934,10 @@ impl Runtime {
                     let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
                 }
                 Wake::FocusTick => self.on_focus_tick().await,
-                Wake::OutputsTick => self.on_outputs_tick().await,
+                Wake::OutputsTick => dispatch::on_outputs_tick(self).await,
                 Wake::Control(None) | Wake::Mesh(None) => break,
                 Wake::Control(Some(event)) => {
-                    self.on_control_event(event).await;
+                    dispatch::on_control_event(self, event).await;
                     if self.shutdown_requested {
                         return Ok(());
                     }
@@ -1173,16 +956,17 @@ impl Runtime {
                     helper_restart = None;
                 }
             }
-            self.flush_focus_recovery().await;
+            focus::flush_focus_recovery(self).await;
             self.maybe_refresh_runtime_status(&mut last_status_refresh, hot_status_path);
         }
         Ok(())
     }
 
     async fn on_focus_tick(&mut self) {
-        self.expire_unlock_grace().await;
+        session::expire_unlock_grace(self).await;
         self.refresh_runtime_status();
-        self.early_pointer
+        self.edge_state
+            .early_pointer
             .retain(|(_, _, at, _)| at.elapsed() < Duration::from_millis(100));
         // Holds produce no further input frames; poll the monitor-derived
         // gesture. It is independent of capture and focus, so this works
@@ -1190,13 +974,13 @@ impl Runtime {
         // nothing.
         let now = Instant::now();
         let now_ms = Self::now_ms();
-        let focus_local = self.focus == self.local;
+        let focus_local = self.focus_state.focus == self.local;
         let lease_active = self.leases.has_active_inbound(now_ms);
-        let emergency_outcome = self.emergency.as_mut().map(|router| {
+        let emergency_outcome = self.edge_state.emergency.as_mut().map(|router| {
             router.check(
                 now,
-                self.network_presence,
-                self.session.platform_session,
+                self.network.network_presence,
+                self.session_state.session.platform_session,
                 focus_local,
                 lease_active,
             )
@@ -1212,10 +996,10 @@ impl Runtime {
         // a direct release; no global focus takeover is broadcast.
         let outbound_unreachable = self
             .outbound_active()
-            .is_some_and(|lease| !self.connected.contains(&lease.target));
+            .is_some_and(|lease| !self.network.connected.contains(&lease.target));
         if outbound_unreachable {
-            if let Some(reason) = self.focus_watchdog.note_unreachable(now) {
-                self.note_watchdog_action(reason);
+            if let Some(reason) = self.focus_state.focus_watchdog.note_unreachable(now) {
+                self.focus_state.note_watchdog_action(reason);
             }
             tracing::warn!("outbound target is unreachable; returning local input");
             self.stop_outbound().await;
@@ -1226,8 +1010,12 @@ impl Runtime {
             .is_some_and(|pending| now >= pending.deadline)
         {
             self.pending_input_ack = None;
-            if let Some(reason) = self.focus_watchdog.note_failure(now, "input ack timeout") {
-                self.note_watchdog_action(reason);
+            if let Some(reason) = self
+                .focus_state
+                .focus_watchdog
+                .note_failure(now, "input ack timeout")
+            {
+                self.focus_state.note_watchdog_action(reason);
             }
             tracing::warn!("input ack timed out; releasing the outbound lease");
             self.stop_outbound().await;
@@ -1239,33 +1027,38 @@ impl Runtime {
         {
             self.cancel_pending_lease("input lease ack timed out").await;
             if let Some(reason) = self
+                .focus_state
                 .focus_watchdog
                 .note_failure(now, "input lease ack timeout")
             {
-                self.note_watchdog_action(reason);
+                self.focus_state.note_watchdog_action(reason);
             }
         }
         if self
+            .edge_state
             .handoff
             .pending
             .is_some_and(|handoff| now >= handoff.deadline)
         {
             self.abort_handoff("handoff ack timed out", true).await;
             if let Some(reason) = self
+                .focus_state
                 .focus_watchdog
                 .note_failure(now, "input handoff timeout")
             {
-                self.note_watchdog_action(reason);
+                self.focus_state.note_watchdog_action(reason);
             }
         }
         if self
+            .edge_state
             .handoff
             .target
             .pending()
             .is_some_and(|handoff| handoff.is_expired(now_ms))
         {
-            self.pending_handoff_source = None;
-            self.handoff
+            self.edge_state.pending_handoff_source = None;
+            self.edge_state
+                .handoff
                 .target
                 .reject("source did not resolve the handoff request in time");
             tracing::warn!(
@@ -1278,12 +1071,13 @@ impl Runtime {
             if !remaining {
                 self.inbound_held.clear();
                 self.shortcut_filter.reset();
-                self.clear_entry_edge();
+                self.edge_state.clear_entry_edge();
                 send_helper(&self.helper, HelperCommand::ReleaseAll).await;
             }
             for lease in &expired_inbounds {
-                self.cancel_target_handoff_for_lease(lease.source, lease.epoch);
-                self.clear_entry_edge_for(lease.source);
+                self.edge_state
+                    .cancel_target_handoff_for_lease(lease.source, lease.epoch);
+                self.edge_state.clear_entry_edge_for(lease.source);
                 if remaining {
                     self.release_inbound_source_input(lease.source).await;
                 }
@@ -1295,12 +1089,12 @@ impl Runtime {
                 )
                 .await;
             }
-            self.sync_focus_projection();
+            self.focus_state.sync_projection(&self.leases);
             if !remaining {
-                self.note_focus_transition();
+                self.focus_state.note_focus_transition();
             }
-            if let Some(reason) = self.focus_watchdog.note_lease_expired(now) {
-                self.note_watchdog_action(reason);
+            if let Some(reason) = self.focus_state.focus_watchdog.note_lease_expired(now) {
+                self.focus_state.note_watchdog_action(reason);
             }
         }
         if self
@@ -1308,8 +1102,8 @@ impl Runtime {
             .outbound()
             .is_some_and(|lease| lease.state == OutboundState::Active && lease.is_expired(now_ms))
         {
-            if let Some(reason) = self.focus_watchdog.note_lease_expired(now) {
-                self.note_watchdog_action(reason);
+            if let Some(reason) = self.focus_state.focus_watchdog.note_lease_expired(now) {
+                self.focus_state.note_watchdog_action(reason);
             }
             tracing::warn!("outbound lease expired; returning local input");
             self.stop_outbound().await;
@@ -1330,245 +1124,14 @@ impl Runtime {
         }
     }
 
-    async fn on_outputs_tick(&mut self) {
-        self.expire_clipboard_incoming(Instant::now());
-        let (revision, outputs) = local_outputs(&self.layout);
-        self.mesh
-            .broadcast(MeshMessage::Outputs {
-                peer: hex(&self.local.0),
-                revision,
-                outputs,
-            })
-            .await;
-    }
-
-    async fn on_control_event(&mut self, event: Event) {
-        match event {
-            Event::EdgePrepare => self.on_edge_prepare().await,
-            Event::LocalActivity { key } => self.on_local_activity(key).await,
-            Event::LocalKey { event } => self.on_local_key(event).await,
-            Event::InputDevicesUnavailable => self.on_input_devices_unavailable(),
-            Event::LogindState(state) => self.on_logind_state(state).await,
-            Event::PrepareForSleep { sleeping, ack } => {
-                self.on_prepare_for_sleep(sleeping).await;
-                if let Some(ack) = ack {
-                    let _ = ack.send(());
-                }
-            }
-            Event::ClipboardLocal { message } => self.on_clipboard_local(message).await,
-            Event::HelperClipboardText { text } => {
-                let _ = self.on_helper_clipboard_text(text).await;
-            }
-            Event::WarpStarted { generation } => self.on_warp_started(generation),
-            Event::WarpCompleted { generation } => self.on_warp_completed(generation).await,
-            Event::Edge {
-                output,
-                side,
-                along,
-                reply,
-            } => {
-                self.on_edge_command_inner(output, side, along, reply, true)
-                    .await
-            }
-            Event::HelperEdge { candidates } => {
-                self.on_helper_edge(candidates).await;
-            }
-            Event::HelperConnected => {
-                // A new helper restarts block generations at 1; never treat
-                // its first frame as stale from the previous connection.
-                self.local_input_presence = None;
-                self.session.clear_kept_continuity();
-                self.session.on_helper_connected();
-            }
-            Event::HelperDisconnected => {
-                // The old helper can no longer report ready for a blocked
-                // generation. Drop the high-water mark and re-derive the
-                // session instead of staying blocked forever.
-                self.local_input_presence = None;
-                self.session.clear_kept_continuity();
-                let was_blocked = self.session.on_helper_disconnected(self.target_uid);
-                self.capture_block_reason = None;
-                self.local_capture = false;
-                self.pending_input_ack = None;
-                if was_blocked {
-                    self.pending.clear();
-                    self.deferred_pointer.clear();
-                }
-                if let Ok(mut status) = self.shared_status.lock() {
-                    status.enabled = self.session.capture_intent == CaptureIntent::On;
-                    status.capture_effective = false;
-                    status.capture_block_reason = None;
-                }
-            }
-            Event::HelperCaptureBlocked { reason, generation } => {
-                session::helper_capture_blocked(self, reason, generation).await;
-            }
-            Event::HelperCaptureReady { generation } => {
-                session::helper_capture_ready(self, generation).await;
-            }
-            Event::EdgeHandoffProbe {
-                output,
-                side,
-                along,
-                source,
-                epoch,
-                reply,
-            } => {
-                self.on_edge_handoff_probe(output, side, along, source, epoch, reply)
-                    .await
-            }
-            Event::InputPresence { present } => {
-                if present == Some(true) && !self.settings.remote_unlock_keep_after_unlock {
-                    // Devices appeared, so an automatic no-device keep is no
-                    // longer justified. Explicitly configured keep continues
-                    // until physical input, teardown, or disabling remote unlock.
-                    self.session.clear_kept_continuity();
-                }
-                if self.local_input_presence != present {
-                    self.local_input_presence = present;
-                    tracing::info!(?present, "helper local input presence changed");
-                }
-            }
-            Event::LocalMonitor { available } => {
-                let changed = self.local_monitor_available != available;
-                self.local_monitor_available = available;
-                if !available {
-                    self.local_input_presence = None;
-                    self.session.clear_kept_continuity();
-                }
-                if changed {
-                    tracing::info!(available, "local input monitor health changed");
-                }
-            }
-            Event::UpdateSettings { patch, reply } => self.on_update_settings(patch, reply).await,
-            Event::EdgeDwell { token } => self.on_edge_dwell(token).await,
-            Event::EdgeCancel => self.on_edge_cancel().await,
-            Event::OutputsReported { revision, outputs } => {
-                self.peer_outputs
-                    .insert(self.local, (revision, outputs.clone()));
-                publish_peer_outputs(&self.shared_status, &self.peer_outputs);
-                self.mesh
-                    .broadcast(MeshMessage::Outputs {
-                        peer: hex(&self.local.0),
-                        revision,
-                        outputs,
-                    })
-                    .await;
-                // Topology edges are keyed by real output ids. A newly
-                // reported id must be projected without waiting for another
-                // topology edit, or a 2x2 setup silently loses its edge.
-                sync_layout_from_topology(
-                    &self.network_state,
-                    &self.layout,
-                    &self.layout_path,
-                    &self.shared_status,
-                    self.local,
-                );
-            }
-            Event::PairDone => self.mesh.reload(),
-            Event::PeerPaired {
-                peer,
-                network,
-                inviter,
-            } => self.on_peer_paired(peer, network, inviter).await,
-            Event::NetworkPrepared { id } => {
-                let active = self
-                    .network_state
-                    .lock()
-                    .expect("network state mutex")
-                    .active()
-                    .map(ToOwned::to_owned);
-                if active.as_deref() == Some(id.as_str()) {
-                    if matches!(
-                        self.network_presence,
-                        NetworkPresence::Left | NetworkPresence::Closed
-                    ) {
-                        self.session.clear_kept_continuity();
-                        self.network_presence = NetworkPresence::Active;
-                        let _ = self
-                            .network_state
-                            .lock()
-                            .expect("network state mutex")
-                            .set_local_presence(NodePresence::Active);
-                        self.refresh_discovery_announcement();
-                        self.refresh_runtime_status();
-                    }
-                    if self.mesh.network() != id {
-                        self.mesh.set_network(id.clone());
-                        self.mesh.reconnect();
-                        self.connected.clear();
-                    }
-                    refresh_network_status(
-                        &self.shared_status,
-                        &self.network_state,
-                        &self.peer_store,
-                        &self.connected,
-                    );
-                    sync_layout_from_topology(
-                        &self.network_state,
-                        &self.layout,
-                        &self.layout_path,
-                        &self.shared_status,
-                        self.local,
-                    );
-                }
-            }
-            Event::NetworkCreate { name, reply } => self.on_network_create(name, reply).await,
-            Event::NetworkActivate { id, reply } => self.on_network_activate(id, reply).await,
-            Event::NetworkLeave { network, reply } => self.on_network_leave(network, reply).await,
-            Event::NetworkClose { network, reply } => self.on_network_close(network, reply).await,
-            Event::NetworkRename { id, name, reply } => {
-                self.on_network_rename(id, name, reply).await
-            }
-            Event::SetDeviceName { name, reply } => self.on_set_device_name(name, reply).await,
-            Event::Away { reply } => self.on_away(reply).await,
-            Event::ResumeNetwork { reply } => self.on_resume_network(reply).await,
-            Event::SetTopology {
-                topology,
-                expected_network_id,
-                expected_revision,
-                reply,
-            } => {
-                self.on_set_topology(topology, expected_network_id, expected_revision, reply)
-                    .await
-            }
-            Event::Reconnect { reply } => self.on_reconnect(reply).await,
-            Event::Capture {
-                enabled: false,
-                reply,
-            } => self.on_capture_off(reply).await,
-            Event::Capture {
-                enabled: true,
-                reply,
-            } => self.on_capture_on(reply).await,
-            Event::Shutdown { reply } => self.on_shutdown(reply).await,
-            Event::TakeFocus { reply } => self.on_take_focus(reply).await,
-            Event::Operate { target, reply } => self.on_operate(target, reply).await,
-            Event::ReleaseTarget { reply } => self.on_release_target(reply).await,
-        }
-    }
-
-    fn reset_emergency_gesture(&mut self) {
-        if let Some(router) = self.emergency.as_mut() {
-            router.reset();
-        }
-    }
-
-    fn note_watchdog_action(&mut self, reason: &'static str) {
-        self.watchdog_last_action = reason.to_owned();
-        if let Ok(mut status) = self.shared_status.lock() {
-            status.watchdog_last_action = reason.to_owned();
-        }
-    }
-
     async fn trigger_local_emergency(&mut self) {
         tracing::info!("local emergency gesture reclaimed focus");
         self.reclaim_local_focus().await;
     }
 
     async fn on_capture_off(&mut self, reply: oneshot::Sender<Reply>) {
-        self.session.forget_sleep();
-        self.session.clear_kept_continuity();
+        self.session_state.session.forget_sleep();
+        self.session_state.session.clear_kept_continuity();
         // Capture-off is a teardown: never replay input that was buffered
         // while a target handoff was waiting for its candidate ack.
         self.abort_handoff("capture suspended", false).await;
@@ -1587,19 +1150,22 @@ impl Runtime {
                 )
                 .await;
             self.pending_input_ack = None;
-            self.entry_edge_armed = false;
-            self.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
-            self.pending_handoff_source = None;
-            self.handoff.target.reject("capture suspended");
-            self.sync_focus_projection();
+            self.edge_state.entry_edge_armed = false;
+            self.edge_state.edge_suppressed_until =
+                Some(Instant::now() + Duration::from_millis(80));
+            self.edge_state.pending_handoff_source = None;
+            self.edge_state.handoff.target.reject("capture suspended");
+            self.focus_state.sync_projection(&self.leases);
             #[cfg(test)]
             self.released_outbounds.push((lease.target, lease.epoch));
         }
-        if self.session.capture_intent == CaptureIntent::Off && !self.local_capture {
+        if self.session_state.session.capture_intent == CaptureIntent::Off
+            && !self.session_state.local_capture
+        {
             let _ = reply.send(Reply::ok("capture already suspended", None));
             return;
         }
-        self.session.capture_intent = CaptureIntent::Off;
+        self.session_state.session.capture_intent = CaptureIntent::Off;
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
         }
@@ -1615,13 +1181,14 @@ impl Runtime {
         } else {
             send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
         }
-        self.local_capture = false;
-        self.reset_emergency_gesture();
+        self.session_state.local_capture = false;
+        self.edge_state.reset_emergency_gesture();
         let _ = reply.send(Reply::ok("capture suspended", None));
     }
 
     async fn on_capture_on(&mut self, reply: oneshot::Sender<Reply>) {
         if self
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -1634,15 +1201,20 @@ impl Runtime {
             ));
             return;
         }
-        if let Some(refusal) = self.session.capture_on_refusal() {
+        if let Some(refusal) = self.session_state.session.capture_on_refusal() {
             let _ = reply.send(session::capture_on_refusal_reply(refusal));
             return;
         }
-        self.session.recover_unlock_from_explicit_command();
-        self.session.forget_sleep();
-        self.session.capture_intent = CaptureIntent::On;
-        self.reset_emergency_gesture();
-        let desired = self.session.capture_desired(self.focus, self.local);
+        self.session_state
+            .session
+            .recover_unlock_from_explicit_command();
+        self.session_state.session.forget_sleep();
+        self.session_state.session.capture_intent = CaptureIntent::On;
+        self.edge_state.reset_emergency_gesture();
+        let desired = self
+            .session_state
+            .session
+            .capture_desired(self.focus_state.focus, self.local);
         self.apply_capture(desired).await;
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = true;
@@ -1653,10 +1225,10 @@ impl Runtime {
     /// Helper mode switch: release leases and ask the active helper to exit
     /// gracefully before the supervisor terminates leftovers.
     async fn restart_helper_for_mode_change(&mut self) {
-        self.session.clear_kept_continuity();
+        self.session_state.session.clear_kept_continuity();
         self.release_all_leases(RejectReason::NotTarget).await;
         self.clear_rejection();
-        self.session.capture_intent = CaptureIntent::Off;
+        self.session_state.session.capture_intent = CaptureIntent::Off;
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
             status.capture_effective = false;
@@ -1669,10 +1241,10 @@ impl Runtime {
     /// so before the service terminates leftovers. Unlike an explicit
     /// `Shutdown` control command there is no reply to send.
     async fn shutdown_for_service(&mut self) {
-        self.session.clear_kept_continuity();
+        self.session_state.session.clear_kept_continuity();
         self.release_all_leases(RejectReason::NotTarget).await;
         self.clear_rejection();
-        self.session.capture_intent = CaptureIntent::Off;
+        self.session_state.session.capture_intent = CaptureIntent::Off;
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
         }
@@ -1682,10 +1254,10 @@ impl Runtime {
     }
 
     async fn on_shutdown(&mut self, reply: oneshot::Sender<Reply>) {
-        self.session.clear_kept_continuity();
+        self.session_state.session.clear_kept_continuity();
         self.release_all_leases(RejectReason::NotTarget).await;
         self.clear_rejection();
-        self.session.capture_intent = CaptureIntent::Off;
+        self.session_state.session.capture_intent = CaptureIntent::Off;
         if let Ok(mut status) = self.shared_status.lock() {
             status.enabled = false;
         }
@@ -2051,32 +1623,26 @@ mod runtime_event_tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::helper_bridge::ClipboardSlot;
-
     struct FakeHelper {
         handle: HelperHandle,
         apply: mpsc::Receiver<HelperCommand>,
         critical: mpsc::UnboundedReceiver<HelperCommand>,
         warp: mpsc::Receiver<HelperCommand>,
-        clipboard: Arc<ClipboardSlot>,
     }
 
     fn fake_helper() -> FakeHelper {
         let (apply, apply_rx) = mpsc::channel(8);
         let (critical, critical_rx) = mpsc::unbounded_channel();
         let (warp, warp_rx) = mpsc::channel(4);
-        let clipboard = Arc::new(ClipboardSlot::new());
         FakeHelper {
             handle: HelperHandle {
                 apply,
                 critical,
                 warp,
-                clipboard: Arc::clone(&clipboard),
             },
             apply: apply_rx,
             critical: critical_rx,
             warp: warp_rx,
-            clipboard,
         }
     }
 
@@ -2155,68 +1721,57 @@ mod runtime_event_tests {
         let settings_path = dir.path().join("settings.toml");
         let focus_generation_path = dir.path().join("focus.generation");
         let runtime = Runtime {
-            peer_store: store,
-            layout,
-            layout_path,
+            network: network_state::NetworkRuntimeState {
+                peer_store: store,
+                layout,
+                layout_path,
+                local,
+                name: "test-node".to_owned(),
+                network_state,
+                identity,
+                pairing,
+                peer_outputs: HashMap::new(),
+                discovery_announcement: None,
+                away_network: None,
+                network_presence: NetworkPresence::Left,
+                connected: HashSet::new(),
+            },
             local,
-            name: "test-node".to_owned(),
-            network_state,
-            shared_status: status,
-            identity,
-            pairing,
-            peer_outputs: HashMap::new(),
-            discovery_announcement: None,
-            mesh,
+            shared_status: status.clone(),
+            mesh: mesh.clone(),
             helper,
             events_rx,
             mesh_rx,
             input_rx,
             _input_keepalive: input_tx,
-            focus: local,
-            generation: 1,
-            focus_generation_path,
-            focus_initialized: false,
-            connected: HashSet::new(),
+            focus_state: focus::FocusWatchdogCoordinator::new(
+                local,
+                status,
+                1,
+                focus_generation_path,
+                FocusWatchdog::default(),
+            ),
             seq: 0,
             pending: Vec::new(),
             last_input: HashMap::new(),
             watchdog,
             focus_announce,
             outputs_announce,
-            edge_suppressed_until: None,
-            entry_edge: None,
-            entry_edge_armed: false,
-            entry_edge_source: None,
-            entry_edges: HashMap::new(),
-            last_remote_pointer_source: None,
-            pending_handoff_source: None,
+            edge_state: edge::EdgeCoordinator::new(None),
             inbound_held: HashMap::new(),
-            last_warp: None,
-            warp_pending: false,
-            deferred_pointer: Vec::new(),
-            early_pointer: Vec::new(),
-            emergency: None,
-            focus_watchdog: FocusWatchdog::default(),
-            focus_recovery_pending: None,
-            watchdog_last_action: String::new(),
-            network_presence: NetworkPresence::Left,
-            away_network: None,
-            session: SessionGate::default(),
-            capture_block_reason: None,
+            session_state: session_state::SessionGateCoordinator::new(SessionGate::default(), 0),
             leases: LeaseBook::with_conflict_mode(settings.conflict_mode),
             last_input_reject: None,
-            local_capture: false,
-            target_uid: 0,
             seat: "seat-test".to_owned(),
             conflict_cooldown_ms: settings.conflict_cooldown_ms,
             conflict_pointer_preempts: settings.conflict_pointer_preempts,
             conflict_mode: settings.conflict_mode,
-            clipboard_enabled: false,
-            clipboard_tx,
-            clipboard_dedupe: ClipboardDedupe::default(),
-            clipboard_applied: std::collections::VecDeque::new(),
-            clipboard_active: HashMap::new(),
-            clipboard_incoming: HashMap::new(),
+            clipboard: clipboard::ClipboardCoordinator::new(
+                local,
+                mesh.clone(),
+                false,
+                clipboard_tx,
+            ),
             shutdown_requested: false,
             shutdown: None,
             drained: None,
@@ -2225,16 +1780,11 @@ mod runtime_event_tests {
             shortcut_filter: InboundShortcutFilter::new(Vec::new()),
             pointer_scaler: PointerScaler::default(),
             events_tx,
-            pending_edge: None,
             pending_lease: None,
             last_input_applied: None,
             pending_input_ack: None,
-            handoff: HandoffState::default(),
             last_remote_pointer_at: None,
             last_local_pointer_at: None,
-            local_monitor_available: false,
-            local_input_presence: None,
-            edge_token: 0,
             #[cfg(test)]
             released_outbounds: Vec::new(),
             #[cfg(test)]
@@ -2297,7 +1847,7 @@ mod runtime_event_tests {
             runtime.local,
             "local",
             None,
-            Some(runtime.identity.tls().cert_der().to_vec()),
+            Some(runtime.network.identity.tls().cert_der().to_vec()),
         )
         .expect("local peer record")
         .with_address(local_listen)
@@ -2321,6 +1871,7 @@ mod runtime_event_tests {
         .with_network(network)
         .expect("remote peer network");
         runtime
+            .network
             .peer_store
             .lock()
             .expect("peer store")
@@ -2350,21 +1901,22 @@ mod runtime_event_tests {
     }
 
     fn allow_session(runtime: &mut Runtime) {
-        runtime.session.platform_session = PlatformSession::Allowed;
-        runtime.session.logind_lockdown = false;
-        runtime.network_presence = NetworkPresence::Active;
+        runtime.session_state.session.platform_session = PlatformSession::Allowed;
+        runtime.session_state.session.logind_lockdown = false;
+        runtime.network.network_presence = NetworkPresence::Active;
     }
 
     fn manual_ready(runtime: &mut Runtime, target: PeerId) {
         allow_session(runtime);
         runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
             .create_active("manual-network")
             .expect("active manual network");
-        runtime.connected.insert(target);
-        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.network.connected.insert(target);
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
     }
 
     #[cfg(not(windows))]
@@ -2393,27 +1945,32 @@ mod runtime_event_tests {
             deadline: Instant::now() + Duration::from_secs(5),
             reply,
         });
-        runtime.focus = target;
-        runtime.session.capture_intent = CaptureIntent::On;
-        runtime.local_capture = true;
+        runtime.focus_state.focus = target;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.local_capture = true;
 
-        runtime
-            .on_logind_state(LogindState {
+        session::on_logind_state(
+            runtime,
+            LogindState {
                 locked: Some(true),
                 active: Some(true),
                 active_uid: Some(0),
-            })
-            .await;
+            },
+        )
+        .await;
 
         assert!(runtime.leases.outbound().is_none());
         assert!(runtime.pending_lease.is_none());
-        assert_eq!(runtime.focus, runtime.local);
-        assert!(!runtime.local_capture);
+        assert_eq!(runtime.focus_state.focus, runtime.local);
+        assert!(!runtime.session_state.local_capture);
         assert_eq!(
             runtime.released_outbounds,
             vec![(pending_target, 8), (target, 7)]
         );
-        assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::Off
+        );
     }
 
     #[cfg(not(windows))]
@@ -2432,31 +1989,34 @@ mod runtime_event_tests {
             .leases
             .activate_outbound(target, 7, now, LEASE_TTL_MS)
             .expect("active outbound");
-        runtime.focus = target;
-        runtime.session.capture_intent = CaptureIntent::On;
-        runtime.local_capture = true;
+        runtime.focus_state.focus = target;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.local_capture = true;
         // Keep the sleep latch restore_session false so the wake path does
         // not need a live logind/D-Bus connection in this unit test.
-        runtime.session.platform_session = PlatformSession::Unknown;
+        runtime.session_state.session.platform_session = PlatformSession::Unknown;
 
-        runtime.on_prepare_for_sleep(true).await;
+        session::on_prepare_for_sleep(runtime, true).await;
         assert!(runtime.leases.outbound().is_none());
-        assert_eq!(runtime.focus, runtime.local);
-        assert!(!runtime.local_capture);
+        assert_eq!(runtime.focus_state.focus, runtime.local);
+        assert!(!runtime.session_state.local_capture);
         assert_eq!(runtime.released_outbounds, vec![(target, 7)]);
 
-        runtime.on_prepare_for_sleep(false).await;
-        assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
-        assert!(!runtime.local_capture);
+        session::on_prepare_for_sleep(runtime, false).await;
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::Off
+        );
+        assert!(!runtime.session_state.local_capture);
         assert!(runtime.leases.outbound().is_none());
-        assert_eq!(runtime.focus, runtime.local);
+        assert_eq!(runtime.focus_state.focus, runtime.local);
         assert_eq!(runtime.released_outbounds, vec![(target, 7)]);
     }
 
     async fn establish_remote_unlock_kept(runtime: &mut Runtime, source: PeerId) {
         runtime.settings.remote_unlock = true;
         runtime.settings.remote_unlock_keep_after_unlock = true;
-        runtime.network_presence = NetworkPresence::Active;
+        runtime.network.network_presence = NetworkPresence::Active;
         let locked = LogindState {
             locked: Some(true),
             active: Some(true),
@@ -2467,11 +2027,14 @@ mod runtime_event_tests {
             active: Some(true),
             active_uid: Some(0),
         };
-        runtime.on_logind_state(locked).await;
-        runtime.session.note_remote_unlock_source(source);
-        runtime.on_logind_state(allowed).await;
+        session::on_logind_state(runtime, locked).await;
+        runtime
+            .session_state
+            .session
+            .note_remote_unlock_source(source);
+        session::on_logind_state(runtime, allowed).await;
         assert_eq!(
-            runtime.session.unlock_continuity,
+            runtime.session_state.session.unlock_continuity,
             UnlockContinuity::Kept { source }
         );
     }
@@ -2485,32 +2048,40 @@ mod runtime_event_tests {
         let other = PeerId([0xbb; 16]);
         establish_remote_unlock_kept(runtime, source).await;
 
-        assert!(
-            runtime
-                .session
-                .inbound_allowed(NetworkPresence::Active, source, u64::MAX)
-        );
-        assert!(
-            !runtime
-                .session
-                .inbound_allowed(NetworkPresence::Active, other, 100)
-        );
-        runtime.expire_unlock_grace().await;
+        assert!(runtime.session_state.session.inbound_allowed(
+            NetworkPresence::Active,
+            source,
+            u64::MAX
+        ));
+        assert!(!runtime.session_state.session.inbound_allowed(
+            NetworkPresence::Active,
+            other,
+            100
+        ));
+        session::expire_unlock_grace(runtime).await;
         assert_eq!(
-            runtime.session.unlock_continuity,
+            runtime.session_state.session.unlock_continuity,
             UnlockContinuity::Kept { source }
         );
 
-        runtime
-            .on_logind_state(LogindState {
+        session::on_logind_state(
+            runtime,
+            LogindState {
                 locked: Some(true),
                 active: Some(true),
                 active_uid: Some(0),
-            })
-            .await;
-        assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Normal);
-        assert!(runtime.session.logind_lockdown);
-        assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
+            },
+        )
+        .await;
+        assert_eq!(
+            runtime.session_state.session.unlock_continuity,
+            UnlockContinuity::Normal
+        );
+        assert!(runtime.session_state.session.logind_lockdown);
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::Off
+        );
     }
 
     #[tokio::test]
@@ -2520,30 +2091,39 @@ mod runtime_event_tests {
         runtime.settings.remote_unlock = true;
         runtime.settings.remote_unlock_keep_after_unlock = false;
         runtime.settings.remote_unlock_grace_ms = 60_000;
-        runtime.network_presence = NetworkPresence::Active;
-        runtime
-            .on_control_event(Event::InputPresence {
+        runtime.network.network_presence = NetworkPresence::Active;
+        dispatch::on_control_event(
+            runtime,
+            Event::InputPresence {
                 present: Some(false),
-            })
-            .await;
+            },
+        )
+        .await;
         let source = PeerId([0xaa; 16]);
-        runtime
-            .on_logind_state(LogindState {
+        session::on_logind_state(
+            runtime,
+            LogindState {
                 locked: Some(true),
                 active: Some(true),
                 active_uid: Some(0),
-            })
-            .await;
-        runtime.session.note_remote_unlock_source(source);
+            },
+        )
+        .await;
         runtime
-            .on_logind_state(LogindState {
+            .session_state
+            .session
+            .note_remote_unlock_source(source);
+        session::on_logind_state(
+            runtime,
+            LogindState {
                 locked: Some(false),
                 active: Some(true),
                 active_uid: Some(0),
-            })
-            .await;
+            },
+        )
+        .await;
         assert_eq!(
-            runtime.session.unlock_continuity,
+            runtime.session_state.session.unlock_continuity,
             UnlockContinuity::Kept { source }
         );
     }
@@ -2555,108 +2135,142 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         runtime.settings.remote_unlock = true;
         runtime.settings.remote_unlock_keep_after_unlock = false;
-        runtime.network_presence = NetworkPresence::Active;
-        runtime
-            .on_control_event(Event::InputPresence {
+        runtime.network.network_presence = NetworkPresence::Active;
+        dispatch::on_control_event(
+            runtime,
+            Event::InputPresence {
                 present: Some(false),
-            })
-            .await;
-        runtime
-            .on_logind_state(LogindState {
+            },
+        )
+        .await;
+        session::on_logind_state(
+            runtime,
+            LogindState {
                 locked: Some(true),
                 active: Some(true),
                 active_uid: Some(0),
-            })
-            .await;
-        runtime.session.note_remote_unlock_source(source);
+            },
+        )
+        .await;
         runtime
-            .on_logind_state(LogindState {
+            .session_state
+            .session
+            .note_remote_unlock_source(source);
+        session::on_logind_state(
+            runtime,
+            LogindState {
                 locked: Some(false),
                 active: Some(true),
                 active_uid: Some(0),
-            })
-            .await;
+            },
+        )
+        .await;
         assert_eq!(
-            runtime.session.unlock_continuity,
+            runtime.session_state.session.unlock_continuity,
             UnlockContinuity::Kept { source }
         );
-        runtime
-            .on_control_event(Event::InputPresence {
+        dispatch::on_control_event(
+            runtime,
+            Event::InputPresence {
                 present: Some(true),
-            })
-            .await;
-        assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Normal);
+            },
+        )
+        .await;
+        assert_eq!(
+            runtime.session_state.session.unlock_continuity,
+            UnlockContinuity::Normal
+        );
 
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         runtime.settings.remote_unlock = true;
         runtime.settings.remote_unlock_keep_after_unlock = false;
-        runtime.network_presence = NetworkPresence::Active;
-        runtime
-            .on_control_event(Event::InputPresence {
+        runtime.network.network_presence = NetworkPresence::Active;
+        dispatch::on_control_event(
+            runtime,
+            Event::InputPresence {
                 present: Some(false),
-            })
-            .await;
-        runtime
-            .on_logind_state(LogindState {
+            },
+        )
+        .await;
+        session::on_logind_state(
+            runtime,
+            LogindState {
                 locked: Some(true),
                 active: Some(true),
                 active_uid: Some(0),
-            })
-            .await;
-        runtime.session.note_remote_unlock_source(source);
+            },
+        )
+        .await;
         runtime
-            .on_logind_state(LogindState {
+            .session_state
+            .session
+            .note_remote_unlock_source(source);
+        session::on_logind_state(
+            runtime,
+            LogindState {
                 locked: Some(false),
                 active: Some(true),
                 active_uid: Some(0),
-            })
-            .await;
+            },
+        )
+        .await;
         assert_eq!(
-            runtime.session.unlock_continuity,
+            runtime.session_state.session.unlock_continuity,
             UnlockContinuity::Kept { source }
         );
-        runtime.on_control_event(Event::HelperDisconnected).await;
-        assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Normal);
-        assert_eq!(runtime.local_input_presence, None);
+        dispatch::on_control_event(runtime, Event::HelperDisconnected).await;
+        assert_eq!(
+            runtime.session_state.session.unlock_continuity,
+            UnlockContinuity::Normal
+        );
+        assert_eq!(runtime.session_state.local_input_presence, None);
 
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         runtime.settings.remote_unlock = true;
         runtime.settings.remote_unlock_keep_after_unlock = false;
-        runtime.network_presence = NetworkPresence::Active;
-        runtime
-            .on_control_event(Event::InputPresence {
+        runtime.network.network_presence = NetworkPresence::Active;
+        dispatch::on_control_event(
+            runtime,
+            Event::InputPresence {
                 present: Some(false),
-            })
-            .await;
-        runtime
-            .on_logind_state(LogindState {
+            },
+        )
+        .await;
+        session::on_logind_state(
+            runtime,
+            LogindState {
                 locked: Some(true),
                 active: Some(true),
                 active_uid: Some(0),
-            })
-            .await;
-        runtime.session.note_remote_unlock_source(source);
+            },
+        )
+        .await;
         runtime
-            .on_logind_state(LogindState {
+            .session_state
+            .session
+            .note_remote_unlock_source(source);
+        session::on_logind_state(
+            runtime,
+            LogindState {
                 locked: Some(false),
                 active: Some(true),
                 active_uid: Some(0),
-            })
-            .await;
+            },
+        )
+        .await;
         assert_eq!(
-            runtime.session.unlock_continuity,
+            runtime.session_state.session.unlock_continuity,
             UnlockContinuity::Kept { source }
         );
-        runtime
-            .on_control_event(Event::LocalMonitor { available: true })
-            .await;
-        runtime
-            .on_control_event(Event::LocalMonitor { available: false })
-            .await;
-        assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Normal);
-        assert_eq!(runtime.local_input_presence, None);
+        dispatch::on_control_event(runtime, Event::LocalMonitor { available: true }).await;
+        dispatch::on_control_event(runtime, Event::LocalMonitor { available: false }).await;
+        assert_eq!(
+            runtime.session_state.session.unlock_continuity,
+            UnlockContinuity::Normal
+        );
+        assert_eq!(runtime.session_state.local_input_presence, None);
     }
 
     #[tokio::test]
@@ -2666,37 +2280,52 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         runtime.settings.remote_unlock = true;
         runtime.settings.remote_unlock_keep_after_unlock = true;
-        runtime.network_presence = NetworkPresence::Active;
-        runtime
-            .on_logind_state(LogindState {
+        runtime.network.network_presence = NetworkPresence::Active;
+        session::on_logind_state(
+            runtime,
+            LogindState {
                 locked: Some(true),
                 active: Some(true),
                 active_uid: Some(0),
-            })
-            .await;
-        runtime.session.note_remote_unlock_source(source);
+            },
+        )
+        .await;
         runtime
-            .on_logind_state(LogindState {
+            .session_state
+            .session
+            .note_remote_unlock_source(source);
+        session::on_logind_state(
+            runtime,
+            LogindState {
                 locked: Some(false),
                 active: Some(true),
                 active_uid: Some(0),
-            })
-            .await;
+            },
+        )
+        .await;
         assert_eq!(
-            runtime.session.unlock_continuity,
+            runtime.session_state.session.unlock_continuity,
+            UnlockContinuity::Kept { source }
+        );
+        dispatch::on_control_event(
+            runtime,
+            Event::InputPresence {
+                present: Some(true),
+            },
+        )
+        .await;
+        assert_eq!(
+            runtime.session_state.session.unlock_continuity,
             UnlockContinuity::Kept { source }
         );
         runtime
-            .on_control_event(Event::InputPresence {
-                present: Some(true),
-            })
-            .await;
+            .session_state
+            .session
+            .recover_unlock_from_physical_input();
         assert_eq!(
-            runtime.session.unlock_continuity,
-            UnlockContinuity::Kept { source }
+            runtime.session_state.session.unlock_continuity,
+            UnlockContinuity::Normal
         );
-        runtime.session.recover_unlock_from_physical_input();
-        assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Normal);
     }
 
     #[tokio::test]
@@ -2708,28 +2337,33 @@ mod runtime_event_tests {
             runtime.settings.remote_unlock = true;
             runtime.settings.remote_unlock_keep_after_unlock = false;
             runtime.settings.remote_unlock_grace_ms = 60_000;
-            runtime.network_presence = NetworkPresence::Active;
-            runtime
-                .on_control_event(Event::InputPresence { present: presence })
-                .await;
-            runtime
-                .on_logind_state(LogindState {
+            runtime.network.network_presence = NetworkPresence::Active;
+            dispatch::on_control_event(runtime, Event::InputPresence { present: presence }).await;
+            session::on_logind_state(
+                runtime,
+                LogindState {
                     locked: Some(true),
                     active: Some(true),
                     active_uid: Some(0),
-                })
-                .await;
-            runtime.session.note_remote_unlock_source(source);
+                },
+            )
+            .await;
             runtime
-                .on_logind_state(LogindState {
+                .session_state
+                .session
+                .note_remote_unlock_source(source);
+            session::on_logind_state(
+                runtime,
+                LogindState {
                     locked: Some(false),
                     active: Some(true),
                     active_uid: Some(0),
-                })
-                .await;
+                },
+            )
+            .await;
             assert!(
                 matches!(
-                    runtime.session.unlock_continuity,
+                    runtime.session_state.session.unlock_continuity,
                     UnlockContinuity::Grace { source: kept, .. } if kept == source
                 ),
                 "presence {presence:?} must preserve bounded grace"
@@ -2744,29 +2378,39 @@ mod runtime_event_tests {
         runtime.settings.remote_unlock = true;
         runtime.settings.remote_unlock_keep_after_unlock = false;
         runtime.settings.remote_unlock_grace_ms = 0;
-        runtime.network_presence = NetworkPresence::Active;
+        runtime.network.network_presence = NetworkPresence::Active;
         let source = PeerId([0xaa; 16]);
-        runtime
-            .on_logind_state(LogindState {
+        session::on_logind_state(
+            runtime,
+            LogindState {
                 locked: Some(true),
                 active: Some(true),
                 active_uid: Some(0),
-            })
-            .await;
-        runtime.session.note_remote_unlock_source(source);
+            },
+        )
+        .await;
         runtime
-            .on_logind_state(LogindState {
+            .session_state
+            .session
+            .note_remote_unlock_source(source);
+        session::on_logind_state(
+            runtime,
+            LogindState {
                 locked: Some(false),
                 active: Some(true),
                 active_uid: Some(0),
-            })
-            .await;
-        assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Expired);
-        assert!(
-            !runtime
-                .session
-                .inbound_allowed(NetworkPresence::Active, source, 100)
+            },
+        )
+        .await;
+        assert_eq!(
+            runtime.session_state.session.unlock_continuity,
+            UnlockContinuity::Expired
         );
+        assert!(!runtime.session_state.session.inbound_allowed(
+            NetworkPresence::Active,
+            source,
+            100
+        ));
     }
 
     #[tokio::test]
@@ -2785,7 +2429,10 @@ mod runtime_event_tests {
                 reply,
             )
             .await;
-        assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Normal);
+        assert_eq!(
+            runtime.session_state.session.unlock_continuity,
+            UnlockContinuity::Normal
+        );
         assert!(!runtime.settings.remote_unlock);
         assert!(!runtime.settings.remote_unlock_keep_after_unlock);
 
@@ -2793,6 +2440,7 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         establish_remote_unlock_kept(runtime, source).await;
         runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -2800,33 +2448,39 @@ mod runtime_event_tests {
             .expect("active manual network");
         let (reply, _reply_rx) = oneshot::channel();
         runtime.on_away(reply).await;
-        assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Normal);
-        assert_eq!(runtime.network_presence, NetworkPresence::Away);
+        assert_eq!(
+            runtime.session_state.session.unlock_continuity,
+            UnlockContinuity::Normal
+        );
+        assert_eq!(runtime.network.network_presence, NetworkPresence::Away);
 
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         establish_remote_unlock_kept(runtime, source).await;
         let (reply, _reply_rx) = oneshot::channel();
         runtime.on_capture_off(reply).await;
-        assert_eq!(runtime.session.unlock_continuity, UnlockContinuity::Normal);
+        assert_eq!(
+            runtime.session_state.session.unlock_continuity,
+            UnlockContinuity::Normal
+        );
     }
 
     async fn operate(runtime: &mut Runtime, target: PeerId) -> oneshot::Receiver<Reply> {
         let (reply, reply_rx) = oneshot::channel();
-        runtime
-            .on_control_event(Event::Operate {
+        dispatch::on_control_event(
+            runtime,
+            Event::Operate {
                 target: hex(&target.0),
                 reply,
-            })
-            .await;
+            },
+        )
+        .await;
         reply_rx
     }
 
     async fn release_target(runtime: &mut Runtime) -> Reply {
         let (reply, reply_rx) = oneshot::channel();
-        runtime
-            .on_control_event(Event::ReleaseTarget { reply })
-            .await;
+        dispatch::on_control_event(runtime, Event::ReleaseTarget { reply }).await;
         reply_rx.await.expect("release reply")
     }
 
@@ -2837,42 +2491,67 @@ mod runtime_event_tests {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
-        runtime.session.capture_intent = CaptureIntent::On;
-        runtime.session.last_logind = Some(LogindState {
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.session.last_logind = Some(LogindState {
             locked: Some(false),
             active: Some(true),
             active_uid: Some(0),
         });
-        runtime.target_uid = 0;
+        runtime.session_state.target_uid = 0;
 
-        runtime
-            .on_control_event(Event::HelperCaptureBlocked {
+        dispatch::on_control_event(
+            runtime,
+            Event::HelperCaptureBlocked {
                 reason: "higher integrity".to_owned(),
                 generation: 1,
-            })
-            .await;
-        assert_eq!(runtime.session.platform_session, PlatformSession::Blocked);
-        assert_eq!(runtime.session.capture_intent, CaptureIntent::On);
-        assert!(!runtime.session.session_enabled(NetworkPresence::Active));
+            },
+        )
+        .await;
+        assert_eq!(
+            runtime.session_state.session.platform_session,
+            PlatformSession::Blocked
+        );
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::On
+        );
+        assert!(
+            !runtime
+                .session_state
+                .session
+                .session_enabled(NetworkPresence::Active)
+        );
 
         // Duplicate and stale blocked/ready generations are ignored.
-        runtime
-            .on_control_event(Event::HelperCaptureBlocked {
+        dispatch::on_control_event(
+            runtime,
+            Event::HelperCaptureBlocked {
                 reason: "duplicate".to_owned(),
                 generation: 1,
-            })
-            .await;
-        runtime
-            .on_control_event(Event::HelperCaptureReady { generation: 1 })
-            .await;
-        assert_eq!(runtime.session.platform_session, PlatformSession::Blocked);
+            },
+        )
+        .await;
+        dispatch::on_control_event(runtime, Event::HelperCaptureReady { generation: 1 }).await;
+        assert_eq!(
+            runtime.session_state.session.platform_session,
+            PlatformSession::Blocked
+        );
 
-        runtime
-            .on_control_event(Event::HelperCaptureReady { generation: 2 })
-            .await;
-        assert_eq!(runtime.session.platform_session, PlatformSession::Allowed);
-        assert!(runtime.session.session_enabled(NetworkPresence::Active));
-        assert_eq!(runtime.session.capture_intent, CaptureIntent::On);
+        dispatch::on_control_event(runtime, Event::HelperCaptureReady { generation: 2 }).await;
+        assert_eq!(
+            runtime.session_state.session.platform_session,
+            PlatformSession::Allowed
+        );
+        assert!(
+            runtime
+                .session_state
+                .session
+                .session_enabled(NetworkPresence::Active)
+        );
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::On
+        );
     }
 
     #[cfg(windows)]
@@ -2892,21 +2571,21 @@ mod runtime_event_tests {
             .leases
             .activate_outbound(target, 4, now, LEASE_TTL_MS)
             .expect("active outbound lease");
-        runtime.session.capture_intent = CaptureIntent::On;
-        runtime.focus = target;
-        runtime.local_capture = true;
-        runtime.pending_handoff_source = Some(source);
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.focus_state.focus = target;
+        runtime.session_state.local_capture = true;
+        runtime.edge_state.pending_handoff_source = Some(source);
         runtime.pending.push(InputEvent {
             kind: 1,
             code: 30,
             value: 1,
         });
-        runtime.deferred_pointer.push(InputEvent {
+        runtime.edge_state.deferred_pointer.push(InputEvent {
             kind: 2,
             code: 0,
             value: 1,
         });
-        runtime.early_pointer.push((
+        runtime.edge_state.early_pointer.push((
             1,
             source,
             std::time::Instant::now(),
@@ -2916,27 +2595,35 @@ mod runtime_event_tests {
                 value: 0,
             }],
         ));
-        runtime.handoff.buffer.push(InputEvent {
+        runtime.edge_state.handoff.buffer.push(InputEvent {
             kind: 1,
             code: 31,
             value: 1,
         });
 
-        runtime.on_windows_power_suspend().await;
+        session::on_windows_power_suspend(runtime).await;
 
         assert!(runtime.leases.outbound().is_none());
         assert!(runtime.leases.inbound().is_none());
-        assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
-        assert!(!runtime.local_capture);
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::Off
+        );
+        assert!(!runtime.session_state.local_capture);
         assert!(runtime.pending.is_empty());
-        assert!(runtime.deferred_pointer.is_empty());
-        assert!(runtime.early_pointer.is_empty());
-        assert!(runtime.handoff.buffer.is_empty());
-        assert!(runtime.pending_handoff_source.is_none());
+        assert!(runtime.edge_state.deferred_pointer.is_empty());
+        assert!(runtime.edge_state.early_pointer.is_empty());
+        assert!(runtime.edge_state.handoff.buffer.is_empty());
+        assert!(runtime.edge_state.pending_handoff_source.is_none());
         assert!(runtime.pending_input_ack.is_none());
         assert!(runtime.pending_lease.is_none());
-        assert!(runtime.session.logind_lockdown);
-        assert!(!runtime.session.session_enabled(NetworkPresence::Active));
+        assert!(runtime.session_state.session.logind_lockdown);
+        assert!(
+            !runtime
+                .session_state
+                .session
+                .session_enabled(NetworkPresence::Active)
+        );
         {
             let status = runtime.shared_status.lock().expect("status mutex");
             assert!(!status.enabled);
@@ -2953,7 +2640,7 @@ mod runtime_event_tests {
             .leases
             .accept_claim(local, source, 3, now, LEASE_TTL_MS)
             .expect("inbound lease");
-        runtime.on_windows_power_suspend().await;
+        session::on_windows_power_suspend(runtime).await;
         assert!(runtime.leases.inbound().is_none());
     }
 
@@ -2964,35 +2651,61 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         allow_session(runtime);
         let target = PeerId([0xcc; 16]);
-        runtime.focus = target;
-        runtime.session.capture_intent = CaptureIntent::On;
-        runtime.local_capture = true;
+        runtime.focus_state.focus = target;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.local_capture = true;
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
-        runtime
-            .on_control_event(Event::PrepareForSleep {
+        dispatch::on_control_event(
+            runtime,
+            Event::PrepareForSleep {
                 sleeping: true,
                 ack: Some(ack_tx),
-            })
-            .await;
+            },
+        )
+        .await;
         assert!(ack_rx.try_recv().is_ok());
-        assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
-        assert!(runtime.session.logind_lockdown);
-        assert!(!runtime.session.session_enabled(NetworkPresence::Active));
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::Off
+        );
+        assert!(runtime.session_state.session.logind_lockdown);
+        assert!(
+            !runtime
+                .session_state
+                .session
+                .session_enabled(NetworkPresence::Active)
+        );
 
         let allowed = LogindState {
             locked: Some(false),
             active: Some(true),
             active_uid: Some(0),
         };
-        runtime.on_control_event(Event::LogindState(allowed)).await;
-        assert!(runtime.session.logind_lockdown);
-        assert!(!runtime.session.session_enabled(NetworkPresence::Active));
-        assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
+        dispatch::on_control_event(runtime, Event::LogindState(allowed)).await;
+        assert!(runtime.session_state.session.logind_lockdown);
+        assert!(
+            !runtime
+                .session_state
+                .session
+                .session_enabled(NetworkPresence::Active)
+        );
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::Off
+        );
 
-        runtime.focus = target;
-        runtime.on_windows_power_resume_with(Some(allowed)).await;
-        assert!(runtime.session.session_enabled(NetworkPresence::Active));
-        assert_eq!(runtime.session.capture_intent, CaptureIntent::On);
+        runtime.focus_state.focus = target;
+        session::on_windows_power_resume_with(runtime, Some(allowed)).await;
+        assert!(
+            runtime
+                .session_state
+                .session
+                .session_enabled(NetworkPresence::Active)
+        );
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::On
+        );
     }
 
     #[cfg(windows)]
@@ -3002,25 +2715,33 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         allow_session(runtime);
         let target = PeerId([0xcc; 16]);
-        runtime.focus = target;
-        runtime.session.capture_intent = CaptureIntent::On;
-        runtime.local_capture = true;
-        runtime.connected.insert(target);
-        runtime.on_windows_power_suspend().await;
+        runtime.focus_state.focus = target;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.local_capture = true;
+        runtime.network.connected.insert(target);
+        session::on_windows_power_suspend(runtime).await;
         // Lease release projects focus back to the local node; re-establish
         // remote focus to exercise the local-capture restore path.
-        runtime.focus = target;
+        runtime.focus_state.focus = target;
 
         let allowed = LogindState {
             locked: Some(false),
             active: Some(true),
             active_uid: Some(0),
         };
-        runtime.on_windows_power_resume_with(Some(allowed)).await;
-        assert_eq!(runtime.session.capture_intent, CaptureIntent::On);
-        assert!(runtime.local_capture);
-        assert!(runtime.connected.is_empty());
-        assert!(runtime.session.session_enabled(NetworkPresence::Active));
+        session::on_windows_power_resume_with(runtime, Some(allowed)).await;
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::On
+        );
+        assert!(runtime.session_state.local_capture);
+        assert!(runtime.network.connected.is_empty());
+        assert!(
+            runtime
+                .session_state
+                .session
+                .session_enabled(NetworkPresence::Active)
+        );
         let status = runtime.shared_status.lock().expect("status mutex");
         assert!(status.enabled);
         assert!(status.capture_effective);
@@ -3047,14 +2768,22 @@ mod runtime_event_tests {
             let runtime = &mut node.runtime;
             allow_session(runtime);
             let target = PeerId([0xcc; 16]);
-            runtime.focus = target;
-            runtime.session.capture_intent = CaptureIntent::On;
-            runtime.local_capture = true;
-            runtime.on_windows_power_suspend().await;
-            runtime.on_windows_power_resume_with(fresh).await;
-            assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
-            assert!(!runtime.local_capture);
-            assert!(!runtime.session.session_enabled(NetworkPresence::Active));
+            runtime.focus_state.focus = target;
+            runtime.session_state.session.capture_intent = CaptureIntent::On;
+            runtime.session_state.local_capture = true;
+            session::on_windows_power_suspend(runtime).await;
+            session::on_windows_power_resume_with(runtime, fresh).await;
+            assert_eq!(
+                runtime.session_state.session.capture_intent,
+                CaptureIntent::Off
+            );
+            assert!(!runtime.session_state.local_capture);
+            assert!(
+                !runtime
+                    .session_state
+                    .session
+                    .session_enabled(NetworkPresence::Active)
+            );
             let status = runtime.shared_status.lock().expect("status mutex");
             assert!(!status.enabled);
             assert!(!status.capture_effective);
@@ -3068,18 +2797,21 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         allow_session(runtime);
         let target = PeerId([0xcc; 16]);
-        runtime.focus = target;
-        runtime.session.capture_intent = CaptureIntent::Off;
-        runtime.local_capture = false;
-        runtime.on_windows_power_suspend().await;
+        runtime.focus_state.focus = target;
+        runtime.session_state.session.capture_intent = CaptureIntent::Off;
+        runtime.session_state.local_capture = false;
+        session::on_windows_power_suspend(runtime).await;
         let allowed = LogindState {
             locked: Some(false),
             active: Some(true),
             active_uid: Some(0),
         };
-        runtime.on_windows_power_resume_with(Some(allowed)).await;
-        assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
-        assert!(!runtime.local_capture);
+        session::on_windows_power_resume_with(runtime, Some(allowed)).await;
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::Off
+        );
+        assert!(!runtime.session_state.local_capture);
         let status = runtime.shared_status.lock().expect("status mutex");
         assert!(!status.enabled);
         assert!(!status.capture_effective);
@@ -3090,7 +2822,7 @@ mod runtime_event_tests {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
-        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
         let local = runtime.local;
         let target = PeerId([0xcc; 16]);
         let source = PeerId([0xdd; 16]);
@@ -3104,19 +2836,21 @@ mod runtime_event_tests {
             .activate_outbound(target, 4, now, LEASE_TTL_MS)
             .expect("active outbound lease");
 
-        runtime
-            .on_control_event(Event::HelperCaptureBlocked {
+        dispatch::on_control_event(
+            runtime,
+            Event::HelperCaptureBlocked {
                 reason: "secure desktop".to_owned(),
                 generation: 1,
-            })
-            .await;
+            },
+        )
+        .await;
 
         assert!(
             runtime.leases.outbound().is_none(),
             "a blocked capture must stop the outbound session"
         );
         assert_eq!(
-            runtime.capture_block_reason.as_deref(),
+            runtime.session_state.capture_block_reason.as_deref(),
             Some("secure desktop")
         );
 
@@ -3125,12 +2859,14 @@ mod runtime_event_tests {
             .leases
             .accept_claim(local, source, 3, now, LEASE_TTL_MS)
             .expect("inbound lease");
-        runtime
-            .on_control_event(Event::HelperCaptureBlocked {
+        dispatch::on_control_event(
+            runtime,
+            Event::HelperCaptureBlocked {
                 reason: "secure desktop".to_owned(),
                 generation: 2,
-            })
-            .await;
+            },
+        )
+        .await;
         assert!(
             runtime.leases.inbound().is_none(),
             "a blocked capture must release the inbound lease"
@@ -3149,27 +2885,40 @@ mod runtime_event_tests {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
-        runtime
-            .on_control_event(Event::HelperCaptureBlocked {
+        dispatch::on_control_event(
+            runtime,
+            Event::HelperCaptureBlocked {
                 reason: "secure desktop".to_owned(),
                 generation: 1,
-            })
-            .await;
-        assert_eq!(runtime.session.platform_session, PlatformSession::Blocked);
+            },
+        )
+        .await;
+        assert_eq!(
+            runtime.session_state.session.platform_session,
+            PlatformSession::Blocked
+        );
 
-        runtime.on_control_event(Event::HelperDisconnected).await;
-        assert_eq!(runtime.session.capture_block_generation, 0);
-        assert_ne!(runtime.session.platform_session, PlatformSession::Blocked);
-        assert_eq!(runtime.capture_block_reason, None);
+        dispatch::on_control_event(runtime, Event::HelperDisconnected).await;
+        assert_eq!(runtime.session_state.session.capture_block_generation, 0);
+        assert_ne!(
+            runtime.session_state.session.platform_session,
+            PlatformSession::Blocked
+        );
+        assert_eq!(runtime.session_state.capture_block_reason, None);
 
-        runtime.on_control_event(Event::HelperConnected).await;
-        runtime
-            .on_control_event(Event::HelperCaptureBlocked {
+        dispatch::on_control_event(runtime, Event::HelperConnected).await;
+        dispatch::on_control_event(
+            runtime,
+            Event::HelperCaptureBlocked {
                 reason: "secure desktop".to_owned(),
                 generation: 1,
-            })
-            .await;
-        assert_eq!(runtime.session.platform_session, PlatformSession::Blocked);
+            },
+        )
+        .await;
+        assert_eq!(
+            runtime.session_state.session.platform_session,
+            PlatformSession::Blocked
+        );
     }
 
     #[tokio::test]
@@ -3180,12 +2929,14 @@ mod runtime_event_tests {
         let target = PeerId([0xbb; 16]);
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        runtime
-            .on_control_event(Event::Operate {
+        dispatch::on_control_event(
+            runtime,
+            Event::Operate {
                 target: "not-a-peer".to_owned(),
                 reply: reply_tx,
-            })
-            .await;
+            },
+        )
+        .await;
         let reply = reply_rx.await.expect("invalid target reply");
         assert!(!reply.ok);
         assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
@@ -3203,6 +2954,7 @@ mod runtime_event_tests {
         assert_eq!(reply.code, Some(ReplyCode::NoActiveNetwork));
 
         runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -3212,10 +2964,10 @@ mod runtime_event_tests {
         let reply = reply_rx.try_recv().expect("offline target is rejected");
         assert_eq!(reply.code, Some(ReplyCode::EdgePeerDisconnected));
 
-        runtime.connected.insert(target);
-        runtime.session.capture_intent = CaptureIntent::On;
-        runtime.session.platform_session = PlatformSession::Allowed;
-        runtime.network_presence = NetworkPresence::Active;
+        runtime.network.connected.insert(target);
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.session.platform_session = PlatformSession::Allowed;
+        runtime.network.network_presence = NetworkPresence::Active;
         runtime.settings.focus_lock = true;
         let mut reply_rx = operate(runtime, target).await;
         assert!(
@@ -3230,17 +2982,17 @@ mod runtime_event_tests {
         let reply = reply_rx.try_recv().expect("manual release reply");
         assert!(!reply.ok);
         assert_eq!(reply.message, "manual release");
-        runtime.session.platform_session = PlatformSession::Unknown;
-        runtime.network_presence = NetworkPresence::Left;
+        runtime.session_state.session.platform_session = PlatformSession::Unknown;
+        runtime.network.network_presence = NetworkPresence::Left;
         runtime.settings.focus_lock = false;
 
-        runtime.session.capture_intent = CaptureIntent::Off;
+        runtime.session_state.session.capture_intent = CaptureIntent::Off;
         let mut reply_rx = operate(runtime, target).await;
         let reply = reply_rx.try_recv().expect("capture off is rejected");
         assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
         assert_eq!(reply.message, "capture is off");
 
-        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
         let mut reply_rx = operate(runtime, target).await;
         let reply = reply_rx.try_recv().expect("blocked session is rejected");
         assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
@@ -3248,7 +3000,7 @@ mod runtime_event_tests {
 
         allow_session(runtime);
         let (dwell_tx, mut dwell_rx) = oneshot::channel();
-        runtime.pending_edge = Some(PendingEdge {
+        runtime.edge_state.pending_edge = Some(PendingEdge {
             token: 9,
             output: 0,
             side: Side::Right,
@@ -3260,7 +3012,7 @@ mod runtime_event_tests {
         assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
         assert_eq!(reply.message, "edge dwell is pending");
         assert!(
-            runtime.pending_edge.is_some(),
+            runtime.edge_state.pending_edge.is_some(),
             "operate must not cancel the edge dwell"
         );
         runtime.cancel_pending_edge();
@@ -3337,16 +3089,18 @@ mod runtime_event_tests {
         let mut node = test_node(Some(handle)).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
-        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
         runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
             .create_active("manual-network")
             .expect("active manual network");
         let target = PeerId([0xc1; 16]);
-        runtime.connected.insert(target);
+        runtime.network.connected.insert(target);
         runtime
+            .network
             .layout
             .lock()
             .expect("layout mutex")
@@ -3376,14 +3130,16 @@ mod runtime_event_tests {
             "focus_lock blocks local edge capture preparation"
         );
         let (reply_tx, reply_rx) = oneshot::channel();
-        runtime
-            .on_control_event(Event::Edge {
+        dispatch::on_control_event(
+            runtime,
+            Event::Edge {
                 output: 0,
                 side: Side::Right,
                 along: 500,
                 reply: reply_tx,
-            })
-            .await;
+            },
+        )
+        .await;
         let reply = reply_rx.await.expect("edge reply");
         assert!(!reply.ok);
         assert_eq!(reply.code, Some(ReplyCode::FocusLocked));
@@ -3404,6 +3160,7 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         allow_session(runtime);
         runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -3422,20 +3179,20 @@ mod runtime_event_tests {
             epoch: 7,
             expires_at_ms: Runtime::now_ms() + LEASE_TTL_MS,
         };
-        runtime.local_monitor_available = true;
+        runtime.session_state.local_monitor_available = true;
         runtime.last_remote_pointer_at = Some(Instant::now());
         let (reply_tx, mut reply_rx) = oneshot::channel();
         runtime
             .request_target_handoff(reply_tx, lease, target, 0, 0, Side::Right, 500)
             .await;
-        assert!(runtime.handoff.target.pending().is_some());
-        assert_eq!(runtime.pending_handoff_source, Some(source));
+        assert!(runtime.edge_state.handoff.target.pending().is_some());
+        assert_eq!(runtime.edge_state.pending_handoff_source, Some(source));
         assert!(matches!(
             reply_rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        runtime.handoff.target.reject("test cleanup");
-        runtime.pending_handoff_source = None;
+        runtime.edge_state.handoff.target.reject("test cleanup");
+        runtime.edge_state.pending_handoff_source = None;
     }
 
     #[tokio::test]
@@ -3443,16 +3200,18 @@ mod runtime_event_tests {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
-        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
         runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
             .create_active("edge-cancel-network")
             .expect("active edge network");
         let target = PeerId([0xe3; 16]);
-        runtime.connected.insert(target);
+        runtime.network.connected.insert(target);
         runtime
+            .network
             .layout
             .lock()
             .expect("layout mutex")
@@ -3477,14 +3236,16 @@ mod runtime_event_tests {
 
         runtime.settings.edge_dwell_ms = 0;
         let (reply_tx, mut reply_rx) = oneshot::channel();
-        runtime
-            .on_control_event(Event::Edge {
+        dispatch::on_control_event(
+            runtime,
+            Event::Edge {
                 output: 0,
                 side: Side::Right,
                 along: 500,
                 reply: reply_tx,
-            })
-            .await;
+            },
+        )
+        .await;
         let pending = runtime
             .pending_lease
             .as_ref()
@@ -3498,7 +3259,7 @@ mod runtime_event_tests {
         // The policy is fixed at claim creation; a later settings change must
         // not turn this zero-dwell handshake into a cancellable one.
         runtime.settings.edge_dwell_ms = 250;
-        runtime.on_control_event(Event::EdgeCancel).await;
+        dispatch::on_control_event(runtime, Event::EdgeCancel).await;
         assert!(
             runtime.pending_lease.is_some(),
             "zero-dwell edge claim must survive a rebound EdgeCancel"
@@ -3516,34 +3277,43 @@ mod runtime_event_tests {
 
         runtime.settings.edge_dwell_ms = 250;
         let (reply_tx, mut reply_rx) = oneshot::channel();
-        runtime
-            .on_control_event(Event::Edge {
+        dispatch::on_control_event(
+            runtime,
+            Event::Edge {
                 output: 0,
                 side: Side::Right,
                 along: 500,
                 reply: reply_tx,
-            })
-            .await;
+            },
+        )
+        .await;
         let reply = reply_rx.try_recv().expect("dwell acknowledgement");
         assert_eq!(reply.message, "edge dwell pending");
-        assert!(runtime.pending_edge.is_some());
-        runtime.on_control_event(Event::EdgeCancel).await;
+        assert!(runtime.edge_state.pending_edge.is_some());
+        dispatch::on_control_event(runtime, Event::EdgeCancel).await;
         assert!(
-            runtime.pending_edge.is_none(),
+            runtime.edge_state.pending_edge.is_none(),
             "EdgeCancel cancels an active dwell"
         );
         assert!(runtime.pending_lease.is_none());
 
         let (reply_tx, _reply_rx) = oneshot::channel();
-        runtime
-            .on_control_event(Event::Edge {
+        dispatch::on_control_event(
+            runtime,
+            Event::Edge {
                 output: 0,
                 side: Side::Right,
                 along: 500,
                 reply: reply_tx,
-            })
-            .await;
-        let token = runtime.pending_edge.as_ref().expect("dwell pending").token;
+            },
+        )
+        .await;
+        let token = runtime
+            .edge_state
+            .pending_edge
+            .as_ref()
+            .expect("dwell pending")
+            .token;
         runtime.on_edge_dwell(token).await;
         assert!(
             runtime
@@ -3552,7 +3322,7 @@ mod runtime_event_tests {
                 .is_some_and(|pending| pending.cancel_on_edge_cancel),
             "nonzero-dwell claim remains cancellable"
         );
-        runtime.on_control_event(Event::EdgeCancel).await;
+        dispatch::on_control_event(runtime, Event::EdgeCancel).await;
         assert!(runtime.pending_lease.is_none());
         assert!(runtime.leases.outbound().is_none());
 
@@ -3564,7 +3334,7 @@ mod runtime_event_tests {
                 .as_ref()
                 .is_some_and(|pending| pending.side.is_none())
         );
-        runtime.on_control_event(Event::EdgeCancel).await;
+        dispatch::on_control_event(runtime, Event::EdgeCancel).await;
         assert!(runtime.pending_lease.is_none());
         let reply = manual_rx.await.expect("manual cancel reply");
         assert!(!reply.ok);
@@ -3578,13 +3348,13 @@ mod runtime_event_tests {
             apply: _apply,
             critical,
             warp: _warp,
-            clipboard: _,
         } = fake_helper();
         let mut critical = critical;
         let mut node = test_node(Some(handle)).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
         runtime
+            .network
             .layout
             .lock()
             .expect("layout mutex")
@@ -3603,14 +3373,16 @@ mod runtime_event_tests {
             .expect("layout");
         runtime.settings.corner_deadzone_px = 24;
         let (reply_tx, reply_rx) = oneshot::channel();
-        runtime
-            .on_control_event(Event::Edge {
+        dispatch::on_control_event(
+            runtime,
+            Event::Edge {
                 output: 0,
                 side: Side::Right,
                 along: 0,
                 reply: reply_tx,
-            })
-            .await;
+            },
+        )
+        .await;
         let reply = reply_rx.await.expect("deadzone reply");
         assert_eq!(reply.code, Some(ReplyCode::EdgeDeadzone));
         assert!(matches!(
@@ -3627,13 +3399,13 @@ mod runtime_event_tests {
             apply: _apply,
             critical: _critical,
             warp: _warp,
-            clipboard: _,
         } = fake_helper();
         let mut node = test_node(Some(handle)).await;
         let runtime = &mut node.runtime;
         manual_ready(runtime, target);
         runtime.settings.edge_dwell_ms = 0;
         runtime
+            .network
             .layout
             .lock()
             .expect("layout mutex")
@@ -3655,8 +3427,9 @@ mod runtime_event_tests {
                 }],
             )
             .expect("layout");
-        runtime
-            .on_control_event(Event::HelperEdge {
+        dispatch::on_control_event(
+            runtime,
+            Event::HelperEdge {
                 candidates: vec![
                     crate::events::HelperEdgeCandidate {
                         output: 0,
@@ -3669,8 +3442,9 @@ mod runtime_event_tests {
                         along: 500,
                     },
                 ],
-            })
-            .await;
+            },
+        )
+        .await;
         let pending = runtime
             .pending_lease
             .as_ref()
@@ -3685,9 +3459,10 @@ mod runtime_event_tests {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
-        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
         runtime.settings.edge_dwell_ms = 0;
         runtime
+            .network
             .layout
             .lock()
             .expect("layout mutex")
@@ -3709,8 +3484,9 @@ mod runtime_event_tests {
                 }],
             )
             .expect("layout");
-        runtime
-            .on_control_event(Event::HelperEdge {
+        dispatch::on_control_event(
+            runtime,
+            Event::HelperEdge {
                 candidates: vec![
                     crate::events::HelperEdgeCandidate {
                         output: 0,
@@ -3723,11 +3499,12 @@ mod runtime_event_tests {
                         along: 500,
                     },
                 ],
-            })
-            .await;
+            },
+        )
+        .await;
         assert!(runtime.pending_lease.is_none());
         assert!(runtime.leases.outbound().is_none());
-        assert!(runtime.pending_edge.is_none());
+        assert!(runtime.edge_state.pending_edge.is_none());
     }
 
     #[tokio::test]
@@ -3740,11 +3517,12 @@ mod runtime_event_tests {
             .leases
             .accept_claim(runtime.local, source, 7, Runtime::now_ms(), LEASE_TTL_MS)
             .expect("inbound lease");
-        runtime.entry_edge = Some(Side::Left);
-        runtime.entry_edge_armed = false;
-        runtime.entry_edge_source = Some(source);
-        runtime.connected.insert(source);
+        runtime.edge_state.entry_edge = Some(Side::Left);
+        runtime.edge_state.entry_edge_armed = false;
+        runtime.edge_state.entry_edge_source = Some(source);
+        runtime.network.connected.insert(source);
         runtime
+            .network
             .layout
             .lock()
             .expect("layout mutex")
@@ -3774,8 +3552,9 @@ mod runtime_event_tests {
                 ],
             )
             .expect("layout");
-        runtime
-            .on_control_event(Event::HelperEdge {
+        dispatch::on_control_event(
+            runtime,
+            Event::HelperEdge {
                 candidates: vec![
                     crate::events::HelperEdgeCandidate {
                         output: 0,
@@ -3788,8 +3567,9 @@ mod runtime_event_tests {
                         along: 500,
                     },
                 ],
-            })
-            .await;
+            },
+        )
+        .await;
         assert!(
             runtime.leases.inbound_for(source).is_none(),
             "usable top candidate should return despite suppressed left entry"
@@ -3804,7 +3584,6 @@ mod runtime_event_tests {
             apply: _apply,
             critical: _critical,
             warp: _warp,
-            clipboard: _,
         } = fake_helper();
         let mut node = test_node(Some(handle)).await;
         let runtime = &mut node.runtime;
@@ -3812,6 +3591,7 @@ mod runtime_event_tests {
         runtime.settings.edge_dwell_ms = 0;
         runtime.settings.corner_deadzone_px = 24;
         runtime
+            .network
             .layout
             .lock()
             .expect("layout mutex")
@@ -3841,8 +3621,9 @@ mod runtime_event_tests {
                 ],
             )
             .expect("layout");
-        runtime
-            .on_control_event(Event::HelperEdge {
+        dispatch::on_control_event(
+            runtime,
+            Event::HelperEdge {
                 candidates: vec![
                     crate::events::HelperEdgeCandidate {
                         output: 0,
@@ -3855,8 +3636,9 @@ mod runtime_event_tests {
                         along: 500,
                     },
                 ],
-            })
-            .await;
+            },
+        )
+        .await;
         let pending = runtime
             .pending_lease
             .as_ref()
@@ -3872,7 +3654,6 @@ mod runtime_event_tests {
             apply: _apply,
             critical,
             warp: _warp,
-            clipboard: _,
         } = fake_helper();
         let mut critical = critical;
         let mut node = test_node(Some(handle)).await;
@@ -3881,6 +3662,7 @@ mod runtime_event_tests {
         runtime.settings.edge_dwell_ms = 0;
         runtime.settings.corner_deadzone_px = 24;
         runtime
+            .network
             .layout
             .lock()
             .expect("layout mutex")
@@ -3902,15 +3684,17 @@ mod runtime_event_tests {
                 }],
             )
             .expect("layout");
-        runtime
-            .on_control_event(Event::HelperEdge {
+        dispatch::on_control_event(
+            runtime,
+            Event::HelperEdge {
                 candidates: vec![crate::events::HelperEdgeCandidate {
                     output: 0,
                     side: Side::Right,
                     along: 0,
                 }],
-            })
-            .await;
+            },
+        )
+        .await;
         assert!(runtime.pending_lease.is_none());
         assert!(runtime.leases.outbound().is_none());
         assert!(matches!(
@@ -3935,7 +3719,7 @@ mod runtime_event_tests {
             runtime.leases.outbound().map(|lease| lease.state),
             Some(OutboundState::Provisional)
         );
-        assert_eq!(runtime.focus, runtime.local);
+        assert_eq!(runtime.focus_state.focus, runtime.local);
 
         runtime
             .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
@@ -3948,7 +3732,7 @@ mod runtime_event_tests {
             runtime.leases.outbound().map(|lease| lease.state),
             Some(OutboundState::Active)
         );
-        assert_eq!(runtime.focus, target);
+        assert_eq!(runtime.focus_state.focus, target);
     }
 
     #[tokio::test]
@@ -3975,7 +3759,7 @@ mod runtime_event_tests {
         assert_eq!(reply.message, "lease rejected: LeaseBusy");
         assert!(runtime.pending_lease.is_none());
         assert!(runtime.leases.outbound().is_none());
-        assert_eq!(runtime.focus, runtime.local);
+        assert_eq!(runtime.focus_state.focus, runtime.local);
 
         let reply_rx = operate(runtime, target).await;
         if let Some(pending) = runtime.pending_lease.as_mut() {
@@ -3988,7 +3772,7 @@ mod runtime_event_tests {
         assert_eq!(reply.message, "input lease ack timed out");
         assert!(runtime.pending_lease.is_none());
         assert!(runtime.leases.outbound().is_none());
-        assert_eq!(runtime.focus, runtime.local);
+        assert_eq!(runtime.focus_state.focus, runtime.local);
     }
 
     #[tokio::test]
@@ -4012,7 +3796,7 @@ mod runtime_event_tests {
         assert_eq!(reply.message, "already local");
 
         let (dwell_tx, mut dwell_rx) = oneshot::channel();
-        runtime.pending_edge = Some(PendingEdge {
+        runtime.edge_state.pending_edge = Some(PendingEdge {
             token: 12,
             output: 0,
             side: Side::Left,
@@ -4023,7 +3807,7 @@ mod runtime_event_tests {
         assert!(reply.ok);
         assert_eq!(reply.message, "already local");
         assert!(
-            runtime.pending_edge.is_none(),
+            runtime.edge_state.pending_edge.is_none(),
             "release cancels the edge dwell"
         );
         let cancelled = dwell_rx.try_recv().expect("cancelled dwell reply");
@@ -4046,7 +3830,7 @@ mod runtime_event_tests {
         assert!(reply.ok);
         assert_eq!(reply.message, "returned to local");
         assert!(runtime.leases.outbound().is_none());
-        assert_eq!(runtime.focus, runtime.local);
+        assert_eq!(runtime.focus_state.focus, runtime.local);
 
         runtime
             .leases
@@ -4069,6 +3853,7 @@ mod runtime_event_tests {
 
     fn create_active_network(runtime: &mut Runtime, name: &str) -> String {
         runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -4079,7 +3864,11 @@ mod runtime_event_tests {
     fn join_network(runtime: &mut Runtime, name: &str) -> String {
         let local = runtime.local;
         let topology = limina_layout::Topology::empty(local, "test-node");
-        let mut state = runtime.network_state.lock().expect("network state mutex");
+        let mut state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
         let id = format!("network-{name}");
         state
             .join(&id, name, topology.announcement())
@@ -4097,9 +3886,9 @@ mod runtime_event_tests {
         let next = join_network(runtime, "office");
         let local = runtime.local;
         let target = PeerId([0xba; 16]);
-        runtime.session.capture_intent = CaptureIntent::On;
-        runtime.local_capture = true;
-        runtime.focus = target;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.local_capture = true;
+        runtime.focus_state.focus = target;
         runtime
             .leases
             .begin_outbound(target, 3, Runtime::now_ms(), LEASE_TTL_MS)
@@ -4115,15 +3904,20 @@ mod runtime_event_tests {
 
         assert_eq!(
             runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
                 .active(),
             Some(next.as_str())
         );
-        assert_eq!(runtime.away_network.as_deref(), Some(previous.as_str()));
+        assert_eq!(
+            runtime.network.away_network.as_deref(),
+            Some(previous.as_str())
+        );
         assert!(
             runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
@@ -4132,9 +3926,12 @@ mod runtime_event_tests {
                 .is_some(),
             "the old membership must survive"
         );
-        assert_eq!(runtime.network_presence, NetworkPresence::Active);
-        assert_eq!(runtime.focus, local);
-        assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
+        assert_eq!(runtime.network.network_presence, NetworkPresence::Active);
+        assert_eq!(runtime.focus_state.focus, local);
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::Off
+        );
         assert!(runtime.leases.outbound().is_none());
         assert_eq!(runtime.mesh.network(), next);
         assert_eq!(
@@ -4167,15 +3964,20 @@ mod runtime_event_tests {
         assert!(reply.ok, "{}", reply.message);
         assert_eq!(
             runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
                 .active(),
             Some(home.as_str())
         );
-        assert_eq!(runtime.away_network.as_deref(), Some(office.as_str()));
+        assert_eq!(
+            runtime.network.away_network.as_deref(),
+            Some(office.as_str())
+        );
         assert!(
             runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
@@ -4199,19 +4001,20 @@ mod runtime_event_tests {
         let joined = join_network(runtime, "home");
         assert_eq!(
             runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
                 .active(),
             Some(joined.as_str())
         );
-        runtime.network_presence = NetworkPresence::Left;
+        runtime.network.network_presence = NetworkPresence::Left;
         runtime
             .on_peer_paired(PeerId([0xbd; 16]), joined.clone(), false)
             .await;
 
-        assert_eq!(runtime.network_presence, NetworkPresence::Active);
-        assert_eq!(runtime.away_network, None);
+        assert_eq!(runtime.network.network_presence, NetworkPresence::Active);
+        assert_eq!(runtime.network.away_network, None);
         assert_eq!(runtime.mesh.network(), joined);
         assert!(
             runtime.presence_events.is_empty(),
@@ -4225,13 +4028,12 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         allow_session(runtime);
         let id = create_active_network(runtime, "home");
-        runtime.network_presence = NetworkPresence::Left;
-        runtime
-            .on_control_event(Event::NetworkPrepared { id: id.clone() })
-            .await;
-        assert_eq!(runtime.network_presence, NetworkPresence::Active);
+        runtime.network.network_presence = NetworkPresence::Left;
+        dispatch::on_control_event(runtime, Event::NetworkPrepared { id: id.clone() }).await;
+        assert_eq!(runtime.network.network_presence, NetworkPresence::Active);
         assert_eq!(
             runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
@@ -4249,16 +4051,17 @@ mod runtime_event_tests {
         allow_session(runtime);
         let closed = create_active_network(runtime, "home");
         runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
             .close_active(1)
             .expect("close active");
-        runtime.network_presence = NetworkPresence::Closed;
-        runtime.session.capture_intent = CaptureIntent::On;
-        runtime.local_capture = true;
+        runtime.network.network_presence = NetworkPresence::Closed;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.local_capture = true;
         let local = runtime.local;
-        runtime.focus = PeerId([0xc0; 16]);
+        runtime.focus_state.focus = PeerId([0xc0; 16]);
         runtime
             .leases
             .begin_outbound(PeerId([0xc1; 16]), 4, Runtime::now_ms(), LEASE_TTL_MS)
@@ -4274,16 +4077,20 @@ mod runtime_event_tests {
             .on_peer_paired(PeerId([0xc2; 16]), joined.clone(), false)
             .await;
 
-        assert_eq!(runtime.network_presence, NetworkPresence::Active);
-        assert_eq!(runtime.focus, local);
-        assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
+        assert_eq!(runtime.network.network_presence, NetworkPresence::Active);
+        assert_eq!(runtime.focus_state.focus, local);
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::Off
+        );
         assert!(runtime.leases.outbound().is_none());
         assert_eq!(runtime.mesh.network(), joined);
-        assert_eq!(runtime.away_network, None);
+        assert_eq!(runtime.network.away_network, None);
     }
 
     fn add_test_peer(runtime: &mut Runtime, network: &str, peer: PeerId, name: &str) {
         runtime
+            .network
             .peer_store
             .lock()
             .expect("peer store mutex")
@@ -4307,12 +4114,12 @@ mod runtime_event_tests {
         let dormant_peer = PeerId([0xe2; 16]);
         add_test_peer(runtime, &active, active_peer, "active-peer");
         add_test_peer(runtime, &dormant, dormant_peer, "dormant-peer");
-        runtime.connected.insert(active_peer);
+        runtime.network.connected.insert(active_peer);
         runtime.mesh.set_network(active.clone());
-        runtime.session.capture_intent = CaptureIntent::On;
-        runtime.local_capture = true;
-        runtime.focus = active_peer;
-        runtime.away_network = Some(dormant.clone());
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.local_capture = true;
+        runtime.focus_state.focus = active_peer;
+        runtime.network.away_network = Some(dormant.clone());
         runtime
             .leases
             .begin_outbound(active_peer, 4, Runtime::now_ms(), LEASE_TTL_MS)
@@ -4322,20 +4129,27 @@ mod runtime_event_tests {
         runtime.on_network_leave(dormant.clone(), reply_tx).await;
         assert!(reply_rx.await.expect("leave reply").ok);
 
-        let state = runtime.network_state.lock().expect("network state mutex");
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
         assert_eq!(state.active(), Some(active.as_str()));
         assert!(state.store().get(&active).is_some());
         assert!(state.store().get(&dormant).is_none());
         drop(state);
-        assert_eq!(runtime.network_presence, NetworkPresence::Active);
-        assert_eq!(runtime.session.capture_intent, CaptureIntent::On);
-        assert!(runtime.local_capture);
-        assert_eq!(runtime.focus, active_peer);
+        assert_eq!(runtime.network.network_presence, NetworkPresence::Active);
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::On
+        );
+        assert!(runtime.session_state.local_capture);
+        assert_eq!(runtime.focus_state.focus, active_peer);
         assert!(runtime.leases.outbound().is_some());
         assert_eq!(runtime.mesh.network(), active);
-        assert!(runtime.connected.contains(&active_peer));
-        assert_eq!(runtime.away_network, None);
-        let store = runtime.peer_store.lock().expect("peer store mutex");
+        assert!(runtime.network.connected.contains(&active_peer));
+        assert_eq!(runtime.network.away_network, None);
+        let store = runtime.network.peer_store.lock().expect("peer store mutex");
         assert!(store.get_in(&active, active_peer).is_some());
         assert!(store.get_in(&dormant, dormant_peer).is_none());
     }
@@ -4351,12 +4165,12 @@ mod runtime_event_tests {
         let dormant_peer = PeerId([0xe4; 16]);
         add_test_peer(runtime, &active, active_peer, "active-peer");
         add_test_peer(runtime, &dormant, dormant_peer, "dormant-peer");
-        runtime.connected.insert(active_peer);
+        runtime.network.connected.insert(active_peer);
         runtime.mesh.set_network(active.clone());
-        runtime.session.capture_intent = CaptureIntent::On;
-        runtime.local_capture = true;
-        runtime.focus = active_peer;
-        runtime.away_network = Some(dormant.clone());
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.local_capture = true;
+        runtime.focus_state.focus = active_peer;
+        runtime.network.away_network = Some(dormant.clone());
         runtime
             .leases
             .begin_outbound(active_peer, 5, Runtime::now_ms(), LEASE_TTL_MS)
@@ -4366,7 +4180,11 @@ mod runtime_event_tests {
         runtime.on_network_close(dormant.clone(), reply_tx).await;
         assert!(reply_rx.await.expect("close reply").ok);
 
-        let state = runtime.network_state.lock().expect("network state mutex");
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
         assert_eq!(state.active(), Some(active.as_str()));
         assert!(
             state
@@ -4382,15 +4200,18 @@ mod runtime_event_tests {
             Some(2)
         );
         drop(state);
-        assert_eq!(runtime.network_presence, NetworkPresence::Active);
-        assert_eq!(runtime.session.capture_intent, CaptureIntent::On);
-        assert!(runtime.local_capture);
-        assert_eq!(runtime.focus, active_peer);
+        assert_eq!(runtime.network.network_presence, NetworkPresence::Active);
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::On
+        );
+        assert!(runtime.session_state.local_capture);
+        assert_eq!(runtime.focus_state.focus, active_peer);
         assert!(runtime.leases.outbound().is_some());
         assert_eq!(runtime.mesh.network(), active);
-        assert!(runtime.connected.contains(&active_peer));
-        assert_eq!(runtime.away_network, None);
-        let store = runtime.peer_store.lock().expect("peer store mutex");
+        assert!(runtime.network.connected.contains(&active_peer));
+        assert_eq!(runtime.network.away_network, None);
+        let store = runtime.network.peer_store.lock().expect("peer store mutex");
         assert!(store.get_in(&active, active_peer).is_some());
         assert!(store.get_in(&dormant, dormant_peer).is_none());
     }
@@ -4403,7 +4224,11 @@ mod runtime_event_tests {
         let active = create_active_network(runtime, "home");
         let dormant = join_network(runtime, "office");
         {
-            let mut state = runtime.network_state.lock().expect("network state mutex");
+            let mut state = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
             state.activate(&dormant).expect("activate dormant setup");
             state
                 .raise_membership_epoch(2)
@@ -4415,10 +4240,10 @@ mod runtime_event_tests {
         let stranger = PeerId([0xe7; 16]);
         add_test_peer(runtime, &active, active_peer, "active-peer");
         add_test_peer(runtime, &dormant, dormant_peer, "dormant-peer");
-        runtime.connected.insert(active_peer);
+        runtime.network.connected.insert(active_peer);
         runtime.mesh.set_network(active.clone());
-        runtime.network_presence = NetworkPresence::Active;
-        runtime.away_network = Some(dormant.clone());
+        runtime.network.network_presence = NetworkPresence::Active;
+        runtime.network.away_network = Some(dormant.clone());
 
         // Non-member and stale closures are ignored. A member closure whose
         // epoch equals the locally advanced epoch is still valid.
@@ -4430,6 +4255,7 @@ mod runtime_event_tests {
             .await;
         assert!(
             runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
@@ -4441,7 +4267,11 @@ mod runtime_event_tests {
         runtime
             .on_remote_network_closed(dormant_peer, dormant.clone(), 2, hex(&dormant_peer.0))
             .await;
-        let state = runtime.network_state.lock().expect("network state mutex");
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
         assert_eq!(state.active(), Some(active.as_str()));
         assert!(
             state
@@ -4457,11 +4287,11 @@ mod runtime_event_tests {
             Some(3)
         );
         drop(state);
-        assert_eq!(runtime.network_presence, NetworkPresence::Active);
+        assert_eq!(runtime.network.network_presence, NetworkPresence::Active);
         assert_eq!(runtime.mesh.network(), active);
-        assert!(runtime.connected.contains(&active_peer));
-        assert_eq!(runtime.away_network, None);
-        let store = runtime.peer_store.lock().expect("peer store mutex");
+        assert!(runtime.network.connected.contains(&active_peer));
+        assert_eq!(runtime.network.away_network, None);
+        let store = runtime.network.peer_store.lock().expect("peer store mutex");
         assert!(store.get_in(&active, active_peer).is_some());
         assert!(store.get_in(&dormant, dormant_peer).is_none());
     }
@@ -4475,13 +4305,14 @@ mod runtime_event_tests {
         let home = join_network(closer, "home");
         assert!(
             closer
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
                 .close_network(&home, 5)
                 .expect("close dormant home")
         );
-        let tombstones = closer.closed_network_tombstones();
+        let tombstones = closer.network.closed_network_tombstones();
         assert_eq!(tombstones.len(), 1, "active network is not a tombstone");
         match &tombstones[0] {
             MeshMessage::NetworkClosed { network, epoch, by } => {
@@ -4500,7 +4331,11 @@ mod runtime_event_tests {
         assert_eq!(receiver_office, office);
         assert_eq!(receiver_home, home);
         {
-            let mut state = receiver.network_state.lock().expect("network state mutex");
+            let mut state = receiver
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
             state
                 .activate(&receiver_home)
                 .expect("activate home for epoch setup");
@@ -4512,13 +4347,17 @@ mod runtime_event_tests {
                 .expect("restore active office");
         }
         add_test_peer(receiver, &receiver_home, closer.local, "closer");
-        receiver.connected.insert(closer.local);
+        receiver.network.connected.insert(closer.local);
         receiver.mesh.set_network(receiver_office.clone());
         receiver
             .on_mesh_message(closer.local, receiver_office.clone(), tombstones[0].clone())
             .await;
         {
-            let state = receiver.network_state.lock().expect("network state mutex");
+            let state = receiver
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
             assert_eq!(state.active(), Some(receiver_office.as_str()));
             let home_record = state.store().get(&receiver_home).expect("home record");
             assert!(home_record.closed);
@@ -4530,7 +4369,11 @@ mod runtime_event_tests {
             .on_network_snapshot(closer.local, receiver_home.clone(), 100, vec![], None)
             .await;
         let topology = limina_layout::Topology::empty(receiver.local, "test-node").announcement();
-        let mut state = receiver.network_state.lock().expect("network state mutex");
+        let mut state = receiver
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
         assert!(
             state
                 .store()
@@ -4554,27 +4397,35 @@ mod runtime_event_tests {
         allow_session(runtime);
         let home = create_active_network(runtime, "home");
         {
-            let mut state = runtime.network_state.lock().expect("network state mutex");
+            let mut state = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
             state
                 .raise_membership_epoch(3)
                 .expect("advance active epoch");
         }
         let member = PeerId([0xe8; 16]);
         add_test_peer(runtime, &home, member, "member");
-        runtime.connected.insert(member);
+        runtime.network.connected.insert(member);
         runtime.mesh.set_network(home.clone());
-        runtime.network_presence = NetworkPresence::Active;
-        runtime.away_network = Some("stale-away".to_owned());
+        runtime.network.network_presence = NetworkPresence::Active;
+        runtime.network.away_network = Some("stale-away".to_owned());
 
         runtime
             .on_remote_network_closed(member, home.clone(), 2, hex(&member.0))
             .await;
 
-        assert_eq!(runtime.network_presence, NetworkPresence::Closed);
-        assert_eq!(runtime.away_network, None);
+        assert_eq!(runtime.network.network_presence, NetworkPresence::Closed);
+        assert_eq!(runtime.network.away_network, None);
         assert_eq!(runtime.mesh.network(), "__inactive__");
-        assert!(runtime.connected.is_empty());
-        let state = runtime.network_state.lock().expect("network state mutex");
+        assert!(runtime.network.connected.is_empty());
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
         assert_eq!(state.active(), None);
         assert!(state.topology().is_none());
         let closed = state.store().get(&home).expect("home tombstone");
@@ -4582,6 +4433,7 @@ mod runtime_event_tests {
         assert_eq!(closed.membership_epoch, 4);
         assert!(
             !runtime
+                .network
                 .peer_store
                 .lock()
                 .expect("peer store mutex")
@@ -4591,6 +4443,7 @@ mod runtime_event_tests {
         let topology = limina_layout::Topology::empty(runtime.local, "test-node").announcement();
         assert!(
             runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
@@ -4612,6 +4465,7 @@ mod runtime_event_tests {
             .with_network(network.to_owned())
             .expect("network membership");
         runtime
+            .network
             .peer_store
             .lock()
             .expect("peer store mutex")
@@ -4629,7 +4483,7 @@ mod runtime_event_tests {
             "test-node",
             7381,
         )));
-        runtime.discovery_announcement = Some(shared.clone());
+        runtime.network.discovery_announcement = Some(shared.clone());
 
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime
@@ -4637,6 +4491,7 @@ mod runtime_event_tests {
             .await;
         assert!(reply_rx.await.expect("create reply").ok);
         let home = runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -4720,6 +4575,7 @@ mod runtime_event_tests {
             .await;
         assert!(reply_rx.await.expect("create temporary reply").ok);
         let temporary = runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -4748,7 +4604,11 @@ mod runtime_event_tests {
         let _c_record = add_snapshot_peer(runtime, &home, c, "peer-c");
         let d_record = add_snapshot_peer(runtime, &home, d, "peer-d");
         {
-            let mut state = runtime.network_state.lock().expect("network state mutex");
+            let mut state = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
             let mut local_topology = limina_layout::Topology::empty(local, "test-node");
             local_topology.upsert_node(b, "peer-b").expect("b node");
             local_topology.upsert_node(c, "peer-c").expect("c node");
@@ -4782,7 +4642,11 @@ mod runtime_event_tests {
             .await;
 
         let merged = {
-            let state = runtime.network_state.lock().expect("network state mutex");
+            let state = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
             assert_eq!(
                 state
                     .store()
@@ -4808,18 +4672,18 @@ mod runtime_event_tests {
                 .any(|edge| edge.from == b && edge.side == Side::Right && edge.to == d)
         );
         {
-            let store = runtime.peer_store.lock().expect("peer store mutex");
+            let store = runtime.network.peer_store.lock().expect("peer store mutex");
             assert!(store.contains_in(&home, b));
             assert!(store.contains_in(&home, c));
             assert!(store.contains_in(&home, d));
         }
 
         let snapshot = build_snapshot(
-            &runtime.network_state,
-            &runtime.peer_store,
+            &runtime.network.network_state,
+            &runtime.network.peer_store,
             runtime.local,
-            &runtime.name,
-            runtime.identity.tls().cert_der(),
+            &runtime.network.name,
+            runtime.network.identity.tls().cert_der(),
         )
         .expect("merged snapshot");
         let MeshMessage::NetworkSnapshot {
@@ -4836,6 +4700,7 @@ mod runtime_event_tests {
             .await;
         assert_eq!(
             runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
@@ -4847,6 +4712,7 @@ mod runtime_event_tests {
         );
 
         let before_stale = runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -4862,7 +4728,11 @@ mod runtime_event_tests {
                 Some(incoming_announcement),
             )
             .await;
-        let after_stale = runtime.network_state.lock().expect("network state mutex");
+        let after_stale = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
         assert_eq!(
             after_stale.topology().expect("topology").announcement(),
             before_stale
@@ -4878,11 +4748,11 @@ mod runtime_event_tests {
 
     fn snapshot_parts(runtime: &Runtime) -> (u64, Vec<MemberInfo>, Option<TopologyAnnounce>) {
         match build_snapshot(
-            &runtime.network_state,
-            &runtime.peer_store,
+            &runtime.network.network_state,
+            &runtime.network.peer_store,
             runtime.local,
-            &runtime.name,
-            runtime.identity.tls().cert_der(),
+            &runtime.network.name,
+            runtime.network.identity.tls().cert_der(),
         )
         .expect("snapshot")
         {
@@ -4906,8 +4776,8 @@ mod runtime_event_tests {
         assert_eq!(network, join_network(&mut b_node.runtime, "home"));
         let a = a_node.runtime.local;
         let b = b_node.runtime.local;
-        a_node.runtime.name = "node-a".to_owned();
-        b_node.runtime.name = "node-b".to_owned();
+        a_node.runtime.network.name = "node-a".to_owned();
+        b_node.runtime.network.name = "node-b".to_owned();
         let c = PeerId([0xf7; 16]);
         let d = PeerId([0xf8; 16]);
         add_snapshot_peer(&mut a_node.runtime, &network, b, "node-b");
@@ -4917,6 +4787,7 @@ mod runtime_event_tests {
         {
             let mut state = a_node
                 .runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex");
@@ -4930,6 +4801,7 @@ mod runtime_event_tests {
         {
             let mut state = b_node
                 .runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex");
@@ -4954,6 +4826,7 @@ mod runtime_event_tests {
             .await;
         let merged_a = a_node
             .runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -4963,6 +4836,7 @@ mod runtime_event_tests {
         let (merged_b, epoch_b2, nodes_b) = {
             let state = b_node
                 .runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex");
@@ -4992,6 +4866,7 @@ mod runtime_event_tests {
             .await;
         let state = a_node
             .runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex");
@@ -5005,6 +4880,7 @@ mod runtime_event_tests {
         assert!(
             b_node
                 .runtime
+                .network
                 .peer_store
                 .lock()
                 .expect("peer store mutex")
@@ -5013,6 +4889,7 @@ mod runtime_event_tests {
         assert!(
             a_node
                 .runtime
+                .network
                 .peer_store
                 .lock()
                 .expect("peer store mutex")
@@ -5034,7 +4911,11 @@ mod runtime_event_tests {
         let departed_record = add_snapshot_peer(runtime, &home, departed, "peer-left");
         let joined_record = add_snapshot_peer(runtime, &home, joined, "peer-joined");
         {
-            let mut state = runtime.network_state.lock().expect("network state mutex");
+            let mut state = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
             let mut topology = limina_layout::Topology::empty(local, "test-node");
             topology.upsert_node(b, "peer-b").expect("b node");
             topology
@@ -5049,6 +4930,7 @@ mod runtime_event_tests {
             .await;
         assert!(
             runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
@@ -5056,12 +4938,14 @@ mod runtime_event_tests {
                 .contains(&departed)
         );
         let current_epoch = runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
             .membership_epoch();
         {
             let path = runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
@@ -5114,7 +4998,11 @@ mod runtime_event_tests {
             .await;
 
         {
-            let state = runtime.network_state.lock().expect("network state mutex");
+            let state = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
             let nodes: std::collections::HashSet<PeerId> = state
                 .topology()
                 .expect("topology")
@@ -5132,13 +5020,14 @@ mod runtime_event_tests {
             );
         }
         {
-            let store = runtime.peer_store.lock().expect("peer store mutex");
+            let store = runtime.network.peer_store.lock().expect("peer store mutex");
             assert!(!store.contains_in(&home, departed));
             assert!(store.contains_in(&home, joined));
         }
 
         // A genuinely newer epoch may re-admit the former member.
         let next_epoch = runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -5165,7 +5054,11 @@ mod runtime_event_tests {
                 Some(readmit_topology.announcement()),
             )
             .await;
-        let state = runtime.network_state.lock().expect("network state mutex");
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
         assert!(
             state
                 .topology()
@@ -5185,6 +5078,7 @@ mod runtime_event_tests {
         drop(state);
         assert!(
             runtime
+                .network
                 .peer_store
                 .lock()
                 .expect("peer store mutex")
@@ -5203,7 +5097,11 @@ mod runtime_event_tests {
         let stranger = PeerId([0xf5; 16]);
         let b_record = add_snapshot_peer(runtime, &home, b, "peer-b");
         {
-            let mut state = runtime.network_state.lock().expect("network state mutex");
+            let mut state = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
             let mut topology = limina_layout::Topology::empty(local, "test-node");
             topology.upsert_node(b, "peer-b").expect("b node");
             state
@@ -5211,11 +5109,13 @@ mod runtime_event_tests {
                 .expect("topology");
         }
         let epoch_before = runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
             .membership_epoch();
         let topology_before = runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -5242,7 +5142,11 @@ mod runtime_event_tests {
         runtime
             .on_network_snapshot(b, home.clone(), epoch_before + 1, vec![malformed], None)
             .await;
-        let state = runtime.network_state.lock().expect("network state mutex");
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
         assert_eq!(state.membership_epoch(), epoch_before);
         assert_eq!(
             state.topology().expect("topology").announcement(),
@@ -5250,6 +5154,7 @@ mod runtime_event_tests {
         );
         assert!(
             !runtime
+                .network
                 .peer_store
                 .lock()
                 .expect("peer store mutex")
@@ -5265,6 +5170,7 @@ mod runtime_event_tests {
         let home = create_active_network(runtime, "home");
         let peer = PeerId([0xbe; 16]);
         runtime
+            .network
             .peer_store
             .lock()
             .expect("peer store mutex")
@@ -5287,22 +5193,24 @@ mod runtime_event_tests {
                 .expect("link peer");
             announcement.author = remote_author;
             runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
                 .replace_topology(announcement)
                 .expect("remote-authored topology");
         }
-        runtime.network_presence = NetworkPresence::Away;
+        runtime.network.network_presence = NetworkPresence::Away;
 
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime.on_resume_network(reply_tx).await;
         let reply = reply_rx.await.expect("resume reply");
         assert!(reply.ok);
-        assert_eq!(runtime.network_presence, NetworkPresence::Active);
-        assert!(runtime.connected.is_empty());
+        assert_eq!(runtime.network.network_presence, NetworkPresence::Active);
+        assert!(runtime.network.connected.is_empty());
         assert!(
             runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
@@ -5315,7 +5223,7 @@ mod runtime_event_tests {
             .on_connected(peer, "peer".to_owned(), home.clone())
             .await;
 
-        assert!(runtime.connected.contains(&peer));
+        assert!(runtime.network.connected.contains(&peer));
         assert!(
             runtime
                 .presence_events
@@ -5342,6 +5250,7 @@ mod runtime_event_tests {
         let author = PeerId([0xc5; 16]);
         for (peer, name) in [(sender, "sender"), (author, "author")] {
             runtime
+                .network
                 .peer_store
                 .lock()
                 .expect("peer store mutex")
@@ -5354,7 +5263,11 @@ mod runtime_event_tests {
                 .expect("store peer");
         }
         let announcement = {
-            let mut state = runtime.network_state.lock().expect("network state mutex");
+            let mut state = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
             state.add_member(sender, "sender").expect("sender node");
             state.add_member(author, "author").expect("author node");
             let mut announcement = state.topology().expect("topology").announcement();
@@ -5367,6 +5280,7 @@ mod runtime_event_tests {
             .on_topology_message(sender, home.clone(), announcement)
             .await;
         let stored = runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -5385,7 +5299,11 @@ mod runtime_event_tests {
         let home = create_active_network(runtime, "home");
         let peer = PeerId([0xc6; 16]);
         {
-            let mut state = runtime.network_state.lock().expect("network state mutex");
+            let mut state = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
             state.add_member(peer, "peer").expect("peer node");
             state
                 .set_presence(peer, NodePresence::Away)
@@ -5394,6 +5312,7 @@ mod runtime_event_tests {
         runtime.on_disconnected(peer, home).await;
         assert_eq!(
             runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
@@ -5412,6 +5331,7 @@ mod runtime_event_tests {
         let home = create_active_network(runtime, "home");
         let peer = PeerId([0xc3; 16]);
         runtime
+            .network
             .peer_store
             .lock()
             .expect("peer store mutex")
@@ -5422,7 +5342,7 @@ mod runtime_event_tests {
                     .expect("network membership"),
             )
             .expect("store peer");
-        runtime.network_presence = NetworkPresence::Left;
+        runtime.network.network_presence = NetworkPresence::Left;
 
         runtime
             .on_connected(peer, "peer".to_owned(), home.clone())
@@ -5439,6 +5359,7 @@ mod runtime_event_tests {
         );
         assert_eq!(
             runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
@@ -5453,8 +5374,8 @@ mod runtime_event_tests {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
-        runtime.session.capture_intent = CaptureIntent::On;
-        runtime.local_capture = true;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.local_capture = true;
         let local = runtime.local;
         let target = PeerId([0xab; 16]);
         let now = Runtime::now_ms();
@@ -5466,28 +5387,32 @@ mod runtime_event_tests {
             .leases
             .activate_outbound(target, 7, now, LEASE_TTL_MS)
             .expect("active outbound");
-        runtime.focus = target;
+        runtime.focus_state.focus = target;
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        runtime
-            .on_control_event(Event::Capture {
+        dispatch::on_control_event(
+            runtime,
+            Event::Capture {
                 enabled: false,
                 reply: reply_tx,
-            })
-            .await;
+            },
+        )
+        .await;
         let reply = reply_rx.await.expect("capture off reply");
         assert!(reply.ok);
         assert_eq!(reply.message, "capture suspended");
         assert!(runtime.leases.outbound().is_none());
-        assert_eq!(runtime.focus, local);
+        assert_eq!(runtime.focus_state.focus, local);
         assert_eq!(runtime.released_outbounds, vec![(target, 7)]);
 
-        runtime
-            .on_control_event(Event::Capture {
+        dispatch::on_control_event(
+            runtime,
+            Event::Capture {
                 enabled: false,
                 reply: oneshot::channel().0,
-            })
-            .await;
+            },
+        )
+        .await;
         assert_eq!(
             runtime.released_outbounds,
             vec![(target, 7)],
@@ -5500,8 +5425,8 @@ mod runtime_event_tests {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
-        runtime.session.capture_intent = CaptureIntent::On;
-        runtime.local_capture = true;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.local_capture = true;
         let local = runtime.local;
         let source = PeerId([0xcd; 16]);
         runtime
@@ -5510,12 +5435,14 @@ mod runtime_event_tests {
             .expect("inbound lease");
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        runtime
-            .on_control_event(Event::Capture {
+        dispatch::on_control_event(
+            runtime,
+            Event::Capture {
                 enabled: false,
                 reply: reply_tx,
-            })
-            .await;
+            },
+        )
+        .await;
         let reply = reply_rx.await.expect("capture off reply");
         assert!(reply.ok);
         assert_eq!(
@@ -5595,6 +5522,7 @@ mod runtime_event_tests {
             .expect("inbound lease");
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime
+            .edge_state
             .handoff
             .target
             .begin(
@@ -5607,15 +5535,15 @@ mod runtime_event_tests {
                 reply_tx,
             )
             .expect("pending handoff");
-        runtime.entry_edge = Some(Side::Right);
-        runtime.entry_edge_armed = true;
+        runtime.edge_state.entry_edge = Some(Side::Right);
+        runtime.edge_state.entry_edge_armed = true;
 
         runtime.on_local_activity(false).await;
 
         let reply = reply_rx.await.expect("pending handoff reply");
         assert!(!reply.ok);
-        assert!(runtime.handoff.target.pending().is_none());
-        assert!(runtime.entry_edge.is_none());
+        assert!(runtime.edge_state.handoff.target.pending().is_none());
+        assert!(runtime.edge_state.entry_edge.is_none());
         assert_eq!(
             runtime.leases.inbound().map(|lease| lease.source),
             Some(source)
@@ -5684,7 +5612,7 @@ mod runtime_event_tests {
                 .inbound_allows(peer_b, 20, Runtime::now_ms())
                 .is_ok()
         );
-        assert_eq!(runtime.focus, runtime.local);
+        assert_eq!(runtime.focus_state.focus, runtime.local);
 
         runtime.on_local_activity(true).await;
         runtime.on_local_activity(false).await;
@@ -5927,7 +5855,7 @@ mod runtime_event_tests {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
-        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
         runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
         let local = runtime.local;
         let peer_a = PeerId([0xa7; 16]);
@@ -5998,6 +5926,7 @@ mod runtime_event_tests {
             .expect("B claim");
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime
+            .edge_state
             .handoff
             .target
             .begin(
@@ -6010,13 +5939,13 @@ mod runtime_event_tests {
                 reply_tx,
             )
             .expect("pending handoff");
-        runtime.pending_handoff_source = Some(peer_a);
+        runtime.edge_state.pending_handoff_source = Some(peer_a);
         tokio::time::sleep(Duration::from_millis(10)).await;
         runtime.on_focus_tick().await;
         let reply = reply_rx.await.expect("pending handoff reply");
         assert!(!reply.ok);
-        assert!(runtime.handoff.target.pending().is_none());
-        assert!(runtime.pending_handoff_source.is_none());
+        assert!(runtime.edge_state.handoff.target.pending().is_none());
+        assert!(runtime.edge_state.pending_handoff_source.is_none());
         assert!(runtime.leases.inbound_for(peer_a).is_none());
         assert!(runtime.leases.inbound_for(peer_b).is_some());
     }
@@ -6232,6 +6161,7 @@ mod runtime_event_tests {
             .leases
             .set_conflict_mode(limina_config::ConflictMode::BlendConcurrent);
         let network = runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -6251,12 +6181,12 @@ mod runtime_event_tests {
                 limina_config::ConflictMode::BlendConcurrent,
             )
             .expect("A claim");
-        runtime.connected.insert(peer_c);
+        runtime.network.connected.insert(peer_c);
         runtime
             .on_pointer(peer_c, network, 7, 1, vec![rel_event(0, 3)])
             .await;
         assert!(runtime.last_input_reject.is_none());
-        assert_eq!(runtime.early_pointer.len(), 1);
+        assert_eq!(runtime.edge_state.early_pointer.len(), 1);
         runtime
             .on_lease_claim(
                 peer_c,
@@ -6452,8 +6382,8 @@ mod runtime_event_tests {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
-        runtime.session.capture_intent = CaptureIntent::On;
-        runtime.local_capture = true;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.local_capture = true;
         let from = PeerId([0xca; 16]);
         let next = PeerId([0xcb; 16]);
         runtime
@@ -6464,8 +6394,8 @@ mod runtime_event_tests {
             .leases
             .activate_outbound(from, 7, Runtime::now_ms(), LEASE_TTL_MS)
             .expect("active outbound");
-        runtime.connected.insert(from);
-        runtime.handoff.pending = Some(PendingHandoff {
+        runtime.network.connected.insert(from);
+        runtime.edge_state.handoff.pending = Some(PendingHandoff {
             from,
             from_epoch: 7,
             next,
@@ -6473,24 +6403,26 @@ mod runtime_event_tests {
             handoff_id: 9,
             deadline: Instant::now() + Duration::from_secs(1),
         });
-        runtime.handoff.buffer.push(InputEvent {
+        runtime.edge_state.handoff.buffer.push(InputEvent {
             kind: 1,
             code: 30,
             value: 1,
         });
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        runtime
-            .on_control_event(Event::Capture {
+        dispatch::on_control_event(
+            runtime,
+            Event::Capture {
                 enabled: false,
                 reply: reply_tx,
-            })
-            .await;
+            },
+        )
+        .await;
         let reply = reply_rx.await.expect("capture off reply");
         assert!(reply.ok);
-        assert!(runtime.handoff.pending.is_none());
+        assert!(runtime.edge_state.handoff.pending.is_none());
         assert!(
-            runtime.handoff.buffer.is_empty(),
+            runtime.edge_state.handoff.buffer.is_empty(),
             "the buffered frame must be discarded"
         );
         assert!(
@@ -6511,7 +6443,6 @@ mod runtime_event_tests {
             apply: _apply,
             critical,
             warp: _warp,
-            clipboard: _,
         } = fake_helper();
         let responder = tokio::spawn(async move {
             let mut critical = critical;
@@ -6524,16 +6455,18 @@ mod runtime_event_tests {
             (first, acked, critical)
         });
         let mut node = test_node(Some(handle)).await;
-        node.runtime.session.capture_intent = CaptureIntent::On;
-        node.runtime.local_capture = true;
+        node.runtime.session_state.session.capture_intent = CaptureIntent::On;
+        node.runtime.session_state.local_capture = true;
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        node.runtime
-            .on_control_event(Event::Capture {
+        dispatch::on_control_event(
+            &mut node.runtime,
+            Event::Capture {
                 enabled: false,
                 reply: reply_tx,
-            })
-            .await;
+            },
+        )
+        .await;
         let reply = reply_rx.await.expect("capture off reply");
         assert!(reply.ok);
         assert_eq!(reply.message, "capture suspended");
@@ -6556,12 +6489,14 @@ mod runtime_event_tests {
 
         // Repeating the command is a reply-only no-op.
         let (reply_tx, reply_rx) = oneshot::channel();
-        node.runtime
-            .on_control_event(Event::Capture {
+        dispatch::on_control_event(
+            &mut node.runtime,
+            Event::Capture {
                 enabled: false,
                 reply: reply_tx,
-            })
-            .await;
+            },
+        )
+        .await;
         let reply = reply_rx.await.expect("repeated capture off reply");
         assert!(reply.ok);
         assert_eq!(reply.message, "capture already suspended");
@@ -6578,37 +6513,41 @@ mod runtime_event_tests {
             apply: _apply,
             critical,
             warp: _warp,
-            clipboard: _,
         } = fake_helper();
         let mut critical = critical;
         let mut node = test_node(Some(handle)).await;
 
         // Capture-on checks the active network before the session gate.
         let (reply_tx, reply_rx) = oneshot::channel();
-        node.runtime
-            .on_control_event(Event::Capture {
+        dispatch::on_control_event(
+            &mut node.runtime,
+            Event::Capture {
                 enabled: true,
                 reply: reply_tx,
-            })
-            .await;
+            },
+        )
+        .await;
         let reply = reply_rx.await.expect("networkless capture reply");
         assert!(!reply.ok);
         assert_eq!(reply.code, Some(ReplyCode::NoActiveNetwork));
         assert_eq!(reply.message, "no active network");
 
         node.runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
             .create_active("test-network")
             .expect("active test network");
         let (reply_tx, reply_rx) = oneshot::channel();
-        node.runtime
-            .on_control_event(Event::Capture {
+        dispatch::on_control_event(
+            &mut node.runtime,
+            Event::Capture {
                 enabled: true,
                 reply: reply_tx,
-            })
-            .await;
+            },
+        )
+        .await;
         let reply = reply_rx.await.expect("locked capture reply");
         assert!(!reply.ok);
         assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
@@ -6625,18 +6564,20 @@ mod runtime_event_tests {
                 .enabled
         );
 
-        node.runtime.session.platform_session = PlatformSession::Allowed;
-        node.runtime.session.logind_lockdown = false;
-        node.runtime.network_presence = NetworkPresence::Active;
-        node.runtime.focus = PeerId([0x22; 16]);
+        node.runtime.session_state.session.platform_session = PlatformSession::Allowed;
+        node.runtime.session_state.session.logind_lockdown = false;
+        node.runtime.network.network_presence = NetworkPresence::Active;
+        node.runtime.focus_state.focus = PeerId([0x22; 16]);
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        node.runtime
-            .on_control_event(Event::Capture {
+        dispatch::on_control_event(
+            &mut node.runtime,
+            Event::Capture {
                 enabled: true,
                 reply: reply_tx,
-            })
-            .await;
+            },
+        )
+        .await;
         let reply = reply_rx.await.expect("accepted capture reply");
         assert!(reply.ok);
         assert_eq!(reply.message, "capture resumed");
@@ -6651,12 +6592,14 @@ mod runtime_event_tests {
 
         // A repeated capture-on does not issue a second grab.
         let (reply_tx, reply_rx) = oneshot::channel();
-        node.runtime
-            .on_control_event(Event::Capture {
+        dispatch::on_control_event(
+            &mut node.runtime,
+            Event::Capture {
                 enabled: true,
                 reply: reply_tx,
-            })
-            .await;
+            },
+        )
+        .await;
         let reply = reply_rx.await.expect("repeated capture reply");
         assert!(reply.ok);
         assert!(
@@ -6679,21 +6622,22 @@ mod runtime_event_tests {
             apply: _apply,
             critical: _critical,
             warp: _warp,
-            clipboard: _,
         } = fake_helper();
         let mut node = test_node(Some(handle)).await;
 
         // Without an active network the edge command is suspended before any
         // layout resolution happens.
         let (reply_tx, reply_rx) = oneshot::channel();
-        node.runtime
-            .on_control_event(Event::Edge {
+        dispatch::on_control_event(
+            &mut node.runtime,
+            Event::Edge {
                 output: 0,
                 side: Side::Right,
                 along: 500,
                 reply: reply_tx,
-            })
-            .await;
+            },
+        )
+        .await;
         let reply = reply_rx.await.expect("suspended edge reply");
         assert!(!reply.ok);
         assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
@@ -6701,13 +6645,15 @@ mod runtime_event_tests {
 
         allow_session(&mut node.runtime);
         node.runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
             .create_active("test-network")
             .expect("active test network");
-        node.runtime
-            .on_control_event(Event::OutputsReported {
+        dispatch::on_control_event(
+            &mut node.runtime,
+            Event::OutputsReported {
                 revision: 5,
                 outputs: vec![OutputAnnounce {
                     id: 0,
@@ -6718,8 +6664,9 @@ mod runtime_event_tests {
                     scale_milli: 1000,
                     seat: "seat-test".to_owned(),
                 }],
-            })
-            .await;
+            },
+        )
+        .await;
         {
             let status = node.runtime.shared_status.lock().expect("status mutex");
             let local = hex(&node.runtime.local.0);
@@ -6737,14 +6684,16 @@ mod runtime_event_tests {
         // The output exists but no topology edge maps it, so the hint resolves
         // to the explicit "no peer on that edge" reply.
         let (reply_tx, reply_rx) = oneshot::channel();
-        node.runtime
-            .on_control_event(Event::Edge {
+        dispatch::on_control_event(
+            &mut node.runtime,
+            Event::Edge {
                 output: 0,
                 side: Side::Right,
                 along: 500,
                 reply: reply_tx,
-            })
-            .await;
+            },
+        )
+        .await;
         let reply = reply_rx.await.expect("unmapped edge reply");
         assert!(!reply.ok);
         assert_eq!(reply.code, Some(ReplyCode::NoPeerOnEdge));
@@ -6759,7 +6708,6 @@ mod runtime_event_tests {
             apply: _apply,
             critical,
             mut warp,
-            clipboard: _,
         } = fake_helper();
         let mut critical = critical;
         let mut node = test_node(Some(handle)).await;
@@ -6847,7 +6795,7 @@ mod runtime_event_tests {
             .await;
         let local = hex(&runtime.local.0);
         let target_id = hex(&target.0);
-        let generation = runtime.generation as u32;
+        let generation = runtime.focus_state.generation as u32;
         runtime
             .on_lease_release(
                 target,
@@ -6874,17 +6822,17 @@ mod runtime_event_tests {
         assert_eq!(warp_generation, generation);
         assert_eq!(output, workspace);
         assert_eq!(entry, None);
-        assert!(runtime.warp_pending);
-        assert!(runtime.last_warp.is_some());
-        assert!(runtime.edge_suppressed_until.is_some());
-        runtime.edge_suppressed_until = None;
+        assert!(runtime.edge_state.warp_pending);
+        assert!(runtime.edge_state.last_warp.is_some());
+        assert!(runtime.edge_state.edge_suppressed_until.is_some());
+        runtime.edge_state.edge_suppressed_until = None;
         runtime.on_warp_started(generation);
         assert!(
-            runtime.edge_suppressed_until.is_some(),
+            runtime.edge_state.edge_suppressed_until.is_some(),
             "delayed helper warp start must re-arm synthetic edge suppression"
         );
         assert!(runtime.leases.outbound().is_none());
-        assert_eq!(runtime.focus, runtime.local);
+        assert_eq!(runtime.focus_state.focus, runtime.local);
     }
 
     #[tokio::test]
@@ -6906,6 +6854,7 @@ mod runtime_event_tests {
             .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
             .await;
         runtime
+            .network
             .layout
             .lock()
             .expect("layout mutex")
@@ -6985,7 +6934,7 @@ mod runtime_event_tests {
         runtime
             .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
             .await;
-        runtime.handoff.pending = Some(PendingHandoff {
+        runtime.edge_state.handoff.pending = Some(PendingHandoff {
             from: target,
             from_epoch: epoch,
             next,
@@ -7004,7 +6953,7 @@ mod runtime_event_tests {
                 500,
             )
             .await;
-        assert!(runtime.handoff.pending.is_none());
+        assert!(runtime.edge_state.handoff.pending.is_none());
         assert!(runtime.leases.outbound().is_none());
         assert!(warp.try_recv().is_err());
     }
@@ -7186,6 +7135,7 @@ mod runtime_event_tests {
         let mut node = test_node_with_network(None, "net", &local_listen).await;
         let runtime = &mut node.runtime;
         let network_id = runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -7198,7 +7148,7 @@ mod runtime_event_tests {
             _dir: _remote_dir,
         } = start_remote_mesh(runtime, local_listen, "net").await;
         allow_session(runtime);
-        runtime.connected.insert(peer);
+        runtime.network.connected.insert(peer);
         runtime
             .leases
             .accept_claim(runtime.local, peer, 7, Runtime::now_ms(), LEASE_TTL_MS)
@@ -7289,7 +7239,7 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         let target = PeerId([0xd1; 16]);
         manual_ready(runtime, target);
-        runtime.focus_watchdog.configure(true, 1_000, 2);
+        runtime.focus_state.focus_watchdog.configure(true, 1_000, 2);
         runtime.settings.watchdog_enabled = true;
         runtime.settings.watchdog_timeout_ms = 1_000;
 
@@ -7299,16 +7249,16 @@ mod runtime_event_tests {
             .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
             .await;
         assert!(reply_rx.await.expect("ack reply").ok);
-        assert_eq!(runtime.focus, target);
-        assert_eq!(runtime.watchdog_last_action, "");
+        assert_eq!(runtime.focus_state.focus, target);
+        assert_eq!(runtime.focus_state.watchdog_last_action, "");
 
         let reply = release_target(runtime).await;
         assert!(reply.ok);
-        runtime.flush_focus_recovery().await;
-        assert_eq!(runtime.focus, runtime.local);
+        focus::flush_focus_recovery(runtime).await;
+        assert_eq!(runtime.focus_state.focus, runtime.local);
         assert!(runtime.leases.outbound().is_none());
         assert!(runtime.leases.inbound().is_none());
-        assert_eq!(runtime.watchdog_last_action, "focus ping-pong");
+        assert_eq!(runtime.focus_state.watchdog_last_action, "focus ping-pong");
         assert_eq!(
             runtime
                 .shared_status
@@ -7326,10 +7276,10 @@ mod runtime_event_tests {
             .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
             .await;
         assert!(reply_rx.await.expect("ack reply").ok);
-        assert_eq!(runtime.focus, target);
-        assert_eq!(runtime.watchdog_last_action, "focus ping-pong");
+        assert_eq!(runtime.focus_state.focus, target);
+        assert_eq!(runtime.focus_state.watchdog_last_action, "focus ping-pong");
         assert!(release_target(runtime).await.ok);
-        assert_eq!(runtime.watchdog_last_action, "focus ping-pong");
+        assert_eq!(runtime.focus_state.watchdog_last_action, "focus ping-pong");
     }
 
     #[tokio::test]
@@ -7338,7 +7288,7 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         let target = PeerId([0xd6; 16]);
         manual_ready(runtime, target);
-        runtime.focus_watchdog.configure(true, 1_000, 1);
+        runtime.focus_state.focus_watchdog.configure(true, 1_000, 1);
         runtime.settings.watchdog_enabled = true;
 
         let reply_rx = operate(runtime, target).await;
@@ -7347,17 +7297,17 @@ mod runtime_event_tests {
             .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
             .await;
         let _ = reply_rx.await.expect("ack reply");
-        assert_eq!(runtime.focus, target);
+        assert_eq!(runtime.focus_state.focus, target);
         assert!(runtime.leases.outbound().is_some());
-        runtime.warp_pending = true;
-        runtime.deferred_pointer.push(rel_event(0, 1));
+        runtime.edge_state.warp_pending = true;
+        runtime.edge_state.deferred_pointer.push(rel_event(0, 1));
 
-        runtime.flush_focus_recovery().await;
-        assert_eq!(runtime.focus, runtime.local);
+        focus::flush_focus_recovery(runtime).await;
+        assert_eq!(runtime.focus_state.focus, runtime.local);
         assert!(runtime.leases.outbound().is_none());
-        assert!(!runtime.warp_pending);
-        assert!(runtime.deferred_pointer.is_empty());
-        assert_eq!(runtime.watchdog_last_action, "focus ping-pong");
+        assert!(!runtime.edge_state.warp_pending);
+        assert!(runtime.edge_state.deferred_pointer.is_empty());
+        assert_eq!(runtime.focus_state.watchdog_last_action, "focus ping-pong");
     }
 
     #[tokio::test]
@@ -7365,7 +7315,7 @@ mod runtime_event_tests {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
-        runtime.focus_watchdog.configure(true, 1_000, 1);
+        runtime.focus_state.focus_watchdog.configure(true, 1_000, 1);
         runtime.settings.watchdog_enabled = true;
         let peer = PeerId([0xd7; 16]);
         let local = hex(&runtime.local.0);
@@ -7375,10 +7325,10 @@ mod runtime_event_tests {
             .on_lease_claim(peer, local, source, 8, None, 500, 0, 0, 0, false)
             .await;
         assert!(runtime.leases.inbound().is_some());
-        runtime.flush_focus_recovery().await;
+        focus::flush_focus_recovery(runtime).await;
         assert!(runtime.leases.inbound().is_none());
-        assert_eq!(runtime.focus, runtime.local);
-        assert_eq!(runtime.watchdog_last_action, "focus ping-pong");
+        assert_eq!(runtime.focus_state.focus, runtime.local);
+        assert_eq!(runtime.focus_state.watchdog_last_action, "focus ping-pong");
     }
 
     #[tokio::test]
@@ -7387,7 +7337,7 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         let target = PeerId([0xd2; 16]);
         manual_ready(runtime, target);
-        runtime.focus_watchdog.configure(true, 1_000, 3);
+        runtime.focus_state.focus_watchdog.configure(true, 1_000, 3);
         runtime.settings.watchdog_enabled = true;
 
         let reply_rx = operate(runtime, target).await;
@@ -7398,8 +7348,8 @@ mod runtime_event_tests {
         assert!(reply_rx.await.expect("ack reply").ok);
         assert!(release_target(runtime).await.ok);
 
-        assert_eq!(runtime.focus, runtime.local);
-        assert_eq!(runtime.watchdog_last_action, "");
+        assert_eq!(runtime.focus_state.focus, runtime.local);
+        assert_eq!(runtime.focus_state.watchdog_last_action, "");
         assert!(runtime.leases.outbound().is_none());
     }
 
@@ -7409,7 +7359,10 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         let target = PeerId([0xd3; 16]);
         manual_ready(runtime, target);
-        runtime.focus_watchdog.configure(false, 1_000, 1);
+        runtime
+            .focus_state
+            .focus_watchdog
+            .configure(false, 1_000, 1);
         runtime.settings.watchdog_enabled = false;
 
         let reply_rx = operate(runtime, target).await;
@@ -7420,8 +7373,8 @@ mod runtime_event_tests {
         assert!(reply_rx.await.expect("ack reply").ok);
         assert!(release_target(runtime).await.ok);
 
-        assert_eq!(runtime.focus, runtime.local);
-        assert_eq!(runtime.watchdog_last_action, "");
+        assert_eq!(runtime.focus_state.focus, runtime.local);
+        assert_eq!(runtime.focus_state.watchdog_last_action, "");
         assert!(runtime.leases.outbound().is_none());
     }
 
@@ -7430,7 +7383,7 @@ mod runtime_event_tests {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
-        runtime.focus_watchdog.configure(true, 1_000, 2);
+        runtime.focus_state.focus_watchdog.configure(true, 1_000, 2);
         runtime.settings.watchdog_enabled = true;
         let peer = PeerId([0xd4; 16]);
         let local = hex(&runtime.local.0);
@@ -7450,14 +7403,14 @@ mod runtime_event_tests {
                 false,
             )
             .await;
-        assert_eq!(runtime.watchdog_last_action, "");
+        assert_eq!(runtime.focus_state.watchdog_last_action, "");
         runtime
             .on_lease_release(peer, local, source, 7, None, 0)
             .await;
-        runtime.flush_focus_recovery().await;
+        focus::flush_focus_recovery(runtime).await;
 
-        assert_eq!(runtime.watchdog_last_action, "focus ping-pong");
-        assert_eq!(runtime.focus, runtime.local);
+        assert_eq!(runtime.focus_state.watchdog_last_action, "focus ping-pong");
+        assert_eq!(runtime.focus_state.focus, runtime.local);
         assert!(runtime.leases.inbound().is_none());
     }
 
@@ -7469,7 +7422,10 @@ mod runtime_event_tests {
         manual_ready(runtime, target);
         runtime.settings.watchdog_enabled = true;
         runtime.settings.watchdog_timeout_ms = 20;
-        runtime.focus_watchdog.configure(true, 1_000, 10);
+        runtime
+            .focus_state
+            .focus_watchdog
+            .configure(true, 1_000, 10);
 
         let reply_rx = operate(runtime, target).await;
         let epoch = runtime.pending_lease.as_ref().expect("pending").epoch;
@@ -7514,7 +7470,10 @@ mod runtime_event_tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         runtime.on_focus_tick().await;
         assert!(runtime.leases.outbound().is_none());
-        assert_eq!(runtime.watchdog_last_action, "input ack timeout");
+        assert_eq!(
+            runtime.focus_state.watchdog_last_action,
+            "input ack timeout"
+        );
     }
 
     #[tokio::test]
@@ -7525,7 +7484,10 @@ mod runtime_event_tests {
         manual_ready(runtime, target);
         runtime.settings.watchdog_enabled = true;
         runtime.settings.watchdog_timeout_ms = 20;
-        runtime.focus_watchdog.configure(true, 1_000, 10);
+        runtime
+            .focus_state
+            .focus_watchdog
+            .configure(true, 1_000, 10);
 
         let reply_rx = operate(runtime, target).await;
         let epoch = runtime.pending_lease.as_ref().expect("pending").epoch;
@@ -7566,7 +7528,10 @@ mod runtime_event_tests {
             runtime.leases.outbound().is_some(),
             "an acknowledged input must not release the outbound lease"
         );
-        assert_ne!(runtime.watchdog_last_action, "input ack timeout");
+        assert_ne!(
+            runtime.focus_state.watchdog_last_action,
+            "input ack timeout"
+        );
     }
 
     #[tokio::test]
@@ -7578,7 +7543,10 @@ mod runtime_event_tests {
         manual_ready(runtime, target);
         runtime.settings.watchdog_enabled = true;
         runtime.settings.watchdog_timeout_ms = 20;
-        runtime.focus_watchdog.configure(true, 1_000, 10);
+        runtime
+            .focus_state
+            .focus_watchdog
+            .configure(true, 1_000, 10);
 
         let reply_rx = operate(runtime, target).await;
         let epoch = runtime.pending_lease.as_ref().expect("pending").epoch;
@@ -7643,7 +7611,10 @@ mod runtime_event_tests {
         runtime.on_focus_tick().await;
         assert!(runtime.pending_input_ack.is_none());
         assert!(runtime.leases.outbound().is_none());
-        assert_eq!(runtime.watchdog_last_action, "input ack timeout");
+        assert_eq!(
+            runtime.focus_state.watchdog_last_action,
+            "input ack timeout"
+        );
     }
 
     fn clipboard_offer(id: [u8; 16], origin: PeerId) -> ClipboardMessage {
@@ -7671,8 +7642,8 @@ mod runtime_event_tests {
     async fn remote_clipboard_transfers_require_originating_peer_ownership() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
-        runtime.clipboard_enabled = true;
-        let mut rx = runtime.clipboard_tx.subscribe();
+        runtime.clipboard.enabled = true;
+        let mut rx = runtime.clipboard.tx.subscribe();
         let peer_a = PeerId([0xa1; 16]);
         let peer_b = PeerId([0xb2; 16]);
         let peer_c = PeerId([0xc3; 16]);
@@ -7680,32 +7651,37 @@ mod runtime_event_tests {
         let id_b = [2; 16];
 
         runtime
-            .on_remote_clipboard(peer_a, clipboard_offer(id_a, peer_a))
+            .clipboard
+            .on_remote(peer_a, clipboard_offer(id_a, peer_a))
             .await;
-        assert_eq!(runtime.clipboard_active.get(&id_a), Some(&peer_a));
+        assert_eq!(runtime.clipboard.active.get(&id_a), Some(&peer_a));
         assert!(matches!(
             rx.try_recv().expect("offer delivered"),
             ClipboardMessage::Offer(_)
         ));
         runtime
-            .on_remote_clipboard(peer_b, clipboard_offer(id_b, peer_b))
+            .clipboard
+            .on_remote(peer_b, clipboard_offer(id_b, peer_b))
             .await;
-        assert_eq!(runtime.clipboard_active.get(&id_b), Some(&peer_b));
+        assert_eq!(runtime.clipboard.active.get(&id_b), Some(&peer_b));
         let _ = rx.try_recv();
 
         runtime
-            .on_remote_clipboard(peer_b, clipboard_chunk(id_a))
+            .clipboard
+            .on_remote(peer_b, clipboard_chunk(id_a))
             .await;
         assert!(rx.try_recv().is_err(), "wrong peer chunk must be ignored");
         runtime
-            .on_remote_clipboard(peer_c, ClipboardMessage::Complete { transfer_id: id_a })
+            .clipboard
+            .on_remote(peer_c, ClipboardMessage::Complete { transfer_id: id_a })
             .await;
         assert!(
             rx.try_recv().is_err(),
             "wrong peer complete must be ignored"
         );
         runtime
-            .on_remote_clipboard(
+            .clipboard
+            .on_remote(
                 peer_c,
                 ClipboardMessage::Cancel {
                     transfer_id: id_a,
@@ -7714,25 +7690,28 @@ mod runtime_event_tests {
             )
             .await;
         assert!(rx.try_recv().is_err(), "wrong peer cancel must be ignored");
-        assert_eq!(runtime.clipboard_active.get(&id_a), Some(&peer_a));
-        assert_eq!(runtime.clipboard_active.get(&id_b), Some(&peer_b));
+        assert_eq!(runtime.clipboard.active.get(&id_a), Some(&peer_a));
+        assert_eq!(runtime.clipboard.active.get(&id_b), Some(&peer_b));
 
         runtime
-            .on_remote_clipboard(peer_a, clipboard_chunk(id_a))
+            .clipboard
+            .on_remote(peer_a, clipboard_chunk(id_a))
             .await;
         assert!(matches!(
             rx.try_recv().expect("owner chunk delivered"),
             ClipboardMessage::Chunk(_)
         ));
         runtime
-            .on_remote_clipboard(peer_a, ClipboardMessage::Complete { transfer_id: id_a })
+            .clipboard
+            .on_remote(peer_a, ClipboardMessage::Complete { transfer_id: id_a })
             .await;
         assert!(rx.try_recv().is_ok());
-        assert!(!runtime.clipboard_active.contains_key(&id_a));
-        assert_eq!(runtime.clipboard_active.get(&id_b), Some(&peer_b));
+        assert!(!runtime.clipboard.active.contains_key(&id_a));
+        assert_eq!(runtime.clipboard.active.get(&id_b), Some(&peer_b));
 
         runtime
-            .on_remote_clipboard(
+            .clipboard
+            .on_remote(
                 peer_b,
                 ClipboardMessage::Cancel {
                     transfer_id: id_b,
@@ -7741,23 +7720,26 @@ mod runtime_event_tests {
             )
             .await;
         assert!(rx.try_recv().is_ok());
-        assert!(!runtime.clipboard_active.contains_key(&id_b));
+        assert!(!runtime.clipboard.active.contains_key(&id_b));
 
         let bogus = [3; 16];
         runtime
-            .on_remote_clipboard(peer_a, clipboard_offer(bogus, peer_b))
+            .clipboard
+            .on_remote(peer_a, clipboard_offer(bogus, peer_b))
             .await;
-        assert!(!runtime.clipboard_active.contains_key(&bogus));
+        assert!(!runtime.clipboard.active.contains_key(&bogus));
 
         let owned = [4; 16];
         runtime
-            .on_remote_clipboard(peer_a, clipboard_offer(owned, peer_a))
+            .clipboard
+            .on_remote(peer_a, clipboard_offer(owned, peer_a))
             .await;
         let _ = rx.try_recv();
         runtime
-            .on_remote_clipboard(peer_b, clipboard_offer(owned, peer_b))
+            .clipboard
+            .on_remote(peer_b, clipboard_offer(owned, peer_b))
             .await;
-        assert_eq!(runtime.clipboard_active.get(&owned), Some(&peer_a));
+        assert_eq!(runtime.clipboard.active.get(&owned), Some(&peer_a));
         assert!(
             rx.try_recv().is_err(),
             "another peer's colliding offer must be ignored"
@@ -7768,39 +7750,43 @@ mod runtime_event_tests {
     async fn local_clipboard_offers_remain_locally_owned() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
-        runtime.clipboard_enabled = true;
-        let mut rx = runtime.clipboard_tx.subscribe();
+        runtime.clipboard.enabled = true;
+        let mut rx = runtime.clipboard.tx.subscribe();
         let remote = PeerId([0xd0; 16]);
         let id = [5; 16];
 
         runtime
-            .on_clipboard_local(clipboard_offer(id, remote))
+            .clipboard
+            .on_local(clipboard_offer(id, remote))
             .await;
-        assert_eq!(runtime.clipboard_active.get(&id), Some(&runtime.local));
+        assert_eq!(runtime.clipboard.active.get(&id), Some(&runtime.local));
 
         runtime
-            .on_remote_clipboard(remote, clipboard_chunk(id))
+            .clipboard
+            .on_remote(remote, clipboard_chunk(id))
             .await;
         assert!(rx.try_recv().is_err());
         runtime
-            .on_remote_clipboard(remote, ClipboardMessage::Complete { transfer_id: id })
+            .clipboard
+            .on_remote(remote, ClipboardMessage::Complete { transfer_id: id })
             .await;
         assert!(rx.try_recv().is_err());
-        assert_eq!(runtime.clipboard_active.get(&id), Some(&runtime.local));
+        assert_eq!(runtime.clipboard.active.get(&id), Some(&runtime.local));
 
-        runtime.on_clipboard_local(clipboard_chunk(id)).await;
-        assert_eq!(runtime.clipboard_active.get(&id), Some(&runtime.local));
+        runtime.clipboard.on_local(clipboard_chunk(id)).await;
+        assert_eq!(runtime.clipboard.active.get(&id), Some(&runtime.local));
         runtime
-            .on_clipboard_local(ClipboardMessage::Complete { transfer_id: id })
+            .clipboard
+            .on_local(ClipboardMessage::Complete { transfer_id: id })
             .await;
-        assert!(!runtime.clipboard_active.contains_key(&id));
+        assert!(!runtime.clipboard.active.contains_key(&id));
     }
 
     #[tokio::test]
     async fn clipboard_capacity_evicts_one_transfer_and_preserves_others() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
-        runtime.clipboard_enabled = true;
+        runtime.clipboard.enabled = true;
         let peer = PeerId([0xe0; 16]);
         for index in 0..64u8 {
             let mut id = [0u8; 16];
@@ -7813,11 +7799,12 @@ mod runtime_event_tests {
             offer.mime = "image/png".to_owned();
             offer.mimes = vec!["image/png".to_owned()];
             runtime
-                .on_remote_clipboard(peer, ClipboardMessage::Offer(offer))
+                .clipboard
+                .on_remote(peer, ClipboardMessage::Offer(offer))
                 .await;
         }
-        assert_eq!(runtime.clipboard_active.len(), 64);
-        let previous: Vec<_> = runtime.clipboard_active.keys().copied().collect();
+        assert_eq!(runtime.clipboard.active.len(), 64);
+        let previous: Vec<_> = runtime.clipboard.active.keys().copied().collect();
         let mut next = [0u8; 16];
         next[0] = 0xff;
         next[1] = 0x5a;
@@ -7828,13 +7815,14 @@ mod runtime_event_tests {
         offer.mime = "image/png".to_owned();
         offer.mimes = vec!["image/png".to_owned()];
         runtime
-            .on_remote_clipboard(peer, ClipboardMessage::Offer(offer))
+            .clipboard
+            .on_remote(peer, ClipboardMessage::Offer(offer))
             .await;
-        assert_eq!(runtime.clipboard_active.len(), 64);
-        assert_eq!(runtime.clipboard_active.get(&next), Some(&peer));
+        assert_eq!(runtime.clipboard.active.len(), 64);
+        assert_eq!(runtime.clipboard.active.get(&next), Some(&peer));
         let removed = previous
             .iter()
-            .filter(|id| !runtime.clipboard_active.contains_key(*id))
+            .filter(|id| !runtime.clipboard.active.contains_key(*id))
             .count();
         assert_eq!(
             removed, 1,
@@ -7843,7 +7831,7 @@ mod runtime_event_tests {
         assert_eq!(
             previous
                 .iter()
-                .filter(|id| runtime.clipboard_active.contains_key(*id))
+                .filter(|id| runtime.clipboard.active.contains_key(*id))
                 .count(),
             63
         );
@@ -7853,8 +7841,8 @@ mod runtime_event_tests {
     async fn pending_capacity_eviction_clears_active_and_late_messages() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
-        runtime.clipboard_enabled = true;
-        let mut rx = runtime.clipboard_tx.subscribe();
+        runtime.clipboard.enabled = true;
+        let mut rx = runtime.clipboard.tx.subscribe();
         let peer = PeerId([0x99; 16]);
         let mut ids = Vec::new();
         for index in 0..8u8 {
@@ -7864,48 +7852,52 @@ mod runtime_event_tests {
             ids.push(id);
             let text = format!("payload-{index}");
             runtime
-                .on_remote_clipboard(peer, clipboard_text_offer(id, peer, &text))
+                .clipboard
+                .on_remote(peer, clipboard_text_offer(id, peer, &text))
                 .await;
             assert!(matches!(
                 rx.try_recv().expect("offer delivered"),
                 ClipboardMessage::Offer(_)
             ));
         }
-        assert_eq!(runtime.clipboard_active.len(), 8);
-        assert_eq!(runtime.clipboard_incoming.len(), 8);
+        assert_eq!(runtime.clipboard.active.len(), 8);
+        assert_eq!(runtime.clipboard.incoming.len(), 8);
 
         let mut ninth = [0u8; 16];
         ninth[0] = 8;
         ninth[1] = 0x6b;
         ids.push(ninth);
         runtime
-            .on_remote_clipboard(peer, clipboard_text_offer(ninth, peer, "payload-8"))
+            .clipboard
+            .on_remote(peer, clipboard_text_offer(ninth, peer, "payload-8"))
             .await;
         assert!(matches!(
             rx.try_recv().expect("ninth offer delivered"),
             ClipboardMessage::Offer(_)
         ));
-        assert_eq!(runtime.clipboard_active.len(), 8);
-        assert_eq!(runtime.clipboard_incoming.len(), 8);
+        assert_eq!(runtime.clipboard.active.len(), 8);
+        assert_eq!(runtime.clipboard.incoming.len(), 8);
         let evicted = ids
             .iter()
-            .find(|id| !runtime.clipboard_incoming.contains_key(*id))
+            .find(|id| !runtime.clipboard.incoming.contains_key(*id))
             .copied()
             .expect("one pending transfer evicted");
         assert!(
-            !runtime.clipboard_active.contains_key(&evicted),
+            !runtime.clipboard.active.contains_key(&evicted),
             "evicted pending transfer must lose active ownership too"
         );
 
         runtime
-            .on_remote_clipboard(peer, clipboard_chunk(evicted))
+            .clipboard
+            .on_remote(peer, clipboard_chunk(evicted))
             .await;
         assert!(
             rx.try_recv().is_err(),
             "late chunk for evicted transfer must not forward"
         );
         runtime
-            .on_remote_clipboard(
+            .clipboard
+            .on_remote(
                 peer,
                 ClipboardMessage::Complete {
                     transfer_id: evicted,
@@ -7916,8 +7908,8 @@ mod runtime_event_tests {
             rx.try_recv().is_err(),
             "late complete for evicted transfer must not forward"
         );
-        assert_eq!(runtime.clipboard_active.len(), 8);
-        assert_eq!(runtime.clipboard_incoming.len(), 8);
+        assert_eq!(runtime.clipboard.active.len(), 8);
+        assert_eq!(runtime.clipboard.incoming.len(), 8);
     }
 
     fn clipboard_text_offer(id: [u8; 16], origin: PeerId, text: &str) -> ClipboardMessage {
@@ -7943,106 +7935,21 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
-    async fn helper_clipboard_text_forwarding_honors_enabled_and_dedupe() {
-        let mut node = test_node(None).await;
-        let runtime = &mut node.runtime;
-        let text = "hello from helper".to_owned();
-
-        assert!(
-            !runtime.on_helper_clipboard_text(text.clone()).await,
-            "disabled clipboard must drop helper text"
-        );
-        runtime.clipboard_enabled = true;
-        assert!(
-            runtime.on_helper_clipboard_text(text.clone()).await,
-            "enabled clipboard must forward helper text"
-        );
-        assert!(
-            !runtime.on_helper_clipboard_text(text).await,
-            "the hash latch must suppress a repeated helper text"
-        );
-        assert!(!runtime.on_helper_clipboard_text(String::new()).await);
-        assert!(!runtime.on_helper_clipboard_text("\0bad".to_owned()).await);
-        assert!(
-            !runtime
-                .on_helper_clipboard_text("x".repeat(limina_proto::CLIPBOARD_MAX_BYTES + 1))
-                .await
-        );
-    }
-
-    #[tokio::test]
-    async fn remote_clipboard_text_reaches_helper_only_when_enabled() {
-        let FakeHelper {
-            handle,
-            mut critical,
-            clipboard,
-            ..
-        } = fake_helper();
-        let mut node = test_node(Some(handle)).await;
-        let runtime = &mut node.runtime;
-        let peer = PeerId([0xf1; 16]);
-        let text = "remote clipboard text".to_owned();
-
-        for (enabled, id) in [(false, [6; 16]), (true, [7; 16])] {
-            runtime.clipboard_enabled = enabled;
-            runtime
-                .on_remote_clipboard(peer, clipboard_text_offer(id, peer, &text))
-                .await;
-            runtime
-                .on_remote_clipboard(
-                    peer,
-                    ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
-                        transfer_id: id,
-                        offset: 0,
-                        data: text.as_bytes().to_vec(),
-                    }),
-                )
-                .await;
-            runtime
-                .on_remote_clipboard(peer, ClipboardMessage::Complete { transfer_id: id })
-                .await;
-            if enabled && cfg!(windows) {
-                assert!(
-                    clipboard.take().is_none(),
-                    "Windows clipboard is applied by limina-agent, not the helper"
-                );
-                assert!(critical.try_recv().is_err());
-            } else if enabled {
-                assert_eq!(
-                    clipboard.take().as_deref(),
-                    Some(text.as_str()),
-                    "enabled remote text must be written to the helper"
-                );
-                assert!(
-                    critical.try_recv().is_err(),
-                    "clipboard writes must stay off the critical input queue"
-                );
-            } else {
-                assert!(
-                    clipboard.take().is_none(),
-                    "disabled clipboard must not write remote text to the helper"
-                );
-                assert!(critical.try_recv().is_err());
-            }
-        }
-    }
-
-    #[tokio::test]
     async fn expired_pending_clipboard_is_not_written() {
-        let FakeHelper {
-            handle, clipboard, ..
-        } = fake_helper();
+        let FakeHelper { handle, .. } = fake_helper();
         let mut node = test_node(Some(handle)).await;
         let runtime = &mut node.runtime;
-        runtime.clipboard_enabled = true;
+        runtime.clipboard.enabled = true;
         let peer = PeerId([0xab; 16]);
         let id = [0x21; 16];
         let text = "expired";
         runtime
-            .on_remote_clipboard(peer, clipboard_text_offer(id, peer, text))
+            .clipboard
+            .on_remote(peer, clipboard_text_offer(id, peer, text))
             .await;
         runtime
-            .on_remote_clipboard(
+            .clipboard
+            .on_remote(
                 peer,
                 ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
                     transfer_id: id,
@@ -8052,35 +7959,36 @@ mod runtime_event_tests {
             )
             .await;
         runtime
-            .clipboard_incoming
+            .clipboard
+            .incoming
             .get_mut(&id)
             .expect("pending clipboard entry")
             .deadline = std::time::Instant::now() - Duration::from_millis(1);
         runtime
-            .on_remote_clipboard(peer, ClipboardMessage::Complete { transfer_id: id })
+            .clipboard
+            .on_remote(peer, ClipboardMessage::Complete { transfer_id: id })
             .await;
-        assert!(clipboard.take().is_none());
-        assert!(!runtime.clipboard_active.contains_key(&id));
-        assert!(!runtime.clipboard_incoming.contains_key(&id));
+        assert!(!runtime.clipboard.active.contains_key(&id));
+        assert!(!runtime.clipboard.incoming.contains_key(&id));
     }
 
     #[tokio::test]
     async fn stale_pending_clipboard_cannot_be_completed_by_another_peer() {
-        let FakeHelper {
-            handle, clipboard, ..
-        } = fake_helper();
+        let FakeHelper { handle, .. } = fake_helper();
         let mut node = test_node(Some(handle)).await;
         let runtime = &mut node.runtime;
-        runtime.clipboard_enabled = true;
+        runtime.clipboard.enabled = true;
         let peer_a = PeerId([0xa1; 16]);
         let peer_b = PeerId([0xb2; 16]);
         let id = [0x22; 16];
         let text = "secret";
         runtime
-            .on_remote_clipboard(peer_a, clipboard_text_offer(id, peer_a, text))
+            .clipboard
+            .on_remote(peer_a, clipboard_text_offer(id, peer_a, text))
             .await;
         runtime
-            .on_remote_clipboard(
+            .clipboard
+            .on_remote(
                 peer_a,
                 ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
                     transfer_id: id,
@@ -8090,8 +7998,8 @@ mod runtime_event_tests {
             )
             .await;
         // Simulate active-map eviction while an old pending payload remains.
-        runtime.clipboard_active.remove(&id);
-        runtime.clipboard_dedupe.clear();
+        runtime.clipboard.active.remove(&id);
+        runtime.clipboard.dedupe.clear();
         let image = ClipboardMessage::Offer(limina_proto::ClipboardOffer {
             transfer_id: id,
             origin: peer_b,
@@ -8102,24 +8010,22 @@ mod runtime_event_tests {
             sha256: [7; 32],
             files: Vec::new(),
         });
-        runtime.on_remote_clipboard(peer_b, image).await;
-        assert!(!runtime.clipboard_incoming.contains_key(&id));
+        runtime.clipboard.on_remote(peer_b, image).await;
+        assert!(!runtime.clipboard.incoming.contains_key(&id));
         runtime
-            .on_remote_clipboard(peer_b, ClipboardMessage::Complete { transfer_id: id })
+            .clipboard
+            .on_remote(peer_b, ClipboardMessage::Complete { transfer_id: id })
             .await;
-        assert!(clipboard.take().is_none());
-        assert!(!runtime.clipboard_active.contains_key(&id));
+        assert!(!runtime.clipboard.active.contains_key(&id));
     }
 
     #[tokio::test]
     async fn parameterized_sensitive_clipboard_offer_is_rejected() {
-        let FakeHelper {
-            handle, clipboard, ..
-        } = fake_helper();
+        let FakeHelper { handle, .. } = fake_helper();
         let mut node = test_node(Some(handle)).await;
         let runtime = &mut node.runtime;
-        runtime.clipboard_enabled = true;
-        let mut rx = runtime.clipboard_tx.subscribe();
+        runtime.clipboard.enabled = true;
+        let mut rx = runtime.clipboard.tx.subscribe();
         let peer = PeerId([0xdd; 16]);
         let id = [0x24; 16];
         let text = b"secret";
@@ -8133,18 +8039,17 @@ mod runtime_event_tests {
             sha256: [3; 32],
             files: Vec::new(),
         });
-        runtime.on_remote_clipboard(peer, offer).await;
-        assert!(!runtime.clipboard_active.contains_key(&id));
-        assert!(!runtime.clipboard_incoming.contains_key(&id));
+        runtime.clipboard.on_remote(peer, offer).await;
+        assert!(!runtime.clipboard.active.contains_key(&id));
+        assert!(!runtime.clipboard.incoming.contains_key(&id));
         assert!(rx.try_recv().is_err());
-        assert!(clipboard.take().is_none());
     }
 
     #[tokio::test]
     async fn clipboard_active_eviction_removes_pending_entry() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
-        runtime.clipboard_enabled = true;
+        runtime.clipboard.enabled = true;
         let peer = PeerId([0xcc; 16]);
         let mut ids = Vec::new();
         for index in 0..64u8 {
@@ -8152,8 +8057,8 @@ mod runtime_event_tests {
             id[0] = index;
             id[1] = 0x5b;
             ids.push(id);
-            runtime.clipboard_active.insert(id, peer);
-            runtime.clipboard_incoming.insert(
+            runtime.clipboard.active.insert(id, peer);
+            runtime.clipboard.incoming.insert(
                 id,
                 super::clipboard::PendingRemoteClipboard {
                     owner: peer,
@@ -8185,43 +8090,43 @@ mod runtime_event_tests {
             sha256: [9; 32],
             files: Vec::new(),
         });
-        runtime.on_remote_clipboard(peer, image).await;
-        assert_eq!(runtime.clipboard_active.len(), 64);
+        runtime.clipboard.on_remote(peer, image).await;
+        assert_eq!(runtime.clipboard.active.len(), 64);
         let removed = ids
             .iter()
-            .find(|id| !runtime.clipboard_active.contains_key(*id))
+            .find(|id| !runtime.clipboard.active.contains_key(*id))
             .copied()
             .expect("one active transfer evicted");
         assert!(
-            !runtime.clipboard_incoming.contains_key(&removed),
+            !runtime.clipboard.incoming.contains_key(&removed),
             "evicted transfer must not retain pending payload"
         );
-        assert!(!runtime.clipboard_incoming.contains_key(&next));
+        assert!(!runtime.clipboard.incoming.contains_key(&next));
     }
 
     #[tokio::test]
     async fn duplicate_clipboard_offers_and_invalid_chunks_fail_closed() {
-        let FakeHelper {
-            handle, clipboard, ..
-        } = fake_helper();
+        let FakeHelper { handle, .. } = fake_helper();
         let mut node = test_node(Some(handle)).await;
         let runtime = &mut node.runtime;
-        runtime.clipboard_enabled = true;
-        let mut rx = runtime.clipboard_tx.subscribe();
+        runtime.clipboard.enabled = true;
+        let mut rx = runtime.clipboard.tx.subscribe();
         let peer = PeerId([0x91; 16]);
         let other = PeerId([0x92; 16]);
         let id_a = [0x41; 16];
         let id_b = [0x42; 16];
 
         runtime
-            .on_remote_clipboard(peer, clipboard_text_offer(id_a, peer, "hello"))
+            .clipboard
+            .on_remote(peer, clipboard_text_offer(id_a, peer, "hello"))
             .await;
         assert!(matches!(
             rx.try_recv().expect("offer delivered"),
             ClipboardMessage::Offer(_)
         ));
         runtime
-            .on_remote_clipboard(
+            .clipboard
+            .on_remote(
                 peer,
                 ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
                     transfer_id: id_a,
@@ -8235,7 +8140,8 @@ mod runtime_event_tests {
             ClipboardMessage::Chunk(_)
         ));
         runtime
-            .on_remote_clipboard(peer, clipboard_text_offer(id_b, peer, "other"))
+            .clipboard
+            .on_remote(peer, clipboard_text_offer(id_b, peer, "other"))
             .await;
         assert!(matches!(
             rx.try_recv().expect("second offer delivered"),
@@ -8245,10 +8151,11 @@ mod runtime_event_tests {
         // A duplicate transfer id must not reset an in-progress transfer even
         // when another offer has moved the last-seen dedupe latch.
         runtime
-            .on_remote_clipboard(peer, clipboard_text_offer(id_a, peer, "replacement"))
+            .clipboard
+            .on_remote(peer, clipboard_text_offer(id_a, peer, "replacement"))
             .await;
-        assert_eq!(runtime.clipboard_active.get(&id_a), Some(&peer));
-        let pending = runtime.clipboard_incoming.get(&id_a).expect("pending");
+        assert_eq!(runtime.clipboard.active.get(&id_a), Some(&peer));
+        let pending = runtime.clipboard.incoming.get(&id_a).expect("pending");
         assert_eq!(pending.data, b"he");
         assert_eq!(pending.offer.total, 5);
         assert!(rx.try_recv().is_err(), "duplicate offer must not forward");
@@ -8256,7 +8163,8 @@ mod runtime_event_tests {
         // An invalid payload from another peer must not clear the owner's
         // active transfer.
         runtime
-            .on_remote_clipboard(
+            .clipboard
+            .on_remote(
                 other,
                 ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
                     transfer_id: id_b,
@@ -8265,13 +8173,14 @@ mod runtime_event_tests {
                 }),
             )
             .await;
-        assert_eq!(runtime.clipboard_active.get(&id_b), Some(&peer));
-        assert!(runtime.clipboard_incoming.contains_key(&id_b));
+        assert_eq!(runtime.clipboard.active.get(&id_b), Some(&peer));
+        assert!(runtime.clipboard.incoming.contains_key(&id_b));
 
         // An out-of-order chunk from the owner aborts the transfer and
         // suppresses forwarding to clipboard subscribers.
         runtime
-            .on_remote_clipboard(
+            .clipboard
+            .on_remote(
                 peer,
                 ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
                     transfer_id: id_a,
@@ -8280,19 +8189,20 @@ mod runtime_event_tests {
                 }),
             )
             .await;
-        assert!(!runtime.clipboard_active.contains_key(&id_a));
-        assert!(!runtime.clipboard_incoming.contains_key(&id_a));
+        assert!(!runtime.clipboard.active.contains_key(&id_a));
+        assert!(!runtime.clipboard.incoming.contains_key(&id_a));
         assert!(rx.try_recv().is_err());
         runtime
-            .on_remote_clipboard(peer, ClipboardMessage::Complete { transfer_id: id_a })
+            .clipboard
+            .on_remote(peer, ClipboardMessage::Complete { transfer_id: id_a })
             .await;
-        assert!(clipboard.take().is_none());
         assert!(rx.try_recv().is_err());
 
         // An invalid validated payload (oversized chunk) fails closed for the
         // owner as well.
         runtime
-            .on_remote_clipboard(
+            .clipboard
+            .on_remote(
                 peer,
                 ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
                     transfer_id: id_b,
@@ -8301,13 +8211,14 @@ mod runtime_event_tests {
                 }),
             )
             .await;
-        assert!(!runtime.clipboard_active.contains_key(&id_b));
-        assert!(!runtime.clipboard_incoming.contains_key(&id_b));
+        assert!(!runtime.clipboard.active.contains_key(&id_b));
+        assert!(!runtime.clipboard.incoming.contains_key(&id_b));
         assert!(rx.try_recv().is_err());
 
         let id_c = [0x43; 16];
         runtime
-            .on_remote_clipboard(peer, clipboard_text_offer(id_c, peer, "abc"))
+            .clipboard
+            .on_remote(peer, clipboard_text_offer(id_c, peer, "abc"))
             .await;
         assert!(matches!(
             rx.try_recv().expect("third offer delivered"),
@@ -8318,157 +8229,37 @@ mod runtime_event_tests {
         };
         oversized.total = (limina_proto::CLIPBOARD_MAX_BYTES + 1) as u32;
         runtime
-            .on_remote_clipboard(peer, ClipboardMessage::Offer(oversized))
+            .clipboard
+            .on_remote(peer, ClipboardMessage::Offer(oversized))
             .await;
-        assert!(!runtime.clipboard_active.contains_key(&id_c));
-        assert!(!runtime.clipboard_incoming.contains_key(&id_c));
+        assert!(!runtime.clipboard.active.contains_key(&id_c));
+        assert!(!runtime.clipboard.incoming.contains_key(&id_c));
         assert!(rx.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn completed_clipboard_text_suppresses_one_echo_then_allows_recopy() {
-        let FakeHelper {
-            handle, clipboard, ..
-        } = fake_helper();
-        let mut node = test_node(Some(handle)).await;
-        let runtime = &mut node.runtime;
-        runtime.clipboard_enabled = true;
-        let mut rx = runtime.clipboard_tx.subscribe();
-        let peer = PeerId([0x93; 16]);
-        let id = [0x44; 16];
-        let text = "remote text";
-
-        runtime
-            .on_remote_clipboard(peer, clipboard_text_offer(id, peer, text))
-            .await;
-        let _ = rx.try_recv();
-        runtime
-            .on_remote_clipboard(
-                peer,
-                ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
-                    transfer_id: id,
-                    offset: 0,
-                    data: text.as_bytes().to_vec(),
-                }),
-            )
-            .await;
-        let _ = rx.try_recv();
-        runtime
-            .on_remote_clipboard(peer, ClipboardMessage::Complete { transfer_id: id })
-            .await;
-        assert_eq!(clipboard.take().as_deref(), Some(text));
-        assert!(matches!(
-            rx.try_recv().expect("complete delivered"),
-            ClipboardMessage::Complete { transfer_id } if transfer_id == id
-        ));
-        assert!(!runtime.clipboard_active.contains_key(&id));
-        assert!(!runtime.clipboard_incoming.contains_key(&id));
-
-        runtime
-            .on_remote_clipboard(peer, ClipboardMessage::Complete { transfer_id: id })
-            .await;
-        assert!(clipboard.take().is_none());
-        assert!(rx.try_recv().is_err(), "duplicate complete must be ignored");
-        runtime
-            .on_remote_clipboard(
-                peer,
-                ClipboardMessage::Cancel {
-                    transfer_id: id,
-                    reason: "duplicate".to_owned(),
-                },
-            )
-            .await;
-        assert!(rx.try_recv().is_err(), "duplicate cancel must be ignored");
-        assert!(!runtime.on_helper_clipboard_text(text.to_owned()).await);
-
-        let interleave = [0x45; 16];
-        runtime
-            .on_remote_clipboard(peer, clipboard_text_offer(interleave, peer, "interleaved"))
-            .await;
-        let _ = rx.try_recv();
-        assert!(
-            runtime.on_helper_clipboard_text(text.to_owned()).await,
-            "a deliberate re-copy after the consumed echo must sync"
-        );
-        assert!(
-            runtime
-                .on_helper_clipboard_text("local copy".to_owned())
-                .await
-        );
-        assert_eq!(runtime.clipboard_active.get(&interleave), Some(&peer));
-    }
-
-    #[tokio::test]
-    async fn applied_clipboard_echo_window_expires_for_deliberate_recopy() {
-        let FakeHelper {
-            handle, clipboard, ..
-        } = fake_helper();
-        let mut node = test_node(Some(handle)).await;
-        let runtime = &mut node.runtime;
-        runtime.clipboard_enabled = true;
-        let mut rx = runtime.clipboard_tx.subscribe();
-        let peer = PeerId([0x99; 16]);
-        let id = [0x53; 16];
-        let text = "window text";
-
-        runtime
-            .on_remote_clipboard(peer, clipboard_text_offer(id, peer, text))
-            .await;
-        let _ = rx.try_recv();
-        runtime
-            .on_remote_clipboard(
-                peer,
-                ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
-                    transfer_id: id,
-                    offset: 0,
-                    data: text.as_bytes().to_vec(),
-                }),
-            )
-            .await;
-        let _ = rx.try_recv();
-        runtime
-            .on_remote_clipboard(peer, ClipboardMessage::Complete { transfer_id: id })
-            .await;
-        let _ = rx.try_recv();
-        assert_eq!(clipboard.take().as_deref(), Some(text));
-        assert_eq!(runtime.clipboard_applied.len(), 1);
-
-        for (_, recorded_at) in &mut runtime.clipboard_applied {
-            *recorded_at =
-                Instant::now() - super::clipboard::CLIPBOARD_APPLIED_TTL - Duration::from_millis(1);
-        }
-        let other = [0x54; 16];
-        runtime
-            .on_remote_clipboard(peer, clipboard_text_offer(other, peer, "other"))
-            .await;
-        let _ = rx.try_recv();
-        assert!(
-            runtime.on_helper_clipboard_text(text.to_owned()).await,
-            "re-copy after the echo window must sync"
-        );
     }
 
     #[tokio::test]
     async fn local_bridge_cancel_releases_remote_transfer() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
-        runtime.clipboard_enabled = true;
-        let mut rx = runtime.clipboard_tx.subscribe();
+        runtime.clipboard.enabled = true;
+        let mut rx = runtime.clipboard.tx.subscribe();
         let peer = PeerId([0x9a; 16]);
         let id = [0x55; 16];
         runtime
-            .on_remote_clipboard(peer, clipboard_text_offer(id, peer, "data"))
+            .clipboard
+            .on_remote(peer, clipboard_text_offer(id, peer, "data"))
             .await;
         let _ = rx.try_recv();
-        assert_eq!(runtime.clipboard_active.get(&id), Some(&peer));
+        assert_eq!(runtime.clipboard.active.get(&id), Some(&peer));
         runtime
-            .on_clipboard_local(ClipboardMessage::Cancel {
+            .clipboard
+            .on_local(ClipboardMessage::Cancel {
                 transfer_id: id,
                 reason: "assembly timed out".to_owned(),
             })
             .await;
-        assert!(!runtime.clipboard_active.contains_key(&id));
-        assert!(!runtime.clipboard_incoming.contains_key(&id));
+        assert!(!runtime.clipboard.active.contains_key(&id));
+        assert!(!runtime.clipboard.incoming.contains_key(&id));
         assert!(rx.try_recv().is_err());
     }
 
@@ -8476,16 +8267,18 @@ mod runtime_event_tests {
     async fn remote_cancel_releases_local_transfer_and_notifies_subscribers() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
-        runtime.clipboard_enabled = true;
-        let mut rx = runtime.clipboard_tx.subscribe();
+        runtime.clipboard.enabled = true;
+        let mut rx = runtime.clipboard.tx.subscribe();
         let peer = PeerId([0x9b; 16]);
         let id = [0x56; 16];
         runtime
-            .on_clipboard_local(clipboard_text_offer(id, peer, "local"))
+            .clipboard
+            .on_local(clipboard_text_offer(id, peer, "local"))
             .await;
-        assert_eq!(runtime.clipboard_active.get(&id), Some(&runtime.local));
+        assert_eq!(runtime.clipboard.active.get(&id), Some(&runtime.local));
         runtime
-            .on_remote_clipboard(
+            .clipboard
+            .on_remote(
                 peer,
                 ClipboardMessage::Cancel {
                     transfer_id: id,
@@ -8493,7 +8286,7 @@ mod runtime_event_tests {
                 },
             )
             .await;
-        assert!(!runtime.clipboard_active.contains_key(&id));
+        assert!(!runtime.clipboard.active.contains_key(&id));
         assert!(matches!(
             rx.try_recv().expect("cancel forwarded"),
             ClipboardMessage::Cancel { transfer_id, .. } if transfer_id == id
@@ -8504,7 +8297,7 @@ mod runtime_event_tests {
     async fn incoming_clipboard_budget_counts_existing_transfer_bytes() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
-        runtime.clipboard_enabled = true;
+        runtime.clipboard.enabled = true;
         let peer = PeerId([0x9c; 16]);
         let other_a = [0x57; 16];
         let other_b = [0x58; 16];
@@ -8523,8 +8316,8 @@ mod runtime_event_tests {
         };
         let deadline = Instant::now() + Duration::from_secs(30);
         for id in [other_a, other_b] {
-            runtime.clipboard_active.insert(id, peer);
-            runtime.clipboard_incoming.insert(
+            runtime.clipboard.active.insert(id, peer);
+            runtime.clipboard.incoming.insert(
                 id,
                 super::clipboard::PendingRemoteClipboard {
                     owner: peer,
@@ -8534,8 +8327,8 @@ mod runtime_event_tests {
                 },
             );
         }
-        runtime.clipboard_active.insert(target, peer);
-        runtime.clipboard_incoming.insert(
+        runtime.clipboard.active.insert(target, peer);
+        runtime.clipboard.incoming.insert(
             target,
             super::clipboard::PendingRemoteClipboard {
                 owner: peer,
@@ -8545,7 +8338,8 @@ mod runtime_event_tests {
             },
         );
         runtime
-            .on_remote_clipboard(
+            .clipboard
+            .on_remote(
                 peer,
                 ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
                     transfer_id: target,
@@ -8555,7 +8349,8 @@ mod runtime_event_tests {
             )
             .await;
         let total: usize = runtime
-            .clipboard_incoming
+            .clipboard
+            .incoming
             .values()
             .map(|pending| pending.data.len())
             .sum();
@@ -8563,28 +8358,30 @@ mod runtime_event_tests {
             total <= super::clipboard::CLIPBOARD_INCOMING_BYTES_LIMIT,
             "incoming clipboard exceeded 16 MiB: {total}"
         );
-        assert!(!runtime.clipboard_active.contains_key(&target));
-        assert!(!runtime.clipboard_incoming.contains_key(&target));
-        assert!(runtime.clipboard_incoming.contains_key(&other_a));
-        assert!(runtime.clipboard_incoming.contains_key(&other_b));
+        assert!(!runtime.clipboard.active.contains_key(&target));
+        assert!(!runtime.clipboard.incoming.contains_key(&target));
+        assert!(runtime.clipboard.incoming.contains_key(&other_a));
+        assert!(runtime.clipboard.incoming.contains_key(&other_b));
     }
 
     #[tokio::test]
     async fn expired_clipboard_pending_removes_active_and_late_messages() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
-        runtime.clipboard_enabled = true;
-        let mut rx = runtime.clipboard_tx.subscribe();
+        runtime.clipboard.enabled = true;
+        let mut rx = runtime.clipboard.tx.subscribe();
         let peer = PeerId([0x94; 16]);
         let id = [0x46; 16];
         let text = "expired";
 
         runtime
-            .on_remote_clipboard(peer, clipboard_text_offer(id, peer, text))
+            .clipboard
+            .on_remote(peer, clipboard_text_offer(id, peer, text))
             .await;
         let _ = rx.try_recv();
         runtime
-            .on_remote_clipboard(
+            .clipboard
+            .on_remote(
                 peer,
                 ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
                     transfer_id: id,
@@ -8595,16 +8392,18 @@ mod runtime_event_tests {
             .await;
         let _ = rx.try_recv();
         runtime
-            .clipboard_incoming
+            .clipboard
+            .incoming
             .get_mut(&id)
             .expect("pending clipboard")
             .deadline = Instant::now() - Duration::from_millis(1);
-        runtime.expire_clipboard_incoming(Instant::now());
-        assert!(!runtime.clipboard_active.contains_key(&id));
-        assert!(!runtime.clipboard_incoming.contains_key(&id));
+        runtime.clipboard.expire_incoming(Instant::now());
+        assert!(!runtime.clipboard.active.contains_key(&id));
+        assert!(!runtime.clipboard.incoming.contains_key(&id));
 
         runtime
-            .on_remote_clipboard(peer, ClipboardMessage::Complete { transfer_id: id })
+            .clipboard
+            .on_remote(peer, ClipboardMessage::Complete { transfer_id: id })
             .await;
         assert!(rx.try_recv().is_err(), "late complete must be ignored");
     }
@@ -8613,16 +8412,16 @@ mod runtime_event_tests {
     async fn clipboard_incoming_byte_budget_aborts_offending_transfer() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
-        runtime.clipboard_enabled = true;
-        let mut rx = runtime.clipboard_tx.subscribe();
+        runtime.clipboard.enabled = true;
+        let mut rx = runtime.clipboard.tx.subscribe();
         let peer = PeerId([0x95; 16]);
         let other_id = [0x50; 16];
         let target_id = [0x51; 16];
         let ClipboardMessage::Offer(other_offer) = clipboard_offer(other_id, peer) else {
             unreachable!("helper returns an offer");
         };
-        runtime.clipboard_active.insert(other_id, peer);
-        runtime.clipboard_incoming.insert(
+        runtime.clipboard.active.insert(other_id, peer);
+        runtime.clipboard.incoming.insert(
             other_id,
             super::clipboard::PendingRemoteClipboard {
                 owner: peer,
@@ -8633,11 +8432,13 @@ mod runtime_event_tests {
         );
 
         runtime
-            .on_remote_clipboard(peer, clipboard_text_offer(target_id, peer, "data"))
+            .clipboard
+            .on_remote(peer, clipboard_text_offer(target_id, peer, "data"))
             .await;
         let _ = rx.try_recv();
         runtime
-            .on_remote_clipboard(
+            .clipboard
+            .on_remote(
                 peer,
                 ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
                     transfer_id: target_id,
@@ -8646,9 +8447,9 @@ mod runtime_event_tests {
                 }),
             )
             .await;
-        assert!(!runtime.clipboard_active.contains_key(&target_id));
-        assert!(!runtime.clipboard_incoming.contains_key(&target_id));
-        assert!(runtime.clipboard_incoming.contains_key(&other_id));
+        assert!(!runtime.clipboard.active.contains_key(&target_id));
+        assert!(!runtime.clipboard.incoming.contains_key(&target_id));
+        assert!(runtime.clipboard.incoming.contains_key(&other_id));
         assert!(rx.try_recv().is_err());
     }
 
@@ -8656,23 +8457,26 @@ mod runtime_event_tests {
     async fn local_offer_cannot_hijack_active_remote_transfer() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
-        runtime.clipboard_enabled = true;
-        let mut rx = runtime.clipboard_tx.subscribe();
+        runtime.clipboard.enabled = true;
+        let mut rx = runtime.clipboard.tx.subscribe();
         let peer = PeerId([0x96; 16]);
         let id = [0x52; 16];
         let text = "remote";
 
         runtime
-            .on_remote_clipboard(peer, clipboard_text_offer(id, peer, text))
+            .clipboard
+            .on_remote(peer, clipboard_text_offer(id, peer, text))
             .await;
         let _ = rx.try_recv();
         runtime
-            .on_clipboard_local(clipboard_text_offer(id, runtime.local, "local"))
+            .clipboard
+            .on_local(clipboard_text_offer(id, runtime.local, "local"))
             .await;
-        assert_eq!(runtime.clipboard_active.get(&id), Some(&peer));
+        assert_eq!(runtime.clipboard.active.get(&id), Some(&peer));
         assert_eq!(
             runtime
-                .clipboard_incoming
+                .clipboard
+                .incoming
                 .get(&id)
                 .expect("pending")
                 .offer
@@ -8680,7 +8484,8 @@ mod runtime_event_tests {
             text.len() as u32
         );
         runtime
-            .on_remote_clipboard(
+            .clipboard
+            .on_remote(
                 peer,
                 ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
                     transfer_id: id,
@@ -8699,7 +8504,7 @@ mod runtime_event_tests {
     async fn clipboard_flood_keeps_tables_and_bytes_bounded() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
-        runtime.clipboard_enabled = true;
+        runtime.clipboard.enabled = true;
         let peer_a = PeerId([0x97; 16]);
         let peer_b = PeerId([0x98; 16]);
         let mut ids = Vec::new();
@@ -8711,18 +8516,20 @@ mod runtime_event_tests {
             ids.push(id);
             let peer = if index % 2 == 0 { peer_a } else { peer_b };
             runtime
-                .on_remote_clipboard(peer, clipboard_offer(id, peer))
+                .clipboard
+                .on_remote(peer, clipboard_offer(id, peer))
                 .await;
         }
-        assert!(runtime.clipboard_active.len() <= 64);
-        assert_eq!(runtime.clipboard_incoming.len(), 8);
+        assert!(runtime.clipboard.active.len() <= 64);
+        assert_eq!(runtime.clipboard.incoming.len(), 8);
         assert_eq!(
-            runtime.clipboard_active.len(),
-            runtime.clipboard_incoming.len(),
+            runtime.clipboard.active.len(),
+            runtime.clipboard.incoming.len(),
             "text offer active ownership must track bounded pending tables"
         );
         let bytes: usize = runtime
-            .clipboard_incoming
+            .clipboard
+            .incoming
             .values()
             .map(|pending| pending.data.len())
             .sum();
@@ -8732,13 +8539,16 @@ mod runtime_event_tests {
             let owner = if id[0] % 2 == 0 { peer_a } else { peer_b };
             let wrong = if owner == peer_a { peer_b } else { peer_a };
             runtime
-                .on_remote_clipboard(wrong, clipboard_chunk(*id))
+                .clipboard
+                .on_remote(wrong, clipboard_chunk(*id))
                 .await;
             runtime
-                .on_remote_clipboard(wrong, ClipboardMessage::Complete { transfer_id: *id })
+                .clipboard
+                .on_remote(wrong, ClipboardMessage::Complete { transfer_id: *id })
                 .await;
             runtime
-                .on_remote_clipboard(
+                .clipboard
+                .on_remote(
                     wrong,
                     ClipboardMessage::Cancel {
                         transfer_id: *id,
@@ -8747,11 +8557,11 @@ mod runtime_event_tests {
                 )
                 .await;
         }
-        assert!(runtime.clipboard_active.len() <= 64);
-        assert_eq!(runtime.clipboard_incoming.len(), 8);
+        assert!(runtime.clipboard.active.len() <= 64);
+        assert_eq!(runtime.clipboard.incoming.len(), 8);
         assert_eq!(
-            runtime.clipboard_active.len(),
-            runtime.clipboard_incoming.len()
+            runtime.clipboard.active.len(),
+            runtime.clipboard.incoming.len()
         );
     }
 
@@ -8762,14 +8572,13 @@ mod runtime_event_tests {
             apply,
             critical,
             warp: _warp,
-            clipboard: _,
         } = fake_helper();
         let mut apply = apply;
         let mut critical = critical;
         let mut node = test_node(Some(handle)).await;
         allow_session(&mut node.runtime);
-        node.runtime.session.capture_intent = CaptureIntent::Off;
-        node.runtime.generation = 7;
+        node.runtime.session_state.session.capture_intent = CaptureIntent::Off;
+        node.runtime.focus_state.generation = 7;
 
         node.runtime.on_input_event(rel_event(0, 1)).await;
         assert!(
@@ -8790,7 +8599,7 @@ mod runtime_event_tests {
         );
 
         // Capture-on with no outbound lease still consumes input locally.
-        node.runtime.session.capture_intent = CaptureIntent::On;
+        node.runtime.session_state.session.capture_intent = CaptureIntent::On;
         node.runtime.on_input_event(rel_event(0, 3)).await;
         node.runtime.on_input_event(syn_event()).await;
         let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
@@ -8799,8 +8608,8 @@ mod runtime_event_tests {
         assert_eq!(batch.seq, 2);
 
         // A session-disabled frame is dropped after the sequence advances.
-        node.runtime.session.capture_intent = CaptureIntent::Off;
-        node.runtime.session.platform_session = PlatformSession::Locked;
+        node.runtime.session_state.session.capture_intent = CaptureIntent::Off;
+        node.runtime.session_state.session.platform_session = PlatformSession::Locked;
         node.runtime.on_input_event(rel_event(0, 4)).await;
         node.runtime.on_input_event(syn_event()).await;
         assert!(
@@ -8834,6 +8643,7 @@ mod runtime_event_tests {
         allow_session(runtime);
         let network = create_active_network(runtime, "home");
         let base = runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -8859,7 +8669,11 @@ mod runtime_event_tests {
         let reply = reply_rx.await.expect("guarded apply reply");
         assert!(reply.ok, "{reply:?}");
         let before = {
-            let state = runtime.network_state.lock().expect("network state mutex");
+            let state = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
             let applied = state.topology().expect("applied topology").announcement();
             assert!(applied.revision > base.revision);
             assert_eq!(applied.author, local);
@@ -8894,6 +8708,7 @@ mod runtime_event_tests {
         assert!(reply.message.contains("revision"));
         assert_eq!(
             runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
@@ -8905,6 +8720,7 @@ mod runtime_event_tests {
 
         let other = create_active_network(runtime, "office");
         let office_base = runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -8931,7 +8747,11 @@ mod runtime_event_tests {
         assert_eq!(reply.code, Some(ReplyCode::TopologyRejected));
         assert!(reply.message.contains("network"));
         {
-            let state = runtime.network_state.lock().expect("network state mutex");
+            let state = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
             assert_eq!(state.active(), Some(other.as_str()));
             assert_eq!(
                 state.topology().expect("office topology").announcement(),
@@ -8940,6 +8760,7 @@ mod runtime_event_tests {
         }
 
         runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -8960,6 +8781,7 @@ mod runtime_event_tests {
         assert!(reply.message.contains("network"));
         assert!(
             runtime
+                .network
                 .network_state
                 .lock()
                 .expect("network state mutex")
@@ -8975,6 +8797,7 @@ mod runtime_event_tests {
         allow_session(runtime);
         let network = create_active_network(runtime, "home");
         let base = runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -9001,6 +8824,7 @@ mod runtime_event_tests {
             assert!(reply.message.contains("guard"));
             assert_eq!(
                 runtime
+                    .network
                     .network_state
                     .lock()
                     .expect("network state mutex")
@@ -9022,6 +8846,7 @@ mod runtime_event_tests {
             .await;
         assert!(reply_rx.await.expect("equal revision reply").ok);
         let equal = runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -9039,6 +8864,7 @@ mod runtime_event_tests {
             .await;
         assert!(reply_rx.await.expect("lower revision reply").ok);
         let lowered = runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")
@@ -9053,6 +8879,7 @@ mod runtime_event_tests {
         runtime.on_set_topology(legacy, None, None, reply_tx).await;
         assert!(reply_rx.await.expect("legacy reply").ok);
         let after_legacy = runtime
+            .network
             .network_state
             .lock()
             .expect("network state mutex")

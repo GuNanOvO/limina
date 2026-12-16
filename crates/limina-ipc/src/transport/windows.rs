@@ -443,11 +443,9 @@ struct PipeSecurity {
     descriptor: SECURITY_DESCRIPTOR,
     // Keeps the LocalAlloc'd ACL alive until CreateNamedPipeW copies the
     // security descriptor.
-    #[allow(dead_code)]
-    acl: Option<LocalAcl>,
+    _acl: Option<LocalAcl>,
     // SDDL-built descriptor used for the service control pipe.
-    #[allow(dead_code)]
-    sddl: Option<LocalSddl>,
+    _sddl: Option<LocalSddl>,
 }
 
 impl PipeSecurity {
@@ -501,8 +499,8 @@ impl PipeSecurity {
             }
             return Ok(Self {
                 descriptor: SECURITY_DESCRIPTOR::default(),
-                acl: None,
-                sddl: Some(LocalSddl(descriptor)),
+                _acl: None,
+                _sddl: Some(LocalSddl(descriptor)),
             });
         }
         let mut entries = Vec::with_capacity(2);
@@ -555,13 +553,13 @@ impl PipeSecurity {
 
         Ok(Self {
             descriptor,
-            acl: Some(acl),
-            sddl: None,
+            _acl: Some(acl),
+            _sddl: None,
         })
     }
 
     fn attributes(&mut self) -> SECURITY_ATTRIBUTES {
-        let descriptor = self.sddl.as_ref().map_or(
+        let descriptor = self._sddl.as_ref().map_or(
             (&mut self.descriptor as *mut SECURITY_DESCRIPTOR).cast(),
             |sddl| sddl.0,
         );

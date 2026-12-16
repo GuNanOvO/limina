@@ -127,7 +127,7 @@ fn print_daemon_status(status: Option<&Status>) {
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn windows_control_pipe_kind(socket: Option<&Path>) -> &'static str {
     let Some(socket) = socket else {
         return "unavailable";
@@ -142,7 +142,7 @@ fn windows_control_pipe_kind(socket: Option<&Path>) -> &'static str {
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn parse_windows_service_state(output: &str) -> Option<String> {
     output.lines().find_map(|line| {
         let line = line.trim();
@@ -153,7 +153,7 @@ fn parse_windows_service_state(output: &str) -> Option<String> {
     })
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn parse_windows_helper_count(output: &str) -> usize {
     output
         .lines()

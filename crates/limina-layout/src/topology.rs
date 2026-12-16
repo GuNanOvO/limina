@@ -472,8 +472,7 @@ impl Topology {
                     peer,
                     side,
                     to,
-                    i32::from(removed.width),
-                    i32::from(removed.height),
+                    (i32::from(removed.width), i32::from(removed.height)),
                     &mut shifted,
                 );
             }
@@ -504,17 +503,16 @@ impl Topology {
     /// Shift `to` and every node reachable from it by same-side edges toward
     /// `bridge_from` by the removed node's extent, closing the gap. Each
     /// node moves at most once per side within one removal.
-    #[allow(clippy::too_many_arguments)]
     fn contract_trailing(
         &mut self,
         bridge_from: PeerId,
         removed: PeerId,
         side: Side,
         to: PeerId,
-        removed_width: i32,
-        removed_height: i32,
+        removed_size: (i32, i32),
         shifted: &mut std::collections::HashSet<(PeerId, Side)>,
     ) {
+        let (removed_width, removed_height) = removed_size;
         let (dx, dy) = match side {
             Side::Right => (-removed_width, 0),
             Side::Left => (removed_width, 0),
@@ -601,7 +599,6 @@ impl Topology {
 
     /// Assign one output side of `from` to one output of `to`. Output ids are
     /// the compositor's real output ids; 0 is the legacy/primary output.
-    #[allow(clippy::too_many_arguments)]
     pub fn set_edge_outputs(
         &mut self,
         local: PeerId,
