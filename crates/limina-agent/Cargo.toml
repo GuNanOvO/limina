@@ -26,6 +26,7 @@ tracing-subscriber.workspace = true
 [target.'cfg(unix)'.dependencies]
 eframe = { workspace = true, features = ["wayland", "x11"] }
 ksni.workspace = true
+x11rb.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

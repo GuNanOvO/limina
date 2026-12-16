@@ -865,6 +865,8 @@ pub enum Action {
     AutoResume,
     Initialize,
     Initialized(Result<String, String>),
+    StartPortableNode,
+    PortableNodeStarted(Result<String, String>),
     LanguageChanged,
     Pair,
     PairingBack,
@@ -1178,6 +1180,7 @@ pub fn action_clears_notice(action: &Action) -> bool {
         action,
         Action::AutoResume
             | Action::Initialized(_)
+            | Action::PortableNodeStarted(_)
             | Action::Discovered { .. }
             | Action::PairStartResult { .. }
             | Action::PairConnectResult { .. }
@@ -1226,12 +1229,12 @@ pub enum StatusHomeState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfflinePrimaryAction {
     StartService,
-    Retry,
+    StartPortableNode,
 }
 
 pub fn offline_primary_action_for(windows: bool) -> OfflinePrimaryAction {
     if windows {
-        OfflinePrimaryAction::Retry
+        OfflinePrimaryAction::StartPortableNode
     } else {
         OfflinePrimaryAction::StartService
     }
@@ -3303,12 +3306,15 @@ mod tests {
         );
         assert_eq!(
             offline_primary_action_for(true),
-            OfflinePrimaryAction::Retry
+            OfflinePrimaryAction::StartPortableNode
         );
         #[cfg(not(windows))]
         assert_eq!(offline_primary_action(), OfflinePrimaryAction::StartService);
         #[cfg(windows)]
-        assert_eq!(offline_primary_action(), OfflinePrimaryAction::Retry);
+        assert_eq!(
+            offline_primary_action(),
+            OfflinePrimaryAction::StartPortableNode
+        );
     }
     #[test]
     fn shortcut_rows_capture_slots_and_validate_conflicts() {

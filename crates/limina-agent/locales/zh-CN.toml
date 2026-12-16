@@ -84,6 +84,7 @@ daemon_offline_detail_windows = "Limina 尚未连接。请确认 Limina 服务�
 no_daemon_connection = "无法连接 Limina"
 initialize = "启动 Limina"
 retry = "重试"
+start_portable = "启动便携版"
 welcome_title = "欢迎使用 Limina"
 welcome_detail = "添加另一台设备，开始在多台屏幕间共享输入。"
 single_device_title = "可添加另一台设备"
@@ -402,6 +403,7 @@ failed = "设置失败"
 helper_missing = "设置 Limina 需要管理员权限。"
 
 [notice]
+portable_started = "便携版 Limina 已启动"
 pairing_cancelled = "已取消添加设备"
 pairing_joined = "已加入网络"
 pairing_completed = "设备已添加"
@@ -420,6 +422,8 @@ now_controlling = "正在控制 {device}"
 returned_local = "已返回本机"
 
 [error]
+portable_start_failed = "无法启动便携版：{error}"
+portable_not_ready = "便携版未就绪，请确认所有便携版文件都在同一目录。"
 daemon_timeout = "Limina 响应超时"
 daemon_unavailable = "无法连接 Limina：{error}"
 control_write = "请求发送失败：{error}"

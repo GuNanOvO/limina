@@ -538,10 +538,18 @@ fn offline_status_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unbounded
                         let _ = actions.send(Action::Refresh);
                     }
                 }
-                OfflinePrimaryAction::Retry => {
-                    if AgentApp::primary_button_enabled(ui, t(Key::StatusRetry), 130.0, !model.busy)
-                        .clicked()
+                OfflinePrimaryAction::StartPortableNode => {
+                    if AgentApp::primary_button_enabled(
+                        ui,
+                        t(Key::StatusStartPortable),
+                        160.0,
+                        !model.busy,
+                    )
+                    .clicked()
                     {
+                        let _ = actions.send(Action::StartPortableNode);
+                    }
+                    if AgentApp::secondary_button(ui, t(Key::StatusRetry), 80.0).clicked() {
                         let _ = actions.send(Action::Refresh);
                     }
                 }

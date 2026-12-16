@@ -524,3 +524,33 @@ pub(crate) mod diagnostics {
         }
     }
 }
+
+#[cfg(windows)]
+pub(crate) fn start_portable_node() -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+
+    let exe = std::env::current_exe()?;
+    let dir = exe.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "limina-agent.exe has no parent directory",
+        )
+    })?;
+    let node = dir.join("limina-node.exe");
+    if !node.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "limina-node.exe was not found beside limina-agent.exe; install the Windows service or use the extracted portable package.",
+        ));
+    }
+    Command::new(node)
+        .arg("--discovery")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .map(|_| ())
+}

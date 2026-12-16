@@ -184,9 +184,51 @@ pub(crate) mod paths {
 }
 
 pub(crate) fn shortcut_modifier_mask() -> u8 {
-    // egui exposes aggregate modifiers on Unix; side-specific polling is only
-    // available on Windows where the agent can query the interactive session.
-    0
+    use std::sync::{Mutex, OnceLock};
+    use x11rb::protocol::xproto::ConnectionExt as _;
+
+    let Ok(display) = std::env::var("DISPLAY") else {
+        return 0;
+    };
+    if display.trim().is_empty() {
+        return 0;
+    }
+    static CONNECTION: OnceLock<Mutex<Option<(String, x11rb::rust_connection::RustConnection)>>> =
+        OnceLock::new();
+    let mut guard = CONNECTION
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.as_ref().is_none_or(|(cached, _)| cached != &display) {
+        *guard = x11rb::rust_connection::RustConnection::connect(Some(&display))
+            .ok()
+            .map(|(connection, _screen)| (display.clone(), connection));
+    }
+    let Some((_, connection)) = guard.as_mut() else {
+        return 0;
+    };
+    let Ok(cookie) = connection.query_keymap() else {
+        *guard = None;
+        return 0;
+    };
+    let Ok(reply) = cookie.reply() else {
+        *guard = None;
+        return 0;
+    };
+    let keymap = reply.keys;
+    // X11 keycodes on Linux are evdev keycodes + 8. The order matches
+    // SHORTCUT_MODIFIER_NAMES: LCtrl, RCtrl, LShift, RShift, LAlt, RAlt,
+    // LSuper, RSuper.
+    let keycodes = [37u8, 105, 50, 62, 64, 108, 133, 134];
+    keycodes
+        .into_iter()
+        .enumerate()
+        .fold(0u8, |mask, (index, code)| {
+            let down = keymap
+                .get(usize::from(code / 8))
+                .is_some_and(|byte| byte & (1 << (code % 8)) != 0);
+            if down { mask | (1 << index) } else { mask }
+        })
 }
 
 pub(crate) mod autostart {
@@ -469,4 +511,11 @@ pub(crate) mod diagnostics {
     pub(crate) fn open_path(path: &Path) -> io::Result<()> {
         Command::new("xdg-open").arg(path).spawn().map(|_| ())
     }
+}
+
+pub(crate) fn start_portable_node() -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "portable node launch is Windows-only",
+    ))
 }

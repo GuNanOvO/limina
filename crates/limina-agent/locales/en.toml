@@ -84,6 +84,7 @@ daemon_offline_detail_windows = "Limina isn't connected yet. Make sure the Limin
 no_daemon_connection = "Cannot connect to Limina"
 initialize = "Start Limina"
 retry = "Retry"
+start_portable = "Start portable app"
 welcome_title = "Welcome to Limina"
 welcome_detail = "Add another device to start sharing input across your screens."
 single_device_title = "Ready for another device"
@@ -402,6 +403,7 @@ failed = "Setup failed"
 helper_missing = "Administrator permission is required to set up Limina."
 
 [notice]
+portable_started = "Portable Limina started"
 pairing_cancelled = "Adding device cancelled"
 pairing_joined = "Joined the network"
 pairing_completed = "Device added"
@@ -420,6 +422,8 @@ now_controlling = "Now controlling {device}"
 returned_local = "Returned to this device"
 
 [error]
+portable_start_failed = "Could not start the portable app: {error}"
+portable_not_ready = "The portable app did not become ready. Check that all portable files are together in one folder."
 daemon_timeout = "Limina did not respond in time"
 daemon_unavailable = "Cannot connect to Limina: {error}"
 control_write = "Request failed: {error}"

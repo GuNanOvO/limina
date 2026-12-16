@@ -357,6 +357,53 @@ pub async fn worker(
                     let _ = actions_tx.send(Action::Initialized(result));
                 });
             }
+            Action::StartPortableNode => {
+                if let Ok(mut model) = model.lock() {
+                    model.busy = true;
+                    model.error = None;
+                }
+                wake(&repaint, false);
+                let actions_tx = actions_tx.clone();
+                let socket = socket.clone();
+                tokio::spawn(async move {
+                    let result = match crate::platform::start_portable_node() {
+                        Ok(()) => {
+                            let mut ready = false;
+                            for _ in 0..25 {
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                if control(&socket, &Command::Status).await.is_ok() {
+                                    ready = true;
+                                    break;
+                                }
+                            }
+                            if ready {
+                                Ok(t(Key::NoticePortableStarted).to_owned())
+                            } else {
+                                Err(t(Key::ErrorPortableNotReady).to_owned())
+                            }
+                        }
+                        Err(error) => Err(i18n::format(
+                            Key::ErrorPortableStartFailed,
+                            &[("error", &error.to_string())],
+                        )),
+                    };
+                    let _ = actions_tx.send(Action::PortableNodeStarted(result));
+                });
+            }
+            Action::PortableNodeStarted(result) => {
+                if let Ok(mut model) = model.lock() {
+                    model.busy = false;
+                    match result {
+                        Ok(message) => {
+                            model.error = None;
+                            model.notice = Some(message);
+                        }
+                        Err(message) => model.error = Some(message),
+                    }
+                }
+                wake(&repaint, false);
+                refresh(&socket, &model).await;
+            }
             Action::Initialized(result) => {
                 cancel_pair_start(&mut pairing_token, &mut pairing_start_cancel);
                 if let Ok(mut model) = model.lock() {

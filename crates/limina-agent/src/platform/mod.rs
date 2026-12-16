@@ -12,10 +12,12 @@ mod windows;
 #[cfg(unix)]
 pub(crate) use unix::{
     autostart, control, diagnostics, paths, service, setup, shortcut_modifier_mask, shutdown,
+    start_portable_node,
 };
 #[cfg(windows)]
 pub(crate) use windows::{
     autostart, control, diagnostics, paths, service, setup, shortcut_modifier_mask, shutdown,
+    start_portable_node,
 };
 
 pub(crate) const SHORTCUT_MODIFIER_NAMES: [&str; 8] = [
