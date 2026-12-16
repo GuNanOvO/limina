@@ -180,19 +180,33 @@ impl NetworkState {
             .as_ref()
             .map(|network| network.removed_members.clone())
             .unwrap_or_default();
+        // Re-joining an existing open network preserves its topology; the
+        // invitation's bootstrap topology is only used for a new network.
         record.topology = if self.store.active() == Some(id) {
             self.topology
                 .as_ref()
                 .map(Topology::announcement)
+                .or_else(|| {
+                    existing
+                        .as_ref()
+                        .and_then(|network| network.topology.clone())
+                })
                 .or(Some(topology.clone()))
         } else {
-            Some(topology.clone())
+            existing
+                .as_ref()
+                .and_then(|network| network.topology.clone())
+                .or(Some(topology.clone()))
         };
         self.store.upsert(record)?;
         if self.store.active().is_none() {
             self.store.set_active(Some(id.to_owned()))?;
-            self.topology = Some(Topology::from_announcement(topology)?);
-            self.removed_members.clear();
+            let stored = self.store.get(id).expect("network joined above").clone();
+            self.topology = stored
+                .topology
+                .map(Topology::from_announcement)
+                .transpose()?;
+            self.removed_members = stored.removed_members.iter().copied().collect();
             return Ok(true);
         }
         Ok(false)
@@ -994,5 +1008,36 @@ mod tests {
         assert!(closed.closed);
         assert_eq!(closed.membership_epoch, 8);
         assert_eq!(state.active(), None);
+    }
+
+    #[test]
+    fn joining_dormant_open_network_restores_members_and_topology() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = PeerId([1; 16]);
+        let removed = PeerId([2; 16]);
+        let mut store = NetworkStore::load(dir.path().join("networks.toml")).expect("load");
+        let old_topology = Topology::empty(local, "old-node").announcement();
+        let mut record = NetworkRecord::new("home", "home").expect("record");
+        record.membership_epoch = 5;
+        record.removed_members = vec![removed];
+        record.topology = Some(old_topology.clone());
+        store.upsert(record).expect("seed dormant network");
+        let mut state = NetworkState::load(store, local).expect("state");
+        assert_eq!(state.active(), None);
+
+        let incoming = Topology::empty(local, "new-node").announcement();
+        assert!(state.join("home", "home", incoming).expect("join dormant"));
+        assert_eq!(state.active(), Some("home"));
+        let removed_members = state.removed_members();
+        assert_eq!(removed_members.len(), 1);
+        assert!(removed_members.contains(&removed));
+        assert_eq!(
+            state.topology().expect("topology").announcement(),
+            old_topology
+        );
+        let stored = state.store().get("home").expect("record");
+        assert_eq!(stored.membership_epoch, 5);
+        assert_eq!(stored.removed_members, vec![removed]);
+        assert_eq!(stored.topology.as_ref(), Some(&old_topology));
     }
 }
