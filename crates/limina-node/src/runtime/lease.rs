@@ -127,6 +127,8 @@ impl Runtime {
                     },
                 )
                 .await;
+            #[cfg(test)]
+            self.released_outbounds.push((lease.target, lease.epoch));
         }
         self.reject_inbound_leases(inbounds, reason).await;
         self.pending_input_ack = None;
@@ -159,6 +161,9 @@ impl Runtime {
                     },
                 )
                 .await;
+            #[cfg(test)]
+            self.released_outbounds
+                .push((pending.target, pending.epoch));
             let _ = pending
                 .reply
                 .send(Reply::coded(ReplyCode::CaptureSuspended, message));

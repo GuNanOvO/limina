@@ -150,32 +150,32 @@ impl Runtime {
     }
 
     /// Lock screen, logout, a user switch, or system sleep is a hard stop:
-    /// drop injected state and the local grab without waiting for a Suspend
-    /// command. Focus is deliberately left unchanged so peers are not
-    /// redirected into a locked or foreign session.
+    /// release every lease, clear injected state, and release the local grab
+    /// without waiting for a Suspend command.
     async fn release_for_stop(&mut self, reason: RejectReason) {
         self.session.clear_kept_continuity();
-        self.abort_handoff("capture released", false).await;
-        let inbounds = self.leases.clear_inbounds();
-        self.inbound_held.clear();
-        if !inbounds.is_empty() {
-            self.clear_entry_edge();
-            for lease in inbounds {
-                self.reject_input(lease.source, lease.epoch as u32, 0, reason)
-                    .await;
-            }
-        }
-        // Release injected keys/buttons before the physical devices, matching
-        // the explicit Suspend ordering so a queued Apply cannot re-press.
-        self.shortcut_filter.reset();
-        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
-        send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
-        self.local_capture = false;
-        self.reset_emergency_gesture();
+        self.cancel_pending_edge();
+        self.release_all_leases(reason).await;
         self.pending.clear();
         self.deferred_pointer.clear();
         self.early_pointer.clear();
         self.warp_pending = false;
+        self.pending_input_ack = None;
+        self.pending_handoff_source = None;
+        self.handoff.target.reject("capture released");
+        self.shortcut_filter.reset();
+        self.clear_entry_edge();
+        self.reset_emergency_gesture();
+        send_helper(&self.helper, HelperCommand::ReleaseAll).await;
+        if self.helper.is_some() {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            send_helper(&self.helper, HelperCommand::ReleaseLocalAck(ack_tx)).await;
+            let _ = tokio::time::timeout(Duration::from_millis(250), ack_rx).await;
+        } else {
+            send_helper(&self.helper, HelperCommand::ReleaseLocal).await;
+        }
+        self.local_capture = false;
+        self.refresh_runtime_status();
     }
 
     async fn fail_closed_for_logind(&mut self) {

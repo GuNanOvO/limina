@@ -22,6 +22,63 @@ use session::{Flow, HelperSession, StartFailure};
 /// drain a long queued evdev backlog) before the next handoff can forward
 /// input, which appears as a delayed cursor jump on the target.
 const CAPTURE_RELEASE_GRACE: Duration = Duration::from_millis(500);
+const PENDING_INPUT_LIMIT: usize = 8192;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputQueueState {
+    Continue,
+    Reconnect,
+    Closed,
+}
+
+fn queue_input_event(
+    pending: &mut VecDeque<InputEvent>,
+    frame_has_key: &mut bool,
+    input_tx: &mpsc::Sender<InputEvent>,
+    event: InputEvent,
+) -> InputQueueState {
+    use mpsc::error::TrySendError;
+
+    let is_rel = event.kind == limina_input::EV_REL;
+    let is_sync = event.kind == limina_input::EV_SYN;
+    let preserve = if is_sync {
+        let keep = *frame_has_key;
+        *frame_has_key = false;
+        keep
+    } else if is_rel {
+        false
+    } else {
+        *frame_has_key = true;
+        true
+    };
+    if !preserve {
+        if pending.is_empty() {
+            match input_tx.try_send(event) {
+                Ok(()) | Err(TrySendError::Full(_)) => {}
+                Err(TrySendError::Closed(_)) => return InputQueueState::Closed,
+            }
+        }
+        return InputQueueState::Continue;
+    }
+    if pending.is_empty() {
+        match input_tx.try_send(event) {
+            Ok(()) => return InputQueueState::Continue,
+            Err(TrySendError::Full(event)) => {
+                if pending.len() >= PENDING_INPUT_LIMIT {
+                    return InputQueueState::Reconnect;
+                }
+                pending.push_back(event);
+                return InputQueueState::Continue;
+            }
+            Err(TrySendError::Closed(_)) => return InputQueueState::Closed,
+        }
+    }
+    if pending.len() >= PENDING_INPUT_LIMIT {
+        return InputQueueState::Reconnect;
+    }
+    pending.push_back(event);
+    InputQueueState::Continue
+}
 
 pub(crate) enum HelperCommand {
     Apply(InputBatch),
@@ -333,6 +390,7 @@ pub(crate) async fn helper_loop(
     let _ = (&portable_helper, require_signature);
     let mut capture_requested = false;
     let mut pending_input = VecDeque::new();
+    let mut frame_has_key = false;
     loop {
         #[cfg(windows)]
         let active_session = match session_source {
@@ -469,25 +527,18 @@ pub(crate) async fn helper_loop(
                     }
                 } => match event {
                     Some(event) => {
-                        // Local capture must never block the control path.
-                        // Motion may be dropped when the node is temporarily
-                        // behind, but key/button events are retained and
-                        // delivered as soon as capacity is available.
-                        if input_tx.try_send(event).is_err() {
-                            if event.kind == limina_input::EV_KEY {
-                                if pending_input.len() >= 8192 {
-                                    tracing::warn!("local key queue overflow; reconnecting helper");
-                                    Flow::Reconnect
-                                } else {
-                                    pending_input.push_back(event);
-                                    Flow::Continue
-                                }
-                            } else {
-                                tracing::debug!("local motion queue full; dropping frame");
-                                Flow::Continue
+                        match queue_input_event(
+                            &mut pending_input,
+                            &mut frame_has_key,
+                            &input_tx,
+                            event,
+                        ) {
+                            InputQueueState::Continue => Flow::Continue,
+                            InputQueueState::Reconnect => {
+                                tracing::warn!("local key queue overflow; reconnecting helper");
+                                Flow::Reconnect
                             }
-                        } else {
-                            Flow::Continue
+                            InputQueueState::Closed => return,
                         }
                     }
                     None => Flow::Reconnect,
@@ -545,8 +596,13 @@ pub(crate) async fn helper_loop(
             };
             match flow {
                 Flow::Continue => {}
-                Flow::Reconnect => break,
+                Flow::Reconnect => {
+                    pending_input.clear();
+                    frame_has_key = false;
+                    break;
+                }
                 Flow::Exit => {
+                    pending_input.clear();
                     let _ = node_events.send(Event::HelperDisconnected).await;
                     return;
                 }
@@ -1892,6 +1948,214 @@ mod helper_loop_ordering_tests {
             rest.iter().all(|item| item.kind == "shutdown"),
             "unexpected helper commands after capture updates: {rest:?}"
         );
+    }
+
+    async fn serve_startup_and_events(
+        listener: &UnixListener,
+        events: Vec<WireMessage>,
+        hold_open: bool,
+    ) {
+        let (stream, _) = listener.accept().await.expect("accept helper connection");
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .expect("read request")
+                .expect("request");
+            let request: Request = serde_json::from_str(&line).expect("parse request");
+            let grab = matches!(request, Request::Grab);
+            let message = if matches!(request, Request::Version) {
+                wire_version()
+            } else {
+                String::new()
+            };
+            reply(&mut write, &message).await;
+            if grab {
+                for message in &events {
+                    write_wire(&mut write, message).await;
+                }
+                if hold_open {
+                    std::future::pending::<()>().await;
+                }
+                return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reconnect_discards_queued_input_from_lost_helper_connection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("helper.sock");
+        let listener = UnixListener::bind(&path).expect("bind fake helper socket");
+        let server = tokio::spawn(async move {
+            let first = vec![
+                InputEvent {
+                    kind: 1,
+                    code: 30,
+                    value: 1,
+                },
+                syn(),
+                InputEvent {
+                    kind: 1,
+                    code: 30,
+                    value: 0,
+                },
+                syn(),
+            ];
+            serve_startup_and_events(
+                &listener,
+                vec![WireMessage::Events { events: first }],
+                false,
+            )
+            .await;
+            let second = vec![
+                InputEvent {
+                    kind: 1,
+                    code: 31,
+                    value: 1,
+                },
+                syn(),
+            ];
+            serve_startup_and_events(
+                &listener,
+                vec![WireMessage::Events { events: second }],
+                true,
+            )
+            .await;
+        });
+
+        let (input_tx, mut input_rx) = mpsc::channel(1);
+        let (commands, commands_rx) = mpsc::channel(8);
+        let (_critical, critical_rx) = mpsc::unbounded_channel();
+        let (_warps, warp_rx) = mpsc::channel(4);
+        let clipboard = Arc::new(ClipboardSlot::new());
+        let (node_tx, mut node_events) = mpsc::channel(32);
+        let task = tokio::spawn(helper_loop(
+            path,
+            None,
+            None,
+            false,
+            super::HelperSessionSource::Active,
+            None,
+            false,
+            input_tx,
+            commands_rx,
+            critical_rx,
+            warp_rx,
+            clipboard,
+            node_tx,
+        ));
+        commands
+            .send(HelperCommand::GrabLocal)
+            .await
+            .expect("request helper capture");
+
+        let mut disconnected = false;
+        for _ in 0..12 {
+            if let Event::HelperDisconnected = next_node_event(&mut node_events).await {
+                disconnected = true;
+                break;
+            }
+        }
+        assert!(disconnected, "first helper connection must disconnect");
+        assert_eq!(
+            input_rx.try_recv().expect("first key event"),
+            InputEvent {
+                kind: 1,
+                code: 30,
+                value: 1,
+            }
+        );
+
+        let first_after_reconnect = tokio::time::timeout(WAIT, input_rx.recv())
+            .await
+            .expect("reconnected helper event timed out")
+            .expect("input channel closed");
+        assert_eq!(
+            first_after_reconnect,
+            InputEvent {
+                kind: 1,
+                code: 31,
+                value: 1,
+            },
+            "stale queued keys/syncs must not replay after reconnect"
+        );
+        assert_eq!(
+            tokio::time::timeout(WAIT, input_rx.recv())
+                .await
+                .expect("reconnected helper sync timed out")
+                .expect("input channel closed"),
+            syn()
+        );
+        assert!(input_rx.try_recv().is_err());
+
+        commands
+            .send(HelperCommand::Shutdown)
+            .await
+            .expect("shutdown helper loop");
+        tokio::time::timeout(WAIT, task)
+            .await
+            .expect("helper loop did not exit")
+            .expect("helper task");
+        server.abort();
+    }
+}
+
+#[cfg(test)]
+mod input_backlog_tests {
+    use super::{InputQueueState, queue_input_event};
+    use limina_proto::InputEvent;
+    use std::collections::VecDeque;
+    use tokio::sync::mpsc;
+
+    fn event(kind: u16, code: u16, value: i32) -> InputEvent {
+        InputEvent { kind, code, value }
+    }
+
+    #[tokio::test]
+    async fn pending_queue_keeps_key_sync_order_and_drops_motion_when_full() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let initial = event(0, 0, 0);
+        tx.try_send(initial).expect("fill input channel");
+        let mut pending = VecDeque::new();
+        let mut frame_has_key = false;
+        let down = event(1, 30, 1);
+        let sync = event(0, 0, 0);
+        let up = event(1, 30, 0);
+
+        assert_eq!(
+            queue_input_event(&mut pending, &mut frame_has_key, &tx, down),
+            InputQueueState::Continue
+        );
+        assert_eq!(
+            queue_input_event(&mut pending, &mut frame_has_key, &tx, event(2, 0, 4)),
+            InputQueueState::Continue
+        );
+        assert_eq!(
+            queue_input_event(&mut pending, &mut frame_has_key, &tx, sync),
+            InputQueueState::Continue
+        );
+        assert_eq!(
+            queue_input_event(&mut pending, &mut frame_has_key, &tx, up),
+            InputQueueState::Continue
+        );
+        assert_eq!(
+            queue_input_event(&mut pending, &mut frame_has_key, &tx, sync),
+            InputQueueState::Continue
+        );
+        assert_eq!(
+            pending.iter().copied().collect::<Vec<_>>(),
+            vec![down, sync, up, sync],
+            "key down/up and their frame syncs must stay FIFO"
+        );
+        assert_eq!(rx.try_recv().expect("initial event"), initial);
+        while let Some(event) = pending.pop_front() {
+            tx.try_send(event).expect("drain ordered backlog");
+            assert_eq!(rx.try_recv().expect("drained event"), event);
+        }
+        assert!(!frame_has_key);
     }
 }
 

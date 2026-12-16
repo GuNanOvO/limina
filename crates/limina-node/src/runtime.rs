@@ -2250,6 +2250,92 @@ mod runtime_event_tests {
         runtime.session.capture_intent = CaptureIntent::On;
     }
 
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn linux_logind_lock_releases_outbound_and_pending_leases() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let target = PeerId([0x44; 16]);
+        let pending_target = PeerId([0x55; 16]);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .begin_outbound(target, 7, now, LEASE_TTL_MS)
+            .expect("provisional outbound");
+        runtime
+            .leases
+            .activate_outbound(target, 7, now, LEASE_TTL_MS)
+            .expect("active outbound");
+        let (reply, _reply_rx) = oneshot::channel();
+        runtime.pending_lease = Some(PendingLease {
+            target: pending_target,
+            epoch: 8,
+            side: None,
+            cancel_on_edge_cancel: false,
+            deadline: Instant::now() + Duration::from_secs(5),
+            reply,
+        });
+        runtime.focus = target;
+        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.local_capture = true;
+
+        runtime
+            .on_logind_state(LogindState {
+                locked: Some(true),
+                active: Some(true),
+                active_uid: Some(0),
+            })
+            .await;
+
+        assert!(runtime.leases.outbound().is_none());
+        assert!(runtime.pending_lease.is_none());
+        assert_eq!(runtime.focus, runtime.local);
+        assert!(!runtime.local_capture);
+        assert_eq!(
+            runtime.released_outbounds,
+            vec![(pending_target, 8), (target, 7)]
+        );
+        assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn linux_sleep_releases_outbound_lease_and_wake_does_not_regrab() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let target = PeerId([0x66; 16]);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .begin_outbound(target, 7, now, LEASE_TTL_MS)
+            .expect("provisional outbound");
+        runtime
+            .leases
+            .activate_outbound(target, 7, now, LEASE_TTL_MS)
+            .expect("active outbound");
+        runtime.focus = target;
+        runtime.session.capture_intent = CaptureIntent::On;
+        runtime.local_capture = true;
+        // Keep the sleep latch restore_session false so the wake path does
+        // not need a live logind/D-Bus connection in this unit test.
+        runtime.session.platform_session = PlatformSession::Unknown;
+
+        runtime.on_prepare_for_sleep(true).await;
+        assert!(runtime.leases.outbound().is_none());
+        assert_eq!(runtime.focus, runtime.local);
+        assert!(!runtime.local_capture);
+        assert_eq!(runtime.released_outbounds, vec![(target, 7)]);
+
+        runtime.on_prepare_for_sleep(false).await;
+        assert_eq!(runtime.session.capture_intent, CaptureIntent::Off);
+        assert!(!runtime.local_capture);
+        assert!(runtime.leases.outbound().is_none());
+        assert_eq!(runtime.focus, runtime.local);
+        assert_eq!(runtime.released_outbounds, vec![(target, 7)]);
+    }
+
     async fn establish_remote_unlock_kept(runtime: &mut Runtime, source: PeerId) {
         runtime.settings.remote_unlock = true;
         runtime.settings.remote_unlock_keep_after_unlock = true;

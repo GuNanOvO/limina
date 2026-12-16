@@ -218,6 +218,76 @@ enum CaptureCommand {
     Stop,
 }
 
+/// Register a hotplugged device control only while capture is not paused.
+/// The check and insertion share the controls mutex so `pause()` cannot
+/// snapshot the old list and later overwrite a concurrently added sender.
+fn register_control(
+    controls: &StdMutex<Vec<tokio::sync::mpsc::UnboundedSender<CaptureCommand>>>,
+    paused: &AtomicBool,
+) -> Option<(
+    tokio::sync::mpsc::UnboundedSender<CaptureCommand>,
+    tokio::sync::mpsc::UnboundedReceiver<CaptureCommand>,
+)> {
+    let mut controls = controls.lock().expect("capture controls mutex");
+    if paused.load(Ordering::Acquire) {
+        return None;
+    }
+    let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+    controls.push(control_tx.clone());
+    Some((control_tx, control_rx))
+}
+
+const PENDING_CAPTURE_LIMIT: usize = 8192;
+
+fn enqueue_capture_event(
+    pending: &mut std::collections::VecDeque<WireEvent>,
+    frame_has_key: &mut bool,
+    event_tx: &tokio::sync::mpsc::Sender<WireEvent>,
+    event: WireEvent,
+) -> bool {
+    use tokio::sync::mpsc::error::TrySendError;
+
+    let is_rel = event.kind == EV_REL;
+    let is_sync = event.kind == EV_SYN;
+    let preserve = if is_sync {
+        let keep = *frame_has_key;
+        *frame_has_key = false;
+        keep
+    } else if is_rel {
+        false
+    } else {
+        *frame_has_key = true;
+        true
+    };
+    if !preserve {
+        if pending.is_empty() {
+            match event_tx.try_send(event) {
+                Ok(()) | Err(TrySendError::Full(_)) => {}
+                Err(TrySendError::Closed(_)) => return false,
+            }
+        }
+        return true;
+    }
+    if pending.is_empty() {
+        match event_tx.try_send(event) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(event)) => {
+                if pending.len() >= PENDING_CAPTURE_LIMIT {
+                    return false;
+                }
+                pending.push_back(event);
+                return true;
+            }
+            Err(TrySendError::Closed(_)) => return false,
+        }
+    }
+    if pending.len() >= PENDING_CAPTURE_LIMIT {
+        return false;
+    }
+    pending.push_back(event);
+    true
+}
+
 async fn resume_stream(stream: &mut evdev::EventStream) -> io::Result<()> {
     stream.device_mut().grab()?;
     std::future::poll_fn(|cx| {
@@ -247,23 +317,48 @@ fn spawn_capture_reader(
         let Some(event_tx) = event_tx else {
             return;
         };
+        let reserve_tx = event_tx.clone();
+        let mut pending = std::collections::VecDeque::new();
+        let mut frame_has_key = false;
         let mut paused = false;
         'outer: loop {
+            while let Some(event) = pending.pop_front() {
+                use tokio::sync::mpsc::error::TrySendError;
+                match event_tx.try_send(event) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(event)) => {
+                        pending.push_front(event);
+                        break;
+                    }
+                    Err(TrySendError::Closed(_)) => break 'outer,
+                }
+            }
             if paused {
-                match control.recv().await {
-                    Some(CaptureCommand::Resume(ack)) => {
-                        let result = resume_stream(&mut stream).await;
-                        let ok = result.is_ok();
-                        let _ = ack.send(result);
-                        if !ok {
-                            break;
+                tokio::select! {
+                    biased;
+                    command = control.recv() => {
+                        match command {
+                            Some(CaptureCommand::Resume(ack)) => {
+                                let result = resume_stream(&mut stream).await;
+                                let ok = result.is_ok();
+                                let _ = ack.send(result);
+                                if !ok {
+                                    break 'outer;
+                                }
+                                paused = false;
+                            }
+                            Some(CaptureCommand::Pause(ack)) => {
+                                let _ = ack.send(());
+                            }
+                            Some(CaptureCommand::Stop) | None => break 'outer,
                         }
-                        paused = false;
                     }
-                    Some(CaptureCommand::Pause(ack)) => {
-                        let _ = ack.send(());
+                    permit = reserve_tx.reserve(), if !pending.is_empty() => {
+                        let Ok(permit) = permit else { break 'outer; };
+                        if let Some(event) = pending.pop_front() {
+                            permit.send(event);
+                        }
                     }
-                    Some(CaptureCommand::Stop) | None => break,
                 }
                 continue;
             }
@@ -282,16 +377,20 @@ fn spawn_capture_reader(
                         Some(CaptureCommand::Stop) | None => break 'outer,
                     }
                 }
+                permit = reserve_tx.reserve(), if !pending.is_empty() => {
+                    let Ok(permit) = permit else { break 'outer; };
+                    if let Some(event) = pending.pop_front() {
+                        permit.send(event);
+                    }
+                }
                 event = stream.next_event() => {
-                    let Ok(event) = event else { break };
+                    let Ok(event) = event else { break 'outer };
                     let wire = to_wire(&event);
                     if !is_forwardable(&wire) {
                         continue;
                     }
-                    if event_tx.try_send(wire).is_err() {
-                        // The helper should be draining this channel; drop a
-                        // frame rather than blocking the ungrab control path.
-                        continue;
+                    if !enqueue_capture_event(&mut pending, &mut frame_has_key, &event_tx, wire) {
+                        break 'outer;
                     }
                 }
             }
@@ -410,7 +509,13 @@ impl Capture {
                         if device.grab().is_err() {
                             continue;
                         }
-                        let Ok(stream) = device.into_event_stream() else {
+                        let Ok(mut stream) = device.into_event_stream() else {
+                            continue;
+                        };
+                        let Some((_control_tx, control_rx)) =
+                            register_control(&rescan_controls, &rescan_paused)
+                        else {
+                            let _ = stream.device_mut().ungrab();
                             continue;
                         };
                         rescan_known
@@ -418,11 +523,6 @@ impl Capture {
                             .expect("capture paths mutex")
                             .insert(info.path.clone());
                         rescan_active.fetch_add(1, Ordering::AcqRel);
-                        let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
-                        rescan_controls
-                            .lock()
-                            .expect("capture controls mutex")
-                            .push(control_tx);
                         let handle = spawn_capture_reader(
                             stream,
                             info.path,
@@ -547,6 +647,7 @@ impl Capture {
     }
 
     pub fn stop(&mut self) {
+        self.paused.store(true, Ordering::Release);
         for control in self.controls.lock().expect("capture controls mutex").iter() {
             let _ = control.send(CaptureCommand::Stop);
         }
@@ -959,6 +1060,83 @@ mod tests {
         held.observe(&event(EV_KEY, KeyCode::KEY_A.0, 2));
         assert_eq!(held.keys().collect::<Vec<_>>(), vec![KeyCode::KEY_A.0]);
         assert!(held.buttons().next().is_none());
+    }
+
+    #[test]
+    fn pause_gate_rejects_hotplug_control_registration() {
+        let controls = Arc::new(StdMutex::new(Vec::new()));
+        let paused = Arc::new(AtomicBool::new(false));
+        let (first, _first_rx) =
+            register_control(&controls, &paused).expect("register initial control");
+        assert_eq!(controls.lock().expect("controls mutex").len(), 1);
+        paused.store(true, Ordering::Release);
+        let controls_for_thread = Arc::clone(&controls);
+        let paused_for_thread = Arc::clone(&paused);
+        let registered = std::thread::spawn(move || {
+            register_control(&controls_for_thread, &paused_for_thread).is_some()
+        })
+        .join()
+        .expect("registration thread");
+        assert!(
+            !registered,
+            "a hotplug device must not register during pause"
+        );
+        assert_eq!(controls.lock().expect("controls mutex").len(), 1);
+        drop(first);
+    }
+
+    #[test]
+    fn capture_backlog_preserves_key_frames_and_drops_motion_when_full() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let initial = event(EV_SYN, 0, 0);
+        tx.try_send(initial).expect("fill capture channel");
+        let mut pending = std::collections::VecDeque::new();
+        let mut frame_has_key = false;
+        let down = event(EV_KEY, 30, 1);
+        let sync = event(EV_SYN, 0, 0);
+        let up = event(EV_KEY, 30, 0);
+
+        assert!(enqueue_capture_event(
+            &mut pending,
+            &mut frame_has_key,
+            &tx,
+            down
+        ));
+        assert!(enqueue_capture_event(
+            &mut pending,
+            &mut frame_has_key,
+            &tx,
+            event(EV_REL, 0, 3)
+        ));
+        assert!(enqueue_capture_event(
+            &mut pending,
+            &mut frame_has_key,
+            &tx,
+            sync
+        ));
+        assert!(enqueue_capture_event(
+            &mut pending,
+            &mut frame_has_key,
+            &tx,
+            up
+        ));
+        assert!(enqueue_capture_event(
+            &mut pending,
+            &mut frame_has_key,
+            &tx,
+            sync
+        ));
+        assert_eq!(
+            pending.iter().copied().collect::<Vec<_>>(),
+            vec![down, sync, up, sync],
+            "key down/up and their frame syncs must remain FIFO"
+        );
+        assert_eq!(rx.try_recv().expect("initial event"), initial);
+        while let Some(event) = pending.pop_front() {
+            tx.try_send(event).expect("drain backlog");
+            assert_eq!(rx.try_recv().expect("drained event"), event);
+        }
+        assert!(!frame_has_key);
     }
 
     #[test]

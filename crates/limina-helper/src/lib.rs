@@ -193,6 +193,36 @@ fn resolve_windows_helper_exe(expected: Option<&Path>) -> io::Result<std::path::
         .ok_or_else(|| io::Error::other("cannot resolve helper executable"))
 }
 
+async fn forward_input_event(
+    event_tx: &mpsc::Sender<InputEvent>,
+    frame_has_key: &mut bool,
+    event: InputEvent,
+) -> bool {
+    let is_rel = event.kind == limina_input::EV_REL;
+    let is_sync = event.kind == limina_input::EV_SYN;
+    let preserve = if is_sync {
+        let keep = *frame_has_key;
+        *frame_has_key = false;
+        keep
+    } else if is_rel {
+        false
+    } else {
+        *frame_has_key = true;
+        true
+    };
+    if !preserve {
+        return !matches!(
+            event_tx.try_send(event),
+            Err(mpsc::error::TrySendError::Closed(_))
+        );
+    }
+    match event_tx.try_send(event) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(event)) => event_tx.send(event).await.is_ok(),
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
 pub struct HelperClient {
     writer: ControlWriteHalf,
     replies: mpsc::Receiver<WireMessage>,
@@ -258,6 +288,7 @@ impl HelperClient {
         let (control_tx, control) = mpsc::channel(CONTROL_CHANNEL_CAPACITY);
         let reader = tokio::spawn(async move {
             let mut line = String::new();
+            let mut frame_has_key = false;
             loop {
                 line.clear();
                 match read.read_line(&mut line).await {
@@ -273,13 +304,21 @@ impl HelperClient {
                             }
                         }
                         Ok(WireMessage::Event { event }) => {
-                            // Never block the reader on the event backlog: a
-                            // liveness reply must remain reachable.
-                            let _ = event_tx.try_send(event);
+                            if !forward_input_event(&event_tx, &mut frame_has_key, event).await {
+                                break;
+                            }
                         }
                         Ok(WireMessage::Events { events }) => {
+                            let mut open = true;
                             for event in events {
-                                let _ = event_tx.try_send(event);
+                                if !forward_input_event(&event_tx, &mut frame_has_key, event).await
+                                {
+                                    open = false;
+                                    break;
+                                }
+                            }
+                            if !open {
+                                break;
                             }
                         }
                         // Control events share one bounded channel so their
@@ -884,9 +923,63 @@ mod client_lifecycle_tests {
 
 #[cfg(all(test, unix))]
 mod control_reserve_tests {
-    use super::{HelperClient, HelperEvent};
+    use super::{HelperClient, HelperEvent, forward_input_event};
+    use limina_proto::InputEvent;
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn backlog_drops_motion_but_preserves_key_and_key_sync() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let initial = InputEvent {
+            kind: 2,
+            code: 0,
+            value: 1,
+        };
+        tx.try_send(initial).expect("fill input channel");
+        let mut frame_has_key = false;
+        let motion = InputEvent {
+            kind: 2,
+            code: 0,
+            value: 5,
+        };
+        assert!(forward_input_event(&tx, &mut frame_has_key, motion).await);
+        assert_eq!(rx.try_recv().expect("initial event"), initial);
+
+        let key_down = InputEvent {
+            kind: 1,
+            code: 30,
+            value: 1,
+        };
+        let sync = InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        };
+        let key_up = InputEvent {
+            kind: 1,
+            code: 30,
+            value: 0,
+        };
+        let sender = tx.clone();
+        let send = tokio::spawn(async move {
+            let mut frame_has_key = false;
+            for event in [key_down, sync, key_up, sync] {
+                assert!(forward_input_event(&sender, &mut frame_has_key, event).await);
+            }
+        });
+        let mut received = Vec::new();
+        for _ in 0..4 {
+            received.push(
+                tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                    .await
+                    .expect("event timeout")
+                    .expect("event channel closed"),
+            );
+        }
+        send.await.expect("sender task");
+        assert_eq!(received, vec![key_down, sync, key_up, sync]);
+    }
 
     #[tokio::test]
     async fn pointer_activity_flood_never_displaces_edges() {

@@ -107,6 +107,10 @@ impl EventQueue {
         self.events.pop_front()
     }
 
+    fn push_front(&mut self, event: WireEvent) {
+        self.events.push_front(event);
+    }
+
     /// Merge the last two complete frames when both contain only `EV_REL`
     /// events. Their values are summed by axis, preserving order relative to
     /// every key/button frame around them.
@@ -1166,17 +1170,26 @@ fn drain_local(shared: &Shared, sender: &tokio::sync::mpsc::Sender<WindowsMonito
     }
 }
 
-fn drain_queue(shared: &Shared, sender: &tokio::sync::mpsc::Sender<WireEvent>) {
+fn drain_queue(shared: &Shared, sender: &tokio::sync::mpsc::Sender<WireEvent>) -> bool {
+    use tokio::sync::mpsc::error::TrySendError;
+
     let mut queue = queue_lock(shared);
     while let Some(event) = queue.pop() {
         if shared.paused.load(Ordering::Relaxed) {
             continue;
         }
         match sender.try_send(event) {
-            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+            Ok(()) | Err(TrySendError::Closed(_)) => {}
+            Err(TrySendError::Full(event)) => {
+                if event.kind == EV_REL {
+                    continue;
+                }
+                queue.push_front(event);
+                return true;
+            }
         }
     }
+    false
 }
 
 pub(super) fn run_hook_thread(
@@ -1240,14 +1253,17 @@ pub(super) fn run_hook_thread(
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
-            drain_queue(&shared, &sender);
+            if drain_queue(&shared, &sender) {
+                std::thread::sleep(Duration::from_millis(1));
+                signal_drain(&shared);
+            }
             drain_local(&shared, &local_sender);
             if shared.stop.load(Ordering::SeqCst) {
                 break;
             }
         }
     }
-    drain_queue(&shared, &sender);
+    let _ = drain_queue(&shared, &sender);
     drain_local(&shared, &local_sender);
     // SAFETY: the hooks, window, and class were created by this thread.
     unsafe { release(&setup) };
