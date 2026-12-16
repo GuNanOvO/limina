@@ -815,9 +815,18 @@ pub(super) async fn update_settings(
         if !commands.is_empty() {
             let mut failure = None;
             for command in commands {
-                let args: Vec<&str> = command.iter().map(String::as_str).collect();
-                if let Err(err) = crate::platform::run_elevated_cli(&args) {
-                    failure = Some(err.message());
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let args: Vec<&str> = command.iter().map(String::as_str).collect();
+                    crate::platform::run_elevated_cli(&args)
+                })
+                .await;
+                let error = match outcome {
+                    Ok(Ok(())) => None,
+                    Ok(Err(err)) => Some(err.message()),
+                    Err(_) => Some(crate::platform::ActionError::PermissionFinishFailed.message()),
+                };
+                if let Some(err) = error {
+                    failure = Some(err);
                     break;
                 }
             }

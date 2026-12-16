@@ -391,6 +391,8 @@ mod tests {
         }
         assert_eq!(Tray::icon_name(&tray), "");
         let paused = Tray::icon_pixmap(&tray);
+        assert_eq!(paused[0].data.len(), 32 * 32 * 4);
+        assert!(paused[0].data.iter().any(|byte| *byte != 0));
         assert_ne!(sharing[0].data, paused[0].data);
 
         {
@@ -399,6 +401,8 @@ mod tests {
         }
         assert_eq!(Tray::icon_name(&tray), "");
         let offline = Tray::icon_pixmap(&tray);
+        assert_eq!(offline[0].data.len(), 32 * 32 * 4);
+        assert!(offline[0].data.iter().any(|byte| *byte != 0));
         assert_ne!(sharing[0].data, offline[0].data);
     }
 

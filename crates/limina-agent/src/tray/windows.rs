@@ -75,6 +75,7 @@ pub(crate) struct TrayHandle {
     window: isize,
     model: Arc<Mutex<Model>>,
     last: Mutex<Option<TraySnapshot>>,
+    pending: Arc<Mutex<Option<TraySnapshot>>>,
     // Mutex keeps the handle Sync: the worker holds `&TrayHandle` across the
     // `update` await, while only Drop touches the receiver.
     done: Mutex<mpsc::Receiver<()>>,
@@ -106,13 +107,16 @@ impl TrayHandle {
                 if last.as_ref() == Some(&snapshot) {
                     false
                 } else {
-                    *last = Some(snapshot);
+                    *last = Some(snapshot.clone());
                     true
                 }
             }
             Err(_) => true,
         };
         if changed {
+            if let Ok(mut pending) = self.pending.lock() {
+                *pending = Some(snapshot);
+            }
             // SAFETY: window is the live tray window for the process lifetime.
             unsafe {
                 PostMessageW(self.window as HWND, UPDATE_MESSAGE, 0, 0);
@@ -167,9 +171,11 @@ pub(crate) async fn spawn(
     let (ready_tx, ready_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
     let handle_model = Arc::clone(&model);
+    let pending = Arc::new(Mutex::new(None));
+    let thread_pending = Arc::clone(&pending);
     let thread = match thread::Builder::new()
         .name("limina-tray".to_owned())
-        .spawn(move || run(model, actions, ready_tx, done_tx))
+        .spawn(move || run(model, actions, thread_pending, ready_tx, done_tx))
     {
         Ok(thread) => thread,
         Err(err) => {
@@ -178,10 +184,11 @@ pub(crate) async fn spawn(
         }
     };
     match ready_rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(window)) => Some(TrayHandle {
+        Ok(Ok((window, initial))) => Some(TrayHandle {
             window,
             model: handle_model,
-            last: Mutex::new(None),
+            last: Mutex::new(Some(initial)),
+            pending,
             done: Mutex::new(done_rx),
             thread: Some(thread),
         }),
@@ -200,13 +207,14 @@ pub(crate) async fn spawn(
 fn run(
     model: Arc<Mutex<Model>>,
     actions: UnboundedSender<Action>,
-    ready: Sender<Result<isize, String>>,
+    pending: Arc<Mutex<Option<TraySnapshot>>>,
+    ready: Sender<Result<(isize, TraySnapshot), String>>,
     done: Sender<()>,
 ) {
-    let result = setup(model, actions);
+    let result = setup(model, actions, pending);
     match result {
-        Ok(window) => {
-            if ready.send(Ok(window as isize)).is_err() {
+        Ok((window, initial)) => {
+            if ready.send(Ok((window as isize, initial))).is_err() {
                 // The caller timed out before the icon was ready; tear the
                 // window down instead of leaving a detached message loop.
                 remove_icon(window);
@@ -239,6 +247,7 @@ struct TrayContext {
     icons: [isize; 3],
     owns_icons: bool,
     last: Mutex<TraySnapshot>,
+    pending: Arc<Mutex<Option<TraySnapshot>>>,
     taskbar_created_message: u32,
 }
 
@@ -291,7 +300,11 @@ fn request_clean_quit(window: HWND) {
 }
 
 /// Create the hidden window and install the notification icon.
-fn setup(model: Arc<Mutex<Model>>, actions: UnboundedSender<Action>) -> Result<HWND, String> {
+fn setup(
+    model: Arc<Mutex<Model>>,
+    actions: UnboundedSender<Action>,
+    pending: Arc<Mutex<Option<TraySnapshot>>>,
+) -> Result<(HWND, TraySnapshot), String> {
     // SAFETY: requesting the current module handle has no preconditions.
     let module = unsafe { GetModuleHandleW(null()) };
     if module.is_null() {
@@ -367,6 +380,7 @@ fn setup(model: Arc<Mutex<Model>>, actions: UnboundedSender<Action>) -> Result<H
             icons,
             owns_icons,
             last: Mutex::new(initial.clone()),
+            pending,
             taskbar_created_message,
         }));
     });
@@ -389,7 +403,7 @@ fn setup(model: Arc<Mutex<Model>>, actions: UnboundedSender<Action>) -> Result<H
             std::io::Error::last_os_error()
         ));
     }
-    Ok(window)
+    Ok((window, initial))
 }
 
 fn trace_icon_error(message: &str, error: std::io::Error) {
@@ -529,14 +543,13 @@ fn update_tray_from_model(window: HWND) {
     let Some(context) = current_context() else {
         return;
     };
-    let snapshot = context
-        .model
-        .lock()
-        .map(|model| tray_snapshot(&model))
-        .unwrap_or(TraySnapshot {
-            tooltip: TOOLTIP.to_owned(),
-            icon_state: TrayIconState::Offline,
-        });
+    let snapshot = match context.pending.lock() {
+        Ok(mut pending) => match pending.take() {
+            Some(snapshot) => snapshot,
+            None => return,
+        },
+        Err(_) => return,
+    };
     let changed = match context.last.lock() {
         Ok(mut last) => {
             if *last == snapshot {
@@ -1044,16 +1057,9 @@ fn re_add_icon(window: HWND) {
         .last
         .lock()
         .map(|last| last.clone())
-        .unwrap_or_else(|_| {
-            let tooltip = context
-                .model
-                .lock()
-                .map(|model| tray_tooltip(&model))
-                .unwrap_or_else(|_| TOOLTIP.to_owned());
-            TraySnapshot {
-                tooltip,
-                icon_state: TrayIconState::Offline,
-            }
+        .unwrap_or(TraySnapshot {
+            tooltip: TOOLTIP.to_owned(),
+            icon_state: TrayIconState::Offline,
         });
     let data = notify_icon_data(
         window,
@@ -1074,14 +1080,24 @@ fn re_add_icon(window: HWND) {
 /// Copy text into the fixed-size notification tooltip, leaving a NUL
 /// terminator from the zero-initialized array.
 fn copy_tooltip(tip: &mut [u16; 128], tooltip: &str) {
-    for (slot, unit) in tip.iter_mut().take(127).zip(tooltip.encode_utf16()) {
-        *slot = unit;
+    tip.fill(0);
+    let max_units = tip.len().saturating_sub(1);
+    let mut written = 0;
+    for ch in tooltip.chars() {
+        let mut units = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut units);
+        if written + encoded.len() > max_units {
+            break;
+        }
+        tip[written..written + encoded.len()].copy_from_slice(encoded);
+        written += encoded.len();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ServerState;
 
     #[test]
     fn menu_commands_map_to_worker_actions() {
@@ -1204,6 +1220,26 @@ mod tests {
     }
 
     #[test]
+    fn notification_tooltip_truncation_keeps_valid_utf16() {
+        let mut tip = [0u16; 128];
+        let long = format!("{}😀tail", "a".repeat(126));
+        copy_tooltip(&mut tip, &long);
+        assert_eq!(tip[126], 0);
+        assert!(String::from_utf16(&tip[..126]).is_ok());
+        assert_eq!(
+            String::from_utf16(&tip[..126]).expect("valid utf16"),
+            "a".repeat(126)
+        );
+        let mut emoji_tip = [0u16; 128];
+        let emojis = "😀".repeat(70);
+        copy_tooltip(&mut emoji_tip, &emojis);
+        let units = emoji_tip.iter().take_while(|unit| **unit != 0).count();
+        assert!(units <= 127);
+        assert_eq!(units % 2, 0);
+        assert!(String::from_utf16(&emoji_tip[..units]).is_ok());
+    }
+
+    #[test]
     fn state_icons_create_valid_hicons_from_embedded_pixels() {
         for state in [
             TrayIconState::Sharing,
@@ -1223,17 +1259,7 @@ mod tests {
     fn menu_selection_dispatches_presence_and_network_actions() {
         let (actions, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let context = Arc::new(TrayContext {
-            model: Arc::new(Mutex::new(Model {
-                server: ServerState {
-                    status: limina_ipc::Status {
-                        role: "local".to_owned(),
-                        capture: "on".to_owned(),
-                        presence: "active".to_owned(),
-                        ..Default::default()
-                    },
-                },
-                ..Default::default()
-            })),
+            model: Arc::new(Mutex::new(Model::default())),
             actions,
             icons: [0; 3],
             owns_icons: false,
@@ -1241,6 +1267,7 @@ mod tests {
                 tooltip: TOOLTIP.to_owned(),
                 icon_state: TrayIconState::Sharing,
             }),
+            pending: Arc::new(Mutex::new(None)),
             taskbar_created_message: 0,
         });
         CONTEXT.with(|slot| *slot.borrow_mut() = Some(context));
