@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use clap::Parser;
 
 #[derive(Debug, Parser)]
-#[command(name = "liminad", version, about = "Limina device service")]
+#[command(name = "liminad", version = env!("LIMINA_VERSION_DISPLAY"), about = "Limina device service")]
 pub(crate) struct Args {
     /// Network listener address.
     #[arg(long, default_value = "0.0.0.0:7381")]

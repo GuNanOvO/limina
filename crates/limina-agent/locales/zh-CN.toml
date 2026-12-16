@@ -1,6 +1,6 @@
 [app]
 stopping = "正在停止 Limina…"
-version = "v{version}"
+version = "{version}"
 
 [nav]
 status = "本机"
@@ -333,7 +333,7 @@ corner_deadzone = "角落死区"
 edge_dwell = "边缘停留"
 pointer_scale = "指针速度"
 receiver_offline = "连接 Limina 后才能修改本机输入设置。"
-version = "Limina v{version}"
+version = "Limina {version}"
 
 [dialog]
 close_title = "关闭 Limina？"

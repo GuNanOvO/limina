@@ -32,7 +32,7 @@ fi
 
 check_version() {
     binary="$1"
-    reported="$("$ROOT/target/release/$binary" --version | awk '{print $NF}')"
+    reported="$("$ROOT/target/release/$binary" --version | awk '{print $2}' | sed 's/^v//')"
     if [ "$reported" != "$VERSION" ]; then
         echo "error: $binary reports $reported, expected $VERSION" >&2
         exit 1
@@ -117,7 +117,7 @@ EXPECTED_VERSION="$(cat /usr/share/doc/limina/VERSION 2>/dev/null || true)"
 if [ -n "$EXPECTED_VERSION" ]; then
     for binary in /usr/local/bin/liminad /usr/local/bin/limina /usr/local/bin/limina-agent \
         /usr/local/bin/limina-bridge /usr/local/libexec/limina-helper; do
-        reported="$("$binary" --version 2>/dev/null | awk '{print $NF}')"
+        reported="$("$binary" --version 2>/dev/null | awk '{print $2}' | sed 's/^v//')"
         if [ "$reported" != "$EXPECTED_VERSION" ]; then
             echo "limina: $binary reports ${reported:-nothing}, expected $EXPECTED_VERSION" >&2
             echo "limina: package contains stale binaries; refusing to configure." >&2

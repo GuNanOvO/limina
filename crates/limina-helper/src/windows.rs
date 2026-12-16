@@ -282,7 +282,7 @@ impl MouseKeysActivation {
 #[derive(Debug, Parser)]
 #[command(
     name = "limina-helper",
-    version,
+    version = env!("LIMINA_VERSION_DISPLAY"),
     about = "Limina Windows session helper"
 )]
 struct Args {

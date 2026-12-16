@@ -39,6 +39,7 @@ pub(crate) fn diag_command(socket: Option<&Path>, json: bool) -> ExitCode {
             }
         } else {
             println!("Limina diagnostics");
+            println!("version:            {}", env!("LIMINA_VERSION_DISPLAY"));
             println!("desktop:            {desktop}");
             println!("session:            {session}");
             println!("bridge backend:     {backend}");
@@ -81,6 +82,7 @@ fn diag_command_windows(socket: Option<&Path>, json: bool) -> ExitCode {
         }
     } else {
         println!("Limina diagnostics (Windows)");
+        println!("version:            {}", env!("LIMINA_VERSION_DISPLAY"));
         println!(
             "control pipe:       {}",
             if status.is_some() {
@@ -218,6 +220,7 @@ fn diag_report_windows(
     session: &str,
 ) -> serde_json::Value {
     serde_json::json!({
+        "version": env!("LIMINA_VERSION_DISPLAY"),
         "desktop": "windows",
         "session": session,
         "control_socket": if status.is_some() { "reachable" } else { "unavailable" },
@@ -361,6 +364,7 @@ fn diag_report(
     node_state: &str,
 ) -> serde_json::Value {
     serde_json::json!({
+        "version": env!("LIMINA_VERSION_DISPLAY"),
         "desktop": desktop,
         "session": session,
         "bridge_backend": backend,

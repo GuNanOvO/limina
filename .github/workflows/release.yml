@@ -9,8 +9,26 @@ permissions:
   contents: write
 
 jobs:
+  version-check:
+    name: Verify release tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify release version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tag="${GITHUB_REF_NAME#v}"
+          if [ -z "$version" ] || [ "$tag" != "$version" ]; then
+            echo "::error::release tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}" >&2
+            exit 1
+          fi
+
   packages:
     name: Build Linux packages
+    needs: version-check
     runs-on: ubuntu-22.04
     container: ubuntu:22.04
     steps:
@@ -85,12 +103,15 @@ jobs:
 
   windows-check:
     name: Test Windows crates
+    needs: version-check
     runs-on: windows-latest
     env:
       CARGO_TERM_COLOR: always
       WINDOWS_TARGET: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -116,13 +137,15 @@ jobs:
 
   windows-packages:
     name: Build Windows packages
-    needs: [packages, windows-check]
+    needs: [version-check, packages, windows-check]
     runs-on: windows-latest
     env:
       LIMINA_MSI_UPGRADE_CODE: E4C4B5B0-5B7D-4D0A-9E0E-3F0D1D0D2A10
       LIMINA_MSI_SERVICE_COMPONENT_GUID: 8A0E1A50-7C9D-4B6E-9F5B-2B3C4D5E6F70
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install WiX

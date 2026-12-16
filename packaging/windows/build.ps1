@@ -93,11 +93,16 @@ try {
     New-Item -ItemType Directory -Force -Path $scriptDir | Out-Null
     $scripts = @(
         "install-service.ps1", "uninstall-service.ps1", "service-status.ps1",
-        "app.manifest", "limina.json", "limina.yaml"
+        "limina.json", "limina.yaml"
     )
     foreach ($script in $scripts) {
         Copy-Item (Join-Path $PSScriptRoot $script) (Join-Path $scriptDir $script) -Force
     }
+    $manifestTemplate = Get-Content -Raw -Path (Join-Path $PSScriptRoot "app.manifest")
+    $numericParts = ($Version -split '[-+]')[0].Split(".")
+    $manifestVersion = "$($numericParts[0]).$($numericParts[1]).$($numericParts[2]).0"
+    $manifestTemplate.Replace("__VERSION__", $manifestVersion) |
+        Set-Content -Path (Join-Path $scriptDir "app.manifest") -Encoding UTF8
 
     if ($Sign) {
         foreach ($name in $names) {

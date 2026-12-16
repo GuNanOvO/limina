@@ -22,7 +22,7 @@ use limina_ipc::Reply;
 use serde_json::json;
 
 #[derive(Debug, Parser)]
-#[command(name = "limina-bridge", version, about = "Limina desktop edge bridge")]
+#[command(name = "limina-bridge", version = env!("LIMINA_VERSION_DISPLAY"), about = "Limina desktop edge bridge")]
 struct Args {
     /// Daemon control socket.
     #[arg(long)]

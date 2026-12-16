@@ -59,7 +59,7 @@ fi
 
 check_version() {
     binary="$1"
-    reported="$("$ROOT/target/release/$binary" --version | awk '{print $NF}')"
+    reported="$("$ROOT/target/release/$binary" --version | awk '{print $2}' | sed 's/^v//')"
     if [ "$reported" != "$VERSION" ]; then
         echo "error: $binary reports $reported, expected $VERSION" >&2
         exit 1

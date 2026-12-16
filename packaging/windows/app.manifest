@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="Limina" version="0.3.79.0" processorArchitecture="*"/>
+  <assemblyIdentity type="win32" name="Limina" version="__VERSION__" processorArchitecture="*"/>
   <description>Limina input sharing</description>
   <!-- Common Controls v6 gives the agent tray menu themed Win32 widgets. -->
   <dependency>

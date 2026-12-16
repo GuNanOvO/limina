@@ -43,17 +43,17 @@ check_dry_run() {
     esac
 }
 
-check_dry_run apt LIMINA_TEST_ID=ubuntu LIMINA_TEST_LIKE=debian LIMINA_VERSION=0.3.73
-check_dry_run dnf LIMINA_TEST_ID=fedora LIMINA_TEST_LIKE=fedora LIMINA_VERSION=0.3.73
-check_dry_run pacman LIMINA_TEST_ID=arch LIMINA_TEST_LIKE=none LIMINA_VERSION=v0.3.73
-check_dry_run immutable LIMINA_TEST_ID=steamos LIMINA_VERSION=0.3.73
-check_dry_run immutable LIMINA_TEST_ID=nixos LIMINA_TEST_LIKE=none LIMINA_VERSION=0.3.73
+check_dry_run apt LIMINA_TEST_ID=ubuntu LIMINA_TEST_LIKE=debian LIMINA_VERSION=0.4.0
+check_dry_run dnf LIMINA_TEST_ID=fedora LIMINA_TEST_LIKE=fedora LIMINA_VERSION=0.4.0
+check_dry_run pacman LIMINA_TEST_ID=arch LIMINA_TEST_LIKE=none LIMINA_VERSION=v0.4.0
+check_dry_run immutable LIMINA_TEST_ID=steamos LIMINA_VERSION=0.4.0
+check_dry_run immutable LIMINA_TEST_ID=nixos LIMINA_TEST_LIKE=none LIMINA_VERSION=0.4.0
 
 env LIMINA_TEST_ID=ubuntu LIMINA_TEST_LIKE=debian sh "$SCRIPT" --help >/dev/null
 
 # Simulate curl | sh: stdin is the script body, so a read() would consume the
 # wrong stream. The dry run must complete without touching stdin.
-piped=$(LIMINA_TEST_ID=ubuntu LIMINA_TEST_LIKE=debian LIMINA_VERSION=0.3.73 \
+piped=$(LIMINA_TEST_ID=ubuntu LIMINA_TEST_LIKE=debian LIMINA_VERSION=0.4.0 \
     sh -c 'cat "$1" | sh -s -- --dry-run' _ "$SCRIPT")
 case "$piped" in
     *family=apt*) ;;

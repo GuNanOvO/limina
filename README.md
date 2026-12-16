@@ -64,13 +64,13 @@ without a GUI):
 
 ```sh
 curl -fsSL https://github.com/GuNanOvO/limina/releases/latest/download/get-limina.sh \
-  | LIMINA_VERSION=0.3.73 sh
+  | LIMINA_VERSION=0.4.0 sh
 ```
 
 Or use a local checkout:
 
 ```sh
-LIMINA_VERSION=0.3.73 ./packaging/get-limina.sh
+LIMINA_VERSION=0.4.0 ./packaging/get-limina.sh
 ```
 
 The installer detects APT/DNF/pacman distributions, downloads the matching

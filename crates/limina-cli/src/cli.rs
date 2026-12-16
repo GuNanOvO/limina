@@ -9,7 +9,7 @@ use limina_proto::Side;
 #[derive(Debug, Parser)]
 #[command(
     name = "limina",
-    version,
+    version = env!("LIMINA_VERSION_DISPLAY"),
     about = "The threshold between machines",
     after_help = "CORE SETUP & USE
   limina setup                 Run the one-time system setup

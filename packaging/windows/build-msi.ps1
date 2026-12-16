@@ -81,6 +81,14 @@ $manifest = Get-Content -Raw -Path $ManifestPath
 if ($manifest -notmatch 'PerMonitorV2') {
     throw "app.manifest does not declare PerMonitorV2 DPI awareness: $ManifestPath"
 }
+$manifestIdentity = [regex]::Match($manifest, 'name="Limina"\s+version="([^"]+)"')
+if (-not $manifestIdentity.Success) {
+    throw "app.manifest has no Limina assemblyIdentity version: $ManifestPath"
+}
+$manifestVersion = $manifestIdentity.Groups[1].Value
+if ($manifestVersion -ne "__VERSION__" -and $manifestVersion -ne "$Version.0") {
+    throw "app.manifest version $manifestVersion does not match MSI version $Version.0: $ManifestPath"
+}
 
 $outDir = Split-Path -Parent $msiPath
 if ($outDir) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }

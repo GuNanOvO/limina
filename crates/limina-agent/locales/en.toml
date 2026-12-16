@@ -1,6 +1,6 @@
 [app]
 stopping = "Stopping Limina…"
-version = "v{version}"
+version = "{version}"
 
 [nav]
 status = "This device"
@@ -333,7 +333,7 @@ corner_deadzone = "Corner deadzone"
 edge_dwell = "Edge dwell"
 pointer_scale = "Pointer scale"
 receiver_offline = "Connect to Limina to change this device's input settings."
-version = "Limina v{version}"
+version = "Limina {version}"
 
 [dialog]
 close_title = "Close Limina?"

@@ -26,7 +26,7 @@ use crate::serve::{self, LineReader, RequestReader, Session, Step};
 #[derive(Debug, Parser)]
 #[command(
     name = "limina-helper",
-    version,
+    version = env!("LIMINA_VERSION_DISPLAY"),
     about = "Limina privileged input helper"
 )]
 pub(crate) struct Args {

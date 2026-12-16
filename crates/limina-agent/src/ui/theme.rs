@@ -10,7 +10,7 @@ pub(crate) const MUTED: egui::Color32 = egui::Color32::from_rgb(92, 88, 88);
 pub(crate) const ACCENT: egui::Color32 = egui::Color32::from_rgb(199, 90, 107);
 pub(crate) const ACCENT_DARK: egui::Color32 = egui::Color32::from_rgb(166, 66, 82);
 pub(crate) const ERROR: egui::Color32 = egui::Color32::from_rgb(157, 38, 44);
-pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const VERSION: &str = env!("LIMINA_VERSION_DISPLAY");
 
 /// Shared type scale for the agent's primary surfaces. Hierarchy comes from
 /// weight, tone, and spacing rather than shrinking text below readability.

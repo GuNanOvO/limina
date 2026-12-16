@@ -20,7 +20,7 @@ use crate::settings::Settings;
 use crate::ui::AgentApp;
 
 #[derive(Debug, Parser)]
-#[command(name = "limina-agent", version, about = "Limina tray and pairing UI")]
+#[command(name = "limina-agent", version = env!("LIMINA_VERSION_DISPLAY"), about = "Limina tray and pairing UI")]
 struct Args {
     /// Daemon control socket. Defaults to /run/limina/control.sock, then $XDG_RUNTIME_DIR/limina/control.sock.
     #[arg(long)]
@@ -119,7 +119,7 @@ fn main() -> eframe::Result<()> {
         }
     }
     tracing::info!(
-        version = env!("CARGO_PKG_VERSION"),
+        version = env!("LIMINA_VERSION_DISPLAY"),
         log = %log.display(),
         session = ?std::env::var_os("XDG_SESSION_TYPE"),
         wayland = ?std::env::var_os("WAYLAND_DISPLAY"),
