@@ -84,24 +84,6 @@ pub(crate) fn refresh_network_status(
     }
 }
 
-pub(crate) fn refresh_peer_views(status: &Arc<Mutex<Status>>, store: &PeerStore) {
-    if let Ok(mut status) = status.lock() {
-        let previous = status.peers.clone();
-        status.peers = store
-            .iter()
-            .map(|record| PeerView {
-                peer_id: hex(&record.peer_id.0),
-                name: record.name.clone(),
-                address: record.address.clone(),
-                connected: previous
-                    .iter()
-                    .find(|view| view.peer_id == hex(&record.peer_id.0))
-                    .is_some_and(|view| view.connected),
-            })
-            .collect();
-    }
-}
-
 pub(crate) fn publish_peer_outputs(
     status: &Arc<Mutex<Status>>,
     peer_outputs: &HashMap<PeerId, (u64, Vec<OutputAnnounce>)>,

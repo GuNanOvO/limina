@@ -783,6 +783,9 @@ pub async fn worker(
                             connect: address,
                             code,
                             name: None,
+                            expected_peer_id: None,
+                            expected_session_id: None,
+                            intent: limina_ipc::PairingTarget::Auto,
                         },
                     )
                     .await;

@@ -47,17 +47,30 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
         Command::Layout { announce } => Outcome::Reply(apply_layout(context, announce)),
 
         // Pairing.
-        Command::PairStart { listen } => {
-            Outcome::Reply(context.pairing.start(listen.as_deref()).await)
-        }
+        Command::PairStart { listen, intent } => Outcome::Reply(
+            context
+                .pairing
+                .start_with_target(listen.as_deref(), intent)
+                .await,
+        ),
         Command::PairConnect {
             connect,
             code,
             name,
+            expected_peer_id,
+            expected_session_id,
+            intent,
         } => Outcome::Reply(
             context
                 .pairing
-                .connect(&connect, &code, name.as_deref())
+                .connect_with_target(
+                    &connect,
+                    &code,
+                    name.as_deref(),
+                    expected_peer_id,
+                    expected_session_id.as_deref(),
+                    intent,
+                )
                 .await,
         ),
         Command::PairCancel => {

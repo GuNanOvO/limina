@@ -2,7 +2,9 @@
 
 #![deny(unsafe_code)]
 
-use limina_proto::{ClipboardMessage, LayoutAnnounce, OutputAnnounce, Side, TopologyAnnounce};
+use limina_proto::{
+    ClipboardMessage, LayoutAnnounce, OutputAnnounce, PeerId, Side, TopologyAnnounce,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -109,6 +111,25 @@ pub struct ClipboardEvent {
     pub message: ClipboardMessage,
 }
 
+/// Network ownership intent carried explicitly by pairing control commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PairingTarget {
+    /// Wait for a peer's existing network or co-create a new one.
+    #[default]
+    Auto,
+    /// Invite/join this active network.
+    JoinActiveNetwork { network_id: String },
+    /// Create and join a new shared network with this display name.
+    CreateNewNetwork { name: String },
+}
+
+impl PairingTarget {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
 /// Commands accepted on the daemon's Unix control socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -180,6 +201,8 @@ pub enum Command {
     PairStart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         listen: Option<String>,
+        #[serde(default, skip_serializing_if = "PairingTarget::is_auto")]
+        intent: PairingTarget,
     },
     /// Replace the local N-machine layout graph.
     Layout {
@@ -191,6 +214,12 @@ pub enum Command {
         code: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_peer_id: Option<PeerId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "PairingTarget::is_auto")]
+        intent: PairingTarget,
     },
     /// Cancel a pending pairing listener.
     PairCancel,
@@ -791,16 +820,49 @@ mod tests {
     }
 
     #[test]
+    fn pairing_intent_models_round_trip_and_default_auto() {
+        let auto: Command = serde_json::from_str(r#"{"cmd":"pair_start"}"#)
+            .expect("legacy pair_start defaults to Auto");
+        assert_eq!(
+            auto,
+            Command::PairStart {
+                listen: None,
+                intent: PairingTarget::Auto,
+            }
+        );
+        let command = Command::PairConnect {
+            connect: "peer.example:7382".to_owned(),
+            code: "12345678".to_owned(),
+            name: Some("laptop".to_owned()),
+            expected_peer_id: Some(limina_proto::PeerId([3; 16])),
+            expected_session_id: Some("session-1".to_owned()),
+            intent: PairingTarget::JoinActiveNetwork {
+                network_id: "network-1".to_owned(),
+            },
+        };
+        let encoded = serde_json::to_string(&command).expect("encode pair connect");
+        let decoded: Command = serde_json::from_str(&encoded).expect("decode pair connect");
+        assert_eq!(decoded, command);
+    }
+
+    #[test]
     fn pairing_commands_round_trip() {
         for command in [
             Command::PairStart {
                 listen: Some("0.0.0.0:7382".to_owned()),
+                intent: PairingTarget::Auto,
             },
-            Command::PairStart { listen: None },
+            Command::PairStart {
+                listen: None,
+                intent: PairingTarget::Auto,
+            },
             Command::PairConnect {
                 connect: "peer.example:7382".to_owned(),
                 code: "12345678".to_owned(),
                 name: Some("laptop".to_owned()),
+                expected_peer_id: None,
+                expected_session_id: None,
+                intent: PairingTarget::Auto,
             },
             Command::PairCancel,
             Command::SetDeviceName {
@@ -1034,7 +1096,10 @@ mod tests {
                 ),
             ),
             (
-                Command::PairStart { listen: None },
+                Command::PairStart {
+                    listen: None,
+                    intent: PairingTarget::Auto,
+                },
                 r#"{"cmd":"pair_start"}"#,
             ),
             (
@@ -1042,6 +1107,9 @@ mod tests {
                     connect: "peer.example:7382".to_owned(),
                     code: "12345678".to_owned(),
                     name: None,
+                    expected_peer_id: None,
+                    expected_session_id: None,
+                    intent: PairingTarget::Auto,
                 },
                 r#"{"cmd":"pair_connect","connect":"peer.example:7382","code":"12345678"}"#,
             ),
@@ -1220,7 +1288,13 @@ mod tests {
     fn legacy_pair_commands_default_optional_fields() {
         let start: Command =
             serde_json::from_str(r#"{"cmd":"pair_start"}"#).expect("legacy pair_start decode");
-        assert_eq!(start, Command::PairStart { listen: None });
+        assert_eq!(
+            start,
+            Command::PairStart {
+                listen: None,
+                intent: PairingTarget::Auto,
+            }
+        );
 
         let connect: Command = serde_json::from_str(
             r#"{"cmd":"pair_connect","connect":"peer.example:7382","code":"12345678"}"#,
@@ -1232,6 +1306,9 @@ mod tests {
                 connect: "peer.example:7382".to_owned(),
                 code: "12345678".to_owned(),
                 name: None,
+                expected_peer_id: None,
+                expected_session_id: None,
+                intent: PairingTarget::Auto,
             }
         );
 

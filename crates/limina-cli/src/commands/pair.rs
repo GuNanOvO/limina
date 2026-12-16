@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use limina_ipc::{Command, Reply};
+use limina_ipc::{Command, PairingTarget, Reply};
 
 use crate::cli::PairCommand;
 use crate::support::{
@@ -20,9 +20,15 @@ pub(crate) fn pair_command(
 ) -> ExitCode {
     match action {
         Some(PairCommand::Status { json }) => pair_status(socket, json),
-        Some(PairCommand::Start { listen, wait, json }) => {
-            send_pair_start(socket, &Command::PairStart { listen }, wait, json)
-        }
+        Some(PairCommand::Start { listen, wait, json }) => send_pair_start(
+            socket,
+            &Command::PairStart {
+                listen,
+                intent: PairingTarget::Auto,
+            },
+            wait,
+            json,
+        ),
         Some(PairCommand::Connect {
             connect,
             code,
@@ -38,6 +44,9 @@ pub(crate) fn pair_command(
                     connect,
                     code,
                     name,
+                    expected_peer_id: None,
+                    expected_session_id: None,
+                    intent: PairingTarget::Auto,
                 },
                 json,
             ),
@@ -58,6 +67,9 @@ pub(crate) fn pair_command(
                     connect,
                     code,
                     name,
+                    expected_peer_id: None,
+                    expected_session_id: None,
+                    intent: PairingTarget::Auto,
                 },
                 json,
             ),
@@ -86,6 +98,9 @@ fn legacy_pair_command(
         connect: default_pair_address(&connect)?,
         code,
         name,
+        expected_peer_id: None,
+        expected_session_id: None,
+        intent: PairingTarget::Auto,
     })
 }
 
@@ -773,6 +788,9 @@ mod tests {
                 connect: "192.0.2.20:7382".to_owned(),
                 code: "12345678".to_owned(),
                 name: None,
+                expected_peer_id: None,
+                expected_session_id: None,
+                intent: PairingTarget::Auto,
             }
         );
 
@@ -793,6 +811,9 @@ mod tests {
                 connect: "127.0.0.1:7382".to_owned(),
                 code: "87654321".to_owned(),
                 name: Some("desk".to_owned()),
+                expected_peer_id: None,
+                expected_session_id: None,
+                intent: PairingTarget::Auto,
             }
         );
     }

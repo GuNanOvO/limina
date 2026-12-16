@@ -449,7 +449,13 @@ pub(super) async fn pair_start(
     loop {
         let next = tokio::select! {
             _ = &mut cancel => return None,
-            next = control(socket, &Command::PairStart { listen: None }) => next,
+            next = control(
+                socket,
+                &Command::PairStart {
+                    listen: None,
+                    intent: limina_ipc::PairingTarget::Auto,
+                },
+            ) => next,
         };
         let wait = match &next {
             Ok(reply) => pairing_cooldown_wait_seconds(reply),

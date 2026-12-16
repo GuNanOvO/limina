@@ -2005,6 +2005,16 @@ impl Runtime {
                 self.mesh.set_network(network.clone());
                 self.mesh.reconnect();
             }
+            if let Some(snapshot) = build_snapshot(
+                &self.network.network_state,
+                &self.network.peer_store,
+                self.local,
+                &self.network.name,
+                self.network.identity.tls().cert_der(),
+            ) {
+                self.mesh.broadcast(snapshot.clone()).await;
+                self.mesh.send(peer, snapshot).await;
+            }
         }
         self.network.refresh_discovery_announcement();
         refresh_network_status(

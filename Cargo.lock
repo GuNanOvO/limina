@@ -1918,11 +1918,12 @@ dependencies = [
 name = "limina-pair"
 version = "0.4.0"
 dependencies = [
- "ed25519-dalek",
+ "chacha20poly1305",
  "getrandom 0.2.17",
  "hkdf",
  "hmac",
  "limina-proto",
+ "limina-tls",
  "postcard",
  "serde",
  "sha2",
