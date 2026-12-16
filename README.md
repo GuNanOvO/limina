@@ -132,8 +132,10 @@ Clipboard sync is opt-in on both sides: start `liminad --clipboard` and
 `install-service.ps1 -Clipboard` or select the MSI `Clipboard` feature; the
 default is off. Clipboard text, PNG images, and `text/uri-list` files are
 chunked over the reliable TCP mesh; the UDP pointer path is never used. The
-Windows helper currently supports clipboard text only (Linux helpers support
-text, PNG images, and `text/uri-list` files). Offers mentioning
+The Windows helper supports only plain Unicode text (`CF_UNICODETEXT`); it does
+not implement image or file clipboard sync, and does not advertise those
+formats (Linux helpers support text, PNG images, and `text/uri-list` files).
+Offers mentioning
 `x-kde-passwordManagerHint` are abandoned before any data is read, and received
 files are written only to a private `$XDG_RUNTIME_DIR/limina/clipboard/`
 directory after path/hash validation.

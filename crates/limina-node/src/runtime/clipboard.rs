@@ -9,7 +9,9 @@ use sha2::{Digest, Sha256};
 
 const CLIPBOARD_ACTIVE_LIMIT: usize = 64;
 const CLIPBOARD_INCOMING_LIMIT: usize = 8;
+pub(super) const CLIPBOARD_INCOMING_BYTES_LIMIT: usize = CLIPBOARD_MAX_BYTES * 2;
 const CLIPBOARD_INCOMING_TTL: Duration = Duration::from_secs(30);
+const CLIPBOARD_APPLIED_HASH_LIMIT: usize = 64;
 
 pub(super) struct PendingRemoteClipboard {
     pub(super) owner: PeerId,
@@ -42,9 +44,62 @@ impl Runtime {
         self.clipboard_active.insert(transfer_id, owner);
     }
 
-    pub(super) fn expire_clipboard_incoming(&mut self, now: Instant) {
+    fn forget_clipboard_transfer(&mut self, transfer_id: [u8; 16]) {
+        self.clipboard_active.remove(&transfer_id);
+        self.clipboard_incoming.remove(&transfer_id);
+    }
+
+    fn drop_owned_clipboard_transfer(&mut self, transfer_id: [u8; 16], owner: PeerId) -> bool {
+        let owns_active = self.clipboard_active.get(&transfer_id) == Some(&owner);
+        let owns_pending = self
+            .clipboard_incoming
+            .get(&transfer_id)
+            .is_some_and(|pending| pending.owner == owner);
+        if owns_active {
+            self.clipboard_active.remove(&transfer_id);
+        }
+        if owns_active || owns_pending {
+            self.clipboard_incoming.remove(&transfer_id);
+        }
+        owns_active
+    }
+
+    fn incoming_clipboard_bytes(&self) -> usize {
         self.clipboard_incoming
-            .retain(|_, pending| now <= pending.deadline);
+            .values()
+            .map(|pending| pending.data.len())
+            .fold(0usize, usize::saturating_add)
+    }
+
+    fn remember_applied_clipboard_hash(&mut self, hash: [u8; 32]) {
+        if self.clipboard_applied.contains(&hash) {
+            return;
+        }
+        if self.clipboard_applied.len() >= CLIPBOARD_APPLIED_HASH_LIMIT {
+            self.clipboard_applied.pop_front();
+        }
+        self.clipboard_applied.push_back(hash);
+    }
+
+    fn applied_clipboard_hash(&self, hash: &[u8; 32]) -> bool {
+        self.clipboard_applied.contains(hash)
+    }
+
+    pub(super) fn expire_clipboard_incoming(&mut self, now: Instant) {
+        let mut expired = Vec::new();
+        self.clipboard_incoming.retain(|transfer_id, pending| {
+            if now <= pending.deadline {
+                true
+            } else {
+                expired.push((*transfer_id, pending.owner));
+                false
+            }
+        });
+        for (transfer_id, owner) in expired {
+            if self.clipboard_active.get(&transfer_id) == Some(&owner) {
+                self.clipboard_active.remove(&transfer_id);
+            }
+        }
     }
 
     async fn write_remote_text_to_helper(&mut self, pending: PendingRemoteClipboard) {
@@ -63,12 +118,15 @@ impl Runtime {
         }
         if !send_helper(&self.helper, HelperCommand::ClipboardWrite(text)).await {
             tracing::warn!(target: "limina_node::runtime", "no helper available for remote clipboard text");
+            return;
         }
+        self.remember_applied_clipboard_hash(pending.offer.sha256);
     }
 
     /// Forward text captured by a helper (for example the Windows clipboard
     /// listener) into the normal mesh clipboard transfer path. Remote text is
-    /// filtered by the shared hash/transfer latch so it never echoes back.
+    /// filtered by the shared hash/transfer latch and bounded applied-hash
+    /// history so it never echoes back even when another offer interleaves.
     pub(super) async fn on_helper_clipboard_text(&mut self, text: String) -> bool {
         if !self.clipboard_enabled {
             return false;
@@ -77,35 +135,53 @@ impl Runtime {
             tracing::warn!(target: "limina_node::runtime", "rejecting invalid helper clipboard text");
             return false;
         }
-        let mut transfer_id = [0u8; 16];
-        if getrandom::getrandom(&mut transfer_id).is_err() {
-            return false;
-        }
+        self.expire_clipboard_incoming(Instant::now());
         let bytes = text.as_bytes();
-        let offer = ClipboardOffer {
-            transfer_id,
-            origin: self.local,
-            kind: ClipboardKind::Text,
-            mime: "text/plain;charset=utf-8".to_owned(),
-            mimes: vec![
-                "text/plain;charset=utf-8".to_owned(),
-                "UTF8_STRING".to_owned(),
-                "text/plain".to_owned(),
-            ],
-            total: bytes.len() as u32,
-            sha256: clipboard_sha256(bytes),
-            files: Vec::new(),
+        let digest = clipboard_sha256(bytes);
+        if self.applied_clipboard_hash(&digest) {
+            return false;
+        }
+        let mut offer = None;
+        for _ in 0..8 {
+            let mut transfer_id = [0u8; 16];
+            if getrandom::getrandom(&mut transfer_id).is_err() {
+                return false;
+            }
+            if self.clipboard_active.contains_key(&transfer_id) {
+                continue;
+            }
+            let candidate = ClipboardOffer {
+                transfer_id,
+                origin: self.local,
+                kind: ClipboardKind::Text,
+                mime: "text/plain;charset=utf-8".to_owned(),
+                mimes: vec![
+                    "text/plain;charset=utf-8".to_owned(),
+                    "UTF8_STRING".to_owned(),
+                    "text/plain".to_owned(),
+                ],
+                total: bytes.len() as u32,
+                sha256: digest,
+                files: Vec::new(),
+            };
+            if !ClipboardMessage::Offer(candidate.clone()).validate()
+                || clipboard_offer_is_sensitive(&candidate.mimes)
+                || limina_proto::is_sensitive_clipboard_mime(&candidate.mime)
+            {
+                return false;
+            }
+            if !self.clipboard_dedupe.observe(&candidate) {
+                return false;
+            }
+            offer = Some(candidate);
+            break;
+        }
+        let Some(offer) = offer else {
+            return false;
         };
-        if !ClipboardMessage::Offer(offer.clone()).validate()
-            || clipboard_offer_is_sensitive(&offer.mimes)
-            || limina_proto::is_sensitive_clipboard_mime(&offer.mime)
-        {
-            return false;
-        }
-        if !self.clipboard_dedupe.observe(&offer) {
-            return false;
-        }
+        let transfer_id = offer.transfer_id;
         self.remember_clipboard_transfer(transfer_id, self.local);
+        self.clipboard_incoming.remove(&transfer_id);
         self.mesh
             .broadcast(MeshMessage::Clipboard {
                 message: ClipboardMessage::Offer(offer),
@@ -122,7 +198,7 @@ impl Runtime {
                 })
                 .await;
         }
-        self.clipboard_active.remove(&transfer_id);
+        self.forget_clipboard_transfer(transfer_id);
         self.mesh
             .broadcast(MeshMessage::Clipboard {
                 message: ClipboardMessage::Complete { transfer_id },
@@ -136,6 +212,8 @@ impl Runtime {
             return;
         }
         if !message.validate() {
+            let transfer_id = message.transfer_id();
+            self.drop_owned_clipboard_transfer(transfer_id, self.local);
             tracing::warn!(target: "limina_node::runtime", "rejecting invalid local clipboard payload");
             return;
         }
@@ -144,15 +222,21 @@ impl Runtime {
                 if clipboard_offer_is_sensitive(&offer.mimes)
                     || limina_proto::is_sensitive_clipboard_mime(&offer.mime)
                 {
+                    self.drop_owned_clipboard_transfer(offer.transfer_id, self.local);
                     tracing::warn!(target: "limina_node::runtime", "dropping local clipboard offer with password-manager MIME");
                     return;
                 }
                 // The local bridge is not authoritative for its own peer id.
                 offer.origin = self.local;
+                if self.clipboard_active.contains_key(&offer.transfer_id) {
+                    tracing::warn!(target: "limina_node::runtime", "dropping duplicate local clipboard offer");
+                    return;
+                }
                 if !self.clipboard_dedupe.observe(offer) {
                     return;
                 }
                 self.remember_clipboard_transfer(offer.transfer_id, self.local);
+                self.clipboard_incoming.remove(&offer.transfer_id);
             }
             ClipboardMessage::Chunk(chunk)
                 if self.clipboard_active.get(&chunk.transfer_id) != Some(&self.local) =>
@@ -163,7 +247,7 @@ impl Runtime {
             | ClipboardMessage::Cancel { transfer_id, .. }
                 if self.clipboard_active.get(transfer_id) == Some(&self.local) =>
             {
-                self.clipboard_active.remove(transfer_id);
+                self.forget_clipboard_transfer(*transfer_id);
             }
             ClipboardMessage::Complete { .. } | ClipboardMessage::Cancel { .. } => return,
             ClipboardMessage::Chunk(_) => {}
@@ -174,7 +258,13 @@ impl Runtime {
     }
 
     pub(super) async fn on_remote_clipboard(&mut self, peer: PeerId, message: ClipboardMessage) {
-        if !self.clipboard_enabled || !message.validate() {
+        if !self.clipboard_enabled {
+            return;
+        }
+        if !message.validate() {
+            let transfer_id = message.transfer_id();
+            self.drop_owned_clipboard_transfer(transfer_id, peer);
+            tracing::warn!(target: "limina_node::runtime", peer = %hex(&peer.0), "dropping invalid remote clipboard payload");
             return;
         }
         let now = Instant::now();
@@ -186,18 +276,11 @@ impl Runtime {
                     || limina_proto::is_sensitive_clipboard_mime(&offer.mime)
                 {
                     tracing::warn!(target: "limina_node::runtime", peer = %hex(&peer.0), "dropping invalid clipboard offer");
-                    if self.clipboard_active.get(&offer.transfer_id) == Some(&peer) {
-                        self.clipboard_active.remove(&offer.transfer_id);
-                        self.clipboard_incoming.remove(&offer.transfer_id);
-                    }
+                    self.drop_owned_clipboard_transfer(offer.transfer_id, peer);
                     return;
                 }
-                if self
-                    .clipboard_active
-                    .get(&offer.transfer_id)
-                    .is_some_and(|owner| *owner != peer)
-                {
-                    tracing::warn!(target: "limina_node::runtime", peer = %hex(&peer.0), "dropping clipboard offer for another peer's transfer");
+                if self.clipboard_active.contains_key(&offer.transfer_id) {
+                    tracing::warn!(target: "limina_node::runtime", peer = %hex(&peer.0), "dropping duplicate clipboard offer for active transfer");
                     return;
                 }
                 if !self.clipboard_dedupe.observe(offer) {
@@ -230,6 +313,7 @@ impl Runtime {
                 if self.clipboard_active.get(&chunk.transfer_id) != Some(&peer) {
                     return;
                 }
+                let incoming_bytes = self.incoming_clipboard_bytes();
                 let mut invalid = false;
                 if let Some(pending) = self.clipboard_incoming.get_mut(&chunk.transfer_id) {
                     if pending.owner != peer || now > pending.deadline {
@@ -237,9 +321,13 @@ impl Runtime {
                     } else {
                         let expected = pending.data.len();
                         let next = expected.checked_add(chunk.data.len());
+                        let other_bytes = incoming_bytes.saturating_sub(expected);
                         if chunk.offset as usize != expected
                             || next.is_none_or(|next| {
-                                next > pending.offer.total as usize || next > CLIPBOARD_MAX_BYTES
+                                next > pending.offer.total as usize
+                                    || next > CLIPBOARD_MAX_BYTES
+                                    || other_bytes.saturating_add(chunk.data.len())
+                                        > CLIPBOARD_INCOMING_BYTES_LIMIT
                             })
                         {
                             invalid = true;
@@ -250,7 +338,9 @@ impl Runtime {
                     }
                 }
                 if invalid {
-                    self.clipboard_incoming.remove(&chunk.transfer_id);
+                    self.forget_clipboard_transfer(chunk.transfer_id);
+                    tracing::warn!(target: "limina_node::runtime", peer = %hex(&peer.0), "dropping invalid or out-of-order clipboard chunk");
+                    return;
                 }
             }
             ClipboardMessage::Complete { transfer_id } => {
@@ -270,8 +360,7 @@ impl Runtime {
                 if self.clipboard_active.get(transfer_id) != Some(&peer) {
                     return;
                 }
-                self.clipboard_active.remove(transfer_id);
-                self.clipboard_incoming.remove(transfer_id);
+                self.forget_clipboard_transfer(*transfer_id);
             }
         }
         // Do not relay a remote clipboard back into the mesh: the bridge only

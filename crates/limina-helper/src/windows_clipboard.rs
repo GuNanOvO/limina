@@ -288,10 +288,10 @@ mod windows_backend {
     }
 
     fn write_clipboard_text(gate: &Mutex<SequenceGate>, text: &str) -> io::Result<()> {
-        if text.len() > CLIPBOARD_TEXT_LIMIT {
+        if text.is_empty() || text.len() > CLIPBOARD_TEXT_LIMIT || text.contains('\0') {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "clipboard text exceeds the size limit",
+                "clipboard text is empty, contains NUL, or exceeds the size limit",
             ));
         }
         let units = encode_utf16(text);
@@ -593,10 +593,10 @@ mod windows_backend {
         }
 
         pub(crate) fn write_text(&self, text: &str) -> io::Result<()> {
-            if text.is_empty() || text.len() > CLIPBOARD_TEXT_LIMIT {
+            if text.is_empty() || text.len() > CLIPBOARD_TEXT_LIMIT || text.contains('\0') {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "clipboard text is empty or exceeds the size limit",
+                    "clipboard text is empty, contains NUL, or exceeds the size limit",
                 ));
             }
             let Some(writer) = self.writer.as_ref() else {
@@ -681,9 +681,15 @@ mod windows_backend {
         #[test]
         fn overlarge_clipboard_write_is_rejected_before_win32() {
             let gate = Mutex::new(SequenceGate::default());
-            let error = write_clipboard_text(&gate, &"x".repeat(CLIPBOARD_TEXT_LIMIT + 1))
-                .expect_err("oversized text must be rejected");
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            for invalid in [
+                String::new(),
+                "a\0b".to_owned(),
+                "x".repeat(CLIPBOARD_TEXT_LIMIT + 1),
+            ] {
+                let error = write_clipboard_text(&gate, &invalid)
+                    .expect_err("invalid clipboard text must be rejected");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            }
         }
     }
 }
@@ -707,6 +713,20 @@ mod tests {
         assert!(gate.should_emit(43));
         assert!(!gate.should_emit(43));
         assert!(gate.should_emit(44));
+    }
+
+    #[test]
+    fn sequence_gate_suppresses_each_remote_write_until_an_external_change() {
+        let mut gate = SequenceGate::default();
+        gate.suppress_next(10);
+        assert!(!gate.should_emit(10));
+        gate.suppress_next(11);
+        assert!(!gate.should_emit(11));
+        assert!(gate.should_emit(12));
+        assert!(!gate.should_emit(12));
+        gate.suppress_next(0);
+        assert!(gate.should_emit(13));
+        assert!(!gate.should_emit(0));
     }
 
     #[test]

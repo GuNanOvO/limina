@@ -524,6 +524,7 @@ pub(super) async fn run_inner(
         clipboard_enabled: args.clipboard,
         clipboard_tx,
         clipboard_dedupe: ClipboardDedupe::default(),
+        clipboard_applied: std::collections::VecDeque::new(),
         clipboard_active: HashMap::new(),
         clipboard_incoming: HashMap::new(),
         shutdown_requested: false,

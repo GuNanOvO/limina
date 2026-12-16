@@ -788,6 +788,7 @@ struct Runtime {
     clipboard_enabled: bool,
     clipboard_tx: broadcast::Sender<ClipboardMessage>,
     clipboard_dedupe: ClipboardDedupe,
+    clipboard_applied: std::collections::VecDeque<[u8; 32]>,
     clipboard_active: HashMap<[u8; 16], PeerId>,
     clipboard_incoming: HashMap<[u8; 16], clipboard::PendingRemoteClipboard>,
     shutdown_requested: bool,
@@ -2162,6 +2163,7 @@ mod runtime_event_tests {
             clipboard_enabled: false,
             clipboard_tx,
             clipboard_dedupe: ClipboardDedupe::default(),
+            clipboard_applied: std::collections::VecDeque::new(),
             clipboard_active: HashMap::new(),
             clipboard_incoming: HashMap::new(),
             shutdown_requested: false,
@@ -7737,6 +7739,382 @@ mod runtime_event_tests {
             "evicted transfer must not retain pending payload"
         );
         assert!(!runtime.clipboard_incoming.contains_key(&next));
+    }
+
+    #[tokio::test]
+    async fn duplicate_clipboard_offers_and_invalid_chunks_fail_closed() {
+        let FakeHelper {
+            handle, clipboard, ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard_enabled = true;
+        let mut rx = runtime.clipboard_tx.subscribe();
+        let peer = PeerId([0x91; 16]);
+        let other = PeerId([0x92; 16]);
+        let id_a = [0x41; 16];
+        let id_b = [0x42; 16];
+
+        runtime
+            .on_remote_clipboard(peer, clipboard_text_offer(id_a, peer, "hello"))
+            .await;
+        assert!(matches!(
+            rx.try_recv().expect("offer delivered"),
+            ClipboardMessage::Offer(_)
+        ));
+        runtime
+            .on_remote_clipboard(
+                peer,
+                ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
+                    transfer_id: id_a,
+                    offset: 0,
+                    data: b"he".to_vec(),
+                }),
+            )
+            .await;
+        assert!(matches!(
+            rx.try_recv().expect("chunk delivered"),
+            ClipboardMessage::Chunk(_)
+        ));
+        runtime
+            .on_remote_clipboard(peer, clipboard_text_offer(id_b, peer, "other"))
+            .await;
+        assert!(matches!(
+            rx.try_recv().expect("second offer delivered"),
+            ClipboardMessage::Offer(_)
+        ));
+
+        // A duplicate transfer id must not reset an in-progress transfer even
+        // when another offer has moved the last-seen dedupe latch.
+        runtime
+            .on_remote_clipboard(peer, clipboard_text_offer(id_a, peer, "replacement"))
+            .await;
+        assert_eq!(runtime.clipboard_active.get(&id_a), Some(&peer));
+        let pending = runtime.clipboard_incoming.get(&id_a).expect("pending");
+        assert_eq!(pending.data, b"he");
+        assert_eq!(pending.offer.total, 5);
+        assert!(rx.try_recv().is_err(), "duplicate offer must not forward");
+
+        // An invalid payload from another peer must not clear the owner's
+        // active transfer.
+        runtime
+            .on_remote_clipboard(
+                other,
+                ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
+                    transfer_id: id_b,
+                    offset: 0,
+                    data: vec![0; limina_proto::CLIPBOARD_CHUNK_BYTES + 1],
+                }),
+            )
+            .await;
+        assert_eq!(runtime.clipboard_active.get(&id_b), Some(&peer));
+        assert!(runtime.clipboard_incoming.contains_key(&id_b));
+
+        // An out-of-order chunk from the owner aborts the transfer and
+        // suppresses forwarding to clipboard subscribers.
+        runtime
+            .on_remote_clipboard(
+                peer,
+                ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
+                    transfer_id: id_a,
+                    offset: 1,
+                    data: b"l".to_vec(),
+                }),
+            )
+            .await;
+        assert!(!runtime.clipboard_active.contains_key(&id_a));
+        assert!(!runtime.clipboard_incoming.contains_key(&id_a));
+        assert!(rx.try_recv().is_err());
+        runtime
+            .on_remote_clipboard(peer, ClipboardMessage::Complete { transfer_id: id_a })
+            .await;
+        assert!(clipboard.take().is_none());
+        assert!(rx.try_recv().is_err());
+
+        // An invalid validated payload (oversized chunk) fails closed for the
+        // owner as well.
+        runtime
+            .on_remote_clipboard(
+                peer,
+                ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
+                    transfer_id: id_b,
+                    offset: 0,
+                    data: vec![0; limina_proto::CLIPBOARD_CHUNK_BYTES + 1],
+                }),
+            )
+            .await;
+        assert!(!runtime.clipboard_active.contains_key(&id_b));
+        assert!(!runtime.clipboard_incoming.contains_key(&id_b));
+        assert!(rx.try_recv().is_err());
+
+        let id_c = [0x43; 16];
+        runtime
+            .on_remote_clipboard(peer, clipboard_text_offer(id_c, peer, "abc"))
+            .await;
+        assert!(matches!(
+            rx.try_recv().expect("third offer delivered"),
+            ClipboardMessage::Offer(_)
+        ));
+        let ClipboardMessage::Offer(mut oversized) = clipboard_text_offer(id_c, peer, "abc") else {
+            unreachable!("helper returns an offer");
+        };
+        oversized.total = (limina_proto::CLIPBOARD_MAX_BYTES + 1) as u32;
+        runtime
+            .on_remote_clipboard(peer, ClipboardMessage::Offer(oversized))
+            .await;
+        assert!(!runtime.clipboard_active.contains_key(&id_c));
+        assert!(!runtime.clipboard_incoming.contains_key(&id_c));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn completed_clipboard_text_is_single_use_and_echo_is_suppressed() {
+        let FakeHelper {
+            handle, clipboard, ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard_enabled = true;
+        let mut rx = runtime.clipboard_tx.subscribe();
+        let peer = PeerId([0x93; 16]);
+        let id = [0x44; 16];
+        let text = "remote text";
+
+        runtime
+            .on_remote_clipboard(peer, clipboard_text_offer(id, peer, text))
+            .await;
+        let _ = rx.try_recv();
+        runtime
+            .on_remote_clipboard(
+                peer,
+                ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
+                    transfer_id: id,
+                    offset: 0,
+                    data: text.as_bytes().to_vec(),
+                }),
+            )
+            .await;
+        let _ = rx.try_recv();
+        runtime
+            .on_remote_clipboard(peer, ClipboardMessage::Complete { transfer_id: id })
+            .await;
+        assert_eq!(clipboard.take().as_deref(), Some(text));
+        assert!(matches!(
+            rx.try_recv().expect("complete delivered"),
+            ClipboardMessage::Complete { transfer_id } if transfer_id == id
+        ));
+        assert!(!runtime.clipboard_active.contains_key(&id));
+        assert!(!runtime.clipboard_incoming.contains_key(&id));
+
+        runtime
+            .on_remote_clipboard(peer, ClipboardMessage::Complete { transfer_id: id })
+            .await;
+        assert!(clipboard.take().is_none());
+        assert!(rx.try_recv().is_err(), "duplicate complete must be ignored");
+        runtime
+            .on_remote_clipboard(
+                peer,
+                ClipboardMessage::Cancel {
+                    transfer_id: id,
+                    reason: "duplicate".to_owned(),
+                },
+            )
+            .await;
+        assert!(rx.try_recv().is_err(), "duplicate cancel must be ignored");
+        assert!(!runtime.on_helper_clipboard_text(text.to_owned()).await);
+
+        let interleave = [0x45; 16];
+        runtime
+            .on_remote_clipboard(peer, clipboard_text_offer(interleave, peer, "interleaved"))
+            .await;
+        let _ = rx.try_recv();
+        assert!(
+            !runtime.on_helper_clipboard_text(text.to_owned()).await,
+            "applied remote text must stay suppressed after an intervening offer"
+        );
+        assert!(
+            runtime
+                .on_helper_clipboard_text("local copy".to_owned())
+                .await
+        );
+        assert_eq!(runtime.clipboard_active.get(&interleave), Some(&peer));
+    }
+
+    #[tokio::test]
+    async fn expired_clipboard_pending_removes_active_and_late_messages() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard_enabled = true;
+        let mut rx = runtime.clipboard_tx.subscribe();
+        let peer = PeerId([0x94; 16]);
+        let id = [0x46; 16];
+        let text = "expired";
+
+        runtime
+            .on_remote_clipboard(peer, clipboard_text_offer(id, peer, text))
+            .await;
+        let _ = rx.try_recv();
+        runtime
+            .on_remote_clipboard(
+                peer,
+                ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
+                    transfer_id: id,
+                    offset: 0,
+                    data: text.as_bytes().to_vec(),
+                }),
+            )
+            .await;
+        let _ = rx.try_recv();
+        runtime
+            .clipboard_incoming
+            .get_mut(&id)
+            .expect("pending clipboard")
+            .deadline = Instant::now() - Duration::from_millis(1);
+        runtime.expire_clipboard_incoming(Instant::now());
+        assert!(!runtime.clipboard_active.contains_key(&id));
+        assert!(!runtime.clipboard_incoming.contains_key(&id));
+
+        runtime
+            .on_remote_clipboard(peer, ClipboardMessage::Complete { transfer_id: id })
+            .await;
+        assert!(rx.try_recv().is_err(), "late complete must be ignored");
+    }
+
+    #[tokio::test]
+    async fn clipboard_incoming_byte_budget_aborts_offending_transfer() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard_enabled = true;
+        let mut rx = runtime.clipboard_tx.subscribe();
+        let peer = PeerId([0x95; 16]);
+        let other_id = [0x50; 16];
+        let target_id = [0x51; 16];
+        let ClipboardMessage::Offer(other_offer) = clipboard_offer(other_id, peer) else {
+            unreachable!("helper returns an offer");
+        };
+        runtime.clipboard_active.insert(other_id, peer);
+        runtime.clipboard_incoming.insert(
+            other_id,
+            super::clipboard::PendingRemoteClipboard {
+                owner: peer,
+                offer: other_offer,
+                data: vec![0; super::clipboard::CLIPBOARD_INCOMING_BYTES_LIMIT],
+                deadline: Instant::now() + Duration::from_secs(30),
+            },
+        );
+
+        runtime
+            .on_remote_clipboard(peer, clipboard_text_offer(target_id, peer, "data"))
+            .await;
+        let _ = rx.try_recv();
+        runtime
+            .on_remote_clipboard(
+                peer,
+                ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
+                    transfer_id: target_id,
+                    offset: 0,
+                    data: b"data".to_vec(),
+                }),
+            )
+            .await;
+        assert!(!runtime.clipboard_active.contains_key(&target_id));
+        assert!(!runtime.clipboard_incoming.contains_key(&target_id));
+        assert!(runtime.clipboard_incoming.contains_key(&other_id));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn local_offer_cannot_hijack_active_remote_transfer() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard_enabled = true;
+        let mut rx = runtime.clipboard_tx.subscribe();
+        let peer = PeerId([0x96; 16]);
+        let id = [0x52; 16];
+        let text = "remote";
+
+        runtime
+            .on_remote_clipboard(peer, clipboard_text_offer(id, peer, text))
+            .await;
+        let _ = rx.try_recv();
+        runtime
+            .on_clipboard_local(clipboard_text_offer(id, runtime.local, "local"))
+            .await;
+        assert_eq!(runtime.clipboard_active.get(&id), Some(&peer));
+        assert_eq!(
+            runtime
+                .clipboard_incoming
+                .get(&id)
+                .expect("pending")
+                .offer
+                .total,
+            text.len() as u32
+        );
+        runtime
+            .on_remote_clipboard(
+                peer,
+                ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
+                    transfer_id: id,
+                    offset: 0,
+                    data: text.as_bytes().to_vec(),
+                }),
+            )
+            .await;
+        assert!(matches!(
+            rx.try_recv().expect("owner chunk"),
+            ClipboardMessage::Chunk(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn clipboard_flood_keeps_tables_and_bytes_bounded() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard_enabled = true;
+        let peer_a = PeerId([0x97; 16]);
+        let peer_b = PeerId([0x98; 16]);
+        let mut ids = Vec::new();
+        for index in 0..200u16 {
+            let mut id = [0u8; 16];
+            id[0] = (index & 0xff) as u8;
+            id[1] = (index >> 8) as u8;
+            id[2] = 0x77;
+            ids.push(id);
+            let peer = if index % 2 == 0 { peer_a } else { peer_b };
+            runtime
+                .on_remote_clipboard(peer, clipboard_offer(id, peer))
+                .await;
+        }
+        assert_eq!(runtime.clipboard_active.len(), 64);
+        assert!(runtime.clipboard_incoming.len() <= 8);
+        let bytes: usize = runtime
+            .clipboard_incoming
+            .values()
+            .map(|pending| pending.data.len())
+            .sum();
+        assert!(bytes <= super::clipboard::CLIPBOARD_INCOMING_BYTES_LIMIT);
+
+        for id in &ids {
+            let owner = if id[0] % 2 == 0 { peer_a } else { peer_b };
+            let wrong = if owner == peer_a { peer_b } else { peer_a };
+            runtime
+                .on_remote_clipboard(wrong, clipboard_chunk(*id))
+                .await;
+            runtime
+                .on_remote_clipboard(wrong, ClipboardMessage::Complete { transfer_id: *id })
+                .await;
+            runtime
+                .on_remote_clipboard(
+                    wrong,
+                    ClipboardMessage::Cancel {
+                        transfer_id: *id,
+                        reason: "wrong".to_owned(),
+                    },
+                )
+                .await;
+        }
+        assert_eq!(runtime.clipboard_active.len(), 64);
+        assert!(runtime.clipboard_incoming.len() <= 8);
     }
 
     #[tokio::test]
