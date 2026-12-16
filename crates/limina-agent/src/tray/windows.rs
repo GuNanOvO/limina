@@ -15,28 +15,40 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedSender;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteObject,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, HICON, IDI_APPLICATION, IMAGE_ICON,
-    LR_DEFAULTSIZE, LoadIconW, LoadImageW, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CANCELMODE,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, ICONINFO,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LoadIconW, LoadImageW, MF_DISABLED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW,
+    WS_EX_TOOLWINDOW,
 };
 
 use crate::i18n::{Key, t};
-use crate::model::{Action, Model, TrayAction, service_online, tray_status_text};
+use crate::model::{
+    Action, Model, TrayAction, TrayIconState, TrayNetwork, service_online,
+    tray_can_toggle_presence, tray_icon_state, tray_inactive_networks, tray_presence_away,
+    tray_status_text,
+};
+use crate::tray::icons;
 
 /// Callback message sent by the shell to the hidden window.
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
 /// Internal request to stop and destroy the hidden tray window.
 const STOP_MESSAGE: u32 = WM_APP + 2;
+/// Internal request to apply a changed tooltip or tray icon state.
+const UPDATE_MESSAGE: u32 = WM_APP + 3;
 /// Shell notification icon id; the window only owns one icon.
 const TRAY_ICON_ID: u32 = 1;
 /// Resource id of the application icon embedded by build.rs.
@@ -55,26 +67,57 @@ const LAYOUT_ID: usize = 4;
 const QUIT_ID: usize = 5;
 const DISCOVER_ID: usize = 6;
 const RECONNECT_ID: usize = 7;
+const NETWORK_TOGGLE_ID: usize = 8;
+const NETWORK_SWITCH_BASE_ID: usize = 100;
 
 /// Platform-neutral handle used by the model worker to refresh the menu.
 pub(crate) struct TrayHandle {
     window: isize,
     model: Arc<Mutex<Model>>,
+    last: Mutex<Option<TraySnapshot>>,
     // Mutex keeps the handle Sync: the worker holds `&TrayHandle` across the
     // `update` await, while only Drop touches the receiver.
     done: Mutex<mpsc::Receiver<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TraySnapshot {
+    tooltip: String,
+    icon_state: TrayIconState,
+}
+
+fn tray_snapshot(model: &Model) -> TraySnapshot {
+    TraySnapshot {
+        tooltip: tray_tooltip(model),
+        icon_state: tray_icon_state(model),
+    }
+}
+
 impl TrayHandle {
-    /// Refresh the notification-area tooltip without blocking the tray thread.
+    /// Refresh the notification-area tooltip and state icon on the tray
+    /// thread only when the visible state actually changed.
     pub(crate) async fn update(&self) {
-        let tooltip = self
-            .model
-            .lock()
-            .map(|model| tray_tooltip(&model))
-            .unwrap_or_else(|_| TOOLTIP.to_owned());
-        update_tooltip(self.window as HWND, &tooltip);
+        let Ok(snapshot) = self.model.lock().map(|model| tray_snapshot(&model)) else {
+            return;
+        };
+        let changed = match self.last.lock() {
+            Ok(mut last) => {
+                if last.as_ref() == Some(&snapshot) {
+                    false
+                } else {
+                    *last = Some(snapshot);
+                    true
+                }
+            }
+            Err(_) => true,
+        };
+        if changed {
+            // SAFETY: window is the live tray window for the process lifetime.
+            unsafe {
+                PostMessageW(self.window as HWND, UPDATE_MESSAGE, 0, 0);
+            }
+        }
     }
 }
 
@@ -138,6 +181,7 @@ pub(crate) async fn spawn(
         Ok(Ok(window)) => Some(TrayHandle {
             window,
             model: handle_model,
+            last: Mutex::new(None),
             done: Mutex::new(done_rx),
             thread: Some(thread),
         }),
@@ -192,8 +236,26 @@ fn run(
 struct TrayContext {
     model: Arc<Mutex<Model>>,
     actions: UnboundedSender<Action>,
-    icon: isize,
+    icons: [isize; 3],
+    owns_icons: bool,
+    last: Mutex<TraySnapshot>,
     taskbar_created_message: u32,
+}
+
+impl Drop for TrayContext {
+    fn drop(&mut self) {
+        if self.owns_icons {
+            for icon in self.icons {
+                if icon != 0 {
+                    // SAFETY: these HICONs were created by CreateIconIndirect
+                    // for this context and are destroyed exactly once here.
+                    unsafe {
+                        DestroyIcon(icon as HICON);
+                    }
+                }
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -227,18 +289,6 @@ fn request_clean_quit(window: HWND) {
     }
 }
 
-fn tray_state() -> (bool, bool) {
-    current_context()
-        .and_then(|context| {
-            context
-                .model
-                .lock()
-                .ok()
-                .map(|model| (model.status.capture == "on", service_online(&model)))
-        })
-        .unwrap_or((false, false))
-}
-
 /// Create the hidden window and install the notification icon.
 fn setup(model: Arc<Mutex<Model>>, actions: UnboundedSender<Action>) -> Result<HWND, String> {
     // SAFETY: requesting the current module handle has no preconditions.
@@ -263,32 +313,6 @@ fn setup(model: Arc<Mutex<Model>>, actions: UnboundedSender<Action>) -> Result<H
     if atom == 0 {
         return Err(format!(
             "RegisterClassW failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    // Load the icon embedded by build.rs as resource id 1 (MAKEINTRESOURCE).
-    // A stripped or resource-less build falls back to the shared system icon
-    // so the tray still works instead of failing.
-    // SAFETY: the module handle is live and a small integer resource id is
-    // the documented MAKEINTRESOURCE encoding. LoadImage handles the ICO's
-    // PNG-compressed 256px entry and chooses the default tray size.
-    let mut icon = unsafe {
-        LoadImageW(
-            module,
-            TRAY_ICON_RESOURCE as *const u16,
-            IMAGE_ICON,
-            0,
-            0,
-            LR_DEFAULTSIZE,
-        )
-    };
-    if icon.is_null() {
-        // SAFETY: a null instance requests the shared system application icon.
-        icon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
-    }
-    if icon.is_null() {
-        return Err(format!(
-            "LoadIconW failed: {}",
             std::io::Error::last_os_error()
         ));
     }
@@ -318,20 +342,39 @@ fn setup(model: Arc<Mutex<Model>>, actions: UnboundedSender<Action>) -> Result<H
             std::io::Error::last_os_error()
         ));
     }
-    let tooltip = model
+    let (icons, owns_icons) = match create_tray_icons(module) {
+        Ok(value) => value,
+        Err(error) => {
+            // SAFETY: window was created above on this tray thread.
+            unsafe {
+                DestroyWindow(window);
+            }
+            return Err(error);
+        }
+    };
+    let initial = model
         .lock()
-        .map(|model| tray_tooltip(&model))
-        .unwrap_or_else(|_| TOOLTIP.to_owned());
+        .map(|model| tray_snapshot(&model))
+        .unwrap_or(TraySnapshot {
+            tooltip: TOOLTIP.to_owned(),
+            icon_state: TrayIconState::Offline,
+        });
     CONTEXT.with(|slot| {
         *slot.borrow_mut() = Some(Arc::new(TrayContext {
             model,
             actions,
-            icon: icon as isize,
+            icons,
+            owns_icons,
+            last: Mutex::new(initial.clone()),
             taskbar_created_message,
         }));
     });
 
-    let data = notify_icon_data(window, icon, &tooltip);
+    let data = notify_icon_data(
+        window,
+        icons[initial.icon_state.index()] as HICON,
+        &initial.tooltip,
+    );
     // SAFETY: `data` is a fully initialized NOTIFYICONDATAW for this window
     // and the shell only reads it during the call.
     let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
@@ -346,6 +389,174 @@ fn setup(model: Arc<Mutex<Model>>, actions: UnboundedSender<Action>) -> Result<H
         ));
     }
     Ok(window)
+}
+
+fn trace_icon_error(message: &str, error: std::io::Error) {
+    tracing::warn!(%error, "{message}");
+}
+
+fn load_fallback_tray_icon(module: windows_sys::Win32::Foundation::HMODULE) -> HICON {
+    // SAFETY: the module handle is live and a small integer resource id is
+    // the documented MAKEINTRESOURCE encoding.
+    let mut icon = unsafe {
+        LoadImageW(
+            module,
+            TRAY_ICON_RESOURCE as *const u16,
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE,
+        )
+    };
+    if icon.is_null() {
+        // SAFETY: a null instance requests the shared system application icon.
+        icon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+    }
+    icon
+}
+
+fn create_state_icon(rgba: &[u8]) -> Result<HICON, std::io::Error> {
+    const SIZE: i32 = icons::ICON_SIZE as i32;
+    let mut bitmap_info = BITMAPINFO::default();
+    bitmap_info.bmiHeader = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: SIZE,
+        biHeight: -SIZE,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        ..Default::default()
+    };
+    let mut bits: *mut std::ffi::c_void = null_mut();
+    // SAFETY: bitmap_info is a valid 32-bit top-down DIB description and
+    // bits is a writable out pointer.
+    let color = unsafe {
+        CreateDIBSection(
+            null_mut(),
+            &bitmap_info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            null_mut(),
+            0,
+        )
+    };
+    if color.is_null() || bits.is_null() {
+        let error = std::io::Error::last_os_error();
+        if !color.is_null() {
+            // SAFETY: color is a live bitmap handle just created by GDI.
+            unsafe { DeleteObject(color) };
+        }
+        return Err(error);
+    }
+    let mut bgra = Vec::with_capacity(rgba.len());
+    for pixel in rgba.chunks_exact(4) {
+        bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+    }
+    // SAFETY: the DIBSection provides a writable buffer of rgba.len() bytes
+    // for the top-down 32bpp bitmap created above.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits.cast::<u8>(), bgra.len());
+    }
+    let mask_bits = [0u8; (SIZE as usize) * 4];
+    // SAFETY: width/height and bit planes are valid; the mask bits are a
+    // zeroed 1bpp buffer with one padded row per scanline.
+    let mask = unsafe { CreateBitmap(SIZE, SIZE, 1, 1, mask_bits.as_ptr().cast()) };
+    if mask.is_null() {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: color is a live bitmap handle owned by this function.
+        unsafe { DeleteObject(color) };
+        return Err(error);
+    }
+    let icon_info = ICONINFO {
+        fIcon: 1,
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask,
+        hbmColor: color,
+    };
+    // SAFETY: icon_info references live color and mask bitmaps.
+    let icon = unsafe { CreateIconIndirect(&icon_info) };
+    let error = std::io::Error::last_os_error();
+    // SAFETY: these bitmaps were created above and are no longer needed
+    // after CreateIconIndirect copies the icon image.
+    unsafe {
+        DeleteObject(color);
+        DeleteObject(mask);
+    }
+    if icon.is_null() { Err(error) } else { Ok(icon) }
+}
+
+fn create_tray_icons(
+    module: windows_sys::Win32::Foundation::HMODULE,
+) -> Result<([isize; 3], bool), String> {
+    let states = [
+        TrayIconState::Sharing,
+        TrayIconState::Paused,
+        TrayIconState::Offline,
+    ];
+    let mut icons = [0isize; 3];
+    for (index, state) in states.into_iter().enumerate() {
+        match create_state_icon(icons::rgba(state)) {
+            Ok(icon) => icons[index] = icon as isize,
+            Err(error) => {
+                trace_icon_error("creating a Windows tray state icon failed", error);
+                for icon in icons {
+                    if icon != 0 {
+                        // SAFETY: earlier loop iterations created this HICON.
+                        unsafe {
+                            DestroyIcon(icon as HICON);
+                        }
+                    }
+                }
+                let fallback = load_fallback_tray_icon(module);
+                if fallback.is_null() {
+                    return Err(format!(
+                        "LoadIconW failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                return Ok(([fallback as isize; 3], false));
+            }
+        }
+    }
+    Ok((icons, true))
+}
+
+fn update_tray_from_model(window: HWND) {
+    let Some(context) = current_context() else {
+        return;
+    };
+    let snapshot = context
+        .model
+        .lock()
+        .map(|model| tray_snapshot(&model))
+        .unwrap_or(TraySnapshot {
+            tooltip: TOOLTIP.to_owned(),
+            icon_state: TrayIconState::Offline,
+        });
+    let changed = match context.last.lock() {
+        Ok(mut last) => {
+            if *last == snapshot {
+                false
+            } else {
+                *last = snapshot.clone();
+                true
+            }
+        }
+        Err(_) => true,
+    };
+    if !changed {
+        return;
+    }
+    let data = notify_icon_data(
+        window,
+        context.icons[snapshot.icon_state.index()] as HICON,
+        &snapshot.tooltip,
+    );
+    // SAFETY: data identifies the live notification icon for this window.
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
 }
 
 fn message_loop() {
@@ -401,6 +612,10 @@ unsafe extern "system" fn window_proc(
             }
             0
         }
+        UPDATE_MESSAGE => {
+            update_tray_from_model(window);
+            0
+        }
         message
             if is_taskbar_created_message(
                 message,
@@ -413,12 +628,7 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_COMMAND => {
-            if let Some(command) = command_for_id(wparam & 0xffff) {
-                let (capture_enabled, online) = tray_state();
-                if command_enabled(command, online) {
-                    dispatch_command(command, capture_enabled);
-                }
-            }
+            dispatch_current_menu_id((wparam & 0xffff) as usize);
             0
         }
         STOP_MESSAGE => {
@@ -463,6 +673,7 @@ unsafe extern "system" fn window_proc(
 enum MenuCommand {
     Show,
     ToggleCapture,
+    ToggleNetwork,
     Pair,
     Discover,
     Reconnect,
@@ -474,6 +685,7 @@ fn command_for_id(id: usize) -> Option<MenuCommand> {
     match id {
         SHOW_ID => Some(MenuCommand::Show),
         CAPTURE_ID => Some(MenuCommand::ToggleCapture),
+        NETWORK_TOGGLE_ID => Some(MenuCommand::ToggleNetwork),
         PAIR_ID => Some(MenuCommand::Pair),
         DISCOVER_ID => Some(MenuCommand::Discover),
         RECONNECT_ID => Some(MenuCommand::Reconnect),
@@ -483,20 +695,24 @@ fn command_for_id(id: usize) -> Option<MenuCommand> {
     }
 }
 
-fn command_tray_action(command: MenuCommand) -> TrayAction {
+fn command_tray_action(command: MenuCommand) -> Option<TrayAction> {
     match command {
-        MenuCommand::Show => TrayAction::Show,
-        MenuCommand::ToggleCapture => TrayAction::ToggleCapture,
-        MenuCommand::Pair => TrayAction::AddDevice,
-        MenuCommand::Discover => TrayAction::Discover,
-        MenuCommand::Reconnect => TrayAction::Reconnect,
-        MenuCommand::ShowLayout => TrayAction::Layout,
-        MenuCommand::Quit => TrayAction::Quit,
+        MenuCommand::Show => Some(TrayAction::Show),
+        MenuCommand::ToggleCapture => Some(TrayAction::ToggleCapture),
+        MenuCommand::ToggleNetwork => None,
+        MenuCommand::Pair => Some(TrayAction::AddDevice),
+        MenuCommand::Discover => Some(TrayAction::Discover),
+        MenuCommand::Reconnect => Some(TrayAction::Reconnect),
+        MenuCommand::ShowLayout => Some(TrayAction::Layout),
+        MenuCommand::Quit => Some(TrayAction::Quit),
     }
 }
 
 fn command_enabled(command: MenuCommand, online: bool) -> bool {
-    command_tray_action(command).enabled(online)
+    match command_tray_action(command) {
+        Some(action) => action.enabled(online),
+        None => online,
+    }
 }
 
 fn capture_label(capture_enabled: bool) -> Key {
@@ -508,11 +724,61 @@ fn capture_label(capture_enabled: bool) -> Key {
 }
 
 fn action_for(command: MenuCommand, capture_enabled: bool) -> Action {
-    command_tray_action(command).action(capture_enabled)
+    command_tray_action(command)
+        .map(|action| action.action(capture_enabled))
+        .unwrap_or(Action::Away)
 }
 
-fn dispatch_command(command: MenuCommand, capture_enabled: bool) {
-    send_action(action_for(command, capture_enabled));
+fn dispatch_command(command: MenuCommand, capture_enabled: bool, presence_away: bool) {
+    let action = if command == MenuCommand::ToggleNetwork {
+        if presence_away {
+            Action::ResumeNetwork
+        } else {
+            Action::Away
+        }
+    } else {
+        action_for(command, capture_enabled)
+    };
+    send_action(action);
+}
+
+fn dispatch_menu_selection(
+    id: usize,
+    online: bool,
+    capture_enabled: bool,
+    presence_away: bool,
+    networks: &[TrayNetwork],
+) {
+    if id >= NETWORK_SWITCH_BASE_ID {
+        if online && let Some(network) = networks.get(id - NETWORK_SWITCH_BASE_ID) {
+            send_action(Action::NetworkActivate(network.id.clone()));
+        }
+        return;
+    }
+    if let Some(command) = command_for_id(id)
+        && command_enabled(command, online)
+    {
+        dispatch_command(command, capture_enabled, presence_away);
+    }
+}
+
+fn dispatch_current_menu_id(id: usize) {
+    let Some(context) = current_context() else {
+        return;
+    };
+    let snapshot = context
+        .model
+        .lock()
+        .map(|model| {
+            (
+                service_online(&model),
+                model.status.capture == "on",
+                tray_presence_away(&model),
+                tray_inactive_networks(&model),
+            )
+        })
+        .unwrap_or((false, false, false, Vec::new()));
+    dispatch_menu_selection(id, snapshot.0, snapshot.1, snapshot.2, &snapshot.3);
 }
 
 /// Build and show the context menu at the pointer, then dispatch its command.
@@ -520,7 +786,15 @@ fn show_menu(window: HWND) {
     let Some(context) = current_context() else {
         return;
     };
-    let (summary, capture_enabled, online, control_backend) = context
+    let (
+        summary,
+        capture_enabled,
+        online,
+        control_backend,
+        presence_away,
+        can_toggle_presence,
+        networks,
+    ) = context
         .model
         .lock()
         .map(|model| {
@@ -529,9 +803,22 @@ fn show_menu(window: HWND) {
                 model.status.capture == "on",
                 service_online(&model),
                 model.control_backend,
+                tray_presence_away(&model),
+                tray_can_toggle_presence(&model),
+                tray_inactive_networks(&model),
             )
         })
-        .unwrap_or_else(|_| (t(Key::TrayUnavailable).to_owned(), false, false, None));
+        .unwrap_or_else(|_| {
+            (
+                t(Key::TrayUnavailable).to_owned(),
+                false,
+                false,
+                None,
+                false,
+                false,
+                Vec::new(),
+            )
+        });
     // SAFETY: creating an empty popup menu has no preconditions.
     let menu = unsafe { CreatePopupMenu() };
     if menu.is_null() {
@@ -545,10 +832,6 @@ fn show_menu(window: HWND) {
     for (id, action) in [
         (SHOW_ID, TrayAction::Show),
         (CAPTURE_ID, TrayAction::ToggleCapture),
-        (PAIR_ID, TrayAction::AddDevice),
-        (DISCOVER_ID, TrayAction::Discover),
-        (RECONNECT_ID, TrayAction::Reconnect),
-        (LAYOUT_ID, TrayAction::Layout),
     ] {
         let label = if action == TrayAction::ToggleCapture {
             t(capture_label(capture_enabled))
@@ -556,6 +839,30 @@ fn show_menu(window: HWND) {
             action.label_for(capture_enabled, control_backend)
         };
         append_item_state(menu, id, label, action.enabled(online));
+    }
+    append_item_state(
+        menu,
+        NETWORK_TOGGLE_ID,
+        t(if presence_away {
+            Key::TrayResumeNetwork
+        } else {
+            Key::TrayPauseNetwork
+        }),
+        can_toggle_presence,
+    );
+    append_network_submenu(menu, online, &networks);
+    for (id, action) in [
+        (PAIR_ID, TrayAction::AddDevice),
+        (DISCOVER_ID, TrayAction::Discover),
+        (RECONNECT_ID, TrayAction::Reconnect),
+        (LAYOUT_ID, TrayAction::Layout),
+    ] {
+        append_item_state(
+            menu,
+            id,
+            action.label_for(capture_enabled, control_backend),
+            action.enabled(online),
+        );
     }
     // SAFETY: `menu` is live and a separator takes no text.
     unsafe {
@@ -598,9 +905,63 @@ fn show_menu(window: HWND) {
         PostMessageW(window, WM_NULL, 0, 0);
         DestroyMenu(menu);
     }
-    if let Some(command) = command_for_id(selected as usize) {
-        if command_enabled(command, online) {
-            dispatch_command(command, capture_enabled);
+    dispatch_menu_selection(
+        selected as usize,
+        online,
+        capture_enabled,
+        presence_away,
+        &networks,
+    );
+}
+
+fn append_network_submenu(
+    menu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
+    online: bool,
+    networks: &[TrayNetwork],
+) {
+    // SAFETY: creating an empty popup menu has no preconditions.
+    let submenu = unsafe { CreatePopupMenu() };
+    if submenu.is_null() {
+        return;
+    }
+    if networks.is_empty() {
+        append_item_state(submenu, 0, t(Key::TrayNoOtherNetworks), false);
+    } else {
+        for (index, network) in networks.iter().enumerate() {
+            append_item_state(
+                submenu,
+                NETWORK_SWITCH_BASE_ID + index,
+                &network.name,
+                online,
+            );
+        }
+    }
+    append_submenu_state(
+        menu,
+        t(Key::TraySwitchNetwork),
+        online && !networks.is_empty(),
+        submenu,
+    );
+}
+
+fn append_submenu_state(
+    menu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
+    label: &str,
+    enabled: bool,
+    submenu: windows_sys::Win32::UI::WindowsAndMessaging::HMENU,
+) {
+    let text = wide(label);
+    let flags = if enabled {
+        MF_POPUP
+    } else {
+        MF_POPUP | MF_GRAYED | MF_DISABLED
+    };
+    // SAFETY: menu and submenu are live popup menus and text is NUL-terminated.
+    let appended = unsafe { AppendMenuW(menu, flags, submenu as usize, text.as_ptr()) };
+    if appended == 0 {
+        // SAFETY: the submenu was not attached, so this function owns it.
+        unsafe {
+            DestroyMenu(submenu);
         }
     }
 }
@@ -636,22 +997,6 @@ fn tray_tooltip(model: &Model) -> String {
         TOOLTIP.to_owned()
     } else {
         tooltip
-    }
-}
-
-fn update_tooltip(window: HWND, tooltip: &str) {
-    let mut data = NOTIFYICONDATAW {
-        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: window,
-        uID: TRAY_ICON_ID,
-        uFlags: NIF_TIP,
-        ..NOTIFYICONDATAW::default()
-    };
-    copy_tooltip(&mut data.szTip, tooltip);
-    // SAFETY: `data` identifies the live tray icon and the shell reads it
-    // synchronously during the call.
-    unsafe {
-        Shell_NotifyIconW(NIM_MODIFY, &data);
     }
 }
 
@@ -692,12 +1037,26 @@ fn re_add_icon(window: HWND) {
     let Some(context) = current_context() else {
         return;
     };
-    let tooltip = context
-        .model
+    let snapshot = context
+        .last
         .lock()
-        .map(|model| tray_tooltip(&model))
-        .unwrap_or_else(|_| TOOLTIP.to_owned());
-    let data = notify_icon_data(window, context.icon as HICON, &tooltip);
+        .map(|last| last.clone())
+        .unwrap_or_else(|_| {
+            let tooltip = context
+                .model
+                .lock()
+                .map(|model| tray_tooltip(&model))
+                .unwrap_or_else(|_| TOOLTIP.to_owned());
+            TraySnapshot {
+                tooltip,
+                icon_state: TrayIconState::Offline,
+            }
+        });
+    let data = notify_icon_data(
+        window,
+        context.icons[snapshot.icon_state.index()] as HICON,
+        &snapshot.tooltip,
+    );
     // SAFETY: `data` identifies the live tray window and the shell reads it
     // synchronously during the broadcast.
     let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
@@ -725,6 +1084,10 @@ mod tests {
     fn menu_commands_map_to_worker_actions() {
         assert_eq!(command_for_id(SHOW_ID), Some(MenuCommand::Show));
         assert_eq!(command_for_id(CAPTURE_ID), Some(MenuCommand::ToggleCapture));
+        assert_eq!(
+            command_for_id(NETWORK_TOGGLE_ID),
+            Some(MenuCommand::ToggleNetwork)
+        );
         assert_eq!(command_for_id(PAIR_ID), Some(MenuCommand::Pair));
         assert_eq!(command_for_id(DISCOVER_ID), Some(MenuCommand::Discover));
         assert_eq!(command_for_id(RECONNECT_ID), Some(MenuCommand::Reconnect));
@@ -765,6 +1128,7 @@ mod tests {
     fn command_enabled_gates_service_actions_while_offline() {
         for command in [
             MenuCommand::ToggleCapture,
+            MenuCommand::ToggleNetwork,
             MenuCommand::Pair,
             MenuCommand::Reconnect,
         ] {
@@ -832,5 +1196,62 @@ mod tests {
             .map(|unit| char::from_u32(u32::from(*unit)).unwrap())
             .collect();
         assert_eq!(tip, "Limina · ready");
+    }
+
+    #[test]
+    fn state_icons_create_valid_hicons_from_embedded_pixels() {
+        for state in [
+            TrayIconState::Sharing,
+            TrayIconState::Paused,
+            TrayIconState::Offline,
+        ] {
+            let icon = create_state_icon(icons::rgba(state)).expect("create HICON");
+            assert!(!icon.is_null());
+            // SAFETY: this test owns the HICON returned above.
+            unsafe {
+                DestroyIcon(icon);
+            }
+        }
+    }
+
+    #[test]
+    fn menu_selection_dispatches_presence_and_network_actions() {
+        let (actions, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let context = Arc::new(TrayContext {
+            model: Arc::new(Mutex::new(Model {
+                status: limina_ipc::Status {
+                    role: "local".to_owned(),
+                    capture: "on".to_owned(),
+                    presence: "active".to_owned(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })),
+            actions,
+            icons: [0; 3],
+            owns_icons: false,
+            last: Mutex::new(TraySnapshot {
+                tooltip: TOOLTIP.to_owned(),
+                icon_state: TrayIconState::Sharing,
+            }),
+            taskbar_created_message: 0,
+        });
+        CONTEXT.with(|slot| *slot.borrow_mut() = Some(context));
+        dispatch_menu_selection(NETWORK_TOGGLE_ID, true, true, false, &[]);
+        assert!(matches!(receiver.try_recv(), Ok(Action::Away)));
+        let networks = vec![TrayNetwork {
+            id: "net-2".to_owned(),
+            name: "Studio".to_owned(),
+        }];
+        dispatch_menu_selection(NETWORK_SWITCH_BASE_ID, true, true, false, &networks);
+        match receiver.try_recv() {
+            Ok(Action::NetworkActivate(id)) => assert_eq!(id, "net-2"),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        dispatch_menu_selection(NETWORK_TOGGLE_ID, true, true, true, &networks);
+        assert!(matches!(receiver.try_recv(), Ok(Action::ResumeNetwork)));
+        CONTEXT.with(|slot| {
+            let _ = slot.borrow_mut().take();
+        });
     }
 }

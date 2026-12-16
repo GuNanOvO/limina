@@ -1737,6 +1737,7 @@ dependencies = [
  "limina-ipc",
  "limina-layout",
  "limina-proto",
+ "png",
  "serde",
  "serde_json",
  "sha2",

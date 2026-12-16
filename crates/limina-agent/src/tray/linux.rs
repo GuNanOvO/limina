@@ -2,11 +2,15 @@ use std::sync::{Arc, Mutex};
 
 use ksni::Tray;
 use ksni::TrayMethods;
-use ksni::menu::{MenuItem, StandardItem};
+use ksni::menu::{MenuItem, StandardItem, SubMenu};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::i18n::{Key, t};
-use crate::model::{Action, Model, TrayAction, service_online, tray_status_text};
+use crate::model::{
+    Action, Model, TrayAction, service_online, tray_can_toggle_presence, tray_icon_state,
+    tray_inactive_networks, tray_presence_away, tray_status_text,
+};
+use crate::tray::icons;
 
 pub struct AgentTray {
     pub model: Arc<Mutex<Model>>,
@@ -26,7 +30,19 @@ impl Tray for AgentTray {
     }
 
     fn icon_name(&self) -> String {
-        "limina".to_owned()
+        self.model
+            .lock()
+            .map(|model| tray_icon_state(&model).icon_name().to_owned())
+            .unwrap_or_else(|_| crate::model::TrayIconState::Offline.icon_name().to_owned())
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        let state = self
+            .model
+            .lock()
+            .map(|model| tray_icon_state(&model))
+            .unwrap_or(crate::model::TrayIconState::Offline);
+        vec![icons::ksni_pixmap(state)]
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
@@ -34,7 +50,15 @@ impl Tray for AgentTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let (summary, capture_enabled, online, control_backend) = self
+        let (
+            summary,
+            capture_enabled,
+            online,
+            control_backend,
+            presence_away,
+            can_toggle_presence,
+            networks,
+        ) = self
             .model
             .lock()
             .map(|model| {
@@ -43,10 +67,23 @@ impl Tray for AgentTray {
                     model.status.capture == "on",
                     service_online(&model),
                     model.control_backend,
+                    tray_presence_away(&model),
+                    tray_can_toggle_presence(&model),
+                    tray_inactive_networks(&model),
                 )
             })
-            .unwrap_or_else(|_| (t(Key::TrayUnavailable).to_owned(), false, false, None));
-        let mut items = Vec::with_capacity(12);
+            .unwrap_or_else(|_| {
+                (
+                    t(Key::TrayUnavailable).to_owned(),
+                    false,
+                    false,
+                    None,
+                    false,
+                    false,
+                    Vec::new(),
+                )
+            });
+        let mut items = Vec::with_capacity(16);
         items.push(
             StandardItem {
                 label: summary,
@@ -56,9 +93,86 @@ impl Tray for AgentTray {
             .into(),
         );
         items.push(MenuItem::Separator);
+        for action in [TrayAction::Show, TrayAction::ToggleCapture] {
+            let sender = self.actions.clone();
+            let target = action.action(capture_enabled);
+            items.push(
+                StandardItem {
+                    label: action
+                        .label_for(capture_enabled, control_backend)
+                        .to_owned(),
+                    enabled: action.enabled(online),
+                    icon_name: action.icon_name(capture_enabled).to_owned(),
+                    activate: Box::new(move |_| {
+                        let _ = sender.send(target.clone());
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        let presence_action = if presence_away {
+            Action::ResumeNetwork
+        } else {
+            Action::Away
+        };
+        let presence_sender = self.actions.clone();
+        items.push(
+            StandardItem {
+                label: t(if presence_away {
+                    Key::TrayResumeNetwork
+                } else {
+                    Key::TrayPauseNetwork
+                })
+                .to_owned(),
+                enabled: can_toggle_presence,
+                icon_name: if presence_away {
+                    "media-playback-start".to_owned()
+                } else {
+                    "media-playback-pause".to_owned()
+                },
+                activate: Box::new(move |_| {
+                    let _ = presence_sender.send(presence_action.clone());
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        let mut switch = SubMenu {
+            label: t(Key::TraySwitchNetwork).to_owned(),
+            enabled: online && !networks.is_empty(),
+            icon_name: "network-wired".to_owned(),
+            ..Default::default()
+        };
+        if networks.is_empty() {
+            switch.submenu.push(
+                StandardItem {
+                    label: t(Key::TrayNoOtherNetworks).to_owned(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        } else {
+            for network in networks {
+                let sender = self.actions.clone();
+                let id = network.id;
+                switch.submenu.push(
+                    StandardItem {
+                        label: network.name,
+                        enabled: online,
+                        icon_name: "network-wired".to_owned(),
+                        activate: Box::new(move |_| {
+                            let _ = sender.send(Action::NetworkActivate(id.clone()));
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+        }
+        items.push(switch.into());
         for action in [
-            TrayAction::Show,
-            TrayAction::ToggleCapture,
             TrayAction::AddDevice,
             TrayAction::Discover,
             TrayAction::Reconnect,
@@ -255,5 +369,96 @@ mod tests {
             _ => None,
         });
         assert_eq!(summary, Some(expected.as_str()));
+    }
+
+    #[test]
+    fn tray_icon_name_and_pixmap_follow_work_state() {
+        let model = online_model("on");
+        let (tray, _receiver) = tray(model);
+        assert_eq!(Tray::icon_name(&tray), "limina");
+        let sharing = Tray::icon_pixmap(&tray);
+        assert_eq!(sharing.len(), 1);
+        assert_eq!((sharing[0].width, sharing[0].height), (32, 32));
+        assert_eq!(sharing[0].data.len(), 32 * 32 * 4);
+
+        {
+            let mut model = tray.model.lock().expect("model");
+            model.status.presence = "active".to_owned();
+            model.status.capture = "off".to_owned();
+        }
+        assert_eq!(Tray::icon_name(&tray), "limina-paused");
+        let paused = Tray::icon_pixmap(&tray);
+        assert_ne!(sharing[0].data, paused[0].data);
+
+        {
+            let mut model = tray.model.lock().expect("model");
+            model.status.session = "blocked".to_owned();
+        }
+        assert_eq!(Tray::icon_name(&tray), "limina-offline");
+        let offline = Tray::icon_pixmap(&tray);
+        assert_ne!(sharing[0].data, offline[0].data);
+    }
+
+    #[test]
+    fn menu_presence_toggle_and_network_switch_send_expected_actions() {
+        let mut model = online_model("on");
+        model.status.presence = "active".to_owned();
+        model.status.networks = vec![
+            limina_ipc::NetworkView {
+                id: "n1".to_owned(),
+                name: "Current".to_owned(),
+                active: true,
+                closed: false,
+                membership_epoch: 1,
+                members: Vec::new(),
+                topology: None,
+            },
+            limina_ipc::NetworkView {
+                id: "n2".to_owned(),
+                name: "Studio".to_owned(),
+                active: false,
+                closed: false,
+                membership_epoch: 1,
+                members: Vec::new(),
+                topology: None,
+            },
+        ];
+        let (mut tray, mut receiver) = tray(model);
+        let mut items = Tray::menu(&tray);
+        activate(&mut tray, &mut items, t(Key::TrayPauseNetwork));
+        assert!(matches!(receiver.try_recv(), Ok(Action::Away)));
+
+        {
+            let mut model = tray.model.lock().expect("model");
+            model.status.presence = "away".to_owned();
+        }
+        let mut items = Tray::menu(&tray);
+        activate(&mut tray, &mut items, t(Key::TrayResumeNetwork));
+        assert!(matches!(receiver.try_recv(), Ok(Action::ResumeNetwork)));
+
+        let mut items = Tray::menu(&tray);
+        let switch = items
+            .iter_mut()
+            .find_map(|item| match item {
+                MenuItem::SubMenu(submenu) if submenu.label == t(Key::TraySwitchNetwork) => {
+                    Some(submenu)
+                }
+                _ => None,
+            })
+            .expect("switch network submenu");
+        let network = switch
+            .submenu
+            .iter_mut()
+            .find_map(|item| match item {
+                MenuItem::Standard(standard) if standard.label == "Studio" => Some(standard),
+                _ => None,
+            })
+            .expect("inactive network item");
+        assert!(network.enabled);
+        (network.activate)(&mut tray);
+        match receiver.try_recv() {
+            Ok(Action::NetworkActivate(id)) => assert_eq!(id, "n2"),
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 }

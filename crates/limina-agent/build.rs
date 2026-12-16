@@ -10,6 +10,8 @@ fn main() {
     emit_build_info();
     embed_windows_resources("Limina 桌面应用", "limina-agent");
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("out dir"));
+    write_tray_icon_data(&manifest, &out_dir);
     let en_path = manifest.join("locales/en.toml");
     let zh_path = manifest.join("locales/zh-CN.toml");
     println!("cargo:rerun-if-changed={}", en_path.display());
@@ -30,8 +32,106 @@ fn main() {
     }
 
     let generated = generate(&en, &zh, &variants);
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("out dir"));
     fs::write(out_dir.join("i18n_generated.rs"), generated).expect("write generated locales");
+}
+
+/// Extract the 32px tray and 64px window bitmaps from the committed ICO so
+/// runtime tray variants are generated from the same pixels as the embedded
+/// Windows icon resource. The committed ICO stores smaller sizes as 32-bit
+/// DIB entries; the 256px entry is PNG and is not needed for runtime bitmaps.
+fn write_tray_icon_data(manifest: &Path, out_dir: &Path) {
+    let workspace = manifest
+        .parent()
+        .and_then(Path::parent)
+        .expect("crate lives under <workspace>/crates");
+    let path = workspace.join("assets/limina.ico");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let bytes = fs::read(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+    for (name, size) in [
+        ("tray_icon_32.rgba", 32usize),
+        ("window_icon_64.rgba", 64usize),
+    ] {
+        let rgba = extract_ico_bmp(&bytes, size);
+        fs::write(out_dir.join(name), rgba).expect("write extracted icon bitmap");
+    }
+}
+
+fn extract_ico_bmp(bytes: &[u8], expected_size: usize) -> Vec<u8> {
+    assert!(bytes.len() >= 6, "limina.ico is truncated");
+    let reserved = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let kind = u16::from_le_bytes([bytes[2], bytes[3]]);
+    let count = u16::from_le_bytes([bytes[4], bytes[5]]);
+    assert_eq!((reserved, kind), (0, 1), "limina.ico header is invalid");
+    for index in 0..usize::from(count) {
+        let entry = 6 + index * 16;
+        assert!(
+            entry + 16 <= bytes.len(),
+            "limina.ico directory is truncated"
+        );
+        let width = if bytes[entry] == 0 {
+            256
+        } else {
+            usize::from(bytes[entry])
+        };
+        let height = if bytes[entry + 1] == 0 {
+            256
+        } else {
+            usize::from(bytes[entry + 1])
+        };
+        if width != expected_size || height != expected_size {
+            continue;
+        }
+        let size = u32::from_le_bytes(bytes[entry + 8..entry + 12].try_into().unwrap()) as usize;
+        let offset = u32::from_le_bytes(bytes[entry + 12..entry + 16].try_into().unwrap()) as usize;
+        let end = offset
+            .checked_add(size)
+            .expect("icon entry offset overflow");
+        assert!(end <= bytes.len(), "limina.ico image entry is truncated");
+        let data = &bytes[offset..end];
+        assert!(
+            !data.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "limina.ico {expected_size}px entry must be a 32-bit DIB for build extraction"
+        );
+        assert!(data.len() >= 40, "limina.ico DIB header is truncated");
+        let header_size = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+        let width = i32::from_le_bytes(data[4..8].try_into().unwrap());
+        let height_and_mask = i32::from_le_bytes(data[8..12].try_into().unwrap());
+        let bit_count = u16::from_le_bytes(data[14..16].try_into().unwrap());
+        let compression = u32::from_le_bytes(data[16..20].try_into().unwrap());
+        let size = expected_size as i32;
+        assert_eq!(
+            (width, height_and_mask),
+            (size, size * 2),
+            "unexpected ICO DIB dimensions"
+        );
+        assert_eq!(
+            (bit_count, compression),
+            (32, 0),
+            "ICO DIB must be 32-bit BI_RGB"
+        );
+        let pixels_offset = header_size;
+        let row_bytes = expected_size * 4;
+        assert!(
+            pixels_offset + row_bytes * expected_size <= data.len(),
+            "ICO DIB pixels are truncated"
+        );
+        let mut rgba = Vec::with_capacity(row_bytes * expected_size);
+        for y in 0..expected_size {
+            let source_y = expected_size - 1 - y;
+            let row = pixels_offset + source_y * row_bytes;
+            for x in 0..expected_size {
+                let pixel = row + x * 4;
+                rgba.extend_from_slice(&[
+                    data[pixel + 2],
+                    data[pixel + 1],
+                    data[pixel],
+                    data[pixel + 3],
+                ]);
+            }
+        }
+        return rgba;
+    }
+    panic!("limina.ico has no {expected_size}px bitmap entry");
 }
 
 fn parse_locale(path: &Path) -> BTreeMap<String, String> {

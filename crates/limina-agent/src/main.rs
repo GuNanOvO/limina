@@ -251,6 +251,7 @@ fn main() -> eframe::Result<()> {
         hardware_acceleration: eframe::HardwareAcceleration::Preferred,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Limina")
+            .with_icon(tray::window_icon())
             .with_inner_size([620.0, 760.0])
             .with_min_inner_size([540.0, 560.0])
             .with_decorations(false)

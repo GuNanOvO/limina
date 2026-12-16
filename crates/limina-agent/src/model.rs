@@ -1300,6 +1300,79 @@ pub fn status_home_state(model: &Model) -> StatusHomeState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayIconState {
+    Sharing,
+    Paused,
+    Offline,
+}
+
+impl TrayIconState {
+    pub fn index(self) -> usize {
+        match self {
+            Self::Sharing => 0,
+            Self::Paused => 1,
+            Self::Offline => 2,
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn icon_name(self) -> &'static str {
+        match self {
+            Self::Sharing => "limina",
+            Self::Paused => "limina-paused",
+            Self::Offline => "limina-offline",
+        }
+    }
+}
+
+pub fn tray_icon_state(model: &Model) -> TrayIconState {
+    if !service_online(model)
+        || model.status.session == "blocked"
+        || matches!(model.status.presence.as_str(), "left" | "closed")
+    {
+        TrayIconState::Offline
+    } else if model.status.capture != "on" || model.status.presence == "away" {
+        TrayIconState::Paused
+    } else {
+        TrayIconState::Sharing
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayNetwork {
+    pub id: String,
+    pub name: String,
+}
+
+pub fn tray_inactive_networks(model: &Model) -> Vec<TrayNetwork> {
+    model
+        .status
+        .networks
+        .iter()
+        .filter(|network| !network.active && !network.closed)
+        .map(|network| {
+            let name = i18n::display_network_name(&network.name).trim();
+            TrayNetwork {
+                id: network.id.clone(),
+                name: if name.is_empty() {
+                    network.id.clone()
+                } else {
+                    name.to_owned()
+                },
+            }
+        })
+        .collect()
+}
+
+pub fn tray_presence_away(model: &Model) -> bool {
+    model.status.presence == "away"
+}
+
+pub fn tray_can_toggle_presence(model: &Model) -> bool {
+    service_online(model) && !matches!(model.status.presence.as_str(), "left" | "closed")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     Show,
     ToggleCapture,
