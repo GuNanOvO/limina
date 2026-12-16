@@ -205,6 +205,107 @@ fn candidate_matches(name: &str, needle: &str) -> bool {
         .any(|alias| alias.contains(needle))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CandidateGroup {
+    Modifiers,
+    Letters,
+    Function,
+    Navigation,
+    Keypad,
+    Media,
+}
+
+impl CandidateGroup {
+    const ORDER: [Self; 6] = [
+        Self::Modifiers,
+        Self::Letters,
+        Self::Function,
+        Self::Navigation,
+        Self::Keypad,
+        Self::Media,
+    ];
+
+    fn of(name: &str) -> Self {
+        if crate::platform::SHORTCUT_MODIFIER_NAMES.contains(&name) {
+            return Self::Modifiers;
+        }
+        if name.starts_with('f')
+            && name.len() > 1
+            && name[1..].bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Self::Function;
+        }
+        if name.starts_with("kp") || name == "numlock" {
+            return Self::Keypad;
+        }
+        if matches!(
+            name,
+            "mute"
+                | "volumedown"
+                | "volumeup"
+                | "power"
+                | "pause"
+                | "menu"
+                | "nextsong"
+                | "playpause"
+                | "prevsong"
+                | "stopcd"
+                | "scrolllock"
+        ) {
+            return Self::Media;
+        }
+        if matches!(
+            name,
+            "esc"
+                | "backspace"
+                | "tab"
+                | "enter"
+                | "space"
+                | "capslock"
+                | "printscreen"
+                | "home"
+                | "up"
+                | "pageup"
+                | "left"
+                | "right"
+                | "end"
+                | "down"
+                | "pagedown"
+                | "insert"
+                | "delete"
+        ) {
+            return Self::Navigation;
+        }
+        Self::Letters
+    }
+
+    fn label(self) -> Key {
+        match self {
+            Self::Modifiers => Key::SettingsShortcutGroupModifiers,
+            Self::Letters => Key::SettingsShortcutGroupLetters,
+            Self::Function => Key::SettingsShortcutGroupFunction,
+            Self::Navigation => Key::SettingsShortcutGroupNavigation,
+            Self::Keypad => Key::SettingsShortcutGroupKeypad,
+            Self::Media => Key::SettingsShortcutGroupMedia,
+        }
+    }
+}
+
+fn shortcut_candidate_groups(filter: &str) -> Vec<(CandidateGroup, Vec<&'static str>)> {
+    let candidates = shortcut_candidate_names(filter);
+    CandidateGroup::ORDER
+        .into_iter()
+        .filter_map(|group| {
+            let names: Vec<&'static str> = candidates
+                .iter()
+                .copied()
+                .filter(|name| CandidateGroup::of(name) == group)
+                .collect();
+            (!names.is_empty()).then_some((group, names))
+        })
+        .collect()
+}
+
 fn shortcut_candidate_names(filter: &str) -> Vec<&'static str> {
     let needle = filter.trim().to_ascii_lowercase();
     let mut names = crate::platform::SHORTCUT_MODIFIER_NAMES.to_vec();
@@ -385,24 +486,30 @@ fn capture_widget(
                 .max_height(128.0)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                    let candidates = shortcut_candidate_names(&capture.filter);
-                    if candidates.is_empty() {
+                    let groups = shortcut_candidate_groups(&capture.filter);
+                    if groups.is_empty() {
                         ui.label(secondary(t(Key::SettingsShortcutNoMatches)));
                     } else {
-                        ui.horizontal_wrapped(|ui| {
-                            for name in candidates {
-                                if AgentApp::borderless_button(
-                                    ui,
-                                    egui::RichText::new(pretty_key(name)).size(SECONDARY_SIZE),
-                                    egui::vec2(42.0, 24.0),
-                                )
-                                .clicked()
-                                {
-                                    chosen = Some(candidate_choice(&capture.captured, name));
-                                    finish = true;
-                                }
+                        for (group_index, (group, names)) in groups.into_iter().enumerate() {
+                            if group_index > 0 {
+                                ui.add_space(6.0);
                             }
-                        });
+                            ui.label(semibold(t(group.label()), SECONDARY_SIZE));
+                            ui.horizontal_wrapped(|ui| {
+                                for name in names {
+                                    if AgentApp::borderless_button(
+                                        ui,
+                                        egui::RichText::new(pretty_key(name)).size(SECONDARY_SIZE),
+                                        egui::vec2(42.0, 24.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        chosen = Some(candidate_choice(&capture.captured, name));
+                                        finish = true;
+                                    }
+                                }
+                            });
+                        }
                     }
                 });
             if AgentApp::ghost_button(ui, t(Key::SettingsShortcutCancel)).clicked() {
@@ -680,6 +787,39 @@ mod tests {
         assert!(shortcut_candidate_names("lctrl").contains(&"leftctrl"));
         assert!(shortcut_candidate_names("win").contains(&"leftsuper"));
         assert!(shortcut_candidate_names("rwin").contains(&"rsuper"));
+    }
+
+    #[test]
+    fn grouped_candidates_preserve_every_key_and_category() {
+        let flat = shortcut_candidate_names("");
+        let groups = shortcut_candidate_groups("");
+        let grouped: Vec<_> = groups
+            .iter()
+            .flat_map(|(_, names)| names.iter().copied())
+            .collect();
+        assert_eq!(grouped.len(), flat.len());
+        for (group, names) in &groups {
+            assert!(!names.is_empty());
+            assert!(names.iter().all(|name| CandidateGroup::of(name) == *group));
+        }
+        assert!(
+            groups
+                .iter()
+                .any(|(group, _)| *group == CandidateGroup::Function)
+        );
+        assert!(
+            groups
+                .iter()
+                .any(|(group, _)| *group == CandidateGroup::Keypad)
+        );
+        assert!(
+            groups
+                .iter()
+                .any(|(group, _)| *group == CandidateGroup::Media)
+        );
+        let filtered = shortcut_candidate_groups("rshift");
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered[0].1.contains(&"rshift"));
     }
 
     #[test]
