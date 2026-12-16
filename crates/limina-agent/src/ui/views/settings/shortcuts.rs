@@ -556,6 +556,8 @@ fn capture_widget(
                 finish = true;
             }
         });
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(50));
     if finish || chosen.is_some() {
         ui.ctx().data_mut(|data| {
             data.remove_temp::<egui::Modifiers>(modifiers_id);

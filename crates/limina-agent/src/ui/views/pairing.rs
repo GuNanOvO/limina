@@ -347,19 +347,7 @@ impl AgentApp {
                             );
                         });
                     });
-                if let Some(expires) = pairing.expires_at_unix_ms {
-                    let remaining = expires.saturating_sub(now_ms);
-                    let wait_ms = if remaining == 0 {
-                        0
-                    } else {
-                        let remainder = remaining % 1000;
-                        if remainder == 0 { 1000 } else { remainder }
-                    };
-                    if wait_ms > 0 {
-                        ui.ctx()
-                            .request_repaint_after(Duration::from_millis(wait_ms));
-                    }
-                }
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
             }
         } else if model.busy || model.pairing_start_pending {
             ui.horizontal(|ui| {

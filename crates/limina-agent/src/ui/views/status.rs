@@ -728,6 +728,8 @@ impl AgentApp {
         let end = remote.left_center();
         let time = ui.ctx().input(|i| i.time) as f32;
         if remote_focus {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
             painter.line_segment([start, end], egui::Stroke::new(1.5_f32, ink()));
             let t = (time * 0.55).fract();
             let p = start + (end - start) * t;

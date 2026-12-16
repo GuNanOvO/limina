@@ -470,11 +470,43 @@ impl AgentApp {
         response
     }
 
-    fn truncate_chars(text: &str, max_chars: usize) -> String {
-        if text.chars().count() <= max_chars {
+    fn glyph_ems(ch: char) -> f32 {
+        match ch as u32 {
+            0x0300..=0x036F => 0.0,
+            0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD => 1.0,
+            _ => 0.58,
+        }
+    }
+
+    fn estimated_width(text: &str, size: f32) -> f32 {
+        text.chars().map(|ch| Self::glyph_ems(ch) * size).sum()
+    }
+
+    fn truncate_width(text: &str, max_width: f32, size: f32) -> String {
+        if Self::estimated_width(text, size) <= max_width {
             return text.to_owned();
         }
-        let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        let ellipsis_width = size;
+        let budget = (max_width - ellipsis_width).max(0.0);
+        let mut out = String::new();
+        let mut width = 0.0;
+        for ch in text.chars() {
+            let glyph_width = Self::glyph_ems(ch) * size;
+            if width + glyph_width > budget {
+                break;
+            }
+            out.push(ch);
+            width += glyph_width;
+        }
         out.push('…');
         out
     }
@@ -483,13 +515,11 @@ impl AgentApp {
         let width = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 34.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        let label_max = ((width * 0.42) / (LABEL_SIZE * 0.62)).floor().max(4.0) as usize;
-        let label_text = Self::truncate_chars(label_text, label_max);
-        let label_width = label_text.chars().count() as f32 * LABEL_SIZE * 0.62 + 12.0;
-        let value_max = (((width - label_width).max(BODY_SIZE * 2.0)) / (BODY_SIZE * 0.58))
-            .floor()
-            .max(4.0) as usize;
-        let value = Self::truncate_chars(value, value_max);
+        let label_budget = (width * 0.42).max(LABEL_SIZE * 4.0);
+        let label_text = Self::truncate_width(label_text, label_budget, LABEL_SIZE);
+        let label_width = Self::estimated_width(&label_text, LABEL_SIZE) + 12.0;
+        let value_budget = (width - label_width).max(BODY_SIZE * 4.0);
+        let value = Self::truncate_width(value, value_budget, BODY_SIZE);
         painter.text(
             egui::pos2(rect.left(), rect.center().y),
             egui::Align2::LEFT_CENTER,
@@ -685,6 +715,19 @@ mod tests {
         );
         assert_eq!(enabled, Some(true));
         assert_eq!(disabled, Some(false));
+    }
+
+    #[test]
+    fn status_width_estimation_counts_full_width_cjk_as_two_half_width_cells() {
+        let half = AgentApp::estimated_width("abcd", 10.0);
+        let full = AgentApp::estimated_width("中文", 10.0);
+        assert!((half - 23.2).abs() < 0.01);
+        assert!((full - 20.0).abs() < 0.01);
+        let truncated = AgentApp::truncate_width("中文中文中文", 30.0, 10.0);
+        assert!(truncated.ends_with('…'));
+        assert!(AgentApp::estimated_width(&truncated, 10.0) <= 30.0 + 0.01);
+        let mixed = AgentApp::truncate_width("ab中文cd", 35.0, 10.0);
+        assert!(AgentApp::estimated_width(&mixed, 10.0) <= 35.0 + 0.01);
     }
 
     #[test]

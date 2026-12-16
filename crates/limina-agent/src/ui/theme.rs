@@ -1,5 +1,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
+#[cfg(not(windows))]
+use std::sync::OnceLock;
 
 use super::AgentApp;
 
@@ -203,17 +205,42 @@ fn cjk_candidates() -> Vec<std::path::PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        [
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-        ]
-        .into_iter()
-        .map(std::path::PathBuf::from)
-        .collect()
+        static CANDIDATES: OnceLock<Vec<std::path::PathBuf>> = OnceLock::new();
+        CANDIDATES
+            .get_or_init(|| {
+                let mut candidates = Vec::new();
+                if let Some(path) = fontconfig_cjk_candidate() {
+                    candidates.push(path);
+                }
+                candidates.extend(
+                    [
+                        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                    ]
+                    .into_iter()
+                    .map(std::path::PathBuf::from),
+                );
+                candidates
+            })
+            .clone()
     }
+}
+
+#[cfg(not(windows))]
+fn fontconfig_cjk_candidate() -> Option<std::path::PathBuf> {
+    let output = std::process::Command::new("fc-match")
+        .args(["-f", "%{file}", ":charset=4e2d"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&output.stdout);
+    let path = std::path::PathBuf::from(path.trim());
+    path.is_file().then_some(path)
 }
 
 /// Windows does not ship Noto CJK; Microsoft YaHei and the traditional
@@ -416,6 +443,9 @@ impl AgentApp {
                 {
                     family.push("cjk".to_owned());
                 }
+            }
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                family.push("cjk".to_owned());
             }
         } else if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
             family.insert(0, "inter".to_owned());
