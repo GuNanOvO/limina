@@ -5,9 +5,9 @@
 use std::io;
 use std::path::Path;
 
-use limina_ipc::ControlWriteHalf;
 #[cfg(unix)]
 use limina_ipc::connect;
+use limina_ipc::{BoundedLine, ControlWriteHalf};
 
 pub mod dispatch;
 pub mod session;
@@ -20,6 +20,10 @@ use tokio::task::JoinHandle;
 /// value rather than interpreting an incompatible request stream.
 pub const PROTOCOL_VERSION: &str = "7";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Maximum JSON line accepted from either side of the helper protocol. The
+/// largest legitimate payload is an 8 MiB clipboard string, whose worst-case
+/// JSON escaping is six bytes per input byte.
+pub const MAX_HELPER_LINE_BYTES: usize = limina_proto::CLIPBOARD_MAX_BYTES * 6 + 64 * 1024;
 
 pub fn wire_version() -> String {
     format!("protocol={PROTOCOL_VERSION};package={PACKAGE_VERSION}")
@@ -291,9 +295,12 @@ impl HelperClient {
             let mut frame_has_key = false;
             loop {
                 line.clear();
-                match read.read_line(&mut line).await {
-                    Ok(0) => break,
-                    Ok(_) => match serde_json::from_str::<WireMessage>(&line) {
+                match read
+                    .read_line_limited(&mut line, MAX_HELPER_LINE_BYTES)
+                    .await
+                {
+                    Ok(BoundedLine::Eof) => break,
+                    Ok(BoundedLine::Line(_)) => match serde_json::from_str::<WireMessage>(&line) {
                         Ok(WireMessage::Reply { ok, message }) => {
                             if reply_tx
                                 .send(WireMessage::Reply { ok, message })
@@ -446,6 +453,10 @@ impl HelperClient {
                             break;
                         }
                     },
+                    Ok(BoundedLine::TooLarge) => {
+                        eprintln!("limina-helper-client: line too large");
+                        break;
+                    }
                     Err(err) => {
                         eprintln!("limina-helper-client: read failed: {err}");
                         break;

@@ -3,10 +3,11 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use limina_ipc::{
-    ClipboardEvent, Command, ControlConnection, PeerIdentity, Reply, ReplyCode, Status, bind,
+    BoundedLine, ClipboardEvent, Command, ControlConnection, MAX_CONTROL_LINE_BYTES, PeerIdentity,
+    Reply, ReplyCode, Status, bind,
 };
 use limina_layout::Layout;
 use tokio::sync::{broadcast, mpsc};
@@ -138,11 +139,25 @@ pub(crate) async fn serve_control(
     #[cfg(windows)]
     let _ = (&control_group, allowed_uid);
     let allowlist = Arc::new(control_exe_allowlist());
+    let mut accept_backoff = Duration::from_millis(50);
+    let mut accept_error_logged: Option<Instant> = None;
     loop {
         let connection = match listener.accept().await {
-            Ok(value) => value,
+            Ok(value) => {
+                accept_backoff = Duration::from_millis(50);
+                value
+            }
             Err(err) => {
-                tracing::warn!(%err, "control accept failed");
+                if accept_error_logged.is_none_or(|last| last.elapsed() >= Duration::from_secs(1)) {
+                    tracing::warn!(
+                        %err,
+                        retry_in_ms = accept_backoff.as_millis() as u64,
+                        "control accept failed; retrying"
+                    );
+                    accept_error_logged = Some(Instant::now());
+                }
+                tokio::time::sleep(accept_backoff).await;
+                accept_backoff = (accept_backoff * 2).min(Duration::from_millis(500));
                 continue;
             }
         };
@@ -234,20 +249,21 @@ pub(crate) async fn handle_control(
     // every edge hint pay a reconnect.
     loop {
         let mut line = String::new();
-        if connection.read_line(&mut line).await? == 0 {
-            return Ok(());
-        }
-        // Clipboard chunks are JSON byte arrays; 24 KiB of payload is
-        // several times that on the wire. Keep this bounded but large enough
-        // for a single chunk and its metadata.
-        if line.len() > 512 * 1024 {
-            connection
-                .write_json_line(&Reply::coded(
-                    ReplyCode::CommandTooLarge,
-                    "command too large",
-                ))
-                .await?;
-            return Ok(());
+        match connection
+            .read_line_limited(&mut line, MAX_CONTROL_LINE_BYTES)
+            .await?
+        {
+            BoundedLine::Eof => return Ok(()),
+            BoundedLine::Line(_) => {}
+            BoundedLine::TooLarge => {
+                connection
+                    .write_json_line(&Reply::coded(
+                        ReplyCode::CommandTooLarge,
+                        "command too large",
+                    ))
+                    .await?;
+                return Ok(());
+            }
         }
         let command: Command = match serde_json::from_str(line.trim()) {
             Ok(command) => command,

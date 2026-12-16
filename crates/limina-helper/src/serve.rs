@@ -14,10 +14,10 @@ use std::sync::Arc;
 #[cfg(any(windows, test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use limina_helper::Request;
-use limina_helper::WireMessage;
 use limina_helper::dispatch::{self, HelperBackend, Reply};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use limina_helper::{MAX_HELPER_LINE_BYTES, Request, WireMessage};
+use limina_ipc::{BoundedLine, read_bounded_line};
+use tokio::io::AsyncBufRead;
 use tokio::sync::mpsc;
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -122,7 +122,14 @@ pub(crate) struct LineReader {
 }
 
 impl LineReader {
-    pub(crate) fn spawn<R>(mut reader: R) -> Self
+    pub(crate) fn spawn<R>(reader: R) -> Self
+    where
+        R: AsyncBufRead + Unpin + Send + 'static,
+    {
+        Self::spawn_limited(reader, MAX_HELPER_LINE_BYTES)
+    }
+
+    fn spawn_limited<R>(mut reader: R, limit: usize) -> Self
     where
         R: AsyncBufRead + Unpin + Send + 'static,
     {
@@ -131,16 +138,25 @@ impl LineReader {
             let mut line = String::new();
             loop {
                 line.clear();
-                match reader.read_line(&mut line).await {
-                    Ok(0) => {
+                match read_bounded_line(&mut reader, &mut line, limit).await {
+                    Ok(BoundedLine::Eof) => {
                         let _ = tx.send(Ok(None)).await;
                         return;
                     }
-                    Ok(_) => {
+                    Ok(BoundedLine::Line(_)) => {
                         let text = line.trim_end_matches(['\r', '\n']).to_owned();
                         if tx.send(Ok(Some(text))).await.is_err() {
                             return;
                         }
+                    }
+                    Ok(BoundedLine::TooLarge) => {
+                        let _ = tx
+                            .send(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "helper line too large",
+                            )))
+                            .await;
+                        return;
                     }
                     Err(err) => {
                         let _ = tx.send(Err(err)).await;
@@ -271,10 +287,23 @@ async fn route<S: Session>(line: &str, session: &mut S) -> io::Result<Step> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientSlot, PendingFrames};
+    use super::{ClientSlot, PendingFrames, RequestReader};
     use limina_helper::WireMessage;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn line_reader_rejects_an_oversized_request_at_the_limit() {
+        let reader = tokio::io::BufReader::new(tokio::io::repeat(b'x'));
+        let mut reader = super::LineReader::spawn_limited(reader, 32);
+        let mut line = String::new();
+        let err = reader
+            .read_request_line(&mut line)
+            .await
+            .expect_err("oversized request must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(line.len() <= 32);
+    }
 
     #[tokio::test]
     async fn cancelled_flush_keeps_ordered_pending_frames() {

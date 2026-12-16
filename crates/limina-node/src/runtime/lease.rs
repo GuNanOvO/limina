@@ -985,6 +985,12 @@ impl Runtime {
         };
         if pending.target != target || pending.epoch != epoch {
             self.pending_lease = Some(pending);
+            self.mesh
+                .send(
+                    peer,
+                    lease_release_message(peer, self.local, epoch, None, 0),
+                )
+                .await;
             return;
         }
         let elapsed = LEASE_ACK_TIMEOUT

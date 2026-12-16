@@ -1,13 +1,21 @@
 use super::*;
 
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use limina_ipc::{BoundedLine, MAX_CONTROL_LINE_BYTES, read_bounded_line};
+use tokio::io::AsyncBufRead;
 
 async fn read_discarded_line<R>(reader: &mut R, discard: &mut String) -> io::Result<usize>
 where
     R: AsyncBufRead + Unpin,
 {
     discard.clear();
-    reader.read_line(discard).await
+    match read_bounded_line(reader, discard, MAX_CONTROL_LINE_BYTES).await? {
+        BoundedLine::Eof => Ok(0),
+        BoundedLine::Line(bytes) => Ok(bytes),
+        BoundedLine::TooLarge => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "control line too large",
+        )),
+    }
 }
 
 pub(super) async fn clipboard_subscription(

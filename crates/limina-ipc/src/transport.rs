@@ -81,6 +81,121 @@ pub fn portable_helper_pipe_path(pid: u32) -> PathBuf {
 /// not pick one. Individual reads and writes are bounded by the same value.
 pub const DEFAULT_BLOCKING_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum bytes accepted for one control-protocol request or reply line,
+/// including its trailing newline.
+pub const MAX_CONTROL_LINE_BYTES: usize = 512 * 1024;
+
+/// Outcome of a bounded line read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundedLine {
+    /// The peer closed the stream before the next line began.
+    Eof,
+    /// One complete line (or an EOF-terminated partial line) was appended.
+    Line(usize),
+    /// The next line would exceed the caller's byte limit.
+    TooLarge,
+}
+
+/// Read one newline-terminated line without ever buffering more than
+/// `limit` bytes. The bytes are appended to `line`, matching
+/// `AsyncBufReadExt::read_line` for callers that reuse their buffer.
+pub async fn read_bounded_line<R>(
+    reader: &mut R,
+    line: &mut String,
+    limit: usize,
+) -> io::Result<BoundedLine>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut appended = 0usize;
+    let mut pending = [0u8; 4];
+    let mut pending_len = 0usize;
+    let mut needed = 0usize;
+
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if pending_len != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incomplete UTF-8 line",
+                ));
+            }
+            return Ok(if appended == 0 {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Line(appended)
+            });
+        }
+
+        if pending_len > 0 {
+            let take = (needed - pending_len).min(available.len());
+            if appended.saturating_add(take) > limit {
+                return Ok(BoundedLine::TooLarge);
+            }
+            pending[pending_len..pending_len + take].copy_from_slice(&available[..take]);
+            pending_len += take;
+            reader.consume(take);
+            appended += take;
+            if pending_len == needed {
+                let text = std::str::from_utf8(&pending[..needed])
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                line.push_str(text);
+                pending_len = 0;
+                needed = 0;
+            }
+            continue;
+        }
+
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let take = newline.map_or(available.len(), |index| index + 1);
+        if appended.saturating_add(take) > limit {
+            return Ok(BoundedLine::TooLarge);
+        }
+        let chunk = &available[..take];
+        match std::str::from_utf8(chunk) {
+            Ok(text) => {
+                line.push_str(text);
+                reader.consume(take);
+                appended += take;
+                if newline.is_some() {
+                    return Ok(BoundedLine::Line(appended));
+                }
+            }
+            Err(err) if err.error_len().is_none() && newline.is_none() => {
+                let valid = err.valid_up_to();
+                let tail = &chunk[valid..];
+                if tail.len() >= 4 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, err));
+                }
+                let prefix = std::str::from_utf8(&chunk[..valid])
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                line.push_str(prefix);
+                pending[..tail.len()].copy_from_slice(tail);
+                pending_len = tail.len();
+                let expected = match pending[0] {
+                    0xC2..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    0xF0..=0xF4 => 4,
+                    _ => 0,
+                };
+                if expected <= pending_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid UTF-8 line",
+                    ));
+                }
+                needed = expected;
+                reader.consume(take);
+                appended += take;
+            }
+            Err(err) => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, err));
+            }
+        }
+    }
+}
+
 trait AsyncStream: AsyncRead + AsyncWrite + Send + Unpin {}
 
 impl<T> AsyncStream for T where T: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -187,6 +302,16 @@ impl ControlConnection {
         self.read.read_line(line).await
     }
 
+    /// Read one line with an explicit byte cap, preserving the distinction
+    /// between EOF and an oversized line.
+    pub async fn read_line_limited(
+        &mut self,
+        line: &mut String,
+        limit: usize,
+    ) -> io::Result<BoundedLine> {
+        self.read.read_line_limited(line, limit).await
+    }
+
     /// Write one line. A trailing `\n` is appended when `line` does not
     /// already end with one, then the stream is flushed.
     pub async fn write_line(&mut self, line: &str) -> io::Result<()> {
@@ -232,6 +357,16 @@ impl ControlClient {
         self.read.read_line(line).await
     }
 
+    /// Read one line with an explicit byte cap, preserving the distinction
+    /// between EOF and an oversized line.
+    pub async fn read_line_limited(
+        &mut self,
+        line: &mut String,
+        limit: usize,
+    ) -> io::Result<BoundedLine> {
+        self.read.read_line_limited(line, limit).await
+    }
+
     /// Write one line. A trailing `\n` is appended when `line` does not
     /// already end with one, then the stream is flushed.
     pub async fn write_line(&mut self, line: &str) -> io::Result<()> {
@@ -263,7 +398,24 @@ impl ControlReadHalf {
     /// Read one `\n`-terminated line into `line`, returning the number of
     /// bytes appended. `Ok(0)` means the peer closed the connection.
     pub async fn read_line(&mut self, line: &mut String) -> io::Result<usize> {
-        self.inner.read_line(line).await
+        match self.read_line_limited(line, MAX_CONTROL_LINE_BYTES).await? {
+            BoundedLine::Eof => Ok(0),
+            BoundedLine::Line(bytes) => Ok(bytes),
+            BoundedLine::TooLarge => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "control line too large",
+            )),
+        }
+    }
+
+    /// Read one line with an explicit byte cap, preserving the distinction
+    /// between EOF and an oversized line.
+    pub async fn read_line_limited(
+        &mut self,
+        line: &mut String,
+        limit: usize,
+    ) -> io::Result<BoundedLine> {
+        read_bounded_line(&mut self.inner, line, limit).await
     }
 
     /// Peer identity when this half came from [`ControlConnection`].
@@ -415,14 +567,33 @@ impl BlockingControlClient {
     pub fn read_line(&mut self, line: &mut String) -> io::Result<usize> {
         loop {
             if let Some(index) = self.buffer.iter().position(|byte| *byte == b'\n') {
-                return self.take_line(line, index + 1);
+                let length = index + 1;
+                if length > MAX_CONTROL_LINE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "control line too large",
+                    ));
+                }
+                return self.take_line(line, length);
             }
             if self.eof {
                 if self.buffer.is_empty() {
                     return Ok(0);
                 }
                 let length = self.buffer.len();
+                if length > MAX_CONTROL_LINE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "control line too large",
+                    ));
+                }
                 return self.take_line(line, length);
+            }
+            if self.buffer.len() > MAX_CONTROL_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "control line too large",
+                ));
             }
             let mut chunk = [0u8; 8192];
             let read = self.stream.read(&mut chunk)?;
@@ -614,6 +785,62 @@ mod tests {
             Path::new(r"\\.\pipe\limina-custom"),
             WINDOWS_PIPE_PATH
         ));
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_rejects_oversized_without_unbounded_buffering() {
+        let mut reader = tokio::io::BufReader::new(tokio::io::repeat(b'x'));
+        let mut line = String::new();
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut line, 32)
+                .await
+                .expect("bounded read"),
+            BoundedLine::TooLarge
+        );
+        assert!(line.len() <= 32);
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_preserves_utf8_split_across_fill_buffers() {
+        let mut bytes = vec![b'a'; 8191];
+        bytes.extend_from_slice("é\n".as_bytes());
+        let total = bytes.len();
+        let mut reader = tokio::io::BufReader::new(&bytes[..]);
+        let mut line = String::new();
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut line, 16_384)
+                .await
+                .expect("bounded read"),
+            BoundedLine::Line(total)
+        );
+        assert_eq!(line.len(), total);
+        assert!(line.ends_with("é\n"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn async_control_read_line_limited_reports_oversized_line() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = socket_path(&temp);
+        let mut listener = bind(&path).await.expect("bind");
+        let server = tokio::spawn(async move {
+            let mut connection = listener.accept().await.expect("accept");
+            let mut line = String::new();
+            assert_eq!(
+                connection
+                    .read_line_limited(&mut line, 8)
+                    .await
+                    .expect("limited read"),
+                BoundedLine::TooLarge
+            );
+            assert!(line.len() <= 8);
+        });
+        let mut client = connect(&path).await.expect("connect");
+        client
+            .write_line("123456789")
+            .await
+            .expect("write oversized");
+        server.await.expect("server task");
     }
 
     #[cfg(unix)]

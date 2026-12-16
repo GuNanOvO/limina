@@ -145,15 +145,34 @@ pub(crate) async fn write_line<W: AsyncWriteExt + Unpin>(
 pub(crate) async fn read_line<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> io::Result<Option<String>> {
-    let mut line = String::new();
-    let read = reader.read_line(&mut line).await?;
-    if read == 0 {
-        return Ok(None);
+    let mut bytes = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let (take, newline) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(index) => (index + 1, true),
+            None => (available.len(), false),
+        };
+        if bytes.len().saturating_add(take) > LINE_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mesh line too large",
+            ));
+        }
+        bytes.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if newline {
+            break;
+        }
     }
-    if line.len() > LINE_LIMIT {
-        return Err(io::Error::other("mesh line too large"));
-    }
-    Ok(Some(line))
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 #[cfg(test)]
@@ -277,8 +296,9 @@ mod priority_tests {
 mod framing_tests {
     use crate::protocol::MeshMessage;
     use limina_proto::{ClipboardChunk, ClipboardMessage};
+    use tokio::io::BufReader;
 
-    use super::encode_batch;
+    use super::{LINE_LIMIT, encode_batch, read_line};
 
     #[test]
     fn encode_batch_retains_messages_that_exceed_the_byte_budget() {
@@ -298,5 +318,36 @@ mod framing_tests {
         let (tail_bytes, tail_consumed) = encode_batch(&batch[consumed..], 3_000);
         assert!(tail_consumed > 0);
         assert!(!tail_bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_line_without_unbounded_buffering() {
+        let mut reader = BufReader::new(tokio::io::repeat(b'x'));
+        let err = read_line(&mut reader)
+            .await
+            .expect_err("oversized line must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("too large"));
+    }
+
+    #[tokio::test]
+    async fn accepts_exact_limit_and_rejects_one_more_byte() {
+        let mut at_limit = vec![b'a'; LINE_LIMIT - 1];
+        at_limit.push(b'\n');
+        let mut reader = BufReader::new(&at_limit[..]);
+        let line = read_line(&mut reader)
+            .await
+            .expect("read exact-limit line")
+            .expect("line present");
+        assert_eq!(line.len(), LINE_LIMIT);
+        assert!(line.ends_with('\n'));
+
+        let mut too_long = vec![b'a'; LINE_LIMIT];
+        too_long.push(b'\n');
+        let mut reader = BufReader::new(&too_long[..]);
+        let err = read_line(&mut reader)
+            .await
+            .expect_err("limit + 1 bytes must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

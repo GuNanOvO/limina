@@ -1603,6 +1603,36 @@ mod helper_loop_ordering_tests {
     }
 
     #[tokio::test]
+    async fn queued_shutdown_after_apply_is_not_dropped_by_coalescing() {
+        let mut fixture = start().await;
+        fixture
+            .commands
+            .try_send(HelperCommand::Apply(batch(1, 1, vec![rel(0, 1), syn()])))
+            .expect("queued apply");
+        fixture
+            .commands
+            .try_send(HelperCommand::Shutdown)
+            .expect("queued shutdown");
+
+        let frame = next_observed(&mut fixture.observed).await;
+        assert_eq!(frame.kind, "apply_fast");
+        assert_eq!(
+            frame.batch.expect("applied batch").events,
+            vec![rel(0, 1), syn()]
+        );
+        let shutdown = next_observed(&mut fixture.observed).await;
+        assert_eq!(shutdown.kind, "shutdown");
+        tokio::time::timeout(WAIT, fixture.task)
+            .await
+            .expect("helper loop did not exit")
+            .expect("helper loop task");
+        tokio::time::timeout(WAIT, fixture.server)
+            .await
+            .expect("fake helper did not exit")
+            .expect("fake helper task");
+    }
+
+    #[tokio::test]
     async fn repeated_critical_grab_is_not_duplicated() {
         let mut fixture = start().await;
         fixture

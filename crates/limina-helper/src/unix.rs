@@ -10,11 +10,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use limina_helper::WireMessage;
 use limina_helper::dispatch::{self, HelperBackend, Reply};
+use limina_helper::{MAX_HELPER_LINE_BYTES, WireMessage};
 use limina_input::{Capture, Injector, LocalMonitor, LocalMonitorEvent, PreparedCapture, discover};
+use limina_ipc::{BoundedLine, read_bounded_line};
 use limina_proto::{InputBatch, InputEvent};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedReadHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
@@ -379,15 +380,17 @@ impl RequestReader for BufReader<OwnedReadHalf> {
         line: &'a mut String,
     ) -> io::Result<Option<&'a str>> {
         line.clear();
-        let count = match self.read_line(line).await {
-            Ok(count) => count,
+        match read_bounded_line(&mut *self, line, MAX_HELPER_LINE_BYTES).await {
+            Ok(BoundedLine::Eof) => return Ok(None),
+            Ok(BoundedLine::Line(_)) => {}
+            Ok(BoundedLine::TooLarge) => {
+                tracing::warn!("helper request line too large");
+                return Ok(None);
+            }
             Err(err) => {
                 tracing::warn!(%err, "helper request read failed");
                 return Ok(None);
             }
-        };
-        if count == 0 {
-            return Ok(None);
         }
         // Match `Lines::next_line`: strip the terminator and a CRLF's CR.
         if line.ends_with('\n') {

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use limina_config::{Identity, PeerStore};
 use limina_proto::{InputBatch, PeerId};
@@ -35,6 +35,14 @@ struct Session {
 }
 
 type Sessions = Arc<Mutex<HashMap<PeerId, Session>>>;
+
+const INITIAL_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+const MAX_ERROR_BACKOFF: Duration = Duration::from_millis(500);
+const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+fn next_error_backoff(current: Duration) -> Duration {
+    (current * 2).min(MAX_ERROR_BACKOFF)
+}
 
 fn select_session(local: PeerId, peer: PeerId, outgoing: bool, existing: Option<&Session>) -> bool {
     let prefer_outgoing = local.0 < peer.0;
@@ -499,11 +507,25 @@ pub async fn start(
         let network = network.clone();
         tokio::spawn(async move {
             let mut buffer = vec![0u8; 64 * 1024];
+            let mut error_backoff = INITIAL_ERROR_BACKOFF;
+            let mut error_logged: Option<Instant> = None;
             loop {
                 let (len, _from) = match socket.recv_from(&mut buffer).await {
-                    Ok(value) => value,
+                    Ok(value) => {
+                        error_backoff = INITIAL_ERROR_BACKOFF;
+                        value
+                    }
                     Err(err) => {
-                        tracing::debug!(%err, "mesh UDP receive failed");
+                        if error_logged.is_none_or(|last| last.elapsed() >= ERROR_LOG_INTERVAL) {
+                            tracing::warn!(
+                                %err,
+                                retry_in_ms = error_backoff.as_millis() as u64,
+                                "mesh UDP receive failed; retrying"
+                            );
+                            error_logged = Some(Instant::now());
+                        }
+                        tokio::time::sleep(error_backoff).await;
+                        error_backoff = next_error_backoff(error_backoff);
                         continue;
                     }
                 };
@@ -643,9 +665,12 @@ pub async fn start(
         let store = store.clone();
         let network = network.clone();
         tokio::spawn(async move {
+            let mut accept_backoff = INITIAL_ERROR_BACKOFF;
+            let mut accept_error_logged: Option<Instant> = None;
             loop {
                 let (tcp, peer_addr) = match listener.accept().await {
                     Ok((tcp, peer)) => {
+                        accept_backoff = INITIAL_ERROR_BACKOFF;
                         let _ = tcp.set_nodelay(true);
                         #[cfg(target_os = "windows")]
                         {
@@ -655,7 +680,18 @@ pub async fn start(
                         (tcp, peer)
                     }
                     Err(err) => {
-                        tracing::warn!(%err, "mesh accept failed");
+                        if accept_error_logged
+                            .is_none_or(|last| last.elapsed() >= ERROR_LOG_INTERVAL)
+                        {
+                            tracing::warn!(
+                                %err,
+                                retry_in_ms = accept_backoff.as_millis() as u64,
+                                "mesh accept failed; retrying"
+                            );
+                            accept_error_logged = Some(Instant::now());
+                        }
+                        tokio::time::sleep(accept_backoff).await;
+                        accept_backoff = next_error_backoff(accept_backoff);
                         continue;
                     }
                 };
@@ -669,13 +705,13 @@ pub async fn start(
                 let local_udp_port = udp_advertise_port;
                 tokio::spawn(async move {
                     #[allow(clippy::type_complexity)]
-                    let (pins, known): (
+                    let (network_snapshot, pins, known): (
+                        String,
                         Vec<[u8; 32]>,
                         HashMap<[u8; 32], (PeerId, String)>,
                     ) = {
                         // The listener rebuilds pins for every connection so a
                         // peer paired after startup can connect without restart.
-                        let _ = &store;
                         let network = network.lock().expect("mesh network mutex").clone();
                         let pairs = store.lock().expect("peer store mutex");
                         let mut pins = Vec::new();
@@ -687,7 +723,7 @@ pub async fn start(
                                 known.insert(fp, (record.peer_id, record.name.clone()));
                             }
                         }
-                        (pins, known)
+                        (network, pins, known)
                     };
                     let Ok(config) = server_config(identity.tls(), &pins) else {
                         return;
@@ -708,12 +744,11 @@ pub async fn start(
                         return;
                     };
                     let udp_key = server_udp_key(&tls).ok();
-                    let active_network = network.lock().expect("mesh network mutex").clone();
                     let _ = handle_stream(
                         tls,
                         local,
                         &local_name,
-                        &active_network,
+                        &network_snapshot,
                         &network,
                         Some(expected),
                         false,
@@ -1049,7 +1084,127 @@ mod windows_tests {
 #[cfg(test)]
 mod session_tests {
     use super::*;
+    use limina_config::PeerRecord;
     use tokio::io::{AsyncWriteExt, BufReader};
+
+    #[test]
+    fn error_backoff_doubles_and_caps() {
+        let mut delay = INITIAL_ERROR_BACKOFF;
+        assert_eq!(delay, Duration::from_millis(50));
+        delay = next_error_backoff(delay);
+        assert_eq!(delay, Duration::from_millis(100));
+        delay = next_error_backoff(delay);
+        assert_eq!(delay, Duration::from_millis(200));
+        delay = next_error_backoff(delay);
+        assert_eq!(delay, Duration::from_millis(400));
+        delay = next_error_backoff(delay);
+        assert_eq!(delay, MAX_ERROR_BACKOFF);
+        assert_eq!(next_error_backoff(delay), MAX_ERROR_BACKOFF);
+    }
+
+    fn free_loopback_addr() -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve loopback port");
+        listener.local_addr().expect("reserved loopback address")
+    }
+
+    #[tokio::test]
+    async fn cross_network_switch_during_handshake_rejects_old_network_peer() {
+        let local_dir = tempfile::tempdir().expect("local tempdir");
+        let remote_dir = tempfile::tempdir().expect("remote tempdir");
+        let local_identity =
+            Arc::new(Identity::load_or_create(local_dir.path()).expect("local identity"));
+        let remote_identity = Identity::load_or_create(remote_dir.path()).expect("remote identity");
+        let remote_peer = remote_identity.peer_id();
+        let listen = free_loopback_addr();
+        let store = Arc::new(Mutex::new(
+            PeerStore::load(local_dir.path().join("peers.toml")).expect("peer store"),
+        ));
+        let record = PeerRecord::new_with_cert(
+            remote_peer,
+            "remote",
+            None,
+            Some(remote_identity.tls().cert_der().to_vec()),
+        )
+        .expect("peer record")
+        .with_address(listen.to_string())
+        .expect("peer address")
+        .with_network("old")
+        .expect("peer network");
+        store
+            .lock()
+            .expect("peer store")
+            .upsert(record)
+            .expect("store peer");
+
+        let (events_tx, mut events_rx) = mpsc::channel(16);
+        let handle = start(
+            local_identity.clone(),
+            "local".to_owned(),
+            "old".to_owned(),
+            store,
+            listen,
+            0,
+            None,
+            events_tx,
+        )
+        .await
+        .expect("mesh start");
+        let tcp = TcpStream::connect(listen).await.expect("tcp connect");
+        // Let the accept task snapshot the old network's pins and enter the
+        // TLS accept before switching the live network.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        handle.set_network("new");
+
+        let config = client_config(
+            remote_identity.tls(),
+            fingerprint(local_identity.tls().cert_der()),
+        )
+        .expect("client config");
+        let tls = tokio::time::timeout(Duration::from_secs(2), connect(tcp, Arc::new(config)))
+            .await
+            .expect("tls handshake timeout")
+            .expect("tls handshake");
+        let (read, mut write) = tokio::io::split(tls);
+        let mut reader = BufReader::new(read);
+        let server_hello = tokio::time::timeout(Duration::from_secs(2), read_line(&mut reader))
+            .await
+            .expect("server hello timeout")
+            .expect("server hello read")
+            .expect("server hello line");
+        assert!(matches!(
+            serde_json::from_str::<MeshMessage>(server_hello.trim()).expect("server hello"),
+            MeshMessage::Hello { network_id, .. } if network_id == "old"
+        ));
+
+        let hello = MeshMessage::Hello {
+            version: MESH_VERSION,
+            peer_id: hex(&remote_peer.0),
+            name: "remote".to_owned(),
+            network_id: "new".to_owned(),
+            udp_port: 0,
+        };
+        write
+            .write_all(
+                format!("{}\n", serde_json::to_string(&hello).expect("hello json")).as_bytes(),
+            )
+            .await
+            .expect("write hello");
+        write.flush().await.expect("flush hello");
+
+        match tokio::time::timeout(Duration::from_millis(500), read_line(&mut reader)).await {
+            Ok(Ok(None)) | Ok(Err(_)) => {}
+            Ok(Ok(Some(line))) => {
+                panic!("server accepted switched-network handshake: {line}")
+            }
+            Err(_) => panic!("server kept switched-network session open"),
+        }
+        while let Ok(event) = events_rx.try_recv() {
+            assert!(
+                !matches!(event, MeshEvent::Connected { .. }),
+                "switched-network peer must not connect: {event:?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn stop_drains_queued_control_messages_before_aborting_the_writer() {

@@ -211,20 +211,27 @@ impl HelperSession {
             HelperCommand::Apply(batch) if !critical => {
                 self.pending_apply.extend(batch.events);
                 // Drain all already-queued apply batches so a 1000Hz source
-                // becomes one coalesced frame, not one SYN per packet.
+                // becomes one coalesced frame, not one SYN per packet. Keep a
+                // non-apply command so it is processed immediately after flush.
+                let mut deferred = None;
                 while let Ok(next) = commands.try_recv() {
                     match next {
                         HelperCommand::Apply(batch) | HelperCommand::ApplyNow(batch) => {
                             self.pending_apply.extend(batch.events);
                         }
-                        _ => break,
+                        other => {
+                            deferred = Some(other);
+                            break;
+                        }
                     }
                 }
-                if self.apply_pending().await {
-                    Flow::Continue
-                } else {
-                    Flow::Reconnect
+                if !self.apply_pending().await {
+                    return Flow::Reconnect;
                 }
+                if let Some(next) = deferred {
+                    return Box::pin(self.handle_command(next, false, commands, node_events)).await;
+                }
+                Flow::Continue
             }
             HelperCommand::ApplyNow(batch) if !critical => self.apply_now(batch).await,
             command => {

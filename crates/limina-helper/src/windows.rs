@@ -14,15 +14,15 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use limina_helper::dispatch::{HelperBackend, Reply};
 use limina_helper::session::authorized_client;
-use limina_helper::{EdgeCandidate, WireMessage};
+use limina_helper::{EdgeCandidate, MAX_HELPER_LINE_BYTES, WireMessage};
 use limina_input::windows::display::{self, DisplayEdge, DisplayMonitor};
 use limina_input::windows::local_input_present;
 use limina_input::windows::security;
 use limina_input::windows::{Capture, Injector, WindowsMonitorEvent};
 use limina_input::{EV_ABS, EV_REL};
 use limina_ipc::{
-    ControlConnection, ControlReadHalf, ControlWriteHalf, bind_current_user, bind_system_only,
-    process_is_local_system,
+    BoundedLine, ControlConnection, ControlReadHalf, ControlWriteHalf, bind_current_user,
+    bind_system_only, process_is_local_system,
 };
 use limina_proto::{InputBatch, InputEvent};
 use tokio::sync::mpsc;
@@ -1099,11 +1099,14 @@ impl RequestReader for ControlReadHalf {
         line: &'a mut String,
     ) -> std::io::Result<Option<&'a str>> {
         line.clear();
-        let count = self.read_line(line).await?;
-        if count == 0 {
-            return Ok(None);
+        match self.read_line_limited(line, MAX_HELPER_LINE_BYTES).await? {
+            BoundedLine::Eof => Ok(None),
+            BoundedLine::Line(_) => Ok(Some(line.trim())),
+            BoundedLine::TooLarge => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "helper request line too large",
+            )),
         }
-        Ok(Some(line.trim()))
     }
 }
 

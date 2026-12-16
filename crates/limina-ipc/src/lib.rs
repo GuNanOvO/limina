@@ -31,9 +31,10 @@ mod transport;
 
 pub use capabilities::{CAPABILITY_MATRIX, CapabilityRow, Platform, Support, capability_matrix};
 pub use transport::{
-    BlockingControlClient, ControlClient, ControlConnection, ControlListener, ControlReadHalf,
-    ControlWriteHalf, DEFAULT_BLOCKING_TIMEOUT, PeerIdentity, WINDOWS_PIPE_PATH,
-    WINDOWS_USER_PIPE_PATH, bind, connect, portable_helper_pipe_path, windows_control_pipe_path,
+    BlockingControlClient, BoundedLine, ControlClient, ControlConnection, ControlListener,
+    ControlReadHalf, ControlWriteHalf, DEFAULT_BLOCKING_TIMEOUT, MAX_CONTROL_LINE_BYTES,
+    PeerIdentity, WINDOWS_PIPE_PATH, WINDOWS_USER_PIPE_PATH, bind, connect,
+    portable_helper_pipe_path, read_bounded_line, windows_control_pipe_path,
 };
 #[cfg(windows)]
 pub use transport::{
