@@ -295,7 +295,7 @@ impl Runtime {
                 {
                     if self.clipboard_incoming.len() >= CLIPBOARD_INCOMING_LIMIT {
                         if let Some(oldest) = self.clipboard_incoming.keys().next().copied() {
-                            self.clipboard_incoming.remove(&oldest);
+                            self.forget_clipboard_transfer(oldest);
                         }
                     }
                     self.clipboard_incoming.insert(

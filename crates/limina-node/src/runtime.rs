@@ -7437,8 +7437,14 @@ mod runtime_event_tests {
             let mut id = [0u8; 16];
             id[0] = index;
             id[1] = 0x5a;
+            let ClipboardMessage::Offer(mut offer) = clipboard_offer(id, peer) else {
+                unreachable!("helper returns an offer");
+            };
+            offer.kind = limina_proto::ClipboardKind::Image;
+            offer.mime = "image/png".to_owned();
+            offer.mimes = vec!["image/png".to_owned()];
             runtime
-                .on_remote_clipboard(peer, clipboard_offer(id, peer))
+                .on_remote_clipboard(peer, ClipboardMessage::Offer(offer))
                 .await;
         }
         assert_eq!(runtime.clipboard_active.len(), 64);
@@ -7446,8 +7452,14 @@ mod runtime_event_tests {
         let mut next = [0u8; 16];
         next[0] = 0xff;
         next[1] = 0x5a;
+        let ClipboardMessage::Offer(mut offer) = clipboard_offer(next, peer) else {
+            unreachable!("helper returns an offer");
+        };
+        offer.kind = limina_proto::ClipboardKind::Image;
+        offer.mime = "image/png".to_owned();
+        offer.mimes = vec!["image/png".to_owned()];
         runtime
-            .on_remote_clipboard(peer, clipboard_offer(next, peer))
+            .on_remote_clipboard(peer, ClipboardMessage::Offer(offer))
             .await;
         assert_eq!(runtime.clipboard_active.len(), 64);
         assert_eq!(runtime.clipboard_active.get(&next), Some(&peer));
@@ -7466,6 +7478,77 @@ mod runtime_event_tests {
                 .count(),
             63
         );
+    }
+
+    #[tokio::test]
+    async fn pending_capacity_eviction_clears_active_and_late_messages() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.clipboard_enabled = true;
+        let mut rx = runtime.clipboard_tx.subscribe();
+        let peer = PeerId([0x99; 16]);
+        let mut ids = Vec::new();
+        for index in 0..8u8 {
+            let mut id = [0u8; 16];
+            id[0] = index;
+            id[1] = 0x6b;
+            ids.push(id);
+            let text = format!("payload-{index}");
+            runtime
+                .on_remote_clipboard(peer, clipboard_text_offer(id, peer, &text))
+                .await;
+            assert!(matches!(
+                rx.try_recv().expect("offer delivered"),
+                ClipboardMessage::Offer(_)
+            ));
+        }
+        assert_eq!(runtime.clipboard_active.len(), 8);
+        assert_eq!(runtime.clipboard_incoming.len(), 8);
+
+        let mut ninth = [0u8; 16];
+        ninth[0] = 8;
+        ninth[1] = 0x6b;
+        ids.push(ninth);
+        runtime
+            .on_remote_clipboard(peer, clipboard_text_offer(ninth, peer, "payload-8"))
+            .await;
+        assert!(matches!(
+            rx.try_recv().expect("ninth offer delivered"),
+            ClipboardMessage::Offer(_)
+        ));
+        assert_eq!(runtime.clipboard_active.len(), 8);
+        assert_eq!(runtime.clipboard_incoming.len(), 8);
+        let evicted = ids
+            .iter()
+            .find(|id| !runtime.clipboard_incoming.contains_key(*id))
+            .copied()
+            .expect("one pending transfer evicted");
+        assert!(
+            !runtime.clipboard_active.contains_key(&evicted),
+            "evicted pending transfer must lose active ownership too"
+        );
+
+        runtime
+            .on_remote_clipboard(peer, clipboard_chunk(evicted))
+            .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "late chunk for evicted transfer must not forward"
+        );
+        runtime
+            .on_remote_clipboard(
+                peer,
+                ClipboardMessage::Complete {
+                    transfer_id: evicted,
+                },
+            )
+            .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "late complete for evicted transfer must not forward"
+        );
+        assert_eq!(runtime.clipboard_active.len(), 8);
+        assert_eq!(runtime.clipboard_incoming.len(), 8);
     }
 
     fn clipboard_text_offer(id: [u8; 16], origin: PeerId, text: &str) -> ClipboardMessage {
@@ -8085,8 +8168,13 @@ mod runtime_event_tests {
                 .on_remote_clipboard(peer, clipboard_offer(id, peer))
                 .await;
         }
-        assert_eq!(runtime.clipboard_active.len(), 64);
-        assert!(runtime.clipboard_incoming.len() <= 8);
+        assert!(runtime.clipboard_active.len() <= 64);
+        assert_eq!(runtime.clipboard_incoming.len(), 8);
+        assert_eq!(
+            runtime.clipboard_active.len(),
+            runtime.clipboard_incoming.len(),
+            "text offer active ownership must track bounded pending tables"
+        );
         let bytes: usize = runtime
             .clipboard_incoming
             .values()
@@ -8113,8 +8201,12 @@ mod runtime_event_tests {
                 )
                 .await;
         }
-        assert_eq!(runtime.clipboard_active.len(), 64);
-        assert!(runtime.clipboard_incoming.len() <= 8);
+        assert!(runtime.clipboard_active.len() <= 64);
+        assert_eq!(runtime.clipboard_incoming.len(), 8);
+        assert_eq!(
+            runtime.clipboard_active.len(),
+            runtime.clipboard_incoming.len()
+        );
     }
 
     #[tokio::test]
