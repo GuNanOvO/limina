@@ -98,6 +98,14 @@ pub enum MeshMessage {
         /// Normalized 0..=1000 position along the return edge.
         #[serde(default, skip_serializing_if = "u16_is_zero")]
         along: u16,
+        /// Global workspace X coordinate where the pointer left the target
+        /// edge. Optional for peers that only send `along`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        global_x: Option<i32>,
+        /// Global workspace Y coordinate where the pointer left the target
+        /// edge. Optional for peers that only send `along`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        global_y: Option<i32>,
     },
     /// The current target asks the source to retarget its session to `to`.
     LeaseHandoff {
@@ -411,10 +419,32 @@ mod wire_golden_tests {
                 epoch: 7,
                 side: Some("left".to_owned()),
                 along: 500,
+                global_x: None,
+                global_y: None,
             },
             concat!(
                 r#"{"cmd":"lease_release","target":"03030303030303030303030303030303","#,
                 r#""source":"02020202020202020202020202020202","epoch":7,"side":"left","along":500}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn lease_release_global_exit_coordinates_round_trip() {
+        round_trip_json(
+            &MeshMessage::LeaseRelease {
+                target: peer(3),
+                source: peer(2),
+                epoch: 7,
+                side: Some("left".to_owned()),
+                along: 500,
+                global_x: Some(960),
+                global_y: Some(540),
+            },
+            concat!(
+                r#"{"cmd":"lease_release","target":"03030303030303030303030303030303","#,
+                r#""source":"02020202020202020202020202020202","epoch":7,"side":"left","along":500,"#,
+                r#""global_x":960,"global_y":540}"#,
             ),
         );
     }
@@ -434,6 +464,8 @@ mod wire_golden_tests {
                 epoch: 7,
                 side: None,
                 along: 0,
+                global_x: None,
+                global_y: None,
             }
         );
         let encoded = serde_json::to_string(&legacy).expect("encode legacy lease release");

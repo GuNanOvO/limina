@@ -10,6 +10,8 @@ fn lease_release_message(
     epoch: u64,
     side: Option<Side>,
     along: u16,
+    global_x: Option<i32>,
+    global_y: Option<i32>,
 ) -> MeshMessage {
     MeshMessage::LeaseRelease {
         target: hex(&target.0),
@@ -17,6 +19,8 @@ fn lease_release_message(
         epoch,
         side: side.map(|side| side.as_str().to_owned()),
         along: along.min(1000),
+        global_x,
+        global_y,
     }
 }
 
@@ -90,6 +94,8 @@ impl Runtime {
                         epoch: lease.epoch,
                         side: None,
                         along: 0,
+                        global_x: None,
+                        global_y: None,
                     },
                 )
                 .await;
@@ -127,6 +133,8 @@ impl Runtime {
                         epoch: lease.epoch,
                         side: None,
                         along: 0,
+                        global_x: None,
+                        global_y: None,
                     },
                 )
                 .await;
@@ -167,6 +175,8 @@ impl Runtime {
                         epoch: pending.epoch,
                         side: None,
                         along: 0,
+                        global_x: None,
+                        global_y: None,
                     },
                 )
                 .await;
@@ -202,6 +212,8 @@ impl Runtime {
                         epoch: pending.epoch,
                         side: None,
                         along: 0,
+                        global_x: None,
+                        global_y: None,
                     },
                 )
                 .await;
@@ -244,6 +256,7 @@ impl Runtime {
     pub(super) async fn return_to_source(
         &mut self,
         target: PeerId,
+        output: u16,
         side: Side,
         along: u16,
         reply: oneshot::Sender<Reply>,
@@ -282,10 +295,19 @@ impl Runtime {
                 .capture_desired(self.focus_state.focus, self.local);
             self.apply_capture(desired).await;
         }
+        let (global_x, global_y) = super::input::edge_global_exit(self, output, side, along);
         self.mesh
             .send(
                 target,
-                lease_release_message(self.local, target, lease.epoch, Some(side), along),
+                lease_release_message(
+                    self.local,
+                    target,
+                    lease.epoch,
+                    Some(side),
+                    along,
+                    global_x,
+                    global_y,
+                ),
             )
             .await;
         tracing::info!(target: "limina_node::runtime", peer = %hex(&target.0), side = side.as_str(), along = along.min(1000), "input lease returned");
@@ -637,6 +659,8 @@ impl Runtime {
                                 epoch: previous.epoch,
                                 side: None,
                                 along: 0,
+                                global_x: None,
+                                global_y: None,
                             },
                         )
                         .await;
@@ -651,6 +675,8 @@ impl Runtime {
                             epoch: previous.epoch,
                             side: None,
                             along: 0,
+                            global_x: None,
+                            global_y: None,
                         },
                     )
                     .await;
@@ -693,6 +719,8 @@ impl Runtime {
                             epoch: handoff.next_epoch,
                             side: None,
                             along: 0,
+                            global_x: None,
+                            global_y: None,
                         },
                     )
                     .await;
@@ -732,6 +760,8 @@ impl Runtime {
                     epoch: handoff.next_epoch,
                     side: None,
                     along: 0,
+                    global_x: None,
+                    global_y: None,
                 },
             )
             .await;
@@ -927,6 +957,8 @@ impl Runtime {
                             epoch: cancelled.epoch,
                             side: None,
                             along: 0,
+                            global_x: None,
+                            global_y: None,
                         },
                     )
                     .await;
@@ -1034,6 +1066,8 @@ impl Runtime {
                         epoch,
                         side: None,
                         along: 0,
+                        global_x: None,
+                        global_y: None,
                     },
                 )
                 .await;
@@ -1044,7 +1078,7 @@ impl Runtime {
             self.mesh
                 .send(
                     peer,
-                    lease_release_message(peer, self.local, epoch, None, 0),
+                    lease_release_message(peer, self.local, epoch, None, 0, None, None),
                 )
                 .await;
             return;
@@ -1119,11 +1153,14 @@ impl Runtime {
                     epoch,
                     side: None,
                     along: 0,
+                    global_x: None,
+                    global_y: None,
                 },
             )
             .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn on_lease_release(
         &mut self,
         peer: PeerId,
@@ -1132,6 +1169,8 @@ impl Runtime {
         epoch: u64,
         side: Option<String>,
         along: u16,
+        global_x: Option<i32>,
+        global_y: Option<i32>,
     ) {
         let Some(target) = parse_peer(&target) else {
             return;
@@ -1256,7 +1295,8 @@ impl Runtime {
             self.apply_capture(desired).await;
             if warp_candidate && let Some(side) = validated_return_warp_side(side.as_deref(), along)
             {
-                self.warp_local_return(peer, side, along).await;
+                self.warp_local_return(peer, side, along, global_x, global_y)
+                    .await;
             }
             tracing::info!(target: "limina_node::runtime", peer = %hex(&peer.0), epoch, "outbound lease released by target");
         }
@@ -1336,23 +1376,35 @@ mod tests {
         let target = PeerId([1; 16]);
         let source = PeerId([2; 16]);
         assert_eq!(
-            lease_release_message(target, source, 7, Some(Side::Left), 1_250),
+            lease_release_message(
+                target,
+                source,
+                7,
+                Some(Side::Left),
+                1_250,
+                Some(960),
+                Some(540)
+            ),
             MeshMessage::LeaseRelease {
                 target: hex(&target.0),
                 source: hex(&source.0),
                 epoch: 7,
                 side: Some("left".to_owned()),
                 along: 1000,
+                global_x: Some(960),
+                global_y: Some(540),
             }
         );
         assert_eq!(
-            lease_release_message(target, source, 8, None, 0),
+            lease_release_message(target, source, 8, None, 0, None, None),
             MeshMessage::LeaseRelease {
                 target: hex(&target.0),
                 source: hex(&source.0),
                 epoch: 8,
                 side: None,
                 along: 0,
+                global_x: None,
+                global_y: None,
             }
         );
     }

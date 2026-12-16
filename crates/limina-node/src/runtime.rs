@@ -15,7 +15,7 @@ use limina_input::shortcuts::{
     Shortcut, ShortcutFilter, is_safe_single_key, parse_shortcut, shortcuts_conflict,
 };
 use limina_ipc::{LeaseView, RejectView, Reply, ReplyCode, SettingsPatch, Status};
-use limina_layout::Layout;
+use limina_layout::{Layout, map_overlap_position};
 use limina_mesh::{MemberInfo, MeshEvent, MeshHandle, MeshMessage, start as start_mesh};
 use limina_node::focus::{next_generation, project_focus, set_focus, takeover_generation};
 use limina_node::hex;
@@ -1077,6 +1077,8 @@ impl Runtime {
                         epoch: lease.epoch,
                         side: None,
                         along: 0,
+                        global_x: None,
+                        global_y: None,
                     },
                 )
                 .await;
@@ -6392,7 +6394,7 @@ mod runtime_event_tests {
         assert!(runtime.last_input_reject.is_some());
 
         runtime
-            .on_lease_release(peer_a, local.clone(), source_a, 10, None, 0)
+            .on_lease_release(peer_a, local.clone(), source_a, 10, None, 0, None, None)
             .await;
         assert!(runtime.leases.inbound_for(peer_a).is_none());
         assert!(runtime.leases.inbound_for(peer_b).is_some());
@@ -6528,7 +6530,7 @@ mod runtime_event_tests {
         assert!(apply.try_recv().is_ok());
 
         runtime
-            .on_lease_release(peer_a, local.clone(), source_a, 10, None, 0)
+            .on_lease_release(peer_a, local.clone(), source_a, 10, None, 0, None, None)
             .await;
         let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
             panic!("departed source's held key must be released");
@@ -6586,7 +6588,7 @@ mod runtime_event_tests {
             .expect("A claim");
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime
-            .return_to_source(peer_a, Side::Right, 500, reply_tx)
+            .return_to_source(peer_a, 0, Side::Right, 500, reply_tx)
             .await;
         let reply = reply_rx.await.expect("return reply");
         assert!(reply.ok);
@@ -6815,7 +6817,7 @@ mod runtime_event_tests {
             .await;
         assert!(apply.try_recv().is_ok());
         runtime
-            .on_lease_release(peer_a, local, hex(&peer_a.0), 10, None, 0)
+            .on_lease_release(peer_a, local, hex(&peer_a.0), 10, None, 0, None, None)
             .await;
         while apply.try_recv().is_ok() {}
         runtime
@@ -7497,6 +7499,8 @@ mod runtime_event_tests {
                 7,
                 Some("left".to_owned()),
                 500,
+                None,
+                None,
             )
             .await;
         assert!(matches!(critical.try_recv(), Ok(HelperCommand::ReleaseAll)));
@@ -7514,7 +7518,7 @@ mod runtime_event_tests {
 
         // A stale/duplicate release cannot release the helper again.
         node.runtime
-            .on_lease_release(peer, target, source, 7, None, 0)
+            .on_lease_release(peer, target, source, 7, None, 0, None, None)
             .await;
         assert!(critical.try_recv().is_err());
     }
@@ -7548,6 +7552,8 @@ mod runtime_event_tests {
                 epoch,
                 Some("left".to_owned()),
                 750,
+                None,
+                None,
             )
             .await;
         let Some(HelperCommand::Warp {
@@ -7577,6 +7583,164 @@ mod runtime_event_tests {
         );
         assert!(runtime.leases.outbound().is_none());
         assert_eq!(runtime.focus_state.focus, runtime.local);
+    }
+
+    fn configure_return_geometry(
+        runtime: &mut Runtime,
+        target: PeerId,
+        source_output: OutputAnnounce,
+        target_output: OutputAnnounce,
+        target_x: i32,
+        target_y: i32,
+    ) {
+        let local = runtime.local;
+        let source_id = source_output.id;
+        let target_output_id = target_output.id;
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![source_output.clone()],
+                vec![limina_proto::LayoutEdge {
+                    from_output: source_id,
+                    side: Side::Right,
+                    to_peer: target,
+                    to_output: target_output_id,
+                }],
+            )
+            .expect("layout");
+        runtime
+            .network
+            .peer_outputs
+            .insert(target, (1, vec![target_output]));
+        let mut topology = limina_layout::Topology::empty(local, "local");
+        topology.upsert_node(target, "remote").expect("target node");
+        topology
+            .set_position(local, target, target_x, target_y)
+            .expect("target position");
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .replace_topology(topology.announcement())
+            .expect("topology");
+    }
+
+    #[tokio::test]
+    async fn return_warp_uses_portrait_ultrawide_overlap_for_new_and_legacy_peers() {
+        let target = PeerId([0xe1; 16]);
+        let fake = fake_helper();
+        let FakeHelper {
+            handle, mut warp, ..
+        } = fake;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        configure_return_geometry(
+            runtime,
+            target,
+            OutputAnnounce {
+                id: 0,
+                x: 0,
+                y: 0,
+                width: 1080,
+                height: 1920,
+                scale_milli: 1000,
+                seat: "seat-test".to_owned(),
+            },
+            OutputAnnounce {
+                id: 0,
+                x: 0,
+                y: 0,
+                width: 3440,
+                height: 1440,
+                scale_milli: 1000,
+                seat: "seat-test".to_owned(),
+            },
+            1080,
+            0,
+        );
+        for step in 0..=20 {
+            let target_y = i32::from(step as u16) * 1440 / 20;
+            let along = (target_y * 1000 / 1440) as u16;
+            runtime
+                .warp_local_return(target, Side::Left, along, Some(1080), Some(target_y))
+                .await;
+            let Some(HelperCommand::Warp { entry, .. }) = warp.try_recv().ok() else {
+                panic!("new return release did not queue a warp");
+            };
+            let (_, y) = entry.expect("exact entry");
+            assert!(
+                (y - target_y).abs() <= 2,
+                "step {step}: target y {target_y} landed at {y}"
+            );
+        }
+        runtime
+            .warp_local_return(target, Side::Left, 750, None, None)
+            .await;
+        let Some(HelperCommand::Warp { along, entry, .. }) = warp.try_recv().ok() else {
+            panic!("legacy return release did not queue a warp");
+        };
+        assert_eq!(along, 750);
+        assert_eq!(entry, None, "legacy peers retain the along fallback");
+    }
+
+    #[tokio::test]
+    async fn return_warp_uses_offset_overlap_and_reports_exit_coordinates() {
+        let target = PeerId([0xe2; 16]);
+        let fake = fake_helper();
+        let FakeHelper {
+            handle, mut warp, ..
+        } = fake;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        configure_return_geometry(
+            runtime,
+            target,
+            OutputAnnounce {
+                id: 0,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+                seat: "seat-test".to_owned(),
+            },
+            OutputAnnounce {
+                id: 0,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+                seat: "seat-test".to_owned(),
+            },
+            1920,
+            200,
+        );
+        for step in 0..=20 {
+            let target_y = 200 + i32::from(step as u16) * 880 / 20;
+            let along = (target_y * 1000 / 1080) as u16;
+            runtime
+                .warp_local_return(target, Side::Left, along, Some(1920), Some(target_y))
+                .await;
+            let Some(HelperCommand::Warp { entry, .. }) = warp.try_recv().ok() else {
+                panic!("offset return release did not queue a warp");
+            };
+            let (_, y) = entry.expect("exact entry");
+            assert!(
+                (y - target_y).abs() <= 2,
+                "step {step}: target y {target_y} landed at {y}"
+            );
+        }
+        let (Some(global_x), Some(global_y)) =
+            super::input::edge_global_exit(runtime, 0, Side::Right, 500)
+        else {
+            panic!("global exit coordinates");
+        };
+        assert_eq!((global_x, global_y), (1920, 540));
     }
 
     #[tokio::test]
@@ -7639,6 +7803,8 @@ mod runtime_event_tests {
                 epoch,
                 Some("left".to_owned()),
                 250,
+                None,
+                None,
             )
             .await;
         let Some(HelperCommand::Warp {
@@ -7695,6 +7861,8 @@ mod runtime_event_tests {
                 epoch,
                 Some("left".to_owned()),
                 500,
+                None,
+                None,
             )
             .await;
         assert!(runtime.edge_state.handoff.pending.is_none());
@@ -7762,6 +7930,8 @@ mod runtime_event_tests {
                     release_epoch,
                     side,
                     along,
+                    None,
+                    None,
                 )
                 .await;
             assert!(
@@ -7803,6 +7973,8 @@ mod runtime_event_tests {
                 epoch,
                 Some("left".to_owned()),
                 500,
+                None,
+                None,
             )
             .await;
         assert!(warp.try_recv().is_err());
@@ -7853,6 +8025,7 @@ mod runtime_event_tests {
                                 epoch,
                                 side,
                                 along,
+                                ..
                             },
                         ..
                     }) => {
@@ -7967,6 +8140,8 @@ mod runtime_event_tests {
                 epoch,
                 Some("left".to_owned()),
                 500,
+                None,
+                None,
             )
             .await;
         let reply = reply.await.expect("pending release reply");
@@ -8149,7 +8324,7 @@ mod runtime_event_tests {
             .await;
         assert_eq!(runtime.focus_state.watchdog_last_action, "");
         runtime
-            .on_lease_release(peer, local, source, 7, None, 0)
+            .on_lease_release(peer, local, source, 7, None, 0, None, None)
             .await;
         focus::flush_focus_recovery(runtime).await;
 

@@ -76,3 +76,30 @@ pub(crate) fn perpendicular_overlap(
     let end = from_end.min(to_end);
     (end > start).then_some((start, end))
 }
+
+/// Map a pointer position on `target`'s perpendicular edge onto the overlapping
+/// segment of `source`'s facing edge. Both outputs must use the same coordinate
+/// frame. Returns a coordinate on the source's perpendicular axis.
+pub fn map_overlap_position(
+    source: &OutputAnnounce,
+    source_side: Side,
+    target: &OutputAnnounce,
+    target_position: i32,
+) -> Option<i32> {
+    let (overlap_start, overlap_end) = perpendicular_overlap(source, source_side, target)?;
+    let (source_start, source_end) = match source_side {
+        Side::Left | Side::Right => (source.y, source.y + i32::from(source.height)),
+        Side::Top | Side::Bottom => (source.x, source.x + i32::from(source.width)),
+    };
+    let source_overlap_start = overlap_start.max(source_start);
+    let source_overlap_end = overlap_end.min(source_end);
+    if source_overlap_end <= source_overlap_start {
+        return None;
+    }
+    let target_position = target_position.clamp(overlap_start, overlap_end);
+    let target_span = i64::from(overlap_end - overlap_start);
+    let source_span = i64::from(source_overlap_end - source_overlap_start);
+    let offset = i64::from(target_position - overlap_start);
+    let mapped = i64::from(source_overlap_start) + offset * source_span / target_span;
+    Some(mapped as i32)
+}

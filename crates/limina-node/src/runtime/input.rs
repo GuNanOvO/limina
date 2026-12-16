@@ -1,5 +1,134 @@
 use super::*;
 
+/// Global coordinate where the pointer leaves a local output through
+/// `side`. The perpendicular component follows the normalized `along`
+/// report; the edge component is the exact output boundary.
+pub(super) fn edge_global_exit(
+    runtime: &Runtime,
+    output: u16,
+    side: Side,
+    along: u16,
+) -> (Option<i32>, Option<i32>) {
+    let Some((node_x, node_y)) = runtime
+        .network
+        .network_state
+        .lock()
+        .expect("network state mutex")
+        .topology()
+        .and_then(|topology| {
+            topology
+                .nodes()
+                .iter()
+                .find(|node| node.peer == runtime.local)
+                .map(|node| (node.x, node.y))
+        })
+    else {
+        return (None, None);
+    };
+    let Some((x, y, width, height)) = output_rect(&runtime.network.layout, output) else {
+        return (None, None);
+    };
+    let along = i32::from(along.min(1000));
+    let local_x = along * i32::from(width) / 1000;
+    let local_y = along * i32::from(height) / 1000;
+    let (global_x, global_y) = match side {
+        Side::Left => (node_x + x, node_y + y + local_y),
+        Side::Right => (node_x + x + i32::from(width), node_y + y + local_y),
+        Side::Top => (node_x + x + local_x, node_y + y),
+        Side::Bottom => (node_x + x + local_x, node_y + y + i32::from(height)),
+    };
+    (Some(global_x), Some(global_y))
+}
+
+fn return_warp_entry(
+    runtime: &Runtime,
+    target: PeerId,
+    source_output: &OutputAnnounce,
+    target_output_id: Option<u16>,
+    target_side: Side,
+    global_x: i32,
+    global_y: i32,
+) -> Option<(i32, i32)> {
+    let source_side = target_side.opposite();
+    let (source_node_x, source_node_y, target_node_x, target_node_y) = {
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
+        let topology = state.topology()?;
+        let source_node = topology
+            .nodes()
+            .iter()
+            .find(|node| node.peer == runtime.local)?;
+        let target_node = topology.nodes().iter().find(|node| node.peer == target)?;
+        (source_node.x, source_node.y, target_node.x, target_node.y)
+    };
+    let target_output = target_output_id.and_then(|id| {
+        runtime
+            .network
+            .peer_outputs
+            .get(&target)
+            .and_then(|(_, outputs)| outputs.iter().find(|output| output.id == id))
+            .cloned()
+    });
+    let source_global = OutputAnnounce {
+        id: source_output.id,
+        x: source_node_x + source_output.x,
+        y: source_node_y + source_output.y,
+        width: source_output.width,
+        height: source_output.height,
+        scale_milli: source_output.scale_milli,
+        seat: source_output.seat.clone(),
+    };
+    let target_global = target_output.map(|output| OutputAnnounce {
+        id: output.id,
+        x: target_node_x + output.x,
+        y: target_node_y + output.y,
+        width: output.width,
+        height: output.height,
+        scale_milli: output.scale_milli,
+        seat: output.seat,
+    });
+    let perpendicular = match source_side {
+        Side::Left | Side::Right => global_y,
+        Side::Top | Side::Bottom => global_x,
+    };
+    let (source_start, source_end) = match source_side {
+        Side::Left | Side::Right => (
+            source_node_y + source_output.y,
+            source_node_y + source_output.y + i32::from(source_output.height),
+        ),
+        Side::Top | Side::Bottom => (
+            source_node_x + source_output.x,
+            source_node_x + source_output.x + i32::from(source_output.width),
+        ),
+    };
+    let mapped = target_global
+        .as_ref()
+        .and_then(|target| map_overlap_position(&source_global, source_side, target, perpendicular))
+        .unwrap_or_else(|| perpendicular.clamp(source_start, source_end));
+    let source_origin = match source_side {
+        Side::Left | Side::Right => source_node_y + source_output.y,
+        Side::Top | Side::Bottom => source_node_x + source_output.x,
+    };
+    let local = (mapped - source_origin).clamp(
+        0,
+        match source_side {
+            Side::Left | Side::Right => i32::from(source_output.height).saturating_sub(1),
+            Side::Top | Side::Bottom => i32::from(source_output.width).saturating_sub(1),
+        },
+    );
+    let width = i32::from(source_output.width.max(17));
+    let height = i32::from(source_output.height.max(17));
+    Some(match target_side {
+        Side::Left => (width - 9, local),
+        Side::Right => (8, local),
+        Side::Top => (local, height - 9),
+        Side::Bottom => (local, 8),
+    })
+}
+
 impl Runtime {
     pub(super) async fn on_edge_dwell(&mut self, token: u64) {
         let Some(pending) = self.edge_state.pending_edge.as_ref() else {
@@ -119,24 +248,49 @@ impl Runtime {
     }
 
     /// Reposition the local cursor when a target returns control through a
-    /// real edge. The helper's existing warp path places the cursor on the
-    /// edge opposite the supplied exit side using the normalized along value.
-    pub(super) async fn warp_local_return(&mut self, target: PeerId, side: Side, along: u16) {
-        let workspace = workspace_geometry(&self.network.layout);
+    /// real edge. New peers send the global exit coordinate so the cursor can
+    /// land on the actual overlapping segment; older peers only send `along`.
+    pub(super) async fn warp_local_return(
+        &mut self,
+        target: PeerId,
+        side: Side,
+        along: u16,
+        global_x: Option<i32>,
+        global_y: Option<i32>,
+    ) {
         let source_side = side.opposite();
-        let output = {
+        let selected = {
             let layout = self.network.layout.lock().expect("layout mutex");
-            layout
-                .outputs()
-                .iter()
-                .find(|output| {
-                    layout
-                        .resolve(output.id, source_side)
-                        .is_some_and(|(peer, _)| peer == target)
-                })
-                .map(|output| (output.x, output.y, output.width, output.height))
-        }
-        .unwrap_or(workspace);
+            let mut selected = None;
+            for output in layout.outputs() {
+                if let Some((peer, to_output)) = layout.resolve(output.id, source_side)
+                    && peer == target
+                {
+                    selected = Some((output.clone(), to_output));
+                    break;
+                }
+            }
+            selected
+        };
+        let source_output = selected.as_ref().map(|(output, _)| output.clone());
+        let target_output_id = selected.map(|(_, to_output)| to_output);
+        let workspace = workspace_geometry(&self.network.layout);
+        let output = source_output
+            .as_ref()
+            .map(|output| (output.x, output.y, output.width, output.height))
+            .unwrap_or(workspace);
+        let entry = match (source_output.as_ref(), global_x, global_y) {
+            (Some(source_output), Some(global_x), Some(global_y)) => return_warp_entry(
+                self,
+                target,
+                source_output,
+                target_output_id,
+                side,
+                global_x,
+                global_y,
+            ),
+            _ => None,
+        };
         self.edge_state.deferred_pointer.clear();
         self.edge_state.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
         let side = side.as_str().to_owned();
@@ -148,7 +302,7 @@ impl Runtime {
                 generation: self.focus_state.generation as u32,
                 output,
                 workspace,
-                entry: None,
+                entry,
             },
         )
         .await;

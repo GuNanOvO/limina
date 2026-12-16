@@ -321,7 +321,8 @@ impl Runtime {
                     ));
                 }
                 EdgeDecision::ReturnToSource => {
-                    self.return_to_source(target, side, along, reply).await;
+                    self.return_to_source(target, output, side, along, reply)
+                        .await;
                 }
                 EdgeDecision::RequestHandoff => {
                     // Hold the reply while the same physical motion's

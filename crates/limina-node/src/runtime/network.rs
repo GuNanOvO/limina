@@ -2227,8 +2227,10 @@ impl Runtime {
                 epoch,
                 side,
                 along,
+                global_x,
+                global_y,
             } => {
-                self.on_lease_release(peer, target, source, epoch, side, along)
+                self.on_lease_release(peer, target, source, epoch, side, along, global_x, global_y)
                     .await
             }
             MeshMessage::LeaseHandoff {
