@@ -68,10 +68,85 @@ impl Request {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(windows, test))]
+pub(crate) enum MutexClaim {
+    Created,
+    AlreadyExists,
+    AccessDenied,
+    Failed(u32),
+}
+
+/// Classify the result of `CreateMutexW` without losing the distinction
+/// between an already-running instance and an access-denied high-integrity
+/// instance. Both mean the caller must not create another agent window.
+#[cfg(any(windows, test))]
+pub(crate) fn classify_mutex_creation(handle_created: bool, last_error: u32) -> MutexClaim {
+    if !handle_created {
+        if last_error == 5 {
+            MutexClaim::AccessDenied
+        } else {
+            MutexClaim::Failed(last_error)
+        }
+    } else if last_error == 183 {
+        MutexClaim::AlreadyExists
+    } else {
+        MutexClaim::Created
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(windows, test))]
+pub(crate) enum ClaimDisposition {
+    PrimaryWithPipe,
+    PrimaryWithoutPipe,
+    Existing,
+    Failed,
+}
+
+/// A pipe failure must never release the mutex and allow a second window.
+#[cfg(any(windows, test))]
+pub(crate) fn claim_disposition(mutex: MutexClaim, pipe_created: bool) -> ClaimDisposition {
+    match mutex {
+        MutexClaim::Created if pipe_created => ClaimDisposition::PrimaryWithPipe,
+        MutexClaim::Created => ClaimDisposition::PrimaryWithoutPipe,
+        MutexClaim::AlreadyExists | MutexClaim::AccessDenied => ClaimDisposition::Existing,
+        MutexClaim::Failed(_) => ClaimDisposition::Failed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Request;
+    use super::{
+        ClaimDisposition, MutexClaim, Request, claim_disposition, classify_mutex_creation,
+    };
     use crate::model::Action;
+
+    #[test]
+    fn access_denied_is_an_existing_instance_and_pipe_failure_keeps_the_mutex() {
+        assert_eq!(classify_mutex_creation(false, 5), MutexClaim::AccessDenied);
+        assert_eq!(
+            classify_mutex_creation(true, 183),
+            MutexClaim::AlreadyExists
+        );
+        assert_eq!(classify_mutex_creation(true, 0), MutexClaim::Created);
+        assert_eq!(
+            claim_disposition(MutexClaim::AccessDenied, false),
+            ClaimDisposition::Existing
+        );
+        assert_eq!(
+            claim_disposition(MutexClaim::AlreadyExists, false),
+            ClaimDisposition::Existing
+        );
+        assert_eq!(
+            claim_disposition(MutexClaim::Created, false),
+            ClaimDisposition::PrimaryWithoutPipe
+        );
+        assert_eq!(
+            claim_disposition(MutexClaim::Created, true),
+            ClaimDisposition::PrimaryWithPipe
+        );
+    }
 
     #[test]
     fn request_tokens_round_trip_to_actions() {

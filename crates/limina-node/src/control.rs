@@ -53,6 +53,7 @@ const WINDOWS_CONTROL_EXES: [&str; 3] = ["limina.exe", "limina-agent.exe", "limi
 pub(crate) struct ControlMode {
     pub(crate) current_user: bool,
     pub(crate) require_signature: bool,
+    pub(crate) service_mode: bool,
 }
 
 impl ControlMode {
@@ -60,7 +61,14 @@ impl ControlMode {
         Self {
             current_user,
             require_signature,
+            service_mode: false,
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) const fn with_service_mode(mut self, service_mode: bool) -> Self {
+        self.service_mode = service_mode;
+        self
     }
 }
 
@@ -206,6 +214,7 @@ pub(crate) async fn serve_control(
         let pairing = pairing.clone();
         let events = events.clone();
         let clipboard_tx = clipboard_tx.clone();
+        let service_mode = mode.service_mode;
         tokio::spawn(async move {
             if let Err(err) = handle_control(
                 connection,
@@ -216,6 +225,7 @@ pub(crate) async fn serve_control(
                 events,
                 clipboard_tx,
                 control_peer,
+                service_mode,
             )
             .await
             {
@@ -235,6 +245,7 @@ pub(crate) async fn handle_control(
     events: mpsc::Sender<Event>,
     clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
     peer: PeerIdentity,
+    service_mode: bool,
 ) -> io::Result<()> {
     let context = CommandContext {
         status,
@@ -243,6 +254,7 @@ pub(crate) async fn handle_control(
         pairing,
         events,
         peer,
+        service_mode,
     };
     // Keep the control connection alive. The desktop bridge deliberately uses
     // one long-lived socket for Approach/Edge; closing after one request made

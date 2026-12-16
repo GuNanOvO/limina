@@ -25,6 +25,7 @@ pub(super) struct CommandContext {
     pub(super) pairing: Arc<PairingService>,
     pub(super) events: mpsc::Sender<Event>,
     pub(super) peer: PeerIdentity,
+    pub(super) service_mode: bool,
 }
 
 /// How the transport loop finishes a command.
@@ -192,9 +193,21 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
             Outcome::Reply(request(&context.events, |reply| Event::Reconnect { reply }).await)
         }
         Command::Shutdown => {
-            Outcome::Reply(request(&context.events, |reply| Event::Shutdown { reply }).await)
+            if let Some(reply) = service_mode_shutdown_reply(context.service_mode) {
+                Outcome::Reply(reply)
+            } else {
+                Outcome::Reply(request(&context.events, |reply| Event::Shutdown { reply }).await)
+            }
         }
     }
+}
+
+fn service_mode_shutdown_reply(service_mode: bool) -> Option<Reply> {
+    service_mode.then(|| {
+        Reply::error(
+            "shutdown is managed by the Windows Service Control Manager for the Limina service",
+        )
+    })
 }
 
 fn read_node_log(max_lines: u16) -> Reply {
@@ -398,9 +411,20 @@ fn daemon_stopped() -> Reply {
 
 #[cfg(test)]
 mod tests {
-    use super::{privileged_windows_opt_in, read_log_tail, tail_lines};
+    use super::{
+        privileged_windows_opt_in, read_log_tail, service_mode_shutdown_reply, tail_lines,
+    };
     use limina_ipc::SettingsPatch;
     use std::io::Write;
+
+    #[test]
+    fn service_mode_rejects_ipc_shutdown_but_portable_mode_allows_it() {
+        let rejected =
+            service_mode_shutdown_reply(true).expect("service mode must reject shutdown");
+        assert!(!rejected.ok);
+        assert!(rejected.message.contains("Service Control Manager"));
+        assert!(service_mode_shutdown_reply(false).is_none());
+    }
 
     #[test]
     fn tail_lines_keeps_only_the_requested_history() {

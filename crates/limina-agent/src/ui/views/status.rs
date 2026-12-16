@@ -522,7 +522,7 @@ fn offline_status_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unbounded
     AgentApp::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            match offline_primary_action() {
+            match offline_primary_action(model) {
                 OfflinePrimaryAction::StartService => {
                     if AgentApp::primary_button_enabled(
                         ui,
@@ -820,6 +820,10 @@ impl AgentApp {
         model: &mut Model,
         actions: &UnboundedSender<Action>,
     ) {
+        if model.public_network {
+            AgentApp::public_network_warning(ui, model, actions);
+            ui.add_space(12.0);
+        }
         match status_home_state(model) {
             StatusHomeState::Offline => offline_status_view(ui, model, actions),
             StatusHomeState::Welcome => welcome_status_view(ui, model, actions),

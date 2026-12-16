@@ -148,6 +148,13 @@ fn main() -> eframe::Result<()> {
     if matches!(instance, instance::Instance::Secondary) {
         return Ok(());
     }
+    #[cfg(windows)]
+    if matches!(instance, instance::Instance::Unavailable) {
+        tracing::error!(
+            "limina-agent could not claim the single-instance mutex; refusing to open a duplicate window"
+        );
+        return Ok(());
+    }
     let mut settings = Settings::load();
     settings.apply_language();
     // Never delete an existing package-created autostart entry on launch. If
@@ -168,9 +175,20 @@ fn main() -> eframe::Result<()> {
     // autostart entry passes --minimized. Linux keeps its tray-first launch.
     let wants_window =
         args.show || args.pair || args.view.is_some() || (cfg!(windows) && !args.minimized);
+    let windows_service_installed = {
+        #[cfg(windows)]
+        {
+            crate::platform::limina_service_installed()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    };
     let model = Arc::new(Mutex::new(Model {
         visible: wants_window,
         view: start_view,
+        windows_service_installed,
         ..Model::default()
     }));
     let (actions, receiver) = mpsc::unbounded_channel::<Action>();

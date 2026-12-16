@@ -303,6 +303,15 @@ pub(super) fn set_visible(model: &Arc<Mutex<Model>>, visible: bool) {
 }
 
 pub(super) async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
+    #[cfg(windows)]
+    {
+        let service_installed = crate::platform::limina_service_installed();
+        let public_network = crate::platform::public_network_active();
+        if let Ok(mut model) = model.lock() {
+            model.windows_service_installed = service_installed;
+            model.public_network = public_network;
+        }
+    }
     match control_with_backend(socket, &Command::Status).await {
         Ok((reply, backend)) => {
             if let Ok(mut model) = model.lock() {

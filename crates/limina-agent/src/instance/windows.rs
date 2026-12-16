@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedSender;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, SetLastError,
+    CloseHandle, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    SetLastError,
 };
 use windows_sys::Win32::Storage::FileSystem::{PIPE_ACCESS_INBOUND, ReadFile};
 use windows_sys::Win32::System::Pipes::{
@@ -24,9 +24,11 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::CreateMutexW;
-use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, MB_ICONINFORMATION, MB_OK, MessageBoxW,
+};
 
-use super::Request;
+use super::{ClaimDisposition, MutexClaim, Request, claim_disposition, classify_mutex_creation};
 use crate::model::Action;
 
 pub(crate) enum Instance {
@@ -38,7 +40,7 @@ pub(crate) enum Instance {
 /// Handles that keep the primary claim alive for the process lifetime.
 pub(crate) struct Primary {
     _mutex: OwnedHandle,
-    pipe: OwnedHandle,
+    pipe: Option<OwnedHandle>,
 }
 
 fn session_tag() -> u32 {
@@ -56,32 +58,91 @@ fn pipe_path() -> String {
 }
 
 pub(crate) fn claim(request: Request) -> Instance {
-    // Own the mutex before creating the pipe: a process that sees the mutex
-    // may connect at once, and the connect retry in `signal_primary` covers
-    // the gap while the primary is still starting.
-    match OwnedHandle::create_mutex(&wide(&mutex_name())) {
-        Some((mutex, true)) => match OwnedHandle::create_pipe(&wide(&pipe_path())) {
-            Some(pipe) => Instance::Primary(Primary {
-                _mutex: mutex,
-                pipe,
-            }),
-            None => Instance::Unavailable,
-        },
-        Some((_mutex, false)) => {
-            signal_primary(request);
+    let mutex_name = wide(&mutex_name());
+    // CreateMutexW signals "already existed" through the thread's last-error
+    // value and fails with ERROR_ACCESS_DENIED when a higher-integrity
+    // instance owns the same-session mutex.
+    // SAFETY: SetLastError only writes this thread's last-error value.
+    unsafe {
+        SetLastError(0);
+    }
+    // SAFETY: `mutex_name` is a valid NUL-terminated UTF-16 string and the
+    // default security attributes are requested with null pointers.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
+    // SAFETY: `CreateMutexW` just returned; its last-error value classifies
+    // whether a handle was created or an existing/denied object was seen.
+    let last_error = unsafe { GetLastError() };
+    let mutex_claim = classify_mutex_creation(!handle.is_null(), last_error);
+    if !handle.is_null() && !matches!(mutex_claim, MutexClaim::Created) {
+        // The existing-object and failed paths do not keep this handle.
+        // SAFETY: the handle was returned by CreateMutexW and is not stored.
+        unsafe {
+            CloseHandle(handle as HANDLE);
+        }
+    }
+    match mutex_claim {
+        MutexClaim::Created => {
+            let mutex = OwnedHandle(handle as usize);
+            let pipe = OwnedHandle::create_pipe(&wide(&pipe_path()));
+            let disposition = claim_disposition(MutexClaim::Created, pipe.is_some());
+            match disposition {
+                ClaimDisposition::PrimaryWithPipe => Instance::Primary(Primary {
+                    _mutex: mutex,
+                    pipe,
+                }),
+                ClaimDisposition::PrimaryWithoutPipe => {
+                    tracing::warn!(
+                        "limina-agent could not create its single-instance pipe; keeping the mutex so a second agent cannot start"
+                    );
+                    Instance::Primary(Primary {
+                        _mutex: mutex,
+                        pipe: None,
+                    })
+                }
+                ClaimDisposition::Existing | ClaimDisposition::Failed => {
+                    // The disposition is derived from Created above; retain
+                    // the mutex rather than ever dropping it into a second
+                    // primary.
+                    Instance::Primary(Primary {
+                        _mutex: mutex,
+                        pipe: None,
+                    })
+                }
+            }
+        }
+        MutexClaim::AlreadyExists | MutexClaim::AccessDenied => {
+            let activated = signal_primary(request);
+            if !activated && mutex_claim == MutexClaim::AccessDenied && request.action().is_some() {
+                show_already_running_notice();
+            }
             Instance::Secondary
         }
-        None => Instance::Unavailable,
+        MutexClaim::Failed(error) => {
+            tracing::error!(
+                error,
+                "limina-agent could not create its single-instance mutex; refusing to start another window"
+            );
+            Instance::Unavailable
+        }
     }
 }
 
 /// Ask the primary to reveal a window and hand it foreground permission.
-fn signal_primary(request: Request) {
+fn signal_primary(request: Request) -> bool {
     let path = pipe_path();
     for _ in 0..40 {
-        let Ok(mut pipe) = OpenOptions::new().write(true).open(&path) else {
-            thread::sleep(Duration::from_millis(50));
-            continue;
+        let mut pipe = match OpenOptions::new().write(true).open(&path) {
+            Ok(pipe) => pipe,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                tracing::warn!(
+                    "the existing limina-agent belongs to a higher-integrity instance; cannot activate its pipe"
+                );
+                return false;
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
         };
         let mut server = 0u32;
         // SAFETY: `pipe` is an open client handle for this named pipe.
@@ -94,14 +155,41 @@ fn signal_primary(request: Request) {
             // foreground permission is the only right granted here.
             unsafe { AllowSetForegroundWindow(server) };
         }
-        return;
+        return true;
     }
     tracing::warn!("the running limina-agent did not accept a show request");
+    false
+}
+
+fn show_already_running_notice() {
+    let title = wide("Limina");
+    let text = wide(
+        "Limina is already running with administrator permissions in this session. Use the existing window or tray icon.",
+    );
+    // SAFETY: both strings are NUL-terminated and live for the call; a modal
+    // information notice is the only available way to explain the denial.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
 }
 
 pub(crate) fn serve(primary: Primary, actions: UnboundedSender<Action>) {
+    let Primary { _mutex, pipe } = primary;
+    let Some(pipe) = pipe else {
+        // The mutex must stay owned for the process lifetime even when the
+        // activation pipe could not be created.
+        std::mem::forget(_mutex);
+        return;
+    };
     thread::spawn(move || {
-        let handle = primary.pipe.0 as HANDLE;
+        let _keep_mutex = _mutex;
+        let handle = pipe.0 as HANDLE;
+        let _keep_pipe = pipe;
         let mut buffer = [0u8; 64];
         loop {
             // SAFETY: `handle` is a live server instance created by `claim`.
@@ -176,26 +264,6 @@ impl OwnedHandle {
             )
         };
         (handle != INVALID_HANDLE_VALUE).then_some(Self(handle as usize))
-    }
-
-    /// Returns the mutex handle and whether this call created the object.
-    fn create_mutex(name: &[u16]) -> Option<(Self, bool)> {
-        // CreateMutexW only signals "already existed" through the thread's
-        // last-error value, so clear it first.
-        // SAFETY: SetLastError only writes this thread's last-error value.
-        unsafe {
-            SetLastError(0);
-        }
-        // SAFETY: `name` is a valid NUL-terminated UTF-16 string and the
-        // default security attributes are requested with null pointers.
-        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-        if handle.is_null() {
-            return None;
-        }
-        // SAFETY: `CreateMutexW` just succeeded; the last-error value only
-        // distinguishes a newly created mutex from an existing one.
-        let created = unsafe { GetLastError() } != ERROR_ALREADY_EXISTS;
-        Some((Self(handle as usize), created))
     }
 }
 

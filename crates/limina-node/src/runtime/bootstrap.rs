@@ -273,7 +273,8 @@ pub(super) async fn run_inner(
         .clone()
         .unwrap_or_else(|| PathBuf::from(limina_ipc::windows_control_pipe_path(args.service)));
     #[cfg(windows)]
-    let mode = ControlMode::new(!args.service, args.require_signature);
+    let mode =
+        ControlMode::new(!args.service, args.require_signature).with_service_mode(args.service);
     #[cfg(not(windows))]
     let mode = ControlMode::new(false, false);
     tokio::spawn(serve_control(

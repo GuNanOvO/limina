@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     emit_build_info();
-    embed_windows_resources("Limina tray and pairing UI", "limina-agent");
+    embed_windows_resources("Limina 桌面应用", "limina-agent");
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let en_path = manifest.join("locales/en.toml");
     let zh_path = manifest.join("locales/zh-CN.toml");

@@ -11,6 +11,33 @@ use super::theme::{
 };
 
 impl AgentApp {
+    pub(crate) fn public_network_warning(
+        ui: &mut egui::Ui,
+        model: &Model,
+        actions: &UnboundedSender<Action>,
+    ) {
+        if !model.public_network {
+            return;
+        }
+        egui::Frame::new()
+            .fill(CANVAS)
+            .stroke(egui::Stroke::new(1.5_f32, ACCENT))
+            .corner_radius(0)
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new(t(Key::StatusPublicNetworkWarning))
+                        .size(BODY_SIZE)
+                        .color(INK),
+                );
+                ui.add_space(8.0);
+                if Self::secondary_button(ui, t(Key::StatusOpenNetworkSettings), 190.0).clicked() {
+                    let _ = actions.send(Action::OpenNetworkSettings);
+                }
+            });
+    }
+
     pub(crate) fn title_bar(
         ui: &mut egui::Ui,
         ctx: &egui::Context,

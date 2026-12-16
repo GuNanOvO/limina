@@ -239,6 +239,18 @@ pub async fn worker(
                 }
             }
             Action::Refresh => refresh(&socket, &model).await,
+            Action::OpenNetworkSettings => {
+                #[cfg(windows)]
+                if let Err(error) = crate::platform::open_network_settings() {
+                    if let Ok(mut model) = model.lock() {
+                        model.error = Some(i18n::format(
+                            Key::ErrorOpenNetworkSettings,
+                            &[("error", &error.to_string())],
+                        ));
+                    }
+                }
+                wake(&repaint, false);
+            }
             Action::LoadNodeLog => {
                 let result = control(&socket, &Command::ReadNodeLog { max_lines: 160 }).await;
                 if let Ok(mut model) = model.lock() {

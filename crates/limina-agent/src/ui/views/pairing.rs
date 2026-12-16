@@ -162,6 +162,10 @@ impl AgentApp {
         ui.label(display(t(Key::PairingTitle), 32.0));
         ui.add_space(6.0);
         ui.label(body(t(Key::PairingDescription)));
+        if model.public_network {
+            ui.add_space(12.0);
+            AgentApp::public_network_warning(ui, model, actions);
+        }
         if model.pairing.is_none() {
             ui.add_space(14.0);
             Self::pair_map(ui);

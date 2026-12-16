@@ -107,6 +107,8 @@ pub struct Model {
     pub discovery_completed: bool,
     pub link_error: Option<String>,
     pub control_backend: Option<ControlBackend>,
+    pub windows_service_installed: bool,
+    pub public_network: bool,
     pub confirm: Option<ConfirmKind>,
     pub auto_resume_pending: bool,
     pub receiver: ReceiverSettings,
@@ -828,6 +830,8 @@ impl Default for Model {
             discovery_completed: false,
             link_error: None,
             control_backend: None,
+            windows_service_installed: false,
+            public_network: false,
             confirm: None,
             auto_resume_pending: false,
             receiver: ReceiverSettings::default(),
@@ -854,6 +858,7 @@ pub enum Action {
     Minimize,
     Hide,
     Refresh,
+    OpenNetworkSettings,
     Reconnect,
     Operate(String),
     ReleaseTarget,
@@ -1231,16 +1236,16 @@ pub enum OfflinePrimaryAction {
     StartPortableNode,
 }
 
-pub fn offline_primary_action_for(windows: bool) -> OfflinePrimaryAction {
-    if windows {
+pub fn offline_primary_action_for(windows: bool, service_installed: bool) -> OfflinePrimaryAction {
+    if windows && !service_installed {
         OfflinePrimaryAction::StartPortableNode
     } else {
         OfflinePrimaryAction::StartService
     }
 }
 
-pub fn offline_primary_action() -> OfflinePrimaryAction {
-    offline_primary_action_for(cfg!(windows))
+pub fn offline_primary_action(model: &Model) -> OfflinePrimaryAction {
+    offline_primary_action_for(cfg!(windows), model.windows_service_installed)
 }
 
 pub fn has_active_network(status: &Status) -> bool {
@@ -3300,19 +3305,33 @@ mod tests {
         assert_eq!(status_home_state(&multi), StatusHomeState::MultiDevice);
 
         assert_eq!(
-            offline_primary_action_for(false),
+            offline_primary_action_for(false, false),
             OfflinePrimaryAction::StartService
         );
         assert_eq!(
-            offline_primary_action_for(true),
+            offline_primary_action_for(true, true),
+            OfflinePrimaryAction::StartService
+        );
+        assert_eq!(
+            offline_primary_action_for(true, false),
             OfflinePrimaryAction::StartPortableNode
         );
-        #[cfg(not(windows))]
-        assert_eq!(offline_primary_action(), OfflinePrimaryAction::StartService);
-        #[cfg(windows)]
+        let default_model = Model::default();
         assert_eq!(
-            offline_primary_action(),
-            OfflinePrimaryAction::StartPortableNode
+            offline_primary_action(&default_model),
+            if cfg!(windows) {
+                OfflinePrimaryAction::StartPortableNode
+            } else {
+                OfflinePrimaryAction::StartService
+            }
+        );
+        let installed_model = Model {
+            windows_service_installed: true,
+            ..Model::default()
+        };
+        assert_eq!(
+            offline_primary_action(&installed_model),
+            OfflinePrimaryAction::StartService
         );
     }
     #[test]

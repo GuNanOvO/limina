@@ -1,7 +1,17 @@
 #[cfg(windows)]
-pub(crate) fn run_elevated_cli(args: &[&str]) -> Result<(), String> {
-    use std::ffi::OsStr;
+fn wide_os(value: &std::ffi::OsStr) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
+    value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn wide_str(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn run_elevated_file(file: &std::path::Path, parameters: &str) -> Result<u32, String> {
+    use std::ffi::OsStr;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
@@ -10,32 +20,17 @@ pub(crate) fn run_elevated_cli(args: &[&str]) -> Result<(), String> {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-    let agent =
-        std::env::current_exe().map_err(|err| format!("could not locate limina.exe: {err}"))?;
-    let cli = agent
-        .parent()
-        .map(|dir| dir.join("limina.exe"))
-        .ok_or_else(|| "limina-agent.exe has no parent directory".to_owned())?;
-    if !cli.is_file() {
-        return Err("limina.exe was not found beside limina-agent.exe".to_owned());
-    }
-    let wide = |value: &OsStr| {
-        value
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect::<Vec<u16>>()
-    };
-    let verb = wide(OsStr::new("runas"));
-    let file = wide(cli.as_os_str());
-    let parameters = wide(OsStr::new(&args.join(" ")));
+    let verb = wide_os(OsStr::new("runas"));
+    let file_w = wide_os(file.as_os_str());
+    let parameters_w = wide_str(parameters);
     // SAFETY: SHELLEXECUTEINFOW is a plain Win32 output struct and zero is its
     // documented initial state before cbSize is filled in.
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
     info.fMask = SEE_MASK_NOCLOSEPROCESS;
     info.lpVerb = verb.as_ptr();
-    info.lpFile = file.as_ptr();
-    info.lpParameters = parameters.as_ptr();
+    info.lpFile = file_w.as_ptr();
+    info.lpParameters = parameters_w.as_ptr();
     info.hwnd = null_mut();
     info.lpDirectory = std::ptr::null();
     info.nShow = SW_HIDE;
@@ -69,10 +64,300 @@ pub(crate) fn run_elevated_cli(args: &[&str]) -> Result<(), String> {
             std::io::Error::last_os_error()
         ));
     }
+    Ok(code)
+}
+
+#[cfg(windows)]
+pub(crate) fn run_elevated_cli(args: &[&str]) -> Result<(), String> {
+    let agent =
+        std::env::current_exe().map_err(|err| format!("could not locate limina.exe: {err}"))?;
+    let cli = agent
+        .parent()
+        .map(|dir| dir.join("limina.exe"))
+        .ok_or_else(|| "limina-agent.exe has no parent directory".to_owned())?;
+    if !cli.is_file() {
+        return Err("limina.exe was not found beside limina-agent.exe".to_owned());
+    }
+    let code = run_elevated_file(&cli, &args.join(" "))?;
     if code != 0 {
         return Err(format!("the elevated command failed (exit code {code})"));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+const LIMINA_NODE_SERVICE: &str = "LiminaNode";
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServiceLookup {
+    Present(u32),
+    Missing,
+    Failed,
+}
+
+#[cfg(windows)]
+fn lookup_limina_service() -> ServiceLookup {
+    use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
+        SERVICE_QUERY_STATUS, SERVICE_STATUS,
+    };
+
+    // SAFETY: null machine/database names select the local SCM and only the
+    // connect right is requested.
+    let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+    if scm.is_null() {
+        tracing::debug!(
+            error = %std::io::Error::last_os_error(),
+            "could not connect to the Windows service control manager"
+        );
+        return ServiceLookup::Failed;
+    }
+    let name = wide_str(LIMINA_NODE_SERVICE);
+    // SAFETY: scm is a live SCM handle and name is NUL-terminated.
+    let service = unsafe { OpenServiceW(scm, name.as_ptr(), SERVICE_QUERY_STATUS) };
+    if service.is_null() {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: scm was returned by OpenSCManagerW.
+        unsafe { CloseServiceHandle(scm) };
+        if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) {
+            return ServiceLookup::Missing;
+        }
+        tracing::debug!(%error, "could not open the LiminaNode service");
+        return ServiceLookup::Failed;
+    }
+    // SAFETY: SERVICE_STATUS is a plain Win32 output struct that is fully
+    // initialized by QueryServiceStatus before its fields are read.
+    let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: service is a live service handle and status is writable.
+    let ok = unsafe { QueryServiceStatus(service, &mut status) };
+    // SAFETY: both handles came from successful SCM calls.
+    unsafe {
+        CloseServiceHandle(service);
+        CloseServiceHandle(scm);
+    }
+    if ok == 0 {
+        tracing::debug!(
+            error = %std::io::Error::last_os_error(),
+            "could not query the LiminaNode service status"
+        );
+        return ServiceLookup::Failed;
+    }
+    ServiceLookup::Present(status.dwCurrentState)
+}
+
+#[cfg(windows)]
+pub(crate) fn limina_service_installed() -> bool {
+    !matches!(lookup_limina_service(), ServiceLookup::Missing)
+}
+
+#[cfg(windows)]
+fn limina_service_running() -> bool {
+    matches!(
+        lookup_limina_service(),
+        ServiceLookup::Present(state) if state == windows_sys::Win32::System::Services::SERVICE_RUNNING
+    )
+}
+
+#[cfg(windows)]
+fn start_limina_service_elevated() -> Result<(), String> {
+    use std::path::PathBuf;
+    use windows_sys::Win32::Foundation::ERROR_SERVICE_ALREADY_RUNNING;
+
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let sc = system_root.join("System32").join("sc.exe");
+    if !sc.is_file() {
+        return Err("sc.exe was not found in the Windows system directory".to_owned());
+    }
+    let code = run_elevated_file(&sc, "start LiminaNode")?;
+    if code != 0 && code != ERROR_SERVICE_ALREADY_RUNNING {
+        return Err(format!("sc start LiminaNode failed (exit code {code})"));
+    }
+    for _ in 0..50 {
+        if limina_service_running() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err("LiminaNode did not reach the running state".to_owned())
+}
+
+#[cfg(windows)]
+pub(crate) fn open_network_settings() -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb = wide_os(OsStr::new("open"));
+    let target = wide_str("ms-settings:network");
+    // SAFETY: both strings are NUL-terminated and live through the call.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result as isize;
+    if code > 32 {
+        Ok(())
+    } else if code != 0 {
+        Err(std::io::Error::from_raw_os_error(code as i32))
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn public_network_category_is_public(category: i32) -> bool {
+    // NLM_NETWORK_CATEGORY_PUBLIC is 0 in Netlistmgr.h.
+    category == 0
+}
+
+#[cfg(windows)]
+fn public_network_active_inner() -> Result<bool, String> {
+    use windows_sys::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoCreateInstance,
+        CoInitializeEx, CoUninitialize,
+    };
+    use windows_sys::core::GUID;
+
+    struct ApartmentGuard;
+    impl Drop for ApartmentGuard {
+        fn drop(&mut self) {
+            // SAFETY: this guard is created only when CoInitializeEx succeeded
+            // on this thread, and it drops on the same thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    // SAFETY: CoInitializeEx accepts a null reserved pointer and initializes
+    // the calling thread's COM apartment.
+    let init = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
+    let _apartment = if init >= 0 {
+        Some(ApartmentGuard)
+    } else if init == windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE {
+        None
+    } else {
+        return Err(format!("CoInitializeEx failed: {init:#x}"));
+    };
+
+    let class_id = GUID::from_u128(0xDCB00C01_570F_4A9B_8D69_199FDBA5723B);
+    let iid = GUID::from_u128(0xDCB00000_570F_4A9B_8D69_199FDBA5723B);
+    let mut manager: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: both GUIDs are live and manager is a writable out pointer.
+    let hr = unsafe {
+        CoCreateInstance(
+            &class_id,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER,
+            &iid,
+            &mut manager,
+        )
+    };
+    if hr < 0 || manager.is_null() {
+        return Err(format!("could not create INetworkListManager: {hr:#x}"));
+    }
+
+    unsafe fn vtable_slot(
+        object: *mut core::ffi::c_void,
+        index: usize,
+    ) -> *const core::ffi::c_void {
+        // SAFETY: `object` is a live COM interface pointer supplied by COM.
+        let vtable = unsafe { *(object as *const *const *const core::ffi::c_void) };
+        // SAFETY: every COM vtable has an IUnknown prefix and the requested
+        // slot is within the interface declared for `object`.
+        unsafe { *vtable.add(index) }
+    }
+    unsafe fn release(object: *mut core::ffi::c_void) {
+        if !object.is_null() {
+            // SAFETY: Release is IUnknown slot 2 on every COM interface.
+            let release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 =
+                unsafe { std::mem::transmute(vtable_slot(object, 2)) };
+            // SAFETY: object is a live COM interface pointer and Release is
+            // called exactly once for this owned reference.
+            unsafe {
+                release(object);
+            }
+        }
+    }
+
+    let mut result = Ok(false);
+    let mut networks: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: GetNetworks is INetworkListManager slot 7 (IDispatch occupies
+    // slots 3..=6), and connected networks is NLM_ENUM_NETWORK_CONNECTED = 1.
+    let get_networks: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        i32,
+        *mut *mut core::ffi::c_void,
+    ) -> i32 = unsafe { std::mem::transmute(vtable_slot(manager, 7)) };
+    // SAFETY: manager is a live INetworkListManager and networks is writable.
+    let hr = unsafe { get_networks(manager, 1, &mut networks) };
+    if hr < 0 || networks.is_null() {
+        result = Err(format!("INetworkListManager::GetNetworks failed: {hr:#x}"));
+    } else {
+        // SAFETY: Next is IEnumNetworks slot 8 (IDispatch occupies 3..=6 and
+        // _NewEnum is slot 7).
+        let next: unsafe extern "system" fn(
+            *mut core::ffi::c_void,
+            u32,
+            *mut *mut core::ffi::c_void,
+            *mut u32,
+        ) -> i32 = unsafe { std::mem::transmute(vtable_slot(networks, 8)) };
+        let mut checked = 0usize;
+        loop {
+            if checked >= 128 {
+                break;
+            }
+            checked += 1;
+            let mut network: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut fetched = 0u32;
+            // SAFETY: networks is a live enum pointer and out slots are valid.
+            let hr = unsafe { next(networks, 1, &mut network, &mut fetched) };
+            if hr != 0 || fetched != 1 || network.is_null() {
+                if hr < 0 {
+                    result = Err(format!("IEnumNetworks::Next failed: {hr:#x}"));
+                }
+                break;
+            }
+            // SAFETY: GetCategory is INetwork slot 18 (IDispatch occupies
+            // 3..=6 and INetwork methods begin at 7).
+            let get_category: unsafe extern "system" fn(*mut core::ffi::c_void, *mut i32) -> i32 =
+                unsafe { std::mem::transmute(vtable_slot(network, 18)) };
+            let mut category = 0i32;
+            // SAFETY: network is a live INetwork interface and category is
+            // a writable output slot.
+            let hr = unsafe { get_category(network, &mut category) };
+            // SAFETY: this release consumes the reference returned by Next.
+            unsafe { release(network) };
+            if hr >= 0 && public_network_category_is_public(category) {
+                result = Ok(true);
+                break;
+            }
+        }
+        // SAFETY: this release consumes the enumerator returned by GetNetworks.
+        unsafe { release(networks) };
+    }
+    // SAFETY: this release consumes the interface returned by CoCreateInstance.
+    unsafe { release(manager) };
+    result
+}
+
+#[cfg(windows)]
+pub(crate) fn public_network_active() -> bool {
+    match public_network_active_inner() {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::debug!(%error, "could not query the active Windows network profile");
+            false
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -428,11 +713,22 @@ pub(crate) mod shutdown {
 pub(crate) mod setup {
     pub(crate) use crate::platform::SetupError;
 
+    #[cfg(windows)]
     pub(crate) async fn run() -> Result<String, SetupError> {
+        match tokio::task::spawn_blocking(super::start_limina_service_elevated).await {
+            Ok(Ok(())) => Ok(String::new()),
+            Ok(Err(error)) => Err(SetupError::SudoFailed(error)),
+            Err(error) => Err(SetupError::SudoFailed(error.to_string())),
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) async fn run() -> Result<String, SetupError> {
+        let _ = ();
         Err(SetupError::Unsupported)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     mod tests {
         use super::{SetupError, run};
 
@@ -604,31 +900,260 @@ pub(crate) mod diagnostics {
 }
 
 #[cfg(windows)]
-pub(crate) fn start_portable_node() -> std::io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+mod portable_launcher {
+    use std::ffi::OsStr;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::null;
+    use std::sync::Mutex;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW,
+        PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
+    };
 
-    let exe = std::env::current_exe()?;
-    let dir = exe.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "limina-agent.exe has no parent directory",
-        )
-    })?;
-    let node = dir.join("limina-node.exe");
-    if !node.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "limina-node.exe was not found beside limina-agent.exe; install the Windows service or use the extracted portable package.",
-        ));
+    static PORTABLE_JOB: Mutex<Option<OwnedJob>> = Mutex::new(None);
+
+    struct OwnedJob(HANDLE);
+
+    // SAFETY: the handle is process-owned and protected by PORTABLE_JOB; it
+    // is kept open for the entire agent lifetime so closing the agent kills
+    // the portable node.
+    unsafe impl Send for OwnedJob {}
+
+    impl OwnedJob {
+        fn new() -> io::Result<Self> {
+            // SAFETY: an unnamed job object with default security attributes.
+            let job = unsafe { CreateJobObjectW(null(), null()) };
+            if job.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: limits is fully initialized for the extended-info class.
+            let configured = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if configured == 0 {
+                let error = io::Error::last_os_error();
+                // SAFETY: job is a live handle owned by this failed constructor.
+                unsafe { CloseHandle(job) };
+                return Err(error);
+            }
+            Ok(Self(job))
+        }
     }
-    Command::new(node)
-        .arg("--discovery")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
-        .spawn()
-        .map(|_| ())
+
+    impl Drop for OwnedJob {
+        fn drop(&mut self) {
+            // SAFETY: OwnedJob owns this live job handle.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    fn portable_job() -> io::Result<HANDLE> {
+        let mut guard = PORTABLE_JOB
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if guard.is_none() {
+            *guard = Some(OwnedJob::new()?);
+        }
+        Ok(guard.as_ref().expect("portable job initialized").0)
+    }
+
+    fn append_quoted_arg(line: &mut Vec<u16>, arg: &OsStr) {
+        let units: Vec<u16> = arg.encode_wide().collect();
+        let needs_quotes =
+            units.is_empty() || units.iter().any(|unit| matches!(*unit, 0x20 | 0x09 | 0x22));
+        if !needs_quotes {
+            line.extend(units);
+            return;
+        }
+        line.push(b'"' as u16);
+        let mut backslashes = 0usize;
+        for unit in units {
+            if unit == b'\\' as u16 {
+                backslashes += 1;
+            } else if unit == b'"' as u16 {
+                line.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2 + 1));
+                line.push(unit);
+                backslashes = 0;
+            } else {
+                backslashes = 0;
+                line.push(unit);
+            }
+        }
+        line.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2));
+        line.push(b'"' as u16);
+    }
+
+    fn spawn_node(node: &Path, job: HANDLE) -> io::Result<()> {
+        let application = node
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>();
+        let mut command_line = Vec::new();
+        append_quoted_arg(&mut command_line, node.as_os_str());
+        command_line.push(b' ' as u16);
+        append_quoted_arg(&mut command_line, OsStr::new("--discovery"));
+        command_line.push(0);
+
+        // SAFETY: STARTUPINFOW is a plain Win32 input struct zeroed before
+        // its cbSize and pointer fields are set.
+        let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        // SAFETY: PROCESS_INFORMATION is a plain Win32 output struct that
+        // CreateProcessW fully fills in before it is read.
+        let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: all UTF-16 buffers are NUL-terminated and live through the
+        // call; the new process is created suspended so it cannot escape the
+        // job between creation and assignment.
+        let created = unsafe {
+            CreateProcessW(
+                application.as_ptr(),
+                command_line.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED,
+                null(),
+                null(),
+                &startup,
+                &mut info,
+            )
+        };
+        if created == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both handles are live and the child is still suspended.
+        if unsafe { AssignProcessToJobObject(job, info.hProcess) } == 0 {
+            let error = io::Error::last_os_error();
+            // SAFETY: the suspended child must not outlive a failed job bind.
+            unsafe {
+                TerminateProcess(info.hProcess, 1);
+                CloseHandle(info.hThread);
+                CloseHandle(info.hProcess);
+            }
+            return Err(io::Error::new(
+                error.kind(),
+                format!("cannot assign portable node to the job object: {error}"),
+            ));
+        }
+        // SAFETY: info.hThread is the suspended child's main thread handle.
+        let resumed = unsafe { ResumeThread(info.hThread) };
+        if resumed == u32::MAX {
+            let error = io::Error::last_os_error();
+            // SAFETY: cleanup of the just-created child handles.
+            unsafe {
+                TerminateProcess(info.hProcess, 1);
+                CloseHandle(info.hThread);
+                CloseHandle(info.hProcess);
+            }
+            return Err(io::Error::new(
+                error.kind(),
+                format!("cannot start portable node: {error}"),
+            ));
+        }
+        // SAFETY: both process and thread handles are owned by this launcher.
+        unsafe {
+            CloseHandle(info.hThread);
+            CloseHandle(info.hProcess);
+        }
+        Ok(())
+    }
+
+    pub(super) fn start_portable_node() -> io::Result<()> {
+        let exe = std::env::current_exe()?;
+        let dir = exe.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "limina-agent.exe has no parent directory",
+            )
+        })?;
+        let node = dir.join("limina-node.exe");
+        if !node.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "limina-node.exe was not found beside limina-agent.exe; install the Windows service or use the extracted portable package.",
+            ));
+        }
+        let job = portable_job()?;
+        spawn_node(&node, job)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn start_portable_node() -> std::io::Result<()> {
+    portable_launcher::start_portable_node()
+}
+
+#[cfg(all(test, windows))]
+mod windows_live_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "queries the live Windows network profile"]
+    fn live_public_network_query_succeeds() {
+        let result = public_network_active_inner();
+        println!("public_network_active_inner={result:?}");
+        assert!(result.is_ok(), "live network query failed: {result:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an installed stopped LiminaNode service and an elevated interactive session"]
+    async fn live_start_installed_service_succeeds() {
+        assert!(
+            limina_service_installed(),
+            "install the LiminaNode service before running this test"
+        );
+        let result = crate::platform::setup::run().await;
+        println!("setup::run={result:?}");
+        assert!(result.is_ok(), "starting LiminaNode failed: {result:?}");
+        assert!(
+            limina_service_running(),
+            "LiminaNode did not become running"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires limina-node.exe staged beside the test binary"]
+    async fn portable_node_is_bound_to_the_kill_on_close_job() {
+        let exe = std::env::current_exe().expect("test executable path");
+        let dir = exe.parent().expect("test executable directory");
+        let node = dir.join("limina-node.exe");
+        assert!(
+            node.is_file(),
+            "stage limina-node.exe beside the test binary"
+        );
+        portable_launcher::start_portable_node().expect("start portable node");
+        let mut connected = false;
+        for _ in 0..50 {
+            let session = limina_ipc::current_session_id();
+            if limina_ipc::connect_user(
+                std::path::Path::new(limina_ipc::WINDOWS_USER_PIPE_PATH),
+                &node,
+                session,
+            )
+            .await
+            .is_ok()
+            {
+                connected = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(connected, "portable node did not serve its session pipe");
+    }
 }

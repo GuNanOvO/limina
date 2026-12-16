@@ -18,8 +18,9 @@ pub(crate) use unix::{
 };
 #[cfg(windows)]
 pub(crate) use windows::{
-    autostart, control, diagnostics, paths, run_elevated_cli, service, setup,
-    shortcut_modifier_mask, shutdown, start_portable_node,
+    autostart, control, diagnostics, limina_service_installed, open_network_settings, paths,
+    public_network_active, run_elevated_cli, service, setup, shortcut_modifier_mask, shutdown,
+    start_portable_node,
 };
 #[cfg(windows)]
 pub(crate) use windows_clipboard::run as run_clipboard;
@@ -37,13 +38,12 @@ pub(crate) const SHORTCUT_MODIFIER_NAMES: [&str; 8] = [
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SetupError {
-    #[cfg_attr(all(windows, not(test)), expect(dead_code))]
     SudoFailed(String),
     #[cfg_attr(all(windows, not(test)), expect(dead_code))]
     PkexecFailed(String),
     #[cfg_attr(all(windows, not(test)), expect(dead_code))]
     HelperMissing,
-    #[cfg_attr(all(unix, not(test)), expect(dead_code))]
+    #[cfg_attr(not(test), expect(dead_code))]
     Unsupported,
     #[cfg_attr(all(windows, not(test)), expect(dead_code))]
     Multiple(Vec<SetupError>),

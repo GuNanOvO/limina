@@ -464,6 +464,47 @@ mod tests {
     }
 
     #[test]
+    fn public_network_warning_renders_on_status_and_pairing() {
+        fn shape_has_text(shape: &egui::Shape, needle: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.text().contains(needle),
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().any(|shape| shape_has_text(shape, needle))
+                }
+                _ => false,
+            }
+        }
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let (actions, _rx) = tokio::sync::mpsc::unbounded_channel::<Action>();
+        let mut model = Model {
+            public_network: true,
+            ..Default::default()
+        };
+        let warning = t(Key::StatusPublicNetworkWarning);
+        let output = run_view(&ctx, |ui| {
+            AgentApp::status_view(ui, &mut model, &actions);
+        });
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|clipped| shape_has_text(&clipped.shape, warning)),
+            "status view should show the public-network warning"
+        );
+        let output = run_view(&ctx, |ui| {
+            AgentApp::pairing_view(ui, &mut model, &actions);
+        });
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|clipped| shape_has_text(&clipped.shape, warning)),
+            "pairing view should show the public-network warning"
+        );
+    }
+
+    #[test]
     fn narrow_layout_pairing_and_diagnostics_text_fit() {
         let ctx = egui::Context::default();
         AgentApp::install_style(&ctx);
