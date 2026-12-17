@@ -167,7 +167,12 @@ topology value.
   accepting stale gossip; missing members are added. Removal still requires a
   higher membership epoch and persists a `removed_members` tombstone.
 - `NetworkSnapshot.network_name` carries the authoritative active display name;
-  renaming a network broadcasts a fresh snapshot so connected members converge.
+  renaming a network bumps the membership epoch and broadcasts a fresh snapshot
+  so connected members converge and stale names cannot revert a rename.
+  Snapshots also carry bounded `removed_members` tombstones so same-epoch
+  concurrent removals converge without re-adding departed members or climbing
+  epochs forever; a topology-bearing snapshot's topology node set must match
+  its member set or the snapshot is rejected with a sync diagnostic.
 - Active leave (`NetworkMemberLeft`), admin removal, and newer-epoch snapshot
   pruning all converge PeerStore and Topology together and broadcast a full
   snapshot; a topology-only message that drops known members is ignored until a

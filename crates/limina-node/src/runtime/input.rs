@@ -237,6 +237,7 @@ impl Runtime {
         global_x: i32,
         global_y: i32,
         aligned: bool,
+        lease_epoch: u64,
     ) {
         let entry = claim_entry_edge(side);
         self.edge_state.entry_edge = entry;
@@ -251,7 +252,7 @@ impl Runtime {
             self.edge_state.clear_warp_state();
             return;
         };
-        let warp_generation = self.focus_state.generation as u32;
+        let warp_generation = lease_epoch as u32;
         let duplicate_warp =
             self.edge_state
                 .last_warp
@@ -302,6 +303,7 @@ impl Runtime {
                 _ => None,
             }
         });
+        let warp_epoch = self.focus_state.generation as u32;
         let queued = send_helper(
             &self.helper,
             HelperCommand::Warp {
@@ -314,7 +316,8 @@ impl Runtime {
             },
         )
         .await;
-        self.edge_state.arm_warp(warp_generation, queued);
+        self.edge_state
+            .arm_warp(warp_generation, warp_epoch, queued);
         if queued {
             self.edge_state.last_warp = Some((Instant::now(), side.to_owned(), warp_generation));
         } else {
@@ -369,6 +372,7 @@ impl Runtime {
         self.edge_state.edge_suppressed_until = Some(Instant::now() + Duration::from_millis(80));
         let side = side.as_str().to_owned();
         let warp_generation = self.focus_state.generation as u32;
+        let warp_epoch = warp_generation;
         let queued = send_helper(
             &self.helper,
             HelperCommand::Warp {
@@ -381,7 +385,8 @@ impl Runtime {
             },
         )
         .await;
-        self.edge_state.arm_warp(warp_generation, queued);
+        self.edge_state
+            .arm_warp(warp_generation, warp_epoch, queued);
         if queued {
             self.edge_state.last_warp = Some((Instant::now(), side, warp_generation));
         } else {
@@ -583,6 +588,7 @@ impl Runtime {
             .session_state
             .session
             .session_enabled(self.network.network_presence);
+        let was_local_capture = self.session_state.local_capture;
         set_local_capture(
             &self.helper,
             &mut self.session_state.local_capture,
@@ -590,6 +596,11 @@ impl Runtime {
             enabled,
         )
         .await;
+        if was_local_capture && !self.session_state.local_capture {
+            self.session_state.helper_release_grace = true;
+        } else if !was_local_capture && self.session_state.local_capture {
+            self.session_state.helper_release_grace = false;
+        }
     }
 
     pub(super) fn on_warp_started(&mut self, warp_generation: u32) {
@@ -597,7 +608,9 @@ impl Runtime {
         // compositor may report the perpendicular edge first, so suppressing
         // only the side opposite the source is not enough. The entry-edge
         // arming rule then decides when a real return is allowed.
-        if warp_generation == self.focus_state.generation as u32 {
+        if warp_generation == self.focus_state.generation as u32
+            || self.edge_state.warp_generation == Some(warp_generation)
+        {
             // Re-arm on the actual helper start as well as queue time: a
             // delayed or reconnected helper can otherwise execute the warp
             // after the initial 80 ms guard has expired.
@@ -720,6 +733,7 @@ impl Runtime {
         self.edge_state.clear_warp_state();
         self.edge_state.clear_entry_edge();
         self.inbound_held.clear();
+        self.input_telemetry.sas_armed.clear();
         self.shortcut_filter.reset();
         send_helper(&self.helper, HelperCommand::ReleaseAll).await;
         self.focus_state.sync_projection(&self.leases);
@@ -780,7 +794,9 @@ impl Runtime {
         self.edge_state.warp_pending = false;
         self.edge_state.warp_generation = None;
         self.edge_state.warp_deadline = None;
-        if warp_generation != self.focus_state.generation as u32 {
+        let warp_epoch = self.edge_state.warp_epoch.take();
+        let current_epoch = self.focus_state.generation as u32;
+        if warp_epoch != Some(current_epoch) {
             self.edge_state.deferred_pointer.clear();
             return;
         }
@@ -789,7 +805,7 @@ impl Runtime {
             send_helper(
                 &self.helper,
                 HelperCommand::ApplyNow(InputBatch {
-                    epoch: self.focus_state.generation as u32,
+                    epoch: current_epoch,
                     seq: 0,
                     events,
                 }),
@@ -821,10 +837,7 @@ impl Runtime {
             _ => {}
         }
         if self.edge_state.suppress.observe_local_monitor(&event) {
-            let local_toggle = (self.focus_state.focus == self.local
-                || self.conflict_mode == limina_config::ConflictMode::BlendConcurrent)
-                && self.pending_lease.is_none();
-            if local_toggle {
+            if self.focus_state.focus == self.local && self.pending_lease.is_none() {
                 suppress::toggle_local(self, false);
             } else {
                 suppress::toggle_remote_target(self).await;

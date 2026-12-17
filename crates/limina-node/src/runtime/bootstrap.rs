@@ -87,6 +87,8 @@ pub(super) async fn run_inner(
         _ => return Err("--config-dir and --runtime-dir must be used together".into()),
     };
     fs::create_dir_all(&paths.config_dir)?;
+    #[cfg(windows)]
+    limina_config::secure_directory(&paths.config_dir)?;
     #[cfg(unix)]
     let _ = fs::set_permissions(&paths.config_dir, fs::Permissions::from_mode(0o700));
     fs::create_dir_all(&paths.runtime_dir)?;

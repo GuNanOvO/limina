@@ -361,6 +361,8 @@ pub(super) async fn helper_capture_blocked(runtime: &mut Runtime, reason: String
     runtime.stop_outbound().await;
     let inbounds = runtime.leases.clear_inbounds();
     runtime.inbound_held.clear();
+    runtime.input_telemetry.sas_armed.clear();
+    runtime.cancel_pending_edge();
     if !inbounds.is_empty() {
         runtime.edge_state.clear_entry_edge();
         runtime.focus_state.note_focus_transition();

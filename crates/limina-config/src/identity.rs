@@ -656,11 +656,11 @@ fn harden_windows_tree(
     path: &Path,
     visited: &mut std::collections::HashSet<PathBuf>,
 ) -> Result<(), ConfigError> {
+    reject_reparse_point(path)?;
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if !visited.insert(canonical) {
         return Ok(());
     }
-    reject_reparse_point(path)?;
     ensure_windows_owner_trusted(path)?;
     let is_dir = fs::metadata(path)?.is_dir();
     set_private_mode(path, if is_dir { 0o700 } else { 0o600 })?;

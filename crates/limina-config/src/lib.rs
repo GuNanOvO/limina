@@ -524,7 +524,7 @@ mod tests {
         );
         let kept = store.get_in("home", peer).expect("kept record");
         assert_eq!(kept.name, "new");
-        assert_eq!(kept.session_port, 7382);
+        assert_eq!(kept.session_port, 7381);
         assert_eq!(kept.address.as_deref(), Some("198.51.100.10:7381"));
 
         assert!(

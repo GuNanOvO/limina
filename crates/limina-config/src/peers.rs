@@ -247,7 +247,11 @@ impl PeerStore {
                 existing.name = record.name.clone();
                 changed = true;
             }
-            if existing.session_port != record.session_port && record.session_port != 0 {
+            let preserve_connected_endpoint = preserve_address && existing.address.is_some();
+            if !preserve_connected_endpoint
+                && existing.session_port != record.session_port
+                && record.session_port != 0
+            {
                 existing.session_port = record.session_port;
                 changed = true;
             }

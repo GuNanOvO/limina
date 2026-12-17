@@ -86,6 +86,8 @@ pub(crate) enum HelperCommand {
     ReleaseAll,
     ReleaseLocal,
     ReleaseLocalAck(oneshot::Sender<bool>),
+    ReleaseLocalKeepKeys,
+    ReleaseLocalKeepKeysAck(oneshot::Sender<bool>),
     PrepareLocal,
     GrabLocal,
     Shutdown,
@@ -863,6 +865,16 @@ pub(crate) async fn helper_warp(
     Ok(())
 }
 
+pub(crate) async fn release_local_keep_keys_immediate(helper: &Option<HelperHandle>) {
+    if helper.is_some() {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        send_helper(helper, HelperCommand::ReleaseLocalKeepKeysAck(ack_tx)).await;
+        let _ = tokio::time::timeout(Duration::from_millis(250), ack_rx).await;
+    } else {
+        send_helper(helper, HelperCommand::ReleaseLocalKeepKeys).await;
+    }
+}
+
 pub(crate) async fn release_local_immediate(helper: &Option<HelperHandle>) {
     if helper.is_some() {
         let (ack_tx, ack_rx) = oneshot::channel();
@@ -1292,6 +1304,7 @@ mod helper_loop_ordering_tests {
                         Request::Prepare => ("prepare", None),
                         Request::Grab => ("grab", None),
                         Request::Release => ("release", None),
+                        Request::ReleaseKeepKeys => ("release_keep_keys", None),
                         Request::ReleaseAll => ("release_all", None),
                         Request::Shutdown => ("shutdown", None),
                         Request::Ping => ("ping", None),
@@ -1343,6 +1356,7 @@ mod helper_loop_ordering_tests {
                 Request::Warmup => "warmup",
                 Request::MonitorLocal => "monitor_local",
                 Request::Release => "release",
+                Request::ReleaseKeepKeys => "release_keep_keys",
                 other => panic!("unexpected startup request: {other:?}"),
             };
             assert_eq!(kind, expected, "unexpected startup request order");
@@ -1767,6 +1781,43 @@ mod helper_loop_ordering_tests {
             .await
             .expect("fake helper did not exit")
             .expect("fake helper task");
+    }
+
+    #[tokio::test]
+    async fn release_ack_clears_pending_release_grace_deadline() {
+        let mut fixture = start().await;
+        fixture
+            .critical
+            .send(HelperCommand::GrabLocal)
+            .expect("grab");
+        assert_eq!(next_observed(&mut fixture.observed).await.kind, "grab");
+
+        fixture
+            .commands
+            .send(HelperCommand::ReleaseLocal)
+            .await
+            .expect("schedule grace release");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), fixture.observed.recv())
+                .await
+                .is_err(),
+            "grace release must not release physically before the deadline"
+        );
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        fixture
+            .critical
+            .send(HelperCommand::ReleaseLocalAck(ack_tx))
+            .expect("immediate release");
+        assert_eq!(next_observed(&mut fixture.observed).await.kind, "release");
+        assert!(ack_rx.await.expect("release ack"));
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(650), fixture.observed.recv())
+                .await
+                .is_err(),
+            "stale grace deadline must not issue a second release"
+        );
+        shutdown(fixture).await;
     }
 
     #[tokio::test]

@@ -128,6 +128,24 @@ fn peer_error_label(error: &limina_proto::LastPeerError) -> String {
     )
 }
 
+fn network_sync_error_label(error: &limina_ipc::NetworkSyncError) -> String {
+    let reason = match error.code.as_str() {
+        "certificate" => "snapshot member certificate or identity was rejected",
+        "topology" => "snapshot topology was rejected",
+        "membership" => "snapshot membership was rejected",
+        "sender" => "snapshot sender is not a trusted network member",
+        "conflict" => "snapshot conflicted with concurrent local membership state",
+        "validation" => "snapshot validation failed",
+        "member" => "snapshot member list was invalid",
+        _ => "snapshot was rejected",
+    };
+    let epoch = error
+        .epoch
+        .map(|epoch| epoch.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    format!("{reason} (epoch {epoch}, at {} ms)", error.timestamp_ms)
+}
+
 fn print_daemon_status(status: Option<&Status>) {
     if let Some(status) = status {
         println!("mode:               {}", diag_mode(status));
@@ -149,15 +167,7 @@ fn print_daemon_status(status: Option<&Status>) {
             println!("last peer error:    {}", peer_error_label(error));
         }
         if let Some(error) = status.network_sync_error.as_ref() {
-            let peer = error.peer_id.as_deref().unwrap_or("unknown");
-            let epoch = error
-                .epoch
-                .map(|epoch| epoch.to_string())
-                .unwrap_or_else(|| "unknown".to_owned());
-            println!(
-                "network sync error: {} (peer {peer}, epoch {epoch}): {}",
-                error.code, error.detail
-            );
+            println!("network sync error: {}", network_sync_error_label(error));
         }
         if let Some(helper) = status.helper_metrics.as_ref() {
             let descriptors = helper
@@ -422,7 +432,12 @@ fn daemon_json(status: Option<&Status>) -> Option<serde_json::Value> {
                 "timestamp_ms": error.timestamp_ms,
                 "summary": peer_error_label(error),
             })),
-            "network_sync_error": status.network_sync_error,
+            "network_sync_error": status.network_sync_error.as_ref().map(|error| serde_json::json!({
+                "code": error.code,
+                "epoch": error.epoch,
+                "timestamp_ms": error.timestamp_ms,
+                "summary": network_sync_error_label(error),
+            })),
             "topology_nodes": status.topology.as_ref().map_or(0, |topology| topology.nodes.len()),
             "topology_edges": status.topology.as_ref().map_or(0, |topology| topology.edges.len()),
         })
@@ -533,6 +548,13 @@ mod tests {
                 local_version: "0.4.0".to_owned(),
                 timestamp_ms: 1,
             }),
+            network_sync_error: Some(limina_ipc::NetworkSyncError {
+                code: "membership".to_owned(),
+                peer_id: Some("fedcba9876543210fedcba9876543210".to_owned()),
+                epoch: Some(12),
+                detail: "secret-laptop at 198.51.100.7 was rejected".to_owned(),
+                timestamp_ms: 3,
+            }),
             helper_metrics: Some(limina_ipc::HelperMetrics {
                 open_fds: Some(17),
                 open_handles: None,
@@ -572,10 +594,16 @@ mod tests {
         assert!(!text.contains("12345678"));
         assert!(!text.contains("secret-laptop"));
         assert!(!text.contains("0123456789abcdef"));
+        assert!(!text.contains("fedcba9876543210"));
+        assert!(!text.contains("secret-laptop at"));
         assert!(!text.contains("01234567"));
         assert!(
             text.contains("network mismatch"),
             "diag must explain the failure"
+        );
+        assert!(
+            text.contains("snapshot membership was rejected"),
+            "diag must summarize the network sync failure"
         );
         assert!(text.contains("0.4.0"));
         assert!(text.contains("redaction"));

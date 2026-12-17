@@ -86,6 +86,7 @@ pub trait HelperBackend {
     async fn prepare(&mut self) -> Reply;
     async fn grab(&mut self) -> Reply;
     async fn release(&mut self) -> Reply;
+    async fn release_keep_keys(&mut self) -> Reply;
     async fn release_all(&mut self) -> Reply;
     async fn monitor_local(&mut self) -> Reply;
     async fn monitor_stop(&mut self) -> Reply;
@@ -113,6 +114,7 @@ pub async fn handle<B: HelperBackend>(request: Request, backend: &mut B) -> Opti
         Request::Prepare => Some(backend.prepare().await),
         Request::Grab => Some(backend.grab().await),
         Request::Release => Some(backend.release().await),
+        Request::ReleaseKeepKeys => Some(backend.release_keep_keys().await),
         Request::ReleaseAll => Some(backend.release_all().await),
         Request::Metrics => Some(Reply::ok(
             serde_json::to_string(&crate::process_metrics()).unwrap_or_default(),
@@ -179,6 +181,11 @@ mod tests {
 
         async fn release(&mut self) -> Reply {
             self.calls.push("release");
+            Reply::ok("released")
+        }
+
+        async fn release_keep_keys(&mut self) -> Reply {
+            self.calls.push("release_keep_keys");
             Reply::ok("released")
         }
 

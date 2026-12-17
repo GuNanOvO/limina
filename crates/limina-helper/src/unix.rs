@@ -287,6 +287,10 @@ impl HelperBackend for UnixBackend {
         handle_release(&mut self.state).await
     }
 
+    async fn release_keep_keys(&mut self) -> Reply {
+        handle_release_keep_keys(&mut self.state).await
+    }
+
     async fn release_all(&mut self) -> Reply {
         handle_release_all(&mut self.state).await
     }
@@ -578,11 +582,19 @@ async fn handle_grab(state: &mut ClientState) -> Reply {
     }
 }
 
+async fn handle_release_keep_keys(state: &mut ClientState) -> Reply {
+    pause_capture(state, false).await
+}
+
 async fn handle_release(state: &mut ClientState) -> Reply {
+    pause_capture(state, true).await
+}
+
+async fn pause_capture(state: &mut ClientState, release_keys: bool) -> Reply {
     // Focus moved away while a prewarm was in flight. Do not create a capture
     // behind the caller's back; the completion will only prepare devices.
     state.grab_requested = false;
-    if let Some(injector) = state.injector.as_mut() {
+    if release_keys && let Some(injector) = state.injector.as_mut() {
         if let Err(err) = injector.release_all() {
             tracing::warn!(%err, "uinput release during helper release failed");
         }
@@ -1028,6 +1040,34 @@ mod tests {
             },
             prewarm_rx,
         )
+    }
+
+    #[tokio::test]
+    async fn release_keep_keys_preserves_inbound_synthetic_keys() {
+        let (mut state, _prewarm_rx) = test_state(false, false);
+        let mut injector = Injector::test_default();
+        injector
+            .apply(&[limina_proto::InputEvent {
+                kind: 1,
+                code: 30,
+                value: 1,
+            }])
+            .expect("press key through test injector");
+        state.injector = Some(injector);
+
+        let reply = handle_release_keep_keys(&mut state).await;
+        assert!(reply.ok, "{}", reply.message);
+        assert!(
+            state
+                .injector
+                .as_ref()
+                .expect("injector")
+                .held()
+                .keys()
+                .next()
+                .is_some(),
+            "keep-keys release must preserve remote inbound held keys"
+        );
     }
 
     #[tokio::test]

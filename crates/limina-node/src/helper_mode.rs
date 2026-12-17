@@ -44,6 +44,8 @@ pub struct HelperModeTracker {
     mode: HelperMode,
     initialized: bool,
     last_signature: Option<Option<SettingsSignature>>,
+    #[cfg(test)]
+    fail_next_load: bool,
 }
 
 impl Default for HelperModeTracker {
@@ -58,6 +60,8 @@ impl HelperModeTracker {
             mode: HelperMode::default(),
             initialized: false,
             last_signature: None,
+            #[cfg(test)]
+            fail_next_load: false,
         }
     }
 
@@ -72,21 +76,49 @@ impl HelperModeTracker {
         if self.last_signature.as_ref() == Some(&signature) {
             return false;
         }
-        self.last_signature = Some(signature.clone());
         let previous = self.mode;
         match signature {
-            Some(_) => match LocalSettings::load(settings_path) {
-                Ok(settings) => {
-                    self.mode = HelperMode::from_settings(&settings);
-                    self.initialized = true;
+            Some(sig) => {
+                // A stat-then-read race may make the file disappear, in
+                // which case LocalSettings::load returns defaults. Re-stat
+                // before and after the read and retry on any mismatch.
+                if settings_signature(settings_path) != Some(sig.clone()) {
+                    tracing::warn!(
+                        path = %settings_path.display(),
+                        "local settings changed while reading helper mode; keeping the previous mode"
+                    );
+                    return false;
                 }
-                Err(err) => tracing::warn!(
-                    %err,
-                    path = %settings_path.display(),
-                    "cannot read local settings for helper mode; keeping the previous mode"
-                ),
-            },
+                #[cfg(test)]
+                if self.fail_next_load {
+                    self.fail_next_load = false;
+                    tracing::warn!(
+                        path = %settings_path.display(),
+                        "injected transient local settings read failure; keeping the previous mode"
+                    );
+                    return false;
+                }
+                match LocalSettings::load(settings_path) {
+                    Ok(settings) if settings_signature(settings_path) == Some(sig.clone()) => {
+                        self.last_signature = Some(Some(sig));
+                        self.mode = HelperMode::from_settings(&settings);
+                        self.initialized = true;
+                    }
+                    Ok(_) => {
+                        tracing::warn!(
+                            path = %settings_path.display(),
+                            "local settings changed while reading helper mode; keeping the previous mode"
+                        );
+                    }
+                    Err(err) => tracing::warn!(
+                        %err,
+                        path = %settings_path.display(),
+                        "cannot read local settings for helper mode; keeping the previous mode"
+                    ),
+                }
+            }
             None if self.initialized => {
+                self.last_signature = Some(None);
                 tracing::warn!(
                     path = %settings_path.display(),
                     "local settings temporarily missing; keeping the previous helper mode"
@@ -95,6 +127,7 @@ impl HelperModeTracker {
             None => {
                 self.mode = HelperMode::default();
                 self.initialized = true;
+                self.last_signature = Some(None);
             }
         }
         self.mode != previous
@@ -144,6 +177,35 @@ mod tests {
             ..LocalSettings::default()
         };
         disabled.save(&path).expect("save disabled");
+        assert!(tracker.poll(&path));
+        assert_eq!(tracker.mode(), HelperMode::default());
+    }
+
+    #[test]
+    fn transient_load_failure_retries_without_a_new_metadata_signature() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        let enabled = LocalSettings {
+            allow_admin_windows: true,
+            remote_unlock: true,
+            ..LocalSettings::default()
+        };
+        enabled.save(&path).expect("save enabled");
+        let mut tracker = HelperModeTracker::new();
+        assert!(tracker.poll(&path));
+        assert!(tracker.mode().privileged);
+
+        let disabled = LocalSettings {
+            allow_admin_windows: false,
+            ..LocalSettings::default()
+        };
+        disabled.save(&path).expect("save disabled");
+        tracker.fail_next_load = true;
+        assert!(!tracker.poll(&path), "failed load keeps previous mode");
+        assert!(tracker.mode().privileged);
+
+        // Same file and metadata as the failed attempt: the next poll must
+        // retry and apply the disabled policy.
         assert!(tracker.poll(&path));
         assert_eq!(tracker.mode(), HelperMode::default());
     }

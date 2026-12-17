@@ -93,6 +93,7 @@ pub enum Request {
     MonitorLocal,
     MonitorStop,
     Release,
+    ReleaseKeepKeys,
     Apply {
         batch: InputBatch,
     },
@@ -767,6 +768,12 @@ impl HelperClient {
 
     pub async fn release(&mut self) -> io::Result<()> {
         self.request(Request::Release).await.map(|_| ())
+    }
+
+    /// Release the physical grab/prewarm while preserving synthetic keys and
+    /// buttons currently held for an active inbound remote session.
+    pub async fn release_keep_keys(&mut self) -> io::Result<()> {
+        self.request(Request::ReleaseKeepKeys).await.map(|_| ())
     }
 
     pub async fn apply(&mut self, batch: &InputBatch) -> io::Result<()> {

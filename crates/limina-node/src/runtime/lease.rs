@@ -106,6 +106,7 @@ impl Runtime {
         let inbounds = self.leases.clear_inbounds();
         self.leases.clear_leases();
         self.inbound_held.clear();
+        self.input_telemetry.sas_armed.clear();
         self.shortcut_filter.reset();
         self.reject_inbound_leases(inbounds, reason).await;
     }
@@ -130,6 +131,8 @@ impl Runtime {
                     },
                 )
                 .await;
+            #[cfg(test)]
+            self.released_outbounds.push((lease.target, lease.epoch));
         }
         self.pending_input_ack = None;
         self.edge_state.entry_edge_armed = false;
@@ -154,6 +157,7 @@ impl Runtime {
         let inbounds = self.leases.clear_inbounds();
         let had_inbound = !inbounds.is_empty();
         self.inbound_held.clear();
+        self.input_telemetry.sas_armed.clear();
         self.abort_handoff("leases cleared", false).await;
         self.cancel_pending_lease("leases cleared").await;
         if let Some(lease) = self.leases.clear_outbound() {
@@ -315,6 +319,7 @@ impl Runtime {
             self.focus_state.sync_projection(&self.leases);
         } else {
             self.inbound_held.clear();
+            self.input_telemetry.sas_armed.clear();
             self.edge_state.clear_entry_edge();
             // A compositor can report the same crossing twice. The entry-edge
             // arming rule is the real authority; this short guard only absorbs
@@ -1006,6 +1011,14 @@ impl Runtime {
             return;
         }
         self.clear_rejection();
+        if self.session_state.local_capture || self.session_state.helper_release_grace {
+            if self.session_state.local_capture {
+                self.session_state.local_capture = false;
+                self.refresh_runtime_status();
+            }
+            self.session_state.helper_release_grace = false;
+            send_helper(&self.helper, HelperCommand::ReleaseLocalKeepKeys).await;
+        }
         // A fresh inbound epoch from the same source replaces its outstanding
         // retarget request; another source's concurrent lease does not.
         if self
@@ -1032,6 +1045,7 @@ impl Runtime {
             global_x,
             global_y,
             aligned,
+            epoch,
         )
         .await;
         self.mesh
@@ -1242,6 +1256,7 @@ impl Runtime {
                 self.focus_state.sync_projection(&self.leases);
             } else {
                 self.inbound_held.clear();
+                self.input_telemetry.sas_armed.clear();
                 self.edge_state.clear_entry_edge();
                 self.clear_rejection();
                 self.shortcut_filter.reset();

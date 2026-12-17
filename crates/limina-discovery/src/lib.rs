@@ -415,7 +415,7 @@ mod unix_interfaces {
             else {
                 continue;
             };
-            if address.is_loopback() || address.is_unspecified() {
+            if address.is_unspecified() {
                 continue;
             }
             let prefix_len = interface
@@ -1028,6 +1028,20 @@ mod tests {
         assert!(!filter(&["*"], &[]).allows("lo"));
         assert!(filter(&["lo"], &[]).allows("lo"));
         assert!(filter(&["LO*"], &[]).allows("lo"));
+        let loopback = InterfaceAddress {
+            name: "lo".to_owned(),
+            aliases: Vec::new(),
+            address: Ipv4Addr::LOCALHOST,
+            prefix_len: 8,
+            broadcast: Some(Ipv4Addr::new(127, 255, 255, 255)),
+        };
+        let explicit_other = filter(&[], &["eth*"]);
+        assert!(explicit_other.is_explicit());
+        assert!(broadcast_targets_for(std::slice::from_ref(&loopback), &explicit_other).is_empty());
+        assert_eq!(
+            broadcast_targets_for(&[loopback], &filter(&["lo"], &[])),
+            vec![SocketAddr::from(([127, 255, 255, 255], DISCOVERY_PORT))]
+        );
     }
 
     #[test]

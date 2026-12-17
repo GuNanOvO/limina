@@ -853,6 +853,29 @@ impl HelperBackend for WindowsState {
         }
     }
 
+    async fn release_keep_keys(&mut self) -> Reply {
+        let cursor_managed = self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.cursor_managed());
+        let pause_result = match self.capture.as_mut() {
+            Some(capture) => capture.pause().await,
+            None => Ok(()),
+        };
+        if cursor_managed
+            && !self
+                .capture
+                .as_ref()
+                .is_some_and(|capture| capture.cursor_managed())
+        {
+            self.note_restored_cursor();
+        }
+        match pause_result {
+            Ok(()) => Reply::ok("released"),
+            Err(err) => Reply::error(err.to_string()),
+        }
+    }
+
     async fn release_all(&mut self) -> Reply {
         let restored = self
             .capture

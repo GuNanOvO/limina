@@ -270,8 +270,29 @@ impl HelperSession {
                     HelperCommand::ReleaseLocalAck(ack) => {
                         self.capture_requested = false;
                         self.captured = false;
+                        self.release_deadline = None;
                         self.drain_events();
                         let ok = self.client.release().await.is_ok();
+                        let _ = ack.send(ok);
+                        if ok { Flow::Continue } else { Flow::Reconnect }
+                    }
+                    HelperCommand::ReleaseLocalKeepKeys => {
+                        self.capture_requested = false;
+                        self.captured = false;
+                        self.release_deadline = None;
+                        self.drain_events();
+                        if self.client.release_keep_keys().await.is_ok() {
+                            Flow::Continue
+                        } else {
+                            Flow::Reconnect
+                        }
+                    }
+                    HelperCommand::ReleaseLocalKeepKeysAck(ack) => {
+                        self.capture_requested = false;
+                        self.captured = false;
+                        self.release_deadline = None;
+                        self.drain_events();
+                        let ok = self.client.release_keep_keys().await.is_ok();
                         let _ = ack.send(ok);
                         if ok { Flow::Continue } else { Flow::Reconnect }
                     }
@@ -432,6 +453,7 @@ impl HelperSession {
                     if !capture_update_applies(self.capture_requested, update.ok) {
                         // A release raced the deferred grab. Undo the helper
                         // side instead of marking a released capture as live.
+                        self.release_deadline = None;
                         let _ = self.client.release().await;
                         return Flow::Continue;
                     }
@@ -447,6 +469,7 @@ impl HelperSession {
                     }
                 } else {
                     self.captured = false;
+                    self.release_deadline = None;
                     if update.message.contains("no keyboard or pointer found") {
                         let _ = node_events.send(Event::InputDevicesUnavailable).await;
                     } else {

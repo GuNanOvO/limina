@@ -46,6 +46,8 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             // its first frame as stale from the previous connection.
             set_local_input_presence(runtime, None);
             runtime.session_state.session.on_helper_connected();
+            runtime.session_state.helper_release_grace = false;
+            runtime.cancel_pending_edge();
             runtime.edge_state.clear_transient_input();
             runtime.edge_state.pending_handoff_source = None;
             runtime
@@ -72,8 +74,11 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 .on_helper_disconnected(runtime.session_state.target_uid);
             runtime.session_state.capture_block_reason = None;
             runtime.session_state.local_capture = false;
+            runtime.session_state.helper_release_grace = false;
             runtime.pending_input_ack = None;
             runtime.pending.clear();
+            runtime.cancel_pending_edge();
+            runtime.abort_handoff("helper disconnected", false).await;
             runtime.edge_state.clear_transient_input();
             runtime.edge_state.pending_handoff_source = None;
             runtime

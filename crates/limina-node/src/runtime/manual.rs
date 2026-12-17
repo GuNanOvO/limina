@@ -77,11 +77,29 @@ impl Runtime {
             ));
             return;
         }
-        if let Some(lease) = self
+        let now_ms = Self::now_ms();
+        if let Some(expired) = self
             .leases
             .outbound()
-            .filter(|lease| !lease.is_expired(Self::now_ms()))
+            .filter(|lease| lease.is_expired(now_ms))
         {
+            self.leases.clear_outbound_if(expired.target, expired.epoch);
+            self.mesh
+                .send(
+                    expired.target,
+                    MeshMessage::LeaseRelease {
+                        target: hex(&expired.target.0),
+                        source: hex(&self.local.0),
+                        epoch: expired.epoch,
+                    },
+                )
+                .await;
+            self.focus_state.sync_projection(&self.leases);
+            #[cfg(test)]
+            self.released_outbounds
+                .push((expired.target, expired.epoch));
+        }
+        if let Some(lease) = self.leases.outbound() {
             let _ = reply.send(
                 Reply::coded(
                     ReplyCode::CaptureSuspended,
@@ -146,16 +164,11 @@ impl Runtime {
             self.cancel_pending_lease("manual release").await;
             self.refresh_runtime_status();
             let _ = reply.send(Reply::ok("target release cancelled", None));
-        } else if self
-            .leases
-            .outbound()
-            .is_some_and(|lease| !lease.is_expired(Self::now_ms()))
-        {
+        } else if self.leases.outbound().is_some() {
             self.stop_outbound().await;
             self.refresh_runtime_status();
             let _ = reply.send(Reply::ok("returned to local", None));
         } else {
-            self.leases.clear_outbound();
             self.focus_state.sync_projection(&self.leases);
             self.refresh_runtime_status();
             let _ = reply.send(Reply::ok("already local", None));

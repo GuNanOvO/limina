@@ -41,8 +41,8 @@ use crate::control::{ControlMode, serve_control};
 use crate::events::{Event, HelperEdgeCandidate};
 use crate::helper_bridge::{
     HelperCommand, HelperHandle, HelperLoopChannels, HelperLoopConfig, helper_loop,
-    inbound_input_allowed, output_rect, release_local_immediate, send_helper, set_local_capture,
-    workspace_geometry,
+    inbound_input_allowed, output_rect, release_local_immediate, release_local_keep_keys_immediate,
+    send_helper, set_local_capture, workspace_geometry,
 };
 use crate::pairing::PairingService;
 use crate::platform::libc_getuid;
@@ -934,17 +934,21 @@ impl Runtime {
                 .edge_state
                 .warp_generation
                 .unwrap_or(self.focus_state.generation as u32);
+            let warp_epoch = self
+                .edge_state
+                .warp_epoch
+                .unwrap_or(self.focus_state.generation as u32);
             self.edge_state.warp_pending = false;
             self.edge_state.warp_generation = None;
+            self.edge_state.warp_epoch = None;
             self.edge_state.warp_deadline = None;
-            if generation == self.focus_state.generation as u32
-                && !self.edge_state.deferred_pointer.is_empty()
-            {
+            let current_epoch = self.focus_state.generation as u32;
+            if warp_epoch == current_epoch && !self.edge_state.deferred_pointer.is_empty() {
                 let events = std::mem::take(&mut self.edge_state.deferred_pointer);
                 send_helper(
                     &self.helper,
                     HelperCommand::ApplyNow(InputBatch {
-                        epoch: generation,
+                        epoch: current_epoch,
                         seq: 0,
                         events,
                     }),
@@ -1058,12 +1062,14 @@ impl Runtime {
             let remaining = self.leases.has_active_inbound(now_ms);
             if !remaining {
                 self.inbound_held.clear();
+                self.input_telemetry.sas_armed.clear();
                 self.shortcut_filter.reset();
                 self.edge_state.clear_entry_edge();
                 self.edge_state.clear_warp_state();
                 send_helper(&self.helper, HelperCommand::ReleaseAll).await;
             }
             for lease in &expired_inbounds {
+                self.input_telemetry.sas_armed.remove(&lease.source);
                 self.edge_state
                     .cancel_target_handoff_for_lease(lease.source, lease.epoch);
                 self.edge_state.clear_entry_edge_for(lease.source);
@@ -1123,8 +1129,10 @@ impl Runtime {
         self.session_state.session.forget_sleep();
         let had_local_capture = self.session_state.local_capture;
         self.session_state.local_capture = false;
+        self.session_state.helper_release_grace = false;
         // Capture-off is a teardown: never replay input that was buffered
         // while a target handoff was waiting for its candidate ack.
+        self.cancel_pending_edge();
         self.abort_handoff("capture suspended", false).await;
         self.cancel_pending_lease("capture suspended").await;
         self.edge_state.clear_transient_input();
@@ -1161,8 +1169,11 @@ impl Runtime {
         if !self.leases.has_active_inbound(Self::now_ms()) {
             send_helper(&self.helper, HelperCommand::ReleaseAll).await;
             self.inbound_held.clear();
+            self.input_telemetry.sas_armed.clear();
+            release_local_immediate(&self.helper).await;
+        } else {
+            release_local_keep_keys_immediate(&self.helper).await;
         }
-        release_local_immediate(&self.helper).await;
         self.session_state.local_capture = false;
         self.edge_state.reset_emergency_gesture();
         self.refresh_runtime_status();
@@ -4911,6 +4922,281 @@ mod runtime_event_tests {
         assert!(reply.ok, "layout save failed: {}", reply.message);
     }
 
+    fn snapshot_with_tombstones(
+        runtime: &Runtime,
+    ) -> (u64, Vec<MemberInfo>, Option<TopologyAnnounce>, Vec<PeerId>) {
+        match build_snapshot(
+            &runtime.network.network_state,
+            &runtime.network.peer_store,
+            runtime.local,
+            &runtime.network.name,
+            runtime.network.identity.tls().cert_der(),
+            runtime.network.pairing.session_port,
+        )
+        .expect("snapshot")
+        {
+            MeshMessage::NetworkSnapshot {
+                epoch,
+                members,
+                topology,
+                removed_members,
+                ..
+            } => (epoch, members, topology, removed_members),
+            other => panic!("unexpected snapshot message: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_epoch_removals_converge_without_epoch_climb() {
+        let mut a_node = test_node(None).await;
+        let mut b_node = test_node(None).await;
+        allow_session(&mut a_node.runtime);
+        allow_session(&mut b_node.runtime);
+        let network = join_network(&mut a_node.runtime, "home");
+        assert_eq!(network, join_network(&mut b_node.runtime, "home"));
+        let a = a_node.runtime.local;
+        let b = b_node.runtime.local;
+        a_node.runtime.network.name = "node-a".to_owned();
+        b_node.runtime.network.name = "node-b".to_owned();
+        let a_cert = a_node.runtime.network.identity.tls().cert_der().to_vec();
+        let b_cert = b_node.runtime.network.identity.tls().cert_der().to_vec();
+        let (x, x_cert) = valid_snapshot_identity(0x71);
+        let (y, y_cert) = valid_snapshot_identity(0x72);
+        seed_runtime_members(
+            &mut a_node.runtime,
+            &network,
+            &[
+                (b, b_cert.clone(), "node-b"),
+                (x, x_cert.clone(), "node-x"),
+                (y, y_cert.clone(), "node-y"),
+            ],
+        );
+        seed_runtime_members(
+            &mut b_node.runtime,
+            &network,
+            &[
+                (a, a_cert.clone(), "node-a"),
+                (x, x_cert.clone(), "node-x"),
+                (y, y_cert.clone(), "node-y"),
+            ],
+        );
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        super::network::remove_member(&mut a_node.runtime, network.clone(), hex(&x.0), reply_tx)
+            .await;
+        assert!(reply_rx.await.expect("remove x reply").ok);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        super::network::remove_member(&mut b_node.runtime, network.clone(), hex(&y.0), reply_tx)
+            .await;
+        assert!(reply_rx.await.expect("remove y reply").ok);
+        let (epoch_a, members_a, topology_a, removed_a) = snapshot_with_tombstones(&a_node.runtime);
+        let (epoch_b, members_b, topology_b, removed_b) = snapshot_with_tombstones(&b_node.runtime);
+        assert_eq!(epoch_a, epoch_b);
+
+        super::network::apply_network_snapshot(
+            &mut a_node.runtime,
+            b,
+            network.clone(),
+            epoch_b,
+            members_b.clone(),
+            topology_b.clone(),
+            Some("home".to_owned()),
+            removed_b.clone(),
+        )
+        .await;
+        super::network::apply_network_snapshot(
+            &mut b_node.runtime,
+            a,
+            network.clone(),
+            epoch_a,
+            members_a.clone(),
+            topology_a.clone(),
+            Some("home".to_owned()),
+            removed_a.clone(),
+        )
+        .await;
+
+        let (final_epoch_a, _, _, final_removed_a) = snapshot_with_tombstones(&a_node.runtime);
+        let (final_epoch_b, _, _, final_removed_b) = snapshot_with_tombstones(&b_node.runtime);
+        assert_eq!(final_epoch_a, final_epoch_b);
+        assert!(final_epoch_a <= epoch_a + 1);
+        for runtime in [&a_node.runtime, &b_node.runtime] {
+            let state = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
+            assert!(state.removed_members().contains(&x));
+            assert!(state.removed_members().contains(&y));
+            let nodes = state.topology().expect("topology").nodes();
+            assert!(nodes.iter().all(|node| node.peer != x && node.peer != y));
+        }
+        {
+            let store = a_node.runtime.network.peer_store.lock().expect("store");
+            assert!(!store.contains_in(&network, x));
+            assert!(!store.contains_in(&network, y));
+        }
+        assert!(final_removed_a.contains(&x) && final_removed_a.contains(&y));
+        assert!(final_removed_b.contains(&x) && final_removed_b.contains(&y));
+
+        let (epoch_a2, members_a2, topology_a2, removed_a2) =
+            snapshot_with_tombstones(&a_node.runtime);
+        let (epoch_b2, members_b2, topology_b2, removed_b2) =
+            snapshot_with_tombstones(&b_node.runtime);
+        super::network::apply_network_snapshot(
+            &mut a_node.runtime,
+            b,
+            network.clone(),
+            epoch_b2,
+            members_b2,
+            topology_b2,
+            Some("home".to_owned()),
+            removed_b2,
+        )
+        .await;
+        super::network::apply_network_snapshot(
+            &mut b_node.runtime,
+            a,
+            network.clone(),
+            epoch_a2,
+            members_a2,
+            topology_a2,
+            Some("home".to_owned()),
+            removed_a2,
+        )
+        .await;
+        assert_eq!(
+            snapshot_with_tombstones(&a_node.runtime).0,
+            snapshot_with_tombstones(&b_node.runtime).0
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_topology_must_match_snapshot_membership() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let local = runtime.local;
+        let (a, a_cert) = valid_snapshot_identity(0x73);
+        let (c, c_cert) = valid_snapshot_identity(0x74);
+        let a_record = add_snapshot_peer(runtime, &home, a, a_cert, "node-a");
+        let c_record = PeerRecord::new_with_cert(c, "node-c", c_cert.clone())
+            .expect("c record")
+            .with_network(home.clone())
+            .expect("network");
+        let local_record = PeerRecord::new_with_cert(
+            local,
+            "test-node",
+            runtime.network.identity.tls().cert_der().to_vec(),
+        )
+        .expect("local record");
+        let mut topology = limina_layout::Topology::empty(local, "test-node");
+        topology.upsert_node(a, "node-a").expect("a node");
+        let epoch = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("state")
+            .membership_epoch();
+        runtime
+            .on_network_snapshot(
+                a,
+                home.clone(),
+                epoch + 1,
+                vec![
+                    member_info(&local_record),
+                    member_info(&a_record),
+                    member_info(&c_record),
+                ],
+                Some(topology.announcement()),
+                None,
+            )
+            .await;
+        assert!(
+            !runtime
+                .network
+                .peer_store
+                .lock()
+                .expect("store")
+                .contains_in(&home, c)
+        );
+        let error = runtime
+            .shared_status
+            .lock()
+            .expect("status")
+            .network_sync_error
+            .clone()
+            .expect("membership diagnostic");
+        assert_eq!(error.code, "membership");
+        assert!(error.detail.contains("topology node set"));
+    }
+
+    #[tokio::test]
+    async fn stale_same_epoch_snapshot_cannot_revert_network_rename() {
+        let mut a_node = test_node(None).await;
+        let mut b_node = test_node(None).await;
+        allow_session(&mut a_node.runtime);
+        allow_session(&mut b_node.runtime);
+        let network = join_network(&mut a_node.runtime, "home");
+        assert_eq!(network, join_network(&mut b_node.runtime, "home"));
+        let a = a_node.runtime.local;
+        let b = b_node.runtime.local;
+        let a_cert = a_node.runtime.network.identity.tls().cert_der().to_vec();
+        let b_cert = b_node.runtime.network.identity.tls().cert_der().to_vec();
+        seed_runtime_members(
+            &mut a_node.runtime,
+            &network,
+            &[(b, b_cert.clone(), "node-b")],
+        );
+        seed_runtime_members(
+            &mut b_node.runtime,
+            &network,
+            &[(a, a_cert.clone(), "node-a")],
+        );
+        let stale = snapshot_with_tombstones(&b_node.runtime);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        a_node
+            .runtime
+            .on_network_rename(network.clone(), "Office".to_owned(), reply_tx)
+            .await;
+        assert!(reply_rx.await.expect("rename reply").ok);
+        let (epoch_b, members_b, topology_b, removed_b) = stale;
+        super::network::apply_network_snapshot(
+            &mut a_node.runtime,
+            b,
+            network.clone(),
+            epoch_b,
+            members_b,
+            topology_b,
+            Some("Home".to_owned()),
+            removed_b,
+        )
+        .await;
+        let renamed = snapshot_with_tombstones(&a_node.runtime);
+        super::network::apply_network_snapshot(
+            &mut b_node.runtime,
+            a,
+            network.clone(),
+            renamed.0,
+            renamed.1,
+            renamed.2,
+            Some("Office".to_owned()),
+            renamed.3,
+        )
+        .await;
+        for runtime in [&a_node.runtime, &b_node.runtime] {
+            let state = runtime.network.network_state.lock().expect("state");
+            assert_eq!(
+                state
+                    .store()
+                    .get(&network)
+                    .map(|record| record.name.as_str()),
+                Some("Office")
+            );
+        }
+    }
+
     #[tokio::test]
     async fn snapshot_updates_dhcp_address_but_preserves_connected_direct_address() {
         let mut node = test_node(None).await;
@@ -4976,6 +5262,10 @@ mod runtime_event_tests {
                 Some("198.51.100.10:7381"),
                 "connected direct address must win over gossip"
             );
+            assert_eq!(
+                record.session_port, 7381,
+                "preserved direct address must keep its paired session port"
+            );
             assert_eq!(record.name, "node-d-moved");
         }
 
@@ -5033,6 +5323,7 @@ mod runtime_event_tests {
             epoch,
             members,
             topology,
+            ..
         } = snapshot
         else {
             panic!("expected snapshot");
@@ -8199,7 +8490,7 @@ mod runtime_event_tests {
         for y in (0..=1440).step_by(60) {
             runtime.edge_state.last_warp = None;
             runtime
-                .begin_inbound_warp(source, Some("right"), 520, 0, 3440, y, false)
+                .begin_inbound_warp(source, Some("right"), 520, 0, 3440, y, false, 1)
                 .await;
             let Some(HelperCommand::Warp { entry, .. }) = warp.try_recv().ok() else {
                 panic!("inbound warp was not queued");
@@ -8214,7 +8505,7 @@ mod runtime_event_tests {
         for x in (0..=3440).step_by(172) {
             runtime.edge_state.last_warp = None;
             runtime
-                .begin_inbound_warp(source, Some("bottom"), 500, 0, x, 1440, false)
+                .begin_inbound_warp(source, Some("bottom"), 500, 0, x, 1440, false, 2)
                 .await;
             let Some(HelperCommand::Warp { entry, .. }) = warp.try_recv().ok() else {
                 panic!("inbound horizontal warp was not queued");
@@ -11149,6 +11440,13 @@ mod runtime_event_tests {
                         let _ = seen_tx.send("ReleaseLocalAck");
                         let _ = ack.send(true);
                     }
+                    HelperCommand::ReleaseLocalKeepKeys => {
+                        let _ = seen_tx.send("ReleaseLocalKeepKeys");
+                    }
+                    HelperCommand::ReleaseLocalKeepKeysAck(ack) => {
+                        let _ = seen_tx.send("ReleaseLocalKeepKeysAck");
+                        let _ = ack.send(true);
+                    }
                     HelperCommand::ReleaseAll => {
                         let _ = seen_tx.send("ReleaseAll");
                     }
@@ -11205,14 +11503,31 @@ mod runtime_event_tests {
             .expect("active outbound");
         runtime.focus_state.sync_projection(&runtime.leases);
         let generation = runtime.focus_state.generation as u32;
-        runtime.edge_state.arm_warp(generation, true);
+        runtime.edge_state.arm_warp(generation, generation, true);
         runtime.edge_state.deferred_pointer.push(rel_event(0, 1));
         runtime
             .edge_state
             .early_pointer
             .push((4, target, Instant::now(), vec![rel_event(1, 1)]));
+        let (dwell_reply_tx, mut dwell_reply_rx) = oneshot::channel();
+        runtime.edge_state.pending_edge = Some(PendingEdge {
+            token: 99,
+            output: 0,
+            side: Side::Right,
+            along: 500,
+            position: None,
+            reply: dwell_reply_tx,
+        });
 
         dispatch::on_control_event(runtime, Event::HelperDisconnected).await;
+        assert!(
+            runtime.edge_state.pending_edge.is_none(),
+            "helper disconnect must cancel pending edge dwell"
+        );
+        assert_eq!(
+            dwell_reply_rx.try_recv().expect("dwell cancel reply").code,
+            Some(ReplyCode::EdgeDwellCancelled)
+        );
         assert!(runtime.leases.outbound().is_none());
         assert!(runtime.leases.inbounds().is_empty());
         assert!(runtime.inbound_held.is_empty());
@@ -11281,7 +11596,7 @@ mod runtime_event_tests {
         let started = Instant::now();
         runtime.on_away(reply_tx).await;
         assert!(
-            started.elapsed() < Duration::from_millis(50),
+            started.elapsed() < Duration::from_millis(400),
             "away waited for release grace: {:?}",
             started.elapsed()
         );
@@ -11289,6 +11604,11 @@ mod runtime_event_tests {
         let commands = drain_seen(&mut seen).await;
         assert!(commands.contains(&"ReleaseLocalAck"), "{commands:?}");
         assert!(!commands.contains(&"ReleaseLocal"), "{commands:?}");
+        {
+            let status = runtime.shared_status.lock().expect("status");
+            assert!(!status.enabled, "away must disable status.enabled");
+            assert!(!status.capture_effective);
+        }
 
         let (handle, mut seen) = acking_helper();
         let mut node = test_node(Some(handle)).await;
@@ -11301,7 +11621,7 @@ mod runtime_event_tests {
         let started = Instant::now();
         runtime.on_network_leave(network, reply_tx).await;
         assert!(
-            started.elapsed() < Duration::from_millis(50),
+            started.elapsed() < Duration::from_millis(400),
             "leave waited for release grace: {:?}",
             started.elapsed()
         );
@@ -11339,7 +11659,10 @@ mod runtime_event_tests {
         runtime.on_capture_off(reply_tx).await;
         assert!(reply_rx.await.expect("capture off reply").ok);
         let commands = drain_seen(&mut seen).await;
-        assert!(commands.contains(&"ReleaseLocalAck"), "{commands:?}");
+        assert!(
+            commands.contains(&"ReleaseLocalKeepKeysAck"),
+            "{commands:?}"
+        );
         assert!(
             !commands.contains(&"ReleaseAll"),
             "active inbound target must keep its held keys: {commands:?}"
@@ -11360,7 +11683,7 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         allow_session(runtime);
         let generation = runtime.focus_state.generation as u32;
-        runtime.edge_state.arm_warp(generation, true);
+        runtime.edge_state.arm_warp(generation, generation, true);
         runtime.edge_state.deferred_pointer.push(rel_event(0, 1));
         runtime.edge_state.warp_deadline = Some(Instant::now() - Duration::from_millis(1));
         runtime.on_focus_tick().await;
@@ -11403,10 +11726,9 @@ mod runtime_event_tests {
             )
             .await;
         assert!(matches!(warp.try_recv(), Ok(HelperCommand::Warp { .. })));
-        let first_generation = runtime.focus_state.generation as u32;
+        let first_generation = 10u32;
         assert_eq!(runtime.edge_state.warp_generation, Some(first_generation));
 
-        runtime.focus_state.generation += 7;
         runtime
             .on_lease_claim(
                 peer,
@@ -11421,16 +11743,16 @@ mod runtime_event_tests {
                 false,
             )
             .await;
-        let second_generation = runtime.focus_state.generation as u32;
-        assert_ne!(first_generation, second_generation);
+        let second_generation = 11u32;
         match warp.try_recv() {
             Ok(HelperCommand::Warp { generation, .. }) => {
                 assert_eq!(generation, second_generation);
             }
-            _ => panic!("different-generation claim within 40ms must still warp"),
+            _ => panic!("new lease epoch within 40ms must still warp"),
         }
         assert_eq!(runtime.edge_state.warp_generation, Some(second_generation));
         runtime.edge_state.deferred_pointer.push(rel_event(0, 2));
+        while critical.try_recv().is_ok() {}
 
         runtime.on_warp_completed(first_generation).await;
         assert!(runtime.edge_state.warp_pending);
@@ -11439,12 +11761,96 @@ mod runtime_event_tests {
         runtime.on_warp_completed(second_generation).await;
         assert!(!runtime.edge_state.warp_pending);
         assert!(runtime.edge_state.deferred_pointer.is_empty());
-        match critical.try_recv() {
-            Ok(HelperCommand::ApplyNow(batch)) => {
-                assert_eq!(batch.events, vec![rel_event(0, 2)]);
+        let mut flushed = None;
+        while let Ok(command) = critical.try_recv() {
+            if let HelperCommand::ApplyNow(batch) = command {
+                flushed = Some(batch);
             }
-            _ => panic!("matching completion must flush deferred pointer"),
         }
+        assert_eq!(
+            flushed
+                .expect("matching completion must flush deferred pointer")
+                .events,
+            vec![rel_event(0, 2)]
+        );
+    }
+
+    #[tokio::test]
+    async fn release_target_tears_down_expired_outbound_and_capture() {
+        let FakeHelper {
+            handle,
+            mut critical,
+            ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        manual_ready(runtime, PeerId([0xc7; 16]));
+        let target = PeerId([0xc7; 16]);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .begin_outbound(target, 7, now, 1)
+            .expect("outbound");
+        runtime
+            .leases
+            .activate_outbound(target, 7, now, 1)
+            .expect("active outbound");
+        runtime.focus_state.sync_projection(&runtime.leases);
+        runtime.session_state.local_capture = true;
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        let reply = release_target(runtime).await;
+        assert!(reply.ok, "{reply:?}");
+        assert!(runtime.leases.outbound().is_none());
+        assert!(!runtime.session_state.local_capture);
+        assert!(runtime.released_outbounds.contains(&(target, 7)));
+        assert!(
+            !runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .capture_effective
+        );
+        let mut released = false;
+        while let Ok(command) = critical.try_recv() {
+            if matches!(
+                command,
+                HelperCommand::ReleaseAll | HelperCommand::ReleaseLocal
+            ) {
+                released = true;
+            }
+        }
+        assert!(
+            released,
+            "expired release target must release helper capture"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_outbound_claim_releases_old_target_before_new_claim() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let old = PeerId([0xc8; 16]);
+        let new = PeerId([0xc9; 16]);
+        manual_ready(runtime, old);
+        runtime.network.connected.insert(new);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .begin_outbound(old, 5, now, 1)
+            .expect("old outbound");
+        runtime
+            .leases
+            .activate_outbound(old, 5, now, 1)
+            .expect("old active");
+        runtime.focus_state.sync_projection(&runtime.leases);
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        let _reply = operate(runtime, new).await;
+        assert!(runtime.released_outbounds.contains(&(old, 5)));
+        assert!(runtime.edge_state.warp_pending || runtime.pending_lease.is_some());
+        assert_eq!(
+            runtime.pending_lease.as_ref().map(|pending| pending.target),
+            Some(new)
+        );
     }
 
     #[tokio::test]

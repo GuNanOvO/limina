@@ -186,6 +186,8 @@ pub enum MeshMessage {
         network: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         network_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed_members: Vec<PeerId>,
         epoch: u64,
         members: Vec<MemberInfo>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -580,6 +582,7 @@ mod wire_golden_tests {
             &MeshMessage::NetworkSnapshot {
                 network: "home".to_owned(),
                 network_name: None,
+                removed_members: Vec::new(),
                 epoch: 9,
                 members: vec![MemberInfo {
                     peer_id: peer(1),
@@ -670,6 +673,7 @@ mod wire_golden_tests {
             MeshMessage::NetworkSnapshot {
                 network: "legacy".to_owned(),
                 network_name: None,
+                removed_members: Vec::new(),
                 epoch: 7,
                 members: vec![MemberInfo {
                     peer_id: peer(1),

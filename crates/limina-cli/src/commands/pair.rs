@@ -372,13 +372,7 @@ async fn discover_pairing_candidate(json: bool) -> Result<PairingCandidate, Stri
             target: None,
             filter: InterfaceFilter::from_env(),
         },
-        |peer| {
-            if pairing_candidate(peer).is_some() {
-                limina_discovery::DiscoveryControl::Stop
-            } else {
-                limina_discovery::DiscoveryControl::Continue
-            }
-        },
+        |_peer| limina_discovery::DiscoveryControl::Continue,
     )
     .await
     .map_err(|err| format!("pairing discovery failed: {err}"))?;

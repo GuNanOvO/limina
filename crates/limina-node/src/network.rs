@@ -591,6 +591,10 @@ impl NetworkState {
         let local = self.local;
         let changed = {
             let Some(topology) = self.topology.as_mut() else {
+                if self.removed_members.insert(peer) {
+                    self.persist_removed_members()?;
+                    self.bump_membership()?;
+                }
                 return Ok(None);
             };
             let announce = topology.remove_node(peer)?;
@@ -648,9 +652,7 @@ impl NetworkState {
             let _ = next.remove_node(peer)?;
         }
         for (peer, name) in member_names {
-            if !next.contains(*peer) {
-                let _ = next.upsert_node(*peer, name.clone())?;
-            }
+            let _ = next.upsert_node(*peer, name.clone())?;
         }
         let _ = next.upsert_node(local, local_name)?;
         let _ = next.set_presence(local, local_presence)?;
@@ -1107,5 +1109,56 @@ mod tests {
         assert_eq!(stored.membership_epoch, 5);
         assert_eq!(stored.removed_members, vec![removed]);
         assert_eq!(stored.topology.as_ref(), Some(&old_topology));
+    }
+
+    #[test]
+    fn remove_member_without_topology_records_tombstone_and_bumps_epoch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = PeerId([1; 16]);
+        let removed = PeerId([2; 16]);
+        let mut store = NetworkStore::load(dir.path().join("networks.toml")).expect("load");
+        let mut record = NetworkRecord::new("home", "home").expect("record");
+        record.membership_epoch = 3;
+        store.upsert(record).expect("seed network");
+        store.set_active(Some("home".to_owned())).expect("activate");
+        let mut state = NetworkState::load(store, local).expect("state");
+        assert!(state.topology().is_none());
+        assert!(state.remove_member(removed).expect("remove").is_none());
+        let stored = state.store().get("home").expect("record");
+        assert_eq!(stored.membership_epoch, 4);
+        assert!(stored.removed_members.contains(&removed));
+        assert!(state.removed_members().contains(&removed));
+    }
+
+    #[test]
+    fn reconcile_remote_members_refreshes_existing_node_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = PeerId([1; 16]);
+        let other = PeerId([2; 16]);
+        let mut store = NetworkStore::load(dir.path().join("networks.toml")).expect("load");
+        let mut topology = Topology::empty(local, "local");
+        topology.upsert_node(other, "old-name").expect("node");
+        let mut record = NetworkRecord::new("home", "home").expect("record");
+        record.membership_epoch = 3;
+        record.topology = Some(topology.announcement());
+        store.upsert(record).expect("seed network");
+        store.set_active(Some("home".to_owned())).expect("activate");
+        let mut state = NetworkState::load(store, local).expect("state");
+        let mut names = std::collections::HashMap::new();
+        names.insert(local, "local".to_owned());
+        names.insert(other, "new-name".to_owned());
+        assert!(
+            state
+                .reconcile_remote_members(4, &names, "local", NodePresence::Active)
+                .expect("reconcile")
+        );
+        let node = state
+            .topology()
+            .expect("topology")
+            .nodes()
+            .iter()
+            .find(|node| node.peer == other)
+            .expect("other node");
+        assert_eq!(node.name, "new-name");
     }
 }

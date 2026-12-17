@@ -383,13 +383,17 @@ async fn report_outputs(context: &CommandContext, outputs: Vec<OutputAnnounce>) 
             }
         }
     };
-    let _ = context
+    if context
         .events
         .send(Event::OutputsReported {
             revision: announcement.revision,
             outputs: announcement.outputs,
         })
-        .await;
+        .await
+        .is_err()
+    {
+        return daemon_stopped();
+    }
     Reply::ok("outputs updated", None)
 }
 

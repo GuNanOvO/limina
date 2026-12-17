@@ -19,6 +19,7 @@ pub(super) struct EdgeCoordinator {
     pub(super) last_warp: Option<(Instant, String, u32)>,
     pub(super) warp_pending: bool,
     pub(super) warp_generation: Option<u32>,
+    pub(super) warp_epoch: Option<u32>,
     pub(super) warp_deadline: Option<Instant>,
     pub(super) handoff_probe: Option<(PeerId, u64, u16, Side)>,
     pub(super) deferred_pointer: Vec<InputEvent>,
@@ -43,6 +44,7 @@ impl EdgeCoordinator {
             last_warp: None,
             warp_pending: false,
             warp_generation: None,
+            warp_epoch: None,
             warp_deadline: None,
             handoff_probe: None,
             deferred_pointer: Vec::new(),
@@ -53,20 +55,22 @@ impl EdgeCoordinator {
         }
     }
 
-    pub(super) fn arm_warp(&mut self, generation: u32, queued: bool) {
+    pub(super) fn arm_warp(&mut self, token: u32, epoch: u32, queued: bool) {
         self.warp_pending = queued;
         if queued {
-            self.warp_generation = Some(generation);
+            self.warp_generation = Some(token);
+            self.warp_epoch = Some(epoch);
             self.warp_deadline = Some(Instant::now() + WARP_PENDING_TIMEOUT);
         } else {
             self.warp_generation = None;
+            self.warp_epoch = None;
             self.warp_deadline = None;
             self.deferred_pointer.clear();
         }
     }
 
-    pub(super) fn refresh_warp_deadline(&mut self, generation: u32) {
-        if self.warp_pending && self.warp_generation == Some(generation) {
+    pub(super) fn refresh_warp_deadline(&mut self, token: u32) {
+        if self.warp_pending && self.warp_generation == Some(token) {
             self.warp_deadline = Some(Instant::now() + WARP_PENDING_TIMEOUT);
         }
     }
@@ -74,6 +78,7 @@ impl EdgeCoordinator {
     pub(super) fn clear_warp_state(&mut self) {
         self.warp_pending = false;
         self.warp_generation = None;
+        self.warp_epoch = None;
         self.warp_deadline = None;
         self.deferred_pointer.clear();
     }
@@ -342,12 +347,14 @@ impl Runtime {
             let remaining = self.leases.has_active_inbound(now);
             if !remaining {
                 self.inbound_held.clear();
+                self.input_telemetry.sas_armed.clear();
                 self.edge_state.clear_entry_edge();
                 self.shortcut_filter.reset();
                 send_helper(&self.helper, HelperCommand::ReleaseAll).await;
                 self.focus_state.note_focus_transition();
             }
             for lease in &expired {
+                self.input_telemetry.sas_armed.remove(&lease.source);
                 self.edge_state
                     .cancel_target_handoff_for_lease(lease.source, lease.epoch);
                 self.edge_state.clear_entry_edge_for(lease.source);
@@ -381,14 +388,14 @@ impl Runtime {
                         .await;
                 }
                 EdgeDecision::RequestHandoff => {
-                    let key = (lease.source, lease.epoch, output, side);
-                    if self.edge_state.handoff_probe == Some(key) {
+                    if self.edge_state.handoff_probe.is_some() {
                         let _ = reply.send(Reply::coded(
                             ReplyCode::EntryEdgeSuppressed,
                             "a handoff probe is already pending",
                         ));
                         return;
                     }
+                    let key = (lease.source, lease.epoch, output, side);
                     self.edge_state.handoff_probe = Some(key);
                     // Hold the reply while the same physical motion's
                     // LocalActivity reaches the daemon, then re-check the
@@ -442,11 +449,24 @@ impl Runtime {
             ));
             return;
         }
-        if let Some(lease) = self
-            .leases
-            .outbound()
-            .filter(|lease| !lease.is_expired(now))
-        {
+        if let Some(expired) = self.leases.outbound().filter(|lease| lease.is_expired(now)) {
+            self.leases.clear_outbound_if(expired.target, expired.epoch);
+            self.mesh
+                .send(
+                    expired.target,
+                    MeshMessage::LeaseRelease {
+                        target: hex(&expired.target.0),
+                        source: hex(&self.local.0),
+                        epoch: expired.epoch,
+                    },
+                )
+                .await;
+            self.focus_state.sync_projection(&self.leases);
+            #[cfg(test)]
+            self.released_outbounds
+                .push((expired.target, expired.epoch));
+        }
+        if let Some(lease) = self.leases.outbound() {
             let _ = reply.send(
                 Reply::coded(
                     ReplyCode::CaptureSuspended,

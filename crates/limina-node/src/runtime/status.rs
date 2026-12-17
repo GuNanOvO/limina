@@ -98,7 +98,8 @@ impl Runtime {
                 "off"
             }
             .to_owned();
-            let capture_enabled = self.session_state.session.capture_intent == CaptureIntent::On
+            let capture_enabled = self.network.network_presence == NetworkPresence::Active
+                && self.session_state.session.capture_intent == CaptureIntent::On
                 && self.session_state.capture_block_reason.is_none();
             status.enabled = capture_enabled;
             status.capture_effective = capture_enabled && self.session_state.local_capture;
