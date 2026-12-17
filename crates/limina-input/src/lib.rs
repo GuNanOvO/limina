@@ -22,6 +22,11 @@ pub const EV_KEY: u16 = 1;
 pub const EV_REL: u16 = 2;
 pub const EV_ABS: u16 = 3;
 pub const SYN_REPORT: u16 = 0;
+/// Used to separate multi-touch packets; never forwarded to the wire.
+pub const SYN_MT_REPORT: u16 = 2;
+/// Kernel event-ring overflow marker. Capture resynchronises key state instead
+/// of forwarding this event.
+pub const SYN_DROPPED: u16 = 3;
 /// High-resolution vertical wheel delta (120 units per notch in evdev).
 pub const REL_WHEEL_HI_RES: u16 = 11;
 /// High-resolution horizontal wheel delta.
@@ -153,7 +158,11 @@ impl HeldInput {
 }
 
 pub fn is_forwardable(event: &WireEvent) -> bool {
-    matches!(event.kind, EV_SYN | EV_KEY | EV_REL)
+    match event.kind {
+        EV_SYN => event.code == SYN_REPORT,
+        EV_KEY | EV_REL => true,
+        _ => false,
+    }
 }
 
 pub fn is_button(code: u16) -> bool {

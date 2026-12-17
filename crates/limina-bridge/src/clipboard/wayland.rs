@@ -135,6 +135,21 @@ impl OfferHandle {
     }
 }
 
+trait OfferOps {
+    fn offer_receive(&self, mime: &str, fd: BorrowedFd<'_>);
+    fn offer_destroy(&self);
+}
+
+impl OfferOps for OfferHandle {
+    fn offer_receive(&self, mime: &str, fd: BorrowedFd<'_>) {
+        OfferHandle::receive(self, mime, fd);
+    }
+
+    fn offer_destroy(&self) {
+        OfferHandle::destroy(self);
+    }
+}
+
 impl DeviceHandle {
     fn set_selection(&self, source: &SourceHandle) {
         match (self, source) {
@@ -167,6 +182,62 @@ struct PendingOffer {
     overflow: bool,
 }
 
+/// Bounded map of advertised offers waiting for their selection event. Every
+/// displaced, evicted, or unselected handle is explicitly destroyed so the
+/// compositor does not accumulate leaked data-control offer objects.
+#[derive(Debug)]
+struct PendingOfferTable<K, H> {
+    limit: usize,
+    entries: HashMap<K, (H, PendingOffer)>,
+    order: VecDeque<K>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, H: OfferOps> PendingOfferTable<K, H> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get_mut(&mut self, key: &K) -> Option<&mut PendingOffer> {
+        self.entries.get_mut(key).map(|(_, pending)| pending)
+    }
+
+    fn insert(&mut self, key: K, offer: H, pending: PendingOffer) {
+        if let Some((previous, _)) = self.entries.remove(&key) {
+            previous.offer_destroy();
+            self.order.retain(|existing| existing != &key);
+        }
+        while self.entries.len() >= self.limit {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((evicted, _)) = self.entries.remove(&oldest) {
+                evicted.offer_destroy();
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, (offer, pending));
+    }
+
+    fn remove(&mut self, key: &K) -> Option<(H, PendingOffer)> {
+        let removed = self.entries.remove(key);
+        if removed.is_some() {
+            self.order.retain(|existing| existing != key);
+        }
+        removed
+    }
+
+    fn clear_and_destroy(&mut self) {
+        for (_, (offer, _)) in self.entries.drain() {
+            offer.offer_destroy();
+        }
+        self.order.clear();
+    }
+}
+
 #[derive(Debug)]
 struct PublishedSource {
     source: SourceHandle,
@@ -187,7 +258,7 @@ pub(super) struct ClipboardState {
     manager: ManagerHandle,
     device: DeviceHandle,
     published: Option<PublishedSource>,
-    pending_offers: HashMap<wayland_client::backend::ObjectId, PendingOffer>,
+    pending_offers: PendingOfferTable<wayland_client::backend::ObjectId, OfferHandle>,
     epoch: u64,
     /// Recently sent or applied payload hashes. A bounded TTL window (like the
     /// daemon's) stops delayed re-offer echoes without suppressing a later,
@@ -221,7 +292,7 @@ impl ClipboardState {
             manager,
             device,
             published: None,
-            pending_offers: HashMap::new(),
+            pending_offers: PendingOfferTable::new(MAX_PENDING_OFFERS),
             epoch: 0,
             last_hash: HashLatch::default(),
             ignored: Recent::new(RECENT_CAPACITY),
@@ -251,6 +322,7 @@ impl ClipboardState {
 
     pub(super) fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.pending_offers.clear_and_destroy();
         for handle in self.capture_threads.drain(..) {
             let _ = handle.join();
         }
@@ -259,13 +331,10 @@ impl ClipboardState {
         }
     }
 
-    fn on_data_offer(&mut self, id: wayland_client::backend::ObjectId) {
-        if self.pending_offers.len() >= MAX_PENDING_OFFERS {
-            // Refuse to grow without bound. Dropping the map makes any offer
-            // that was not yet selected look unsupported, which is safe.
-            self.pending_offers.clear();
-        }
-        self.pending_offers.insert(id, PendingOffer::default());
+    fn on_data_offer(&mut self, offer: OfferHandle) {
+        let id = offer.id();
+        self.pending_offers
+            .insert(id, offer, PendingOffer::default());
     }
 
     fn on_offer_mime(&mut self, id: &wayland_client::backend::ObjectId, mime: &str) {
@@ -285,61 +354,59 @@ impl ClipboardState {
 
     fn on_selection(&mut self, offer: Option<OfferHandle>) {
         self.epoch = self.epoch.wrapping_add(1);
-        let Some(offer) = offer else {
+        let selected = match offer {
+            Some(event_offer) => {
+                let id = event_offer.id();
+                match self.pending_offers.remove(&id) {
+                    Some(entry) => Some(entry),
+                    None => Some((event_offer, PendingOffer::default())),
+                }
+            }
+            None => None,
+        };
+        // Any offer not chosen by this selection event is stale; destroy both
+        // the unchosen objects and the selected object once it is done.
+        self.pending_offers.clear_and_destroy();
+        let Some((offer, pending)) = selected else {
             return;
         };
-        let pending = self.pending_offers.remove(&offer.id()).unwrap_or_default();
         if pending.sensitive || pending.overflow {
-            offer.destroy();
+            offer.offer_destroy();
             return;
         }
         match inspect_offer(&pending.mimes) {
-            OfferInspection::Sensitive | OfferInspection::Unsupported => offer.destroy(),
+            OfferInspection::Sensitive | OfferInspection::Unsupported => offer.offer_destroy(),
             OfferInspection::Read { target, mime } => {
                 self.receive_offer(&offer, target, &mime);
-                offer.destroy();
+                offer.offer_destroy();
             }
         }
     }
 
     fn on_primary_selection(&mut self, offer: Option<OfferHandle>) {
-        if let Some(offer) = offer {
-            self.pending_offers.remove(&offer.id());
-            // Primary selections are never bridged; never read their data.
-            offer.destroy();
+        // Primary selections are never bridged; never read their data, but
+        // still destroy both selected and pending offer objects.
+        if let Some(event_offer) = offer {
+            let id = event_offer.id();
+            match self.pending_offers.remove(&id) {
+                Some((stored, _)) => stored.offer_destroy(),
+                None => event_offer.offer_destroy(),
+            }
         }
+        self.pending_offers.clear_and_destroy();
     }
 
     fn receive_offer(&mut self, offer: &OfferHandle, target: OfferTarget, mime: &str) {
-        let (read_end, write_end) = match UnixStream::pair() {
-            Ok(pair) => pair,
-            Err(err) => {
-                eprintln!("limina-bridge: clipboard pipe failed: {err}");
-                return;
-            }
-        };
-        if let Err(err) = read_end.set_read_timeout(Some(READ_POLL)) {
-            eprintln!("limina-bridge: clipboard read timeout failed: {err}");
-            return;
-        }
-        offer.receive(mime, write_end.as_fd());
-        drop(write_end);
-
-        let stop = self.stop.clone();
-        let tx = self.capture_tx.clone();
         let epoch = self.epoch;
-        self.capture_threads.retain(|handle| !handle.is_finished());
-        if self.capture_threads.len() >= MAX_CAPTURE_THREADS {
-            eprintln!("limina-bridge: clipboard capture thread limit reached; dropping offer");
-            return;
-        }
-        let spawn = thread::Builder::new()
-            .name("limina-clipboard-capture".to_owned())
-            .spawn(move || capture_offer(read_end, target, epoch, stop, tx));
-        match spawn {
-            Ok(handle) => self.capture_threads.push(handle),
-            Err(err) => eprintln!("limina-bridge: clipboard capture thread failed: {err}"),
-        }
+        receive_offer_with(
+            offer,
+            target,
+            mime,
+            &mut self.capture_threads,
+            &self.capture_tx,
+            &self.stop,
+            epoch,
+        );
     }
 
     fn on_source_send(
@@ -588,7 +655,9 @@ impl Dispatch<ExtDevice, ()> for ClipboardState {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            ext_data_control_device_v1::Event::DataOffer { id } => state.on_data_offer(id.id()),
+            ext_data_control_device_v1::Event::DataOffer { id } => {
+                state.on_data_offer(OfferHandle::Ext(id));
+            }
             ext_data_control_device_v1::Event::Selection { id } => {
                 state.on_selection(id.map(OfferHandle::Ext));
             }
@@ -615,7 +684,9 @@ impl Dispatch<WlrDevice, ()> for ClipboardState {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            zwlr_data_control_device_v1::Event::DataOffer { id } => state.on_data_offer(id.id()),
+            zwlr_data_control_device_v1::Event::DataOffer { id } => {
+                state.on_data_offer(OfferHandle::Wlr(id));
+            }
             zwlr_data_control_device_v1::Event::Selection { id } => {
                 state.on_selection(id.map(OfferHandle::Wlr));
             }
@@ -783,6 +854,45 @@ impl fmt::Display for CaptureError {
 impl From<ReadError> for CaptureError {
     fn from(err: ReadError) -> Self {
         Self::Read(err)
+    }
+}
+
+fn receive_offer_with<O: OfferOps>(
+    offer: &O,
+    target: OfferTarget,
+    mime: &str,
+    capture_threads: &mut Vec<JoinHandle<()>>,
+    capture_tx: &calloop::channel::SyncSender<CaptureResult>,
+    stop: &Arc<AtomicBool>,
+    epoch: u64,
+) {
+    capture_threads.retain(|handle| !handle.is_finished());
+    if capture_threads.len() >= MAX_CAPTURE_THREADS {
+        eprintln!("limina-bridge: clipboard capture thread limit reached; dropping offer");
+        return;
+    }
+    let (read_end, write_end) = match UnixStream::pair() {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("limina-bridge: clipboard pipe failed: {err}");
+            return;
+        }
+    };
+    if let Err(err) = read_end.set_read_timeout(Some(READ_POLL)) {
+        eprintln!("limina-bridge: clipboard read timeout failed: {err}");
+        return;
+    }
+    offer.offer_receive(mime, write_end.as_fd());
+    drop(write_end);
+
+    let stop = stop.clone();
+    let tx = capture_tx.clone();
+    let spawn = thread::Builder::new()
+        .name("limina-clipboard-capture".to_owned())
+        .spawn(move || capture_offer(read_end, target, epoch, stop, tx));
+    match spawn {
+        Ok(handle) => capture_threads.push(handle),
+        Err(err) => eprintln!("limina-bridge: clipboard capture thread failed: {err}"),
     }
 }
 
@@ -970,6 +1080,124 @@ mod tests {
             !latch.contains_at(oldest, now + Duration::from_millis(30)),
             "oldest hash is evicted once the recent-hash cap is exceeded"
         );
+    }
+
+    struct MockOffer {
+        id: u32,
+        destroyed: Arc<std::sync::Mutex<Vec<u32>>>,
+        received: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl OfferOps for MockOffer {
+        fn offer_receive(&self, _mime: &str, _fd: BorrowedFd<'_>) {
+            self.received.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn offer_destroy(&self) {
+            self.destroyed
+                .lock()
+                .expect("destroyed mutex")
+                .push(self.id);
+        }
+    }
+
+    #[test]
+    fn pending_offer_eviction_replacement_and_unselected_are_destroyed() {
+        let destroyed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mock = |id| MockOffer {
+            id,
+            destroyed: destroyed.clone(),
+            received: received.clone(),
+        };
+        let mut table: PendingOfferTable<u32, MockOffer> = PendingOfferTable::new(2);
+        table.insert(1, mock(1), PendingOffer::default());
+        table.insert(2, mock(2), PendingOffer::default());
+        assert!(destroyed.lock().expect("mutex").is_empty());
+
+        // Eviction at capacity explicitly destroys the oldest offer.
+        table.insert(3, mock(3), PendingOffer::default());
+        assert_eq!(*destroyed.lock().expect("mutex"), vec![1]);
+
+        // Replacing an existing key destroys the replaced handle.
+        table.insert(3, mock(30), PendingOffer::default());
+        assert_eq!(*destroyed.lock().expect("mutex"), vec![1, 3]);
+
+        // Unselected/leftover offers are explicitly destroyed too.
+        table.clear_and_destroy();
+        let mut all = destroyed.lock().expect("mutex").clone();
+        all.sort_unstable();
+        assert_eq!(all, vec![1, 2, 3, 30]);
+        assert!(table.entries.is_empty());
+        assert!(table.order.is_empty());
+    }
+
+    #[test]
+    fn receive_offer_checks_thread_limit_before_calling_receive() {
+        let destroyed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let offer = MockOffer {
+            id: 7,
+            destroyed,
+            received: received.clone(),
+        };
+        let mut release = Vec::new();
+        let mut threads = Vec::new();
+        for _ in 0..MAX_CAPTURE_THREADS {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            release.push(tx);
+            threads.push(std::thread::spawn(move || {
+                let _ = rx.recv();
+            }));
+        }
+        let (tx, _rx) = calloop::channel::sync_channel::<CaptureResult>(4);
+        let stop = Arc::new(AtomicBool::new(false));
+        receive_offer_with(
+            &offer,
+            OfferTarget::Text,
+            "text/plain",
+            &mut threads,
+            &tx,
+            &stop,
+            1,
+        );
+        assert_eq!(
+            received.load(Ordering::Relaxed),
+            0,
+            "offer.receive must not be called when capture threads are full"
+        );
+        assert_eq!(threads.len(), MAX_CAPTURE_THREADS);
+        drop(release);
+        for handle in threads {
+            handle.join().expect("capture blocker");
+        }
+    }
+
+    #[test]
+    fn receive_offer_calls_receive_below_thread_limit() {
+        let destroyed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let offer = MockOffer {
+            id: 8,
+            destroyed,
+            received: received.clone(),
+        };
+        let mut threads = Vec::new();
+        let (tx, _rx) = calloop::channel::sync_channel::<CaptureResult>(4);
+        let stop = Arc::new(AtomicBool::new(false));
+        receive_offer_with(
+            &offer,
+            OfferTarget::Text,
+            "text/plain",
+            &mut threads,
+            &tx,
+            &stop,
+            1,
+        );
+        assert_eq!(received.load(Ordering::Relaxed), 1);
+        for handle in threads {
+            handle.join().expect("capture worker");
+        }
     }
 
     #[test]
