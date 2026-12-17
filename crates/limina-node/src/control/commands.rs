@@ -364,12 +364,14 @@ fn report_outputs(context: &CommandContext, outputs: Vec<OutputAnnounce>) -> Rep
     }
     let output_ids: std::collections::HashSet<u16> =
         outputs.iter().map(|output| output.id).collect();
-    let edges = graph
+    let old_edge_count = graph.edges().len();
+    let edges: Vec<_> = graph
         .edges()
         .iter()
         .filter(|edge| output_ids.contains(&edge.from_output))
         .cloned()
         .collect();
+    let dropped_edges = edges.len() < old_edge_count;
     match graph.set(outputs, edges) {
         Ok(()) => {
             let announcement = graph.announcement();
@@ -377,6 +379,9 @@ fn report_outputs(context: &CommandContext, outputs: Vec<OutputAnnounce>) -> Rep
             if let Ok(mut status) = context.status.lock() {
                 status.layout_revision = Some(announcement.revision);
                 status.layout = Some(announcement.clone());
+                status.layout_warning = dropped_edges.then(|| {
+                    "display geometry changed and removed one or more layout edges".to_owned()
+                });
             }
             let _ = context.events.try_send(Event::OutputsReported {
                 revision: announcement.revision,

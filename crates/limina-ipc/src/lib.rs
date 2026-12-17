@@ -651,7 +651,9 @@ pub struct Status {
     /// Latest helper-process descriptors/handles sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper_metrics: Option<HelperMetrics>,
-    /// Source-to-target keyboard/button ack latency percentiles.
+    /// Source-to-target keyboard/button receipt latency percentiles,
+    /// measured when the target receives InputApplied before helper apply;
+    /// pointer-only/UDP delivery and helper injection latency are excluded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_latency_p50_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -661,6 +663,9 @@ pub struct Status {
     /// Current local edge graph, when one has been loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<LayoutAnnounce>,
+    /// Visible warning when reported display geometry no longer matches the layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_warning: Option<String>,
     /// Active network id, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_network: Option<String>,
@@ -1114,6 +1119,7 @@ mod tests {
                 input_latency_p99_ms: None,
                 input_latency_samples: 0,
                 layout: None,
+                layout_warning: None,
                 active_network: Some("01010101010101010101010101010101".to_owned()),
                 networks: Vec::new(),
                 topology: None,

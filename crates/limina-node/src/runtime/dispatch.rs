@@ -1,5 +1,6 @@
 //! Top-level runtime event dispatch and periodic output projection.
 
+use super::input::EdgePosition;
 use super::*;
 
 fn set_local_input_presence(runtime: &mut Runtime, present: Option<bool>) {
@@ -33,7 +34,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             reply,
         } => {
             runtime
-                .on_edge_command_inner(output, side, along, reply, true)
+                .on_edge_command_inner(output, side, along, None, reply, true)
                 .await
         }
         Event::HelperEdge { candidates } => {
@@ -81,12 +82,20 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             output,
             side,
             along,
+            position,
             source,
             epoch,
             reply,
         } => {
             runtime
-                .on_edge_handoff_probe(output, side, along, source, epoch, reply)
+                .on_edge_handoff_probe(
+                    output,
+                    side,
+                    EdgePosition { along, position },
+                    source,
+                    epoch,
+                    reply,
+                )
                 .await
         }
         Event::InputPresence { present } => {
@@ -147,29 +156,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
         Event::EdgeDwell { token } => runtime.on_edge_dwell(token).await,
         Event::EdgeCancel => runtime.on_edge_cancel().await,
         Event::OutputsReported { revision, outputs } => {
-            runtime
-                .network
-                .peer_outputs
-                .insert(runtime.local, (revision, outputs.clone()));
-            publish_peer_outputs(&runtime.shared_status, &runtime.network.peer_outputs);
-            runtime
-                .mesh
-                .broadcast(MeshMessage::Outputs {
-                    peer: hex(&runtime.local.0),
-                    revision,
-                    outputs,
-                })
-                .await;
-            // Topology edges are keyed by real output ids. A newly
-            // reported id must be projected without waiting for another
-            // topology edit, or a 2x2 setup silently loses its edge.
-            sync_layout_from_topology(
-                &runtime.network.network_state,
-                &runtime.network.layout,
-                &runtime.network.layout_path,
-                &runtime.shared_status,
-                runtime.local,
-            );
+            on_outputs_reported(runtime, revision, outputs).await;
         }
         Event::PairDone => runtime.mesh.reload(),
         Event::PeerPaired {
@@ -260,6 +247,105 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
         Event::Operate { target, reply } => runtime.on_operate(target, reply).await,
         Event::ReleaseTarget { reply } => runtime.on_release_target(reply).await,
     }
+}
+
+async fn on_outputs_reported(runtime: &mut Runtime, revision: u64, outputs: Vec<OutputAnnounce>) {
+    let mut warning = None;
+    let mut graph_changed = false;
+    {
+        let mut graph = runtime.network.layout.lock().expect("layout mutex");
+        if graph.outputs() != outputs.as_slice() {
+            graph_changed = true;
+            let output_ids: std::collections::HashSet<u16> =
+                outputs.iter().map(|output| output.id).collect();
+            let old_edges = graph.edges().to_vec();
+            let retained: Vec<_> = old_edges
+                .iter()
+                .filter(|edge| output_ids.contains(&edge.from_output))
+                .cloned()
+                .collect();
+            if old_edges.len() > retained.len() {
+                warning = Some(
+                    "display geometry changed and removed one or more layout edges".to_owned(),
+                );
+            }
+            match graph.set(outputs.clone(), retained) {
+                Ok(()) => {
+                    let announcement = graph.announcement();
+                    if let Err(err) = persist_layout(&runtime.network.layout_path, &announcement) {
+                        tracing::warn!(%err, "layout projection not persisted");
+                    }
+                    if let Ok(mut status) = runtime.shared_status.lock() {
+                        status.layout_revision = Some(announcement.revision);
+                        status.layout = Some(announcement);
+                    }
+                }
+                Err(err) => {
+                    warning = Some(format!("reported display outputs rejected: {err:?}"));
+                    tracing::warn!(?err, "helper-reported outputs rejected");
+                }
+            }
+        }
+    }
+    runtime
+        .network
+        .peer_outputs
+        .insert(runtime.local, (revision, outputs.clone()));
+    publish_peer_outputs(&runtime.shared_status, &runtime.network.peer_outputs);
+    runtime
+        .mesh
+        .broadcast(MeshMessage::Outputs {
+            peer: hex(&runtime.local.0),
+            revision,
+            outputs,
+        })
+        .await;
+    // Topology edges are keyed by real output ids. A newly reported id must
+    // be projected without waiting for another topology edit.
+    sync_layout_from_topology(
+        &runtime.network.network_state,
+        &runtime.network.layout,
+        &runtime.network.layout_path,
+        &runtime.shared_status,
+        runtime.local,
+    );
+    let topology_mismatch = {
+        let graph = runtime.network.layout.lock().expect("layout mutex");
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
+        state
+            .topology()
+            .is_some_and(|topology| topology.nodes().len() > 1 && graph.edges().is_empty())
+    };
+    if topology_mismatch {
+        warning.get_or_insert_with(|| {
+            "reported display geometry does not match the current topology".to_owned()
+        });
+    }
+    // A display change invalidates every in-flight cursor path. Release
+    // before broadcasting/reporting the new status so no key or lease can
+    // survive the geometry transition.
+    runtime.cancel_pending_edge();
+    runtime.edge_state.deferred_pointer.clear();
+    runtime.edge_state.pending_handoff_source = None;
+    runtime
+        .edge_state
+        .handoff
+        .target
+        .reject("display geometry changed");
+    runtime.release_all_leases(RejectReason::Unreachable).await;
+    if let Some(warning) = warning.as_deref() {
+        tracing::warn!(%warning, "display geometry change warning");
+    }
+    if let Ok(mut status) = runtime.shared_status.lock() {
+        if graph_changed || warning.is_some() || topology_mismatch {
+            status.layout_warning = warning;
+        }
+    }
+    runtime.shared_status.mark_dirty();
 }
 
 pub(super) async fn on_outputs_tick(runtime: &mut Runtime) {

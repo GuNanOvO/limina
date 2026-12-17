@@ -1,5 +1,11 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct EdgePosition {
+    pub along: u16,
+    pub position: Option<i32>,
+}
+
 const SAS_LEFT_CTRL: u16 = 29;
 const SAS_RIGHT_CTRL: u16 = 97;
 const SAS_LEFT_ALT: u16 = 56;
@@ -19,6 +25,13 @@ fn sas_chord_held(keys: impl Iterator<Item = u16>) -> bool {
     ctrl && alt && delete
 }
 
+fn pure_pointer_batch(events: &[InputEvent]) -> bool {
+    !events.is_empty()
+        && events
+            .iter()
+            .all(|event| event.kind == 0 || event.kind == 2)
+}
+
 /// Global coordinate where the pointer leaves a local output through
 /// `side`. The perpendicular component follows the normalized `along`
 /// report; the edge component is the exact output boundary.
@@ -27,6 +40,7 @@ pub(super) fn edge_global_exit(
     output: u16,
     side: Side,
     along: u16,
+    position: Option<i32>,
 ) -> (Option<i32>, Option<i32>) {
     let Some((node_x, node_y)) = runtime
         .network
@@ -48,13 +62,20 @@ pub(super) fn edge_global_exit(
         return (None, None);
     };
     let along = i32::from(along.min(1000));
-    let local_x = along * i32::from(width) / 1000;
-    let local_y = along * i32::from(height) / 1000;
+    let width = i32::from(width);
+    let height = i32::from(height);
+    let raw = position.map(|value| value.max(0));
+    let local_x = raw
+        .map(|value| value.min(width.saturating_sub(1)))
+        .unwrap_or_else(|| along * width / 1000);
+    let local_y = raw
+        .map(|value| value.min(height.saturating_sub(1)))
+        .unwrap_or_else(|| along * height / 1000);
     let (global_x, global_y) = match side {
         Side::Left => (node_x + x, node_y + y + local_y),
-        Side::Right => (node_x + x + i32::from(width), node_y + y + local_y),
+        Side::Right => (node_x + x + width, node_y + y + local_y),
         Side::Top => (node_x + x + local_x, node_y + y),
-        Side::Bottom => (node_x + x + local_x, node_y + y + i32::from(height)),
+        Side::Bottom => (node_x + x + local_x, node_y + y + height),
     };
     (Some(global_x), Some(global_y))
 }
@@ -197,6 +218,7 @@ impl Runtime {
             pending.output,
             pending.side,
             pending.along,
+            pending.position,
             pending.reply,
             false,
         )
@@ -243,24 +265,22 @@ impl Runtime {
         self.edge_state.deferred_pointer.clear();
         let workspace = workspace_geometry(&self.network.layout);
         let output = output_rect(&self.network.layout, to_output).unwrap_or(workspace);
-        let entry = if aligned {
-            let (node_x, node_y) = {
-                let state = self
-                    .network
-                    .network_state
-                    .lock()
-                    .expect("network state mutex");
-                state
-                    .topology()
-                    .and_then(|topology| {
-                        topology
-                            .nodes()
-                            .iter()
-                            .find(|node| node.peer == self.local)
-                            .map(|node| (node.x, node.y))
-                    })
-                    .unwrap_or((0, 0))
-            };
+        let _ = aligned;
+        let origin = {
+            let state = self
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex");
+            state.topology().and_then(|topology| {
+                topology
+                    .nodes()
+                    .iter()
+                    .find(|node| node.peer == self.local)
+                    .map(|node| (node.x, node.y))
+            })
+        };
+        let entry = origin.and_then(|(node_x, node_y)| {
             let width = i32::from(output.2.max(17));
             let height = i32::from(output.3.max(17));
             match side {
@@ -276,9 +296,7 @@ impl Runtime {
                 "bottom" => Some(((global_x - node_x - output.0).clamp(8, width - 9), 8)),
                 _ => None,
             }
-        } else {
-            None
-        };
+        });
         let queued = send_helper(
             &self.helper,
             HelperCommand::Warp {
@@ -369,7 +387,13 @@ impl Runtime {
 
     /// Global workspace position of the pointer on `output`, plus whether the
     /// topology is aligned enough for the target to place the entry precisely.
-    pub(super) fn edge_geometry(&self, output: u16, along: u16) -> (i32, i32, bool) {
+    pub(super) fn edge_geometry(
+        &self,
+        output: u16,
+        side: Side,
+        along: u16,
+        position: Option<i32>,
+    ) -> (i32, i32, bool) {
         let (node_x, node_y, aligned) = {
             let state = self
                 .network
@@ -389,13 +413,28 @@ impl Runtime {
         };
         let source_output = output_rect(&self.network.layout, output)
             .unwrap_or_else(|| workspace_geometry(&self.network.layout));
-        let local_x = i32::from(along.min(1000)) * i32::from(source_output.2) / 1000;
-        let local_y = i32::from(along.min(1000)) * i32::from(source_output.3) / 1000;
-        (
-            node_x + source_output.0 + local_x,
-            node_y + source_output.1 + local_y,
-            aligned,
-        )
+        let width = i32::from(source_output.2);
+        let height = i32::from(source_output.3);
+        let raw = position.map(|value| value.max(0));
+        let local_x = raw
+            .map(|value| value.min(width.saturating_sub(1)))
+            .unwrap_or_else(|| i32::from(along.min(1000)) * width / 1000);
+        let local_y = raw
+            .map(|value| value.min(height.saturating_sub(1)))
+            .unwrap_or_else(|| i32::from(along.min(1000)) * height / 1000);
+        let (global_x, global_y) = match side {
+            Side::Left => (node_x + source_output.0, node_y + source_output.1 + local_y),
+            Side::Right => (
+                node_x + source_output.0 + width,
+                node_y + source_output.1 + local_y,
+            ),
+            Side::Top => (node_x + source_output.0 + local_x, node_y + source_output.1),
+            Side::Bottom => (
+                node_x + source_output.0 + local_x,
+                node_y + source_output.1 + height,
+            ),
+        };
+        (global_x, global_y, aligned)
     }
 
     pub(super) async fn on_input_applied(
@@ -441,7 +480,7 @@ impl Runtime {
         &mut self,
         output: u16,
         side: Side,
-        along: u16,
+        edge: EdgePosition,
         source: PeerId,
         epoch: u64,
         reply: oneshot::Sender<Reply>,
@@ -519,8 +558,17 @@ impl Runtime {
             ));
             return;
         }
-        self.request_target_handoff(reply, lease, target, target_output, output, side, along)
-            .await;
+        self.request_target_handoff(
+            reply,
+            lease,
+            target,
+            target_output,
+            output,
+            side,
+            edge.along,
+            edge.position,
+        )
+        .await;
     }
 
     pub(super) async fn apply_capture(&mut self, desired: bool) {
@@ -845,17 +893,20 @@ impl Runtime {
             .refresh_inbound(source, lease.epoch, now, LEASE_TTL_MS);
         self.session_state.session.note_remote_unlock_source(source);
         self.clear_rejection();
-        self.mesh
-            .send(
-                peer,
-                MeshMessage::InputApplied {
-                    target: hex(&self.local.0),
-                    source: hex(&source.0),
-                    epoch: lease.epoch,
-                    seq: input_seq,
-                },
-            )
-            .await;
+        let pure_pointer = pure_pointer_batch(&events);
+        if !pure_pointer {
+            self.mesh
+                .send(
+                    peer,
+                    MeshMessage::InputApplied {
+                        target: hex(&self.local.0),
+                        source: hex(&source.0),
+                        epoch: lease.epoch,
+                        seq: input_seq,
+                    },
+                )
+                .await;
+        }
         let mut events = self.shortcut_filter.filter(source, &events);
         self.pointer_scaler.apply(&mut events);
         if self.edge_state.warp_pending
@@ -874,21 +925,36 @@ impl Runtime {
             return;
         }
         *last = (epoch, input_seq);
-        self.observe_inbound_held(source, &events);
-        maybe_send_remote_sas(self, source);
-        let events = self.filter_shared_inbound_releases(source, Self::now_ms(), events);
-        if events.is_empty() {
-            return;
+        if !pure_pointer {
+            self.observe_inbound_held(source, &events);
+            maybe_send_remote_sas(self, source);
+            let events = self.filter_shared_inbound_releases(source, Self::now_ms(), events);
+            if events.is_empty() {
+                return;
+            }
+            send_helper(
+                &self.helper,
+                HelperCommand::Apply(InputBatch {
+                    epoch,
+                    seq: input_seq,
+                    events,
+                }),
+            )
+            .await;
+        } else if !events.is_empty() {
+            // TCP fallback for pure motion/EV_SYN batches must match the UDP
+            // fast path: no InputApplied ack, no held-input allocation, and no
+            // shared-release scan on every pointer frame.
+            send_helper(
+                &self.helper,
+                HelperCommand::Apply(InputBatch {
+                    epoch,
+                    seq: input_seq,
+                    events,
+                }),
+            )
+            .await;
         }
-        send_helper(
-            &self.helper,
-            HelperCommand::Apply(InputBatch {
-                epoch,
-                seq: input_seq,
-                events,
-            }),
-        )
-        .await;
     }
 
     pub(super) async fn on_input_event(&mut self, event: InputEvent) {

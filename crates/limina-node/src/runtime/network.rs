@@ -1972,13 +1972,22 @@ impl Runtime {
             return;
         }
         let peer_hex = hex(&peer.0);
-        if let Ok(mut status) = self.shared_status.lock()
-            && status
-                .last_peer_error
-                .as_ref()
-                .is_some_and(|error| error.peer_id.as_deref() == Some(peer_hex.as_str()))
-        {
-            status.last_peer_error = None;
+        let cleared_error = if let Ok(mut status) = self.shared_status.lock() {
+            if status.last_peer_error.as_ref().is_some_and(|error| {
+                error
+                    .peer_id
+                    .as_deref()
+                    .is_none_or(|reported| reported == peer_hex.as_str())
+            }) {
+                status.last_peer_error = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if cleared_error {
             self.shared_status.mark_dirty();
         }
         let peer_name =

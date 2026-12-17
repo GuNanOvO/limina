@@ -12,6 +12,7 @@ pub(crate) struct HelperEdgeCandidate {
     pub output: u16,
     pub side: Side,
     pub along: u16,
+    pub position: i32,
 }
 
 #[cfg_attr(windows, allow(dead_code))]
@@ -169,6 +170,7 @@ pub(crate) enum Event {
         output: u16,
         side: Side,
         along: u16,
+        position: Option<i32>,
         /// Inbound session the crossing belongs to; a new claim or release
         /// during the hold invalidates the probe instead of retargeting the
         /// wrong session.

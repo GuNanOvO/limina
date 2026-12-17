@@ -1907,6 +1907,7 @@ mod helper_loop_ordering_tests {
                     output: 0,
                     side: Side::Left,
                     along: 0,
+                    position: 0,
                 }]
         ));
         assert!(matches!(
@@ -1983,13 +1984,54 @@ mod helper_loop_ordering_tests {
                     output: 0,
                     side: Side::Left,
                     along: 100,
+                    position: 100,
                 },
                 crate::events::HelperEdgeCandidate {
                     output: 0,
                     side: Side::Top,
                     along: 250,
+                    position: 250,
                 },
             ]
+        );
+        let rest = shutdown(fixture).await;
+        assert!(rest.iter().all(|item| item.kind == "shutdown"));
+    }
+
+    #[tokio::test]
+    async fn helper_edge_candidate_preserves_exact_raw_position() {
+        let mut fixture = start().await;
+        fixture.script(WireMessage::Edge {
+            output: 0,
+            side: "bottom".to_owned(),
+            x: 3377,
+            y: 1440,
+            width: 3440,
+            height: 1440,
+            candidates: vec![limina_helper::EdgeCandidate {
+                output: 0,
+                side: "bottom".to_owned(),
+                x: 3377,
+                y: 1440,
+                width: 3440,
+                height: 1440,
+            }],
+        });
+        let event = tokio::time::timeout(WAIT, fixture.node_events.recv())
+            .await
+            .expect("raw edge timeout")
+            .expect("node event");
+        let Event::HelperEdge { candidates } = event else {
+            panic!("raw edge did not arrive as HelperEdge");
+        };
+        assert_eq!(
+            candidates,
+            vec![crate::events::HelperEdgeCandidate {
+                output: 0,
+                side: Side::Bottom,
+                along: 981,
+                position: 3377,
+            }]
         );
         let rest = shutdown(fixture).await;
         assert!(rest.iter().all(|item| item.kind == "shutdown"));

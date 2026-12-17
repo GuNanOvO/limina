@@ -277,6 +277,7 @@ pub(super) async fn run_inner(
         input_latency_p99_ms: None,
         input_latency_samples: 0,
         layout: Some(initial_layout),
+        layout_warning: None,
         active_network: initial_active,
         networks: initial_networks,
         topology: initial_topology,

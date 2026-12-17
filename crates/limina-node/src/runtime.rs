@@ -43,7 +43,7 @@ use crate::helper_bridge::{
     HelperCommand, HelperHandle, HelperLoopChannels, HelperLoopConfig, helper_loop,
     inbound_input_allowed, output_rect, send_helper, set_local_capture, workspace_geometry,
 };
-use crate::layout_store::{load_layout, sync_layout_from_topology};
+use crate::layout_store::{load_layout, persist_layout, sync_layout_from_topology};
 use crate::pairing::PairingService;
 use crate::platform::libc_getuid;
 use crate::status_view::{network_views, peer_views, publish_peer_outputs, refresh_network_status};
@@ -110,6 +110,19 @@ fn pointer_only_events(events: &[InputEvent]) -> bool {
         && events
             .iter()
             .all(|event| event.kind == 0 || event.kind == 2)
+}
+
+fn wake_is_hot_status(wake: &Wake) -> bool {
+    match wake {
+        Wake::Input(Some(_))
+        | Wake::Mesh(Some(MeshEvent::Pointer { .. }))
+        | Wake::Control(Some(Event::LocalActivity { .. })) => true,
+        Wake::Mesh(Some(MeshEvent::Message {
+            message: MeshMessage::Input { events, .. },
+            ..
+        })) => pointer_only_events(events),
+        _ => false,
+    }
 }
 
 pub(crate) fn local_outputs(layout: &Arc<Mutex<Layout>>) -> (u64, Vec<OutputAnnounce>) {
@@ -732,6 +745,7 @@ struct PendingEdge {
     output: u16,
     side: Side,
     along: u16,
+    position: Option<i32>,
     reply: oneshot::Sender<Reply>,
 }
 
@@ -865,12 +879,7 @@ impl Runtime {
                     }
                 } => Wake::HelperRestart(request),
             };
-            let hot_status_path = matches!(
-                &wake,
-                Wake::Input(Some(_))
-                    | Wake::Mesh(Some(MeshEvent::Pointer { .. }))
-                    | Wake::Control(Some(Event::LocalActivity { .. }))
-            );
+            let hot_status_path = wake_is_hot_status(&wake);
             match wake {
                 Wake::Watchdog => {
                     #[cfg(unix)]
@@ -3061,6 +3070,7 @@ mod runtime_event_tests {
             output: 0,
             side: Side::Right,
             along: 500,
+            position: None,
             reply: dwell_tx,
         });
         let mut reply_rx = operate(runtime, target).await;
@@ -3241,7 +3251,7 @@ mod runtime_event_tests {
         runtime.last_remote_pointer_at = Some(Instant::now());
         let (reply_tx, mut reply_rx) = oneshot::channel();
         runtime
-            .request_target_handoff(reply_tx, lease, target, 0, 0, Side::Right, 500)
+            .request_target_handoff(reply_tx, lease, target, 0, 0, Side::Right, 500, None)
             .await;
         assert!(runtime.edge_state.handoff.target.pending().is_some());
         assert_eq!(runtime.edge_state.pending_handoff_source, Some(source));
@@ -3493,11 +3503,13 @@ mod runtime_event_tests {
                         output: 0,
                         side: Side::Left,
                         along: 500,
+                        position: 500,
                     },
                     crate::events::HelperEdgeCandidate {
                         output: 0,
                         side: Side::Right,
                         along: 500,
+                        position: 500,
                     },
                 ],
             },
@@ -3550,11 +3562,13 @@ mod runtime_event_tests {
                         output: 0,
                         side: Side::Left,
                         along: 500,
+                        position: 500,
                     },
                     crate::events::HelperEdgeCandidate {
                         output: 0,
                         side: Side::Right,
                         along: 500,
+                        position: 500,
                     },
                 ],
             },
@@ -3618,11 +3632,13 @@ mod runtime_event_tests {
                         output: 0,
                         side: Side::Left,
                         along: 500,
+                        position: 500,
                     },
                     crate::events::HelperEdgeCandidate {
                         output: 0,
                         side: Side::Top,
                         along: 500,
+                        position: 500,
                     },
                 ],
             },
@@ -3687,11 +3703,13 @@ mod runtime_event_tests {
                         output: 0,
                         side: Side::Left,
                         along: 0,
+                        position: 0,
                     },
                     crate::events::HelperEdgeCandidate {
                         output: 0,
                         side: Side::Right,
                         along: 500,
+                        position: 500,
                     },
                 ],
             },
@@ -3749,6 +3767,7 @@ mod runtime_event_tests {
                     output: 0,
                     side: Side::Right,
                     along: 0,
+                    position: 0,
                 }],
             },
         )
@@ -3859,6 +3878,7 @@ mod runtime_event_tests {
             output: 0,
             side: Side::Left,
             along: 250,
+            position: None,
             reply: dwell_tx,
         });
         let reply = release_target(runtime).await;
@@ -5632,6 +5652,59 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn successful_connection_clears_peer_independent_last_peer_error() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let (peer, cert) = valid_snapshot_identity(0x69);
+        let record = PeerRecord::new_with_cert(peer, "peer", None, Some(cert))
+            .expect("peer record")
+            .with_address("192.0.2.1:7381")
+            .expect("address")
+            .with_network(&home)
+            .expect("network");
+        runtime
+            .network
+            .peer_store
+            .lock()
+            .expect("peer store mutex")
+            .upsert(record)
+            .expect("store peer");
+        runtime
+            .shared_status
+            .lock()
+            .expect("status")
+            .last_peer_error = Some(LastPeerError {
+            code: PeerErrorCode::TlsHandshake,
+            peer_id: None,
+            peer_version: None,
+            local_version: limina_mesh::APP_VERSION.to_owned(),
+            timestamp_ms: 1,
+        });
+        runtime
+            .on_connected(
+                peer,
+                "peer".to_owned(),
+                home,
+                "192.0.2.55:49152".parse().expect("address"),
+                7381,
+                true,
+                None,
+            )
+            .await;
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .last_peer_error
+                .is_none(),
+            "a successful authenticated connection clears a stale peer-independent TLS error"
+        );
+    }
+
+    #[tokio::test]
     async fn authenticated_connected_certificate_replaces_legacy_pin() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
@@ -6632,7 +6705,7 @@ mod runtime_event_tests {
             .expect("A claim");
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime
-            .return_to_source(peer_a, 0, Side::Right, 500, reply_tx)
+            .return_to_source(peer_a, 0, Side::Right, 500, None, reply_tx)
             .await;
         let reply = reply_rx.await.expect("return reply");
         assert!(reply.ok);
@@ -7406,6 +7479,167 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn display_change_idle_updates_layout_and_releases_helper() {
+        let FakeHelper {
+            handle,
+            apply: _,
+            mut critical,
+            warp: _,
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        dispatch::on_control_event(
+            runtime,
+            Event::OutputsReported {
+                revision: 1,
+                outputs: vec![OutputAnnounce {
+                    id: 1,
+                    x: 0,
+                    y: 0,
+                    width: 3440,
+                    height: 1440,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+            },
+        )
+        .await;
+        assert_eq!(
+            runtime.network.layout.lock().expect("layout").outputs()[0].width,
+            3440
+        );
+        assert!(runtime.leases.inbound().is_none());
+        assert!(matches!(critical.try_recv(), Ok(HelperCommand::ReleaseAll)));
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .layout_warning
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn display_change_clears_active_lease_and_releases_helper() {
+        let source = PeerId([0xd2; 16]);
+        let FakeHelper {
+            handle,
+            apply: _,
+            mut critical,
+            warp: _,
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.network.connected.insert(source);
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+                vec![limina_proto::LayoutEdge {
+                    from_output: 0,
+                    side: Side::Right,
+                    to_peer: source,
+                    to_output: 0,
+                }],
+            )
+            .expect("layout");
+        runtime
+            .leases
+            .accept_claim(runtime.local, source, 7, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("inbound lease");
+        dispatch::on_control_event(
+            runtime,
+            Event::OutputsReported {
+                revision: 2,
+                outputs: vec![OutputAnnounce {
+                    id: 1,
+                    x: 0,
+                    y: 0,
+                    width: 3440,
+                    height: 1440,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+            },
+        )
+        .await;
+        assert!(runtime.leases.inbound_for(source).is_none());
+        assert!(matches!(critical.try_recv(), Ok(HelperCommand::ReleaseAll)));
+        let status = runtime.shared_status.lock().expect("status");
+        assert!(
+            status.layout_warning.is_some(),
+            "dropped layout edges need a visible warning"
+        );
+    }
+
+    #[tokio::test]
+    async fn display_change_clears_held_keys_releases_helper_and_clears_pending_edge() {
+        let source = PeerId([0xd3; 16]);
+        let FakeHelper {
+            handle,
+            apply: _,
+            mut critical,
+            warp: _,
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.network.connected.insert(source);
+        let key = |code, value| InputEvent {
+            kind: 1,
+            code,
+            value,
+        };
+        runtime
+            .leases
+            .accept_claim(runtime.local, source, 8, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("inbound lease");
+        runtime.observe_inbound_held(source, &[key(30, 1)]);
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        runtime.edge_state.pending_edge = Some(PendingEdge {
+            token: 1,
+            output: 0,
+            side: Side::Right,
+            along: 500,
+            position: None,
+            reply: reply_tx,
+        });
+        dispatch::on_control_event(
+            runtime,
+            Event::OutputsReported {
+                revision: 3,
+                outputs: vec![OutputAnnounce {
+                    id: 1,
+                    x: 0,
+                    y: 0,
+                    width: 3440,
+                    height: 1440,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+            },
+        )
+        .await;
+        assert!(runtime.inbound_held.is_empty());
+        assert!(runtime.edge_state.pending_edge.is_none());
+        assert!(matches!(critical.try_recv(), Ok(HelperCommand::ReleaseAll)));
+        assert!(runtime.leases.inbound_for(source).is_none());
+    }
+
+    #[tokio::test]
     async fn outputs_hint_updates_status_and_unmapped_edges_are_refused() {
         let FakeHelper {
             handle,
@@ -7468,7 +7702,16 @@ mod runtime_event_tests {
             assert_eq!(peer.revision, 5);
             assert_eq!(peer.outputs.len(), 1);
             assert_eq!(peer.outputs[0].width, 1280);
-            assert!(status.layout.is_some(), "layout projected from topology");
+            assert_eq!(
+                status
+                    .layout
+                    .as_ref()
+                    .expect("layout projected from topology")
+                    .outputs[0]
+                    .width,
+                1280,
+                "helper OutputsReported must update the local layout graph"
+            );
         }
 
         // The output exists but no topology edge maps it, so the hint resolves
@@ -7674,6 +7917,75 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn inbound_warp_uses_exact_entry_when_topology_is_not_flagged_aligned() {
+        let source = PeerId([0xd1; 16]);
+        let fake = fake_helper();
+        let FakeHelper {
+            handle, mut warp, ..
+        } = fake;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 3440,
+                    height: 1440,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+                vec![],
+            )
+            .expect("layout");
+        let mut topology = limina_layout::Topology::empty(runtime.local, "local");
+        topology.upsert_node(source, "source").expect("source node");
+        assert!(!topology.aligned(), "default topology is not aligned");
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .replace_topology(topology.announcement())
+            .expect("topology");
+        for y in (0..=1440).step_by(60) {
+            runtime.edge_state.last_warp = None;
+            runtime
+                .begin_inbound_warp(source, Some("right"), 520, 0, 3440, y, false)
+                .await;
+            let Some(HelperCommand::Warp { entry, .. }) = warp.try_recv().ok() else {
+                panic!("inbound warp was not queued");
+            };
+            let (x, entry_y) = entry.expect("exact entry even when aligned is false");
+            assert_eq!(x, 8);
+            assert!(
+                (entry_y - y.clamp(8, 1440 - 9)).abs() <= 1,
+                "y {y} landed at {entry_y}"
+            );
+        }
+        for x in (0..=3440).step_by(172) {
+            runtime.edge_state.last_warp = None;
+            runtime
+                .begin_inbound_warp(source, Some("bottom"), 500, 0, x, 1440, false)
+                .await;
+            let Some(HelperCommand::Warp { entry, .. }) = warp.try_recv().ok() else {
+                panic!("inbound horizontal warp was not queued");
+            };
+            let (entry_x, y) = entry.expect("exact horizontal entry");
+            assert!(
+                (entry_x - x.clamp(8, 3440 - 9)).abs() <= 1,
+                "x {x} landed at {entry_x}"
+            );
+            assert_eq!(y, 8);
+        }
+    }
+
+    #[tokio::test]
     async fn return_warp_uses_portrait_ultrawide_overlap_for_new_and_legacy_peers() {
         let target = PeerId([0xe1; 16]);
         let fake = fake_helper();
@@ -7732,6 +8044,54 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn raw_exit_coordinates_sweep_wide_edges_without_quantization() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width: 3440,
+                    height: 1440,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+                vec![],
+            )
+            .expect("layout");
+        let topology = limina_layout::Topology::empty(runtime.local, "local");
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .replace_topology(topology.announcement())
+            .expect("topology");
+        for position in [0, 1, 511, 521, 1023, 2439, 3439] {
+            let (Some(global_x), Some(global_y)) =
+                super::input::edge_global_exit(runtime, 0, Side::Bottom, 500, Some(position))
+            else {
+                panic!("raw wide exit coordinates");
+            };
+            assert_eq!((global_x, global_y), (position, 1440));
+        }
+        for position in [0, 1, 511, 521, 1023, 1439] {
+            let (Some(global_x), Some(global_y)) =
+                super::input::edge_global_exit(runtime, 0, Side::Right, 500, Some(position))
+            else {
+                panic!("raw tall exit coordinates");
+            };
+            assert_eq!((global_x, global_y), (3440, position));
+        }
+    }
+
+    #[tokio::test]
     async fn return_warp_uses_offset_overlap_and_reports_exit_coordinates() {
         let target = PeerId([0xe2; 16]);
         let fake = fake_helper();
@@ -7780,11 +8140,19 @@ mod runtime_event_tests {
             );
         }
         let (Some(global_x), Some(global_y)) =
-            super::input::edge_global_exit(runtime, 0, Side::Right, 500)
+            super::input::edge_global_exit(runtime, 0, Side::Right, 500, None)
         else {
             panic!("global exit coordinates");
         };
         assert_eq!((global_x, global_y), (1920, 540));
+        for position in [0, 511, 521, 1023, 1079] {
+            let (Some(global_x), Some(global_y)) =
+                super::input::edge_global_exit(runtime, 0, Side::Right, 500, Some(position))
+            else {
+                panic!("raw global exit coordinates");
+            };
+            assert_eq!((global_x, global_y), (1920, position));
+        }
     }
 
     #[tokio::test]
@@ -8141,6 +8509,91 @@ mod runtime_event_tests {
             !got_input_applied,
             "pure pointer packets must not emit TCP InputApplied"
         );
+    }
+
+    #[tokio::test]
+    async fn tcp_fallback_pointer_packets_skip_ack_and_held_bookkeeping() {
+        let local_listen = free_loopback_addr();
+        let mut node = test_node_with_network(None, "net", &local_listen).await;
+        let runtime = &mut node.runtime;
+        let network_id = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .create_active("net")
+            .expect("active network");
+        let RemoteMesh {
+            peer,
+            events: mut remote_events,
+            handle: _remote_mesh,
+            _dir: _remote_dir,
+        } = start_remote_mesh(runtime, local_listen, "net").await;
+        let _ = network_id;
+        allow_session(runtime);
+        runtime.network.connected.insert(peer);
+        runtime
+            .leases
+            .accept_claim(runtime.local, peer, 7, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("inbound lease");
+        for seq in 1..=1000u32 {
+            runtime
+                .on_input_message(peer, hex(&peer.0), 7, seq, vec![rel_event(0, 1)])
+                .await;
+        }
+        assert!(
+            runtime.inbound_held.is_empty(),
+            "TCP fallback pointer packets must not allocate held entries"
+        );
+        let got_input_applied = tokio::time::timeout(Duration::from_millis(100), async {
+            loop {
+                match remote_events.recv().await {
+                    Some(MeshEvent::Message {
+                        message: MeshMessage::InputApplied { .. },
+                        ..
+                    }) => break true,
+                    Some(_) => {}
+                    None => break false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            !got_input_applied,
+            "TCP fallback pointer packets must not emit InputApplied"
+        );
+    }
+
+    #[test]
+    fn pointer_input_messages_are_classified_as_hot_status_wakes() {
+        let peer = PeerId([0xd4; 16]);
+        let wake = Wake::Mesh(Some(MeshEvent::Message {
+            peer,
+            network: "net".to_owned(),
+            message: MeshMessage::Input {
+                source: hex(&peer.0),
+                epoch: 7,
+                seq: 1,
+                events: vec![rel_event(0, 1)],
+            },
+        }));
+        assert!(wake_is_hot_status(&wake));
+        let key_wake = Wake::Mesh(Some(MeshEvent::Message {
+            peer,
+            network: "net".to_owned(),
+            message: MeshMessage::Input {
+                source: hex(&peer.0),
+                epoch: 7,
+                seq: 2,
+                events: vec![InputEvent {
+                    kind: 1,
+                    code: 30,
+                    value: 1,
+                }],
+            },
+        }));
+        assert!(!wake_is_hot_status(&key_wake));
     }
 
     #[tokio::test]

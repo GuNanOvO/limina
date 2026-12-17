@@ -543,10 +543,16 @@ impl HelperSession {
                     } else {
                         0
                     };
+                    let position = if extent > 0 {
+                        position.clamp(0, extent.saturating_sub(1))
+                    } else {
+                        0
+                    };
                     Some(HelperEdgeCandidate {
                         output,
                         side,
                         along,
+                        position,
                     })
                 }
                 let mapped: Vec<HelperEdgeCandidate> = if candidates.is_empty() {

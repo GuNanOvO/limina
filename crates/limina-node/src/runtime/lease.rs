@@ -261,6 +261,7 @@ impl Runtime {
         output: u16,
         side: Side,
         along: u16,
+        position: Option<i32>,
         reply: oneshot::Sender<Reply>,
     ) {
         let Some(lease) = self.leases.inbound_for(target) else {
@@ -297,7 +298,8 @@ impl Runtime {
                 .capture_desired(self.focus_state.focus, self.local);
             self.apply_capture(desired).await;
         }
-        let (global_x, global_y) = super::input::edge_global_exit(self, output, side, along);
+        let (global_x, global_y) =
+            super::input::edge_global_exit(self, output, side, along, position);
         self.mesh
             .send(
                 target,
@@ -328,6 +330,7 @@ impl Runtime {
         output: u16,
         side: Side,
         along: u16,
+        position: Option<i32>,
     ) {
         if !self
             .session_state
@@ -393,7 +396,7 @@ impl Runtime {
         }
         self.edge_state.handoff.next_id = self.edge_state.handoff.next_id.wrapping_add(1);
         let handoff_id = self.edge_state.handoff.next_id;
-        let (global_x, global_y, aligned) = self.edge_geometry(output, along);
+        let (global_x, global_y, aligned) = self.edge_geometry(output, side, along, position);
         let pending = TargetHandoff {
             next: target,
             epoch: lease.epoch,

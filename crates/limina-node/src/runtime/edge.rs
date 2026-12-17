@@ -193,6 +193,7 @@ impl Runtime {
                 candidate.output,
                 candidate.side,
                 candidate.along,
+                Some(candidate.position),
                 reply,
                 true,
             )
@@ -219,6 +220,7 @@ impl Runtime {
         output: u16,
         side: Side,
         along: u16,
+        position: Option<i32>,
         reply: oneshot::Sender<Reply>,
         allow_dwell: bool,
     ) {
@@ -334,7 +336,7 @@ impl Runtime {
                     ));
                 }
                 EdgeDecision::ReturnToSource => {
-                    self.return_to_source(target, output, side, along, reply)
+                    self.return_to_source(target, output, side, along, position, reply)
                         .await;
                 }
                 EdgeDecision::RequestHandoff => {
@@ -352,6 +354,7 @@ impl Runtime {
                                 output,
                                 side,
                                 along,
+                                position,
                                 source,
                                 epoch,
                                 reply,
@@ -412,6 +415,7 @@ impl Runtime {
                 output,
                 side,
                 along,
+                position,
                 reply: dummy_reply,
             }) {
                 let _ = previous.reply.send(Reply::coded(
@@ -464,10 +468,22 @@ impl Runtime {
         };
         let source_output = output_rect(&self.network.layout, output)
             .unwrap_or_else(|| workspace_geometry(&self.network.layout));
-        let local_x = i32::from(along.min(1000)) * i32::from(source_output.2) / 1000;
-        let local_y = i32::from(along.min(1000)) * i32::from(source_output.3) / 1000;
-        let global_x = source_x + source_output.0 + local_x;
-        let global_y = source_y + source_output.1 + local_y;
+        let local_x = position
+            .map(|value| value.clamp(0, i32::from(source_output.2).saturating_sub(1)))
+            .unwrap_or_else(|| i32::from(along.min(1000)) * i32::from(source_output.2) / 1000);
+        let local_y = position
+            .map(|value| value.clamp(0, i32::from(source_output.3).saturating_sub(1)))
+            .unwrap_or_else(|| i32::from(along.min(1000)) * i32::from(source_output.3) / 1000);
+        let global_x = match side {
+            Side::Left => source_x + source_output.0,
+            Side::Right => source_x + source_output.0 + i32::from(source_output.2),
+            Side::Top | Side::Bottom => source_x + source_output.0 + local_x,
+        };
+        let global_y = match side {
+            Side::Top => source_y + source_output.1,
+            Side::Bottom => source_y + source_output.1 + i32::from(source_output.3),
+            Side::Left | Side::Right => source_y + source_output.1 + local_y,
+        };
         let epoch = next_generation(self.focus_state.generation);
         if let Err(reason) = self
             .leases
