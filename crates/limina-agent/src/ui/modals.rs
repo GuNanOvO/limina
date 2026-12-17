@@ -180,6 +180,14 @@ fn diagnostics_fields(
                 .unwrap_or_else(|| t(Key::CommonNone).to_owned()),
         ),
         (
+            t(Key::DiagnosticsSyncError).to_owned(),
+            status
+                .network_sync_error
+                .as_ref()
+                .map(|error| format!("{}: {}", error.code, error.detail))
+                .unwrap_or_else(|| t(Key::CommonNone).to_owned()),
+        ),
+        (
             t(Key::DiagnosticsPresence).to_owned(),
             participation_label(&status.presence).to_owned(),
         ),
@@ -817,6 +825,7 @@ mod tests {
         for key in [
             Key::DiagnosticsConnectionDetails,
             Key::DiagnosticsLastPeerError,
+            Key::DiagnosticsSyncError,
             Key::DiagnosticsCaptureRequest,
             Key::DiagnosticsCaptureEffective,
             Key::DiagnosticsOutbound,

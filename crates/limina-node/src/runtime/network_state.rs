@@ -226,9 +226,14 @@ pub(crate) fn build_snapshot(
             members.push(member_info(record));
         }
     }
+    let network_name = state
+        .store()
+        .get(&network)
+        .map(|record| record.name.clone());
     tracing::info!(%network, members=members.len(), "network snapshot built");
     Some(MeshMessage::NetworkSnapshot {
         network,
+        network_name,
         epoch,
         members,
         topology,

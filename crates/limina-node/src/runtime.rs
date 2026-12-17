@@ -4053,7 +4053,7 @@ mod runtime_event_tests {
 
         // An old snapshot must not resurrect the tombstone either.
         receiver
-            .on_network_snapshot(closer.local, receiver_home.clone(), 100, vec![], None)
+            .on_network_snapshot(closer.local, receiver_home.clone(), 100, vec![], None, None)
             .await;
         let topology = limina_layout::Topology::empty(receiver.local, "test-node").announcement();
         let mut state = receiver
@@ -4356,6 +4356,7 @@ mod runtime_event_tests {
                 epoch.saturating_add(1),
                 vec![member_info(&local_record), member_info(&a_record)],
                 Some(topology.announcement()),
+                None,
             )
             .await;
         assert!(!runtime.network.connected.contains(&b));
@@ -4386,6 +4387,7 @@ mod runtime_event_tests {
                 home.clone(),
                 current_epoch,
                 vec![member_info(&b_record)],
+                None,
                 None,
             )
             .await;
@@ -4459,6 +4461,7 @@ mod runtime_event_tests {
                 1,
                 incoming_members.clone(),
                 Some(incoming_announcement.clone()),
+                None,
             )
             .await;
 
@@ -4518,7 +4521,7 @@ mod runtime_event_tests {
             panic!("snapshot message");
         };
         runtime
-            .on_network_snapshot(b, home.clone(), epoch, members, topology)
+            .on_network_snapshot(b, home.clone(), epoch, members, topology, None)
             .await;
         assert_eq!(
             runtime
@@ -4548,6 +4551,7 @@ mod runtime_event_tests {
                 1,
                 incoming_members,
                 Some(incoming_announcement),
+                None,
             )
             .await;
         let after_stale = runtime
@@ -4587,6 +4591,576 @@ mod runtime_event_tests {
             } => (epoch, members, topology),
             other => panic!("unexpected snapshot message: {other:?}"),
         }
+    }
+
+    fn seed_runtime_members(
+        runtime: &mut Runtime,
+        network: &str,
+        members: &[(PeerId, Vec<u8>, &str)],
+    ) {
+        for (peer, cert, name) in members {
+            add_snapshot_peer(runtime, network, *peer, cert.clone(), name);
+            let _ = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .add_member(*peer, name);
+        }
+        let local_name = runtime.network.name.clone();
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .set_local_name(&local_name);
+    }
+
+    #[tokio::test]
+    async fn four_node_sequential_kicks_keep_epochs_aligned_and_prevent_revival() {
+        let mut a_node = test_node(None).await;
+        let mut b_node = test_node(None).await;
+        allow_session(&mut a_node.runtime);
+        allow_session(&mut b_node.runtime);
+        let network = join_network(&mut a_node.runtime, "home");
+        assert_eq!(network, join_network(&mut b_node.runtime, "home"));
+        let a = a_node.runtime.local;
+        let b = b_node.runtime.local;
+        a_node.runtime.network.name = "node-a".to_owned();
+        b_node.runtime.network.name = "node-b".to_owned();
+        let a_cert = a_node.runtime.network.identity.tls().cert_der().to_vec();
+        let b_cert = b_node.runtime.network.identity.tls().cert_der().to_vec();
+        let (x, x_cert) = valid_snapshot_identity(0x41);
+        let (y, y_cert) = valid_snapshot_identity(0x42);
+        seed_runtime_members(
+            &mut a_node.runtime,
+            &network,
+            &[
+                (b, b_cert.clone(), "node-b"),
+                (x, x_cert.clone(), "node-x"),
+                (y, y_cert.clone(), "node-y"),
+            ],
+        );
+        seed_runtime_members(
+            &mut b_node.runtime,
+            &network,
+            &[
+                (a, a_cert.clone(), "node-a"),
+                (x, x_cert.clone(), "node-x"),
+                (y, y_cert.clone(), "node-y"),
+            ],
+        );
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        super::network::remove_member(&mut a_node.runtime, network.clone(), hex(&x.0), reply_tx)
+            .await;
+        assert!(reply_rx.await.expect("kick x reply").ok);
+        let (epoch_after_x, members_after_x, topology_after_x) = snapshot_parts(&a_node.runtime);
+        b_node
+            .runtime
+            .on_network_snapshot(
+                a,
+                network.clone(),
+                epoch_after_x,
+                members_after_x,
+                topology_after_x,
+                None,
+            )
+            .await;
+        assert_eq!(
+            b_node
+                .runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .membership_epoch(),
+            epoch_after_x
+        );
+
+        let (stale_epoch, stale_members, stale_topology) = snapshot_parts(&a_node.runtime);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        super::network::remove_member(&mut a_node.runtime, network.clone(), hex(&y.0), reply_tx)
+            .await;
+        assert!(reply_rx.await.expect("kick y reply").ok);
+        let (epoch_after_y, members_after_y, topology_after_y) = snapshot_parts(&a_node.runtime);
+        b_node
+            .runtime
+            .on_network_snapshot(
+                a,
+                network.clone(),
+                epoch_after_y,
+                members_after_y.clone(),
+                topology_after_y.clone(),
+                None,
+            )
+            .await;
+
+        let a_epoch = a_node
+            .runtime
+            .network
+            .network_state
+            .lock()
+            .expect("a state")
+            .membership_epoch();
+        let b_state = b_node
+            .runtime
+            .network
+            .network_state
+            .lock()
+            .expect("b state");
+        assert_eq!(a_epoch, epoch_after_y);
+        assert_eq!(b_state.membership_epoch(), a_epoch);
+        assert!(b_state.removed_members().contains(&x));
+        assert!(b_state.removed_members().contains(&y));
+        assert!(
+            !b_state
+                .topology()
+                .expect("b topology")
+                .nodes()
+                .iter()
+                .any(|node| node.peer == x || node.peer == y)
+        );
+        drop(b_state);
+        let b_store = b_node.runtime.network.peer_store.lock().expect("b store");
+        assert!(!b_store.contains_in(&network, x));
+        assert!(!b_store.contains_in(&network, y));
+        drop(b_store);
+
+        let (mismatched_epoch, mismatched_members, mismatched_topology) =
+            (stale_epoch, stale_members, stale_topology);
+        b_node
+            .runtime
+            .on_network_snapshot(
+                a,
+                network.clone(),
+                mismatched_epoch,
+                mismatched_members,
+                mismatched_topology,
+                None,
+            )
+            .await;
+        assert_eq!(
+            b_node
+                .runtime
+                .network
+                .network_state
+                .lock()
+                .expect("b state")
+                .membership_epoch(),
+            a_epoch,
+            "stale snapshot must not lower or bump the converged epoch"
+        );
+        assert!(
+            !b_node
+                .runtime
+                .network
+                .peer_store
+                .lock()
+                .expect("b store")
+                .contains_in(&network, y),
+            "stale snapshot must not revive a kicked member"
+        );
+
+        b_node
+            .runtime
+            .on_network_snapshot(
+                y,
+                network.clone(),
+                epoch_after_y.saturating_add(1),
+                members_after_y,
+                topology_after_y,
+                None,
+            )
+            .await;
+        assert_eq!(
+            b_node
+                .runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .network_sync_error
+                .as_ref()
+                .map(|error| error.code.as_str()),
+            Some("sender")
+        );
+    }
+
+    #[tokio::test]
+    async fn graceful_leave_snapshot_removes_member_and_keeps_layout_editable() {
+        let mut a_node = test_node(None).await;
+        let mut b_node = test_node(None).await;
+        allow_session(&mut a_node.runtime);
+        allow_session(&mut b_node.runtime);
+        let network = join_network(&mut a_node.runtime, "home");
+        assert_eq!(network, join_network(&mut b_node.runtime, "home"));
+        let a = a_node.runtime.local;
+        let b = b_node.runtime.local;
+        a_node.runtime.network.name = "node-a".to_owned();
+        b_node.runtime.network.name = "node-b".to_owned();
+        let a_cert = a_node.runtime.network.identity.tls().cert_der().to_vec();
+        let b_cert = b_node.runtime.network.identity.tls().cert_der().to_vec();
+        let (c, c_cert) = valid_snapshot_identity(0x51);
+        seed_runtime_members(
+            &mut a_node.runtime,
+            &network,
+            &[(b, b_cert.clone(), "node-b"), (c, c_cert.clone(), "node-c")],
+        );
+        seed_runtime_members(
+            &mut b_node.runtime,
+            &network,
+            &[(a, a_cert.clone(), "node-a"), (c, c_cert.clone(), "node-c")],
+        );
+
+        let leave_epoch = a_node
+            .runtime
+            .network
+            .network_state
+            .lock()
+            .expect("a state")
+            .membership_epoch();
+        a_node
+            .runtime
+            .on_member_left(c, network.clone(), leave_epoch, hex(&c.0))
+            .await;
+        let (epoch, members, topology) = snapshot_parts(&a_node.runtime);
+        b_node
+            .runtime
+            .on_network_snapshot(a, network.clone(), epoch, members, topology, None)
+            .await;
+        let b_state = b_node
+            .runtime
+            .network
+            .network_state
+            .lock()
+            .expect("b state");
+        assert_eq!(b_state.membership_epoch(), epoch);
+        assert!(
+            !b_state
+                .topology()
+                .expect("b topology")
+                .nodes()
+                .iter()
+                .any(|node| node.peer == c)
+        );
+        assert!(b_state.removed_members().contains(&c));
+        let current = b_state.topology().expect("b topology").announcement();
+        drop(b_state);
+        assert!(
+            !b_node
+                .runtime
+                .network
+                .peer_store
+                .lock()
+                .expect("b store")
+                .contains_in(&network, c)
+        );
+        let (reply_tx, reply_rx) = oneshot::channel();
+        b_node
+            .runtime
+            .on_set_topology(current.clone(), network.clone(), current.revision, reply_tx)
+            .await;
+        let reply = reply_rx.await.expect("layout reply");
+        assert!(reply.ok, "layout save failed: {}", reply.message);
+    }
+
+    #[tokio::test]
+    async fn snapshot_updates_dhcp_address_but_preserves_connected_direct_address() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let local = runtime.local;
+        let (a, a_cert) = valid_snapshot_identity(0x61);
+        let (d, d_cert) = valid_snapshot_identity(0x62);
+        let a_record = add_snapshot_peer(runtime, &home, a, a_cert, "node-a");
+        add_member_peer(
+            runtime,
+            &home,
+            d,
+            d_cert.clone(),
+            "198.51.100.10:7381",
+            "node-d",
+        );
+        let local_record = PeerRecord::new_with_cert(
+            local,
+            "test-node",
+            runtime.network.identity.tls().cert_der().to_vec(),
+        )
+        .expect("local record");
+        let moved_record = PeerRecord::new_with_cert(d, "node-d-moved", d_cert)
+            .expect("moved record")
+            .with_address("198.51.100.20:7382")
+            .expect("moved address")
+            .with_session_port(7382)
+            .with_network(home.clone())
+            .expect("network");
+        let mut topology = limina_layout::Topology::empty(local, "test-node");
+        topology.upsert_node(a, "node-a").expect("a node");
+        topology.upsert_node(d, "node-d").expect("d node");
+        let epoch = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("state")
+            .membership_epoch();
+        let members = vec![
+            member_info(&local_record),
+            member_info(&a_record),
+            member_info(&moved_record),
+        ];
+
+        runtime.network.connected.insert(d);
+        runtime
+            .on_network_snapshot(
+                a,
+                home.clone(),
+                epoch + 1,
+                members.clone(),
+                Some(topology.announcement()),
+                None,
+            )
+            .await;
+        {
+            let store = runtime.network.peer_store.lock().expect("store");
+            let record = store.get_in(&home, d).expect("d record");
+            assert_eq!(
+                record.address.as_deref(),
+                Some("198.51.100.10:7381"),
+                "connected direct address must win over gossip"
+            );
+            assert_eq!(record.name, "node-d-moved");
+        }
+
+        runtime.network.connected.remove(&d);
+        runtime
+            .on_network_snapshot(
+                a,
+                home.clone(),
+                epoch + 2,
+                members,
+                Some(topology.announcement()),
+                None,
+            )
+            .await;
+        let store = runtime.network.peer_store.lock().expect("store");
+        let record = store.get_in(&home, d).expect("d record");
+        assert_eq!(record.address.as_deref(), Some("198.51.100.20:7382"));
+        assert_eq!(record.session_port, 7382);
+    }
+
+    #[tokio::test]
+    async fn network_rename_snapshot_synchronizes_remote_display_name() {
+        let mut a_node = test_node(None).await;
+        let mut b_node = test_node(None).await;
+        allow_session(&mut a_node.runtime);
+        allow_session(&mut b_node.runtime);
+        let network = join_network(&mut a_node.runtime, "home");
+        assert_eq!(network, join_network(&mut b_node.runtime, "home"));
+        let a = a_node.runtime.local;
+        let b = b_node.runtime.local;
+        a_node.runtime.network.name = "node-a".to_owned();
+        b_node.runtime.network.name = "node-b".to_owned();
+        let a_cert = a_node.runtime.network.identity.tls().cert_der().to_vec();
+        let b_cert = b_node.runtime.network.identity.tls().cert_der().to_vec();
+        seed_runtime_members(&mut a_node.runtime, &network, &[(b, b_cert, "node-b")]);
+        seed_runtime_members(&mut b_node.runtime, &network, &[(a, a_cert, "node-a")]);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        a_node
+            .runtime
+            .on_network_rename(network.clone(), "Office".to_owned(), reply_tx)
+            .await;
+        assert!(reply_rx.await.expect("rename reply").ok);
+        let snapshot = build_snapshot(
+            &a_node.runtime.network.network_state,
+            &a_node.runtime.network.peer_store,
+            a,
+            &a_node.runtime.network.name,
+            a_node.runtime.network.identity.tls().cert_der(),
+            a_node.runtime.network.pairing.session_port,
+        )
+        .expect("renamed snapshot");
+        let MeshMessage::NetworkSnapshot {
+            network: snapshot_network,
+            network_name,
+            epoch,
+            members,
+            topology,
+        } = snapshot
+        else {
+            panic!("expected snapshot");
+        };
+        assert_eq!(network_name.as_deref(), Some("Office"));
+        b_node
+            .runtime
+            .on_network_snapshot(a, snapshot_network, epoch, members, topology, network_name)
+            .await;
+        assert_eq!(
+            b_node
+                .runtime
+                .network
+                .network_state
+                .lock()
+                .expect("b state")
+                .store()
+                .get(&network)
+                .map(|record| record.name.as_str()),
+            Some("Office")
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_snapshot_reports_sync_error_and_success_clears_it() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let local = runtime.local;
+        let (b, b_cert) = valid_snapshot_identity(0x71);
+        let b_record = add_snapshot_peer(runtime, &home, b, b_cert, "node-b");
+        let local_record = PeerRecord::new_with_cert(
+            local,
+            "test-node",
+            runtime.network.identity.tls().cert_der().to_vec(),
+        )
+        .expect("local record");
+        let epoch = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("state")
+            .membership_epoch();
+        let malformed = MemberInfo {
+            peer_id: hex(&PeerId([0xf9; 16]).0),
+            name: "bad".to_owned(),
+            address: None,
+            cert: Some("not-hex".to_owned()),
+            session_port: 0,
+        };
+        runtime
+            .on_network_snapshot(
+                b,
+                home.clone(),
+                epoch + 1,
+                vec![member_info(&local_record), malformed],
+                None,
+                None,
+            )
+            .await;
+        {
+            let status = runtime.shared_status.lock().expect("status");
+            let error = status.network_sync_error.as_ref().expect("sync error");
+            assert_eq!(error.code, "certificate");
+            assert_eq!(error.peer_id.as_deref(), Some(hex(&b.0).as_str()));
+            assert_eq!(error.epoch, Some(epoch + 1));
+            assert!(!error.detail.is_empty());
+            assert!(error.timestamp_ms > 0);
+        }
+        runtime
+            .on_network_snapshot(
+                b,
+                home,
+                epoch + 1,
+                vec![member_info(&local_record), member_info(&b_record)],
+                None,
+                None,
+            )
+            .await;
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .network_sync_error
+                .is_none(),
+            "accepted snapshot must clear the stale rejection diagnostic"
+        );
+    }
+
+    #[tokio::test]
+    async fn topology_less_newer_snapshot_reconciles_membership_and_epoch() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let home = create_active_network(runtime, "home");
+        let local = runtime.local;
+        let (a, a_cert) = valid_snapshot_identity(0x81);
+        let (b, b_cert) = valid_snapshot_identity(0x82);
+        let a_record = add_snapshot_peer(runtime, &home, a, a_cert, "node-a");
+        add_snapshot_peer(runtime, &home, b, b_cert, "node-b");
+        let local_record = PeerRecord::new_with_cert(
+            local,
+            "test-node",
+            runtime.network.identity.tls().cert_der().to_vec(),
+        )
+        .expect("local record");
+        {
+            let mut state = runtime.network.network_state.lock().expect("state");
+            let mut base_topology = limina_layout::Topology::empty(local, "test-node");
+            base_topology.upsert_node(a, "node-a").expect("a node");
+            base_topology.upsert_node(b, "node-b").expect("b node");
+            state
+                .replace_topology(base_topology.announcement())
+                .expect("base topology");
+        }
+        let epoch = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("state")
+            .membership_epoch();
+        // A topology-only proposal omitting a known member must not leave a
+        // half-applied PeerStore/Topology mismatch.
+        let mut short_topology = limina_layout::Topology::empty(local, "test-node");
+        short_topology.upsert_node(a, "node-a").expect("a node");
+        runtime
+            .on_topology_message(a, home.clone(), short_topology.announcement())
+            .await;
+        {
+            let state = runtime.network.network_state.lock().expect("state");
+            assert!(
+                state
+                    .topology()
+                    .expect("topology")
+                    .nodes()
+                    .iter()
+                    .any(|node| node.peer == b),
+                "topology omitting a known member must be ignored"
+            );
+        }
+
+        runtime
+            .on_network_snapshot(
+                a,
+                home.clone(),
+                epoch + 1,
+                vec![member_info(&local_record), member_info(&a_record)],
+                None,
+                None,
+            )
+            .await;
+        let state = runtime.network.network_state.lock().expect("state");
+        assert_eq!(state.membership_epoch(), epoch + 1);
+        assert!(state.removed_members().contains(&b));
+        let nodes: std::collections::HashSet<PeerId> = state
+            .topology()
+            .expect("topology")
+            .nodes()
+            .iter()
+            .map(|node| node.peer)
+            .collect();
+        assert!(nodes.contains(&local));
+        assert!(nodes.contains(&a));
+        assert!(!nodes.contains(&b));
+        drop(state);
+        assert!(
+            !runtime
+                .network
+                .peer_store
+                .lock()
+                .expect("store")
+                .contains_in(&home, b)
+        );
     }
 
     #[tokio::test]
@@ -4641,13 +5215,13 @@ mod runtime_event_tests {
         let (epoch_b, members_b, topology_b) = snapshot_parts(&b_node.runtime);
         a_node
             .runtime
-            .on_network_snapshot(b, network.clone(), epoch_b, members_b, topology_b)
+            .on_network_snapshot(b, network.clone(), epoch_b, members_b, topology_b, None)
             .await;
         let (epoch_a, members_a, topology_a) = snapshot_parts(&a_node.runtime);
         assert_eq!(epoch_a, 2);
         b_node
             .runtime
-            .on_network_snapshot(a, network.clone(), epoch_a, members_a, topology_a)
+            .on_network_snapshot(a, network.clone(), epoch_a, members_a, topology_a, None)
             .await;
         let merged_a = a_node
             .runtime
@@ -4687,7 +5261,14 @@ mod runtime_event_tests {
         let (epoch_back, members_back, topology_back) = snapshot_parts(&b_node.runtime);
         a_node
             .runtime
-            .on_network_snapshot(b, network.clone(), epoch_back, members_back, topology_back)
+            .on_network_snapshot(
+                b,
+                network.clone(),
+                epoch_back,
+                members_back,
+                topology_back,
+                None,
+            )
             .await;
         let state = a_node
             .runtime
@@ -4821,6 +5402,7 @@ mod runtime_event_tests {
                 current_epoch,
                 incoming_members,
                 Some(incoming_topology.announcement()),
+                None,
             )
             .await;
 
@@ -4880,6 +5462,7 @@ mod runtime_event_tests {
                     member_info(&joined_record),
                 ],
                 Some(readmit_topology.announcement()),
+                None,
             )
             .await;
         let state = runtime
@@ -4958,6 +5541,7 @@ mod runtime_event_tests {
                 epoch_before + 1,
                 vec![member_info(&b_record)],
                 None,
+                None,
             )
             .await;
         let malformed = MemberInfo {
@@ -4968,7 +5552,14 @@ mod runtime_event_tests {
             session_port: 1,
         };
         runtime
-            .on_network_snapshot(b, home.clone(), epoch_before + 1, vec![malformed], None)
+            .on_network_snapshot(
+                b,
+                home.clone(),
+                epoch_before + 1,
+                vec![malformed],
+                None,
+                None,
+            )
             .await;
         let state = runtime
             .network
@@ -5064,6 +5655,7 @@ mod runtime_event_tests {
                     session_port: 7381,
                 }],
                 None,
+                None,
             )
             .await;
         {
@@ -5091,6 +5683,7 @@ mod runtime_event_tests {
                     cert: Some(hex(&[1, 2, 3])),
                     session_port: 7381,
                 }],
+                None,
                 None,
             )
             .await;
@@ -5197,6 +5790,7 @@ mod runtime_event_tests {
                 epoch,
                 vec![member_info(&kicker_record)],
                 Some(kicker_topology),
+                None,
             )
             .await;
         let state = runtime

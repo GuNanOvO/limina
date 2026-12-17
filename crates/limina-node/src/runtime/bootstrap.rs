@@ -205,6 +205,7 @@ pub(super) async fn run_inner(
         watchdog_last_action: String::new(),
         peers: initial_peers,
         last_peer_error: None,
+        network_sync_error: None,
         visual_cue: None,
         helper_metrics: None,
         input_latency_p50_ms: None,

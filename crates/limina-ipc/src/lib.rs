@@ -554,6 +554,20 @@ pub struct EdgeSuppressNotice {
     pub remote: bool,
 }
 
+/// Structured diagnostics for the most recent rejected membership snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkSyncError {
+    /// Stable rejection category such as `certificate`, `topology`, or `membership`.
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    /// Human-readable rejection detail for diagnostics.
+    pub detail: String,
+    pub timestamp_ms: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub local_peer_id: String,
@@ -583,6 +597,9 @@ pub struct Status {
     /// Most recent version, identity, network, or TLS handshake failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_peer_error: Option<LastPeerError>,
+    /// Most recent rejected membership snapshot with sender and reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_sync_error: Option<NetworkSyncError>,
     /// Whether local passive visual cues are enabled.
     #[serde(default, skip_serializing_if = "is_false")]
     pub visual_cues: bool,
@@ -957,6 +974,7 @@ mod tests {
                     connected: true,
                 }],
                 last_peer_error: None,
+                network_sync_error: None,
                 visual_cue: None,
                 helper_metrics: None,
                 input_latency_p50_ms: None,

@@ -497,6 +497,51 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_merge_refreshes_metadata_but_preserves_connected_address() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peers.toml");
+        let mut store = PeerStore::load(&path).expect("load");
+        let (peer, cert) = test_peer_material(0x71);
+        let original = PeerRecord::new_with_cert(peer, "old", cert.clone())
+            .expect("record")
+            .with_address("198.51.100.10:7381")
+            .expect("old address")
+            .with_session_port(7381)
+            .with_network("home")
+            .expect("network");
+        store.upsert(original).expect("upsert");
+        let refreshed = PeerRecord::new_with_cert(peer, "new", cert)
+            .expect("record")
+            .with_address("198.51.100.20:7382")
+            .expect("new address")
+            .with_session_port(7382)
+            .with_network("home")
+            .expect("network");
+        assert!(
+            store
+                .merge_snapshot_peer(refreshed.clone(), true)
+                .expect("merge connected")
+        );
+        let kept = store.get_in("home", peer).expect("kept record");
+        assert_eq!(kept.name, "new");
+        assert_eq!(kept.session_port, 7382);
+        assert_eq!(kept.address.as_deref(), Some("198.51.100.10:7381"));
+
+        assert!(
+            store
+                .merge_snapshot_peer(refreshed.clone(), false)
+                .expect("merge offline")
+        );
+        let updated = store.get_in("home", peer).expect("updated record");
+        assert_eq!(updated.address.as_deref(), Some("198.51.100.20:7382"));
+        assert!(
+            !store
+                .merge_snapshot_peer(refreshed, false)
+                .expect("no-op merge")
+        );
+    }
+
+    #[test]
     fn gossip_cannot_replace_an_existing_pin() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("peers.toml");

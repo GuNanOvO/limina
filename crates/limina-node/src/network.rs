@@ -560,6 +560,9 @@ impl NetworkState {
         let local = self.local;
         let changed = {
             let Some(topology) = self.topology.as_mut() else {
+                if was_removed {
+                    self.persist_removed_members()?;
+                }
                 return Ok(None);
             };
             let announce = topology.upsert_node(peer, name)?;
@@ -613,6 +616,54 @@ impl NetworkState {
             self.bump_membership()?;
         }
         Ok(changed)
+    }
+
+    /// Apply an authoritative newer membership list when the snapshot omits
+    /// topology. Existing topology nodes are pruned, missing members are added
+    /// unplaced, local name/presence are synchronized, and the membership epoch
+    /// advances to the sender's epoch without an extra local bump.
+    pub fn reconcile_remote_members(
+        &mut self,
+        epoch: u64,
+        member_names: &std::collections::HashMap<PeerId, String>,
+        local_name: &str,
+        local_presence: NodePresence,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let _lock = self.lock_state()?;
+        if epoch < self.membership_epoch() {
+            return Ok(false);
+        }
+        let local = self.local;
+        let mut next = self
+            .topology
+            .clone()
+            .unwrap_or_else(|| Topology::empty(local, local_name));
+        let removed_nodes: Vec<PeerId> = next
+            .nodes()
+            .iter()
+            .map(|node| node.peer)
+            .filter(|peer| !member_names.contains_key(peer))
+            .collect();
+        for peer in removed_nodes {
+            let _ = next.remove_node(peer)?;
+        }
+        for (peer, name) in member_names {
+            if !next.contains(*peer) {
+                let _ = next.upsert_node(*peer, name.clone())?;
+            }
+        }
+        let _ = next.upsert_node(local, local_name)?;
+        let _ = next.set_presence(local, local_presence)?;
+        next.set_author(local);
+        let previous = self.topology.replace(next);
+        if let Err(err) = self.persist_topology() {
+            self.topology = previous;
+            return Err(err);
+        }
+        if epoch > self.membership_epoch() {
+            self.raise_membership_epoch(epoch)?;
+        }
+        Ok(true)
     }
 
     pub fn set_local_name(&mut self, name: &str) {

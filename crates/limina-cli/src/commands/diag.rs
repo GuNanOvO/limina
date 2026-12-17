@@ -148,6 +148,17 @@ fn print_daemon_status(status: Option<&Status>) {
         if let Some(error) = status.last_peer_error.as_ref() {
             println!("last peer error:    {}", peer_error_label(error));
         }
+        if let Some(error) = status.network_sync_error.as_ref() {
+            let peer = error.peer_id.as_deref().unwrap_or("unknown");
+            let epoch = error
+                .epoch
+                .map(|epoch| epoch.to_string())
+                .unwrap_or_else(|| "unknown".to_owned());
+            println!(
+                "network sync error: {} (peer {peer}, epoch {epoch}): {}",
+                error.code, error.detail
+            );
+        }
         if let Some(helper) = status.helper_metrics.as_ref() {
             let descriptors = helper
                 .open_fds
@@ -411,6 +422,7 @@ fn daemon_json(status: Option<&Status>) -> Option<serde_json::Value> {
                 "timestamp_ms": error.timestamp_ms,
                 "summary": peer_error_label(error),
             })),
+            "network_sync_error": status.network_sync_error,
             "topology_nodes": status.topology.as_ref().map_or(0, |topology| topology.nodes.len()),
             "topology_edges": status.topology.as_ref().map_or(0, |topology| topology.edges.len()),
         })

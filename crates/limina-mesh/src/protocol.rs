@@ -184,6 +184,8 @@ pub enum MeshMessage {
     /// Full membership and topology snapshot sent after a mesh handshake.
     NetworkSnapshot {
         network: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network_name: Option<String>,
         epoch: u64,
         members: Vec<MemberInfo>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -577,6 +579,7 @@ mod wire_golden_tests {
         round_trip_json(
             &MeshMessage::NetworkSnapshot {
                 network: "home".to_owned(),
+                network_name: None,
                 epoch: 9,
                 members: vec![MemberInfo {
                     peer_id: peer(1),
@@ -666,6 +669,7 @@ mod wire_golden_tests {
             message,
             MeshMessage::NetworkSnapshot {
                 network: "legacy".to_owned(),
+                network_name: None,
                 epoch: 7,
                 members: vec![MemberInfo {
                     peer_id: peer(1),

@@ -217,11 +217,65 @@ impl PeerStore {
         Ok(removed)
     }
 
+    /// Merge a validated snapshot member into the peer store under the config
+    /// lock. A valid certificate matching `peer_id` may refresh name, address,
+    /// session port, and certificate for the same `(network, peer_id)`. When the
+    /// peer is directly connected, preserve the verified direct address rather
+    /// than letting stale gossip overwrite it.
+    pub fn merge_snapshot_peer(
+        &mut self,
+        record: PeerRecord,
+        preserve_address: bool,
+    ) -> Result<bool, ConfigError> {
+        validate_network_id(&record.network_id)?;
+        validate_peer_certificate(record.peer_id, &record.cert)?;
+        let _lock = self.lock()?;
+        let disk = PeerStore::load(&self.path)?;
+        let disk_peers = disk.peers.clone();
+        self.peers = disk.peers;
+        if let Some(existing) = self
+            .peers
+            .iter_mut()
+            .find(|peer| peer.peer_id == record.peer_id && peer.network_id == record.network_id)
+        {
+            let mut changed = false;
+            if existing.cert != record.cert {
+                existing.cert = record.cert.clone();
+                changed = true;
+            }
+            if existing.name != record.name {
+                existing.name = record.name.clone();
+                changed = true;
+            }
+            if existing.session_port != record.session_port && record.session_port != 0 {
+                existing.session_port = record.session_port;
+                changed = true;
+            }
+            if let Some(address) = record.address
+                && (!preserve_address || existing.address.is_none())
+                && existing.address.as_deref() != Some(address.as_str())
+            {
+                existing.address = Some(address);
+                changed = true;
+            }
+            if changed && let Err(err) = self.save() {
+                self.peers = disk_peers;
+                return Err(err);
+            }
+            return Ok(changed);
+        }
+        self.peers.push(record);
+        if let Err(err) = self.save() {
+            self.peers.pop();
+            return Err(err);
+        }
+        Ok(true)
+    }
+
     /// Merge a record after re-reading the pinned store, so a concurrently
     /// running CLI pairing is not overwritten by this process's stale copy.
-    /// Add a gossip-discovered membership only when the pin is absent. A
-    /// snapshot must never replace a certificate or address that the local
-    /// node learned through explicit pairing.
+    /// Add a gossip-discovered membership only when the pin is absent. This
+    /// insert-only path never replaces an existing certificate or address.
     pub fn insert_if_absent(&mut self, record: PeerRecord) -> Result<bool, ConfigError> {
         validate_network_id(&record.network_id)?;
         validate_peer_certificate(record.peer_id, &record.cert)?;

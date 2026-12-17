@@ -160,9 +160,20 @@ topology value.
   sender and contain no non-members.
 - Membership changes (join/leave/name) also bump the topology and stamp the
   local author before being gossiped.
-- Snapshot gossip is **insert-only**: it never replaces an existing
-  certificate/address for a `(network, peer)` pair. A missing member is added;
-  an existing pin can only be changed by explicit pairing.
+- Snapshot gossip uses controlled pin refresh: a member with a valid
+  self-signed Ed25519 certificate whose derived peer id matches may refresh its
+  name, address, session port, and certificate for the same `(network, peer)`.
+  A directly connected peer keeps its verified direct address rather than
+  accepting stale gossip; missing members are added. Removal still requires a
+  higher membership epoch and persists a `removed_members` tombstone.
+- `NetworkSnapshot.network_name` carries the authoritative active display name;
+  renaming a network broadcasts a fresh snapshot so connected members converge.
+- Active leave (`NetworkMemberLeft`), admin removal, and newer-epoch snapshot
+  pruning all converge PeerStore and Topology together and broadcast a full
+  snapshot; a topology-only message that drops known members is ignored until a
+  snapshot reconciles membership. Membership epochs advance only on a local
+  authoritative change, never as an extra receiver-side bump after applying a
+  remote snapshot; same-epoch divergent snapshots merge and retry on races.
 
 ## Persistence
 
@@ -209,9 +220,10 @@ topology value.
    transcript, so a code cannot be replayed into another network.
    `__inactive__` is reserved and cannot be a stored network id.
 9. Leave/Close control commands carry the target network id and are rejected if
-   that network is no longer active. Snapshot pins are insert-only; membership
-   removal propagates only through higher membership epochs and persisted
-   `removed_members` tombstones.
+   that network is no longer active. Snapshot pins allow controlled metadata
+   refresh for verified matching certificates while preserving connected direct
+   addresses; membership removal propagates through higher membership epochs and
+   persisted `removed_members` tombstones, with full snapshots on leave/removal.
 10. `MESH_VERSION` is 9; a peer with another wire version is rejected at the Hello instead of
     repeatedly failing on unknown network messages. `Hello` carries optional
     `app_version`, `min_mesh_version`, and `capabilities` (`edge-suppress`,
