@@ -1,53 +1,20 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use std::sync::LazyLock;
+
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use limina_ipc::Command;
-use limina_proto::Side;
+use limina_proto::{PeerId, Side};
 
-/// Limina control CLI.
-#[derive(Debug, Parser)]
-#[command(
-    name = "limina",
-    version = env!("LIMINA_VERSION_DISPLAY"),
-    about = "The threshold between machines",
-    after_help = "STATUS & DIAGNOSTICS
-  limina status [--json|--verbose]   Show connection and input status
-  limina peers                       List this device and known devices
-  limina diag [--json]               Print a redacted diagnostics report
-  limina discover                    Find Limina devices on the local network
+const HELP_GROUP_ORDER: [&str; 4] = [
+    "STATUS & DIAGNOSTICS",
+    "PAIRING & NETWORKS",
+    "TOPOLOGY & SWITCHING",
+    "SETTINGS",
+];
 
-PAIRING & NETWORKS
-  limina pair start [--wait]         Show a one-time pairing code
-  limina pair join <CODE>            Discover the unique device showing a code
-  limina pair join <ADDRESS> <CODE>  Connect to a known pairing address
-  limina pair status                 Show current pairing state
-  limina network <COMMAND>           Create, activate, pause, or remove networks
-
-TOPOLOGY & SWITCHING
-  limina topology <COMMAND>          Show or edit the active network layout
-  limina focus [claim|status]        Show or take input on this device
-  limina operate <DEVICE>            Send input to another device
-  limina operate --release           Release the remote target
-  limina capture on|off              Turn local capture on or off
-  limina reconnect                   Reconnect to the network
-  limina remote-unlock on|off        Accept input while locked
-  limina lock | unlock               Block or allow edge handoff
-
-SETTINGS
-  limina setup                       Run the one-time system setup
-  limina name show|set               Show or change this device's name
-  limina conflict get|set            Show or change input conflict policy
-  limina emergency get|set           Show or change the emergency shortcut
-  limina watchdog get|set            Show or change automatic focus recovery
-  limina tuning get|set              Show or change motion tuning
-  limina block add|remove|list       Manage shortcuts from other devices
-  limina admin-windows on|off        Allow lock-screen and admin-window control
-  limina remote-sas on|off           Allow remote Ctrl+Alt+Del on gated Windows hosts
-  limina visual-cues on|off          Enable passive edge and cursor visual cues
-  limina shutdown [--yes]            Stop capture and exit Limina cleanly
-
-EXAMPLES
+const HELP_EXAMPLES: &str = "EXAMPLES
   limina status
   limina pair start --wait
   limina pair join 12345678
@@ -55,8 +22,20 @@ EXAMPLES
   limina remote-unlock on --grace-ms 60000
   limina remote-sas on
   limina visual-cues on
-  limina capture off
-"
+  limina capture off";
+
+const HELP_TEMPLATE: &str = "{about-with-newline}\n{usage-heading} {usage}\n\n{before-help}Options:\n{options}{after-help}\n";
+
+/// Limina control CLI.
+#[derive(Debug, Parser)]
+#[command(
+    name = "limina",
+    version = env!("LIMINA_VERSION_DISPLAY"),
+    about = "The threshold between machines",
+    help_template = HELP_TEMPLATE,
+    before_help = grouped_command_help(),
+    after_help = HELP_EXAMPLES,
+    mut_subcommands = clear_inherited_help_headings
 )]
 pub(crate) struct Cli {
     /// Path to the local control socket (overrides the default).
@@ -67,9 +46,91 @@ pub(crate) struct Cli {
     pub(crate) command: CommandLine,
 }
 
+thread_local! {
+    static BUILDING_GROUPED_HELP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static GROUPED_HELP: LazyLock<String> = LazyLock::new(|| {
+    BUILDING_GROUPED_HELP.with(|building| building.set(true));
+    let mut command = Cli::command();
+    BUILDING_GROUPED_HELP.with(|building| building.set(false));
+    command.build();
+    render_grouped_help(&command)
+});
+
+fn grouped_command_help() -> &'static str {
+    if BUILDING_GROUPED_HELP.with(std::cell::Cell::get) {
+        return "";
+    }
+    GROUPED_HELP.as_str()
+}
+
+fn clear_inherited_help_headings(subcommand: clap::Command) -> clap::Command {
+    let Some(heading) = subcommand.get_next_help_heading().map(str::to_owned) else {
+        return subcommand;
+    };
+    subcommand.mut_args(|arg| {
+        if arg.get_help_heading() == Some(heading.as_str()) {
+            arg.help_heading(None::<&'static str>)
+        } else {
+            arg
+        }
+    })
+}
+
+fn render_grouped_help(command: &clap::Command) -> String {
+    let subcommands: Vec<&clap::Command> = command
+        .get_subcommands()
+        .filter(|subcommand| !subcommand.is_hide_set() && subcommand.get_name() != "help")
+        .collect();
+    let name_width = subcommands
+        .iter()
+        .map(|subcommand| subcommand.get_name().len())
+        .max()
+        .unwrap_or(0);
+    let mut headings: Vec<&str> = HELP_GROUP_ORDER.to_vec();
+    for subcommand in &subcommands {
+        let heading = subcommand.get_next_help_heading().unwrap_or("COMMANDS");
+        if !headings.contains(&heading) {
+            headings.push(heading);
+        }
+    }
+    let mut sections = Vec::new();
+    for heading in headings {
+        let mut lines = Vec::new();
+        for subcommand in &subcommands {
+            let subcommand_heading = subcommand.get_next_help_heading().unwrap_or("COMMANDS");
+            if subcommand_heading != heading {
+                continue;
+            }
+            let name = subcommand.get_name();
+            let about = subcommand
+                .get_about()
+                .or_else(|| subcommand.get_long_about())
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            if about.trim().is_empty() {
+                lines.push(format!("  {name}"));
+            } else {
+                lines.push(format!(
+                    "  {:<width$}  {}",
+                    name,
+                    about.trim(),
+                    width = name_width
+                ));
+            }
+        }
+        if !lines.is_empty() {
+            sections.push(format!("{heading}\n{}", lines.join("\n")));
+        }
+    }
+    sections.join("\n\n")
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum CommandLine {
     /// Print connection and input status.
+    #[command(next_help_heading = "STATUS & DIAGNOSTICS")]
     Status {
         /// Print the status as pretty JSON instead of the human summary.
         #[arg(long, conflicts_with = "verbose")]
@@ -79,22 +140,26 @@ pub(crate) enum CommandLine {
         verbose: bool,
     },
     /// List this device's ID and known devices.
+    #[command(next_help_heading = "STATUS & DIAGNOSTICS")]
     Peers {
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
     /// Show or edit the active network layout.
+    #[command(next_help_heading = "TOPOLOGY & SWITCHING")]
     Topology {
         #[command(subcommand)]
         action: TopologyCommand,
     },
     /// Manage stored networks.
+    #[command(next_help_heading = "PAIRING & NETWORKS")]
     Network {
         #[command(subcommand)]
         action: NetworkCommand,
     },
     /// Add or connect to another device.
+    #[command(next_help_heading = "PAIRING & NETWORKS")]
     Pair {
         #[command(subcommand)]
         action: Option<PairCommand>,
@@ -109,8 +174,10 @@ pub(crate) enum CommandLine {
         name: Option<String>,
     },
     /// Run the one-time system setup script.
+    #[command(next_help_heading = "SETTINGS")]
     Setup,
     /// Show which device has input, or take input on this device.
+    #[command(next_help_heading = "TOPOLOGY & SWITCHING")]
     Focus {
         #[command(subcommand)]
         action: Option<FocusCommand>,
@@ -125,37 +192,44 @@ pub(crate) enum CommandLine {
         action: LeaseCommand,
     },
     /// Show or set this device's name.
+    #[command(next_help_heading = "SETTINGS")]
     Name {
         #[command(subcommand)]
         action: NameCommand,
     },
     /// Show or set input conflict policy.
+    #[command(next_help_heading = "SETTINGS")]
     Conflict {
         #[command(subcommand)]
         action: ConflictCommand,
     },
     /// Show or set the emergency shortcut and trigger.
+    #[command(next_help_heading = "SETTINGS")]
     Emergency {
         #[command(subcommand)]
         action: EmergencyCommand,
     },
     /// Show or set automatic focus recovery.
+    #[command(next_help_heading = "SETTINGS")]
     Watchdog {
         #[command(subcommand)]
         action: WatchdogCommand,
     },
     /// Show or set motion tuning.
+    #[command(next_help_heading = "SETTINGS")]
     Tuning {
         #[command(subcommand)]
         action: TuningCommand,
     },
     /// Reconnect to the network.
+    #[command(next_help_heading = "TOPOLOGY & SWITCHING")]
     Reconnect {
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
     /// Turn local capture on or off.
+    #[command(next_help_heading = "TOPOLOGY & SWITCHING")]
     Capture {
         /// Turn capture on or off.
         #[arg(value_enum)]
@@ -165,6 +239,7 @@ pub(crate) enum CommandLine {
         json: bool,
     },
     /// Send input to another device, or release the current remote target.
+    #[command(next_help_heading = "TOPOLOGY & SWITCHING")]
     Operate {
         /// Device name, full ID, or unique ID prefix.
         #[arg(
@@ -201,6 +276,7 @@ pub(crate) enum CommandLine {
         json: bool,
     },
     /// Allow the device using input to type while this device is locked.
+    #[command(next_help_heading = "TOPOLOGY & SWITCHING")]
     RemoteUnlock {
         /// Accept (`on`) or refuse (`off`) input while locked.
         #[arg(value_enum)]
@@ -222,6 +298,7 @@ pub(crate) enum CommandLine {
         json: bool,
     },
     /// Allow lock-screen and admin-window control on Windows.
+    #[command(next_help_heading = "SETTINGS")]
     AdminWindows {
         /// Accept (`on`) or refuse (`off`) Windows system control.
         #[arg(value_enum)]
@@ -232,6 +309,7 @@ pub(crate) enum CommandLine {
     },
     /// Allow a remote Ctrl+Alt+Del chord to invoke Windows SendSAS.
     /// Requires `admin-windows on` and enterprise DisableCAD/SoftwareSASGeneration policy.
+    #[command(next_help_heading = "SETTINGS")]
     RemoteSas {
         /// Accept (`on`) or refuse (`off`) remote SAS.
         #[arg(value_enum)]
@@ -241,6 +319,7 @@ pub(crate) enum CommandLine {
         json: bool,
     },
     /// Enable passive edge flashes and cursor-entry visual cues.
+    #[command(next_help_heading = "SETTINGS")]
     VisualCues {
         /// Enable (`on`) or disable (`off`) visual cues.
         #[arg(value_enum)]
@@ -250,11 +329,13 @@ pub(crate) enum CommandLine {
         json: bool,
     },
     /// Manage shortcuts blocked from other devices.
+    #[command(next_help_heading = "SETTINGS")]
     Block {
         #[command(subcommand)]
         action: BlockCommand,
     },
     /// Temporarily pause or resume edge-triggered switching on this device.
+    #[command(next_help_heading = "TOPOLOGY & SWITCHING")]
     Suppress {
         /// Pause (`on`) or resume (`off`) edge switching. Transient only.
         #[arg(value_enum)]
@@ -264,17 +345,20 @@ pub(crate) enum CommandLine {
         json: bool,
     },
     /// Show or set the shortcut that toggles temporary edge switching pause.
+    #[command(next_help_heading = "SETTINGS")]
     SuppressShortcut {
         #[command(subcommand)]
         action: SuppressShortcutCommand,
     },
     /// Print a redacted local diagnostics report.
+    #[command(next_help_heading = "STATUS & DIAGNOSTICS")]
     Diag {
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
     /// Stop capture and exit Limina cleanly.
+    #[command(next_help_heading = "SETTINGS")]
     Shutdown {
         /// Confirm the shutdown without prompting.
         #[arg(short = 'y', long = "yes")]
@@ -307,6 +391,7 @@ pub(crate) enum CommandLine {
         yes: bool,
     },
     /// Find Limina devices on the local network.
+    #[command(next_help_heading = "STATUS & DIAGNOSTICS")]
     Discover {
         /// Discovery timeout in seconds.
         #[arg(long = "timeout-secs")]
@@ -335,6 +420,21 @@ pub(crate) enum ToggleAction {
     On,
     /// Turn the setting off.
     Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum PairIntentArg {
+    /// Let pairing negotiate the network automatically.
+    Auto,
+    /// Join the active network on this or the other device.
+    JoinActive,
+    /// Create and join a new shared network.
+    CreateNew,
+}
+
+fn parse_expected_peer_id(value: &str) -> Result<PeerId, String> {
+    crate::support::parse_peer_id(value)
+        .ok_or_else(|| "expected peer id must be 32 hexadecimal characters".to_owned())
 }
 
 #[derive(Debug, Subcommand)]
@@ -624,6 +724,15 @@ pub(crate) enum PairCommand {
         /// Pairing listener address. Defaults to Limina's configured listener.
         #[arg(long)]
         listen: Option<String>,
+        /// Network intent: `auto`, `join-active`, or `create-new`.
+        #[arg(long, value_enum)]
+        intent: Option<PairIntentArg>,
+        /// Active network id to invite into with `--intent join-active`.
+        #[arg(long, value_name = "NETWORK_ID")]
+        network_id: Option<String>,
+        /// New shared network name with `--intent create-new`.
+        #[arg(long, value_name = "NAME")]
+        network_name: Option<String>,
         /// Wait for pairing success, failure, or timeout.
         #[arg(long)]
         wait: bool,
@@ -646,6 +755,21 @@ pub(crate) enum PairCommand {
         /// Name to store for the added device.
         #[arg(long)]
         name: Option<String>,
+        /// Network intent: `auto`, `join-active`, or `create-new`.
+        #[arg(long, value_enum)]
+        intent: Option<PairIntentArg>,
+        /// Active network id to join with `--intent join-active`.
+        #[arg(long, value_name = "NETWORK_ID")]
+        network_id: Option<String>,
+        /// New shared network name with `--intent create-new`.
+        #[arg(long, value_name = "NAME")]
+        network_name: Option<String>,
+        /// Require the paired device to have this 32-character hex peer id.
+        #[arg(long, value_name = "HEX_ID", value_parser = parse_expected_peer_id)]
+        expected_peer_id: Option<PeerId>,
+        /// Require the pairing session to match this public session token.
+        #[arg(long, value_name = "TOKEN")]
+        expected_session_id: Option<String>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -670,6 +794,21 @@ pub(crate) enum PairCommand {
         /// Name to store for the added device.
         #[arg(long)]
         name: Option<String>,
+        /// Network intent: `auto`, `join-active`, or `create-new`.
+        #[arg(long, value_enum)]
+        intent: Option<PairIntentArg>,
+        /// Active network id to join with `--intent join-active` (defaults to the discovered device's network).
+        #[arg(long, value_name = "NETWORK_ID")]
+        network_id: Option<String>,
+        /// New shared network name with `--intent create-new`.
+        #[arg(long, value_name = "NAME")]
+        network_name: Option<String>,
+        /// Require the paired device to have this 32-character hex peer id.
+        #[arg(long, value_name = "HEX_ID", value_parser = parse_expected_peer_id)]
+        expected_peer_id: Option<PeerId>,
+        /// Require the pairing session to match this 32-character hex public token.
+        #[arg(long, value_name = "TOKEN")]
+        expected_session_id: Option<String>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -1383,7 +1522,8 @@ mod tests {
                 action: Some(PairCommand::Start {
                     listen: None,
                     wait: true,
-                    json: false
+                    json: false,
+                    ..
                 }),
                 ..
             }
@@ -1613,7 +1753,6 @@ mod tests {
         ] {
             assert!(help.contains(heading), "help missing heading {heading}");
         }
-        assert!(help.contains("limina pair join <CODE>"));
         assert!(help.contains("limina pair join 12345678"));
         assert!(help.contains("limina capture off"));
         assert!(!help.contains("privileged helper"));
@@ -1660,6 +1799,124 @@ mod tests {
                 "12345678"
             ])
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn generated_help_groups_are_ordered_and_complete() {
+        let mut command = Cli::command();
+        let help = command.render_help().to_string();
+        let sections: &[(&str, &[&str])] = &[
+            (
+                "STATUS & DIAGNOSTICS",
+                &["status", "peers", "diag", "discover"],
+            ),
+            ("PAIRING & NETWORKS", &["pair", "network"]),
+            (
+                "TOPOLOGY & SWITCHING",
+                &[
+                    "topology",
+                    "focus",
+                    "operate",
+                    "capture",
+                    "reconnect",
+                    "remote-unlock",
+                    "suppress",
+                ],
+            ),
+            (
+                "SETTINGS",
+                &[
+                    "setup",
+                    "name",
+                    "conflict",
+                    "emergency",
+                    "watchdog",
+                    "tuning",
+                    "block",
+                    "admin-windows",
+                    "remote-sas",
+                    "visual-cues",
+                    "suppress-shortcut",
+                    "shutdown",
+                ],
+            ),
+        ];
+        let positions: Vec<usize> = sections
+            .iter()
+            .map(|(heading, _)| {
+                help.find(heading)
+                    .unwrap_or_else(|| panic!("help missing heading {heading}:\n{help}"))
+            })
+            .collect();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "help headings are out of order:\n{help}"
+        );
+        assert!(
+            !help.contains("Commands:"),
+            "help still renders the flat command catalog:\n{help}"
+        );
+        for (heading, commands) in sections {
+            let start = help.find(heading).expect("heading position");
+            let end = help[start + heading.len()..]
+                .find("\n\n")
+                .map(|offset| start + heading.len() + offset)
+                .unwrap_or(help.len());
+            let section = &help[start..end];
+            for command in *commands {
+                assert!(
+                    section
+                        .lines()
+                        .any(|line| line.split_whitespace().next() == Some(*command)),
+                    "help section {heading} missing command {command}:\n{section}"
+                );
+            }
+        }
+        assert!(!help.contains("lock | unlock"));
+        assert!(!help.contains("limina lock"));
+
+        let examples = help
+            .split("EXAMPLES\n")
+            .nth(1)
+            .unwrap_or_else(|| panic!("help missing examples:\n{help}"));
+        let mut example_count = 0;
+        for line in examples.lines().map(str::trim) {
+            if !line.starts_with("limina ") {
+                continue;
+            }
+            example_count += 1;
+            let args: Vec<&str> = line.split_whitespace().collect();
+            assert!(
+                Cli::try_parse_from(&args).is_ok(),
+                "help example is not runnable: {line}"
+            );
+        }
+        assert!(example_count > 0, "help has no runnable examples:\n{help}");
+    }
+
+    #[test]
+    fn subcommand_help_keeps_argument_and_option_headings() {
+        let mut root = Cli::command();
+        for name in ["suppress", "pair", "topology"] {
+            let subcommand = root
+                .find_subcommand_mut(name)
+                .unwrap_or_else(|| panic!("missing subcommand {name}"));
+            let help = subcommand.render_help().to_string();
+            assert!(
+                !help.contains(" & "),
+                "{name} help leaks its top-level group heading:\n{help}"
+            );
+            assert!(
+                help.contains("Options:"),
+                "{name} help lost its Options heading:\n{help}"
+            );
+        }
+        let suppress = root.find_subcommand_mut("suppress").expect("suppress");
+        let help = suppress.render_help().to_string();
+        assert!(
+            help.contains("Arguments:"),
+            "suppress help lost its Arguments heading:\n{help}"
         );
     }
 

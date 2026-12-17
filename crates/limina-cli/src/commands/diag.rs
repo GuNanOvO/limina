@@ -165,7 +165,7 @@ fn print_daemon_status(status: Option<&Status>) {
                 .input_latency_p99_ms
                 .map_or_else(|| "none".to_owned(), |value| format!("{value} ms"));
             println!(
-                "input latency:      p50 {p50} ms / p99 {p99} ({} samples)",
+                "input receipt:      p50 {p50} ms / p99 {p99} ({} samples; source→target keyboard/button receipt before helper apply; pointer/UDP excluded)",
                 status.input_latency_samples
             );
         }
@@ -403,6 +403,8 @@ fn daemon_json(status: Option<&Status>) -> Option<serde_json::Value> {
                 "p50_ms": status.input_latency_p50_ms,
                 "p99_ms": status.input_latency_p99_ms,
                 "samples": status.input_latency_samples,
+                "scope": "source_to_target_receipt_before_helper_apply",
+                "pointer_included": false,
             },
             "last_peer_error": status.last_peer_error.as_ref().map(|error| serde_json::json!({
                 "code": error.code,
@@ -568,6 +570,23 @@ mod tests {
         );
         assert!(text.contains("0.4.0"));
         assert!(text.contains("redaction"));
+    }
+
+    #[test]
+    fn daemon_latency_json_names_receipt_scope_and_pointer_exclusion() {
+        let status = Status {
+            input_latency_p50_ms: Some(12),
+            input_latency_p99_ms: Some(48),
+            input_latency_samples: 200,
+            ..Status::default()
+        };
+        let report = daemon_json(Some(&status)).expect("daemon json");
+        let latency = &report["input_latency"];
+        assert_eq!(
+            latency["scope"],
+            "source_to_target_receipt_before_helper_apply"
+        );
+        assert_eq!(latency["pointer_included"], false);
     }
 
     #[test]

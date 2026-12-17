@@ -53,9 +53,6 @@ struct Args {
     /// Force the X11/XWayland backend; useful when a Wayland GL surface is black.
     #[arg(long)]
     x11: bool,
-    /// Force native Wayland even when XWayland is available.
-    #[arg(long)]
-    wayland: bool,
     /// Use the GPU OpenGL context instead of the software fallback.
     #[arg(long)]
     hardware_gl: bool,
@@ -152,6 +149,21 @@ struct WinitApp {
 #[cfg(any(windows, test))]
 fn hidden_window_should_show(model_visible: bool, window_visible: Option<bool>) -> bool {
     model_visible && window_visible == Some(false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BackendSelection {
+    use_x11: bool,
+    native_wayland: bool,
+}
+
+fn select_backend(unix: bool, x11: bool, has_wayland: bool) -> BackendSelection {
+    let use_x11 = unix && x11;
+    let native_wayland = unix && !use_x11 && has_wayland;
+    BackendSelection {
+        use_x11,
+        native_wayland,
+    }
 }
 
 impl WinitApp {
@@ -760,12 +772,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let log = init_logging();
     let args = Args::parse();
     let has_wayland = cfg!(unix) && std::env::var_os("WAYLAND_DISPLAY").is_some();
-    // Native Wayland currently cannot hide or unminimize a toplevel through
-    // winit. Prefer XWayland for the small agent window when both backends are
-    // available; --wayland keeps the native path for debugging.
-    // Native Wayland + software GL is the stable path on KDE/KMS. X11 is
-    // available explicitly for environments where its GL stack works.
-    let use_x11 = cfg!(unix) && args.x11;
+    // Native Wayland is the default on Wayland sessions; --x11 selects
+    // X11/XWayland explicitly. Native Wayland + software GL is the stable path
+    // on KDE/KMS; X11 remains available where its GL stack works.
+    let BackendSelection {
+        use_x11,
+        native_wayland,
+    } = select_backend(cfg!(unix), args.x11, has_wayland);
     #[cfg(unix)]
     if use_x11 && std::env::var_os("WINIT_UNIX_BACKEND").is_none() {
         // SAFETY: this runs before any GUI thread is started; winit reads the
@@ -774,7 +787,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::env::set_var("WINIT_UNIX_BACKEND", "x11");
         }
     }
-    let native_wayland = !use_x11 && has_wayland;
     #[cfg(unix)]
     if native_wayland && !args.hardware_gl && std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_none() {
         // Some Mesa/KMS combinations create a GL config successfully but
@@ -965,7 +977,8 @@ fn enable_per_monitor_v2() {
 
 #[cfg(test)]
 mod tests {
-    use super::hidden_window_should_show;
+    use super::{Args, BackendSelection, hidden_window_should_show, select_backend};
+    use clap::Parser;
 
     #[test]
     fn hidden_window_reveals_only_when_the_model_is_visible() {
@@ -973,5 +986,48 @@ mod tests {
         assert!(!hidden_window_should_show(false, Some(false)));
         assert!(!hidden_window_should_show(true, Some(true)));
         assert!(!hidden_window_should_show(true, None));
+    }
+
+    #[test]
+    fn backend_selection_keeps_native_wayland_default_and_x11_override() {
+        assert_eq!(
+            select_backend(true, false, true),
+            BackendSelection {
+                use_x11: false,
+                native_wayland: true,
+            }
+        );
+        assert_eq!(
+            select_backend(true, true, true),
+            BackendSelection {
+                use_x11: true,
+                native_wayland: false,
+            }
+        );
+        assert_eq!(
+            select_backend(true, false, false),
+            BackendSelection {
+                use_x11: false,
+                native_wayland: false,
+            }
+        );
+        assert_eq!(
+            select_backend(false, true, true),
+            BackendSelection {
+                use_x11: false,
+                native_wayland: false,
+            }
+        );
+    }
+
+    #[test]
+    fn agent_args_do_not_expose_the_unimplemented_wayland_override() {
+        let args = Args::try_parse_from(["limina-agent"]).expect("default args");
+        assert!(!args.x11);
+        assert!(Args::try_parse_from(["limina-agent", "--x11"]).is_ok());
+        assert!(
+            Args::try_parse_from(["limina-agent", "--wayland"]).is_err(),
+            "the removed --wayland flag must not parse"
+        );
     }
 }

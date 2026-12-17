@@ -1510,31 +1510,6 @@ pub fn service_online(model: &Model) -> bool {
     model.link_error.is_none() && !model.server.status.role.is_empty()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(test)]
-pub enum FeedbackBanner {
-    Error(String),
-    Notice(String),
-}
-
-#[cfg(test)]
-pub fn feedback_banner(model: &Model) -> Option<FeedbackBanner> {
-    if let Some(error) = model
-        .error
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-    {
-        return Some(FeedbackBanner::Error(error.to_owned()));
-    }
-    model
-        .notice
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(|notice| FeedbackBanner::Notice(notice.to_owned()))
-}
-
 pub fn pending_action_for(action: &Action) -> Option<PendingAction> {
     match action {
         Action::Away => Some(PendingAction::Away),
@@ -3897,29 +3872,6 @@ mod tests {
         let model = Model::default();
         assert!(!model.visible);
         assert_eq!(model.view, View::Status);
-    }
-
-    #[test]
-    fn feedback_banner_prefers_errors_and_ignores_empty_text() {
-        let mut model = Model::default();
-        assert_eq!(feedback_banner(&model), None);
-        model.notice = Some("Settings saved".to_owned());
-        assert_eq!(
-            feedback_banner(&model),
-            Some(FeedbackBanner::Notice("Settings saved".to_owned()))
-        );
-        model.error = Some("Could not connect".to_owned());
-        assert_eq!(
-            feedback_banner(&model),
-            Some(FeedbackBanner::Error("Could not connect".to_owned()))
-        );
-        model.error = Some("  ".to_owned());
-        assert_eq!(
-            feedback_banner(&model),
-            Some(FeedbackBanner::Notice("Settings saved".to_owned()))
-        );
-        model.notice = Some(String::new());
-        assert_eq!(feedback_banner(&model), None);
     }
 
     #[test]

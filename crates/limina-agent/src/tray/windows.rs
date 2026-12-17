@@ -1,7 +1,7 @@
 //! Windows notification-area icon and close-to-tray lifecycle.
 //!
 //! A dedicated thread owns a hidden window and its Win32 message loop, so the
-//! tray never blocks the eframe UI thread. Menu actions travel through the
+//! tray never blocks the egui UI thread. Menu actions travel through the
 //! same [`Action`] channel as the Linux tray; the model worker remains the only
 //! code that mutates [`Model`].
 

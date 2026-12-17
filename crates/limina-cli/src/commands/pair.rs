@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use limina_discovery::{DiscoverOptions, Discovered, InterfaceFilter};
 use limina_ipc::{Command, PairingTarget, Reply};
+use limina_proto::PeerId;
 
-use crate::cli::PairCommand;
+use crate::cli::{PairCommand, PairIntentArg};
 use crate::support::{
     fail, fail_for, fail_json, fail_json_value, fail_reply_for, fetch_status,
     fetch_status_detailed, hex, json_or_fail, send, send_and_print, send_reply, short_id,
@@ -23,36 +24,51 @@ pub(crate) async fn pair_command(
 ) -> ExitCode {
     match action {
         Some(PairCommand::Status { json }) => pair_status(socket, json),
-        Some(PairCommand::Start { listen, wait, json }) => send_pair_start(
-            socket,
-            &Command::PairStart {
-                listen,
-                intent: PairingTarget::Auto,
-            },
+        Some(PairCommand::Start {
+            listen,
+            intent,
+            network_id,
+            network_name,
             wait,
             json,
-        ),
+        }) => {
+            match resolve_pair_target(intent, network_id.as_deref(), network_name.as_deref(), None)
+            {
+                Ok(intent) => {
+                    send_pair_start(socket, &Command::PairStart { listen, intent }, wait, json)
+                }
+                Err(err) => fail_for(json, err),
+            }
+        }
         Some(PairCommand::Connect {
             connect,
             code,
             code_stdin,
             name,
+            intent,
+            network_id,
+            network_name,
+            expected_peer_id,
+            expected_session_id,
             json,
         }) => match default_pair_address(&connect)
             .and_then(|connect| resolve_pair_code(code, code_stdin).map(|code| (connect, code)))
-        {
-            Ok((connect, code)) => send_reply(
-                socket,
-                &Command::PairConnect {
+            .and_then(|(connect, code)| {
+                build_pair_connect_request(
                     connect,
                     code,
                     name,
-                    expected_peer_id: None,
-                    expected_session_id: None,
-                    intent: PairingTarget::Auto,
-                },
-                json,
-            ),
+                    PairConnectOptions {
+                        intent,
+                        network_id,
+                        network_name,
+                        expected_peer_id,
+                        expected_session_id,
+                    },
+                    None,
+                )
+            }) {
+            Ok(command) => send_reply(socket, &command, json),
             Err(err) => fail_for(json, err),
         },
         Some(PairCommand::Join {
@@ -62,24 +78,33 @@ pub(crate) async fn pair_command(
             code,
             code_stdin,
             name,
+            intent,
+            network_id,
+            network_name,
+            expected_peer_id,
+            expected_session_id,
             json,
         }) => {
             let (address, join_code) = normalize_join_positional(address, join_code);
             match resolve_pair_join_or_discover(address, join_code, connect, code, code_stdin, json)
                 .await
             {
-                Ok((connect, code)) => send_reply(
-                    socket,
-                    &Command::PairConnect {
-                        connect,
-                        code,
-                        name,
-                        expected_peer_id: None,
-                        expected_session_id: None,
-                        intent: PairingTarget::Auto,
+                Ok(resolved) => match build_pair_connect_request(
+                    resolved.connect,
+                    resolved.code,
+                    name,
+                    PairConnectOptions {
+                        intent,
+                        network_id,
+                        network_name,
+                        expected_peer_id,
+                        expected_session_id,
                     },
-                    json,
-                ),
+                    resolved.candidate.as_ref(),
+                ) {
+                    Ok(command) => send_reply(socket, &command, json),
+                    Err(err) => fail_for(json, err),
+                },
                 Err(err) => fail_for(json, err),
             }
         }
@@ -102,23 +127,131 @@ fn legacy_pair_command(
                 .to_owned(),
         );
     };
-    Ok(Command::PairConnect {
-        connect: default_pair_address(&connect)?,
+    build_pair_connect_request(
+        default_pair_address(&connect)?,
         code,
         name,
-        expected_peer_id: None,
-        expected_session_id: None,
-        intent: PairingTarget::Auto,
-    })
+        PairConnectOptions::default(),
+        None,
+    )
 }
 
 const PAIR_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PairingCandidate {
-    peer_id: String,
+    peer_id: PeerId,
+    pairing_session_id: Option<String>,
+    network_id: Option<String>,
     name: String,
     address: SocketAddr,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PairConnectOptions {
+    intent: Option<PairIntentArg>,
+    network_id: Option<String>,
+    network_name: Option<String>,
+    expected_peer_id: Option<PeerId>,
+    expected_session_id: Option<String>,
+}
+
+struct PairJoinTarget {
+    connect: String,
+    code: String,
+    candidate: Option<PairingCandidate>,
+}
+
+fn resolve_pair_target(
+    intent: Option<PairIntentArg>,
+    network_id: Option<&str>,
+    network_name: Option<&str>,
+    candidate_network_id: Option<&str>,
+) -> Result<PairingTarget, String> {
+    let network_id = network_id.map(str::trim).filter(|id| !id.is_empty());
+    let network_name = network_name.map(str::trim).filter(|name| !name.is_empty());
+    match intent {
+        None => {
+            if network_id.is_some() || network_name.is_some() {
+                return Err(
+                    "--network-id and --network-name require an explicit --intent".to_owned(),
+                );
+            }
+            Ok(candidate_network_id
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(|id| PairingTarget::JoinActiveNetwork {
+                    network_id: id.to_owned(),
+                })
+                .unwrap_or(PairingTarget::Auto))
+        }
+        Some(PairIntentArg::Auto) => {
+            if network_id.is_some() || network_name.is_some() {
+                return Err(
+                    "--network-id and --network-name cannot be used with --intent auto".to_owned(),
+                );
+            }
+            Ok(PairingTarget::Auto)
+        }
+        Some(PairIntentArg::JoinActive) => {
+            if network_name.is_some() {
+                return Err("--network-name is only valid with --intent create-new".to_owned());
+            }
+            let network_id = network_id
+                .or_else(|| {
+                    candidate_network_id
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                })
+                .ok_or_else(|| {
+                    "join-active intent requires --network-id or a discovered device on a network"
+                        .to_owned()
+                })?;
+            Ok(PairingTarget::JoinActiveNetwork {
+                network_id: network_id.to_owned(),
+            })
+        }
+        Some(PairIntentArg::CreateNew) => {
+            if network_id.is_some() {
+                return Err("--network-id is only valid with --intent join-active".to_owned());
+            }
+            let name = network_name
+                .ok_or_else(|| "create-new intent requires --network-name".to_owned())?;
+            Ok(PairingTarget::CreateNewNetwork {
+                name: name.to_owned(),
+            })
+        }
+    }
+}
+
+fn build_pair_connect_request(
+    connect: String,
+    code: String,
+    name: Option<String>,
+    options: PairConnectOptions,
+    candidate: Option<&PairingCandidate>,
+) -> Result<Command, String> {
+    let candidate_network_id = candidate.and_then(|candidate| candidate.network_id.as_deref());
+    let intent = resolve_pair_target(
+        options.intent,
+        options.network_id.as_deref(),
+        options.network_name.as_deref(),
+        candidate_network_id,
+    )?;
+    let expected_peer_id = options
+        .expected_peer_id
+        .or_else(|| candidate.map(|candidate| candidate.peer_id));
+    let expected_session_id = options
+        .expected_session_id
+        .or_else(|| candidate.and_then(|candidate| candidate.pairing_session_id.clone()));
+    Ok(Command::PairConnect {
+        connect,
+        code,
+        name,
+        expected_peer_id,
+        expected_session_id,
+        intent,
+    })
 }
 
 fn is_pair_code(value: &str) -> bool {
@@ -143,16 +276,26 @@ async fn resolve_pair_join_or_discover(
     code: Option<String>,
     code_stdin: bool,
     json: bool,
-) -> Result<(String, String), String> {
+) -> Result<PairJoinTarget, String> {
     if address.is_some() || connect.is_some() {
-        return resolve_pair_join(address, join_code, connect, code, code_stdin);
+        let (connect, code) = resolve_pair_join(address, join_code, connect, code, code_stdin)?;
+        return Ok(PairJoinTarget {
+            connect,
+            code,
+            candidate: None,
+        });
     }
     if join_code.is_some() && code.is_some() {
         return Err("provide exactly one pairing code source".to_owned());
     }
     let code = resolve_pair_code(join_code.or(code), code_stdin)?;
-    let address = discover_pairing_address(json).await?;
-    Ok((address.to_string(), code))
+    let candidate = discover_pairing_candidate(json).await?;
+    let connect = candidate.address.to_string();
+    Ok(PairJoinTarget {
+        connect,
+        code,
+        candidate: Some(candidate),
+    })
 }
 
 fn pairing_candidates(peers: &[Discovered]) -> Vec<PairingCandidate> {
@@ -166,15 +309,23 @@ fn pairing_candidates(peers: &[Discovered]) -> Vec<PairingCandidate> {
         {
             continue;
         }
-        let peer_id = hex(&announcement.peer_id.0);
-        if !seen.insert(peer_id.clone()) {
+        let peer_id = announcement.peer_id;
+        let peer_hex = hex(&peer_id.0);
+        if !seen.insert(peer_hex.clone()) {
             continue;
         }
         let name = announcement.name.trim();
         candidates.push(PairingCandidate {
-            peer_id: peer_id.clone(),
+            peer_id,
+            pairing_session_id: announcement.pairing_session_id.clone(),
+            network_id: announcement
+                .network_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
             name: if name.is_empty() {
-                short_id(&peer_id).to_owned()
+                short_id(&peer_hex).to_owned()
             } else {
                 name.to_owned()
             },
@@ -189,27 +340,28 @@ fn pairing_candidate_lines(candidates: &[PairingCandidate]) -> Vec<String> {
         .iter()
         .enumerate()
         .map(|(index, candidate)| {
+            let peer_hex = hex(&candidate.peer_id.0);
             format!(
                 "{}. {}  pair {}  {}",
                 index + 1,
                 candidate.name,
                 candidate.address,
-                short_id(&candidate.peer_id)
+                short_id(&peer_hex)
             )
         })
         .collect()
 }
 
-fn choose_pairing_candidate(
-    candidates: &[PairingCandidate],
+fn choose_pairing_candidate<'a>(
+    candidates: &'a [PairingCandidate],
     selection: Option<&str>,
-) -> Result<SocketAddr, String> {
+) -> Result<&'a PairingCandidate, String> {
     match candidates {
         [] => Err(
             "no device is showing a pairing code; run `limina pair start` on the other device or pass an address"
                 .to_owned(),
         ),
-        [candidate] if selection.is_none() => Ok(candidate.address),
+        [candidate] if selection.is_none() => Ok(candidate),
         _ => {
             let selection = selection.ok_or_else(|| {
                 format!(
@@ -228,12 +380,12 @@ fn choose_pairing_candidate(
                         candidates.len()
                     )
                 })?;
-            Ok(candidates[index - 1].address)
+            Ok(&candidates[index - 1])
         }
     }
 }
 
-async fn discover_pairing_address(json: bool) -> Result<SocketAddr, String> {
+async fn discover_pairing_candidate(json: bool) -> Result<PairingCandidate, String> {
     let peers = limina_discovery::discover_with(DiscoverOptions {
         timeout: PAIR_DISCOVERY_TIMEOUT,
         target: None,
@@ -248,7 +400,7 @@ async fn discover_pairing_address(json: bool) -> Result<SocketAddr, String> {
             pairing_candidate_lines(&candidates).join("\n")
         ));
     }
-    if candidates.len() > 1 {
+    let selected = if candidates.len() > 1 {
         for line in pairing_candidate_lines(&candidates) {
             eprintln!("{line}");
         }
@@ -260,10 +412,11 @@ async fn discover_pairing_address(json: bool) -> Result<SocketAddr, String> {
         std::io::stdin()
             .read_line(&mut line)
             .map_err(|err| format!("cannot read pairing selection: {err}"))?;
-        choose_pairing_candidate(&candidates, Some(&line))
+        choose_pairing_candidate(&candidates, Some(&line))?
     } else {
-        choose_pairing_candidate(&candidates, None)
-    }
+        choose_pairing_candidate(&candidates, None)?
+    };
+    Ok(selected.clone())
 }
 
 fn resolve_pair_join(
@@ -742,8 +895,9 @@ fn pairing_address(address: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::CommandLine;
+    use crate::cli::{Cli, CommandLine};
     use crate::test_support::{parse_cli, peer};
+    use clap::Parser;
     use limina_ipc::{PairingInfo, Status};
 
     #[test]
@@ -754,7 +908,8 @@ mod tests {
                 action: Some(PairCommand::Start {
                     listen: None,
                     wait: false,
-                    json: false
+                    json: false,
+                    ..
                 }),
                 ..
             }
@@ -765,7 +920,8 @@ mod tests {
                 action: Some(PairCommand::Start {
                     listen: Some(listen),
                     wait: false,
-                    json: false
+                    json: false,
+                    ..
                 }),
                 ..
             } if listen == "127.0.0.1:0"
@@ -778,6 +934,7 @@ mod tests {
                     code_stdin,
                     name,
                     json: false,
+                    ..
                 }),
             ..
         } = parse_cli(&[
@@ -840,6 +997,7 @@ mod tests {
                     code_stdin,
                     name: None,
                     json: false,
+                    ..
                 }),
             ..
         } = parse_cli(&["limina", "pair", "join", "192.0.2.20", "12345678"])
@@ -867,6 +1025,7 @@ mod tests {
                     code_stdin,
                     name: Some(name),
                     json,
+                    ..
                 }),
             ..
         } = parse_cli(&[
@@ -981,6 +1140,168 @@ mod tests {
     }
 
     #[test]
+    fn pair_connect_preserves_discovered_identity_and_intent() {
+        let network_id = "0123456789abcdef0123456789abcdef";
+        let session_id = "fedcba9876543210fedcba9876543210";
+        let mut announcement =
+            limina_discovery::Announcement::node(peer(2), "desk", 7381).with_pair_port(7382);
+        announcement.pairing_active = true;
+        announcement.pairing_expires_in_secs = Some(30);
+        announcement.pairing_session_id = Some(session_id.to_owned());
+        announcement.network_id = Some(network_id.to_owned());
+        announcement.network_name = Some("home".to_owned());
+        let peers = vec![Discovered {
+            announcement,
+            address: "192.0.2.20:7384".parse().expect("address"),
+        }];
+        let candidates = pairing_candidates(&peers);
+        let candidate = &candidates[0];
+        assert_eq!(candidate.peer_id, peer(2));
+        assert_eq!(candidate.pairing_session_id.as_deref(), Some(session_id));
+        assert_eq!(candidate.network_id.as_deref(), Some(network_id));
+        let command = build_pair_connect_request(
+            candidate.address.to_string(),
+            "12345678".to_owned(),
+            None,
+            PairConnectOptions::default(),
+            Some(candidate),
+        )
+        .expect("pair connect request");
+        assert_eq!(
+            command,
+            Command::PairConnect {
+                connect: "192.0.2.20:7382".to_owned(),
+                code: "12345678".to_owned(),
+                name: None,
+                expected_peer_id: Some(peer(2)),
+                expected_session_id: Some(session_id.to_owned()),
+                intent: PairingTarget::JoinActiveNetwork {
+                    network_id: network_id.to_owned(),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn pair_connect_flags_override_and_validate_intent() {
+        let network_id = "0123456789abcdef0123456789abcdef";
+        let session_id = "fedcba9876543210fedcba9876543210";
+        let mut announcement =
+            limina_discovery::Announcement::node(peer(2), "desk", 7381).with_pair_port(7382);
+        announcement.pairing_active = true;
+        announcement.pairing_session_id = Some(session_id.to_owned());
+        announcement.network_id = Some(network_id.to_owned());
+        let peers = vec![Discovered {
+            announcement,
+            address: "192.0.2.20:7384".parse().expect("address"),
+        }];
+        let candidate = pairing_candidates(&peers).remove(0);
+
+        let auto = build_pair_connect_request(
+            candidate.address.to_string(),
+            "12345678".to_owned(),
+            Some("laptop".to_owned()),
+            PairConnectOptions {
+                intent: Some(PairIntentArg::Auto),
+                ..PairConnectOptions::default()
+            },
+            Some(&candidate),
+        )
+        .expect("auto intent");
+        assert_eq!(
+            auto,
+            Command::PairConnect {
+                connect: "192.0.2.20:7382".to_owned(),
+                code: "12345678".to_owned(),
+                name: Some("laptop".to_owned()),
+                expected_peer_id: Some(peer(2)),
+                expected_session_id: Some(session_id.to_owned()),
+                intent: PairingTarget::Auto,
+            }
+        );
+
+        let explicit = build_pair_connect_request(
+            "192.0.2.30:7382".to_owned(),
+            "12345678".to_owned(),
+            None,
+            PairConnectOptions {
+                intent: Some(PairIntentArg::JoinActive),
+                network_id: Some(network_id.to_owned()),
+                expected_peer_id: Some(peer(3)),
+                expected_session_id: Some("explicit-session".to_owned()),
+                ..PairConnectOptions::default()
+            },
+            None,
+        )
+        .expect("explicit expectations");
+        assert_eq!(
+            explicit,
+            Command::PairConnect {
+                connect: "192.0.2.30:7382".to_owned(),
+                code: "12345678".to_owned(),
+                name: None,
+                expected_peer_id: Some(peer(3)),
+                expected_session_id: Some("explicit-session".to_owned()),
+                intent: PairingTarget::JoinActiveNetwork {
+                    network_id: network_id.to_owned(),
+                },
+            }
+        );
+
+        let missing_network = build_pair_connect_request(
+            "192.0.2.30:7382".to_owned(),
+            "12345678".to_owned(),
+            None,
+            PairConnectOptions {
+                intent: Some(PairIntentArg::JoinActive),
+                ..PairConnectOptions::default()
+            },
+            None,
+        )
+        .expect_err("join-active needs a network id");
+        assert!(missing_network.contains("--network-id"));
+
+        let missing_name = build_pair_connect_request(
+            "192.0.2.30:7382".to_owned(),
+            "12345678".to_owned(),
+            None,
+            PairConnectOptions {
+                intent: Some(PairIntentArg::CreateNew),
+                ..PairConnectOptions::default()
+            },
+            None,
+        )
+        .expect_err("create-new needs a network name");
+        assert!(missing_name.contains("--network-name"));
+
+        let created = build_pair_connect_request(
+            "192.0.2.30:7382".to_owned(),
+            "12345678".to_owned(),
+            None,
+            PairConnectOptions {
+                intent: Some(PairIntentArg::CreateNew),
+                network_name: Some(" Studio ".to_owned()),
+                ..PairConnectOptions::default()
+            },
+            None,
+        )
+        .expect("create-new intent");
+        assert_eq!(
+            created,
+            Command::PairConnect {
+                connect: "192.0.2.30:7382".to_owned(),
+                code: "12345678".to_owned(),
+                name: None,
+                expected_peer_id: None,
+                expected_session_id: None,
+                intent: PairingTarget::CreateNewNetwork {
+                    name: "Studio".to_owned(),
+                },
+            }
+        );
+    }
+
+    #[test]
     fn joins_with_code_only_and_chooses_a_unique_pairing_device() {
         assert_eq!(
             normalize_join_positional(Some("12345678".to_owned()), None),
@@ -1017,14 +1338,18 @@ mod tests {
         assert_eq!(candidates[0].name, "desk");
         assert_eq!(candidates[0].address, "192.0.2.20:7382".parse().unwrap());
         assert_eq!(
-            choose_pairing_candidate(&candidates[..1], None).expect("unique"),
+            choose_pairing_candidate(&candidates[..1], None)
+                .expect("unique")
+                .address,
             "192.0.2.20:7382".parse().unwrap()
         );
         let err = choose_pairing_candidate(&candidates, None).expect_err("multiple");
         assert!(err.contains("desk"));
         assert!(err.contains("tablet"));
         assert_eq!(
-            choose_pairing_candidate(&candidates, Some("2")).expect("second"),
+            choose_pairing_candidate(&candidates, Some("2"))
+                .expect("second")
+                .address,
             "192.0.2.21:7383".parse().unwrap()
         );
         assert!(choose_pairing_candidate(&candidates, Some("3")).is_err());
@@ -1209,5 +1534,112 @@ mod tests {
         assert_eq!(failure["error"], "pairing code expired");
         assert_eq!(failure["message"], "pairing code expired");
         assert_eq!(failure["status"]["pairing_result"], "Device added");
+    }
+
+    #[test]
+    fn parses_pair_intent_and_expectation_flags() {
+        let network_id = "0123456789abcdef0123456789abcdef";
+        let peer_hex = hex(&[0xab; 16]);
+        let session_id = "fedcba9876543210fedcba9876543210";
+        let CommandLine::Pair {
+            action:
+                Some(PairCommand::Join {
+                    intent,
+                    network_id: parsed_network_id,
+                    expected_peer_id,
+                    expected_session_id,
+                    ..
+                }),
+            ..
+        } = parse_cli(&[
+            "limina",
+            "pair",
+            "join",
+            "192.0.2.20",
+            "12345678",
+            "--intent",
+            "join-active",
+            "--network-id",
+            network_id,
+            "--expected-peer-id",
+            &peer_hex,
+            "--expected-session-id",
+            session_id,
+        ])
+        else {
+            panic!("pair join intent flags");
+        };
+        assert_eq!(intent, Some(PairIntentArg::JoinActive));
+        assert_eq!(parsed_network_id.as_deref(), Some(network_id));
+        assert_eq!(expected_peer_id, Some(peer(0xab)));
+        assert_eq!(expected_session_id.as_deref(), Some(session_id));
+
+        let CommandLine::Pair {
+            action:
+                Some(PairCommand::Start {
+                    intent,
+                    network_id,
+                    network_name,
+                    ..
+                }),
+            ..
+        } = parse_cli(&[
+            "limina",
+            "pair",
+            "start",
+            "--intent",
+            "create-new",
+            "--network-name",
+            "Home",
+        ])
+        else {
+            panic!("pair start intent flags");
+        };
+        assert_eq!(intent, Some(PairIntentArg::CreateNew));
+        assert_eq!(network_id, None);
+        assert_eq!(network_name.as_deref(), Some("Home"));
+
+        let CommandLine::Pair {
+            action: Some(PairCommand::Connect { intent, .. }),
+            ..
+        } = parse_cli(&[
+            "limina",
+            "pair",
+            "connect",
+            "--connect",
+            "192.0.2.20:7382",
+            "--code",
+            "12345678",
+            "--intent",
+            "auto",
+        ])
+        else {
+            panic!("pair connect intent flags");
+        };
+        assert_eq!(intent, Some(PairIntentArg::Auto));
+        assert!(
+            Cli::try_parse_from([
+                "limina",
+                "pair",
+                "join",
+                "192.0.2.20",
+                "12345678",
+                "--intent",
+                "bogus"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "limina",
+                "pair",
+                "join",
+                "192.0.2.20",
+                "12345678",
+                "--expected-peer-id",
+                "not-hex"
+            ])
+            .is_err()
+        );
     }
 }
