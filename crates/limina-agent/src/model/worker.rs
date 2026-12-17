@@ -70,6 +70,7 @@ async fn cancel_pair_quiet(socket: &Path, model: &Arc<Mutex<Model>>) {
         if let Ok(mut model) = model.lock() {
             model.busy = false;
             model.pairing_start_pending = false;
+            model.pairing_stage = PairingStage::None;
             model.pairing = None;
             model.pairing_expired = false;
         }
@@ -126,6 +127,31 @@ pub(crate) fn log_tail(text: &str, max_lines: usize) -> String {
     lines[start..].join("\n")
 }
 
+fn apply_status_update(
+    model: &Arc<Mutex<Model>>,
+    status: Box<Status>,
+    backend: Option<ControlBackend>,
+) -> bool {
+    #[cfg(windows)]
+    let visual_cue = status
+        .visual_cues
+        .then(|| status.visual_cue.clone())
+        .flatten();
+    let retry_resume = model
+        .lock()
+        .map(|mut model| {
+            apply_server_status(&mut model, *status, backend);
+            model.auto_resume_pending
+                && !model.server.status.enabled
+                && model.link_error.is_none()
+                && !model.server.status.local_peer_id.is_empty()
+        })
+        .unwrap_or(false);
+    #[cfg(windows)]
+    crate::platform::notify_visual_cue(visual_cue.as_ref());
+    retry_resume
+}
+
 async fn run_pending_control(
     socket: &Path,
     model: &Arc<Mutex<Model>>,
@@ -149,21 +175,44 @@ async fn run_pending_control(
                 let Some(incoming) = incoming else {
                     break None;
                 };
-                if matches!(incoming, Action::Quit) {
-                    break None;
+                match incoming {
+                    Action::StatusUpdate { status, backend } => {
+                        let retry_resume = apply_status_update(model, status, backend);
+                        if retry_resume {
+                            let socket = socket.to_path_buf();
+                            let model = Arc::clone(model);
+                            let repaint = Arc::clone(repaint);
+                            tokio::spawn(async move {
+                                attempt_resume(&socket, &model).await;
+                                wake(&repaint, false);
+                            });
+                        }
+                        wake(repaint, false);
+                        continue;
+                    }
+                    Action::StatusSubscriptionError(err) => {
+                        if let Ok(mut model) = model.lock() {
+                            apply_status_disconnect(&mut model, err);
+                        }
+                        wake(repaint, false);
+                        continue;
+                    }
+                    Action::Quit => break None,
+                    incoming => {
+                        let incoming_pending = pending_action_for(&incoming);
+                        if incoming_pending.as_ref() == Some(&pending) {
+                            continue;
+                        }
+                        if let Some(incoming_pending) = incoming_pending
+                            && queued.iter().any(|queued_action| {
+                                pending_action_for(queued_action).as_ref() == Some(&incoming_pending)
+                            })
+                        {
+                            continue;
+                        }
+                        queued.push_back(incoming);
+                    }
                 }
-                let incoming_pending = pending_action_for(&incoming);
-                if incoming_pending.as_ref() == Some(&pending) {
-                    continue;
-                }
-                if let Some(incoming_pending) = incoming_pending
-                    && queued.iter().any(|queued_action| {
-                        pending_action_for(queued_action).as_ref() == Some(&incoming_pending)
-                    })
-                {
-                    continue;
-                }
-                queued.push_back(incoming);
             }
         }
     };
@@ -209,7 +258,8 @@ pub async fn worker(
     let status_task = tokio::spawn(async move {
         let mut last_error: Option<String> = None;
         loop {
-            match status_subscription_once(&status_socket, &status_actions).await {
+            let mut on_status = || last_error = None;
+            match status_subscription_once(&status_socket, &status_actions, &mut on_status).await {
                 Ok(()) => last_error = None,
                 Err(err) => {
                     if last_error.as_deref() != Some(err.as_str()) {
@@ -678,44 +728,76 @@ pub async fn worker(
                 }
             }
             Action::SetDeviceName(name) => {
-                set_device_name(&socket, &model, name).await;
+                let socket = socket.clone();
+                let model = Arc::clone(&model);
+                let repaint = Arc::clone(&repaint);
+                tokio::spawn(async move {
+                    set_device_name(&socket, &model, name).await;
+                    refresh(&socket, &model).await;
+                    wake(&repaint, false);
+                });
             }
             Action::IdentifyScreen { peer, output } => {
-                let result = control(
-                    &socket,
-                    &Command::IdentifyScreen {
-                        target: Some(peer),
-                        output,
-                    },
-                )
-                .await;
-                if let Ok(mut model) = model.lock() {
-                    match result {
-                        Ok(reply) if reply.ok => {
-                            model.error = None;
-                            model.notice = Some(reply.message);
+                let socket = socket.clone();
+                let model = Arc::clone(&model);
+                let repaint = Arc::clone(&repaint);
+                tokio::spawn(async move {
+                    let result = control(
+                        &socket,
+                        &Command::IdentifyScreen {
+                            target: Some(peer),
+                            output,
+                        },
+                    )
+                    .await;
+                    if let Ok(mut model) = model.lock() {
+                        match result {
+                            Ok(reply) if reply.ok => {
+                                model.error = None;
+                                model.notice = Some(t(Key::NoticeScreenCueSent).to_owned());
+                            }
+                            Ok(reply) => model.error = Some(reply_error_text(&reply)),
+                            Err(err) => model.error = Some(err),
                         }
-                        Ok(reply) => model.error = Some(reply.message),
-                        Err(err) => model.error = Some(err),
                     }
-                }
+                    wake(&repaint, false);
+                });
             }
             Action::SetEdgeSuppress(suppressed) => {
-                let result = control(&socket, &Command::SetEdgeSuppress { suppressed }).await;
-                if let Ok(mut model) = model.lock() {
-                    match result {
-                        Ok(reply) if reply.ok => {
-                            model.error = None;
-                            model.notice = Some(reply.message);
+                let socket = socket.clone();
+                let model = Arc::clone(&model);
+                let repaint = Arc::clone(&repaint);
+                tokio::spawn(async move {
+                    let result = control(&socket, &Command::SetEdgeSuppress { suppressed }).await;
+                    if let Ok(mut model) = model.lock() {
+                        match result {
+                            Ok(reply) if reply.ok => {
+                                model.error = None;
+                                model.notice = Some(
+                                    t(if suppressed {
+                                        Key::NoticeEdgePaused
+                                    } else {
+                                        Key::NoticeEdgeResumed
+                                    })
+                                    .to_owned(),
+                                );
+                            }
+                            Ok(reply) => model.error = Some(reply_error_text(&reply)),
+                            Err(err) => model.error = Some(err),
                         }
-                        Ok(reply) => model.error = Some(reply_error_text(&reply)),
-                        Err(err) => model.error = Some(err),
                     }
-                }
-                refresh(&socket, &model).await;
+                    refresh(&socket, &model).await;
+                    wake(&repaint, false);
+                });
             }
             Action::UpdateSettings(patch) => {
-                update_settings(&socket, &model, patch).await;
+                let socket = socket.clone();
+                let model = Arc::clone(&model);
+                let repaint = Arc::clone(&repaint);
+                tokio::spawn(async move {
+                    update_settings(&socket, &model, patch).await;
+                    wake(&repaint, false);
+                });
             }
             Action::ShowNetworks => {
                 if let Ok(mut model) = model.lock() {
@@ -797,47 +879,59 @@ pub async fn worker(
                 expected_network_id,
                 expected_revision,
             } => {
-                let reset_network = expected_network_id.clone();
-                let reset_revision = expected_revision;
-                let result = control(
-                    &socket,
-                    &Command::SetTopology {
-                        topology,
-                        expected_network_id,
-                        expected_revision,
-                    },
-                )
-                .await;
-                match result {
-                    Ok(reply) if reply.ok => {
-                        if let Ok(mut model) = model.lock() {
-                            model.error = None;
-                            model.notice = Some(t(Key::NoticeTopologyUpdated).to_owned());
+                let socket = socket.clone();
+                let model = Arc::clone(&model);
+                let repaint = Arc::clone(&repaint);
+                tokio::spawn(async move {
+                    let reset_network = expected_network_id.clone();
+                    let reset_revision = expected_revision;
+                    let result = control(
+                        &socket,
+                        &Command::SetTopology {
+                            topology,
+                            expected_network_id,
+                            expected_revision,
+                        },
+                    )
+                    .await;
+                    match result {
+                        Ok(reply) if reply.ok => {
+                            if let Ok(mut model) = model.lock() {
+                                model.error = None;
+                                model.notice = Some(t(Key::NoticeTopologyUpdated).to_owned());
+                            }
                         }
+                        Ok(reply) => set_topology_error(
+                            &model,
+                            reply_error_text(&reply),
+                            reset_network,
+                            reset_revision,
+                        ),
+                        Err(err) => set_topology_error(&model, err, reset_network, reset_revision),
                     }
-                    Ok(reply) => set_topology_error(
-                        &model,
-                        reply_error_text(&reply),
-                        reset_network,
-                        reset_revision,
-                    ),
-                    Err(err) => set_topology_error(&model, err, reset_network, reset_revision),
-                }
-                refresh(&socket, &model).await;
+                    refresh(&socket, &model).await;
+                    wake(&repaint, false);
+                });
             }
             Action::NetworkCreate => {
-                let result = control(&socket, &Command::NetworkCreate { name: None }).await;
-                match result {
-                    Ok(reply) if reply.ok => {
-                        if let Ok(mut model) = model.lock() {
-                            model.error = None;
-                            model.notice = Some(t(Key::NoticeNetworkCreated).to_owned());
+                let socket = socket.clone();
+                let model = Arc::clone(&model);
+                let repaint = Arc::clone(&repaint);
+                tokio::spawn(async move {
+                    let result = control(&socket, &Command::NetworkCreate { name: None }).await;
+                    match result {
+                        Ok(reply) if reply.ok => {
+                            if let Ok(mut model) = model.lock() {
+                                model.error = None;
+                                model.notice = Some(t(Key::NoticeNetworkCreated).to_owned());
+                            }
                         }
+                        Ok(reply) => set_error(&model, reply_error_text(&reply)),
+                        Err(err) => set_error(&model, err),
                     }
-                    Ok(reply) => set_error(&model, reply_error_text(&reply)),
-                    Err(err) => set_error(&model, err),
-                }
-                refresh(&socket, &model).await;
+                    refresh(&socket, &model).await;
+                    wake(&repaint, false);
+                });
             }
             Action::NetworkActivate(id) => {
                 let label = model
@@ -845,18 +939,24 @@ pub async fn worker(
                     .map(|model| network_display_name(&model, &id))
                     .unwrap_or_else(|_| id.clone());
                 let notice = i18n::format(Key::NoticeNetworkActivated, &[("network", &label)]);
-                let result = control(&socket, &Command::NetworkActivate { id }).await;
-                match result {
-                    Ok(reply) if reply.ok => {
-                        if let Ok(mut model) = model.lock() {
-                            model.error = None;
-                            model.notice = Some(notice);
+                let socket = socket.clone();
+                let model = Arc::clone(&model);
+                let repaint = Arc::clone(&repaint);
+                tokio::spawn(async move {
+                    let result = control(&socket, &Command::NetworkActivate { id }).await;
+                    match result {
+                        Ok(reply) if reply.ok => {
+                            if let Ok(mut model) = model.lock() {
+                                model.error = None;
+                                model.notice = Some(notice);
+                            }
                         }
+                        Ok(reply) => set_error(&model, reply_error_text(&reply)),
+                        Err(err) => set_error(&model, err),
                     }
-                    Ok(reply) => set_error(&model, reply_error_text(&reply)),
-                    Err(err) => set_error(&model, err),
-                }
-                refresh(&socket, &model).await;
+                    refresh(&socket, &model).await;
+                    wake(&repaint, false);
+                });
             }
             Action::NetworkLeave(network) => {
                 let label = model
@@ -864,18 +964,24 @@ pub async fn worker(
                     .map(|model| network_display_name(&model, &network))
                     .unwrap_or_else(|_| network.clone());
                 let notice = i18n::format(Key::NoticeNetworkLeft, &[("network", &label)]);
-                let result = control(&socket, &Command::NetworkLeave { network }).await;
-                match result {
-                    Ok(reply) if reply.ok => {
-                        if let Ok(mut model) = model.lock() {
-                            model.error = None;
-                            model.notice = Some(notice);
+                let socket = socket.clone();
+                let model = Arc::clone(&model);
+                let repaint = Arc::clone(&repaint);
+                tokio::spawn(async move {
+                    let result = control(&socket, &Command::NetworkLeave { network }).await;
+                    match result {
+                        Ok(reply) if reply.ok => {
+                            if let Ok(mut model) = model.lock() {
+                                model.error = None;
+                                model.notice = Some(notice);
+                            }
                         }
+                        Ok(reply) => set_error(&model, reply_error_text(&reply)),
+                        Err(err) => set_error(&model, err),
                     }
-                    Ok(reply) => set_error(&model, reply_error_text(&reply)),
-                    Err(err) => set_error(&model, err),
-                }
-                refresh(&socket, &model).await;
+                    refresh(&socket, &model).await;
+                    wake(&repaint, false);
+                });
             }
             Action::NetworkClose(network) => {
                 let label = model
@@ -883,32 +989,50 @@ pub async fn worker(
                     .map(|model| network_display_name(&model, &network))
                     .unwrap_or_else(|_| network.clone());
                 let notice = i18n::format(Key::NoticeNetworkClosed, &[("network", &label)]);
-                let result = control(&socket, &Command::NetworkClose { network }).await;
-                match result {
-                    Ok(reply) if reply.ok => {
-                        if let Ok(mut model) = model.lock() {
-                            model.error = None;
-                            model.notice = Some(notice);
+                let socket = socket.clone();
+                let model = Arc::clone(&model);
+                let repaint = Arc::clone(&repaint);
+                tokio::spawn(async move {
+                    let result = control(&socket, &Command::NetworkClose { network }).await;
+                    match result {
+                        Ok(reply) if reply.ok => {
+                            if let Ok(mut model) = model.lock() {
+                                model.error = None;
+                                model.notice = Some(notice);
+                            }
                         }
+                        Ok(reply) => set_error(&model, reply_error_text(&reply)),
+                        Err(err) => set_error(&model, err),
                     }
-                    Ok(reply) => set_error(&model, reply_error_text(&reply)),
-                    Err(err) => set_error(&model, err),
-                }
-                refresh(&socket, &model).await;
+                    refresh(&socket, &model).await;
+                    wake(&repaint, false);
+                });
             }
             Action::NetworkRename(name) => {
-                if let Ok(mut model) = model.lock() {
-                    model.busy = true;
-                }
-                rename_network(&socket, &model, name).await;
-                refresh(&socket, &model).await;
+                let socket = socket.clone();
+                let model = Arc::clone(&model);
+                let repaint = Arc::clone(&repaint);
+                tokio::spawn(async move {
+                    if let Ok(mut model) = model.lock() {
+                        model.busy = true;
+                    }
+                    rename_network(&socket, &model, name).await;
+                    refresh(&socket, &model).await;
+                    wake(&repaint, false);
+                });
             }
             Action::NetworkRemoveMember {
                 network_id,
                 peer_id,
             } => {
-                remove_network_member(&socket, &model, network_id, peer_id).await;
-                refresh(&socket, &model).await;
+                let socket = socket.clone();
+                let model = Arc::clone(&model);
+                let repaint = Arc::clone(&repaint);
+                tokio::spawn(async move {
+                    remove_network_member(&socket, &model, network_id, peer_id).await;
+                    refresh(&socket, &model).await;
+                    wake(&repaint, false);
+                });
             }
             Action::CheckForUpdate => {
                 let start = model
@@ -1019,12 +1143,31 @@ pub async fn worker(
                     model.address = address.clone();
                     model.busy = true;
                     model.pairing_start_pending = false;
+                    model.pairing_stage = PairingStage::Connecting;
                     model.error = None;
                 }
                 pairing_token = pairing_token.wrapping_add(1);
                 let token = pairing_token;
                 let socket = socket.clone();
                 let actions_tx = actions_tx.clone();
+                let stage_actions = actions_tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    if stage_actions
+                        .send(Action::PairingStage {
+                            token,
+                            stage: PairingStage::Verifying,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    let _ = stage_actions.send(Action::PairingStage {
+                        token,
+                        stage: PairingStage::Syncing,
+                    });
+                });
                 tokio::spawn(async move {
                     let result = control(
                         &socket,
@@ -1044,9 +1187,22 @@ pub async fn worker(
                     });
                 });
             }
+            Action::PairingStage { token, stage } => {
+                if token == pairing_token
+                    && let Ok(mut model) = model.lock()
+                    && model.busy
+                    && model.pairing_stage != PairingStage::None
+                {
+                    model.pairing_stage = stage;
+                    wake(&repaint, true);
+                }
+            }
             Action::PairConnectResult { token, result } => {
                 let mut resume_scan = false;
                 if token == pairing_token {
+                    if let Ok(mut model) = model.lock() {
+                        model.pairing_stage = PairingStage::None;
+                    }
                     match *result {
                         Ok(reply) => {
                             if reply.code == Some(ReplyCode::PairingCancelled) {
@@ -1094,32 +1250,20 @@ pub async fn worker(
                 }
             }
             Action::StatusUpdate { status, backend } => {
-                #[cfg(windows)]
-                let visual_cue = status
-                    .visual_cues
-                    .then(|| status.visual_cue.clone())
-                    .flatten();
-                let retry_resume = model
-                    .lock()
-                    .map(|mut model| {
-                        apply_server_status(&mut model, *status, backend);
-                        model.auto_resume_pending
-                            && !model.server.status.enabled
-                            && model.link_error.is_none()
-                            && !model.server.status.local_peer_id.is_empty()
-                    })
-                    .unwrap_or(false);
-                #[cfg(windows)]
-                crate::platform::notify_visual_cue(visual_cue.as_ref());
+                let retry_resume = apply_status_update(&model, status, backend);
                 if retry_resume {
-                    attempt_resume(&socket, &model).await;
+                    let socket = socket.clone();
+                    let model = Arc::clone(&model);
+                    let repaint = Arc::clone(&repaint);
+                    tokio::spawn(async move {
+                        attempt_resume(&socket, &model).await;
+                        wake(&repaint, false);
+                    });
                 }
             }
             Action::StatusSubscriptionError(err) => {
                 if let Ok(mut model) = model.lock() {
-                    model.link_error = Some(err);
-                    model.busy = false;
-                    model.server.status.connected = false;
+                    apply_status_disconnect(&mut model, err);
                 }
             }
             Action::Quit => quit_requested = true,
@@ -1420,5 +1564,78 @@ mod tests {
             .expect("Action::Quit must cancel the in-flight control wait")
             .expect("worker task");
         assert!(model.lock().expect("model mutex").pending_action.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn status_stream_reports_updates_before_disconnect_error() {
+        use limina_ipc::Reply;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept status stream");
+            let (read, mut write) = tokio::io::split(stream);
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("read hello");
+            assert!(
+                line.contains("\"cmd\":\"hello\""),
+                "unexpected hello: {line}"
+            );
+            let hello =
+                serde_json::to_string(&Reply::ok("hello", None)).expect("hello reply") + "\n";
+            write
+                .write_all(hello.as_bytes())
+                .await
+                .expect("write hello");
+            line.clear();
+            reader
+                .read_line(&mut line)
+                .await
+                .expect("read status subscribe");
+            assert!(
+                line.contains("\"cmd\":\"status_subscribe\""),
+                "unexpected subscribe: {line}"
+            );
+            let initial = Status {
+                local_peer_id: "peer-1".to_owned(),
+                ..Default::default()
+            };
+            let reply = serde_json::to_string(&Reply::ok("status subscribed", Some(initial)))
+                .expect("subscribe reply")
+                + "\n";
+            write
+                .write_all(reply.as_bytes())
+                .await
+                .expect("write subscribe");
+            let update = serde_json::to_string(&Status {
+                local_peer_id: "peer-2".to_owned(),
+                ..Default::default()
+            })
+            .expect("status update");
+            write
+                .write_all(format!("{update}\n").as_bytes())
+                .await
+                .expect("write status update");
+            write.flush().await.expect("flush status updates");
+        });
+
+        let (actions_tx, mut actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut callbacks = 0usize;
+        let result = status_subscription_once(&socket, &actions_tx, &mut || callbacks += 1).await;
+        assert!(result.is_err(), "closing stream must report an error");
+        assert_eq!(callbacks, 2);
+        let mut peers = Vec::new();
+        while let Ok(action) = actions_rx.try_recv() {
+            match action {
+                Action::StatusUpdate { status, .. } => peers.push(status.local_peer_id),
+                other => panic!("unexpected action: {other:?}"),
+            }
+        }
+        assert_eq!(peers, ["peer-1", "peer-2"]);
+        server.await.expect("mock status server");
     }
 }

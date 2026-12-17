@@ -89,6 +89,7 @@ async fn control_inner_with_backend(
 pub(super) async fn status_subscription_once(
     socket: &Path,
     actions: &tokio::sync::mpsc::UnboundedSender<Action>,
+    on_status: &mut impl FnMut(),
 ) -> Result<(), String> {
     let (mut client, backend) = connect_control(socket).await?;
     let reply = tokio::time::timeout(
@@ -101,10 +102,16 @@ pub(super) async fn status_subscription_once(
         return Err(reply_error_text(&reply));
     }
     if let Some(status) = reply.status {
-        let _ = actions.send(Action::StatusUpdate {
-            status: Box::new(status),
-            backend: Some(backend),
-        });
+        if actions
+            .send(Action::StatusUpdate {
+                status: Box::new(status),
+                backend: Some(backend),
+            })
+            .is_err()
+        {
+            return Ok(());
+        }
+        on_status();
     }
     loop {
         let mut line = String::new();
@@ -126,6 +133,7 @@ pub(super) async fn status_subscription_once(
         {
             return Ok(());
         }
+        on_status();
     }
 }
 
@@ -475,6 +483,20 @@ pub(super) fn set_visible(model: &Arc<Mutex<Model>>, visible: bool) {
     }
 }
 
+pub(super) fn apply_status_disconnect(model: &mut Model, err: String) {
+    model.link_error = Some(err);
+    model.busy = false;
+    model.pairing = None;
+    model.pairing_start_pending = false;
+    model.pairing_expired = false;
+    model.pairing_stage = PairingStage::None;
+    model.pending_action = None;
+    model.server.status.connected = false;
+    model.server.status.pairing_active = false;
+    model.server.status.pairing = None;
+    model.server.status.local_peer_id.clear();
+}
+
 pub(super) async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
     #[cfg(windows)]
     refresh_windows_probes(model).await;
@@ -491,10 +513,7 @@ pub(super) async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
         }
         Err(err) => {
             if let Ok(mut model) = model.lock() {
-                model.link_error = Some(err);
-                model.busy = false;
-                model.pairing = None;
-                model.server.status.connected = false;
+                apply_status_disconnect(&mut model, err);
             }
         }
     }
@@ -562,6 +581,7 @@ pub(super) fn show_pair(model: &Arc<Mutex<Model>>, mode: PairingMode) {
         }
         set_view(&mut model, View::Pairing);
         model.pairing_mode = mode;
+        model.pairing_stage = PairingStage::None;
         model.error = None;
         reset_discovery(&mut model);
     }
@@ -571,6 +591,7 @@ pub(super) fn begin_pairing_start(model: &Arc<Mutex<Model>>) {
     if let Ok(mut model) = model.lock() {
         model.busy = true;
         model.pairing_start_pending = true;
+        model.pairing_stage = PairingStage::None;
         model.error = None;
         reset_discovery(&mut model);
     }
@@ -648,6 +669,7 @@ pub(super) async fn cancel(socket: &Path, model: &Arc<Mutex<Model>>) {
     if let Ok(mut model) = model.lock() {
         model.busy = false;
         model.pairing_start_pending = false;
+        model.pairing_stage = PairingStage::None;
         if result.is_ok() {
             model.pairing = None;
             model.pairing_expired = false;
@@ -850,6 +872,9 @@ pub(super) async fn update_settings(
     model: &Arc<Mutex<Model>>,
     patch: SettingsPatch,
 ) {
+    let original_patch = patch.clone();
+    #[cfg(windows)]
+    let mut patch = patch;
     #[cfg(windows)]
     {
         let commands = elevated_settings_commands(&patch);
@@ -882,17 +907,37 @@ pub(super) async fn update_settings(
                         model.draft.touch_receiver();
                     }
                 }
-            } else if let Ok(mut model) = model.lock() {
-                model.error = None;
-                let status = model.server.status.clone();
-                let before = model.draft.receiver.clone();
-                model.draft.receiver.sync_after_patch(&status, &patch);
-                if model.draft.receiver != before {
-                    model.draft.touch_receiver();
-                }
-                model.notice = Some(t(Key::SettingsSaved).to_owned());
+                return;
             }
-            return;
+            // The elevated helper already applied these opt-in fields. Strip
+            // only the handled fields and continue with the ordinary fields in
+            // the same user patch instead of returning early.
+            if patch.allow_admin_windows == Some(true) {
+                patch.allow_admin_windows = None;
+            }
+            if patch.remote_unlock == Some(true) {
+                patch.remote_unlock = None;
+            }
+            let has_remaining_fields = serde_json::to_value(&patch)
+                .ok()
+                .and_then(|value| value.as_object().map(|object| !object.is_empty()))
+                .unwrap_or(true);
+            if !has_remaining_fields {
+                if let Ok(mut model) = model.lock() {
+                    model.error = None;
+                    let status = model.server.status.clone();
+                    let before = model.draft.receiver.clone();
+                    model
+                        .draft
+                        .receiver
+                        .sync_after_patch(&status, &original_patch);
+                    if model.draft.receiver != before {
+                        model.draft.touch_receiver();
+                    }
+                    model.notice = Some(t(Key::SettingsSaved).to_owned());
+                }
+                return;
+            }
         }
     }
     let result = control(
@@ -913,7 +958,10 @@ pub(super) async fn update_settings(
         if let Ok(mut model) = model.lock() {
             let status = model.server.status.clone();
             let before = model.draft.receiver.clone();
-            model.draft.receiver.sync_after_patch(&status, &patch);
+            model
+                .draft
+                .receiver
+                .sync_after_patch(&status, &original_patch);
             if model.draft.receiver != before {
                 model.draft.touch_receiver();
             }

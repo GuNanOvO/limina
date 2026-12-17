@@ -545,6 +545,9 @@ network_resumed = "Network resumed"
 reconnected = "Reconnected"
 now_controlling = "Using {device}"
 returned_local = "Back on this device"
+screen_cue_sent = "Screen cue sent"
+edge_paused = "Edge switching paused"
+edge_resumed = "Edge switching resumed"
 
 [error]
 status_stream_closed = "Connection to Limina was lost; retrying…"

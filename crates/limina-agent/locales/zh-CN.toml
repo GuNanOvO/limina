@@ -545,6 +545,9 @@ network_resumed = "网络已恢复"
 reconnected = "已重新连接"
 now_controlling = "正在使用 {device}"
 returned_local = "已回到本机"
+screen_cue_sent = "已发送屏幕提示"
+edge_paused = "边缘切换已暂停"
+edge_resumed = "边缘切换已恢复"
 
 [error]
 status_stream_closed = "与 Limina 的连接已断开，正在重试…"

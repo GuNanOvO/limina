@@ -87,6 +87,15 @@ pub enum PairingMode {
     JoinDevice,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PairingStage {
+    #[default]
+    None,
+    Connecting,
+    Verifying,
+    Syncing,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingAction {
     Away,
@@ -140,6 +149,7 @@ pub struct Model {
     pub pairing_expired: bool,
     pub pairing_start_pending: bool,
     pub pairing_mode: PairingMode,
+    pub pairing_stage: PairingStage,
     pub pairing_auto_address: Option<String>,
     pub pending_action: Option<PendingAction>,
     pub busy: bool,
@@ -1000,6 +1010,7 @@ impl Default for Model {
             pairing_expired: false,
             pairing_start_pending: false,
             pairing_mode: PairingMode::default(),
+            pairing_stage: PairingStage::default(),
             pairing_auto_address: None,
             pending_action: None,
             busy: false,
@@ -1110,6 +1121,10 @@ pub enum Action {
     PairConnectResult {
         token: u64,
         result: Box<Result<Reply, String>>,
+    },
+    PairingStage {
+        token: u64,
+        stage: PairingStage,
     },
     Quit,
     RequestQuit,
@@ -1523,6 +1538,7 @@ pub fn action_clears_notice(action: &Action) -> bool {
             | Action::Discovered { .. }
             | Action::PairStartResult { .. }
             | Action::PairConnectResult { .. }
+            | Action::PairingStage { .. }
             | Action::UpdateCheckResult { .. }
             | Action::LoadNodeLog
             | Action::LoadLocalLog(_)
@@ -4645,5 +4661,66 @@ mod tests {
             ..ReceiverSettings::default()
         };
         assert!(unsafe_single.edge_suppress_settings_error().is_some());
+    }
+
+    #[test]
+    fn status_disconnect_clears_pairing_pending_and_offline_marker() {
+        let mut model = Model {
+            pairing: Some(PairingInfo {
+                code: "12345678".to_owned(),
+                address: "127.0.0.1:7382".to_owned(),
+                network_id: None,
+                network_name: None,
+                expires_at_unix_ms: None,
+                source: None,
+                single_use: true,
+            }),
+            pairing_start_pending: true,
+            pairing_expired: true,
+            pairing_stage: PairingStage::Syncing,
+            pending_action: Some(PendingAction::Away),
+            busy: true,
+            server: ServerState {
+                status: Status {
+                    local_peer_id: "peer-local".to_owned(),
+                    connected: true,
+                    pairing_active: true,
+                    pairing: Some(PairingInfo {
+                        code: "87654321".to_owned(),
+                        address: "127.0.0.1:7382".to_owned(),
+                        network_id: None,
+                        network_name: None,
+                        expires_at_unix_ms: None,
+                        source: None,
+                        single_use: true,
+                    }),
+                    ..Default::default()
+                },
+            },
+            ..Default::default()
+        };
+
+        apply_status_disconnect(&mut model, "stream closed".to_owned());
+
+        assert_eq!(model.link_error.as_deref(), Some("stream closed"));
+        assert!(!model.busy);
+        assert!(model.pairing.is_none());
+        assert!(!model.pairing_start_pending);
+        assert!(!model.pairing_expired);
+        assert_eq!(model.pairing_stage, PairingStage::None);
+        assert!(model.pending_action.is_none());
+        assert!(!model.server.status.connected);
+        assert!(!model.server.status.pairing_active);
+        assert!(model.server.status.pairing.is_none());
+        assert!(model.server.status.local_peer_id.is_empty());
+
+        let status = Status {
+            local_peer_id: "peer-local".to_owned(),
+            connected: true,
+            ..Default::default()
+        };
+        apply_server_status(&mut model, status.clone(), None);
+        assert!(model.link_error.is_none());
+        assert_eq!(model.draft.receiver, ReceiverSettings::from_status(&status));
     }
 }
