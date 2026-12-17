@@ -92,13 +92,7 @@ pub(super) async fn run_inner(
     fs::create_dir_all(&paths.runtime_dir)?;
     let settings_path = paths.settings_path();
     #[allow(unused_mut)]
-    let mut settings = match LocalSettings::load(&settings_path) {
-        Ok(settings) => settings,
-        Err(err) => {
-            tracing::warn!(target: "limina_node::runtime", %err, "local settings invalid; using defaults");
-            LocalSettings::default()
-        }
-    };
+    let mut settings = LocalSettings::load(&settings_path)?;
     #[cfg(windows)]
     if !settings.allow_admin_windows {
         settings.remote_unlock = false;

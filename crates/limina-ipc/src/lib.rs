@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Version of the daemon/client control protocol. Clients send
 /// [`Command::Hello`] before any operational command on every new connection.
-pub const IPC_PROTOCOL_VERSION: u16 = 1;
+pub const IPC_PROTOCOL_VERSION: u16 = 2;
 
 /// Human-readable message returned when an upgraded or stale client speaks a
 /// different control protocol version.

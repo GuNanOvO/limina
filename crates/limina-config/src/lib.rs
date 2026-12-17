@@ -24,7 +24,7 @@ const TLS_CERT_FILE: &str = "tls.cert";
 const TLS_KEY_FILE: &str = "tls.key";
 const STATE_LOCK_FILE: &str = "state.lock";
 /// Current on-disk schema for peers, networks, and local settings.
-pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 pub const MAX_PEER_NAME: usize = 128;
 const MAX_PEER_ADDRESS: usize = 256;
 
@@ -50,7 +50,11 @@ pub enum ConfigError {
     NetworkClosed,
     Tls(limina_tls::TlsError),
     InvalidSettings(String),
-    UnsupportedSchemaVersion(u32),
+    UnsupportedSchemaVersion {
+        path: PathBuf,
+        found: Option<u32>,
+        expected: u32,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -80,10 +84,22 @@ impl fmt::Display for ConfigError {
             Self::NetworkClosed => f.write_str("network is closed"),
             Self::Tls(err) => write!(f, "TLS setup error: {err}"),
             Self::InvalidSettings(reason) => write!(f, "invalid local settings: {reason}"),
-            Self::UnsupportedSchemaVersion(version) => write!(
-                f,
-                "unsupported config schema_version {version}; this build supports schema_version {CONFIG_SCHEMA_VERSION}"
-            ),
+            Self::UnsupportedSchemaVersion {
+                path,
+                found,
+                expected,
+            } => match found {
+                Some(found) => write!(
+                    f,
+                    "unsupported config schema_version {found} in {}; expected schema_version {expected}; run `limina reset` to clear old configuration",
+                    path.display()
+                ),
+                None => write!(
+                    f,
+                    "missing config schema_version in {}; expected schema_version {expected}; run `limina reset` to clear old configuration",
+                    path.display()
+                ),
+            },
         }
     }
 }
@@ -229,20 +245,11 @@ mod tests {
     }
 
     #[test]
-    fn missing_schema_version_loads_as_v0_and_next_write_is_v1() {
+    fn saving_stores_writes_current_schema_version() {
         let dir = tempfile::tempdir().expect("tempdir");
 
         let peers_path = dir.path().join("peers.toml");
-        let peer_id = "cc".repeat(16);
-        fs::write(
-            &peers_path,
-            format!(
-                "[[peers]]\npeer_id = \"{peer_id}\"\nname = \"laptop\"\nnetwork_id = \"office\"\n"
-            ),
-        )
-        .expect("legacy peers");
-        let mut peers = PeerStore::load(&peers_path).expect("legacy peers load");
-        assert_eq!(peers.iter().count(), 1);
+        let mut peers = PeerStore::load(&peers_path).expect("empty peers");
         peers
             .upsert(
                 PeerRecord::new(PeerId([1; 16]), "desktop", None)
@@ -252,55 +259,31 @@ mod tests {
             )
             .expect("upsert");
         let text = fs::read_to_string(&peers_path).expect("peers text");
-        assert!(text.contains("schema_version = 1"), "{text}");
+        assert!(
+            text.contains(&format!("schema_version = {CONFIG_SCHEMA_VERSION}")),
+            "{text}"
+        );
 
         let networks_path = dir.path().join("networks.toml");
-        fs::write(
-            &networks_path,
-            "active = \"office\"\n[[networks]]\nid = \"office\"\nname = \"Office\"\n",
-        )
-        .expect("legacy networks");
-        let mut networks = NetworkStore::load(&networks_path).expect("legacy networks load");
-        assert_eq!(networks.active(), Some("office"));
+        let mut networks = NetworkStore::load(&networks_path).expect("empty networks");
+        networks.ensure("office", "Office").expect("ensure network");
         networks
             .set_active(Some("office".to_owned()))
             .expect("save network");
         let text = fs::read_to_string(&networks_path).expect("networks text");
-        assert!(text.contains("schema_version = 1"), "{text}");
+        assert!(
+            text.contains(&format!("schema_version = {CONFIG_SCHEMA_VERSION}")),
+            "{text}"
+        );
 
         let settings_path = dir.path().join("settings.toml");
-        fs::write(&settings_path, "remote_unlock = true\n").expect("legacy settings");
-        let settings = LocalSettings::load(&settings_path).expect("legacy settings load");
+        let settings = LocalSettings::default();
         settings.save(&settings_path).expect("save settings");
         let text = fs::read_to_string(&settings_path).expect("settings text");
-        assert!(text.contains("schema_version = 1"), "{text}");
-    }
-
-    #[test]
-    fn future_schema_version_is_rejected_with_a_readable_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let peers_path = dir.path().join("peers.toml");
-        fs::write(&peers_path, "schema_version = 2\npeers = []\n").expect("write peers");
-        let peers = PeerStore::load(&peers_path)
-            .err()
-            .expect("future peer schema");
-        assert_eq!(peers, ConfigError::UnsupportedSchemaVersion(2));
-        assert!(peers.to_string().contains("schema_version"));
-
-        let networks_path = dir.path().join("networks.toml");
-        fs::write(&networks_path, "schema_version = 2\nnetworks = []\n").expect("write networks");
-        let networks = NetworkStore::load(&networks_path)
-            .err()
-            .expect("future network schema");
-        assert_eq!(networks, ConfigError::UnsupportedSchemaVersion(2));
-        assert!(networks.to_string().contains("schema_version"));
-
-        let settings_path = dir.path().join("settings.toml");
-        fs::write(&settings_path, "schema_version = 2\nremote_unlock = true\n")
-            .expect("write settings");
-        let settings = LocalSettings::load(&settings_path).expect_err("future settings schema");
-        assert_eq!(settings, ConfigError::UnsupportedSchemaVersion(2));
-        assert!(settings.to_string().contains("schema_version"));
+        assert!(
+            text.contains(&format!("schema_version = {CONFIG_SCHEMA_VERSION}")),
+            "{text}"
+        );
     }
 
     #[test]
@@ -554,7 +537,7 @@ mod tests {
         std::fs::write(
             &path,
             format!(
-                "[[peers]]\npeer_id = \"{id}\"\nname = \"paired\"\nnetwork_id = \"legacy\"\n\
+                "schema_version = 2\n[[peers]]\npeer_id = \"{id}\"\nname = \"paired\"\nnetwork_id = \"legacy\"\n\
                  [[peers]]\npeer_id = \"{id2}\"\nname = \"node\"\nnetwork_id = \"legacy\"\n",
                 id2 = "bb".repeat(16)
             ),
@@ -590,7 +573,7 @@ mod tests {
     fn old_settings_without_grace_get_the_bounded_default() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.toml");
-        std::fs::write(&path, "remote_unlock = true\n").expect("write");
+        std::fs::write(&path, "schema_version = 2\nremote_unlock = true\n").expect("write");
         let settings = LocalSettings::load(&path).expect("load");
         assert_eq!(settings.remote_unlock_grace_ms, 60_000);
         assert!(!settings.remote_unlock_keep_after_unlock);
@@ -601,7 +584,7 @@ mod tests {
     fn legacy_settings_without_watchdog_fields_enable_new_defaults() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.toml");
-        std::fs::write(&path, "remote_unlock = true\n").expect("write");
+        std::fs::write(&path, "schema_version = 2\nremote_unlock = true\n").expect("write");
         let settings = LocalSettings::load(&path).expect("load");
         assert!(settings.watchdog_enabled);
         assert_eq!(settings.watchdog_timeout_ms, 2000);
@@ -615,7 +598,7 @@ mod tests {
         let path = dir.path().join("settings.toml");
         std::fs::write(
             &path,
-            "emergency_shortcut = \"F12\"\nemergency_single_key = true\n",
+            "schema_version = 2\nemergency_shortcut = \"F12\"\nemergency_single_key = true\n",
         )
         .expect("write");
         let settings = LocalSettings::load(&path).expect("load");
@@ -625,7 +608,11 @@ mod tests {
             settings.effective_emergency_trigger_mode(),
             EmergencyTriggerMode::Hold
         );
-        std::fs::write(&path, "emergency_shortcut = \"RShift\"\n").expect("write");
+        std::fs::write(
+            &path,
+            "schema_version = 2\nemergency_shortcut = \"RShift\"\n",
+        )
+        .expect("write");
         let settings = LocalSettings::load(&path).expect("load");
         assert_eq!(settings.emergency_trigger_mode, None);
         assert_eq!(
@@ -642,15 +629,19 @@ mod tests {
     fn conflict_mode_legacy_defaults_and_explicit_round_trip() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.toml");
-        std::fs::write(&path, "conflict_cooldown_ms = 1500\n").expect("write");
+        std::fs::write(&path, "schema_version = 2\nconflict_cooldown_ms = 1500\n").expect("write");
         let legacy = LocalSettings::load(&path).expect("load legacy");
         assert_eq!(legacy.conflict_mode, ConflictMode::LocalExclusive);
 
-        std::fs::write(&path, "conflict_mode = \"blend_concurrent\"\n").expect("write");
+        std::fs::write(
+            &path,
+            "schema_version = 2\nconflict_mode = \"blend_concurrent\"\n",
+        )
+        .expect("write");
         let full_name = LocalSettings::load(&path).expect("load full name");
         assert_eq!(full_name.conflict_mode, ConflictMode::BlendConcurrent);
 
-        std::fs::write(&path, "conflict_mode = \"invalid\"\n").expect("write");
+        std::fs::write(&path, "schema_version = 2\nconflict_mode = \"invalid\"\n").expect("write");
         assert!(LocalSettings::load(&path).is_err());
 
         let settings = LocalSettings {
@@ -810,7 +801,7 @@ mod tests {
         std::fs::write(
             &path,
             concat!(
-                "schema_version = 1\n",
+                "schema_version = 2\n",
                 "pointer_scale = 0.15\n",
                 "corner_deadzone_px = 256\n",
                 "emergency_hold_ms = 0\n",
@@ -850,5 +841,64 @@ mod tests {
         let id = boot_id().expect("boot id");
         assert!(!id.is_empty());
         assert!(!id.chars().any(char::is_whitespace));
+    }
+
+    #[test]
+    fn schema_version_must_match_exact_current_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let assert_rejected = |name: &str, path: &Path, old_content: &str, err: ConfigError| {
+            let text = err.to_string();
+            assert!(text.contains("schema_version"), "{name}: {text}");
+            assert!(
+                text.contains(&path.display().to_string()),
+                "{name}: missing path in {text}"
+            );
+            assert!(text.contains("limina reset"), "{name}: {text}");
+            assert_eq!(fs::read_to_string(path).expect("read"), old_content);
+        };
+
+        let peers_path = dir.path().join("peers.toml");
+        let old_peers = "schema_version = 1\npeers = []\n";
+        fs::write(&peers_path, old_peers).expect("write old peers");
+        let err = PeerStore::load(&peers_path)
+            .map(|_| ())
+            .expect_err("old peers schema must be rejected");
+        assert!(err.to_string().contains("schema_version 1"), "{err}");
+        assert_rejected("peers", &peers_path, old_peers, err);
+
+        let networks_path = dir.path().join("networks.toml");
+        let old_networks = "schema_version = 1\nnetworks = []\n";
+        fs::write(&networks_path, old_networks).expect("write old networks");
+        let err = NetworkStore::load(&networks_path)
+            .map(|_| ())
+            .expect_err("old networks schema must be rejected");
+        assert!(err.to_string().contains("schema_version 1"), "{err}");
+        assert_rejected("networks", &networks_path, old_networks, err);
+
+        let settings_path = dir.path().join("settings.toml");
+        let old_settings = "schema_version = 1\nremote_unlock = true\n";
+        fs::write(&settings_path, old_settings).expect("write old settings");
+        let err = LocalSettings::load(&settings_path)
+            .map(|_| ())
+            .expect_err("old settings schema must be rejected");
+        assert!(err.to_string().contains("schema_version 1"), "{err}");
+        assert_rejected("settings", &settings_path, old_settings, err);
+
+        let missing_path = dir.path().join("peers-missing.toml");
+        let missing = "peers = []\n";
+        fs::write(&missing_path, missing).expect("write missing schema");
+        let err = PeerStore::load(&missing_path)
+            .map(|_| ())
+            .expect_err("missing schema must be rejected");
+        assert_rejected("missing", &missing_path, missing, err);
+
+        let future_path = dir.path().join("networks-99.toml");
+        let future = "schema_version = 99\nnetworks = []\n";
+        fs::write(&future_path, future).expect("write future schema");
+        let err = NetworkStore::load(&future_path)
+            .map(|_| ())
+            .expect_err("future schema must be rejected");
+        assert!(err.to_string().contains("schema_version 99"), "{err}");
+        assert_rejected("future", &future_path, future, err);
     }
 }

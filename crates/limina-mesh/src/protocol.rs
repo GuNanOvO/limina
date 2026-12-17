@@ -371,7 +371,7 @@ mod wire_golden_tests {
     fn hello_json_matches_golden() {
         round_trip_json(
             &MeshMessage::Hello {
-                version: 8,
+                version: 9,
                 peer_id: peer(1),
                 name: "desk".to_owned(),
                 network_id: "home".to_owned(),
@@ -382,7 +382,7 @@ mod wire_golden_tests {
                 capabilities: Vec::new(),
             },
             concat!(
-                r#"{"cmd":"hello","version":8,"peer_id":"01010101010101010101010101010101","#,
+                r#"{"cmd":"hello","version":9,"peer_id":"01010101010101010101010101010101","#,
                 r#""name":"desk","network_id":"home","udp_port":7381,"session_port":7381}"#,
             ),
         );
@@ -812,7 +812,7 @@ mod wire_golden_tests {
     #[test]
     fn hello_capabilities_are_optional_and_round_trip() {
         let legacy: MeshMessage = serde_json::from_str(concat!(
-            r#"{"cmd":"hello","version":8,"peer_id":"01010101010101010101010101010101","#,
+            r#"{"cmd":"hello","version":9,"peer_id":"01010101010101010101010101010101","#,
             r#""name":"desk","network_id":"home","udp_port":7381,"session_port":7381}"#,
         ))
         .expect("decode legacy hello");
@@ -822,14 +822,14 @@ mod wire_golden_tests {
         assert!(capabilities.is_empty());
 
         let hello = MeshMessage::Hello {
-            version: 8,
+            version: 9,
             peer_id: peer(1),
             name: "desk".to_owned(),
             network_id: "home".to_owned(),
             udp_port: 7381,
             session_port: 7381,
             app_version: Some("0.4.0".to_owned()),
-            min_mesh_version: Some(8),
+            min_mesh_version: Some(9),
             capabilities: vec![
                 crate::CAP_EDGE_SUPPRESS.to_owned(),
                 crate::CAP_VISUAL_CUE.to_owned(),

@@ -13,7 +13,7 @@ use limina_ipc::Command;
 
 use cli::{Cli, CommandLine, FocusCommand, LeaseCommand, ToggleAction};
 use commands::{
-    diag, discover, focus, layout, lease, network, pair, settings, setup, status, topology,
+    diag, discover, focus, layout, lease, network, pair, reset, settings, setup, status, topology,
 };
 use support::{fail, fail_for, resolve_socket, send_and_print, send_reply, send_to_socket};
 
@@ -22,6 +22,11 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         CommandLine::Setup => setup::run_setup(),
+        CommandLine::Reset {
+            yes,
+            keep_identity,
+            config_dir,
+        } => reset::reset_command(config_dir, yes, keep_identity),
         CommandLine::Discover {
             timeout_secs,
             timeout,
@@ -178,7 +183,8 @@ async fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> E
         CommandLine::Layout { .. }
         | CommandLine::Shutdown { .. }
         | CommandLine::Discover { .. }
-        | CommandLine::Setup => {
+        | CommandLine::Setup
+        | CommandLine::Reset { .. } => {
             unreachable!("commands without a control socket are handled before dispatch")
         }
     }

@@ -157,11 +157,15 @@ impl PeerStore {
         #[derive(Deserialize, Default)]
         struct SchemaProbe {
             #[serde(default)]
-            schema_version: u32,
+            schema_version: Option<u32>,
         }
         let probe: SchemaProbe = toml::from_str(&text)?;
-        if probe.schema_version > CONFIG_SCHEMA_VERSION {
-            return Err(ConfigError::UnsupportedSchemaVersion(probe.schema_version));
+        if probe.schema_version != Some(CONFIG_SCHEMA_VERSION) {
+            return Err(ConfigError::UnsupportedSchemaVersion {
+                path: path.clone(),
+                found: probe.schema_version,
+                expected: CONFIG_SCHEMA_VERSION,
+            });
         }
         let file: StoreFile = toml::from_str(&text)?;
         let mut peers = Vec::with_capacity(file.peers.len());
@@ -495,11 +499,15 @@ impl NetworkStore {
         #[derive(Deserialize, Default)]
         struct SchemaProbe {
             #[serde(default)]
-            schema_version: u32,
+            schema_version: Option<u32>,
         }
         let probe: SchemaProbe = toml::from_str(&text)?;
-        if probe.schema_version > CONFIG_SCHEMA_VERSION {
-            return Err(ConfigError::UnsupportedSchemaVersion(probe.schema_version));
+        if probe.schema_version != Some(CONFIG_SCHEMA_VERSION) {
+            return Err(ConfigError::UnsupportedSchemaVersion {
+                path: path.clone(),
+                found: probe.schema_version,
+                expected: CONFIG_SCHEMA_VERSION,
+            });
         }
         let file: NetworksFile = toml::from_str(&text)?;
         let mut store = Self {

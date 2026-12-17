@@ -16,7 +16,8 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
 pub const DISCOVERY_PORT: u16 = 7384;
-pub const QUERY: &[u8] = b"LIMINA-DISCOVERY-V1";
+pub const QUERY: &[u8] = b"LIMINA-DISCOVERY-V2";
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Comma-separated interface patterns added to broadcast discovery.
 pub const ENV_INCLUDE: &str = "LIMINA_DISCOVERY_INCLUDE";
@@ -97,7 +98,7 @@ fn default_pair_port() -> u16 {
 impl Announcement {
     pub fn new(peer_id: PeerId, role: Role, name: impl Into<String>, port: u16) -> Self {
         Self {
-            protocol: 1,
+            protocol: PROTOCOL_VERSION,
             peer_id,
             role,
             name: name.into(),
@@ -145,7 +146,7 @@ impl Announcement {
             && self.pairing_session_id.as_deref().is_none_or(|session| {
                 session.len() == 32 && session.bytes().all(|byte| byte.is_ascii_hexdigit())
             });
-        self.protocol == 1
+        self.protocol == PROTOCOL_VERSION
             && !self.name.is_empty()
             && self.name.len() <= 128
             && self.port != 0
@@ -1096,7 +1097,7 @@ mod tests {
         assert_eq!(parsed, announcement);
         assert_eq!(parsed.network_id, None);
         assert_eq!(parsed.network_name, None);
-        assert_eq!(parsed.protocol, 1);
+        assert_eq!(parsed.protocol, PROTOCOL_VERSION);
     }
 
     #[test]

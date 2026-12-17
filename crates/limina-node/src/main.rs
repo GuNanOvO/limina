@@ -57,24 +57,38 @@ fn init_tracing() {
 
 #[cfg(not(windows))]
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> std::process::ExitCode {
     init_tracing();
     let args = cli::Args::parse();
-    runtime::run(args).await
+    report_completion(runtime::run(args).await)
 }
 
 /// On Windows the service entry builds its own Tokio runtime inside
 /// `windows_service::run`; a portable node builds one here for `runtime::run`.
 /// Building an unused runtime before `--service` dispatch was wasted work.
 #[cfg(windows)]
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::process::ExitCode {
     let args = cli::Args::parse();
     if args.service {
-        return windows_service::run(args).map_err(Into::into);
+        return report_completion(windows_service::run(args).map_err(Into::into));
     }
     init_tracing();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?;
-    runtime.block_on(runtime::run(args))
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => return report_completion(Err(err.into())),
+    };
+    report_completion(runtime.block_on(runtime::run(args)))
+}
+
+fn report_completion(result: Result<(), Box<dyn std::error::Error>>) -> std::process::ExitCode {
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("limina-node: {err}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }

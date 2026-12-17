@@ -26,18 +26,8 @@ impl EnvVars for ProcessEnv {
 impl Paths {
     pub fn from_env() -> Result<Self, ConfigError> {
         let env = ProcessEnv;
-        #[cfg(unix)]
-        let config_base = unix_config_base(&env)?;
-        #[cfg(windows)]
-        let config_base = windows_config_base(&env)?;
-        #[cfg(not(any(unix, windows)))]
-        let config_base = unix_config_base(&env)?;
-        #[cfg(unix)]
-        let runtime_base = unix_runtime_base(&env)?;
-        #[cfg(windows)]
-        let runtime_base = windows_runtime_base(&env)?;
-        #[cfg(not(any(unix, windows)))]
-        let runtime_base = unix_runtime_base(&env)?;
+        let config_base = config_base(&env)?;
+        let runtime_base = runtime_base(&env)?;
         Ok(Self::from_dirs(
             config_base.join("limina"),
             runtime_base.join("limina"),
@@ -73,6 +63,42 @@ impl Paths {
 
     pub fn settings_path(&self) -> PathBuf {
         self.config_dir.join(SETTINGS_FILE)
+    }
+}
+
+/// Default configuration directory without requiring a runtime directory.
+pub fn default_config_dir() -> Result<PathBuf, ConfigError> {
+    let env = ProcessEnv;
+    Ok(config_base(&env)?.join("limina"))
+}
+
+fn config_base(env: &impl EnvVars) -> Result<PathBuf, ConfigError> {
+    #[cfg(unix)]
+    {
+        unix_config_base(env)
+    }
+    #[cfg(windows)]
+    {
+        windows_config_base(env)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        unix_config_base(env)
+    }
+}
+
+fn runtime_base(env: &impl EnvVars) -> Result<PathBuf, ConfigError> {
+    #[cfg(unix)]
+    {
+        unix_runtime_base(env)
+    }
+    #[cfg(windows)]
+    {
+        windows_runtime_base(env)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        unix_runtime_base(env)
     }
 }
 

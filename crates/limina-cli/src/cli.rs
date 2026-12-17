@@ -176,6 +176,19 @@ pub(crate) enum CommandLine {
     /// Run the one-time system setup script.
     #[command(next_help_heading = "SETTINGS")]
     Setup,
+    /// Remove local Limina configuration and identity after confirmation.
+    #[command(next_help_heading = "SETTINGS")]
+    Reset {
+        /// Confirm clearing local state without prompting.
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
+        /// Keep identity.key while clearing stored state.
+        #[arg(long)]
+        keep_identity: bool,
+        /// Configuration directory to clear (defaults to the user config directory).
+        #[arg(long, value_name = "DIR")]
+        config_dir: Option<PathBuf>,
+    },
     /// Show which device has input, or take input on this device.
     #[command(next_help_heading = "TOPOLOGY & SWITCHING")]
     Focus {

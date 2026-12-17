@@ -5,6 +5,7 @@ pub(crate) mod layout;
 pub(crate) mod lease;
 pub(crate) mod network;
 pub(crate) mod pair;
+pub(crate) mod reset;
 pub(crate) mod settings;
 pub(crate) mod setup;
 pub(crate) mod status;

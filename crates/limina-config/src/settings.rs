@@ -276,7 +276,7 @@ impl LocalSettings {
         #[derive(Deserialize, Default)]
         struct SchemaProbe {
             #[serde(default)]
-            schema_version: u32,
+            schema_version: Option<u32>,
         }
         let path = path.as_ref();
         let parent_exists = path
@@ -293,8 +293,12 @@ impl LocalSettings {
             Err(err) => return Err(ConfigError::Io(err)),
         };
         let probe: SchemaProbe = toml::from_str(&text)?;
-        if probe.schema_version > CONFIG_SCHEMA_VERSION {
-            return Err(ConfigError::UnsupportedSchemaVersion(probe.schema_version));
+        if probe.schema_version != Some(CONFIG_SCHEMA_VERSION) {
+            return Err(ConfigError::UnsupportedSchemaVersion {
+                path: path.to_path_buf(),
+                found: probe.schema_version,
+                expected: CONFIG_SCHEMA_VERSION,
+            });
         }
         let legacy_focus_lock = text.lines().any(|line| {
             let trimmed = line.trim_start();
@@ -470,7 +474,7 @@ mod tests {
         let path = dir.path().join("settings.toml");
         std::fs::write(
             &path,
-            "schema_version = 1\nfocus_lock = true\nedge_dwell_ms = 120\n",
+            "schema_version = 2\nfocus_lock = true\nedge_dwell_ms = 120\n",
         )
         .expect("write legacy settings");
         let settings = LocalSettings::load(&path).expect("load legacy settings");
