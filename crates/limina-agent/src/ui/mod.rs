@@ -18,6 +18,7 @@ use theme::{BODY_SIZE, CONTENT_MAX_WIDTH, canvas, divider, ink, semibold, shadow
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ShortcutSettingsTab {
     Emergency,
+    Suppress,
     Blocked,
 }
 
@@ -25,6 +26,7 @@ pub(crate) enum ShortcutSettingsTab {
 enum ToastKind {
     Success,
     Error,
+    Hint,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +52,7 @@ pub struct AgentApp {
     toasts: Vec<Toast>,
     last_error: Option<String>,
     last_notice: Option<String>,
+    last_edge_suppress_notice: Option<u64>,
     scroll_offset_y: f32,
 }
 
@@ -77,12 +80,29 @@ impl AgentApp {
             toasts: Vec::new(),
             last_error: None,
             last_notice: None,
+            last_edge_suppress_notice: None,
             scroll_offset_y: 0.0,
         }
     }
 
     fn sync_toasts(&mut self, ctx: &egui::Context, model: &mut Model) {
         let now = ctx.input(|input| input.time);
+        if let Some(notice) = model.server.status.edge_suppress_notice.clone() {
+            if self.last_edge_suppress_notice != Some(notice.sequence) {
+                self.last_edge_suppress_notice = Some(notice.sequence);
+                let key = if notice.enabled {
+                    Key::SettingsStatusEdgePause
+                } else {
+                    Key::SettingsStatusEdgeResume
+                };
+                let seconds = (f64::from(notice.remaining_ms) / 1000.0).max(0.5);
+                self.toasts.push(Toast {
+                    text: t(key).to_owned(),
+                    kind: ToastKind::Hint,
+                    expires_at: Some(now + seconds),
+                });
+            }
+        }
         match model.error.as_deref().map(str::trim) {
             Some(text) if !text.is_empty() => {
                 if self.last_error.as_deref() != Some(text) {
@@ -133,9 +153,22 @@ impl AgentApp {
                     let stroke = match toast.kind {
                         ToastKind::Success => theme::success(),
                         ToastKind::Error => theme::error_tone(),
+                        ToastKind::Hint => theme::muted_tone(),
+                    };
+                    let fill = match toast.kind {
+                        ToastKind::Hint => {
+                            let color = theme::card_bg();
+                            egui::Color32::from_rgba_unmultiplied(
+                                color.r(),
+                                color.g(),
+                                color.b(),
+                                210,
+                            )
+                        }
+                        ToastKind::Success | ToastKind::Error => theme::card_bg(),
                     };
                     egui::Frame::new()
-                        .fill(theme::card_bg())
+                        .fill(fill)
                         .stroke(egui::Stroke::new(1.5_f32, stroke))
                         .corner_radius(0)
                         .inner_margin(egui::Margin::symmetric(12, 8))
@@ -312,7 +345,11 @@ fn merge_receiver_changes(
         &before.pointer_scale_milli,
         &after.pointer_scale_milli,
     );
-    merge_changed(&mut real.focus_lock, &before.focus_lock, &after.focus_lock);
+    merge_changed(
+        &mut real.edge_suppress_shortcut,
+        &before.edge_suppress_shortcut,
+        &after.edge_suppress_shortcut,
+    );
     merge_changed(
         &mut real.allow_admin_windows,
         &before.allow_admin_windows,
@@ -1305,5 +1342,57 @@ mod tests {
         let _ = render_diagnostics();
         let output = render_diagnostics();
         assert_text_fits_horizontally(&output, "narrow diagnostics");
+    }
+
+    #[test]
+    fn suppress_notice_creates_one_semi_transparent_hint_toast() {
+        let model = Arc::new(Mutex::new(Model::default()));
+        let (actions, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = AgentApp::new(
+            Arc::clone(&model),
+            actions,
+            std::path::PathBuf::from("limina-test.log"),
+            true,
+            false,
+        );
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        {
+            let mut model = model.lock().expect("model");
+            model.server.status.edge_suppressed = true;
+            model.server.status.edge_suppress_notice = Some(limina_ipc::EdgeSuppressNotice {
+                sequence: 7,
+                enabled: true,
+                remaining_ms: 1500,
+                remote: true,
+            });
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(540.0, 560.0),
+            )),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            let mut model = model.lock().expect("model");
+            app.sync_toasts(ctx, &mut model);
+        });
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].kind, ToastKind::Hint);
+        assert!(app.toasts[0].text.contains("temporarily paused"));
+        // Re-observing the same sequence does not stack duplicate hints.
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(1.1),
+                ..Default::default()
+            },
+            |ctx| {
+                let mut model = model.lock().expect("model");
+                app.sync_toasts(ctx, &mut model);
+            },
+        );
+        assert_eq!(app.toasts.len(), 1);
     }
 }

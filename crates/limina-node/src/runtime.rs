@@ -69,6 +69,7 @@ use network_state::{build_snapshot, member_record_with_legacy_pin};
 mod session_state;
 mod settings;
 mod status;
+mod suppress;
 mod visual;
 
 use bootstrap::run_inner;
@@ -928,6 +929,7 @@ impl Runtime {
         });
         match emergency_outcome {
             Some(EmergencyOutcome::Reclaimed) => self.trigger_local_emergency().await,
+            Some(EmergencyOutcome::Local) => suppress::clear(self),
             Some(EmergencyOutcome::Refused) => {
                 tracing::info!("emergency gesture refused while inactive or rate-limited")
             }
@@ -1071,6 +1073,7 @@ impl Runtime {
     }
 
     async fn on_capture_off(&mut self, reply: oneshot::Sender<Reply>) {
+        suppress::clear(self);
         self.session_state.session.forget_sleep();
         self.session_state.session.clear_kept_continuity();
         // Capture-off is a teardown: never replay input that was buffered
@@ -1387,12 +1390,12 @@ mod local_settings_tests {
             ..Default::default()
         };
         let patch = SettingsPatch {
-            focus_lock: Some(true),
+            edge_suppress_shortcut: Some("Ctrl+Alt+Shift+Pause".to_owned()),
             ..Default::default()
         };
         let (settings, rules) =
             apply_settings_patch(legacy, &patch).expect("unrelated patch must still apply");
-        assert!(settings.focus_lock);
+        assert_eq!(settings.edge_suppress_shortcut, "Ctrl+Alt+Shift+Pause");
         assert!(rules.is_empty());
     }
 
@@ -1436,7 +1439,7 @@ mod local_settings_tests {
         let (cleared, _) = apply_settings_patch_for(
             legacy,
             &SettingsPatch {
-                focus_lock: Some(true),
+                edge_suppress_shortcut: Some("Ctrl+Alt+Shift+Pause".to_owned()),
                 ..SettingsPatch::default()
             },
             true,
@@ -1488,7 +1491,7 @@ mod local_settings_tests {
             corner_deadzone_px: Some(24),
             edge_dwell_ms: Some(250),
             pointer_scale_milli: Some(1500),
-            focus_lock: Some(true),
+            edge_suppress_shortcut: Some("Ctrl+Alt+Shift+Pause".to_owned()),
             remote_unlock: Some(true),
             remote_unlock_grace_ms: Some(60_000),
             remote_unlock_keep_after_unlock: None,
@@ -1521,7 +1524,7 @@ mod local_settings_tests {
             settings.conflict_mode,
             limina_config::ConflictMode::BlendConcurrent
         );
-        assert!(settings.focus_lock);
+        assert_eq!(settings.edge_suppress_shortcut, "Ctrl+Alt+Shift+Pause");
         assert!(settings.remote_unlock);
         assert_eq!(settings.remote_unlock_grace_ms, 60_000);
         assert_eq!(settings.emergency_shortcut, "Ctrl+Alt+Shift+F12");
@@ -3017,11 +3020,11 @@ mod runtime_event_tests {
         runtime.session_state.session.capture_intent = CaptureIntent::On;
         runtime.session_state.session.platform_session = PlatformSession::Allowed;
         runtime.network.network_presence = NetworkPresence::Active;
-        runtime.settings.focus_lock = true;
+        suppress::set_explicit(runtime, true, false);
         let mut reply_rx = operate(runtime, target).await;
         assert!(
             runtime.pending_lease.is_some(),
-            "focus_lock must not block manual Operate"
+            "edge suppression must not block manual Operate"
         );
         assert!(matches!(
             reply_rx.try_recv(),
@@ -3033,7 +3036,7 @@ mod runtime_event_tests {
         assert_eq!(reply.message, "manual release");
         runtime.session_state.session.platform_session = PlatformSession::Unknown;
         runtime.network.network_presence = NetworkPresence::Left;
-        runtime.settings.focus_lock = false;
+        suppress::set_explicit(runtime, false, false);
 
         runtime.session_state.session.capture_intent = CaptureIntent::Off;
         let mut reply_rx = operate(runtime, target).await;
@@ -3129,7 +3132,7 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
-    async fn focus_lock_blocks_local_edge_claim_and_prepare() {
+    async fn edge_suppress_blocks_local_edge_claim_and_prepare() {
         let FakeHelper {
             handle,
             mut critical,
@@ -3171,12 +3174,12 @@ mod runtime_event_tests {
                 }],
             )
             .expect("layout");
-        runtime.settings.focus_lock = true;
+        suppress::set_explicit(runtime, true, false);
 
         runtime.on_edge_prepare().await;
         assert!(
             critical.try_recv().is_err(),
-            "focus_lock blocks local edge capture preparation"
+            "edge suppression blocks local edge capture preparation"
         );
         let (reply_tx, reply_rx) = oneshot::channel();
         dispatch::on_control_event(
@@ -3191,11 +3194,11 @@ mod runtime_event_tests {
         .await;
         let reply = reply_rx.await.expect("edge reply");
         assert!(!reply.ok);
-        assert_eq!(reply.code, Some(ReplyCode::FocusLocked));
-        assert_eq!(reply.message, "edge handoff blocked by focus lock");
+        assert_eq!(reply.code, Some(ReplyCode::EdgeSuppressed));
+        assert_eq!(reply.message, "edge switching is temporarily paused");
         assert!(runtime.pending_lease.is_none());
 
-        runtime.settings.focus_lock = false;
+        suppress::set_explicit(runtime, false, false);
         runtime.on_edge_prepare().await;
         assert!(matches!(
             critical.try_recv(),
@@ -3204,7 +3207,7 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
-    async fn focus_lock_does_not_block_take_focus_or_remote_relay_handoff() {
+    async fn edge_suppress_does_not_block_manual_take_focus() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
@@ -3215,11 +3218,13 @@ mod runtime_event_tests {
             .expect("network state mutex")
             .create_active("manual-network")
             .expect("active manual network");
-        runtime.settings.focus_lock = true;
+        suppress::set_explicit(runtime, true, false);
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime.on_take_focus(reply_tx).await;
         let reply = reply_rx.await.expect("take focus reply");
         assert!(reply.ok);
+        assert!(!runtime.edge_state.suppress.active());
+        suppress::set_explicit(runtime, false, false);
 
         let source = PeerId([0xa1; 16]);
         let target = PeerId([0xb2; 16]);
@@ -3758,7 +3763,7 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         let target = PeerId([0xcc; 16]);
         manual_ready(runtime, target);
-        runtime.settings.focus_lock = true;
+        suppress::set_explicit(runtime, true, false);
 
         let reply_rx = operate(runtime, target).await;
         let pending = runtime.pending_lease.as_ref().expect("claim pending");
@@ -10058,5 +10063,254 @@ mod runtime_event_tests {
         let (reply_tx, reply_rx) = oneshot::channel();
         visual::identify_target(&runtime, Some("bad".to_owned()), 0, reply_tx).await;
         assert!(!reply_rx.await.expect("invalid target reply").ok);
+    }
+
+    #[tokio::test]
+    async fn local_suppress_hotkey_toggles_without_reaching_local_apply_path() {
+        let FakeHelper {
+            handle, mut apply, ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        let key = |code, value| InputEvent {
+            kind: 1,
+            code,
+            value,
+        };
+        for event in [key(29, 1), key(56, 1), key(42, 1), key(119, 1), syn_event()] {
+            runtime.on_input_event(event).await;
+        }
+        assert!(runtime.edge_state.suppress.active());
+        {
+            let status = runtime.shared_status.lock().expect("status");
+            assert!(status.edge_suppressed);
+            assert_eq!(status.edge_suppress_shortcut, "Ctrl+Alt+Shift+Pause");
+            assert_eq!(
+                status
+                    .edge_suppress_notice
+                    .as_ref()
+                    .map(|notice| (notice.enabled, notice.remote)),
+                Some((true, false))
+            );
+        }
+        match apply.try_recv().expect("local apply batch") {
+            HelperCommand::Apply(batch) => {
+                assert!(
+                    !batch
+                        .events
+                        .iter()
+                        .any(|event| event.kind == 1 && event.code == 119 && event.value == 1),
+                    "toggle terminal key must not reach the local application"
+                );
+            }
+            _ => panic!("expected Apply command"),
+        }
+        for event in [key(119, 0), key(42, 0), key(56, 0), key(29, 0), syn_event()] {
+            runtime.on_input_event(event).await;
+        }
+        let _ = apply.try_recv();
+        for event in [key(29, 1), key(56, 1), key(42, 1), key(119, 1), syn_event()] {
+            runtime.on_input_event(event).await;
+        }
+        assert!(!runtime.edge_state.suppress.active());
+        let status = runtime.shared_status.lock().expect("status");
+        assert!(!status.edge_suppressed);
+        assert_eq!(
+            status
+                .edge_suppress_notice
+                .as_ref()
+                .map(|notice| (notice.enabled, notice.sequence)),
+            Some((false, 2))
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_explicit_hotkey_toggles_target_suppress_and_shows_hint() {
+        let FakeHelper { handle, .. } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let network = create_active_network(runtime, "suppress-network");
+        let source = PeerId([0x91; 16]);
+        runtime.network.connected.insert(source);
+        let now = Runtime::now_ms();
+        runtime
+            .leases
+            .accept_claim(runtime.local, source, 5, now, LEASE_TTL_MS)
+            .expect("inbound lease");
+        let key = |code, value| InputEvent {
+            kind: 1,
+            code,
+            value,
+        };
+        // Ordinary input never silently enables suppression on a target.
+        runtime
+            .on_input_message(source, hex(&source.0), 5, 1, vec![key(30, 1)])
+            .await;
+        assert!(!runtime.edge_state.suppress.active());
+
+        runtime
+            .on_mesh_message(
+                source,
+                network.clone(),
+                MeshMessage::ToggleEdgeSuppress {
+                    target: hex(&runtime.local.0),
+                },
+            )
+            .await;
+        assert!(runtime.edge_state.suppress.active());
+        {
+            let status = runtime.shared_status.lock().expect("status");
+            assert!(status.edge_suppressed);
+            let notice = status.edge_suppress_notice.as_ref().expect("hint notice");
+            assert!(notice.enabled);
+            assert!(notice.remote);
+            assert!(notice.remaining_ms > 0);
+            assert!(notice.remaining_ms <= 2200);
+        }
+        runtime
+            .on_mesh_message(
+                source,
+                network.clone(),
+                MeshMessage::ToggleEdgeSuppress {
+                    target: hex(&runtime.local.0),
+                },
+            )
+            .await;
+        assert!(!runtime.edge_state.suppress.active());
+        {
+            let status = runtime.shared_status.lock().expect("status");
+            assert!(!status.edge_suppressed);
+            let notice = status.edge_suppress_notice.as_ref().expect("resume hint");
+            assert!(!notice.enabled);
+            assert!(notice.remote);
+            assert_eq!(notice.sequence, 2);
+        }
+
+        // A peer without an active inbound lease cannot toggle suppression.
+        let other = PeerId([0x92; 16]);
+        runtime.network.connected.insert(other);
+        runtime
+            .on_mesh_message(
+                other,
+                network,
+                MeshMessage::ToggleEdgeSuppress {
+                    target: hex(&runtime.local.0),
+                },
+            )
+            .await;
+        assert!(!runtime.edge_state.suppress.active());
+    }
+
+    #[tokio::test]
+    async fn emergency_clears_suppression_and_fail_safe_recovery_returns_local() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let emergency = EmergencyRouter::new(
+            EmergencyConfig::from_settings(&LocalSettings::default()).expect("emergency config"),
+        );
+        runtime.edge_state.emergency = Some(emergency);
+        suppress::set_explicit(runtime, true, false);
+        let key = |code, value| InputEvent {
+            kind: 1,
+            code,
+            value,
+        };
+        for event in [key(29, 1), key(56, 1), key(42, 1), key(88, 1)] {
+            runtime.on_local_key(event).await;
+        }
+        assert!(!runtime.edge_state.suppress.active());
+
+        let target = PeerId([0xd2; 16]);
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime
+            .leases
+            .begin_outbound(target, 10, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("outbound lease");
+        runtime
+            .leases
+            .activate_outbound(target, 10, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("active outbound lease");
+        runtime.focus_state.focus = target;
+        suppress::set_explicit(runtime, true, false);
+        runtime.stop_outbound().await;
+        assert!(!runtime.edge_state.suppress.active());
+        assert_eq!(runtime.focus_state.focus, runtime.local);
+        assert!(runtime.leases.outbound().is_none());
+
+        suppress::set_explicit(runtime, true, false);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        dispatch::on_control_event(runtime, Event::Reconnect { reply: reply_tx }).await;
+        assert!(reply_rx.await.expect("reconnect reply").ok);
+        assert!(!runtime.edge_state.suppress.active());
+        assert_eq!(runtime.focus_state.focus, runtime.local);
+
+        suppress::set_explicit(runtime, true, false);
+        dispatch::on_control_event(
+            runtime,
+            Event::PrepareForSleep {
+                sleeping: true,
+                ack: None,
+            },
+        )
+        .await;
+        assert!(!runtime.edge_state.suppress.active());
+        assert!(runtime.leases.outbound().is_none());
+        assert_eq!(runtime.focus_state.focus, runtime.local);
+    }
+
+    #[test]
+    fn suppress_shortcut_roles_must_not_conflict_in_settings() {
+        let current = LocalSettings::default();
+        let same_as_emergency = SettingsPatch {
+            edge_suppress_shortcut: Some("Ctrl+Alt+Shift+F12".to_owned()),
+            ..SettingsPatch::default()
+        };
+        let error = apply_settings_patch(current.clone(), &same_as_emergency)
+            .expect_err("suppress may not equal emergency");
+        assert!(error.contains("emergency"), "{error}");
+
+        let same_as_blocked = SettingsPatch {
+            blocked_shortcuts: Some(vec!["Ctrl+Alt+Shift+Pause".to_owned()]),
+            ..SettingsPatch::default()
+        };
+        let error = apply_settings_patch(current.clone(), &same_as_blocked)
+            .expect_err("blocked may not equal suppress");
+        assert!(error.contains("suppress"), "{error}");
+
+        let suppressed_equals_blocked = SettingsPatch {
+            edge_suppress_shortcut: Some("Alt+Space".to_owned()),
+            blocked_shortcuts: Some(vec!["Alt+Space".to_owned()]),
+            ..SettingsPatch::default()
+        };
+        assert!(apply_settings_patch(current, &suppressed_equals_blocked).is_err());
+    }
+
+    #[tokio::test]
+    async fn disconnect_clears_suppression_and_returns_local_control() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let network = create_active_network(runtime, "disconnect-suppress");
+        let target = PeerId([0xd3; 16]);
+        runtime.network.connected.insert(target);
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime
+            .leases
+            .begin_outbound(target, 3, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("provisional outbound");
+        runtime
+            .leases
+            .activate_outbound(target, 3, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("active outbound");
+        runtime.focus_state.focus = target;
+        suppress::set_explicit(runtime, true, false);
+        runtime.on_disconnected(target, network).await;
+        assert!(!runtime.edge_state.suppress.active());
+        assert!(runtime.leases.outbound().is_none());
+        assert_eq!(runtime.focus_state.focus, runtime.local);
     }
 }

@@ -293,6 +293,11 @@ pub enum Command {
         #[serde(default)]
         output: u16,
     },
+    /// Explicitly pause or resume edge-triggered switching on this node.
+    /// The state is transient and is never written to local settings.
+    SetEdgeSuppress {
+        suppressed: bool,
+    },
 }
 
 /// Receiver-local preference changes. This is deliberately separate from
@@ -309,7 +314,7 @@ pub struct SettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer_scale_milli: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focus_lock: Option<bool>,
+    pub edge_suppress_shortcut: Option<String>,
     /// Allow the current focus owner to inject input into this target user's
     /// locked session. Local-only and off by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -445,7 +450,7 @@ pub enum ReplyCode {
     TopologyRejected,
     InvalidSettings,
     SettingsRejected,
-    FocusLocked,
+    EdgeSuppressed,
     EdgeDeadzone,
     EdgeDwellCancelled,
 }
@@ -566,6 +571,23 @@ pub struct HelperMetrics {
     pub collected_at_ms: u64,
 }
 
+/// Short-lived passive hint shown after an explicit edge-suppress toggle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeSuppressNotice {
+    pub sequence: u64,
+    pub enabled: bool,
+    /// Milliseconds remaining at the time this snapshot was produced.
+    #[serde(default)]
+    pub remaining_ms: u32,
+    /// True when the toggle came from remote input on a target node.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remote: bool,
+}
+
+fn default_edge_suppress_shortcut() -> String {
+    "Ctrl+Alt+Shift+F11".to_owned()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub role: String,
@@ -668,8 +690,16 @@ pub struct Status {
     /// Pointer sensitivity in thousandths (1000 = 1.0x).
     #[serde(default = "default_pointer_scale_milli")]
     pub pointer_scale_milli: u16,
-    #[serde(default)]
-    pub focus_lock: bool,
+    /// Whether edge-triggered switching is temporarily paused on this node.
+    /// Pure memory state; never persisted and cleared on recovery/reconnect.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub edge_suppressed: bool,
+    /// Configured shortcut that explicitly toggles edge-switch suppression.
+    #[serde(default = "default_edge_suppress_shortcut")]
+    pub edge_suppress_shortcut: String,
+    /// Short-lived notice for UI overlays after an explicit toggle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_suppress_notice: Option<EdgeSuppressNotice>,
     #[serde(default)]
     pub presence: String,
     #[serde(default)]
@@ -1104,7 +1134,14 @@ mod tests {
                 corner_deadzone_px: 24,
                 edge_dwell_ms: 250,
                 pointer_scale_milli: 1500,
-                focus_lock: true,
+                edge_suppress_shortcut: "Ctrl+Alt+Shift+F11".to_owned(),
+                edge_suppressed: true,
+                edge_suppress_notice: Some(EdgeSuppressNotice {
+                    sequence: 4,
+                    enabled: true,
+                    remaining_ms: 1200,
+                    remote: false,
+                }),
                 local_name: None,
                 pairing_peer_name: None,
                 pairing_peer_fingerprint: None,
@@ -1311,7 +1348,7 @@ mod tests {
                 r#""remote_unlock_keep_after_unlock":false,"remote_unlock_grace_ms":60000,"allow_admin_windows":false,"#,
                 r#""require_arm":false,"seat":"","peers":[],"networks":[],"peer_outputs":[],"#,
                 r#""pairing_active":false,"blocked_shortcuts":[],"corner_deadzone_px":0,"#,
-                r#""edge_dwell_ms":0,"pointer_scale_milli":1000,"focus_lock":false,"#,
+                r#""edge_dwell_ms":0,"pointer_scale_milli":1000,"edge_suppress_shortcut":"","#,
                 r#""presence":"","capture":"","capture_effective":false,"session":"","lease":null,"#,
                 r#""outbound":null,"inbound":null,"inbounds":[],"reject":null,"#,
                 r#""remote_lock_allowed":false,"lock_grant":false,"unlock_grace":"","#,
@@ -1334,7 +1371,7 @@ mod tests {
                 corner_deadzone_px: Some(24),
                 edge_dwell_ms: Some(250),
                 pointer_scale_milli: Some(1250),
-                focus_lock: Some(true),
+                edge_suppress_shortcut: Some("Ctrl+Alt+Shift+F11".to_owned()),
                 remote_unlock: Some(true),
                 remote_unlock_grace_ms: Some(60_000),
                 remote_unlock_keep_after_unlock: Some(true),
@@ -1358,7 +1395,7 @@ mod tests {
         };
         round_trip_json(
             &command,
-            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"pointer_scale_milli":1250,"focus_lock":true,"remote_unlock":true,"remote_unlock_grace_ms":60000,"remote_unlock_keep_after_unlock":true,"allow_admin_windows":false,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false,"conflict_mode":"blend"}}"#,
+            r#"{"cmd":"update_settings","patch":{"blocked_shortcuts":["Super+L"],"corner_deadzone_px":24,"edge_dwell_ms":250,"pointer_scale_milli":1250,"edge_suppress_shortcut":"Ctrl+Alt+Shift+F11","remote_unlock":true,"remote_unlock_grace_ms":60000,"remote_unlock_keep_after_unlock":true,"allow_admin_windows":false,"emergency_shortcut":"Ctrl+Alt+Shift+F12","emergency_single_key":false,"emergency_hold_ms":1200,"emergency_double_tap_ms":350,"watchdog_enabled":true,"watchdog_timeout_ms":3000,"watchdog_threshold":3,"conflict_cooldown_ms":1500,"conflict_pointer_preempts":false,"conflict_mode":"blend"}}"#,
         );
         let minimal: Command = serde_json::from_str(r#"{"cmd":"update_settings","patch":{}}"#)
             .expect("empty settings patch");

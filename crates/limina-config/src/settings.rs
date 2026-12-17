@@ -72,7 +72,10 @@ pub struct LocalSettings {
     pub corner_deadzone_px: u16,
     pub edge_dwell_ms: u64,
     pub pointer_scale: f64,
-    pub focus_lock: bool,
+    /// Transient edge-switching pause shortcut. The pause state itself is
+    /// memory-only and is never persisted in this file.
+    #[serde(default = "default_edge_suppress_shortcut")]
+    pub edge_suppress_shortcut: String,
     /// User-owned device display name. `None` derives from the host name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
@@ -148,6 +151,12 @@ fn default_pointer_scale() -> f64 {
     1.0
 }
 
+pub const DEFAULT_EDGE_SUPPRESS_SHORTCUT: &str = "Ctrl+Alt+Shift+Pause";
+
+fn default_edge_suppress_shortcut() -> String {
+    DEFAULT_EDGE_SUPPRESS_SHORTCUT.to_owned()
+}
+
 fn default_remote_unlock_grace_ms() -> u64 {
     60_000
 }
@@ -215,7 +224,7 @@ impl Default for LocalSettings {
             corner_deadzone_px: 0,
             edge_dwell_ms: 0,
             pointer_scale: default_pointer_scale(),
-            focus_lock: false,
+            edge_suppress_shortcut: default_edge_suppress_shortcut(),
             device_name: None,
             remote_unlock: false,
             remote_unlock_grace_ms: default_remote_unlock_grace_ms(),
@@ -241,6 +250,15 @@ impl Default for LocalSettings {
 }
 
 impl LocalSettings {
+    pub fn effective_edge_suppress_shortcut(&self) -> String {
+        let shortcut = self.edge_suppress_shortcut.trim();
+        if shortcut.is_empty() {
+            DEFAULT_EDGE_SUPPRESS_SHORTCUT.to_owned()
+        } else {
+            shortcut.to_owned()
+        }
+    }
+
     pub fn effective_emergency_trigger_mode(&self) -> EmergencyTriggerMode {
         if let Some(mode) = self.emergency_trigger_mode {
             return mode;
@@ -278,6 +296,12 @@ impl LocalSettings {
         if probe.schema_version > CONFIG_SCHEMA_VERSION {
             return Err(ConfigError::UnsupportedSchemaVersion(probe.schema_version));
         }
+        let legacy_focus_lock = text.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed
+                .strip_prefix("focus_lock")
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+        });
         let mut settings: Self = toml::from_str(&text)?;
         // Older releases accepted a wider pointer-speed range (0.1..=4.0),
         // corner deadzones up to 512 px, zero/250..=5000 hold times and zero
@@ -285,6 +309,16 @@ impl LocalSettings {
         // legacy values instead of discarding the whole file on upgrade.
         settings.repair_legacy_ranges();
         settings.validate()?;
+        if legacy_focus_lock {
+            // `focus_lock` was an old persisted focus-lock switch. It must not
+            // survive as an edge-suppression state: rewrite the file without
+            // the legacy key instead of leaving a misleading dormant toggle.
+            let clean = format!(
+                "schema_version = {CONFIG_SCHEMA_VERSION}\n{}",
+                toml::to_string_pretty(&settings)?
+            );
+            write_private(path, clean.as_bytes())?;
+        }
         Ok(settings)
     }
 
@@ -309,6 +343,9 @@ impl LocalSettings {
         self.watchdog_timeout_ms = self.watchdog_timeout_ms.clamp(500, 60_000);
         self.watchdog_threshold = self.watchdog_threshold.clamp(1, 100);
         self.conflict_cooldown_ms = self.conflict_cooldown_ms.min(10_000);
+        if self.edge_suppress_shortcut.trim().is_empty() {
+            self.edge_suppress_shortcut = default_edge_suppress_shortcut();
+        }
         if !self.allow_admin_windows {
             self.remote_sas = false;
         }
@@ -371,6 +408,12 @@ impl LocalSettings {
                 "emergency_shortcut must be <= 128 visible characters".to_owned(),
             ));
         }
+        let suppress_shortcut = self.effective_edge_suppress_shortcut();
+        if suppress_shortcut.len() > 128 || suppress_shortcut.chars().any(char::is_control) {
+            return Err(ConfigError::InvalidSettings(
+                "edge_suppress_shortcut must be <= 128 visible characters".to_owned(),
+            ));
+        }
         if !(300..=3000).contains(&self.emergency_hold_ms) {
             return Err(ConfigError::InvalidSettings(
                 "emergency_hold_ms must be 300..=3000".to_owned(),
@@ -414,5 +457,40 @@ impl LocalSettings {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_focus_lock_is_removed_and_never_becomes_transient_suppress() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        std::fs::write(
+            &path,
+            "schema_version = 1\nfocus_lock = true\nedge_dwell_ms = 120\n",
+        )
+        .expect("write legacy settings");
+        let settings = LocalSettings::load(&path).expect("load legacy settings");
+        assert_eq!(settings.edge_dwell_ms, 120);
+        assert_eq!(
+            settings.effective_edge_suppress_shortcut(),
+            DEFAULT_EDGE_SUPPRESS_SHORTCUT
+        );
+        let cleaned = std::fs::read_to_string(&path).expect("read cleaned settings");
+        assert!(!cleaned.contains("focus_lock"), "{cleaned}");
+        assert!(!cleaned.contains("edge_suppressed"), "{cleaned}");
+
+        let settings = LocalSettings {
+            edge_suppress_shortcut: "Ctrl+Alt+Shift+F10".to_owned(),
+            ..LocalSettings::default()
+        };
+        settings.save(dir.path().join("saved.toml")).expect("save");
+        let saved = std::fs::read_to_string(dir.path().join("saved.toml")).expect("saved text");
+        assert!(saved.contains("edge_suppress_shortcut"));
+        assert!(!saved.contains("edge_suppressed"));
+        assert!(!saved.contains("focus_lock"));
     }
 }

@@ -253,17 +253,19 @@ pub(crate) enum CommandLine {
         #[command(subcommand)]
         action: BlockCommand,
     },
-    /// Block this machine from edge handoff until `limina unlock`.
-    Lock {
+    /// Temporarily pause or resume edge-triggered switching on this device.
+    Suppress {
+        /// Pause (`on`) or resume (`off`) edge switching. Transient only.
+        #[arg(value_enum)]
+        action: ToggleAction,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Allow edge handoff again.
-    Unlock {
-        /// Emit machine-readable JSON.
-        #[arg(long)]
-        json: bool,
+    /// Show or set the shortcut that toggles temporary edge switching pause.
+    SuppressShortcut {
+        #[command(subcommand)]
+        action: SuppressShortcutCommand,
     },
     /// Print a redacted local diagnostics report.
     Diag {
@@ -453,6 +455,25 @@ pub(crate) enum EmergencyCommand {
             default_missing_value = "true"
         )]
         allow_inactive: Option<bool>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum SuppressShortcutCommand {
+    /// Print the temporary edge-suppress shortcut.
+    Get {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set the temporary edge-suppress shortcut.
+    Set {
+        /// Shortcut chord (for example `Ctrl+Alt+Shift+Pause`).
+        #[arg(long)]
+        shortcut: String,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -757,8 +778,7 @@ impl CommandLine {
             | Self::AdminWindows { json, .. }
             | Self::RemoteSas { json, .. }
             | Self::VisualCues { json, .. }
-            | Self::Lock { json }
-            | Self::Unlock { json }
+            | Self::Suppress { json, .. }
             | Self::Diag { json }
             | Self::Shutdown { json, .. }
             | Self::Discover { json, .. } => *json,
@@ -807,6 +827,10 @@ impl CommandLine {
             },
             Self::Emergency { action } => match action {
                 EmergencyCommand::Get { json } | EmergencyCommand::Set { json, .. } => *json,
+            },
+            Self::SuppressShortcut { action } => match action {
+                SuppressShortcutCommand::Get { json }
+                | SuppressShortcutCommand::Set { json, .. } => *json,
             },
             Self::Watchdog { action } => match action {
                 WatchdogCommand::Get { json } | WatchdogCommand::Set { json, .. } => *json,
@@ -1048,12 +1072,18 @@ mod tests {
             CommandLine::Setup
         ));
         assert!(matches!(
-            parse_cli(&["limina", "lock"]),
-            CommandLine::Lock { json: false }
+            parse_cli(&["limina", "suppress", "on"]),
+            CommandLine::Suppress {
+                action: ToggleAction::On,
+                json: false
+            }
         ));
         assert!(matches!(
-            parse_cli(&["limina", "unlock", "--json"]),
-            CommandLine::Unlock { json: true }
+            parse_cli(&["limina", "suppress", "off", "--json"]),
+            CommandLine::Suppress {
+                action: ToggleAction::Off,
+                json: true
+            }
         ));
         assert!(matches!(
             parse_cli(&["limina", "diag", "--json"]),
@@ -1499,8 +1529,8 @@ mod tests {
             &["limina", "block", "list", "--json"],
             &["limina", "block", "add", "Super+L", "--json"],
             &["limina", "block", "remove", "Super+L", "--json"],
-            &["limina", "lock", "--json"],
-            &["limina", "unlock", "--json"],
+            &["limina", "suppress", "on", "--json"],
+            &["limina", "suppress", "off", "--json"],
             &["limina", "shutdown", "--yes", "--json"],
         ];
         for args in cases {
@@ -1526,12 +1556,11 @@ mod tests {
     }
 
     #[test]
-    fn focus_lock_help_mentions_edge_handoff_not_strong_lock() {
+    fn suppress_help_describes_transient_edge_switching_pause() {
         use clap::CommandFactory;
         let mut command = Cli::command();
         let help = command.render_help().to_string();
-        assert!(help.contains("Block this machine from edge handoff"));
-        assert!(help.contains("Allow edge handoff again"));
+        assert!(help.contains("Temporarily pause or resume edge-triggered switching"));
         assert!(!help.contains("Lock focus to this machine"));
     }
 

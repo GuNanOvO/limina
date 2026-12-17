@@ -41,8 +41,8 @@ pub(super) fn apply_settings_patch_for(
         }
         settings.pointer_scale = f64::from(milli) / 1000.0;
     }
-    if let Some(lock) = patch.focus_lock {
-        settings.focus_lock = lock;
+    if let Some(shortcut) = patch.edge_suppress_shortcut.as_ref() {
+        settings.edge_suppress_shortcut = shortcut.trim().to_owned();
     }
     if let Some(allow_admin_windows) = patch.allow_admin_windows {
         settings.allow_admin_windows = allow_admin_windows;
@@ -156,9 +156,16 @@ pub(super) fn apply_settings_patch_for(
     if settings.emergency_single_key && emergency_rule.keys.len() != 1 {
         return Err("single-key emergency requires one key".to_owned());
     }
+    let suppress_rule = suppress::parse_shortcut_setting(&settings)?;
+    if shortcuts_conflict(&suppress_rule, &emergency_rule) {
+        return Err(
+            "edge suppress shortcut cannot match or override the emergency shortcut".to_owned(),
+        );
+    }
     let strict_shortcuts = patch.blocked_shortcuts.is_some();
     let emergency_changed =
         patch.emergency_shortcut.is_some() || patch.emergency_single_key.is_some();
+    let suppress_changed = patch.edge_suppress_shortcut.is_some();
     let mut rules = Vec::with_capacity(settings.blocked_shortcuts.len());
     for shortcut in &settings.blocked_shortcuts {
         let rule = match parse_shortcut(shortcut) {
@@ -195,6 +202,15 @@ pub(super) fn apply_settings_patch_for(
                 ));
             }
             tracing::warn!(target: "limina_node::runtime", %shortcut, "ignoring blocked shortcut that conflicts with emergency shortcut");
+            continue;
+        }
+        if shortcuts_conflict(&rule, &suppress_rule) {
+            if strict_shortcuts || emergency_changed || suppress_changed {
+                return Err(format!(
+                    "shortcut `{shortcut}` cannot match or override the edge suppress shortcut"
+                ));
+            }
+            tracing::warn!(target: "limina_node::runtime", %shortcut, "ignoring blocked shortcut that conflicts with edge suppress shortcut");
             continue;
         }
         if rules
@@ -244,6 +260,16 @@ impl Runtime {
                 return;
             }
         };
+        let suppress_rule = match suppress::parse_shortcut_setting(&settings) {
+            Ok(rule) => rule,
+            Err(err) => {
+                let _ = reply.send(Reply::coded(
+                    ReplyCode::InvalidSettings,
+                    format!("settings rejected: {err}"),
+                ));
+                return;
+            }
+        };
         let emergency = match EmergencyConfig::from_settings(&settings) {
             Ok(config) => EmergencyRouter::new(config),
             Err(err) => {
@@ -276,6 +302,7 @@ impl Runtime {
         self.shared_status.mark_dirty();
         self.pending_input_ack = None;
         self.edge_state.emergency = Some(emergency);
+        self.edge_state.suppress.configure(suppress_rule);
         self.focus_state.focus_watchdog.configure(
             settings.watchdog_enabled,
             settings.watchdog_timeout_ms,
@@ -296,7 +323,9 @@ impl Runtime {
             status.corner_deadzone_px = settings.corner_deadzone_px;
             status.edge_dwell_ms = settings.edge_dwell_ms;
             status.pointer_scale_milli = (settings.pointer_scale * 1000.0).round() as u16;
-            status.focus_lock = settings.focus_lock;
+            status.edge_suppressed = self.edge_state.suppress.active();
+            status.edge_suppress_shortcut = settings.effective_edge_suppress_shortcut();
+            status.edge_suppress_notice = self.edge_state.suppress.notice(Instant::now());
             status.emergency_shortcut = settings.emergency_shortcut.clone();
             status.emergency_single_key = settings.emergency_single_key;
             status.emergency_hold_ms = settings.emergency_hold_ms;

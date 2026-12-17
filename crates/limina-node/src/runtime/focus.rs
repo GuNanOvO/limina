@@ -93,6 +93,7 @@ pub(super) async fn flush_focus_recovery(runtime: &mut Runtime) {
 }
 
 async fn recover_focus_ping_pong(runtime: &mut Runtime, reason: &'static str) {
+    suppress::clear(runtime);
     runtime.focus_state.note_watchdog_action(reason);
     // Recovery runs after the triggering handler has finished. Publish
     // local ownership before clearing leases so cleanup cannot count as

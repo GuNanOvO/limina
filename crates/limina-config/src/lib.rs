@@ -695,7 +695,7 @@ mod tests {
             corner_deadzone_px: 32,
             edge_dwell_ms: 250,
             pointer_scale: 1.5,
-            focus_lock: true,
+            edge_suppress_shortcut: "Ctrl+Alt+Shift+F11".to_owned(),
             device_name: Some("Desk".to_owned()),
             remote_unlock: true,
             remote_unlock_grace_ms: 60_000,

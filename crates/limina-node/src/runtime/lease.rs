@@ -81,6 +81,7 @@ impl Runtime {
     /// Stop using the current target. The target clears its inbound lease;
     /// this node returns to local input immediately.
     pub(super) async fn stop_outbound(&mut self) {
+        suppress::clear(self);
         self.abort_handoff("outbound stopped", false).await;
         self.edge_state.pending_handoff_source = None;
         self.edge_state.handoff.target.reject("outbound stopped");
@@ -117,6 +118,7 @@ impl Runtime {
     /// recovery, shutdown, and network teardown. This is a direct release,
     /// never a global focus takeover broadcast.
     pub(super) async fn release_all_leases(&mut self, reason: RejectReason) {
+        suppress::clear(self);
         let focus_before = self.focus_state.focus;
         let inbounds = self.leases.clear_inbounds();
         let had_inbound = !inbounds.is_empty();
@@ -1150,6 +1152,7 @@ impl Runtime {
             }
         }
         self.leases.clear_outbound_if(peer, epoch);
+        suppress::clear(self);
         self.pending_input_ack = None;
         self.record_rejection_text(peer, epoch, reason.clone());
         self.edge_state.entry_edge_armed = false;
@@ -1197,6 +1200,7 @@ impl Runtime {
             return;
         };
         if target == self.local && source == peer {
+            suppress::clear(self);
             let Some(lease) = self.leases.clear_inbound_if(source, epoch) else {
                 return;
             };

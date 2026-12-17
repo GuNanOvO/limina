@@ -134,7 +134,8 @@ fn print_daemon_status(status: Option<&Status>) {
         println!("mode:               {}", diag_mode(status));
         println!("enabled:            {}", status.enabled);
         println!("features:           {}", diag_features(status).join(", "));
-        println!("edge handoff blocked: {}", status.focus_lock);
+        println!("edge switching paused: {}", status.edge_suppressed);
+        println!("edge pause shortcut: {}", status.edge_suppress_shortcut);
         println!("blocked shortcuts:  {}", status.blocked_shortcuts.len());
         println!(
             "pointer scale:      {:.3}",
@@ -309,8 +310,8 @@ fn diag_features(status: &Status) -> Vec<&'static str> {
     if status.pointer_scale_milli != 1000 {
         features.push("pointer-scale");
     }
-    if status.focus_lock {
-        features.push("edge-handoff-blocked");
+    if status.edge_suppressed {
+        features.push("edge-switch-suppressed");
     }
     features
 }
@@ -390,7 +391,8 @@ fn daemon_json(status: Option<&Status>) -> Option<serde_json::Value> {
             "enabled": status.enabled,
             "connected": status.connected,
             "features": diag_features(status),
-            "edge_handoff_blocked": status.focus_lock,
+            "edge_switching_suppressed": status.edge_suppressed,
+            "edge_suppress_shortcut": status.edge_suppress_shortcut,
             "blocked_shortcuts": status.blocked_shortcuts.len(),
             "corner_deadzone_px": status.corner_deadzone_px,
             "edge_dwell_ms": status.edge_dwell_ms,

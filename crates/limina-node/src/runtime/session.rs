@@ -163,6 +163,7 @@ pub(super) async fn on_logind_state(runtime: &mut Runtime, state: LogindState) {
 /// release every lease, clear injected state, and release the local grab
 /// without waiting for a Suspend command.
 async fn release_for_stop(runtime: &mut Runtime, reason: RejectReason) {
+    suppress::clear(runtime);
     runtime.session_state.session.clear_kept_continuity();
     runtime.cancel_pending_edge();
     runtime.release_all_leases(reason).await;
@@ -300,6 +301,7 @@ pub(super) async fn on_prepare_for_sleep(runtime: &mut Runtime, sleeping: bool) 
 /// fresh post-wake session check confirms an unlocked target session.
 #[cfg(windows)]
 pub(super) async fn on_windows_power_suspend(runtime: &mut Runtime) {
+    suppress::clear(runtime);
     let first = runtime.session_state.session.enter_sleep(
         runtime.network.network_presence,
         runtime.session_state.local_capture,
@@ -473,6 +475,7 @@ pub(super) async fn helper_capture_blocked(runtime: &mut Runtime, reason: String
     if !runtime.session_state.session.block_capture(generation) {
         return;
     }
+    suppress::clear(runtime);
     runtime.session_state.capture_block_reason = Some(reason.clone());
     runtime.session_state.session.clear_kept_continuity();
     tracing::warn!(

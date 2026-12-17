@@ -267,12 +267,14 @@ impl EmergencyGesture {
 
 /// The local emergency runtime contract: when the gesture fires, produce
 /// one of three outcomes. The policy is deliberately independent of capture
-/// and of `focus_lock`; a target being operated remotely can always ask for
+/// and of edge suppression; a target being operated remotely can always ask for
 /// its focus back locally.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmergencyOutcome {
     Ignored,
     Refused,
+    /// Emergency fired while already local: still clear transient edge pause.
+    Local,
     Reclaimed,
 }
 
@@ -351,7 +353,7 @@ impl EmergencyRouter {
             return EmergencyOutcome::Refused;
         }
         if focus_local && !lease_active {
-            return EmergencyOutcome::Ignored;
+            return EmergencyOutcome::Local;
         }
         if self
             .last_trigger
@@ -366,8 +368,8 @@ impl EmergencyRouter {
 }
 
 /// Away and locked sessions fail closed unless the user opted in. Left/closed
-/// networks stay local as well. `focus_lock` is intentionally not a parameter:
-/// it gates edge handoff, never local self-recovery.
+/// networks stay local as well. Edge switching suppression is intentionally
+/// not a parameter: it gates edge handoff, never local self-recovery.
 pub fn emergency_permitted(
     presence: NetworkPresence,
     session: PlatformSession,
@@ -704,10 +706,10 @@ mod tests {
     }
 
     #[test]
-    fn router_fires_without_capture_and_ignores_focus_lock() {
+    fn router_fires_without_capture_and_ignores_edge_suppression() {
         // There is no capture argument: the router is driven by the read-only
-        // monitor, so capture-off cannot disable the escape. `focus_lock` is
-        // likewise absent from this policy and can only gate edge handoff.
+        // monitor, so capture-off cannot disable the escape. Edge suppression
+        // is likewise absent from this policy and can only gate edge handoff.
         let mut router =
             EmergencyRouter::new(EmergencyConfig::from_settings(&settings("F12")).expect("config"));
         assert_eq!(
@@ -761,7 +763,7 @@ mod tests {
                 true,
                 false,
             ),
-            EmergencyOutcome::Ignored
+            EmergencyOutcome::Local
         );
     }
 

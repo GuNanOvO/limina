@@ -129,6 +129,18 @@ source and rejects a conflicting claim; blend mode admits multiple sources and
 lets local input coexist. Capture-off targets still accept injected input and
 can return it through their entry edge.
 
+To play a full-screen game without accidental edge switching, pause edge
+switching temporarily with `limina suppress on` (resume with
+`limina suppress off`) or the configurable shortcut, default
+`Ctrl+Alt+Shift+Pause`. Change it with
+`limina suppress-shortcut set --shortcut "Ctrl+Alt+Shift+Pause"` (query with
+`limina suppress-shortcut get`). When input is remote, pressing the shortcut
+toggles the pause on the currently controlled device. The pause is memory-only:
+it is never saved, and disconnect, watchdog recovery, lock/sleep/secure-desktop
+blocking, reconnect, or the pull-input-back shortcut clears it and returns
+local control. The pause blocks edge-triggered switching only; manual
+`limina operate`/`limina focus` remains available.
+
 Clipboard sync is opt-in on both sides: start `liminad --clipboard` and
 `limina-bridge --clipboard`. On Windows, install the service with
 `install-service.ps1 -Clipboard` or select the MSI `Clipboard` feature; the

@@ -114,7 +114,7 @@ pub fn error_text(code: ReplyCode, params: &BTreeMap<String, String>) -> String 
         ReplyCode::TopologyRejected => Key::ErrorCodeTopologyRejected,
         ReplyCode::InvalidSettings => Key::ErrorCodeInvalidSettings,
         ReplyCode::SettingsRejected => Key::ErrorCodeSettingsRejected,
-        ReplyCode::FocusLocked => Key::ErrorCodeFocusLocked,
+        ReplyCode::EdgeSuppressed => Key::ErrorCodeEdgeSuppressed,
         ReplyCode::EdgeDeadzone => Key::ErrorCodeEdgeDeadzone,
         ReplyCode::EdgeDwellCancelled => Key::ErrorCodeEdgeDwellCancelled,
     };

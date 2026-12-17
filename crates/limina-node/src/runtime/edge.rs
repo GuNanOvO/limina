@@ -4,6 +4,8 @@
 use super::*;
 
 pub(super) struct EdgeCoordinator {
+    /// Transient edge-switching pause state (never persisted, never focus lock).
+    pub(super) suppress: suppress::EdgeSuppress,
     pub(super) edge_suppressed_until: Option<Instant>,
     pub(super) entry_edge: Option<Side>,
     pub(super) entry_edge_armed: bool,
@@ -24,6 +26,7 @@ pub(super) struct EdgeCoordinator {
 impl EdgeCoordinator {
     pub(super) fn new(emergency: Option<EmergencyRouter>) -> Self {
         Self {
+            suppress: suppress::EdgeSuppress::new(),
             edge_suppressed_until: None,
             entry_edge: None,
             entry_edge_armed: false,
@@ -147,6 +150,9 @@ impl Runtime {
     /// for the current entry-edge/session context; an unusable first candidate
     /// must not shadow a connected second candidate.
     pub(super) async fn on_helper_edge(&mut self, candidates: Vec<HelperEdgeCandidate>) {
+        if self.edge_state.suppress.active() {
+            return;
+        }
         let mut saw_deadzone = false;
         let now = Self::now_ms();
         for candidate in candidates {
@@ -220,6 +226,13 @@ impl Runtime {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,
                 "capture is suspended",
+            ));
+            return;
+        }
+        if self.edge_state.suppress.active() {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::EdgeSuppressed,
+                "edge switching is temporarily paused",
             ));
             return;
         }
@@ -362,13 +375,6 @@ impl Runtime {
             let _ = reply.send(Reply::coded(
                 ReplyCode::CaptureSuspended,
                 "capture is off for this edge origin",
-            ));
-            return;
-        }
-        if self.settings.focus_lock {
-            let _ = reply.send(Reply::coded(
-                ReplyCode::FocusLocked,
-                "edge handoff blocked by focus lock",
             ));
             return;
         }

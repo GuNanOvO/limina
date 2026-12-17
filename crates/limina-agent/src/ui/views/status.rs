@@ -277,7 +277,7 @@ fn reject_reason_label(reason: &str) -> String {
         "NoLease" => Key::StatusRejectNoLease,
         "LeaseBusy" => Key::StatusRejectBusy,
         "Cooldown" => Key::StatusRejectCooldown,
-        "FocusLock" => Key::StatusRejectFocusLock,
+        "EdgeSuppressed" => Key::StatusRejectEdgeSuppressed,
         "Unreachable" => Key::StatusRejectUnreachable,
         "CaptureOff" => Key::StatusRejectCaptureOff,
         "LeaseExpired" => Key::StatusRejectExpired,
@@ -508,6 +508,15 @@ fn status_controls(
         {
             model.network_switcher_open = true;
         }
+        let suppressed = model.server.status.edge_suppressed;
+        let suppress_label = if suppressed {
+            t(Key::SettingsEdgeSuppressResume)
+        } else {
+            t(Key::SettingsEdgeSuppressPause)
+        };
+        if AgentApp::secondary_button(ui, suppress_label, 160.0).clicked() {
+            let _ = actions.send(Action::SetEdgeSuppress(!suppressed));
+        }
         let enabled = action_enabled(model, &Action::Reconnect);
         if AgentApp::secondary_button_enabled(ui, t(Key::CommonReconnect), 112.0, enabled).clicked()
         {
@@ -665,6 +674,14 @@ fn single_device_status_view(
             capture_label(&model.server.status.capture),
             model.server.status.capture == "on",
         );
+        if model.server.status.edge_suppressed {
+            AgentApp::status_row(
+                ui,
+                t(Key::SettingsEdgeSuppressed),
+                t(Key::SettingsEdgeSuppressState),
+                false,
+            );
+        }
         ui.add_space(12.0);
         let width = ui.available_width();
         if AgentApp::primary_button(ui, t(Key::CommonAddDevice), width).clicked() {
@@ -1178,14 +1195,14 @@ mod tests {
     }
 
     #[test]
-    fn focus_lock_reject_label_refers_to_edge_handoff() {
+    fn edge_suppressed_reject_label_refers_to_paused_switching() {
         set_lang(Lang::En);
         assert_eq!(
-            reject_reason_label("FocusLock"),
-            "screen-edge switching is paused"
+            reject_reason_label("EdgeSuppressed"),
+            "edge switching is temporarily paused"
         );
         set_lang(Lang::Zh);
-        assert_eq!(reject_reason_label("FocusLock"), "屏幕边缘切换已暂停");
+        assert_eq!(reject_reason_label("EdgeSuppressed"), "边缘切换已临时暂停");
         set_lang(Lang::En);
     }
 

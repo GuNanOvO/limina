@@ -79,6 +79,11 @@ pub(crate) enum Event {
         output: u16,
         reply: oneshot::Sender<Reply>,
     },
+    /// Explicit local control of the transient edge-switching pause state.
+    SetEdgeSuppress {
+        suppressed: bool,
+        reply: oneshot::Sender<Reply>,
+    },
     PairDone,
     PeerPaired {
         peer: PeerId,

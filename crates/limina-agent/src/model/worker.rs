@@ -686,6 +686,20 @@ pub async fn worker(
                     }
                 }
             }
+            Action::SetEdgeSuppress(suppressed) => {
+                let result = control(&socket, &Command::SetEdgeSuppress { suppressed }).await;
+                if let Ok(mut model) = model.lock() {
+                    match result {
+                        Ok(reply) if reply.ok => {
+                            model.error = None;
+                            model.notice = Some(reply.message);
+                        }
+                        Ok(reply) => model.error = Some(reply_error_text(&reply)),
+                        Err(err) => model.error = Some(err),
+                    }
+                }
+                refresh(&socket, &model).await;
+            }
             Action::UpdateSettings(patch) => {
                 update_settings(&socket, &model, patch).await;
             }

@@ -7,6 +7,7 @@ use super::*;
 pub(super) const AUTHORITATIVE_TOMBSTONE_EPOCH: u64 = u64::MAX;
 
 async fn forget_local_member(runtime: &mut Runtime, peer: PeerId) {
+    suppress::clear(runtime);
     if runtime
         .leases
         .outbound()
@@ -322,6 +323,7 @@ impl Runtime {
         match created {
             Ok((id, active)) => {
                 if active {
+                    suppress::clear(self);
                     self.network.network_presence = NetworkPresence::Active;
                     self.session_state.session.capture_intent = CaptureIntent::Off;
                     self.clear_leases_and_reject_inbounds(RejectReason::Unreachable)
@@ -716,6 +718,7 @@ impl Runtime {
     }
 
     pub(super) async fn on_reconnect(&mut self, reply: oneshot::Sender<Reply>) {
+        suppress::clear(self);
         self.release_all_leases(RejectReason::Unreachable).await;
         self.clear_rejection();
         self.network.connected.clear();
@@ -743,6 +746,7 @@ impl Runtime {
         if active.as_deref() != Some(network.as_str()) {
             return;
         }
+        suppress::clear(self);
         tracing::info!(target: "limina_node::runtime", peer=%hex(&peer.0), "mesh disconnected");
         if self
             .pending_lease
@@ -1274,6 +1278,7 @@ impl Runtime {
             let _ = reply.send(Reply::ok(format!("network {network} closed"), None));
             return;
         }
+        suppress::clear(self);
         self.network.clear_discovery_announcement_network();
         // Persist the tombstone and remove peer pins before awaiting helper
         // teardown so a concurrent pairing join cannot enter the closing
@@ -1992,6 +1997,7 @@ impl Runtime {
                 }
             }
         }
+        suppress::clear(self);
         tracing::info!(target: "limina_node::runtime", peer=%hex(&peer.0), "mesh connected");
         self.network.connected.insert(peer);
         self.last_input.remove(&peer);
@@ -2193,6 +2199,14 @@ impl Runtime {
             MeshMessage::IdentifyScreen { target, output } => {
                 if target.eq_ignore_ascii_case(&hex(&self.local.0)) {
                     visual::identify_local(self, output);
+                }
+            }
+            MeshMessage::ToggleEdgeSuppress { target } => {
+                if target.eq_ignore_ascii_case(&hex(&self.local.0))
+                    && self.leases.inbound_for(peer).is_some()
+                {
+                    suppress::toggle_local(self, true);
+                    tracing::info!(target: "limina_node::runtime", peer = %hex(&peer.0), "remote hotkey toggled edge-switching suppression");
                 }
             }
             MeshMessage::LeaseClaim {
@@ -2624,6 +2638,7 @@ impl Runtime {
     /// Emergency escape: reclaim local focus with a fresh generation, drop
     /// injected keys and the physical grab, and tell the mesh this was an
     pub(super) async fn reclaim_local_focus(&mut self) {
+        suppress::clear(self);
         self.leases
             .cool_down(Self::now_ms(), self.conflict_cooldown_ms);
         self.release_all_leases(RejectReason::LocalInput).await;

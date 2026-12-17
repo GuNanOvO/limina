@@ -167,8 +167,12 @@ async fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> E
             settings::update_visual_cues(&socket, matches!(action, ToggleAction::On), json)
         }
         CommandLine::Block { action } => settings::block_command(&socket, action),
-        CommandLine::Lock { json } => settings::update_focus_lock(&socket, true, json),
-        CommandLine::Unlock { json } => settings::update_focus_lock(&socket, false, json),
+        CommandLine::Suppress { action, json } => {
+            settings::update_suppress(&socket, matches!(action, ToggleAction::On), json)
+        }
+        CommandLine::SuppressShortcut { action } => {
+            settings::suppress_shortcut_command(&socket, action)
+        }
         CommandLine::Diag { json } => diag::diag_command(Some(&socket), json),
         CommandLine::Edge { side, along } => topology::edge_command(&socket, side, along),
         CommandLine::Layout { .. }

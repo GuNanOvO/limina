@@ -240,6 +240,25 @@ pub fn effective_emergency_shortcut_input(status: &Status) -> String {
     }
 }
 
+pub const DEFAULT_EDGE_SUPPRESS_SHORTCUT: &str = "Ctrl+Alt+Shift+Pause";
+
+pub fn effective_edge_suppress_shortcut(status: &Status) -> String {
+    let configured = status.edge_suppress_shortcut.trim();
+    if configured.is_empty() {
+        DEFAULT_EDGE_SUPPRESS_SHORTCUT.to_owned()
+    } else {
+        configured.to_owned()
+    }
+}
+
+pub fn edge_suppress_shortcut_label(status: &Status) -> String {
+    effective_edge_suppress_shortcut(status)
+        .split('+')
+        .map(|part| pretty_key(part.trim()))
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
 pub fn emergency_shortcut_label(status: &Status) -> String {
     effective_emergency_shortcut_input(status)
         .split('+')
@@ -385,6 +404,7 @@ pub fn shortcut_is_single_key(chord: &str) -> bool {
 pub struct ReceiverSettings {
     pub blocked_shortcuts: Vec<ShortcutRow>,
     pub emergency_shortcut: ShortcutRow,
+    pub edge_suppress_shortcut: ShortcutRow,
     pub emergency_single_key: bool,
     pub emergency_trigger_mode: String,
     pub emergency_tap_count: u32,
@@ -394,7 +414,6 @@ pub struct ReceiverSettings {
     pub corner_deadzone_px: u16,
     pub edge_dwell_ms: u64,
     pub pointer_scale_milli: u16,
-    pub focus_lock: bool,
     pub allow_admin_windows: bool,
     pub visual_cues: bool,
     pub remote_unlock: bool,
@@ -487,6 +506,7 @@ impl Default for ReceiverSettings {
         Self {
             blocked_shortcuts: Vec::new(),
             emergency_shortcut: ShortcutRow::from_chord("Ctrl+Alt+Shift+F12"),
+            edge_suppress_shortcut: ShortcutRow::from_chord(DEFAULT_EDGE_SUPPRESS_SHORTCUT),
             emergency_single_key: false,
             emergency_trigger_mode: "press".to_owned(),
             emergency_tap_count: 2,
@@ -496,7 +516,6 @@ impl Default for ReceiverSettings {
             corner_deadzone_px: 0,
             edge_dwell_ms: 0,
             pointer_scale_milli: 1000,
-            focus_lock: false,
             allow_admin_windows: false,
             visual_cues: false,
             remote_unlock: false,
@@ -523,6 +542,9 @@ impl ReceiverSettings {
             emergency_shortcut: ShortcutRow::from_chord(&effective_emergency_shortcut_input(
                 status,
             )),
+            edge_suppress_shortcut: ShortcutRow::from_chord(&effective_edge_suppress_shortcut(
+                status,
+            )),
             emergency_single_key: status.emergency_single_key,
             emergency_trigger_mode: effective_emergency_trigger_mode(status).to_owned(),
             emergency_tap_count: if status.emergency_tap_count == 0 {
@@ -544,7 +566,6 @@ impl ReceiverSettings {
             corner_deadzone_px: status.corner_deadzone_px,
             edge_dwell_ms: status.edge_dwell_ms,
             pointer_scale_milli: status.pointer_scale_milli,
-            focus_lock: status.focus_lock,
             allow_admin_windows: status.allow_admin_windows,
             visual_cues: status.visual_cues,
             remote_unlock: status.remote_unlock,
@@ -603,6 +624,46 @@ impl ReceiverSettings {
         if !(100..=1000).contains(&self.emergency_double_tap_ms) {
             return Some(t(Key::SettingsEmergencyDoubleTapRange).to_owned());
         }
+        if let Ok(suppress) = parse_shortcut(&self.edge_suppress_shortcut.chord()) {
+            if shortcuts_conflict(&shortcut, &suppress) {
+                return Some(t(Key::SettingsShortcutsErrorSuppressConflict).to_owned());
+            }
+        }
+        None
+    }
+
+    pub fn edge_suppress_settings_error(&self) -> Option<String> {
+        let slots = self.edge_suppress_shortcut.effective_slots();
+        if slots.is_empty() || slots.iter().any(|slot| slot.is_empty()) {
+            return Some(t(Key::SettingsShortcutIncomplete).to_owned());
+        }
+        let input = slots.join("+");
+        let shortcut = match parse_shortcut(&input) {
+            Ok(shortcut) => shortcut,
+            Err(err) => {
+                return Some(i18n::format(
+                    Key::SettingsShortcutInvalid,
+                    &[("error", &shortcut_reason_text(err.reason))],
+                ));
+            }
+        };
+        if shortcut.keys.len() == 1 && !is_safe_single_key(&shortcut) {
+            return Some(t(Key::SettingsShortcutsSingleKeyForbidden).to_owned());
+        }
+        let emergency_input = self.emergency_shortcut.chord();
+        if let Ok(emergency) = parse_shortcut(&emergency_input) {
+            if shortcuts_conflict(&shortcut, &emergency) {
+                return Some(t(Key::SettingsShortcutsErrorSuppressConflict).to_owned());
+            }
+        }
+        if self.blocked_shortcuts.iter().any(|row| {
+            let chord = row.chord();
+            parse_shortcut(&chord)
+                .map(|blocked| shortcuts_conflict(&shortcut, &blocked))
+                .unwrap_or(false)
+        }) {
+            return Some(t(Key::SettingsShortcutsErrorSuppressConflict).to_owned());
+        }
         None
     }
 
@@ -610,8 +671,12 @@ impl ReceiverSettings {
         if let Some(error) = self.emergency_settings_error() {
             return Err(error);
         }
+        if let Some(error) = self.edge_suppress_settings_error() {
+            return Err(error);
+        }
         Ok(SettingsPatch {
             emergency_shortcut: Some(self.emergency_shortcut.chord()),
+            edge_suppress_shortcut: Some(self.edge_suppress_shortcut.chord()),
             emergency_single_key: Some(self.emergency_single_key),
             emergency_trigger_mode: Some(self.emergency_trigger_mode.clone()),
             emergency_tap_count: Some(self.emergency_tap_count),
@@ -668,6 +733,12 @@ impl ReceiverSettings {
 
     fn emergency_matches_patch(&self, patch: &SettingsPatch) -> bool {
         let mut any = false;
+        if let Some(value) = patch.edge_suppress_shortcut.as_deref() {
+            any = true;
+            if self.edge_suppress_shortcut.chord() != value {
+                return false;
+            }
+        }
         if let Some(value) = patch.emergency_shortcut.as_deref() {
             any = true;
             if self.emergency_shortcut.chord() != value {
@@ -746,10 +817,11 @@ impl ReceiverSettings {
             self.pointer_scale_milli = fresh.pointer_scale_milli;
         }
         if patch
-            .focus_lock
-            .is_some_and(|value| self.focus_lock == value)
+            .edge_suppress_shortcut
+            .as_deref()
+            .is_some_and(|value| self.edge_suppress_shortcut.chord() == value)
         {
-            self.focus_lock = fresh.focus_lock;
+            self.edge_suppress_shortcut = fresh.edge_suppress_shortcut;
         }
         if patch
             .allow_admin_windows
@@ -845,6 +917,7 @@ impl ReceiverSettings {
         }
         sync!(blocked_shortcuts);
         sync!(emergency_shortcut);
+        sync!(edge_suppress_shortcut);
         sync!(emergency_single_key);
         sync!(emergency_trigger_mode);
         sync!(emergency_tap_count);
@@ -854,7 +927,6 @@ impl ReceiverSettings {
         sync!(corner_deadzone_px);
         sync!(edge_dwell_ms);
         sync!(pointer_scale_milli);
-        sync!(focus_lock);
         sync!(allow_admin_windows);
         sync!(visual_cues);
         sync!(remote_unlock);
@@ -1055,6 +1127,7 @@ pub enum Action {
         peer: String,
         output: u16,
     },
+    SetEdgeSuppress(bool),
     SetTopology {
         topology: limina_proto::TopologyAnnounce,
         expected_network_id: Option<String>,
@@ -4604,5 +4677,35 @@ mod tests {
             ])),
             "Limina did not start because administrator permission was not granted. Run it again and allow access.\nLimina did not start because administrator permission was not granted. Run it again and allow access."
         );
+    }
+
+    #[test]
+    fn edge_suppress_shortcut_validates_and_conflicts_with_other_roles() {
+        let receiver = ReceiverSettings::default();
+        assert_eq!(
+            receiver.edge_suppress_shortcut.chord(),
+            "Ctrl+Alt+Shift+Pause"
+        );
+        assert!(receiver.edge_suppress_settings_error().is_none());
+
+        let same_as_emergency = ReceiverSettings {
+            edge_suppress_shortcut: ShortcutRow::from_chord("Ctrl+Alt+Shift+F12"),
+            ..ReceiverSettings::default()
+        };
+        assert!(same_as_emergency.edge_suppress_settings_error().is_some());
+        assert!(same_as_emergency.emergency_patch().is_err());
+
+        let same_as_blocked = ReceiverSettings {
+            blocked_shortcuts: vec![ShortcutRow::from_chord("Ctrl+Alt+Shift+Pause")],
+            ..ReceiverSettings::default()
+        };
+        assert!(same_as_blocked.edge_suppress_settings_error().is_some());
+        assert!(same_as_blocked.emergency_patch().is_err());
+
+        let unsafe_single = ReceiverSettings {
+            edge_suppress_shortcut: ShortcutRow::from_chord("A"),
+            ..ReceiverSettings::default()
+        };
+        assert!(unsafe_single.edge_suppress_settings_error().is_some());
     }
 }

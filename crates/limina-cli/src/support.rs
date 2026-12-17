@@ -562,7 +562,9 @@ fn reply_next_step(reply: &Reply) -> Option<&'static str> {
             "Start pairing again with `limina pair start`, or join with `limina pair join <ADDRESS> <CODE>`.",
         ),
         ReplyCode::CaptureSuspended => Some("Resume local capture with `limina capture on`."),
-        ReplyCode::FocusLocked => Some("Allow edge handoff again with `limina unlock`."),
+        ReplyCode::EdgeSuppressed => Some(
+            "Resume edge switching with `limina suppress off` or press the emergency shortcut.",
+        ),
         ReplyCode::VersionMismatch => {
             Some("Restart the Limina interface or reinstall Limina so all program files match.")
         }

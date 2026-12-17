@@ -406,6 +406,11 @@ pub(super) fn sharing_shortcuts_section(
                 "{}: {emergency} · {trigger}",
                 t(Key::SettingsEmergencyShortcut)
             )));
+            let suppress = crate::model::edge_suppress_shortcut_label(&model.server.status);
+            ui.label(secondary(format!(
+                "{}: {suppress}",
+                t(Key::SettingsEdgeSuppressShortcut)
+            )));
             let blocked = model.draft.receiver.blocked_shortcuts.len();
             ui.label(secondary(format!(
                 "{}: {blocked}",

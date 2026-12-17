@@ -40,6 +40,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             runtime.on_helper_edge(candidates).await;
         }
         Event::HelperConnected => {
+            suppress::clear(runtime);
             // A new helper restarts block generations at 1; never treat
             // its first frame as stale from the previous connection.
             set_local_input_presence(runtime, None);
@@ -47,6 +48,7 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             runtime.session_state.session.on_helper_connected();
         }
         Event::HelperDisconnected => {
+            suppress::clear(runtime);
             // The old helper can no longer report ready for a blocked
             // generation. Drop the high-water mark and re-derive the
             // session instead of staying blocked forever.
@@ -115,6 +117,11 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             output,
             reply,
         } => visual::identify_target(runtime, target, output, reply).await,
+        Event::SetEdgeSuppress { suppressed, reply } => {
+            suppress::set_explicit(runtime, suppressed, false);
+            let state = if suppressed { "paused" } else { "resumed" };
+            let _ = reply.send(Reply::ok(format!("edge switching {state}"), None));
+        }
         Event::HelperMetrics(metrics) => {
             if let Ok(mut status) = runtime.shared_status.lock() {
                 status.helper_metrics = Some(metrics);

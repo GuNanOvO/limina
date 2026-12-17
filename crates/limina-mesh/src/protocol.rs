@@ -66,6 +66,11 @@ pub enum MeshMessage {
         #[serde(default)]
         output: u16,
     },
+    /// Explicit user shortcut request to toggle temporary edge switching pause
+    /// on the peer currently receiving this node's input.
+    ToggleEdgeSuppress {
+        target: String,
+    },
     LeaseClaim {
         target: String,
         source: String,

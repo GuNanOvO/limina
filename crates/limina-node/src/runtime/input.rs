@@ -437,6 +437,13 @@ impl Runtime {
         epoch: u64,
         reply: oneshot::Sender<Reply>,
     ) {
+        if self.edge_state.suppress.active() {
+            let _ = reply.send(Reply::coded(
+                ReplyCode::EdgeSuppressed,
+                "edge switching is temporarily paused",
+            ));
+            return;
+        }
         if self.network.network_presence != NetworkPresence::Active
             || self
                 .edge_state
@@ -536,9 +543,9 @@ impl Runtime {
     }
 
     pub(super) async fn on_edge_prepare(&mut self) {
-        // focus_lock only blocks local edge auto-handoff preparation; manual
-        // Operate/TakeFocus and remote relay handoff remain available.
-        if self.settings.focus_lock
+        // Edge suppression only blocks edge-triggered crossing; manual
+        // Operate/TakeFocus remain available.
+        if self.edge_state.suppress.active()
             || self.edge_state.warp_pending
             || self
                 .edge_state
@@ -739,10 +746,18 @@ impl Runtime {
         });
         match outcome {
             Some(EmergencyOutcome::Reclaimed) => self.trigger_local_emergency().await,
+            Some(EmergencyOutcome::Local) => suppress::clear(self),
             Some(EmergencyOutcome::Refused) => {
                 tracing::info!(target: "limina_node::runtime", "emergency gesture refused while inactive or rate-limited")
             }
             _ => {}
+        }
+        if self.edge_state.suppress.observe_local_monitor(&event) {
+            if self.focus_state.focus == self.local && self.pending_lease.is_none() {
+                suppress::toggle_local(self, false);
+            } else {
+                suppress::toggle_remote_target(self).await;
+            }
         }
     }
 
@@ -880,7 +895,7 @@ impl Runtime {
         if !frame_end {
             return;
         }
-        let events = std::mem::take(&mut self.pending);
+        let mut events = std::mem::take(&mut self.pending);
         self.seq = self.seq.wrapping_add(1);
         if self.edge_state.handoff.pending.is_some() {
             // Physical input during a retarget belongs to neither the old nor
@@ -897,6 +912,9 @@ impl Runtime {
             return;
         }
         if self.session_state.session.capture_intent != CaptureIntent::On {
+            if suppress::filter_local_events(self, &mut events) {
+                suppress::toggle_local(self, false);
+            }
             send_helper(
                 &self.helper,
                 HelperCommand::Apply(InputBatch {
@@ -917,6 +935,9 @@ impl Runtime {
             self.stop_outbound().await;
         }
         if let Some(lease) = outbound {
+            if suppress::filter_local_events(self, &mut events) {
+                suppress::toggle_remote_target(self).await;
+            }
             let now = Instant::now();
             let lease_active = self.leases.has_active_inbound(Self::now_ms());
             let mut consumed = false;
@@ -978,7 +999,11 @@ impl Runtime {
             return;
         }
         // Local physical input is never filtered by `blocked_shortcuts`; the
-        // filter is applied only when remote events are injected.
+        // filter is applied only when remote events are injected. The explicit
+        // edge-suppress toggle is consumed locally so it never reaches a game.
+        if suppress::filter_local_events(self, &mut events) {
+            suppress::toggle_local(self, false);
+        }
         send_helper(
             &self.helper,
             HelperCommand::Apply(InputBatch {

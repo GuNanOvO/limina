@@ -4,7 +4,8 @@ use std::process::ExitCode;
 use limina_ipc::{Command, SettingsPatch};
 
 use crate::cli::{
-    BlockCommand, ConflictCommand, EmergencyCommand, NameCommand, TuningCommand, WatchdogCommand,
+    BlockCommand, ConflictCommand, EmergencyCommand, NameCommand, SuppressShortcutCommand,
+    TuningCommand, WatchdogCommand,
 };
 use crate::support::{
     emergency_shortcut_label, fail_for, fetch_status_detailed, json_or_fail, send_reply,
@@ -111,17 +112,48 @@ fn send_settings(socket: &Path, shortcuts: Vec<String>, json: bool) -> ExitCode 
     )
 }
 
-pub(crate) fn update_focus_lock(socket: &Path, locked: bool, json: bool) -> ExitCode {
-    send_reply(
-        socket,
-        &Command::UpdateSettings {
-            patch: SettingsPatch {
-                focus_lock: Some(locked),
-                ..SettingsPatch::default()
-            },
+pub(crate) fn update_suppress(socket: &Path, suppressed: bool, json: bool) -> ExitCode {
+    send_reply(socket, &Command::SetEdgeSuppress { suppressed }, json)
+}
+
+pub(crate) fn suppress_shortcut_command(
+    socket: &Path,
+    action: SuppressShortcutCommand,
+) -> ExitCode {
+    match action {
+        SuppressShortcutCommand::Get { json } => match fetch_status_detailed(socket) {
+            Ok(status) => {
+                let value = serde_json::json!({
+                    "shortcut": status.edge_suppress_shortcut,
+                    "suppressed": status.edge_suppressed,
+                });
+                if json {
+                    json_or_fail(&value)
+                } else {
+                    println!("shortcut:   {}", status.edge_suppress_shortcut);
+                    println!("suppressed: {}", status.edge_suppressed);
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(err) => err.exit(json),
         },
-        json,
-    )
+        SuppressShortcutCommand::Set { shortcut, json } => {
+            let parsed = match parse_blocked_shortcut(&shortcut) {
+                Ok(parsed) => parsed.chord(),
+                Err(err) => return fail_for(json, err),
+            };
+            send_reply(
+                socket,
+                &Command::UpdateSettings {
+                    patch: SettingsPatch {
+                        edge_suppress_shortcut: Some(parsed),
+                        ..SettingsPatch::default()
+                    },
+                },
+                json,
+            )
+        }
+    }
 }
 
 fn remote_unlock_patch(

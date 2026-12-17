@@ -65,6 +65,13 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
             })
             .await,
         ),
+        Command::SetEdgeSuppress { suppressed } => Outcome::Reply(
+            request(&context.events, |reply| Event::SetEdgeSuppress {
+                suppressed,
+                reply,
+            })
+            .await,
+        ),
         // Status and layout reporting.
         Command::Status => Outcome::Reply(status(context)),
         Command::ReportOutputs { outputs } => Outcome::Reply(report_outputs(context, outputs)),

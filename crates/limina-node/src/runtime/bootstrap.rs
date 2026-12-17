@@ -32,6 +32,48 @@ fn normalize_emergency_gesture(settings: &mut LocalSettings, settings_path: &std
     }
 }
 
+fn normalize_edge_suppress_shortcut(
+    settings: &mut LocalSettings,
+    settings_path: &std::path::Path,
+    emergency: Option<&Shortcut>,
+) -> Shortcut {
+    let valid = suppress::parse_shortcut_setting(settings)
+        .ok()
+        .filter(|rule| emergency.is_none_or(|emergency| !shortcuts_conflict(rule, emergency)));
+    if let Some(rule) = valid {
+        return rule;
+    }
+    let (text, rule) = [
+        "Ctrl+Alt+Shift+Pause",
+        "Ctrl+Alt+Shift+Menu",
+        "Ctrl+Alt+Shift+F13",
+    ]
+    .into_iter()
+    .filter_map(|text| {
+        suppress::parse_shortcut_setting(&LocalSettings {
+            edge_suppress_shortcut: text.to_owned(),
+            ..LocalSettings::default()
+        })
+        .ok()
+        .map(|rule| (text, rule))
+    })
+    .find(|(_, rule)| emergency.is_none_or(|emergency| !shortcuts_conflict(rule, emergency)))
+    .unwrap_or_else(|| {
+        let rule =
+            parse_shortcut("Ctrl+Alt+Shift+F8").expect("fallback edge suppress shortcut parses");
+        ("Ctrl+Alt+Shift+F8", rule)
+    });
+    tracing::warn!(
+        target: "limina_node::runtime",
+        "invalid or conflicting edge suppress shortcut in local settings; restoring `{text}`"
+    );
+    settings.edge_suppress_shortcut = text.to_owned();
+    if let Err(err) = settings.save(settings_path) {
+        tracing::warn!(target: "limina_node::runtime", %err, "could not persist repaired edge suppress shortcut");
+    }
+    rule
+}
+
 pub(super) async fn run_inner(
     args: Args,
     shutdown: Option<Arc<AtomicBool>>,
@@ -74,6 +116,8 @@ pub(super) async fn run_inner(
         settings.emergency_shortcut.trim().to_owned()
     };
     let emergency_rule = parse_shortcut(&emergency_text).ok();
+    let suppress_rule =
+        normalize_edge_suppress_shortcut(&mut settings, &settings_path, emergency_rule.as_ref());
     let mut shortcut_rules: Vec<Shortcut> = Vec::with_capacity(settings.blocked_shortcuts.len());
     for shortcut in &settings.blocked_shortcuts {
         match parse_shortcut(shortcut) {
@@ -91,6 +135,10 @@ pub(super) async fn run_inner(
                     .is_some_and(|emergency| shortcuts_conflict(&rule, emergency))
                 {
                     tracing::warn!(target: "limina_node::runtime", %shortcut, "ignoring blocked shortcut that conflicts with emergency shortcut");
+                    continue;
+                }
+                if shortcuts_conflict(&rule, &suppress_rule) {
+                    tracing::warn!(target: "limina_node::runtime", %shortcut, "ignoring blocked shortcut that conflicts with edge suppress shortcut");
                     continue;
                 }
                 if shortcut_rules
@@ -241,7 +289,9 @@ pub(super) async fn run_inner(
         corner_deadzone_px: settings.corner_deadzone_px,
         edge_dwell_ms: settings.edge_dwell_ms,
         pointer_scale_milli: (settings.pointer_scale * 1000.0).round() as u16,
-        focus_lock: settings.focus_lock,
+        edge_suppressed: false,
+        edge_suppress_shortcut: settings.effective_edge_suppress_shortcut(),
+        edge_suppress_notice: None,
         presence: match initial_presence {
             NetworkPresence::Active => "active",
             NetworkPresence::Away => "away",
@@ -620,6 +670,7 @@ pub(super) async fn run_inner(
         #[cfg(test)]
         topology_sent: Vec::new(),
     };
+    runtime.edge_state.suppress.configure(suppress_rule);
     let result = runtime.run_loop(helper_restart).await;
     #[cfg(windows)]
     if let Some(helper) = portable_helper_guard.take() {
