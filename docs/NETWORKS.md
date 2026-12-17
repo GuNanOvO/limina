@@ -87,6 +87,18 @@ Away is not cleared by reconnect; resuming is explicit. Resuming from away
 makes the node available again, but it does not restore a focus target or a
 link; the next real edge crossing creates a new one.
 
+Transport hardening: UDP pointer datagrams use role-separated directional keys
+exported from the TLS session and monotonic `u64` input sequence numbers (the
+session is renegotiated before any wrap/reuse). Replay state is updated only
+after verifying the receiving session id has not changed. Mesh Hello has a
+5-second timeout, TCP keepalive, prompt reader cancellation on writer failure,
+fresh same-direction replacement of stale half-open sessions, and per-peer
+exponential backoff for non-transient handshake failures. Pairing limits
+concurrent handshakes and serializes throttle accounting (malformed frames are
+counted). Clipboard sync is allowed only while the network is active, the
+session is allowed, and neither lock-down nor sleep is set; otherwise in-flight
+transfers are dropped and cleared.
+
 ## Input links and capture
 
 Capture and participation are separate. Capture decides only whether this

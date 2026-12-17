@@ -34,6 +34,16 @@ minimized to the tray. The default edge-suppress shortcut is
 Limina forwards physical key positions; dead keys, AltGr, Caps/Num Lock, and IME
 composition are interpreted by the target OS layout.
 
+Display geometry is exchanged in logical pixels; Windows reports physical panel
+pixels and converts them with `OutputAnnounce.scale_milli` to logical size.
+`TopologyAnnounce.aligned=true` uses exact coordinates on one logical canvas,
+while `aligned=false` uses proportional along-edge mapping.
+
+Clipboard transfer is gated to an active network, an allowed platform session,
+no logind lock-down, and no sleep state; chunks use compact base64 JSON on the
+bulk lane, while input and output reports use a reliable ordered lane that
+clipboard traffic cannot overtake.
+
 Diagnostic input latency measures source-to-target receipt for keyboard and
 button events (`InputApplied` acknowledged before helper injection), not
 end-to-end injection latency; pointer/UDP delivery and helper apply time are
