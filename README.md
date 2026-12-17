@@ -158,11 +158,12 @@ blocking, reconnect, or the pull-input-back shortcut clears it and returns
 local control. The pause blocks edge-triggered switching only; manual
 `limina operate`/`limina focus` remains available.
 
-Clipboard sync is opt-in on both sides: start `liminad --clipboard` and
-`limina-bridge --clipboard`. On Windows, the MSI's default-enabled `Clipboard`
-feature appends `--clipboard`; it can be deselected in the feature tree for
-unattended installs. `install-service.ps1 -Clipboard` remains opt-in for
-script installs, and portable/archive installs stay off by default. Clipboard text, PNG images, and `text/uri-list` files are
+Clipboard sync remains off by default on Linux and for Windows script, portable,
+and archive installs: start `liminad --clipboard` and `limina-bridge --clipboard`,
+or use `install-service.ps1 -Clipboard` on Windows. The Windows MSI's
+default-enabled `Clipboard` feature appends `--clipboard` to the service; it
+can be deselected in the interactive feature tree or excluded from unattended
+installs with feature properties. Clipboard text, PNG images, and `text/uri-list` files are
 chunked over the reliable TCP mesh; the UDP pointer path is never used. The
 Windows clipboard sync supports plain Unicode text (`CF_UNICODETEXT`) and
 bounded PNG images, reading a native PNG format when present or converting an
