@@ -28,7 +28,7 @@ impl PointerScaler {
 
     /// Set a sensitivity multiplier. Invalid values keep the old setting.
     pub fn set_scale(&mut self, scale: f64) -> bool {
-        if !scale.is_finite() || !(0.1..=4.0).contains(&scale) {
+        if !scale.is_finite() || !(0.2..=5.0).contains(&scale) {
             return false;
         }
         self.scale = scale;
@@ -94,7 +94,13 @@ mod tests {
         assert_eq!(events[1].value, 2);
         assert!(!scaler.set_scale(0.0));
         assert!(!scaler.set_scale(f64::NAN));
+        assert!(!scaler.set_scale(0.19));
+        assert!(!scaler.set_scale(5.01));
         assert_eq!(scaler.scale(), 1.0);
+        assert!(scaler.set_scale(0.2));
+        assert_eq!(scaler.scale(), 0.2);
+        assert!(scaler.set_scale(5.0));
+        assert_eq!(scaler.scale(), 5.0);
     }
 
     #[test]

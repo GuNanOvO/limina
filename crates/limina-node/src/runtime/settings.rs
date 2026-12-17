@@ -214,6 +214,16 @@ impl Runtime {
                 return;
             }
         };
+        let mut next_scaler = self.pointer_scaler.clone();
+        if let Some(milli) = patch.pointer_scale_milli {
+            if !next_scaler.set_scale(f64::from(milli) / 1000.0) {
+                let _ = reply.send(Reply::coded(
+                    ReplyCode::InvalidSettings,
+                    "pointer_scale_milli is out of range",
+                ));
+                return;
+            }
+        }
         let emergency = match EmergencyConfig::from_settings(&settings) {
             Ok(config) => EmergencyRouter::new(config),
             Err(err) => {
@@ -232,6 +242,7 @@ impl Runtime {
             return;
         }
         self.settings = settings.clone();
+        self.pointer_scaler = next_scaler;
         if !settings.remote_sas {
             self.input_telemetry.sas_armed.clear();
             self.input_telemetry.lock_armed.clear();
@@ -254,15 +265,6 @@ impl Runtime {
             settings.watchdog_threshold,
         );
         self.shortcut_filter.set_rules(rules);
-        if let Some(milli) = patch.pointer_scale_milli {
-            if !self.pointer_scaler.set_scale(f64::from(milli) / 1000.0) {
-                let _ = reply.send(Reply::coded(
-                    ReplyCode::InvalidSettings,
-                    "pointer_scale_milli is out of range",
-                ));
-                return;
-            }
-        }
         if let Ok(mut status) = self.shared_status.lock() {
             status.blocked_shortcuts = settings.blocked_shortcuts.clone();
             status.corner_deadzone_px = settings.corner_deadzone_px;

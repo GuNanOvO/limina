@@ -592,13 +592,13 @@ pub(crate) enum TuningCommand {
     },
     /// Update motion tuning; omitted fields are unchanged.
     Set {
-        /// Corner deadzone in pixels (0–512).
-        #[arg(long, value_parser = clap::value_parser!(u16).range(0..=512))]
+        /// Corner deadzone in pixels (0–128).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(0..=128))]
         corner_deadzone_px: Option<u16>,
         /// Edge dwell time in milliseconds (0–5000).
         #[arg(long, value_parser = clap::value_parser!(u64).range(0..=5000))]
         edge_dwell_ms: Option<u64>,
-        /// Pointer sensitivity multiplier (0.1–4.0).
+        /// Pointer sensitivity multiplier (0.2–5.0).
         #[arg(long, value_parser = parse_pointer_scale)]
         pointer_scale: Option<f64>,
         /// Emit machine-readable JSON.
@@ -611,8 +611,8 @@ fn parse_pointer_scale(value: &str) -> Result<f64, String> {
     let scale: f64 = value
         .parse()
         .map_err(|_| "pointer scale must be a number".to_owned())?;
-    if !scale.is_finite() || !(0.1..=4.0).contains(&scale) {
-        return Err("pointer scale must be between 0.1 and 4.0".to_owned());
+    if !scale.is_finite() || !(0.2..=5.0).contains(&scale) {
+        return Err("pointer scale must be between 0.2 and 5.0".to_owned());
     }
     Ok(scale)
 }
@@ -1204,7 +1204,7 @@ mod tests {
                 "--edge-dwell-ms",
                 "0",
                 "--pointer-scale",
-                "0.1"
+                "0.2"
             ]),
             CommandLine::Tuning {
                 action: TuningCommand::Set {
@@ -1216,10 +1216,10 @@ mod tests {
             }
         ));
         for args in [
-            vec!["limina", "tuning", "set", "--corner-deadzone-px", "513"],
+            vec!["limina", "tuning", "set", "--corner-deadzone-px", "129"],
             vec!["limina", "tuning", "set", "--edge-dwell-ms", "5001"],
-            vec!["limina", "tuning", "set", "--pointer-scale", "0.05"],
-            vec!["limina", "tuning", "set", "--pointer-scale", "4.1"],
+            vec!["limina", "tuning", "set", "--pointer-scale", "0.19"],
+            vec!["limina", "tuning", "set", "--pointer-scale", "5.01"],
             vec!["limina", "tuning", "set", "--pointer-scale", "NaN"],
         ] {
             assert!(Cli::try_parse_from(args).is_err());

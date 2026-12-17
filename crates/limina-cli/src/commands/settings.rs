@@ -412,16 +412,16 @@ fn tuning_patch(
                 .to_owned(),
         );
     }
-    if corner_deadzone_px.is_some_and(|value| value > 512) {
-        return Err("--corner-deadzone-px must be between 0 and 512".to_owned());
+    if corner_deadzone_px.is_some_and(|value| value > 128) {
+        return Err("--corner-deadzone-px must be between 0 and 128".to_owned());
     }
     if edge_dwell_ms.is_some_and(|value| value > 5000) {
         return Err("--edge-dwell-ms must be between 0 and 5000".to_owned());
     }
     let pointer_scale_milli = match pointer_scale {
         Some(scale) => {
-            if !scale.is_finite() || !(0.1..=4.0).contains(&scale) {
-                return Err("--pointer-scale must be between 0.1 and 4.0".to_owned());
+            if !scale.is_finite() || !(0.2..=5.0).contains(&scale) {
+                return Err("--pointer-scale must be between 0.2 and 5.0".to_owned());
             }
             Some((scale * 1000.0).round() as u16)
         }
@@ -616,21 +616,21 @@ mod tests {
         assert!(lines.contains("edge_dwell_ms:     250"));
         assert!(lines.contains("pointer_scale:     1.250"));
 
-        let patch = tuning_patch(Some(0), Some(0), Some(0.1)).expect("minimum tuning");
+        let patch = tuning_patch(Some(0), Some(0), Some(0.2)).expect("minimum tuning");
         assert_eq!(patch.corner_deadzone_px, Some(0));
         assert_eq!(patch.edge_dwell_ms, Some(0));
-        assert_eq!(patch.pointer_scale_milli, Some(100));
-        let patch = tuning_patch(None, None, Some(4.0)).expect("maximum scale");
-        assert_eq!(patch.pointer_scale_milli, Some(4000));
+        assert_eq!(patch.pointer_scale_milli, Some(200));
+        let patch = tuning_patch(None, None, Some(5.0)).expect("maximum scale");
+        assert_eq!(patch.pointer_scale_milli, Some(5000));
         let patch = tuning_patch(None, None, Some(1.25)).expect("fractional scale");
         assert_eq!(patch.pointer_scale_milli, Some(1250));
         assert_eq!(
             tuning_patch(None, None, None).expect_err("no fields"),
             "tuning set requires --corner-deadzone-px, --edge-dwell-ms, or --pointer-scale"
         );
-        assert!(tuning_patch(Some(513), None, None).is_err());
+        assert!(tuning_patch(Some(129), None, None).is_err());
         assert!(tuning_patch(None, Some(5001), None).is_err());
-        assert!(tuning_patch(None, None, Some(0.05)).is_err());
+        assert!(tuning_patch(None, None, Some(0.19)).is_err());
         assert!(tuning_patch(None, None, Some(f64::NAN)).is_err());
     }
 
