@@ -208,6 +208,21 @@ pub fn wheel_events_accumulated(
     ]
 }
 
+/// Carry sub-notch wheel units across remote frames and return the whole
+/// Windows wheel delta (a multiple of `WHEEL_DELTA`) to inject.
+///
+/// A precision touchpad reports partial units (for example 30 per frame).
+/// Sending each partial delta directly makes applications that treat any
+/// nonzero wheel delta as one notch scroll too far, so units accumulate until
+/// they complete a notch. Positive and negative units cancel through the same
+/// remainder, preventing phantom reverse notches.
+pub fn wheel_delta_from_units(units: i32, remainder: &mut i32) -> i32 {
+    let total = i64::from(*remainder) + i64::from(units);
+    let notches = total / i64::from(WHEEL_DELTA);
+    *remainder = (total % i64::from(WHEEL_DELTA)) as i32;
+    (notches * i64::from(WHEEL_DELTA)) as i32
+}
+
 /// Translate relative pointer movement into `REL_X`/`REL_Y` events, dropping
 /// zero axes.
 pub fn relative_motion(dx: i32, dy: i32) -> [Option<WireEvent>; 2] {
@@ -529,6 +544,25 @@ mod tests {
     }
 
     #[test]
+    fn dead_key_and_altgr_capture_records_keep_physical_boundaries() {
+        // US-International dead keys arrive with ordinary set-1 scan codes.
+        // Press and release must map to the same physical evdev key so the
+        // remote target layout owns dead-key composition.
+        assert_eq!(key_event(0x28, false, 0xDE, true), Some(key(40, 1)));
+        assert_eq!(key_event(0x28, false, 0xDE, false), Some(key(40, 0)));
+        assert_eq!(key_event(0x29, false, 0xC0, true), Some(key(41, 1)));
+        assert_eq!(key_event(0x29, false, 0xC0, false), Some(key(41, 0)));
+        assert_eq!(key_event(0x56, false, 0xE2, true), Some(key(86, 1)));
+
+        // AltGr's synthetic left Ctrl is filtered, while the real right Alt
+        // reaches the target as a physical modifier for layout/IME handling.
+        assert!(is_synthetic_modifier(0x021D, 0xA2));
+        assert_eq!(key_event(0x38, true, 0xA5, true), Some(key(100, 1)));
+        assert_eq!(key_event(0x38, true, 0xA5, false), Some(key(100, 0)));
+        assert_eq!(key_event(0x5D, true, 0x5D, true), Some(key(127, 1)));
+    }
+
+    #[test]
     fn mouse_buttons_map_to_evdev_buttons() {
         assert_eq!(
             mouse_button_event(WM_LBUTTONDOWN, 0),
@@ -659,6 +693,41 @@ mod tests {
         }
         assert_eq!(horizontal_notches, 0);
         assert_eq!(horizontal.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn wheel_units_accumulate_across_frames_into_windows_notches() {
+        let mut vertical = 0;
+        let touchpad: Vec<i32> = (0..4)
+            .map(|_| wheel_delta_from_units(30, &mut vertical))
+            .collect();
+        assert_eq!(touchpad, [0, 0, 0, 120]);
+        assert_eq!(vertical, 0);
+
+        let mut reverse = 0;
+        let reverse_touchpad: Vec<i32> = (0..4)
+            .map(|_| wheel_delta_from_units(-30, &mut reverse))
+            .collect();
+        assert_eq!(reverse_touchpad, [0, 0, 0, -120]);
+        assert_eq!(reverse, 0);
+
+        let mut mixed = 0;
+        assert_eq!(wheel_delta_from_units(90, &mut mixed), 0);
+        assert_eq!(wheel_delta_from_units(90, &mut mixed), 120);
+        assert_eq!(wheel_delta_from_units(-60, &mut mixed), 0);
+        assert_eq!(mixed, 0, "net one notch must not leave a phantom reverse");
+
+        let mut horizontal = 0;
+        let horizontal_touchpad: Vec<i32> = (0..4)
+            .map(|_| wheel_delta_from_units(-30, &mut horizontal))
+            .collect();
+        assert_eq!(horizontal_touchpad, [0, 0, 0, -120]);
+        assert_eq!(horizontal, 0);
+
+        // A legacy notch is 120 units and must never be amplified.
+        let mut legacy = 0;
+        assert_eq!(wheel_delta_from_units(120, &mut legacy), 120);
+        assert_eq!(legacy, 0);
     }
 
     #[test]

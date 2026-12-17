@@ -689,11 +689,99 @@ impl Capture {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TestDevice {
+    Keyboard,
+    Pointer,
+    Warp,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct TestFault {
+    applied: usize,
+    kind: io::ErrorKind,
+    persistent: bool,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestSink {
+    emissions: Vec<(TestDevice, EvdevEvent)>,
+    faults: std::collections::VecDeque<TestFault>,
+}
+
+#[cfg(test)]
+impl TestSink {
+    fn emit(&mut self, device: TestDevice, events: &[EvdevEvent]) -> io::Result<()> {
+        if let Some(fault) = self.faults.front().copied() {
+            if !fault.persistent {
+                self.faults.pop_front();
+            }
+            let applied = fault.applied.min(events.len());
+            for event in &events[..applied] {
+                self.emissions.push((device, *event));
+            }
+            return Err(io::Error::new(fault.kind, "injected injection fault"));
+        }
+        for event in events {
+            self.emissions.push((device, *event));
+        }
+        Ok(())
+    }
+}
+
+enum Sink {
+    Uinput {
+        keyboard: VirtualDevice,
+        pointer: VirtualDevice,
+        warp: Option<VirtualDevice>,
+    },
+    #[cfg(test)]
+    Test(TestSink),
+}
+
+impl Sink {
+    fn has_warp(&self) -> bool {
+        match self {
+            Self::Uinput { warp, .. } => warp.is_some(),
+            #[cfg(test)]
+            Self::Test(_) => true,
+        }
+    }
+
+    fn flush_keyboard(&mut self, events: &mut Vec<EvdevEvent>) -> io::Result<()> {
+        match self {
+            Self::Uinput { keyboard, .. } => flush(keyboard, events),
+            #[cfg(test)]
+            Self::Test(sink) => flush_test(sink, TestDevice::Keyboard, events),
+        }
+    }
+
+    fn flush_pointer(&mut self, events: &mut Vec<EvdevEvent>) -> io::Result<()> {
+        match self {
+            Self::Uinput { pointer, .. } => flush(pointer, events),
+            #[cfg(test)]
+            Self::Test(sink) => flush_test(sink, TestDevice::Pointer, events),
+        }
+    }
+
+    fn flush_warp(&mut self, events: &mut Vec<EvdevEvent>) -> io::Result<()> {
+        match self {
+            Self::Uinput { warp, .. } => match warp {
+                Some(device) => flush(device, events),
+                None => Ok(()),
+            },
+            #[cfg(test)]
+            Self::Test(sink) => flush_test(sink, TestDevice::Warp, events),
+        }
+    }
+}
+
 /// Owns the virtual keyboard and pointer used for remote input.
 pub struct Injector {
-    keyboard: VirtualDevice,
-    pointer: VirtualDevice,
-    warp: Option<VirtualDevice>,
+    sink: Sink,
     held: HeldInput,
     allowed_scratch: Vec<WireEvent>,
     keyboard_scratch: Vec<EvdevEvent>,
@@ -703,16 +791,59 @@ pub struct Injector {
 
 impl Injector {
     pub fn new() -> io::Result<Self> {
+        let keyboard = build_keyboard()?;
+        let pointer = build_pointer()?;
+        let warp = build_warp_pointer().ok();
         Ok(Self {
-            keyboard: build_keyboard()?,
-            pointer: build_pointer()?,
-            warp: build_warp_pointer().ok(),
+            sink: Sink::Uinput {
+                keyboard,
+                pointer,
+                warp,
+            },
             held: HeldInput::default(),
             allowed_scratch: Vec::with_capacity(32),
             keyboard_scratch: Vec::with_capacity(32),
             pointer_scratch: Vec::with_capacity(32),
             warp_scratch: Vec::with_capacity(8),
         })
+    }
+
+    #[cfg(test)]
+    fn test_default() -> Self {
+        Self {
+            sink: Sink::Test(TestSink::default()),
+            held: HeldInput::default(),
+            allowed_scratch: Vec::with_capacity(32),
+            keyboard_scratch: Vec::with_capacity(32),
+            pointer_scratch: Vec::with_capacity(32),
+            warp_scratch: Vec::with_capacity(8),
+        }
+    }
+
+    #[cfg(test)]
+    fn test_queue_fault(&mut self, applied: usize, kind: io::ErrorKind, persistent: bool) {
+        if let Sink::Test(sink) = &mut self.sink {
+            sink.faults.push_back(TestFault {
+                applied,
+                kind,
+                persistent,
+            });
+        }
+    }
+
+    #[cfg(test)]
+    fn test_clear_faults(&mut self) {
+        if let Sink::Test(sink) = &mut self.sink {
+            sink.faults.clear();
+        }
+    }
+
+    #[cfg(test)]
+    fn test_emissions(&self) -> &[(TestDevice, EvdevEvent)] {
+        match &self.sink {
+            Sink::Test(sink) => &sink.emissions,
+            Sink::Uinput { .. } => &[],
+        }
     }
 
     pub fn held(&self) -> &HeldInput {
@@ -743,7 +874,7 @@ impl Injector {
                 EV_KEY if is_button(event.code) => pointer.push(from_wire(event)),
                 EV_KEY | EV_REL => keyboard_or_pointer(event, &mut keyboard, &mut pointer),
                 EV_ABS => {
-                    if self.warp.is_none() {
+                    if !self.sink.has_warp() {
                         return Err(io::Error::new(
                             io::ErrorKind::Unsupported,
                             "absolute warp device unavailable",
@@ -752,20 +883,22 @@ impl Injector {
                     warp.push(from_wire(event));
                 }
                 EV_SYN => {
-                    flush(&mut self.keyboard, &mut keyboard)?;
-                    flush(&mut self.pointer, &mut pointer)?;
-                    if let Some(device) = self.warp.as_mut() {
-                        flush(device, &mut warp)?;
+                    self.sink.flush_keyboard(&mut keyboard)?;
+                    self.sink.flush_pointer(&mut pointer)?;
+                    if self.sink.has_warp() {
+                        self.sink.flush_warp(&mut warp)?;
                     }
                 }
                 _ => {}
             }
         }
-        let result = flush(&mut self.keyboard, &mut keyboard)
-            .and_then(|()| flush(&mut self.pointer, &mut pointer))
+        let result = self
+            .sink
+            .flush_keyboard(&mut keyboard)
+            .and_then(|()| self.sink.flush_pointer(&mut pointer))
             .and_then(|()| {
-                if let Some(device) = self.warp.as_mut() {
-                    flush(device, &mut warp)
+                if self.sink.has_warp() {
+                    self.sink.flush_warp(&mut warp)
                 } else {
                     Ok(())
                 }
@@ -822,14 +955,30 @@ fn drain_pending_events(device: &mut Device) -> io::Result<()> {
     Ok(())
 }
 
-fn flush(device: &mut VirtualDevice, events: &mut Vec<EvdevEvent>) -> io::Result<()> {
+fn flush_with<F>(events: &mut Vec<EvdevEvent>, mut emit: F) -> io::Result<()>
+where
+    F: FnMut(&mut Vec<EvdevEvent>) -> io::Result<()>,
+{
     if events.is_empty() {
         return Ok(());
     }
     events.push(EvdevEvent::new(EV_SYN, SYN_REPORT, 0));
-    device.emit(events)?;
+    emit(events)?;
     events.clear();
     Ok(())
+}
+
+fn flush(device: &mut VirtualDevice, events: &mut Vec<EvdevEvent>) -> io::Result<()> {
+    flush_with(events, |events| device.emit(events))
+}
+
+#[cfg(test)]
+fn flush_test(
+    sink: &mut TestSink,
+    device: TestDevice,
+    events: &mut Vec<EvdevEvent>,
+) -> io::Result<()> {
+    flush_with(events, |events| sink.emit(device, events))
 }
 
 fn build_keyboard() -> io::Result<VirtualDevice> {
@@ -1179,6 +1328,247 @@ mod tests {
             assert_eq!(rx.try_recv().expect("drained event"), event);
         }
         assert!(!frame_has_key);
+    }
+
+    fn pointer_rels(injector: &Injector, start: usize) -> Vec<(u16, i32)> {
+        injector.test_emissions()[start..]
+            .iter()
+            .filter(|(device, event)| {
+                *device == TestDevice::Pointer && event.event_type().0 == EV_REL
+            })
+            .map(|(_, event)| (event.code(), event.value()))
+            .collect()
+    }
+
+    #[test]
+    fn injector_preserves_continuous_touchpad_high_res_wheel() {
+        let mut injector = Injector::test_default();
+        let start = injector.test_emissions().len();
+        for _ in 0..4 {
+            injector
+                .apply(&[
+                    event(EV_REL, REL_WHEEL_HI_RES, 30),
+                    event(EV_SYN, SYN_REPORT, 0),
+                ])
+                .expect("wheel frame");
+        }
+        let rels = pointer_rels(&injector, start);
+        assert_eq!(
+            rels.iter()
+                .filter(|(code, _)| *code == REL_WHEEL_HI_RES)
+                .count(),
+            4
+        );
+        assert_eq!(
+            rels.iter()
+                .filter(|(code, _)| *code == REL_WHEEL_HI_RES)
+                .map(|(_, value)| value)
+                .sum::<i32>(),
+            120
+        );
+        assert!(
+            rels.iter().all(|(code, _)| *code == REL_WHEEL_HI_RES),
+            "high-resolution input must not synthesize legacy notches"
+        );
+    }
+
+    #[test]
+    fn windows_notch_wheel_reaches_linux_injector_once() {
+        use crate::windows_convert::{REL_WHEEL, wheel_events_accumulated};
+
+        let remainder = std::sync::atomic::AtomicI32::new(0);
+        let converted = wheel_events_accumulated(120, false, &remainder)
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        let mut injector = Injector::test_default();
+        let start = injector.test_emissions().len();
+        let mut frame = converted.clone();
+        frame.push(event(EV_SYN, SYN_REPORT, 0));
+        injector.apply(&frame).expect("notch frame");
+
+        let rels = pointer_rels(&injector, start);
+        assert_eq!(
+            rels.iter()
+                .filter(|(code, value)| *code == REL_WHEEL_HI_RES && *value == 120)
+                .count(),
+            1
+        );
+        assert_eq!(
+            rels.iter()
+                .filter(|(code, value)| *code == REL_WHEEL && *value == 1)
+                .count(),
+            1
+        );
+        assert_eq!(rels.len(), 2, "one notch must not be duplicated");
+        assert_eq!(remainder.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn reverse_high_res_wheel_preserves_sign_without_phantom_notches() {
+        let mut injector = Injector::test_default();
+        let start = injector.test_emissions().len();
+        for _ in 0..4 {
+            injector
+                .apply(&[
+                    event(EV_REL, REL_WHEEL_HI_RES, -30),
+                    event(EV_SYN, SYN_REPORT, 0),
+                ])
+                .expect("reverse wheel frame");
+        }
+        let rels = pointer_rels(&injector, start);
+        assert_eq!(rels.len(), 4);
+        assert!(
+            rels.iter()
+                .all(|(code, value)| { *code == REL_WHEEL_HI_RES && *value == -30 })
+        );
+        assert_eq!(rels.iter().map(|(_, value)| value).sum::<i32>(), -120);
+    }
+
+    #[test]
+    fn horizontal_wheel_keeps_its_axis_and_sign_through_injector() {
+        use crate::windows_convert::{REL_HWHEEL, wheel_events_accumulated};
+
+        let remainder = std::sync::atomic::AtomicI32::new(0);
+        let mut injector = Injector::test_default();
+        let start = injector.test_emissions().len();
+        for _ in 0..2 {
+            let mut frame = wheel_events_accumulated(-60, true, &remainder)
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            frame.push(event(EV_SYN, SYN_REPORT, 0));
+            injector.apply(&frame).expect("horizontal wheel frame");
+        }
+        let rels = pointer_rels(&injector, start);
+        assert_eq!(
+            rels.iter()
+                .filter(|(code, value)| *code == REL_HWHEEL_HI_RES && *value == -60)
+                .count(),
+            2
+        );
+        assert_eq!(
+            rels.iter()
+                .filter(|(code, value)| *code == REL_HWHEEL && *value == -1)
+                .count(),
+            1
+        );
+        assert!(
+            rels.iter()
+                .all(|(code, _)| *code == REL_HWHEEL_HI_RES || *code == REL_HWHEEL),
+            "horizontal wheel must not leak onto the vertical axis"
+        );
+    }
+
+    #[test]
+    fn injector_release_quadrants_clear_after_partial_denied_and_closed_faults() {
+        let cases = [
+            (
+                "single key",
+                vec![
+                    event(EV_KEY, KeyCode::KEY_A.0, 1),
+                    event(EV_SYN, SYN_REPORT, 0),
+                ],
+                vec![KeyCode::KEY_A.0],
+            ),
+            (
+                "single button",
+                vec![
+                    event(EV_KEY, KeyCode::BTN_LEFT.0, 1),
+                    event(EV_SYN, SYN_REPORT, 0),
+                ],
+                vec![KeyCode::BTN_LEFT.0],
+            ),
+            (
+                "key+button",
+                vec![
+                    event(EV_KEY, KeyCode::KEY_A.0, 1),
+                    event(EV_KEY, KeyCode::BTN_LEFT.0, 1),
+                    event(EV_SYN, SYN_REPORT, 0),
+                ],
+                vec![KeyCode::KEY_A.0, KeyCode::BTN_LEFT.0],
+            ),
+            (
+                "drag across disconnect",
+                vec![
+                    event(EV_KEY, KeyCode::KEY_A.0, 1),
+                    event(EV_KEY, KeyCode::BTN_LEFT.0, 1),
+                    event(EV_REL, RelativeAxisCode::REL_X.0, 12),
+                    event(EV_REL, RelativeAxisCode::REL_Y.0, -4),
+                    event(EV_SYN, SYN_REPORT, 0),
+                ],
+                vec![KeyCode::KEY_A.0, KeyCode::BTN_LEFT.0],
+            ),
+        ];
+        let faults = [
+            ("UIPI denied", 0usize, io::ErrorKind::PermissionDenied),
+            ("partial emit", 1, io::ErrorKind::Other),
+            ("closed channel", 0, io::ErrorKind::BrokenPipe),
+        ];
+
+        for (label, presses, codes) in cases {
+            for (fault_label, applied, kind) in faults {
+                let context = format!("{label} / {fault_label}");
+                let mut injector = Injector::test_default();
+                injector.apply(&presses).expect("press events");
+                let release_start = injector.test_emissions().len();
+                injector.test_queue_fault(applied, kind, true);
+                let error = injector.release_all().expect_err("faulted release");
+                assert_eq!(error.kind(), kind, "{context}: fault kind");
+
+                let held_keys: Vec<u16> = injector.held().keys().collect();
+                let held_buttons: Vec<u16> = injector.held().buttons().collect();
+                for code in &codes {
+                    let retained = if is_button(*code) {
+                        held_buttons.contains(code)
+                    } else {
+                        held_keys.contains(code)
+                    };
+                    assert!(
+                        retained,
+                        "{context}: failed release must stay tracked for code {code}"
+                    );
+                }
+
+                injector.test_clear_faults();
+                injector.release_all().expect("retry release");
+                assert!(
+                    injector.held().keys().next().is_none(),
+                    "{context}: stuck key"
+                );
+                assert!(
+                    injector.held().buttons().next().is_none(),
+                    "{context}: stuck button"
+                );
+
+                let emissions = &injector.test_emissions()[release_start..];
+                let released: Vec<u16> = emissions
+                    .iter()
+                    .filter(|(_, event)| event.event_type().0 == EV_KEY && event.value() == 0)
+                    .map(|(_, event)| event.code())
+                    .collect();
+                for code in &codes {
+                    assert!(
+                        released.contains(code),
+                        "{context}: missing release-to-zero for code {code}"
+                    );
+                }
+                for (device, event) in emissions {
+                    if event.event_type().0 == EV_KEY {
+                        assert_eq!(event.value(), 0, "{context}: stuck press emitted");
+                        let expected = if is_button(event.code()) {
+                            TestDevice::Pointer
+                        } else {
+                            TestDevice::Keyboard
+                        };
+                        assert_eq!(
+                            *device, expected,
+                            "{context}: release sent to wrong virtual device"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -2,7 +2,9 @@
 //! The wire protocol keeps Linux `evdev` key codes as its canonical input
 //! representation. This module provides pure, dependency-free translations
 //! for platform adapters that need USB HID, Windows scan codes, or Windows
-//! virtual-key codes.
+//! virtual-key codes. Mappings stay physical: dead keys, IME composition,
+//! Caps Lock/Num Lock, and AltGr state are interpreted by the target OS layout
+//! rather than converted to text here.
 
 /// USB HID usage pages used by the mapping tables.
 pub const HID_PAGE_KEYBOARD: u16 = 0x07;
@@ -1365,6 +1367,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dead_key_triggers_stay_physical_for_target_layout_composition() {
+        // Layouts such as US-International use these physical keys as dead
+        // keys. The mapping must preserve the key and its release boundary;
+        // composing an accented character is entirely the target layout's job.
+        for (evdev, scan, vk) in [
+            (26u16, ScanCode::plain(0x1A), 0xDBu16), // [ / dead diaeresis
+            (27, ScanCode::plain(0x1B), 0xDD),       // ] / dead acute
+            (39, ScanCode::plain(0x27), 0xBA),       // ; / dead ogonek
+            (40, ScanCode::plain(0x28), 0xDE),       // ' / dead acute
+            (41, ScanCode::plain(0x29), 0xC0),       // ` / dead grave
+            (43, ScanCode::plain(0x2B), 0xDC),       // \ / dead circumflex
+            (86, ScanCode::plain(0x56), 0xE2),       // 102nd / non-US \
+        ] {
+            assert_eq!(evdev_to_scan(evdev), Some(scan), "evdev {evdev}");
+            assert_eq!(evdev_to_vk(evdev), Some(vk), "evdev {evdev}");
+            assert_eq!(scan_to_evdev(scan), Some(evdev), "scan {scan:?}");
+            assert_eq!(vk_to_evdev(vk), Some(evdev), "vk {vk:#04x}");
+            assert_eq!(
+                evdev_to_hid(evdev).and_then(hid_to_evdev),
+                Some(evdev),
+                "hid round trip for evdev {evdev}"
+            );
+        }
+    }
+
+    #[test]
+    fn altgr_and_compose_sequences_preserve_physical_order_and_release() {
+        // AltGr is a real right-alt modifier, never a synthesized left Ctrl.
+        assert_eq!(vk_to_evdev(0xA5), Some(KEY_RIGHTALT));
+        assert_eq!(evdev_to_scan(KEY_RIGHTALT), Some(ScanCode::extended(0x38)));
+        assert_eq!(evdev_to_vk(KEY_RIGHTALT), Some(0xA5));
+        assert_ne!(modifier(KEY_RIGHTALT), modifier(KEY_LEFTALT));
+
+        // AltGr + dead-key trigger + arbitrary letter + compose/menu each map
+        // independently, so the target layout and IME see the same order.
+        let sequence = [KEY_RIGHTALT, 40, KEY_A, KEY_COMPOSE];
+        let mapped: Vec<(u16, Option<ScanCode>, Option<u16>)> = sequence
+            .into_iter()
+            .map(|evdev| (evdev, evdev_to_scan(evdev), evdev_to_vk(evdev)))
+            .collect();
+        assert_eq!(
+            mapped[0],
+            (KEY_RIGHTALT, Some(ScanCode::extended(0x38)), Some(0xA5))
+        );
+        assert_eq!(mapped[1], (40, Some(ScanCode::plain(0x28)), Some(0xDE)));
+        assert_eq!(mapped[2], (KEY_A, Some(ScanCode::plain(0x1E)), Some(0x41)));
+        assert_eq!(
+            mapped[3],
+            (KEY_COMPOSE, Some(ScanCode::extended(0x5D)), Some(0x5D))
+        );
+        assert_eq!(
+            scan_to_evdev(ScanCode::extended(0x5D)),
+            Some(KEY_COMPOSE),
+            "compose/menu must survive as its physical key for target IME handling"
+        );
     }
 
     #[test]
