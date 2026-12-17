@@ -587,10 +587,12 @@ where
     let write_network = network.to_owned();
     let write_clipboard_epoch = clipboard_epoch.clone();
     let (write_cancel_tx, mut write_cancel_rx) = oneshot::channel();
+    let (write_stop_tx, mut write_stop_rx) = oneshot::channel::<()>();
     let mut write_task = tokio::spawn(async move {
         let mut heartbeat = tokio::time::interval(Duration::from_secs(2));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut backlog: VecDeque<MeshMessage> = VecDeque::new();
+        let mut draining = false;
         loop {
             // High-priority lanes (control/input/pointer) always win. Bulk
             // clipboard traffic is only dequeued when those lanes are idle.
@@ -600,9 +602,23 @@ where
                 (message, false)
             } else if let Ok(message) = rx.try_recv() {
                 (message, false)
+            } else if draining {
+                match bulk_rx.try_recv() {
+                    Ok((epoch, message))
+                        if epoch == write_clipboard_epoch.load(Ordering::SeqCst) =>
+                    {
+                        (message, true)
+                    }
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
             } else {
                 match tokio::select! {
                     biased;
+                    _ = &mut write_stop_rx => {
+                        draining = true;
+                        continue;
+                    }
                     message = control_rx.recv() => match message {
                         Some(message) => Ok((message, false)),
                         None => Err(()),
@@ -771,8 +787,9 @@ where
     }
     if graceful_stop {
         // Network switches tear down sessions after enqueueing final
-        // presence/topology control messages. Let the writer drain those
-        // queues instead of aborting it and dropping the final messages.
+        // presence/topology control messages. Tell the writer to drain the
+        // queued lanes and exit instead of keeping channels open forever.
+        let _ = write_stop_tx.send(());
         if tokio::time::timeout(Duration::from_secs(6), &mut write_task)
             .await
             .is_err()
@@ -2982,7 +2999,10 @@ mod session_tests {
                 away: true,
             }
         );
-        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        let result = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("graceful stop did not finish promptly");
+        assert!(result.is_ok(), "mesh server task panicked");
     }
 
     struct FailingWriteStream {

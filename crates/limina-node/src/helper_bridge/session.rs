@@ -236,15 +236,12 @@ impl HelperSession {
             }
             HelperCommand::ApplyNow(batch) if !critical => self.apply_now(batch).await,
             command => {
-                // A critical LockWorkstation only exists because the ordered
-                // apply queue was full. Absorb every already-queued Apply
-                // batch before flushing and locking so the action cannot
-                // overtake earlier input (Win+L, held modifiers).
-                if critical && matches!(command, HelperCommand::LockWorkstation) {
+                // A critical release/grab/teardown must not overtake batches
+                // already queued on the ordered lane: otherwise a stale
+                // key-down can be injected after ReleaseAll or capture-off.
+                if critical {
                     self.absorb_queued_applies(commands);
                 }
-                // Everything else flushes locally queued input first so an
-                // apply cannot overtake a release, grab, or shutdown.
                 if !self.apply_pending().await {
                     return Flow::Reconnect;
                 }

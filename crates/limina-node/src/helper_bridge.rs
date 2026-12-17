@@ -588,6 +588,9 @@ impl HelperLoopState {
         );
         metrics.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            if deferred.is_none() {
+                deferred = session.take_deferred_command();
+            }
             while let Some(event) = pending_input.pop_front() {
                 match input_tx.try_send(event) {
                     Ok(()) => {}
@@ -834,65 +837,177 @@ pub(crate) fn physical_absolute_warp_position(
         phys_w.push(physical_size(output.width, output.scale_milli));
         phys_h.push(physical_size(output.height, output.scale_milli));
     }
+    let effective_scale = |scale_milli: u16| {
+        if scale_milli == 0 { 1000 } else { scale_milli }
+    };
+    let logical_to_physical = |value: i32, scale_milli: u16| -> i32 {
+        let scale = u64::from(effective_scale(scale_milli));
+        let value = i64::from(value);
+        let magnitude = value.unsigned_abs();
+        let rounded = (magnitude * scale + 500) / 1000;
+        let signed = i64::try_from(rounded).unwrap_or(i64::MAX);
+        let signed = if value < 0 { -signed } else { signed };
+        signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    };
     let mut phys_x: Vec<Option<i32>> = vec![None; n];
     let mut phys_y: Vec<Option<i32>> = vec![None; n];
-    for index in 0..n {
-        let current = &outputs[index];
-        let has_left = outputs.iter().enumerate().any(|(neighbor, candidate)| {
-            neighbor != index
-                && candidate.x + i32::from(candidate.width) == current.x
-                && candidate.y < current.y + i32::from(current.height)
-                && current.y < candidate.y + i32::from(candidate.height)
+    let uniform_scale = outputs
+        .first()
+        .map(|output| effective_scale(output.scale_milli))
+        .filter(|scale| {
+            outputs
+                .iter()
+                .all(|output| effective_scale(output.scale_milli) == *scale)
         });
-        let has_top = outputs.iter().enumerate().any(|(neighbor, candidate)| {
-            neighbor != index
-                && candidate.y + i32::from(candidate.height) == current.y
-                && candidate.x < current.x + i32::from(current.width)
-                && current.x < candidate.x + i32::from(candidate.width)
-        });
-        if !has_left {
-            phys_x[index] = Some(0);
+    if let Some(scale_milli) = uniform_scale {
+        // Uniform-DPI logical origins are exact scaled physical origins.
+        for (index, output) in outputs.iter().enumerate() {
+            phys_x[index] = Some(logical_to_physical(output.x, scale_milli));
+            phys_y[index] = Some(logical_to_physical(output.y, scale_milli));
         }
-        if !has_top {
-            phys_y[index] = Some(0);
-        }
-    }
-    for _ in 0..n.saturating_mul(2) {
-        let mut changed = false;
-        for index in 0..n {
-            let current = &outputs[index];
-            for neighbor in 0..n {
-                if neighbor == index {
-                    continue;
+    } else {
+        // Anchor the primary monitor, then reconstruct both physical axes
+        // from every touching seam. Along the non-seam axis the neighbor's
+        // scale maps the logical offset back to physical pixels.
+        let primary = outputs
+            .iter()
+            .position(|output| {
+                output.x <= 0
+                    && 0 < output.x + i32::from(output.width)
+                    && output.y <= 0
+                    && 0 < output.y + i32::from(output.height)
+            })
+            .or_else(|| {
+                outputs
+                    .iter()
+                    .position(|output| output.x == 0 && output.y == 0)
+            })
+            .unwrap_or(0);
+        let mut roots = vec![primary];
+        roots.extend((0..n).filter(|index| *index != primary));
+        for root in roots {
+            if phys_x[root].is_some() && phys_y[root].is_some() {
+                continue;
+            }
+            if phys_x[root].is_none() {
+                phys_x[root] = Some(logical_to_physical(
+                    outputs[root].x,
+                    outputs[root].scale_milli,
+                ));
+            }
+            if phys_y[root].is_none() {
+                phys_y[root] = Some(logical_to_physical(
+                    outputs[root].y,
+                    outputs[root].scale_milli,
+                ));
+            }
+            for _ in 0..n.saturating_mul(4) {
+                let mut changed = false;
+                for index in 0..n {
+                    for neighbor in 0..n {
+                        if neighbor == index {
+                            continue;
+                        }
+                        let current = &outputs[index];
+                        let candidate = &outputs[neighbor];
+                        let current_right = current.x + i32::from(current.width);
+                        let current_bottom = current.y + i32::from(current.height);
+                        let candidate_right = candidate.x + i32::from(candidate.width);
+                        let candidate_bottom = candidate.y + i32::from(candidate.height);
+                        let horizontal_seam = current_right == candidate.x
+                            && current.y < candidate_bottom
+                            && candidate.y < current_bottom;
+                        let horizontal_seam_reverse = candidate_right == current.x
+                            && current.y < candidate_bottom
+                            && candidate.y < current_bottom;
+                        let vertical_seam = current_bottom == candidate.y
+                            && current.x < candidate_right
+                            && candidate.x < current_right;
+                        let vertical_seam_reverse = candidate_bottom == current.y
+                            && current.x < candidate_right
+                            && candidate.x < current_right;
+                        if horizontal_seam {
+                            if phys_x[neighbor].is_none()
+                                && let Some(x) = phys_x[index]
+                            {
+                                phys_x[neighbor] = Some(x.saturating_add(phys_w[index]));
+                                changed = true;
+                            }
+                            if phys_y[neighbor].is_none()
+                                && let Some(y) = phys_y[index]
+                            {
+                                phys_y[neighbor] = Some(y.saturating_add(logical_to_physical(
+                                    candidate.y.saturating_sub(current.y),
+                                    current.scale_milli,
+                                )));
+                                changed = true;
+                            }
+                        }
+                        if horizontal_seam_reverse {
+                            if phys_x[neighbor].is_none()
+                                && let Some(x) = phys_x[index]
+                            {
+                                phys_x[neighbor] = Some(x.saturating_sub(phys_w[neighbor]));
+                                changed = true;
+                            }
+                            if phys_y[neighbor].is_none()
+                                && let Some(y) = phys_y[index]
+                            {
+                                phys_y[neighbor] = Some(y.saturating_add(logical_to_physical(
+                                    candidate.y.saturating_sub(current.y),
+                                    current.scale_milli,
+                                )));
+                                changed = true;
+                            }
+                        }
+                        if vertical_seam {
+                            if phys_y[neighbor].is_none()
+                                && let Some(y) = phys_y[index]
+                            {
+                                phys_y[neighbor] = Some(y.saturating_add(phys_h[index]));
+                                changed = true;
+                            }
+                            if phys_x[neighbor].is_none()
+                                && let Some(x) = phys_x[index]
+                            {
+                                phys_x[neighbor] = Some(x.saturating_add(logical_to_physical(
+                                    candidate.x.saturating_sub(current.x),
+                                    current.scale_milli,
+                                )));
+                                changed = true;
+                            }
+                        }
+                        if vertical_seam_reverse {
+                            if phys_y[neighbor].is_none()
+                                && let Some(y) = phys_y[index]
+                            {
+                                phys_y[neighbor] = Some(y.saturating_sub(phys_h[neighbor]));
+                                changed = true;
+                            }
+                            if phys_x[neighbor].is_none()
+                                && let Some(x) = phys_x[index]
+                            {
+                                phys_x[neighbor] = Some(x.saturating_add(logical_to_physical(
+                                    candidate.x.saturating_sub(current.x),
+                                    current.scale_milli,
+                                )));
+                                changed = true;
+                            }
+                        }
+                    }
                 }
-                let candidate = &outputs[neighbor];
-                if phys_x[index].is_none()
-                    && candidate.x + i32::from(candidate.width) == current.x
-                    && candidate.y < current.y + i32::from(current.height)
-                    && current.y < candidate.y + i32::from(candidate.height)
-                    && let Some(origin) = phys_x[neighbor]
-                {
-                    phys_x[index] = Some(origin.saturating_add(phys_w[neighbor]));
-                    changed = true;
-                }
-                if phys_y[index].is_none()
-                    && candidate.y + i32::from(candidate.height) == current.y
-                    && candidate.x < current.x + i32::from(current.width)
-                    && current.x < candidate.x + i32::from(candidate.width)
-                    && let Some(origin) = phys_y[neighbor]
-                {
-                    phys_y[index] = Some(origin.saturating_add(phys_h[neighbor]));
-                    changed = true;
+                if !changed {
+                    break;
                 }
             }
         }
-        if !changed {
-            break;
-        }
-    }
-    for value in phys_x.iter_mut().chain(phys_y.iter_mut()) {
-        if value.is_none() {
-            *value = Some(0);
+        for (index, output) in outputs.iter().enumerate() {
+            if phys_x[index].is_none() {
+                phys_x[index] = Some(logical_to_physical(output.x, output.scale_milli));
+            }
+            if phys_y[index].is_none() {
+                phys_y[index] = Some(logical_to_physical(output.y, output.scale_milli));
+            }
         }
     }
     let min_x = (0..n).map(|i| phys_x[i].unwrap_or(0)).min().unwrap_or(0);
@@ -1397,6 +1512,99 @@ mod warp_tests {
             "primary right edge mapped to {mapped_edge}"
         );
     }
+
+    #[test]
+    fn offset_side_by_side_monitors_preserve_vertical_physical_offset() {
+        let outputs = vec![
+            OutputAnnounce {
+                id: 0,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+                seat: "seat0".to_owned(),
+            },
+            OutputAnnounce {
+                id: 1,
+                x: 1920,
+                y: 300,
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+                seat: "seat0".to_owned(),
+            },
+        ];
+        let (wire_x, wire_y) =
+            physical_absolute_warp_position("left", 0, 1, &outputs, Some((0, 0))).unwrap();
+        // Physical desktop is 3840x1380; target origin is (1920, 300).
+        let mapped_x = i64::from(wire_x) * 3840 / 32_767;
+        let mapped_y = i64::from(wire_y) * 1380 / 32_767;
+        assert!((mapped_x - 1920).abs() <= 2, "wire x maps to {mapped_x}");
+        assert!((mapped_y - 300).abs() <= 2, "wire y maps to {mapped_y}");
+    }
+
+    #[test]
+    fn horizontally_offset_stacked_monitors_preserve_horizontal_physical_offset() {
+        let outputs = vec![
+            OutputAnnounce {
+                id: 0,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+                seat: "seat0".to_owned(),
+            },
+            OutputAnnounce {
+                id: 1,
+                x: 200,
+                y: 1080,
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+                seat: "seat0".to_owned(),
+            },
+        ];
+        let (wire_x, wire_y) =
+            physical_absolute_warp_position("top", 0, 1, &outputs, Some((0, 0))).unwrap();
+        // Physical desktop is 2120x2160; target origin is (200, 1080).
+        let mapped_x = i64::from(wire_x) * 2120 / 32_767;
+        let mapped_y = i64::from(wire_y) * 2160 / 32_767;
+        assert!((mapped_x - 200).abs() <= 2, "wire x maps to {mapped_x}");
+        assert!((mapped_y - 1080).abs() <= 2, "wire y maps to {mapped_y}");
+    }
+
+    #[test]
+    fn mixed_dpi_offset_side_by_side_preserves_vertical_physical_offset() {
+        let outputs = vec![
+            OutputAnnounce {
+                id: 0,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+                seat: "seat0".to_owned(),
+            },
+            OutputAnnounce {
+                id: 1,
+                x: 1920,
+                y: 300,
+                width: 2048,
+                height: 1152,
+                scale_milli: 1250,
+                seat: "seat0".to_owned(),
+            },
+        ];
+        let (wire_x, wire_y) =
+            physical_absolute_warp_position("left", 0, 1, &outputs, Some((0, 0))).unwrap();
+        // Physical desktop is 4480x1740; target origin is (1920, 300).
+        let mapped_x = i64::from(wire_x) * 4480 / 32_767;
+        let mapped_y = i64::from(wire_y) * 1740 / 32_767;
+        assert!((mapped_x - 1920).abs() <= 2, "wire x maps to {mapped_x}");
+        assert!((mapped_y - 300).abs() <= 2, "wire y maps to {mapped_y}");
+    }
 }
 
 #[cfg(test)]
@@ -1883,7 +2091,7 @@ mod helper_loop_ordering_tests {
     }
 
     #[tokio::test]
-    async fn critical_commands_preempt_a_queued_apply_but_keep_release_order() {
+    async fn critical_commands_flush_queued_apply_before_release() {
         let mut fixture = start().await;
         fixture
             .critical
@@ -1892,8 +2100,7 @@ mod helper_loop_ordering_tests {
         assert_eq!(next_observed(&mut fixture.observed).await.kind, "grab");
 
         // Queue an apply and both release commands before the loop runs. The
-        // critical queue must be drained first, and ReleaseAll must precede
-        // the deferred physical release.
+        // critical queue must still not let a stale Apply run after ReleaseAll.
         fixture
             .commands
             .try_send(HelperCommand::Apply(batch(3, 7, vec![rel(0, 2), syn()])))
@@ -1909,13 +2116,48 @@ mod helper_loop_ordering_tests {
 
         assert_eq!(
             next_observed(&mut fixture.observed).await.kind,
-            "release_all"
+            "apply_fast"
         );
         assert_eq!(
             next_observed(&mut fixture.observed).await.kind,
-            "apply_fast"
+            "release_all"
         );
         assert_eq!(next_observed(&mut fixture.observed).await.kind, "release");
+
+        let rest = shutdown(fixture).await;
+        assert!(
+            rest.iter().all(|item| item.kind == "shutdown"),
+            "unexpected commands after release: {rest:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn critical_release_flushes_queued_key_down_before_release_all() {
+        let mut fixture = start().await;
+        let key_down = InputEvent {
+            kind: 1,
+            code: 30,
+            value: 1,
+        };
+        fixture
+            .commands
+            .try_send(HelperCommand::Apply(batch(3, 8, vec![key_down, syn()])))
+            .expect("queued key down");
+        fixture
+            .critical
+            .send(HelperCommand::ReleaseAll)
+            .expect("critical release all");
+
+        let apply = next_observed(&mut fixture.observed).await;
+        assert_eq!(apply.kind, "apply_fast");
+        assert_eq!(
+            apply.batch.expect("apply batch").events,
+            vec![key_down, syn()]
+        );
+        assert_eq!(
+            next_observed(&mut fixture.observed).await.kind,
+            "release_all"
+        );
 
         let rest = shutdown(fixture).await;
         assert!(
