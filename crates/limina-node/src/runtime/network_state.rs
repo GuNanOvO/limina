@@ -105,27 +105,16 @@ pub(crate) fn member_info(record: &PeerRecord) -> MemberInfo {
         peer_id: hex(&record.peer_id.0),
         name: record.name.clone(),
         address: record.address.clone(),
-        cert: record.cert.as_deref().map(hex),
+        cert: Some(hex(&record.cert)),
         session_port,
     }
 }
 
-#[cfg(test)]
 pub(crate) fn member_record(info: &MemberInfo, network: &str) -> Option<PeerRecord> {
-    member_record_with_legacy_pin(info, network, None)
-}
-
-pub(crate) fn member_record_with_legacy_pin(
-    info: &MemberInfo,
-    network: &str,
-    legacy_pin: Option<&[u8]>,
-) -> Option<PeerRecord> {
     let peer_id = parse_peer(&info.peer_id)?;
     let cert = info.cert.as_deref().and_then(hex_decode)?;
-    let cert_peer = limina_tls::verify_self_signed_ed25519_cert(&cert)
-        .ok()
-        .map(|(cert_peer, _)| cert_peer);
-    if cert_peer != Some(peer_id) && legacy_pin != Some(cert.as_slice()) {
+    let (cert_peer, _) = limina_tls::verify_self_signed_ed25519_cert(&cert).ok()?;
+    if cert_peer != peer_id {
         return None;
     }
     let session_port = if info.session_port != 0 {
@@ -136,7 +125,7 @@ pub(crate) fn member_record_with_legacy_pin(
             .and_then(address_port)
             .unwrap_or(SESSION_PORT)
     };
-    let record = PeerRecord::new_with_cert(peer_id, info.name.clone(), None, Some(cert))
+    let record = PeerRecord::new_with_cert(peer_id, info.name.clone(), cert)
         .ok()?
         .with_session_port(session_port);
     let record = match info.address.as_ref() {

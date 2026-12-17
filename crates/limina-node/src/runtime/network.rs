@@ -1028,20 +1028,11 @@ impl Runtime {
                 address,
                 session_port,
                 incoming,
-                certificate,
                 capabilities,
             } => {
                 self.network.peer_capabilities.insert(peer, capabilities);
-                self.on_connected(
-                    peer,
-                    peer_name,
-                    network,
-                    address,
-                    session_port,
-                    incoming,
-                    certificate,
-                )
-                .await
+                self.on_connected(peer, peer_name, network, address, session_port, incoming)
+                    .await
             }
             MeshEvent::Disconnected { peer, network } => self.on_disconnected(peer, network).await,
             MeshEvent::Pointer {
@@ -1616,14 +1607,6 @@ impl Runtime {
         // install members.
         let mut incoming_records = std::collections::HashMap::new();
         let mut seen_members = std::collections::HashSet::new();
-        let legacy_pins: std::collections::HashMap<PeerId, Vec<u8>> = self
-            .network
-            .peer_store
-            .lock()
-            .expect("peer store mutex")
-            .iter_network(&network)
-            .filter_map(|record| record.cert.clone().map(|cert| (record.peer_id, cert)))
-            .collect();
         for info in &members {
             let Some(peer_id) = parse_peer(&info.peer_id) else {
                 tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), "snapshot member peer id malformed");
@@ -1636,12 +1619,9 @@ impl Runtime {
             if peer_id == self.local {
                 continue;
             }
-            // Every remote certificate in a snapshot is verified. During the
-            // unified-identity migration, a certificate that exactly matches
-            // the locally pinned legacy certificate is accepted until that
-            // peer reconnects and replaces the pin with its Ed25519 cert.
-            let legacy_pin = legacy_pins.get(&peer_id).map(Vec::as_slice);
-            let Some(record) = member_record_with_legacy_pin(info, &network, legacy_pin) else {
+            // Every remote certificate in a snapshot must be a valid
+            // self-signed Ed25519 identity whose derived peer id matches.
+            let Some(record) = member_record(info, &network) else {
                 tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), "snapshot member certificate or record invalid");
                 return;
             };
@@ -1945,7 +1925,6 @@ impl Runtime {
         remote_addr: std::net::SocketAddr,
         announced_session_port: u16,
         incoming: bool,
-        certificate: Option<Vec<u8>>,
     ) {
         let active = self
             .network
@@ -1998,14 +1977,6 @@ impl Runtime {
                 let mut changed = false;
                 if record.name != peer_name {
                     record.name = peer_name.clone();
-                    changed = true;
-                }
-                if let Some(cert) = certificate.as_ref()
-                    && limina_tls::verify_self_signed_ed25519_cert(cert)
-                        .is_ok_and(|(cert_peer, _)| cert_peer == peer)
-                    && record.cert.as_deref() != Some(cert.as_slice())
-                {
-                    record.cert = Some(cert.clone());
                     changed = true;
                 }
                 if incoming {

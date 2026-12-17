@@ -344,19 +344,14 @@ fn install_pairing(
     } else {
         remote.session_port
     };
-    let record = PeerRecord::new_with_cert(
-        remote.peer_id,
-        peer_name.clone(),
-        None,
-        Some(remote.cert.clone()),
-    )
-    .and_then(|record| {
-        record
-            .with_address(format_peer_address(host, port))
-            .map(|record| record.with_session_port(port))
-            .and_then(|record| record.with_network(plan.network_id.clone()))
-    })
-    .map_err(|err| (ReplyCode::PeerStoreFailed, err.to_string()))?;
+    let record = PeerRecord::new_with_cert(remote.peer_id, peer_name.clone(), remote.cert.clone())
+        .and_then(|record| {
+            record
+                .with_address(format_peer_address(host, port))
+                .map(|record| record.with_session_port(port))
+                .and_then(|record| record.with_network(plan.network_id.clone()))
+        })
+        .map_err(|err| (ReplyCode::PeerStoreFailed, err.to_string()))?;
 
     let mut state = networks.lock().expect("network state mutex");
     let mut peer_store = store.lock().expect("peer store mutex");
@@ -1629,8 +1624,16 @@ mod lifecycle_tests {
     async fn pairing_refresh_preserves_connected_active_peers_only() {
         let dir = tempfile::tempdir().expect("tempdir");
         let service = service(dir.path()).await;
-        let peer = PeerId([0x71; 16]);
-        let hidden = PeerId([0x72; 16]);
+        let peer_tls =
+            limina_tls::TlsIdentity::from_ed25519_key([0x71; 32]).expect("peer tls identity");
+        let (peer, _) = limina_tls::verify_self_signed_ed25519_cert(peer_tls.cert_der())
+            .expect("peer identity");
+        let peer_cert = peer_tls.cert_der().to_vec();
+        let hidden_tls =
+            limina_tls::TlsIdentity::from_ed25519_key([0x72; 32]).expect("hidden tls identity");
+        let (hidden, _) = limina_tls::verify_self_signed_ed25519_cert(hidden_tls.cert_der())
+            .expect("hidden identity");
+        let hidden_cert = hidden_tls.cert_der().to_vec();
         let home = service
             .networks
             .lock()
@@ -1648,13 +1651,17 @@ mod lifecycle_tests {
                 limina_layout::Topology::empty(service.local, "Desk").announcement(),
             )
             .expect("office");
-        for (network, member) in [(&home, peer), (&office, peer), (&office, hidden)] {
+        for (network, member, cert) in [
+            (&home, peer, peer_cert.clone()),
+            (&office, peer, peer_cert),
+            (&office, hidden, hidden_cert),
+        ] {
             service
                 .store
                 .lock()
                 .expect("peer store mutex")
                 .upsert(
-                    PeerRecord::new(member, "member", None)
+                    PeerRecord::new_with_cert(member, "member", cert)
                         .expect("record")
                         .with_network(network.clone())
                         .expect("membership"),

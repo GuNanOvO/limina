@@ -795,7 +795,11 @@ mod tests {
             let barrier = barrier.clone();
             handles.push(std::thread::spawn(move || -> Result<(), String> {
                 barrier.wait();
-                let peer = PeerId([worker; 16]);
+                let tls = limina_tls::TlsIdentity::from_ed25519_key([worker; 32])
+                    .map_err(|err| err.to_string())?;
+                let (peer, _) = limina_tls::verify_self_signed_ed25519_cert(tls.cert_der())
+                    .map_err(|err| err.to_string())?;
+                let cert = tls.cert_der().to_vec();
                 let name = format!("peer-{worker:02}");
                 for _ in 0..20 {
                     let _lock = limina_config::lock_config_state(&peers_path)
@@ -806,7 +810,7 @@ mod tests {
                         local,
                     )
                     .map_err(|err| err.to_string())?;
-                    let record = PeerRecord::new(peer, name.clone(), None)
+                    let record = PeerRecord::new_with_cert(peer, name.clone(), cert.clone())
                         .map_err(|err| err.to_string())?
                         .with_network(network)
                         .map_err(|err| err.to_string())?;

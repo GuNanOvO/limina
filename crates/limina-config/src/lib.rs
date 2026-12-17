@@ -21,7 +21,6 @@ pub const LEGACY_NETWORK: &str = "legacy";
 pub const INACTIVE_NETWORK: &str = "__inactive__";
 const ENABLED_FILE: &str = "enabled";
 const TLS_CERT_FILE: &str = "tls.cert";
-const TLS_KEY_FILE: &str = "tls.key";
 const STATE_LOCK_FILE: &str = "state.lock";
 /// Current on-disk schema for peers, networks, and local settings.
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;
@@ -75,7 +74,10 @@ impl fmt::Display for ConfigError {
             }
             Self::MissingBootId => f.write_str("boot id is empty"),
             Self::InvalidPermit => f.write_str("invalid enable permit"),
-            Self::InvalidCertificate => f.write_str("invalid pinned certificate"),
+            Self::InvalidCertificate => write!(
+                f,
+                "invalid pinned certificate or stale TLS key state; run `limina reset` to clear it"
+            ),
             Self::InvalidPeerAddress => f.write_str("peer address must be 1..=256 bytes"),
             Self::InvalidNetworkId => f.write_str("network id must be 1..=64 bytes"),
             Self::InvalidNetworkName => f.write_str("network name must be 1..=128 bytes"),
@@ -162,6 +164,28 @@ pub use settings::*;
 mod tests {
     use super::*;
 
+    fn test_tls_identity(seed: u8) -> TlsIdentity {
+        TlsIdentity::from_ed25519_key([seed; 32]).expect("Ed25519 TLS identity")
+    }
+
+    fn test_peer_material(seed: u8) -> (PeerId, Vec<u8>) {
+        let identity = test_tls_identity(seed);
+        let (peer_id, _) = limina_tls::verify_self_signed_ed25519_cert(identity.cert_der())
+            .expect("valid Ed25519 certificate");
+        (peer_id, identity.cert_der().to_vec())
+    }
+
+    fn test_record(seed: u8, name: &str) -> PeerRecord {
+        let (peer_id, cert) = test_peer_material(seed);
+        PeerRecord::new_with_cert(peer_id, name, cert).expect("peer record")
+    }
+
+    fn test_cert_hex(cert: &[u8]) -> String {
+        cert.iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    }
+
     fn assert_private_mode(path: &Path) {
         #[cfg(unix)]
         {
@@ -208,40 +232,8 @@ mod tests {
         let loaded = Identity::load_or_create(dir.path()).expect("load");
         assert_eq!(loaded.tls().fingerprint(), pin);
         assert_private_mode(&dir.path().join(TLS_CERT_FILE));
-        assert!(!dir.path().join(TLS_KEY_FILE).exists());
+        assert!(!dir.path().join("tls.key").exists());
         assert!(!loaded.tls().cert_der().is_empty());
-    }
-
-    #[test]
-    fn legacy_tls_cert_migrates_from_identity_key_without_changing_peer_id() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let identity = Identity::load_or_create(dir.path()).expect("create");
-        let peer = identity.peer_id();
-        let public = identity.public_key();
-        drop(identity);
-
-        let legacy = TlsIdentity::generate().expect("legacy ECDSA identity");
-        let legacy_pin = legacy.fingerprint();
-        fs::write(dir.path().join(TLS_CERT_FILE), legacy.cert_der()).expect("legacy cert");
-        fs::write(dir.path().join(TLS_KEY_FILE), legacy.key_der()).expect("legacy key");
-
-        let migrated = Identity::load_or_create(dir.path()).expect("migrate");
-        assert_eq!(migrated.peer_id(), peer);
-        assert_eq!(migrated.public_key(), public);
-        let (cert_peer, cert_public) =
-            limina_tls::verify_self_signed_ed25519_cert(migrated.tls().cert_der())
-                .expect("migrated Ed25519 certificate");
-        assert_eq!(cert_peer, peer);
-        assert_eq!(cert_public, public);
-        assert_ne!(migrated.tls().fingerprint(), legacy_pin);
-        assert!(!dir.path().join(TLS_KEY_FILE).exists());
-        assert_private_mode(&dir.path().join(TLS_CERT_FILE));
-
-        let pin = migrated.tls().fingerprint();
-        drop(migrated);
-        let reloaded = Identity::load_or_create(dir.path()).expect("reload");
-        assert_eq!(reloaded.tls().fingerprint(), pin);
-        assert_eq!(reloaded.peer_id(), peer);
     }
 
     #[test]
@@ -252,8 +244,7 @@ mod tests {
         let mut peers = PeerStore::load(&peers_path).expect("empty peers");
         peers
             .upsert(
-                PeerRecord::new(PeerId([1; 16]), "desktop", None)
-                    .expect("record")
+                test_record(1, "desktop")
                     .with_network("office")
                     .expect("network"),
             )
@@ -309,8 +300,8 @@ mod tests {
                 for iteration in 0..25u8 {
                     let _lock = lock_config_state(&peers_path)?;
                     let mut peers = PeerStore::load(&peers_path)?;
-                    let peer = PeerId([worker; 16]);
-                    let record = PeerRecord::new(peer, format!("worker-{worker}"), None)?
+                    let (peer, cert) = test_peer_material(worker);
+                    let record = PeerRecord::new_with_cert(peer, format!("worker-{worker}"), cert)?
                         .with_network(network)?;
                     peers.upsert(record)?;
                     let mut networks = NetworkStore::load(&networks_path)?;
@@ -345,44 +336,46 @@ mod tests {
         let path = dir.path().join("peers.toml");
         let mut store = PeerStore::load(&path).expect("empty");
         assert_eq!(store.iter().count(), 0);
-        let first = PeerRecord::new_with_cert(
-            PeerId([1; 16]),
-            " laptop ",
-            Some(1000),
-            Some(vec![1, 2, 3, 4]),
-        )
-        .expect("record")
-        .with_address("192.0.2.2:7381")
-        .expect("address");
-        let second = PeerRecord::new(PeerId([2; 16]), "desktop", None).expect("record");
+        let first = test_record(1, " laptop ")
+            .with_address("192.0.2.2:7381")
+            .expect("address")
+            .with_network("home")
+            .expect("network");
+        let second = test_record(2, "desktop")
+            .with_network("home")
+            .expect("network");
         store.upsert(first.clone()).expect("upsert first");
         store.upsert(second.clone()).expect("upsert second");
-        assert!(store.contains(first.peer_id));
-        assert_eq!(store.get(first.peer_id), Some(&first));
+        assert!(store.contains_in("home", first.peer_id));
+        assert_eq!(store.get_in("home", first.peer_id), Some(&first));
         assert_private_mode(&path);
 
         let mut loaded = PeerStore::load(&path).expect("load");
-        assert_eq!(loaded.iter().count(), 2);
-        assert_eq!(loaded.get(second.peer_id), Some(&second));
+        assert_eq!(loaded.iter_network("home").count(), 2);
+        assert_eq!(loaded.get_in("home", second.peer_id), Some(&second));
         assert_eq!(
             loaded
-                .get(first.peer_id)
-                .and_then(|peer| peer.cert.as_ref()),
-            Some(&vec![1, 2, 3, 4])
+                .get_in("home", first.peer_id)
+                .map(|peer| peer.cert.as_slice()),
+            Some(first.cert.as_slice())
         );
         assert_eq!(
             loaded
-                .get(first.peer_id)
+                .get_in("home", first.peer_id)
                 .and_then(|peer| peer.address.as_deref()),
             Some("192.0.2.2:7381")
         );
-        assert!(loaded.remove(first.peer_id).expect("remove"));
-        assert!(!loaded.contains(first.peer_id));
-        assert!(!loaded.remove(first.peer_id).expect("remove missing"));
+        assert!(loaded.remove_in("home", first.peer_id).expect("remove"));
+        assert!(!loaded.contains_in("home", first.peer_id));
+        assert!(
+            !loaded
+                .remove_in("home", first.peer_id)
+                .expect("remove missing")
+        );
 
         let reloaded = PeerStore::load(&path).expect("reload");
-        assert_eq!(reloaded.iter().count(), 1);
-        assert!(reloaded.contains(second.peer_id));
+        assert_eq!(reloaded.iter_network("home").count(), 1);
+        assert!(reloaded.contains_in("home", second.peer_id));
     }
 
     #[test]
@@ -391,24 +384,37 @@ mod tests {
         let path = dir.path().join("peers.toml");
         let mut first = PeerStore::load(&path).expect("first");
         let mut external = PeerStore::load(&path).expect("external");
+        let (external_peer, external_cert) = test_peer_material(2);
         external
-            .upsert(PeerRecord::new(PeerId([2; 16]), "external", None).expect("record"))
+            .upsert(
+                PeerRecord::new_with_cert(external_peer, "external", external_cert)
+                    .expect("record")
+                    .with_network("home")
+                    .expect("network"),
+            )
             .expect("external upsert");
+        let (local_peer, local_cert) = test_peer_material(1);
         first
-            .upsert_reloading(PeerRecord::new(PeerId([1; 16]), "local", None).expect("record"))
+            .upsert_reloading(
+                PeerRecord::new_with_cert(local_peer, "local", local_cert)
+                    .expect("record")
+                    .with_network("home")
+                    .expect("network"),
+            )
             .expect("reloading upsert");
-        assert!(first.contains(PeerId([1; 16])));
-        assert!(first.contains(PeerId([2; 16])));
+        assert!(first.contains_in("home", local_peer));
+        assert!(first.contains_in("home", external_peer));
     }
 
     #[test]
     fn peer_name_is_validated() {
+        let (peer, cert) = test_peer_material(1);
         assert_eq!(
-            PeerRecord::new(PeerId([1; 16]), "   ", None).err(),
+            PeerRecord::new_with_cert(peer, "   ", cert.clone()).err(),
             Some(ConfigError::InvalidPeerName)
         );
         assert_eq!(
-            PeerRecord::new(PeerId([1; 16]), "x".repeat(129), None).err(),
+            PeerRecord::new_with_cert(peer, "x".repeat(129), cert).err(),
             Some(ConfigError::InvalidPeerName)
         );
     }
@@ -445,13 +451,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("peers.toml");
         let mut store = PeerStore::load(&path).expect("load");
-        let peer = PeerId([9; 16]);
-        let explicit = PeerRecord::new_with_cert(peer, "trusted", None, Some(vec![1, 2, 3]))
+        let (peer, cert) = test_peer_material(9);
+        let explicit = PeerRecord::new_with_cert(peer, "trusted", cert.clone())
             .expect("record")
             .with_network("one")
             .expect("network");
         store.upsert(explicit).expect("explicit");
-        let gossip = PeerRecord::new_with_cert(peer, "evil", None, Some(vec![9, 9, 9]))
+        let gossip = PeerRecord::new_with_cert(peer, "evil", cert)
             .expect("record")
             .with_network("one")
             .expect("network");
@@ -464,10 +470,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("peers.toml");
         let mut store = PeerStore::load(&path).expect("load");
-        let peer = PeerId([7; 16]);
+        let (peer, cert) = test_peer_material(7);
         store
             .upsert(
-                PeerRecord::new(peer, "same", None)
+                PeerRecord::new_with_cert(peer, "same", cert.clone())
                     .expect("record")
                     .with_network("one")
                     .expect("network"),
@@ -475,7 +481,7 @@ mod tests {
             .expect("first");
         store
             .upsert(
-                PeerRecord::new(peer, "same", None)
+                PeerRecord::new_with_cert(peer, "same", cert)
                     .expect("record")
                     .with_network("two")
                     .expect("network"),
@@ -533,13 +539,17 @@ mod tests {
     fn legacy_placeholder_peer_names_migrate_to_unnamed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("peers.toml");
-        let id = "aa".repeat(16);
+        let (first_peer, first_cert) = test_peer_material(0x10);
+        let (second_peer, second_cert) = test_peer_material(0x11);
         std::fs::write(
             &path,
             format!(
-                "schema_version = 2\n[[peers]]\npeer_id = \"{id}\"\nname = \"paired\"\nnetwork_id = \"legacy\"\n\
-                 [[peers]]\npeer_id = \"{id2}\"\nname = \"node\"\nnetwork_id = \"legacy\"\n",
-                id2 = "bb".repeat(16)
+                "schema_version = 2\n[[peers]]\npeer_id = \"{}\"\nname = \"paired\"\ncert = \"{}\"\nnetwork_id = \"office\"\n\
+                 [[peers]]\npeer_id = \"{}\"\nname = \"node\"\ncert = \"{}\"\nnetwork_id = \"office\"\n",
+                test_cert_hex(&first_peer.0),
+                test_cert_hex(&first_cert),
+                test_cert_hex(&second_peer.0),
+                test_cert_hex(&second_cert),
             ),
         )
         .expect("write peers");
@@ -900,5 +910,129 @@ mod tests {
             .expect_err("future schema must be rejected");
         assert!(err.to_string().contains("schema_version 99"), "{err}");
         assert_rejected("future", &future_path, future, err);
+    }
+
+    #[test]
+    fn stale_tls_key_or_invalid_certificate_is_rejected_without_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let identity = Identity::load_or_create(dir.path()).expect("create identity");
+        let cert_path = dir.path().join("tls.cert");
+        let key_path = dir.path().join("tls.key");
+        let original_cert = fs::read(&cert_path).expect("read cert");
+        let peer = identity.peer_id();
+        drop(identity);
+
+        fs::write(&key_path, b"legacy-key").expect("write stale key");
+        let err = Identity::load_or_create(dir.path()).expect_err("stale tls.key must fail");
+        assert!(matches!(err, ConfigError::InvalidCertificate), "{err}");
+        assert_eq!(fs::read(&cert_path).expect("read cert"), original_cert);
+        assert_eq!(fs::read(&key_path).expect("read key"), b"legacy-key");
+
+        fs::remove_file(&key_path).expect("remove stale key");
+        fs::write(&cert_path, b"not-a-certificate").expect("write invalid cert");
+        let err = Identity::load_or_create(dir.path()).expect_err("invalid cert must fail");
+        assert!(matches!(err, ConfigError::InvalidCertificate), "{err}");
+        assert_eq!(
+            fs::read(&cert_path).expect("read cert"),
+            b"not-a-certificate"
+        );
+
+        let other = TlsIdentity::from_ed25519_key([0x55; 32]).expect("other tls identity");
+        fs::write(&cert_path, other.cert_der()).expect("write mismatched valid cert");
+        let err = Identity::load_or_create(dir.path()).expect_err("mismatched cert must fail");
+        assert!(matches!(err, ConfigError::InvalidCertificate), "{err}");
+        assert_eq!(fs::read(&cert_path).expect("read cert"), other.cert_der());
+        assert_ne!(identity_peer_from_cert(other.cert_der()), peer);
+    }
+
+    fn identity_peer_from_cert(cert: &[u8]) -> PeerId {
+        limina_tls::verify_self_signed_ed25519_cert(cert)
+            .expect("valid Ed25519 certificate")
+            .0
+    }
+
+    fn peer_toml(peer: PeerId, cert: Option<&[u8]>) -> String {
+        let cert_line = cert
+            .map(|cert| {
+                let hex = cert
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                format!("cert = \"{hex}\"\n")
+            })
+            .unwrap_or_default();
+        let peer_hex = peer
+            .0
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        format!(
+            "schema_version = 2\n[[peers]]\npeer_id = \"{peer_hex}\"\nname = \"peer\"\n{cert_line}network_id = \"office\"\n"
+        )
+    }
+
+    #[test]
+    fn peer_store_rejects_missing_or_mismatched_certificates_on_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (peer, _) = limina_tls::verify_self_signed_ed25519_cert(
+            TlsIdentity::from_ed25519_key([0x61; 32])
+                .expect("identity")
+                .cert_der(),
+        )
+        .expect("cert peer");
+        let missing_path = dir.path().join("peers-missing-cert.toml");
+        fs::write(&missing_path, peer_toml(peer, None)).expect("write missing cert");
+        let err = PeerStore::load(&missing_path)
+            .map(|_| ())
+            .expect_err("missing cert must fail");
+        assert!(
+            matches!(err, ConfigError::InvalidCertificate) || err.to_string().contains("cert"),
+            "{err}"
+        );
+
+        let mismatched_path = dir.path().join("peers-mismatched-cert.toml");
+        let other_cert = TlsIdentity::from_ed25519_key([0x62; 32])
+            .expect("other identity")
+            .cert_der()
+            .to_vec();
+        fs::write(&mismatched_path, peer_toml(peer, Some(&other_cert))).expect("write cert");
+        let err = PeerStore::load(&mismatched_path)
+            .map(|_| ())
+            .expect_err("mismatched cert must fail");
+        assert!(matches!(err, ConfigError::InvalidCertificate), "{err}");
+    }
+
+    #[test]
+    fn peer_store_rejects_non_ed25519_certificate_on_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let peer = PeerId([0x63; 16]);
+        let path = dir.path().join("peers-bad-cert.toml");
+        fs::write(&path, peer_toml(peer, Some(&[1, 2, 3]))).expect("write bad cert");
+        let err = PeerStore::load(&path)
+            .map(|_| ())
+            .expect_err("non-Ed25519 cert must fail");
+        assert!(matches!(err, ConfigError::InvalidCertificate), "{err}");
+    }
+
+    #[test]
+    fn peer_store_rejects_invalid_certificate_on_insert() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peers.toml");
+        let mut store = PeerStore::load(&path).expect("empty store");
+        let (other_peer, _) = test_peer_material(0x64);
+        let mut mismatched = test_record(0x65, "peer");
+        mismatched.peer_id = other_peer;
+        let err = store
+            .upsert(mismatched.with_network("office").expect("network"))
+            .expect_err("mismatched cert insert must fail");
+        assert!(matches!(err, ConfigError::InvalidCertificate), "{err}");
+
+        let mut non_ed25519 = test_record(0x66, "peer");
+        non_ed25519.cert = vec![1, 2, 3];
+        let err = store
+            .upsert(non_ed25519.with_network("office").expect("network"))
+            .expect_err("non-Ed25519 cert insert must fail");
+        assert!(matches!(err, ConfigError::InvalidCertificate), "{err}");
+        assert_eq!(store.iter().count(), 0);
     }
 }

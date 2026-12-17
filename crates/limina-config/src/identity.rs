@@ -138,52 +138,34 @@ pub fn boot_id() -> Result<String, ConfigError> {
 
 fn load_or_create_tls(config_dir: &Path, signing: &SigningKey) -> Result<TlsIdentity, ConfigError> {
     let cert_path = config_dir.join(TLS_CERT_FILE);
-    let key_path = config_dir.join(TLS_KEY_FILE);
+    let legacy_key_path = config_dir.join("tls.key");
+    match fs::symlink_metadata(&legacy_key_path) {
+        Ok(_) => return Err(ConfigError::InvalidCertificate),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
     let public_key = signing.verifying_key().to_bytes();
     let expected_peer_id = derive_peer_id(&public_key);
-    let stored_cert = match fs::read(&cert_path) {
-        Ok(cert) => Some(cert),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err.into()),
-    };
-    let had_cert = stored_cert.is_some();
-    if let Some(cert) = stored_cert {
-        let valid = limina_tls::verify_self_signed_ed25519_cert(&cert).is_ok_and(
-            |(peer_id, cert_public)| peer_id == expected_peer_id && cert_public == public_key,
-        );
-        if valid {
-            set_private_mode(&cert_path, 0o600)?;
-            let legacy_key_existed = remove_legacy_tls_key(&key_path)?;
-            if legacy_key_existed {
-                log_tls_migration(config_dir);
+    match fs::symlink_metadata(&cert_path) {
+        Ok(_) => {
+            let cert = fs::read(&cert_path)?;
+            let valid = limina_tls::verify_self_signed_ed25519_cert(&cert).is_ok_and(
+                |(peer_id, cert_public)| peer_id == expected_peer_id && cert_public == public_key,
+            );
+            if !valid {
+                return Err(ConfigError::InvalidCertificate);
             }
+            set_private_mode(&cert_path, 0o600)?;
             let generated = TlsIdentity::from_ed25519_key(signing.to_bytes())?;
-            return Ok(TlsIdentity::from_parts(cert, generated.key_der().to_vec()));
+            Ok(TlsIdentity::from_parts(cert, generated.key_der().to_vec()))
         }
-    }
-
-    let tls = TlsIdentity::from_ed25519_key(signing.to_bytes())?;
-    write_private(&cert_path, tls.cert_der())?;
-    let legacy_key_existed = remove_legacy_tls_key(&key_path)?;
-    if had_cert || legacy_key_existed {
-        log_tls_migration(config_dir);
-    }
-    Ok(tls)
-}
-
-fn remove_legacy_tls_key(path: &Path) -> Result<bool, ConfigError> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let tls = TlsIdentity::from_ed25519_key(signing.to_bytes())?;
+            write_private(&cert_path, tls.cert_der())?;
+            Ok(tls)
+        }
         Err(err) => Err(err.into()),
     }
-}
-
-fn log_tls_migration(config_dir: &Path) {
-    eprintln!(
-        "limina-config: migrated legacy TLS identity in {} to a self-signed Ed25519 certificate derived from identity.key; peer_id unchanged, independent tls.key removed",
-        config_dir.display()
-    );
 }
 
 /// Secure a directory before any private state or logs are created in it.

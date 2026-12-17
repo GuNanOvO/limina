@@ -142,7 +142,11 @@ mod tests {
     fn connected_status_is_scoped_to_the_active_network() {
         let dir = tempfile::tempdir().expect("tempdir");
         let local = PeerId([0x11; 16]);
-        let peer = PeerId([0x22; 16]);
+        let peer_tls =
+            limina_tls::TlsIdentity::from_ed25519_key([0x22; 32]).expect("peer tls identity");
+        let (peer, _) = limina_tls::verify_self_signed_ed25519_cert(peer_tls.cert_der())
+            .expect("peer identity");
+        let peer_cert = peer_tls.cert_der().to_vec();
         let mut networks = NetworkState::load(
             NetworkStore::load(dir.path().join("networks.toml")).expect("nets"),
             local,
@@ -166,7 +170,7 @@ mod tests {
                 .lock()
                 .expect("peer store")
                 .upsert(
-                    PeerRecord::new(peer, "peer", None)
+                    PeerRecord::new_with_cert(peer, "peer", peer_cert.clone())
                         .expect("record")
                         .with_network(network.clone())
                         .expect("membership"),

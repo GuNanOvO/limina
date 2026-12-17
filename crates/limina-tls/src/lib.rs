@@ -122,11 +122,6 @@ impl<T: Ed25519KeySeed + ?Sized> Ed25519KeySeed for &T {
 }
 
 impl TlsIdentity {
-    pub fn generate() -> Result<Self, TlsError> {
-        let key = KeyPair::generate()?;
-        Self::from_key_pair(key)
-    }
-
     /// Build a self-signed TLS identity from the long-lived Ed25519 identity
     /// seed. The certificate public key and the derived `PeerId` therefore
     /// match the identity that signs pairing and mesh messages.
@@ -319,7 +314,6 @@ pub fn fingerprint(cert: &[u8]) -> [u8; 32] {
 
 #[derive(Debug)]
 struct PinnedServer {
-    expected: [u8; 32],
     trusted_peer_ids: Vec<PeerId>,
     provider: Arc<CryptoProvider>,
 }
@@ -339,13 +333,11 @@ impl ServerCertVerifier for PinnedServer {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if fingerprint(end_entity.as_ref()) == self.expected
-            || trusted_ed25519_certificate(end_entity.as_ref(), &self.trusted_peer_ids)
-        {
+        if trusted_ed25519_certificate(end_entity.as_ref(), &self.trusted_peer_ids) {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General(
-                "peer certificate does not match the pinned certificate".to_owned(),
+                "peer certificate is not a trusted Ed25519 identity".to_owned(),
             ))
         }
     }
@@ -387,7 +379,6 @@ impl ServerCertVerifier for PinnedServer {
 
 #[derive(Debug)]
 struct PinnedClient {
-    expected: Vec<[u8; 32]>,
     trusted_peer_ids: Vec<PeerId>,
     provider: Arc<CryptoProvider>,
 }
@@ -411,16 +402,11 @@ impl ClientCertVerifier for PinnedClient {
         _intermediates: &[CertificateDer<'_>],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        if self
-            .expected
-            .iter()
-            .any(|pin| *pin == fingerprint(end_entity.as_ref()))
-            || trusted_ed25519_certificate(end_entity.as_ref(), &self.trusted_peer_ids)
-        {
+        if trusted_ed25519_certificate(end_entity.as_ref(), &self.trusted_peer_ids) {
             Ok(ClientCertVerified::assertion())
         } else {
             Err(rustls::Error::General(
-                "client certificate is not pinned".to_owned(),
+                "client certificate is not a trusted Ed25519 identity".to_owned(),
             ))
         }
     }
@@ -470,23 +456,10 @@ fn key(identity: &TlsIdentity) -> PrivateKeyDer<'static> {
 
 pub fn server_config(
     identity: &TlsIdentity,
-    pinned_clients: &[[u8; 32]],
-) -> Result<ServerConfig, TlsError> {
-    server_config_with_trusted_peer_ids(identity, pinned_clients, &[])
-}
-
-/// Like [`server_config`], but additionally accepts a valid self-signed
-/// Ed25519 certificate whose derived PeerId is in `trusted_client_peer_ids`.
-/// This is the migration path for peers whose stored pin still contains the
-/// pre-unification ECDSA certificate.
-pub fn server_config_with_trusted_peer_ids(
-    identity: &TlsIdentity,
-    pinned_clients: &[[u8; 32]],
     trusted_client_peer_ids: &[PeerId],
 ) -> Result<ServerConfig, TlsError> {
     let provider = provider();
     let verifier = Arc::new(PinnedClient {
-        expected: pinned_clients.to_vec(),
         trusted_peer_ids: trusted_client_peer_ids.to_vec(),
         provider: provider.clone(),
     });
@@ -503,17 +476,6 @@ pub fn server_config_with_trusted_peer_ids(
 
 pub fn client_config(
     identity: &TlsIdentity,
-    pinned_server: [u8; 32],
-) -> Result<ClientConfig, TlsError> {
-    client_config_with_trusted_peer_ids(identity, pinned_server, &[])
-}
-
-/// Like [`client_config`], but additionally accepts a valid self-signed
-/// Ed25519 server certificate whose derived PeerId is trusted. Used while an
-/// existing peer migrates from its legacy ECDSA pin to the unified identity.
-pub fn client_config_with_trusted_peer_ids(
-    identity: &TlsIdentity,
-    pinned_server: [u8; 32],
     trusted_server_peer_ids: &[PeerId],
 ) -> Result<ClientConfig, TlsError> {
     let provider = provider();
@@ -521,7 +483,6 @@ pub fn client_config_with_trusted_peer_ids(
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedServer {
-            expected: pinned_server,
             trusted_peer_ids: trusted_server_peer_ids.to_vec(),
             provider,
         }))
@@ -630,15 +591,32 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    fn identity(seed: u8) -> TlsIdentity {
+        TlsIdentity::from_ed25519_key([seed; 32]).expect("Ed25519 TLS identity")
+    }
+
+    fn peer_id_of(identity: &TlsIdentity) -> PeerId {
+        verify_self_signed_ed25519_cert(identity.cert_der())
+            .expect("valid Ed25519 certificate")
+            .0
+    }
+
+    fn non_ed25519_identity() -> TlsIdentity {
+        TlsIdentity::from_key_pair(KeyPair::generate().expect("non-Ed25519 key"))
+            .expect("non-Ed25519 certificate")
+    }
+
     #[tokio::test]
-    async fn pinned_mutual_tls_round_trip() {
-        let server_id = TlsIdentity::generate().expect("server cert");
-        let client_id = TlsIdentity::generate().expect("client cert");
-        let server_pin = server_id.fingerprint();
-        let client_pin = client_id.fingerprint();
+    async fn mutual_tls_round_trip() {
+        let server_id = identity(1);
+        let client_id = identity(2);
+        let server_peer = peer_id_of(&server_id);
+        let client_peer = peer_id_of(&client_id);
+        let server_fingerprint = server_id.fingerprint();
         let server_config =
-            Arc::new(server_config(&server_id, &[client_pin]).expect("server config"));
-        let client_config = Arc::new(client_config(&client_id, server_pin).expect("client config"));
+            Arc::new(server_config(&server_id, &[client_peer]).expect("server config"));
+        let client_config =
+            Arc::new(client_config(&client_id, &[server_peer]).expect("client config"));
 
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
@@ -654,20 +632,20 @@ mod tests {
         stream.read_exact(&mut buffer).await.expect("read");
         assert_eq!(&buffer, b"pong");
         assert_eq!(
-            client_peer_fingerprint(&stream).expect("client pin"),
-            server_pin
+            client_peer_fingerprint(&stream).expect("server fingerprint"),
+            server_fingerprint
         );
         server.await.expect("server join");
     }
 
     #[tokio::test]
     async fn udp_exporter_matches_both_sides() {
-        let server_id = TlsIdentity::generate().expect("server cert");
-        let client_id = TlsIdentity::generate().expect("client cert");
+        let server_id = identity(3);
+        let client_id = identity(4);
         let server_config =
-            Arc::new(server_config(&server_id, &[client_id.fingerprint()]).expect("server config"));
+            Arc::new(server_config(&server_id, &[peer_id_of(&client_id)]).expect("server config"));
         let client_config =
-            Arc::new(client_config(&client_id, server_id.fingerprint()).expect("client config"));
+            Arc::new(client_config(&client_id, &[peer_id_of(&server_id)]).expect("client config"));
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
             let stream = accept(server_io, server_config).await.expect("accept");
@@ -681,13 +659,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wrong_client_pin_is_rejected() {
-        let server_id = TlsIdentity::generate().expect("server cert");
-        let client_id = TlsIdentity::generate().expect("client cert");
+    async fn wrong_client_peer_is_rejected() {
+        let server_id = identity(5);
+        let client_id = identity(6);
+        let untrusted_client = peer_id_of(&identity(7));
         let server_config =
-            Arc::new(server_config(&server_id, &[[0u8; 32]]).expect("server config"));
+            Arc::new(server_config(&server_id, &[untrusted_client]).expect("server config"));
         let client_config =
-            Arc::new(client_config(&client_id, server_id.fingerprint()).expect("client config"));
+            Arc::new(client_config(&client_id, &[peer_id_of(&server_id)]).expect("client config"));
 
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move { accept(server_io, server_config).await });
@@ -696,38 +675,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trusted_peer_ids_accept_reissued_ed25519_certificates() {
-        let server_id = TlsIdentity::from_ed25519_key([0x31; 32]).expect("server cert");
-        let client_id = TlsIdentity::from_ed25519_key([0x32; 32]).expect("client cert");
-        let (server_peer, _) =
-            verify_self_signed_ed25519_cert(server_id.cert_der()).expect("server identity");
-        let (client_peer, _) =
-            verify_self_signed_ed25519_cert(client_id.cert_der()).expect("client identity");
-        let server_config = Arc::new(
-            server_config_with_trusted_peer_ids(&server_id, &[[0u8; 32]], &[client_peer])
-                .expect("server config"),
-        );
-        let client_config = Arc::new(
-            client_config_with_trusted_peer_ids(&client_id, [0u8; 32], &[server_peer])
-                .expect("client config"),
-        );
+    async fn non_ed25519_server_certificate_is_rejected() {
+        let server_id = non_ed25519_identity();
+        let client_id = identity(8);
+        let trusted_server = peer_id_of(&identity(9));
+        let server_config =
+            Arc::new(server_config(&server_id, &[peer_id_of(&client_id)]).expect("server config"));
+        let client_config =
+            Arc::new(client_config(&client_id, &[trusted_server]).expect("client config"));
+
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let server = tokio::spawn(async move {
-            accept(server_io, server_config).await.expect("accept");
-        });
-        let _client = connect(client_io, client_config)
-            .await
-            .expect("trusted migration handshake");
-        server.await.expect("server join");
+        let server = tokio::spawn(async move { accept(server_io, server_config).await });
+        assert!(connect(client_io, client_config).await.is_err());
+        let _ = server.await;
     }
 
     #[tokio::test]
-    async fn wrong_server_pin_is_rejected() {
-        let server_id = TlsIdentity::generate().expect("server cert");
-        let client_id = TlsIdentity::generate().expect("client cert");
+    async fn wrong_server_peer_is_rejected() {
+        let server_id = identity(10);
+        let client_id = identity(11);
+        let untrusted_server = peer_id_of(&identity(12));
         let server_config =
-            Arc::new(server_config(&server_id, &[client_id.fingerprint()]).expect("server config"));
-        let client_config = Arc::new(client_config(&client_id, [0u8; 32]).expect("client config"));
+            Arc::new(server_config(&server_id, &[peer_id_of(&client_id)]).expect("server config"));
+        let client_config =
+            Arc::new(client_config(&client_id, &[untrusted_server]).expect("client config"));
 
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
@@ -776,43 +747,23 @@ mod tests {
         altered_public_key[public_offset] ^= 0x01;
         assert!(verify_self_signed_ed25519_cert(&altered_public_key).is_err());
 
-        let legacy = TlsIdentity::generate().expect("legacy ECDSA identity");
+        let legacy = non_ed25519_identity();
         assert!(verify_self_signed_ed25519_cert(legacy.cert_der()).is_err());
     }
 
     #[tokio::test]
-    async fn ed25519_pinned_mutual_tls_round_trip() {
-        let server_id = TlsIdentity::from_ed25519_key([11u8; 32]).expect("server cert");
-        let client_id = TlsIdentity::from_ed25519_key([22u8; 32]).expect("client cert");
-        assert!(verify_self_signed_ed25519_cert(server_id.cert_der()).is_ok());
-        assert!(verify_self_signed_ed25519_cert(client_id.cert_der()).is_ok());
-        let server_pin = server_id.fingerprint();
-        let client_pin = client_id.fingerprint();
+    async fn non_ed25519_client_certificate_is_rejected() {
+        let server_id = identity(13);
+        let untrusted_client = peer_id_of(&identity(14));
         let server_config =
-            Arc::new(server_config(&server_id, &[client_pin]).expect("server config"));
-        let client_config = Arc::new(client_config(&client_id, server_pin).expect("client config"));
+            Arc::new(server_config(&server_id, &[untrusted_client]).expect("server config"));
+        let client_id = non_ed25519_identity();
+        let client_config =
+            Arc::new(client_config(&client_id, &[peer_id_of(&server_id)]).expect("client config"));
 
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let server = tokio::spawn(async move {
-            let mut stream = accept(server_io, server_config).await.expect("accept");
-            let mut buffer = [0u8; 4];
-            stream.read_exact(&mut buffer).await.expect("read");
-            assert_eq!(&buffer, b"ping");
-            stream.write_all(b"pong").await.expect("write");
-            assert_eq!(
-                server_peer_fingerprint(&stream).expect("client pin"),
-                client_pin
-            );
-        });
-        let mut stream = connect(client_io, client_config).await.expect("connect");
-        stream.write_all(b"ping").await.expect("write");
-        let mut buffer = [0u8; 4];
-        stream.read_exact(&mut buffer).await.expect("read");
-        assert_eq!(&buffer, b"pong");
-        assert_eq!(
-            client_peer_fingerprint(&stream).expect("server pin"),
-            server_pin
-        );
-        server.await.expect("server join");
+        let server = tokio::spawn(async move { accept(server_io, server_config).await });
+        let _client = connect(client_io, client_config).await;
+        assert!(server.await.expect("server join").is_err());
     }
 }

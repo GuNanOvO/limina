@@ -5,8 +5,7 @@ use crate::identity::{hex_decode, hex_encode, write_private};
 pub struct PeerRecord {
     pub peer_id: PeerId,
     pub name: String,
-    pub uid: Option<u32>,
-    pub cert: Option<Vec<u8>>,
+    pub cert: Vec<u8>,
     pub address: Option<String>,
     /// Last announced mesh/session listener port for this peer, independent of
     /// the routing address hint. Zero means unknown.
@@ -15,35 +14,33 @@ pub struct PeerRecord {
     pub network_id: String,
 }
 
-impl PeerRecord {
-    pub fn new(
-        peer_id: PeerId,
-        name: impl Into<String>,
-        uid: Option<u32>,
-    ) -> Result<Self, ConfigError> {
-        Self::new_with_cert(peer_id, name, uid, None)
+fn validate_peer_certificate(peer_id: PeerId, cert: &[u8]) -> Result<(), ConfigError> {
+    if cert.is_empty() || cert.len() > 4096 {
+        return Err(ConfigError::InvalidCertificate);
     }
+    let (cert_peer, _) = limina_tls::verify_self_signed_ed25519_cert(cert)
+        .map_err(|_| ConfigError::InvalidCertificate)?;
+    if cert_peer != peer_id {
+        return Err(ConfigError::InvalidCertificate);
+    }
+    Ok(())
+}
 
+impl PeerRecord {
     pub fn new_with_cert(
         peer_id: PeerId,
         name: impl Into<String>,
-        uid: Option<u32>,
-        cert: Option<Vec<u8>>,
+        cert: Vec<u8>,
     ) -> Result<Self, ConfigError> {
         let name = name.into();
         let name = name.trim();
         if name.is_empty() || name.len() > MAX_PEER_NAME {
             return Err(ConfigError::InvalidPeerName);
         }
-        if let Some(cert) = cert.as_ref() {
-            if cert.is_empty() || cert.len() > 4096 {
-                return Err(ConfigError::InvalidCertificate);
-            }
-        }
+        validate_peer_certificate(peer_id, &cert)?;
         Ok(Self {
             peer_id,
             name: name.to_owned(),
-            uid,
             cert,
             address: None,
             session_port: 0,
@@ -96,10 +93,7 @@ struct StoreFile {
 struct StoredPeer {
     peer_id: String,
     name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    uid: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cert: Option<String>,
+    cert: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     address: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -176,16 +170,13 @@ impl PeerStore {
             }
             let mut id = [0u8; 16];
             id.copy_from_slice(&bytes);
-            let cert = match stored.cert {
-                Some(cert) => Some(hex_decode(&cert)?),
-                None => None,
-            };
+            let cert = hex_decode(&stored.cert)?;
             let name = if is_legacy_placeholder_name(stored.name.trim()) {
                 UNNAMED_DEVICE_NAME.to_owned()
             } else {
                 stored.name
             };
-            let mut record = PeerRecord::new_with_cert(PeerId(id), name, stored.uid, cert)?;
+            let mut record = PeerRecord::new_with_cert(PeerId(id), name, cert)?;
             if let Some(address) = stored.address {
                 record = record.with_address(address)?;
             }
@@ -202,20 +193,10 @@ impl PeerStore {
         &self.path
     }
 
-    /// Compatibility lookup across all networks. Network-aware callers must
-    /// use `get_in`, because the same peer may belong to several networks.
-    pub fn get(&self, peer_id: PeerId) -> Option<&PeerRecord> {
-        self.peers.iter().find(|peer| peer.peer_id == peer_id)
-    }
-
     pub fn get_in(&self, network: &str, peer_id: PeerId) -> Option<&PeerRecord> {
         self.peers
             .iter()
             .find(|peer| peer.network_id == network && peer.peer_id == peer_id)
-    }
-
-    pub fn contains(&self, peer_id: PeerId) -> bool {
-        self.get(peer_id).is_some()
     }
 
     pub fn contains_in(&self, network: &str, peer_id: PeerId) -> bool {
@@ -224,15 +205,6 @@ impl PeerStore {
 
     pub fn iter(&self) -> impl Iterator<Item = &PeerRecord> {
         self.peers.iter()
-    }
-
-    /// Pinned peers that can be dialed for a session: certificate and a
-    /// session endpoint are both required. Addresses are routing hints, never
-    /// authentication facts.
-    pub fn targets(&self) -> impl Iterator<Item = &PeerRecord> {
-        self.peers
-            .iter()
-            .filter(|peer| peer.cert.is_some() && peer.address.is_some())
     }
 
     /// Records belonging to one network. Inactive networks are stored but must
@@ -245,7 +217,7 @@ impl PeerStore {
 
     pub fn targets_network(&self, network: &str) -> impl Iterator<Item = &PeerRecord> {
         self.iter_network(network)
-            .filter(|peer| peer.cert.is_some() && peer.address.is_some())
+            .filter(|peer| peer.address.is_some())
     }
 
     pub fn remove_network(&mut self, network: &str) -> Result<usize, ConfigError> {
@@ -269,6 +241,7 @@ impl PeerStore {
     /// snapshot must never replace a certificate or address that the local
     /// node learned through explicit pairing.
     pub fn insert_if_absent(&mut self, record: PeerRecord) -> Result<bool, ConfigError> {
+        validate_peer_certificate(record.peer_id, &record.cert)?;
         let _lock = self.lock()?;
         let disk = PeerStore::load(&self.path)?;
         self.peers = disk.peers;
@@ -284,6 +257,7 @@ impl PeerStore {
     }
 
     pub fn upsert_reloading(&mut self, record: PeerRecord) -> Result<(), ConfigError> {
+        validate_peer_certificate(record.peer_id, &record.cert)?;
         let _lock = self.lock()?;
         let disk = PeerStore::load(&self.path)?;
         self.peers = disk.peers;
@@ -291,6 +265,7 @@ impl PeerStore {
     }
 
     pub fn upsert(&mut self, record: PeerRecord) -> Result<(), ConfigError> {
+        validate_peer_certificate(record.peer_id, &record.cert)?;
         let _lock = self.lock()?;
         self.upsert_locked(record)
     }
@@ -311,21 +286,6 @@ impl PeerStore {
             return Err(err);
         }
         Ok(())
-    }
-
-    pub fn remove(&mut self, peer_id: PeerId) -> Result<bool, ConfigError> {
-        let _lock = self.lock()?;
-        let previous = self.peers.clone();
-        let before = self.peers.len();
-        self.peers.retain(|peer| peer.peer_id != peer_id);
-        let removed = self.peers.len() != before;
-        if removed {
-            if let Err(err) = self.save() {
-                self.peers = previous;
-                return Err(err);
-            }
-        }
-        Ok(removed)
     }
 
     pub fn remove_in(&mut self, network: &str, peer_id: PeerId) -> Result<bool, ConfigError> {
@@ -358,8 +318,7 @@ impl PeerStore {
                 .map(|peer| StoredPeer {
                     peer_id: hex_encode(&peer.peer_id.0),
                     name: peer.name.clone(),
-                    uid: peer.uid,
-                    cert: peer.cert.as_deref().map(hex_encode),
+                    cert: hex_encode(&peer.cert),
                     address: peer.address.clone(),
                     session_port: peer.session_port,
                     network_id: peer.network_id.clone(),

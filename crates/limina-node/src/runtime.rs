@@ -63,9 +63,7 @@ mod network_state;
 mod session;
 #[cfg(test)]
 use network_state::member_info;
-#[cfg(test)]
-use network_state::member_record;
-use network_state::{build_snapshot, member_record_with_legacy_pin};
+use network_state::{build_snapshot, member_record};
 mod session_state;
 mod settings;
 mod status;
@@ -1911,8 +1909,7 @@ mod runtime_event_tests {
         let local_record = PeerRecord::new_with_cert(
             runtime.local,
             "local",
-            None,
-            Some(runtime.network.identity.tls().cert_der().to_vec()),
+            runtime.network.identity.tls().cert_der().to_vec(),
         )
         .expect("local peer record")
         .with_address(local_listen)
@@ -1927,8 +1924,7 @@ mod runtime_event_tests {
         let remote_record = PeerRecord::new_with_cert(
             remote_peer,
             "remote",
-            None,
-            Some(remote_identity.tls().cert_der().to_vec()),
+            remote_identity.tls().cert_der().to_vec(),
         )
         .expect("remote peer record")
         .with_address(remote_listen.clone())
@@ -4166,14 +4162,20 @@ mod runtime_event_tests {
         assert_eq!(runtime.network.away_network, None);
     }
 
-    fn add_test_peer(runtime: &mut Runtime, network: &str, peer: PeerId, name: &str) {
+    fn add_test_peer(
+        runtime: &mut Runtime,
+        network: &str,
+        peer: PeerId,
+        cert: Vec<u8>,
+        name: &str,
+    ) {
         runtime
             .network
             .peer_store
             .lock()
             .expect("peer store mutex")
             .insert_if_absent(
-                PeerRecord::new(peer, name, None)
+                PeerRecord::new_with_cert(peer, name, cert)
                     .expect("peer record")
                     .with_network(network.to_owned())
                     .expect("network membership"),
@@ -4188,10 +4190,16 @@ mod runtime_event_tests {
         allow_session(runtime);
         let active = create_active_network(runtime, "home");
         let dormant = join_network(runtime, "office");
-        let active_peer = PeerId([0xe1; 16]);
-        let dormant_peer = PeerId([0xe2; 16]);
-        add_test_peer(runtime, &active, active_peer, "active-peer");
-        add_test_peer(runtime, &dormant, dormant_peer, "dormant-peer");
+        let (active_peer, active_cert) = valid_snapshot_identity(0xe1);
+        let (dormant_peer, dormant_cert) = valid_snapshot_identity(0xe2);
+        add_test_peer(runtime, &active, active_peer, active_cert, "active-peer");
+        add_test_peer(
+            runtime,
+            &dormant,
+            dormant_peer,
+            dormant_cert,
+            "dormant-peer",
+        );
         runtime.network.connected.insert(active_peer);
         runtime.mesh.set_network(active.clone());
         runtime.session_state.session.capture_intent = CaptureIntent::On;
@@ -4239,10 +4247,16 @@ mod runtime_event_tests {
         allow_session(runtime);
         let active = create_active_network(runtime, "home");
         let dormant = join_network(runtime, "office");
-        let active_peer = PeerId([0xe3; 16]);
-        let dormant_peer = PeerId([0xe4; 16]);
-        add_test_peer(runtime, &active, active_peer, "active-peer");
-        add_test_peer(runtime, &dormant, dormant_peer, "dormant-peer");
+        let (active_peer, active_cert) = valid_snapshot_identity(0xe3);
+        let (dormant_peer, dormant_cert) = valid_snapshot_identity(0xe4);
+        add_test_peer(runtime, &active, active_peer, active_cert, "active-peer");
+        add_test_peer(
+            runtime,
+            &dormant,
+            dormant_peer,
+            dormant_cert,
+            "dormant-peer",
+        );
         runtime.network.connected.insert(active_peer);
         runtime.mesh.set_network(active.clone());
         runtime.session_state.session.capture_intent = CaptureIntent::On;
@@ -4313,11 +4327,17 @@ mod runtime_event_tests {
                 .expect("raise dormant epoch");
             state.activate(&active).expect("restore active setup");
         }
-        let active_peer = PeerId([0xe5; 16]);
-        let dormant_peer = PeerId([0xe6; 16]);
+        let (active_peer, active_cert) = valid_snapshot_identity(0xe5);
+        let (dormant_peer, dormant_cert) = valid_snapshot_identity(0xe6);
         let stranger = PeerId([0xe7; 16]);
-        add_test_peer(runtime, &active, active_peer, "active-peer");
-        add_test_peer(runtime, &dormant, dormant_peer, "dormant-peer");
+        add_test_peer(runtime, &active, active_peer, active_cert, "active-peer");
+        add_test_peer(
+            runtime,
+            &dormant,
+            dormant_peer,
+            dormant_cert,
+            "dormant-peer",
+        );
         runtime.network.connected.insert(active_peer);
         runtime.mesh.set_network(active.clone());
         runtime.network.network_presence = NetworkPresence::Active;
@@ -4424,7 +4444,14 @@ mod runtime_event_tests {
                 .activate(&receiver_office)
                 .expect("restore active office");
         }
-        add_test_peer(receiver, &receiver_home, closer.local, "closer");
+        let closer_cert = closer.network.identity.tls().cert_der().to_vec();
+        add_test_peer(
+            receiver,
+            &receiver_home,
+            closer.local,
+            closer_cert,
+            "closer",
+        );
         receiver.network.connected.insert(closer.local);
         receiver.mesh.set_network(receiver_office.clone());
         receiver
@@ -4484,8 +4511,8 @@ mod runtime_event_tests {
                 .raise_membership_epoch(3)
                 .expect("advance active epoch");
         }
-        let member = PeerId([0xe8; 16]);
-        add_test_peer(runtime, &home, member, "member");
+        let (member, member_cert) = valid_snapshot_identity(0xe8);
+        add_test_peer(runtime, &home, member, member_cert, "member");
         runtime.network.connected.insert(member);
         runtime.mesh.set_network(home.clone());
         runtime.network.network_presence = NetworkPresence::Active;
@@ -4546,7 +4573,7 @@ mod runtime_event_tests {
         cert: Vec<u8>,
         name: &str,
     ) -> PeerRecord {
-        let record = PeerRecord::new_with_cert(peer, name, None, Some(cert))
+        let record = PeerRecord::new_with_cert(peer, name, cert)
             .expect("peer record")
             .with_network(network.to_owned())
             .expect("network membership");
@@ -4571,7 +4598,7 @@ mod runtime_event_tests {
         let socket = address
             .parse::<std::net::SocketAddr>()
             .expect("peer address");
-        let record = PeerRecord::new_with_cert(peer, name, None, Some(cert))
+        let record = PeerRecord::new_with_cert(peer, name, cert)
             .expect("peer record")
             .with_address(address)
             .expect("peer address")
@@ -4735,8 +4762,7 @@ mod runtime_event_tests {
         let local_record = PeerRecord::new_with_cert(
             local,
             "test-node",
-            None,
-            Some(runtime.network.identity.tls().cert_der().to_vec()),
+            runtime.network.identity.tls().cert_der().to_vec(),
         )
         .expect("local record");
         let mut topology = limina_layout::Topology::empty(local, "test-node");
@@ -4835,8 +4861,7 @@ mod runtime_event_tests {
         let local_record = PeerRecord::new_with_cert(
             local,
             "test-node",
-            None,
-            Some(runtime.network.identity.tls().cert_der().to_vec()),
+            runtime.network.identity.tls().cert_der().to_vec(),
         )
         .expect("local record");
         let incoming_members = vec![
@@ -5197,8 +5222,7 @@ mod runtime_event_tests {
         let local_record = PeerRecord::new_with_cert(
             local,
             "test-node",
-            None,
-            Some(runtime.network.identity.tls().cert_der().to_vec()),
+            runtime.network.identity.tls().cert_der().to_vec(),
         )
         .expect("local record");
         let incoming_members = vec![
@@ -5397,7 +5421,7 @@ mod runtime_event_tests {
         let record = member_record(&info, "home").expect("valid member");
         assert_eq!(record.peer_id, peer);
         assert_eq!(record.session_port, 7444);
-        assert_eq!(record.cert, Some(cert.clone()));
+        assert_eq!(record.cert, cert);
         assert_eq!(member_info(&record).session_port, 7444);
 
         info.peer_id = hex(&PeerId([0x99; 16]).0);
@@ -5455,6 +5479,33 @@ mod runtime_event_tests {
                     name: "peer-b".to_owned(),
                     address: None,
                     cert: Some(hex(&other_cert)),
+                    session_port: 7381,
+                }],
+                None,
+            )
+            .await;
+        let state = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex");
+        assert_eq!(state.membership_epoch(), epoch_before);
+        assert_eq!(
+            state.topology().expect("topology").announcement(),
+            topology_before
+        );
+        drop(state);
+
+        runtime
+            .on_network_snapshot(
+                b,
+                home.clone(),
+                epoch_before + 1,
+                vec![MemberInfo {
+                    peer_id: hex(&b.0),
+                    name: "peer-b".to_owned(),
+                    address: None,
+                    cert: Some(hex(&[1, 2, 3])),
                     session_port: 7381,
                 }],
                 None,
@@ -5603,7 +5654,7 @@ mod runtime_event_tests {
         allow_session(runtime);
         let home = create_active_network(runtime, "home");
         let (peer, cert) = valid_snapshot_identity(0x68);
-        let record = PeerRecord::new_with_cert(peer, "peer", None, Some(cert.clone()))
+        let record = PeerRecord::new_with_cert(peer, "peer", cert.clone())
             .expect("peer record")
             .with_address("192.0.2.1:7381")
             .expect("old address")
@@ -5624,7 +5675,6 @@ mod runtime_event_tests {
                 "192.0.2.55:49152".parse().expect("source address"),
                 7444,
                 true,
-                None,
             )
             .await;
         {
@@ -5632,7 +5682,7 @@ mod runtime_event_tests {
             let record = store.get_in(&home, peer).expect("healed record");
             assert_eq!(record.address.as_deref(), Some("192.0.2.55:7444"));
             assert_eq!(record.session_port, 7444);
-            assert_eq!(record.cert, Some(cert.clone()));
+            assert_eq!(record.cert, cert.clone());
         }
         runtime
             .on_connected(
@@ -5642,13 +5692,12 @@ mod runtime_event_tests {
                 "192.0.2.66:49153".parse().expect("source address"),
                 7555,
                 false,
-                None,
             )
             .await;
         let store = runtime.network.peer_store.lock().expect("peer store mutex");
         let record = store.get_in(&home, peer).expect("record");
         assert_eq!(record.address.as_deref(), Some("192.0.2.55:7444"));
-        assert_eq!(record.cert, Some(cert));
+        assert_eq!(record.cert, cert);
     }
 
     #[tokio::test]
@@ -5658,7 +5707,7 @@ mod runtime_event_tests {
         allow_session(runtime);
         let home = create_active_network(runtime, "home");
         let (peer, cert) = valid_snapshot_identity(0x69);
-        let record = PeerRecord::new_with_cert(peer, "peer", None, Some(cert))
+        let record = PeerRecord::new_with_cert(peer, "peer", cert)
             .expect("peer record")
             .with_address("192.0.2.1:7381")
             .expect("address")
@@ -5690,7 +5739,6 @@ mod runtime_event_tests {
                 "192.0.2.55:49152".parse().expect("address"),
                 7381,
                 true,
-                None,
             )
             .await;
         assert!(
@@ -5701,46 +5749,6 @@ mod runtime_event_tests {
                 .last_peer_error
                 .is_none(),
             "a successful authenticated connection clears a stale peer-independent TLS error"
-        );
-    }
-
-    #[tokio::test]
-    async fn authenticated_connected_certificate_replaces_legacy_pin() {
-        let mut node = test_node(None).await;
-        let runtime = &mut node.runtime;
-        allow_session(runtime);
-        let home = create_active_network(runtime, "home");
-        let (peer, cert) = valid_snapshot_identity(0xe4);
-        let legacy = PeerRecord::new_with_cert(peer, "peer", None, Some(vec![9; 32]))
-            .expect("legacy record")
-            .with_address("192.0.2.10:7381")
-            .expect("address")
-            .with_network(&home)
-            .expect("network");
-        runtime
-            .network
-            .peer_store
-            .lock()
-            .expect("peer store mutex")
-            .upsert(legacy)
-            .expect("store legacy pin");
-        runtime
-            .on_connected(
-                peer,
-                "peer".to_owned(),
-                home.clone(),
-                "192.0.2.10:7381".parse().expect("address"),
-                7381,
-                true,
-                Some(cert.clone()),
-            )
-            .await;
-        let store = runtime.network.peer_store.lock().expect("peer store mutex");
-        assert_eq!(
-            store
-                .get_in(&home, peer)
-                .and_then(|record| record.cert.clone()),
-            Some(cert)
         );
     }
 
@@ -5872,7 +5880,7 @@ mod runtime_event_tests {
                 .expect("peer store");
             let member = store.get_in(&network, *record).expect("member record");
             let (cert_peer, _) =
-                limina_tls::verify_self_signed_ed25519_cert(member.cert.as_deref().expect("cert"))
+                limina_tls::verify_self_signed_ed25519_cert(member.cert.as_slice())
                     .expect("verified member cert");
             assert_eq!(cert_peer, *record);
         }
@@ -5953,11 +5961,8 @@ mod runtime_event_tests {
         let tcp = tokio::net::TcpStream::connect(&addrs[0])
             .await
             .expect("tcp connect");
-        let config = limina_tls::client_config(
-            c_node.runtime.network.identity.tls(),
-            limina_tls::fingerprint(&a_cert),
-        )
-        .expect("client config");
+        let config = limina_tls::client_config(c_node.runtime.network.identity.tls(), &[a])
+            .expect("client config");
         let rejected = match tokio::time::timeout(
             Duration::from_secs(2),
             limina_tls::connect(tcp, Arc::new(config)),
@@ -6015,14 +6020,14 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         allow_session(runtime);
         let home = create_active_network(runtime, "home");
-        let peer = PeerId([0xbe; 16]);
+        let (peer, peer_cert) = valid_snapshot_identity(0xbe);
         runtime
             .network
             .peer_store
             .lock()
             .expect("peer store mutex")
             .insert_if_absent(
-                PeerRecord::new(peer, "peer", None)
+                PeerRecord::new_with_cert(peer, "peer", peer_cert)
                     .expect("peer record")
                     .with_network(home.clone())
                     .expect("network membership"),
@@ -6074,7 +6079,6 @@ mod runtime_event_tests {
                 "127.0.0.1:7381".parse().expect("socket address"),
                 0,
                 false,
-                None,
             )
             .await;
 
@@ -6101,16 +6105,19 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         allow_session(runtime);
         let home = create_active_network(runtime, "home");
-        let sender = PeerId([0xc4; 16]);
-        let author = PeerId([0xc5; 16]);
-        for (peer, name) in [(sender, "sender"), (author, "author")] {
+        let (sender, sender_cert) = valid_snapshot_identity(0xc4);
+        let (author, author_cert) = valid_snapshot_identity(0xc5);
+        for (peer, cert, name) in [
+            (sender, sender_cert, "sender"),
+            (author, author_cert, "author"),
+        ] {
             runtime
                 .network
                 .peer_store
                 .lock()
                 .expect("peer store mutex")
                 .insert_if_absent(
-                    PeerRecord::new(peer, name, None)
+                    PeerRecord::new_with_cert(peer, name, cert)
                         .expect("peer record")
                         .with_network(home.clone())
                         .expect("network membership"),
@@ -6184,14 +6191,14 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         allow_session(runtime);
         let home = create_active_network(runtime, "home");
-        let peer = PeerId([0xc3; 16]);
+        let (peer, peer_cert) = valid_snapshot_identity(0xc3);
         runtime
             .network
             .peer_store
             .lock()
             .expect("peer store mutex")
             .insert_if_absent(
-                PeerRecord::new(peer, "peer", None)
+                PeerRecord::new_with_cert(peer, "peer", peer_cert)
                     .expect("peer record")
                     .with_network(home.clone())
                     .expect("network membership"),
@@ -6207,7 +6214,6 @@ mod runtime_event_tests {
                 "127.0.0.1:7381".parse().expect("socket address"),
                 0,
                 false,
-                None,
             )
             .await;
 

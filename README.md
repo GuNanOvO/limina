@@ -223,7 +223,8 @@ locally.
   pairing intent travel in ChaCha20-Poly1305-encrypted metadata authenticated by
   the transcript, followed by an encrypted acknowledgement; pairing hello frames
   carry no separate Ed25519 proof.
-- Mesh transport is mutual TLS with explicit certificate pinning.
+- Mesh transport is mutual TLS requiring valid self-signed Ed25519 peer
+  certificates whose derived peer ids match trusted paired members.
 - The helper starts disarmed, owns evdev/uinput, and never decides links.
 - The daemon runs as the dedicated `limina` user; the control socket is owned by
   `LIMINA_TARGET_UID` and other UIDs are rejected via `SO_PEERCRED`.

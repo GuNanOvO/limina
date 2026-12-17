@@ -6,9 +6,8 @@ use std::time::{Duration, Instant};
 use limina_config::{Identity, PeerStore};
 use limina_proto::{InputBatch, LastPeerError, PeerErrorCode, PeerId};
 use limina_tls::{
-    accept, client_config_with_trusted_peer_ids, client_peer_certificate, client_udp_key, connect,
-    fingerprint, server_config_with_trusted_peer_ids, server_peer_certificate, server_udp_key,
-    verify_self_signed_ed25519_cert,
+    accept, client_config, client_udp_key, connect, server_config, server_peer_certificate,
+    server_udp_key, verify_self_signed_ed25519_cert,
 };
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -146,7 +145,6 @@ async fn install_session(
     bulk: mpsc::Sender<MeshMessage>,
     udp_addr: Option<std::net::SocketAddr>,
     udp_key: Option<[u8; 32]>,
-    peer_cert: Option<Vec<u8>>,
     capabilities: Vec<String>,
     stop: oneshot::Sender<()>,
     sessions: &Sessions,
@@ -207,7 +205,6 @@ async fn install_session(
             address: peer_addr,
             session_port: announced_session_port,
             incoming: !outgoing,
-            certificate: peer_cert,
             capabilities,
         })
         .await;
@@ -230,7 +227,6 @@ async fn handle_stream<S>(
     sessions: Sessions,
     events: mpsc::Sender<MeshEvent>,
     next_id: Arc<AtomicU64>,
-    peer_cert: Option<Vec<u8>>,
 ) -> Result<(), MeshError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -416,7 +412,6 @@ where
         bulk_tx,
         udp_addr,
         udp_key,
-        peer_cert,
         capabilities,
         stop_tx,
         &sessions,
@@ -626,7 +621,6 @@ async fn dial_peer(
     address: String,
     name: String,
     identity: Arc<Identity>,
-    store: Arc<Mutex<PeerStore>>,
     sessions: Sessions,
     events: mpsc::Sender<MeshEvent>,
     next_id: Arc<AtomicU64>,
@@ -635,15 +629,6 @@ async fn dial_peer(
     local_udp_port: u16,
     local_session_port: u16,
 ) {
-    let cert = {
-        let store = store.lock().expect("peer store mutex");
-        store
-            .get_in(&network, target)
-            .and_then(|record| record.cert.clone())
-    };
-    let Some(cert) = cert else {
-        return;
-    };
     let Ok(resolved) = tokio::net::lookup_host(&address).await else {
         tracing::warn!(%address, "mesh peer hostname resolution failed");
         return;
@@ -668,22 +653,21 @@ async fn dial_peer(
         return;
     };
     let _ = tcp.set_nodelay(true);
-    let config =
-        match client_config_with_trusted_peer_ids(identity.tls(), fingerprint(&cert), &[target]) {
-            Ok(config) => config,
-            Err(err) => {
-                tracing::warn!(peer = %hex(&target.0), %err, "mesh TLS config failed");
-                emit_handshake_failure(
-                    &events,
-                    Some(target),
-                    &network,
-                    PeerErrorCode::CertificateMismatch,
-                    None,
-                )
-                .await;
-                return;
-            }
-        };
+    let config = match client_config(identity.tls(), &[target]) {
+        Ok(config) => config,
+        Err(err) => {
+            tracing::warn!(peer = %hex(&target.0), %err, "mesh TLS config failed");
+            emit_handshake_failure(
+                &events,
+                Some(target),
+                &network,
+                PeerErrorCode::CertificateMismatch,
+                None,
+            )
+            .await;
+            return;
+        }
+    };
     let tls =
         match tokio::time::timeout(Duration::from_secs(5), connect(tcp, Arc::new(config))).await {
             Ok(Ok(tls)) => tls,
@@ -712,7 +696,6 @@ async fn dial_peer(
                 return;
             }
         };
-    let peer_cert = client_peer_certificate(&tls);
     let udp_key = client_udp_key(&tls).ok();
     let _ = handle_stream(
         tls,
@@ -729,7 +712,6 @@ async fn dial_peer(
         sessions,
         events,
         next_id,
-        peer_cert,
     )
     .await;
     let _ = name;
@@ -977,35 +959,19 @@ pub async fn start(
                 let local_udp_port = udp_advertise_port;
                 let local_session_port = local_session_port;
                 tokio::spawn(async move {
-                    #[allow(clippy::type_complexity)]
-                    let (network_snapshot, pins, known, trusted_peer_ids): (
-                        String,
-                        Vec<[u8; 32]>,
-                        HashMap<[u8; 32], (PeerId, String)>,
-                        Vec<PeerId>,
-                    ) = {
-                        // The listener rebuilds pins for every connection so a
-                        // peer paired after startup can connect without restart.
+                    let (network_snapshot, trusted_peer_ids): (String, Vec<PeerId>) = {
+                        // The listener rebuilds trusted peers for every
+                        // connection so a peer paired after startup can connect
+                        // without restart.
                         let network = network.lock().expect("mesh network mutex").clone();
                         let pairs = store.lock().expect("peer store mutex");
-                        let mut pins = Vec::new();
-                        let mut known = HashMap::new();
-                        let mut trusted_peer_ids = Vec::new();
-                        for record in pairs.iter_network(&network) {
-                            trusted_peer_ids.push(record.peer_id);
-                            if let Some(cert) = record.cert.as_ref() {
-                                let fp = fingerprint(cert);
-                                pins.push(fp);
-                                known.insert(fp, (record.peer_id, record.name.clone()));
-                            }
-                        }
-                        (network, pins, known, trusted_peer_ids)
+                        let trusted_peer_ids: Vec<PeerId> = pairs
+                            .iter_network(&network)
+                            .map(|record| record.peer_id)
+                            .collect();
+                        (network, trusted_peer_ids)
                     };
-                    let config = match server_config_with_trusted_peer_ids(
-                        identity.tls(),
-                        &pins,
-                        &trusted_peer_ids,
-                    ) {
+                    let config = match server_config(identity.tls(), &trusted_peer_ids) {
                         Ok(config) => config,
                         Err(err) => {
                             tracing::warn!(%err, "mesh listener TLS config failed");
@@ -1063,39 +1029,33 @@ pub async fn start(
                         .await;
                         return;
                     };
-                    let expected = if let Some((expected, _name)) =
-                        known.get(&fingerprint(&peer_cert)).cloned()
-                    {
-                        expected
-                    } else {
-                        match verify_self_signed_ed25519_cert(&peer_cert) {
-                            Ok((peer_id, _)) if trusted_peer_ids.contains(&peer_id) => peer_id,
-                            Ok((peer_id, _)) => {
-                                let _ = reject_handshake(
-                                    &mut tls,
-                                    &events,
-                                    Some(peer_id),
-                                    &network_snapshot,
-                                    PeerErrorCode::Unauthenticated,
-                                    None,
-                                    "mesh peer certificate is not pinned or trusted",
-                                )
-                                .await;
-                                return;
-                            }
-                            Err(_) => {
-                                let _ = reject_handshake(
-                                    &mut tls,
-                                    &events,
-                                    None,
-                                    &network_snapshot,
-                                    PeerErrorCode::Unauthenticated,
-                                    None,
-                                    "mesh peer certificate is not a valid Limina identity",
-                                )
-                                .await;
-                                return;
-                            }
+                    let expected = match verify_self_signed_ed25519_cert(&peer_cert) {
+                        Ok((peer_id, _)) if trusted_peer_ids.contains(&peer_id) => peer_id,
+                        Ok((peer_id, _)) => {
+                            let _ = reject_handshake(
+                                &mut tls,
+                                &events,
+                                Some(peer_id),
+                                &network_snapshot,
+                                PeerErrorCode::Unauthenticated,
+                                None,
+                                "mesh peer certificate is not a trusted Ed25519 identity",
+                            )
+                            .await;
+                            return;
+                        }
+                        Err(_) => {
+                            let _ = reject_handshake(
+                                &mut tls,
+                                &events,
+                                None,
+                                &network_snapshot,
+                                PeerErrorCode::Unauthenticated,
+                                None,
+                                "mesh peer certificate is not a valid Limina identity",
+                            )
+                            .await;
+                            return;
                         }
                     };
                     let udp_key = server_udp_key(&tls).ok();
@@ -1114,7 +1074,6 @@ pub async fn start(
                         sessions,
                         events,
                         next_id,
-                        Some(peer_cert),
                     )
                     .await;
                 });
@@ -1170,7 +1129,6 @@ pub async fn start(
                     let next_id = next_id.clone();
                     let in_flight = in_flight.clone();
                     let local_name = local_name.clone();
-                    let store = store.clone();
                     let active = active.clone();
                     let live_network = network.clone();
                     tokio::spawn(async move {
@@ -1181,7 +1139,6 @@ pub async fn start(
                             address,
                             String::new(),
                             identity,
-                            store,
                             sessions,
                             events,
                             next_id,
@@ -1490,8 +1447,7 @@ mod session_tests {
         let record = PeerRecord::new_with_cert(
             remote_peer,
             "remote",
-            None,
-            Some(remote_identity.tls().cert_der().to_vec()),
+            remote_identity.tls().cert_der().to_vec(),
         )
         .expect("peer record")
         .with_address(listen.to_string())
@@ -1523,11 +1479,8 @@ mod session_tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         handle.set_network("new");
 
-        let config = client_config(
-            remote_identity.tls(),
-            fingerprint(local_identity.tls().cert_der()),
-        )
-        .expect("client config");
+        let config = client_config(remote_identity.tls(), &[local_identity.peer_id()])
+            .expect("client config");
         let tls = tokio::time::timeout(Duration::from_secs(2), connect(tcp, Arc::new(config)))
             .await
             .expect("tls handshake timeout")
@@ -1644,8 +1597,7 @@ mod session_tests {
                 PeerRecord::new_with_cert(
                     local_peer,
                     "local",
-                    None,
-                    Some(local_identity.tls().cert_der().to_vec()),
+                    local_identity.tls().cert_der().to_vec(),
                 )
                 .expect("local record")
                 .with_network("v6")
@@ -1663,8 +1615,7 @@ mod session_tests {
                 PeerRecord::new_with_cert(
                     remote_peer,
                     "remote",
-                    None,
-                    Some(remote_identity.tls().cert_der().to_vec()),
+                    remote_identity.tls().cert_der().to_vec(),
                 )
                 .expect("remote record")
                 .with_address(remote_addr.to_string())
@@ -1717,9 +1668,11 @@ mod session_tests {
         server_certificate: &[u8],
         frame: &str,
     ) -> MeshMessage {
+        let server_peer = verify_self_signed_ed25519_cert(server_certificate)
+            .expect("valid server certificate")
+            .0;
         let tcp = TcpStream::connect(listen).await.expect("tcp connect");
-        let config = client_config(client_identity.tls(), fingerprint(server_certificate))
-            .expect("client config");
+        let config = client_config(client_identity.tls(), &[server_peer]).expect("client config");
         let tls = tokio::time::timeout(Duration::from_secs(2), connect(tcp, Arc::new(config)))
             .await
             .expect("tls handshake timeout")
@@ -1786,8 +1739,7 @@ mod session_tests {
                 PeerRecord::new_with_cert(
                     remote_peer,
                     "remote",
-                    None,
-                    Some(remote_identity.tls().cert_der().to_vec()),
+                    remote_identity.tls().cert_der().to_vec(),
                 )
                 .expect("peer record")
                 .with_network("net")
@@ -1900,8 +1852,7 @@ mod session_tests {
                 PeerRecord::new_with_cert(
                     remote_peer,
                     "remote",
-                    None,
-                    Some(remote_identity.tls().cert_der().to_vec()),
+                    remote_identity.tls().cert_der().to_vec(),
                 )
                 .expect("peer record")
                 .with_network("net")
@@ -1923,11 +1874,8 @@ mod session_tests {
         .expect("mesh start");
 
         let tcp = TcpStream::connect(listen).await.expect("tcp connect");
-        let config = client_config(
-            remote_identity.tls(),
-            fingerprint(local_identity.tls().cert_der()),
-        )
-        .expect("client config");
+        let config = client_config(remote_identity.tls(), &[local_identity.peer_id()])
+            .expect("client config");
         let tls = tokio::time::timeout(Duration::from_secs(2), connect(tcp, Arc::new(config)))
             .await
             .expect("tls timeout")
@@ -1992,12 +1940,10 @@ mod session_tests {
     async fn pinned_certificate_mismatch_is_reported() {
         let local_dir = tempfile::tempdir().expect("local tempdir");
         let remote_dir = tempfile::tempdir().expect("remote tempdir");
-        let wrong_dir = tempfile::tempdir().expect("wrong tempdir");
         let server_dir = tempfile::tempdir().expect("server tempdir");
         let local_identity =
             Arc::new(Identity::load_or_create(local_dir.path()).expect("local identity"));
         let remote_identity = Identity::load_or_create(remote_dir.path()).expect("remote identity");
-        let wrong_identity = Identity::load_or_create(wrong_dir.path()).expect("wrong identity");
         let server_identity = Identity::load_or_create(server_dir.path()).expect("server identity");
         let local_peer = local_identity.peer_id();
         let remote_peer = remote_identity.peer_id();
@@ -2015,8 +1961,7 @@ mod session_tests {
                 PeerRecord::new_with_cert(
                     remote_peer,
                     "remote",
-                    None,
-                    Some(wrong_identity.tls().cert_der().to_vec()),
+                    remote_identity.tls().cert_der().to_vec(),
                 )
                 .expect("peer record")
                 .with_address(remote_addr.to_string())
@@ -2026,12 +1971,8 @@ mod session_tests {
             )
             .expect("store peer");
 
-        let server_config = server_config_with_trusted_peer_ids(
-            server_identity.tls(),
-            &[fingerprint(local_identity.tls().cert_der())],
-            &[local_peer],
-        )
-        .expect("server config");
+        let server_config =
+            server_config(server_identity.tls(), &[local_peer]).expect("server config");
         let server = tokio::spawn(async move {
             let (tcp, _) = remote_listener.accept().await.expect("remote accept");
             let _ =
@@ -2086,11 +2027,8 @@ mod session_tests {
         .expect("mesh start");
 
         let tcp = TcpStream::connect(listen).await.expect("tcp connect");
-        let config = client_config(
-            client_identity.tls(),
-            fingerprint(local_identity.tls().cert_der()),
-        )
-        .expect("client config");
+        let config = client_config(client_identity.tls(), &[local_identity.peer_id()])
+            .expect("client config");
         let _ = tokio::time::timeout(Duration::from_secs(2), connect(tcp, Arc::new(config)))
             .await
             .expect("tls handshake timeout");
@@ -2120,8 +2058,7 @@ mod session_tests {
                 PeerRecord::new_with_cert(
                     remote_peer,
                     "remote",
-                    None,
-                    Some(remote_identity.tls().cert_der().to_vec()),
+                    remote_identity.tls().cert_der().to_vec(),
                 )
                 .expect("remote record")
                 .with_address(remote_listen.to_string())
@@ -2140,8 +2077,7 @@ mod session_tests {
                 PeerRecord::new_with_cert(
                     local_peer,
                     "local",
-                    None,
-                    Some(local_identity.tls().cert_der().to_vec()),
+                    local_identity.tls().cert_der().to_vec(),
                 )
                 .expect("local record")
                 .with_address(local_listen.to_string())
@@ -2242,7 +2178,6 @@ mod session_tests {
                 sessions_for_server,
                 events_tx,
                 next_id_for_server,
-                None,
             )
             .await
         });
