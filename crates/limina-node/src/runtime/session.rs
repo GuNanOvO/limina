@@ -438,6 +438,7 @@ pub(super) async fn expire_unlock_grace(runtime: &mut Runtime) {
     {
         return;
     }
+    suppress::clear(runtime);
     let inbounds = runtime.leases.clear_inbounds();
     runtime.inbound_held.clear();
     if !inbounds.is_empty() {

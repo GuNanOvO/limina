@@ -382,7 +382,7 @@ pub fn run_embedded(config: EmbeddedConfig) -> Result<(), Box<dyn std::error::Er
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(accept_clients(args))?;
+    runtime.block_on(accept_clients(args, true))?;
     Ok(())
 }
 
@@ -402,7 +402,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(accept_clients(args))?;
+    runtime.block_on(accept_clients(args, false))?;
     Ok(())
 }
 
@@ -450,7 +450,7 @@ fn pipe_matches_session(path: &std::path::Path, session: u32) -> bool {
         .is_none_or(|character| !character.is_ascii_digit())
 }
 
-async fn accept_clients(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+async fn accept_clients(args: Args, embedded: bool) -> Result<(), Box<dyn std::error::Error>> {
     let own_session = limina_ipc::current_session_id();
     if let (Some(expected), Some(own)) = (args.session, own_session) {
         if expected != own {
@@ -481,8 +481,17 @@ async fn accept_clients(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         "Windows session helper listening"
     );
     let client_slot = Arc::new(ClientSlot::new());
+    let embedded_stop = embedded.then(|| Arc::new(tokio::sync::Notify::new()));
     loop {
-        let mut connection = match listener.accept().await {
+        let accepted = if let Some(stop) = embedded_stop.as_ref() {
+            tokio::select! {
+                connection = listener.accept() => connection,
+                _ = stop.notified() => return Ok(()),
+            }
+        } else {
+            listener.accept().await
+        };
+        let mut connection = match accepted {
             Ok(connection) => connection,
             Err(err) => {
                 // A connect-then-abort can surface as an accept error; never
@@ -516,9 +525,18 @@ async fn accept_clients(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         };
         let privileged = args.privileged;
         let allow_secure_desktop = args.allow_secure_desktop;
+        let embedded_stop = embedded_stop.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            if let Err(err) = handle_client(connection, privileged, allow_secure_desktop).await {
+            if let Err(err) = handle_client(
+                connection,
+                privileged,
+                allow_secure_desktop,
+                embedded,
+                embedded_stop,
+            )
+            .await
+            {
                 tracing::debug!(%err, "helper client disconnected");
             }
         });
@@ -1158,6 +1176,8 @@ async fn handle_client(
     connection: ControlConnection,
     privileged: bool,
     allow_secure_desktop: bool,
+    embedded: bool,
+    embedded_stop: Option<Arc<tokio::sync::Notify>>,
 ) -> std::io::Result<()> {
     let (read, write) = connection.into_split();
     let mut read = LineReader::spawn(read);
@@ -1221,9 +1241,18 @@ async fn handle_client(
     state.flush_pending_frames().await?;
     let result = serve::serve(&mut read, &mut state).await;
     if state.stopping() {
-        // A portable daemon asked this helper to terminate. `serve` already
-        // ran `finish`, so the hooks and injector are released.
-        std::process::exit(0);
+        // `serve` already ran `finish`, so the hooks and injector are
+        // released. Standalone helpers own this process and exit; an embedded
+        // portable helper must return to the node, which owns shutdown.
+        match limina_helper::helper_shutdown_action(embedded) {
+            limina_helper::HelperShutdownAction::ExitProcess => std::process::exit(0),
+            limina_helper::HelperShutdownAction::ReturnToEmbedder => {
+                if let Some(stop) = embedded_stop {
+                    stop.notify_one();
+                }
+                return Ok(());
+            }
+        }
     }
     result
 }

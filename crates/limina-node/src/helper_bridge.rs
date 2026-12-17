@@ -663,10 +663,7 @@ impl HelperLoopState {
                     _ = regrab.tick(), if session.capture_requested && !session.captured => {
                         session.regrab(node_events).await
                     }
-                    _ = metrics.tick() => {
-                        session.refresh_metrics(node_events).await;
-                        Flow::Continue
-                    }
+                    _ = metrics.tick() => session.refresh_metrics(node_events).await,
                 }
             };
             match flow {

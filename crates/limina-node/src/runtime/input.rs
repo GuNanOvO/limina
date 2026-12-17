@@ -151,26 +151,35 @@ fn return_warp_entry(
 /// A remote Ctrl+Alt+Del chord transports the SAS intent over the mesh. The
 /// local service can only satisfy it when explicitly enabled and both
 /// enterprise policy switches allow SendSAS.
-fn maybe_send_remote_sas(runtime: &mut Runtime, source: PeerId) {
+pub(super) fn maybe_send_remote_sas_with(
+    runtime: &mut Runtime,
+    source: PeerId,
+    send: impl FnOnce() -> std::io::Result<()>,
+) {
     let chord = runtime
         .inbound_held
         .get(&source)
         .is_some_and(|held| sas_chord_held(held.keys()));
     if !chord {
-        runtime.input_telemetry.sas_armed = false;
+        runtime.input_telemetry.sas_armed.remove(&source);
         return;
     }
-    if runtime.input_telemetry.sas_armed
-        || !runtime.settings.remote_sas
+    if !runtime.settings.remote_sas
         || !runtime.settings.allow_admin_windows
         || !runtime.input_telemetry.service_mode
     {
         return;
     }
-    runtime.input_telemetry.sas_armed = true;
-    if let Err(err) = crate::platform::send_sas() {
+    if !runtime.input_telemetry.sas_armed.insert(source) {
+        return;
+    }
+    if let Err(err) = send() {
         tracing::warn!(%err, "remote Ctrl+Alt+Del was not sent");
     }
+}
+
+fn maybe_send_remote_sas(runtime: &mut Runtime, source: PeerId) {
+    maybe_send_remote_sas_with(runtime, source, crate::platform::send_sas);
 }
 
 impl Runtime {
@@ -1016,11 +1025,10 @@ impl Runtime {
     }
 
     pub(super) fn note_outbound_input(&mut self, peer: PeerId, epoch: u64, seq: u32) {
-        if !self.settings.watchdog_enabled
-            || !self
-                .session_state
-                .session
-                .session_enabled(self.network.network_presence)
+        if !self
+            .session_state
+            .session
+            .session_enabled(self.network.network_presence)
         {
             self.pending_input_ack = None;
             return;
@@ -1113,12 +1121,10 @@ impl Runtime {
 
     pub(super) async fn release_inbound_source_input(&mut self, source: PeerId) {
         self.shortcut_filter.remove(source);
+        self.input_telemetry.sas_armed.remove(&source);
         let Some(held) = self.inbound_held.remove(&source) else {
             return;
         };
-        if self.inbound_held.is_empty() {
-            self.input_telemetry.sas_armed = false;
-        }
         let other_codes: std::collections::BTreeSet<u16> = self
             .inbound_held
             .values()

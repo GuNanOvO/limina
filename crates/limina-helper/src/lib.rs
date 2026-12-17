@@ -24,9 +24,26 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+/// What the Windows helper client loop should do after a Shutdown request.
+/// Standalone helpers terminate their own process; the portable embedded
+/// helper must only return so the host node can finish its own teardown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelperShutdownAction {
+    ExitProcess,
+    ReturnToEmbedder,
+}
+
+pub const fn helper_shutdown_action(embedded: bool) -> HelperShutdownAction {
+    if embedded {
+        HelperShutdownAction::ReturnToEmbedder
+    } else {
+        HelperShutdownAction::ExitProcess
+    }
+}
+
 /// Helper wire-protocol version. A daemon refuses a helper with a different
 /// value rather than interpreting an incompatible request stream.
-pub const PROTOCOL_VERSION: &str = "8";
+pub const PROTOCOL_VERSION: &str = "9";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Maximum JSON line accepted from either side of the helper protocol.
 pub const MAX_HELPER_LINE_BYTES: usize = 64 * 1024;
@@ -396,6 +413,7 @@ fn apply_event_chunks(events: &[InputEvent]) -> Vec<(usize, usize)> {
 pub struct HelperClient {
     writer: ControlWriteHalf,
     replies: mpsc::Receiver<WireMessage>,
+    poisoned: bool,
     events: Option<mpsc::Receiver<InputEvent>>,
     control: Option<mpsc::Receiver<HelperEvent>>,
     reader: JoinHandle<()>,
@@ -696,6 +714,7 @@ impl HelperClient {
         Ok(Self {
             writer: write,
             replies,
+            poisoned: false,
             events: Some(events),
             control: Some(control),
             reader,
@@ -759,6 +778,12 @@ impl HelperClient {
     /// Queue an input batch without waiting for a helper reply. The reply
     /// round-trip is on the hot path and used to stall release/warp commands.
     pub async fn apply_fast(&mut self, batch: &InputBatch) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "helper connection is desynchronized",
+            ));
+        }
         if batch.events.len() <= MAX_EVENTS_PER_APPLY_LINE {
             return self
                 .writer
@@ -794,8 +819,21 @@ impl HelperClient {
         self.request(Request::Shutdown).await.map(|_| ())
     }
 
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     async fn request(&mut self, request: Request) -> io::Result<String> {
-        self.writer.write_json_line(&request).await?;
+        if self.poisoned {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "helper connection is desynchronized after a timed-out reply",
+            ));
+        }
+        if let Err(err) = self.writer.write_json_line(&request).await {
+            self.poisoned = true;
+            return Err(err);
+        }
         loop {
             match tokio::time::timeout(std::time::Duration::from_secs(2), self.replies.recv()).await
             {
@@ -816,8 +854,15 @@ impl HelperClient {
                 | Ok(Some(WireMessage::CaptureBlocked { .. }))
                 | Ok(Some(WireMessage::CaptureReady { .. }))
                 | Ok(Some(WireMessage::EdgeCancel)) => continue,
-                Ok(None) => return Err(io::Error::other("helper closed the connection")),
+                Ok(None) => {
+                    self.poisoned = true;
+                    return Err(io::Error::other("helper closed the connection"));
+                }
                 Err(_) => {
+                    // A timed-out reply may still arrive in `replies`; reusing
+                    // this connection could satisfy the next request with the
+                    // previous command's reply. Force a clean reconnect.
+                    self.poisoned = true;
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "helper reply timed out",
@@ -871,14 +916,14 @@ mod protocol_version_tests {
     #[test]
     fn wire_version_carries_protocol_and_package_versions() {
         let version = wire_version();
-        assert_eq!(version, format!("protocol=8;package={PACKAGE_VERSION}"));
+        assert_eq!(version, format!("protocol=9;package={PACKAGE_VERSION}"));
         assert!(version.contains(&format!("package={PACKAGE_VERSION}")));
     }
 
     #[test]
     fn old_protocol_is_rejected_by_exact_comparison() {
         let old = format!("protocol=7;package={PACKAGE_VERSION}");
-        assert_eq!(PROTOCOL_VERSION, "8");
+        assert_eq!(PROTOCOL_VERSION, "9");
         assert_ne!(wire_version(), old);
     }
 
@@ -1428,5 +1473,56 @@ mod control_reserve_tests {
         );
         server.await.expect("server task");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn timed_out_reply_poisons_connection_instead_of_shifting_the_next_reply() {
+        let path = std::env::temp_dir().join(format!(
+            "limina-helper-timeout-poison-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind timeout socket");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept timeout client");
+            let mut request = String::new();
+            {
+                let mut reader = tokio::io::BufReader::new(&mut stream);
+                reader.read_line(&mut request).await.expect("read metrics");
+            }
+            tokio::time::sleep(Duration::from_millis(2300)).await;
+            let _ = stream
+                .write_all(b"{\"type\":\"reply\",\"ok\":true,\"message\":\"late\"}\n")
+                .await;
+        });
+        let mut client = HelperClient::connect(&path).await.expect("connect");
+        let timed_out = client.metrics().await.expect_err("metrics must time out");
+        assert_eq!(timed_out.kind(), std::io::ErrorKind::TimedOut);
+        let started = std::time::Instant::now();
+        let next = client
+            .release_all()
+            .await
+            .expect_err("poisoned client must not reuse a late reply");
+        assert_eq!(next.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(started.elapsed() < Duration::from_millis(200));
+        server.abort();
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod shutdown_action_tests {
+    use super::{HelperShutdownAction, helper_shutdown_action};
+
+    #[test]
+    fn embedded_helper_shutdown_returns_instead_of_exiting_the_host_node() {
+        assert_eq!(
+            helper_shutdown_action(true),
+            HelperShutdownAction::ReturnToEmbedder
+        );
+        assert_eq!(
+            helper_shutdown_action(false),
+            HelperShutdownAction::ExitProcess
+        );
     }
 }

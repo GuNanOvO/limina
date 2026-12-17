@@ -94,6 +94,8 @@ pub(crate) fn valid_outputs(outputs: &[OutputAnnounce]) -> bool {
                 && output.height > 0
                 && output.width <= 32_000
                 && output.height <= 32_000
+                && output.x.unsigned_abs() <= 1_000_000
+                && output.y.unsigned_abs() <= 1_000_000
         })
         && {
             let mut ids: Vec<u16> = outputs.iter().map(|output| output.id).collect();
@@ -738,7 +740,7 @@ struct InputTelemetry {
     last_applied: Option<(PeerId, u64, u32)>,
     latency: VecDeque<u32>,
     service_mode: bool,
-    sas_armed: bool,
+    sas_armed: HashSet<PeerId>,
 }
 
 struct PendingInputAck {
@@ -947,10 +949,11 @@ impl Runtime {
             tracing::warn!("outbound target is unreachable; returning local input");
             self.stop_outbound().await;
         }
-        if self
-            .pending_input_ack
-            .as_ref()
-            .is_some_and(|pending| now >= pending.deadline)
+        if self.settings.watchdog_enabled
+            && self
+                .pending_input_ack
+                .as_ref()
+                .is_some_and(|pending| now >= pending.deadline)
         {
             self.pending_input_ack = None;
             if let Some(reason) = self
@@ -1783,6 +1786,7 @@ mod runtime_event_tests {
                 identity,
                 pairing,
                 peer_outputs: HashMap::new(),
+                peer_capabilities: HashMap::new(),
                 discovery_announcement: None,
                 away_network: None,
                 network_presence: NetworkPresence::Left,
@@ -10312,5 +10316,205 @@ mod runtime_event_tests {
         assert!(!runtime.edge_state.suppress.active());
         assert!(runtime.leases.outbound().is_none());
         assert_eq!(runtime.focus_state.focus, runtime.local);
+    }
+
+    #[tokio::test]
+    async fn remote_sas_arming_is_per_inbound_source() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.settings.remote_sas = true;
+        runtime.settings.allow_admin_windows = true;
+        runtime.input_telemetry.service_mode = true;
+        let source_a = PeerId([0xa1; 16]);
+        let source_b = PeerId([0xb2; 16]);
+        let key = |code, value| InputEvent {
+            kind: 1,
+            code,
+            value,
+        };
+        let chord = [key(29, 1), key(56, 1), key(111, 1)];
+        runtime.observe_inbound_held(source_a, &chord);
+        runtime.observe_inbound_held(source_b, &chord);
+        let mut sent = 0usize;
+        input::maybe_send_remote_sas_with(runtime, source_a, || {
+            sent += 1;
+            Ok(())
+        });
+        input::maybe_send_remote_sas_with(runtime, source_a, || {
+            sent += 1;
+            Ok(())
+        });
+        assert_eq!(sent, 1, "same source chord must only fire once");
+        input::maybe_send_remote_sas_with(runtime, source_a, || {
+            sent += 1;
+            Ok(())
+        });
+        assert_eq!(sent, 1);
+        input::maybe_send_remote_sas_with(runtime, source_b, || {
+            sent += 1;
+            Ok(())
+        });
+        assert_eq!(sent, 2, "second source has independent SAS arming");
+        input::maybe_send_remote_sas_with(runtime, source_b, || {
+            sent += 1;
+            Ok(())
+        });
+        assert_eq!(sent, 2);
+
+        // B releasing its chord must not clear A's armed state.
+        runtime.observe_inbound_held(source_b, &[key(111, 0)]);
+        input::maybe_send_remote_sas_with(runtime, source_b, || {
+            sent += 1;
+            Ok(())
+        });
+        assert_eq!(sent, 2);
+        input::maybe_send_remote_sas_with(runtime, source_a, || {
+            sent += 1;
+            Ok(())
+        });
+        assert_eq!(sent, 2);
+        // A can re-arm after releasing and pressing the chord again.
+        runtime.observe_inbound_held(source_a, &[key(111, 0)]);
+        input::maybe_send_remote_sas_with(runtime, source_a, || {
+            sent += 1;
+            Ok(())
+        });
+        assert_eq!(sent, 2);
+        runtime.observe_inbound_held(source_a, &[key(111, 1)]);
+        input::maybe_send_remote_sas_with(runtime, source_a, || {
+            sent += 1;
+            Ok(())
+        });
+        assert_eq!(sent, 3);
+    }
+
+    #[tokio::test]
+    async fn new_mesh_controls_require_peer_capability_advertisement() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let target = PeerId([0xe1; 16]);
+        runtime.network.connected.insert(target);
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime
+            .leases
+            .begin_outbound(target, 4, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("provisional outbound");
+        runtime
+            .leases
+            .activate_outbound(target, 4, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("active outbound");
+
+        // A legacy Mesh-8 peer advertises no new capability; neither optional
+        // control message may be sent or desynchronize its session.
+        assert!(!suppress::toggle_remote_target(runtime).await);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        visual::identify_target(runtime, Some(hex(&target.0)), 0, reply_tx).await;
+        let reply = reply_rx.await.expect("identify reply");
+        assert!(!reply.ok);
+        assert!(reply.message.contains("visual"), "{}", reply.message);
+
+        runtime
+            .network
+            .peer_capabilities
+            .insert(target, vec![limina_mesh::CAP_EDGE_SUPPRESS.to_owned()]);
+        assert!(suppress::toggle_remote_target(runtime).await);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        visual::identify_target(runtime, Some(hex(&target.0)), 0, reply_tx).await;
+        assert!(!reply_rx.await.expect("uncap identify reply").ok);
+        runtime
+            .network
+            .peer_capabilities
+            .get_mut(&target)
+            .expect("capabilities")
+            .push(limina_mesh::CAP_VISUAL_CUE.to_owned());
+        let (reply_tx, reply_rx) = oneshot::channel();
+        visual::identify_target(runtime, Some(hex(&target.0)), 0, reply_tx).await;
+        assert!(reply_rx.await.expect("cap identify reply").ok);
+    }
+
+    #[tokio::test]
+    async fn peer_away_and_unlock_grace_expiry_clear_suppression() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let network = create_active_network(runtime, "away-suppress");
+        let source = PeerId([0xe2; 16]);
+        runtime
+            .leases
+            .accept_claim(runtime.local, source, 6, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("inbound lease");
+        suppress::set_explicit(runtime, true, false);
+        runtime
+            .on_member_presence(source, network, 1, hex(&source.0), true)
+            .await;
+        assert!(!runtime.edge_state.suppress.active());
+
+        runtime.session_state.session.unlock_continuity = UnlockContinuity::Grace {
+            source,
+            expires_at_ms: 0,
+        };
+        suppress::set_explicit(runtime, true, false);
+        session::expire_unlock_grace(runtime).await;
+        assert!(!runtime.edge_state.suppress.active());
+    }
+
+    #[tokio::test]
+    async fn visual_cue_is_cleared_from_status_after_its_duration() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.settings.visual_cues = true;
+        let mut cue = limina_ipc::VisualCue::edge_flash(0, 0, Side::Left);
+        cue.duration_ms = 100;
+        visual::publish(runtime, cue);
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .visual_cue
+                .is_some()
+        );
+        let event = tokio::time::timeout(Duration::from_millis(700), runtime.events_rx.recv())
+            .await
+            .expect("expiry event timeout")
+            .expect("expiry event");
+        dispatch::on_control_event(runtime, event).await;
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .visual_cue
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn latency_samples_are_collected_even_when_watchdog_is_disabled() {
+        let target = PeerId([0xcb; 16]);
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        manual_ready(runtime, target);
+        runtime.settings.watchdog_enabled = false;
+        runtime
+            .focus_state
+            .focus_watchdog
+            .configure(false, 1_000, 1);
+        let _reply = operate(runtime, target).await;
+        let epoch = runtime.pending_lease.as_ref().expect("pending claim").epoch;
+        runtime
+            .on_lease_ack(target, hex(&target.0), hex(&runtime.local.0), epoch)
+            .await;
+        runtime.note_outbound_input(target, epoch, 1);
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        runtime
+            .on_input_applied(target, hex(&target.0), hex(&runtime.local.0), epoch, 1)
+            .await;
+        assert_eq!(runtime.input_telemetry.latency.len(), 1);
+        runtime.refresh_runtime_status();
+        let status = runtime.shared_status.lock().expect("status mutex");
+        assert_eq!(status.input_latency_samples, 1);
+        assert!(status.input_latency_p50_ms.is_some());
     }
 }

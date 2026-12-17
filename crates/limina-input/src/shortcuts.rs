@@ -482,15 +482,7 @@ impl ShortcutFilter {
     }
 
     pub fn filter(&mut self, events: &[WireEvent]) -> Vec<WireEvent> {
-        self.filter_with_trigger(events).0
-    }
-
-    /// Like `filter`, but also reports whether a configured chord reached its
-    /// terminal key press in this batch. Used for an explicit one-shot toggle
-    /// whose triggering chord must still be hidden from the target application.
-    pub fn filter_with_trigger(&mut self, events: &[WireEvent]) -> (Vec<WireEvent>, bool) {
         let mut out = Vec::with_capacity(events.len());
-        let mut triggered = false;
         for event in events {
             if event.kind != EV_KEY {
                 out.push(*event);
@@ -510,13 +502,12 @@ impl ShortcutFilter {
             }
             if event.value == 1 && self.matches(event.code) {
                 self.blocked.insert(event.code);
-                triggered = true;
                 continue;
             }
             self.held.observe(event);
             out.push(*event);
         }
-        (out, triggered)
+        out
     }
 
     fn matches(&self, key: u16) -> bool {
@@ -538,30 +529,6 @@ fn modifier_bit(code: u16) -> u8 {
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn filter_with_trigger_blocks_terminal_press_and_release_once() {
-        let rule = parse_shortcut("Ctrl+Alt+Shift+F11").expect("rule");
-        let mut filter = ShortcutFilter::new(vec![rule]);
-        let press = |kind: u16, code: u16, value: i32| WireEvent { kind, code, value };
-        let events = vec![
-            press(1, 29, 1),
-            press(1, 56, 1),
-            press(1, 42, 1),
-            press(1, 87, 1),
-        ];
-        let (filtered, triggered) = filter.filter_with_trigger(&events);
-        assert!(triggered);
-        assert!(
-            !filtered
-                .iter()
-                .any(|event| event.code == 87 && event.value == 1)
-        );
-        let (filtered, triggered) = filter.filter_with_trigger(&[press(1, 87, 0)]);
-        assert!(!triggered);
-        assert!(filtered.is_empty());
-        assert!(filtered.is_empty());
-    }
 
     use super::*;
     use crate::{SYN_REPORT, is_button};

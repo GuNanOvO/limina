@@ -62,7 +62,9 @@ pub(crate) fn reliable_message(message: &MeshMessage) -> bool {
         | MeshMessage::NetworkMemberLeft { .. }
         | MeshMessage::NetworkSnapshot { .. }
         | MeshMessage::Topology { .. }
-        | MeshMessage::Clipboard { .. } => true,
+        | MeshMessage::Clipboard { .. }
+        | MeshMessage::IdentifyScreen { .. }
+        | MeshMessage::ToggleEdgeSuppress { .. } => true,
         _ => false,
     }
 }
@@ -95,6 +97,10 @@ pub(crate) fn hello(
         session_port,
         app_version: Some(crate::APP_VERSION.to_owned()),
         min_mesh_version: Some(MESH_VERSION),
+        capabilities: vec![
+            crate::CAP_EDGE_SUPPRESS.to_owned(),
+            crate::CAP_VISUAL_CUE.to_owned(),
+        ],
     }
 }
 
@@ -297,6 +303,17 @@ mod priority_tests {
             epoch: 7,
             handoff_id: 11,
             reason: "not-current-target".to_owned(),
+        }));
+    }
+
+    #[test]
+    fn visual_cue_and_suppress_control_messages_use_the_reliable_lane() {
+        assert!(reliable_message(&MeshMessage::IdentifyScreen {
+            target: "01".repeat(16),
+            output: 0,
+        }));
+        assert!(reliable_message(&MeshMessage::ToggleEdgeSuppress {
+            target: "01".repeat(16),
         }));
     }
 }

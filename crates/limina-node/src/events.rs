@@ -181,4 +181,8 @@ pub(crate) enum Event {
     LocalMonitor {
         available: bool,
     },
+    /// A published visual cue reached its display deadline.
+    ExpireVisualCue {
+        sequence: u64,
+    },
 }

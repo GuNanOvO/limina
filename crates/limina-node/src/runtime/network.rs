@@ -1029,7 +1029,9 @@ impl Runtime {
                 session_port,
                 incoming,
                 certificate,
+                capabilities,
             } => {
+                self.network.peer_capabilities.insert(peer, capabilities);
                 self.on_connected(
                     peer,
                     peer_name,
@@ -1059,6 +1061,17 @@ impl Runtime {
                 network,
                 error,
             } => {
+                let active = self
+                    .network
+                    .network_state
+                    .lock()
+                    .expect("network state mutex")
+                    .active()
+                    .map(ToOwned::to_owned);
+                if active.as_deref().is_some_and(|active| active != network) {
+                    tracing::debug!(?peer, %network, "ignoring stale mesh handshake failure");
+                    return;
+                }
                 tracing::warn!(
                     ?peer,
                     %network,
@@ -1116,6 +1129,7 @@ impl Runtime {
                     self.edge_state.last_remote_pointer_source = None;
                 }
                 if self.leases.inbounds().is_empty() {
+                    suppress::clear(self);
                     self.inbound_held.clear();
                     self.edge_state.clear_entry_edge();
                     self.shortcut_filter.reset();
@@ -1957,6 +1971,16 @@ impl Runtime {
             self.mesh.disconnect(peer);
             return;
         }
+        let peer_hex = hex(&peer.0);
+        if let Ok(mut status) = self.shared_status.lock()
+            && status
+                .last_peer_error
+                .as_ref()
+                .is_some_and(|error| error.peer_id.as_deref() == Some(peer_hex.as_str()))
+        {
+            status.last_peer_error = None;
+            self.shared_status.mark_dirty();
+        }
         let peer_name =
             limina_node::naming::trusted_peer_name(Some(&stored_name), Some(&peer_name));
         {
@@ -2202,8 +2226,12 @@ impl Runtime {
                 }
             }
             MeshMessage::ToggleEdgeSuppress { target } => {
+                let now_ms = Runtime::now_ms();
                 if target.eq_ignore_ascii_case(&hex(&self.local.0))
-                    && self.leases.inbound_for(peer).is_some()
+                    && self
+                        .leases
+                        .inbound_for(peer)
+                        .is_some_and(|lease| !lease.is_expired(now_ms))
                 {
                     suppress::toggle_local(self, true);
                     tracing::info!(target: "limina_node::runtime", peer = %hex(&peer.0), "remote hotkey toggled edge-switching suppression");

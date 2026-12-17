@@ -16,9 +16,16 @@ pub(super) fn publish(runtime: &Runtime, mut cue: limina_ipc::VisualCue) {
         .visual_cue
         .as_ref()
         .map_or(1, |previous| previous.sequence.saturating_add(1));
+    let sequence = cue.sequence;
+    let duration_ms = cue.duration_ms;
     status.visual_cue = Some(cue);
     drop(status);
     runtime.shared_status.mark_dirty();
+    let events = runtime.events_tx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(u64::from(duration_ms) + 50)).await;
+        let _ = events.send(Event::ExpireVisualCue { sequence }).await;
+    });
 }
 
 pub(super) fn identify_local(runtime: &Runtime, output: u16) {
@@ -42,6 +49,15 @@ pub(super) async fn identify_target(
         if peer != runtime.local {
             if !runtime.network.connected.contains(&peer) {
                 let _ = reply.send(Reply::error("device is not connected"));
+                return;
+            }
+            if !runtime
+                .network
+                .peer_capabilities
+                .get(&peer)
+                .is_some_and(|caps| caps.iter().any(|cap| cap == limina_mesh::CAP_VISUAL_CUE))
+            {
+                let _ = reply.send(Reply::error("device does not support visual cues"));
                 return;
             }
             runtime

@@ -158,16 +158,18 @@ impl EdgeSuppress {
     /// Filter a local physical batch and report an explicit toggle request.
     /// The toggle is consumed so it does not reach the foreground game/app.
     pub(super) fn filter_local(&mut self, events: &mut Vec<InputEvent>) -> bool {
-        let mut out = Vec::with_capacity(events.len());
         let mut triggered = false;
-        for event in events.drain(..) {
+        let mut write = 0usize;
+        for read in 0..events.len() {
+            let event = events[read];
             let (consume, trigger) = self.local.observe(&event, &self.shortcut);
             triggered |= trigger;
             if !consume {
-                out.push(event);
+                events[write] = event;
+                write += 1;
             }
         }
-        *events = out;
+        events.truncate(write);
         triggered
     }
 
@@ -218,6 +220,13 @@ pub(super) async fn toggle_remote_target(runtime: &mut Runtime) -> bool {
     let Some(target) = runtime
         .outbound_active()
         .filter(|lease| runtime.network.connected.contains(&lease.target))
+        .filter(|lease| {
+            runtime
+                .network
+                .peer_capabilities
+                .get(&lease.target)
+                .is_some_and(|caps| caps.iter().any(|cap| cap == limina_mesh::CAP_EDGE_SUPPRESS))
+        })
         .map(|lease| lease.target)
     else {
         return false;

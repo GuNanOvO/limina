@@ -122,6 +122,21 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             let state = if suppressed { "paused" } else { "resumed" };
             let _ = reply.send(Reply::ok(format!("edge switching {state}"), None));
         }
+        Event::ExpireVisualCue { sequence } => {
+            let mut cleared = false;
+            if let Ok(mut status) = runtime.shared_status.lock()
+                && status
+                    .visual_cue
+                    .as_ref()
+                    .is_some_and(|cue| cue.sequence == sequence)
+            {
+                status.visual_cue = None;
+                cleared = true;
+            }
+            if cleared {
+                runtime.shared_status.mark_dirty();
+            }
+        }
         Event::HelperMetrics(metrics) => {
             if let Ok(mut status) = runtime.shared_status.lock() {
                 status.helper_metrics = Some(metrics);

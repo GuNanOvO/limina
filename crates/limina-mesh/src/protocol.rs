@@ -47,6 +47,9 @@ pub enum MeshMessage {
         /// Oldest mesh wire version the peer is willing to speak.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_mesh_version: Option<u16>,
+        /// Additive control-message capabilities understood by this peer.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capabilities: Vec<String>,
     },
     Input {
         source: String,
@@ -253,6 +256,7 @@ pub enum MeshEvent {
         /// Leaf certificate presented by the peer. Used to refresh a legacy
         /// pin after the unified Ed25519 identity migration.
         certificate: Option<Vec<u8>>,
+        capabilities: Vec<String>,
     },
     Disconnected {
         peer: PeerId,
@@ -375,6 +379,7 @@ mod wire_golden_tests {
                 session_port: 7381,
                 app_version: None,
                 min_mesh_version: None,
+                capabilities: Vec::new(),
             },
             concat!(
                 r#"{"cmd":"hello","version":8,"peer_id":"01010101010101010101010101010101","#,
@@ -707,6 +712,7 @@ mod wire_golden_tests {
                 session_port: 0,
                 app_version: None,
                 min_mesh_version: None,
+                capabilities: Vec::new(),
             }
         );
     }
@@ -801,5 +807,37 @@ mod wire_golden_tests {
         assert!(encoded.contains(r#""to_output":7"#));
         let decoded: MeshMessage = serde_json::from_str(&encoded).expect("decode");
         assert_eq!(decoded, message);
+    }
+
+    #[test]
+    fn hello_capabilities_are_optional_and_round_trip() {
+        let legacy: MeshMessage = serde_json::from_str(concat!(
+            r#"{"cmd":"hello","version":8,"peer_id":"01010101010101010101010101010101","#,
+            r#""name":"desk","network_id":"home","udp_port":7381,"session_port":7381}"#,
+        ))
+        .expect("decode legacy hello");
+        let MeshMessage::Hello { capabilities, .. } = legacy else {
+            panic!("expected hello");
+        };
+        assert!(capabilities.is_empty());
+
+        let hello = MeshMessage::Hello {
+            version: 8,
+            peer_id: peer(1),
+            name: "desk".to_owned(),
+            network_id: "home".to_owned(),
+            udp_port: 7381,
+            session_port: 7381,
+            app_version: Some("0.4.0".to_owned()),
+            min_mesh_version: Some(8),
+            capabilities: vec![
+                crate::CAP_EDGE_SUPPRESS.to_owned(),
+                crate::CAP_VISUAL_CUE.to_owned(),
+            ],
+        };
+        let encoded = serde_json::to_string(&hello).expect("encode hello");
+        assert!(encoded.contains(r#""capabilities":["edge-suppress","visual-cue"]"#));
+        let decoded: MeshMessage = serde_json::from_str(&encoded).expect("decode hello");
+        assert_eq!(decoded, hello);
     }
 }

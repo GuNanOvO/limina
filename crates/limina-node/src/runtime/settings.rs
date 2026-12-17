@@ -289,7 +289,7 @@ impl Runtime {
         }
         self.settings = settings.clone();
         if !settings.remote_sas {
-            self.input_telemetry.sas_armed = false;
+            self.input_telemetry.sas_armed.clear();
         }
         if !settings.visual_cues {
             if let Ok(mut status) = self.shared_status.lock() {

@@ -1303,6 +1303,7 @@ impl Runtime {
             if released.is_none() {
                 return;
             }
+            suppress::clear(self);
             self.pending_input_ack = None;
             self.edge_state.entry_edge_armed = false;
             self.edge_state.edge_suppressed_until =

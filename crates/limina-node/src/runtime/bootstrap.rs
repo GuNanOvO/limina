@@ -595,6 +595,7 @@ pub(super) async fn run_inner(
             identity,
             pairing: pairing.clone(),
             peer_outputs,
+            peer_capabilities: HashMap::new(),
             discovery_announcement,
             away_network: None,
             network_presence: initial_presence,
