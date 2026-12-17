@@ -1139,6 +1139,7 @@ pub enum Action {
         backend: Option<ControlBackend>,
     },
     StatusSubscriptionError(String),
+    PendingControlDone,
 }
 
 pub fn topology_edit_action(
@@ -1545,6 +1546,7 @@ pub fn action_clears_notice(action: &Action) -> bool {
             | Action::LocalLogLoaded { .. }
             | Action::StatusUpdate { .. }
             | Action::StatusSubscriptionError(_)
+            | Action::PendingControlDone
     )
 }
 
@@ -4722,5 +4724,51 @@ mod tests {
         apply_server_status(&mut model, status.clone(), None);
         assert!(model.link_error.is_none());
         assert_eq!(model.draft.receiver, ReceiverSettings::from_status(&status));
+    }
+
+    #[test]
+    fn mixed_windows_settings_patch_keeps_ordinary_fields() {
+        let mut patch = SettingsPatch {
+            allow_admin_windows: Some(true),
+            remote_unlock: Some(true),
+            visual_cues: Some(true),
+            edge_dwell_ms: Some(120),
+            ..Default::default()
+        };
+        strip_handled_elevated_fields(&mut patch);
+        assert!(patch.allow_admin_windows.is_none());
+        assert!(patch.remote_unlock.is_none());
+        assert_eq!(patch.visual_cues, Some(true));
+        assert_eq!(patch.edge_dwell_ms, Some(120));
+        assert!(settings_patch_has_fields(&patch));
+
+        let mut only_elevated = SettingsPatch {
+            allow_admin_windows: Some(true),
+            remote_unlock: Some(true),
+            ..Default::default()
+        };
+        strip_handled_elevated_fields(&mut only_elevated);
+        assert!(!settings_patch_has_fields(&only_elevated));
+    }
+
+    #[test]
+    fn status_disconnect_clears_stale_failure_and_block_projection() {
+        let mut model = Model::default();
+        model.server.status.local_peer_id = "peer-local".to_owned();
+        model.server.status.connected = true;
+        model.server.status.session = "blocked".to_owned();
+        model.server.status.capture = "on".to_owned();
+        model.server.status.capture_effective = false;
+        model.server.status.capture_block_reason = Some("admin_window".to_owned());
+        model.server.status.layout_warning = Some("display changed".to_owned());
+
+        apply_status_disconnect(&mut model, "stream closed".to_owned());
+
+        assert!(model.server.status.session.is_empty());
+        assert!(model.server.status.capture.is_empty());
+        assert!(!model.server.status.capture_effective);
+        assert!(model.server.status.capture_block_reason.is_none());
+        assert!(model.server.status.layout_warning.is_none());
+        assert!(model.server.status.local_peer_id.is_empty());
     }
 }

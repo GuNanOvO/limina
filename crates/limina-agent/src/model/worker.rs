@@ -1,6 +1,45 @@
 use super::*;
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+enum ControlJob {
+    Pending {
+        pending: PendingAction,
+        command: Command,
+    },
+    UpdateSettings(SettingsPatch),
+    SetDeviceName(String),
+    SetTopology {
+        topology: limina_proto::TopologyAnnounce,
+        expected_network_id: String,
+        expected_revision: u64,
+    },
+    NetworkCreate,
+    NetworkActivate(String),
+    NetworkLeave(String),
+    NetworkClose(String),
+    NetworkRename(String),
+    NetworkRemoveMember {
+        network_id: String,
+        peer_id: String,
+    },
+    IdentifyScreen {
+        peer: String,
+        output: u16,
+    },
+    SetEdgeSuppress(bool),
+    Capture {
+        enabled: bool,
+        generation: u64,
+        auto_resume: bool,
+    },
+}
+
+#[cfg(not(test))]
+const STATUS_RETRY_DELAY: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const STATUS_RETRY_DELAY: Duration = Duration::from_millis(20);
 
 fn network_display_name(model: &Model, id: &str) -> String {
     model
@@ -152,91 +191,282 @@ fn apply_status_update(
     retry_resume
 }
 
-async fn run_pending_control(
-    socket: &Path,
+fn enqueue_auto_resume(
+    control_tx: &tokio::sync::mpsc::UnboundedSender<ControlJob>,
     model: &Arc<Mutex<Model>>,
-    actions: &mut UnboundedReceiver<Action>,
-    queued: &mut VecDeque<Action>,
-    repaint: &Arc<Mutex<Option<egui::Context>>>,
-    pending: PendingAction,
-    command: Command,
-) -> bool {
-    if let Ok(mut model) = model.lock() {
-        model.pending_action = Some(pending.clone());
-        model.error = None;
+    resume_generation: &Arc<AtomicU64>,
+    auto_resume_busy: &Arc<AtomicBool>,
+) {
+    if auto_resume_busy.swap(true, Ordering::SeqCst) {
+        return;
     }
-    wake(repaint, false);
-    let control_future = control(socket, &command);
-    tokio::pin!(control_future);
-    let result = loop {
-        tokio::select! {
-            result = &mut control_future => break Some(result),
-            incoming = actions.recv() => {
-                let Some(incoming) = incoming else {
-                    break None;
-                };
-                match incoming {
-                    Action::StatusUpdate { status, backend } => {
-                        let retry_resume = apply_status_update(model, status, backend);
-                        if retry_resume {
-                            let socket = socket.to_path_buf();
-                            let model = Arc::clone(model);
-                            let repaint = Arc::clone(repaint);
-                            tokio::spawn(async move {
-                                attempt_resume(&socket, &model).await;
-                                wake(&repaint, false);
-                            });
+    let wanted = model
+        .lock()
+        .map(|model| {
+            model.auto_resume_pending
+                && !model.server.status.enabled
+                && model.link_error.is_none()
+                && !model.server.status.local_peer_id.is_empty()
+        })
+        .unwrap_or(false);
+    if !wanted {
+        auto_resume_busy.store(false, Ordering::SeqCst);
+        return;
+    }
+    if control_tx
+        .send(ControlJob::Capture {
+            enabled: true,
+            generation: resume_generation.load(Ordering::SeqCst),
+            auto_resume: true,
+        })
+        .is_err()
+    {
+        auto_resume_busy.store(false, Ordering::SeqCst);
+    }
+}
+
+async fn run_control_task(
+    socket: PathBuf,
+    model: Arc<Mutex<Model>>,
+    repaint: Arc<Mutex<Option<egui::Context>>>,
+    actions_tx: tokio::sync::mpsc::UnboundedSender<Action>,
+    resume_generation: Arc<AtomicU64>,
+    auto_resume_busy: Arc<AtomicBool>,
+    mut jobs: tokio::sync::mpsc::UnboundedReceiver<ControlJob>,
+) {
+    while let Some(job) = jobs.recv().await {
+        match job {
+            ControlJob::Pending { pending, command } => {
+                let result = control(&socket, &command).await;
+                if let Ok(mut model) = model.lock() {
+                    model.pending_action = None;
+                    match result {
+                        Ok(reply) if reply.ok => {
+                            let status = reply.status.as_ref().unwrap_or(&model.server.status);
+                            let notice = pending_action_success_notice(&pending, status);
+                            model.error = None;
+                            model.notice = Some(notice);
                         }
-                        wake(repaint, false);
-                        continue;
+                        Ok(reply) => {
+                            model.error = Some(reply_error_text(&reply));
+                        }
+                        Err(err) => {
+                            model.error = Some(err);
+                        }
                     }
-                    Action::StatusSubscriptionError(err) => {
+                }
+                refresh(&socket, &model).await;
+                let _ = actions_tx.send(Action::PendingControlDone);
+            }
+            ControlJob::UpdateSettings(patch) => {
+                update_settings(&socket, &model, patch).await;
+            }
+            ControlJob::SetDeviceName(name) => {
+                set_device_name(&socket, &model, name).await;
+                refresh(&socket, &model).await;
+            }
+            ControlJob::SetTopology {
+                topology,
+                expected_network_id,
+                expected_revision,
+            } => {
+                let reset_network = expected_network_id.clone();
+                let reset_revision = expected_revision;
+                let result = control(
+                    &socket,
+                    &Command::SetTopology {
+                        topology,
+                        expected_network_id,
+                        expected_revision,
+                    },
+                )
+                .await;
+                match result {
+                    Ok(reply) if reply.ok => {
                         if let Ok(mut model) = model.lock() {
-                            apply_status_disconnect(&mut model, err);
+                            model.error = None;
+                            model.notice = Some(t(Key::NoticeTopologyUpdated).to_owned());
                         }
-                        wake(repaint, false);
-                        continue;
                     }
-                    Action::Quit => break None,
-                    incoming => {
-                        let incoming_pending = pending_action_for(&incoming);
-                        if incoming_pending.as_ref() == Some(&pending) {
-                            continue;
+                    Ok(reply) => set_topology_error(
+                        &model,
+                        reply_error_text(&reply),
+                        reset_network,
+                        reset_revision,
+                    ),
+                    Err(err) => set_topology_error(&model, err, reset_network, reset_revision),
+                }
+                refresh(&socket, &model).await;
+            }
+            ControlJob::NetworkCreate => {
+                let result = control(&socket, &Command::NetworkCreate { name: None }).await;
+                match result {
+                    Ok(reply) if reply.ok => {
+                        if let Ok(mut model) = model.lock() {
+                            model.error = None;
+                            model.notice = Some(t(Key::NoticeNetworkCreated).to_owned());
                         }
-                        if let Some(incoming_pending) = incoming_pending
-                            && queued.iter().any(|queued_action| {
-                                pending_action_for(queued_action).as_ref() == Some(&incoming_pending)
-                            })
-                        {
-                            continue;
+                    }
+                    Ok(reply) => set_error(&model, reply_error_text(&reply)),
+                    Err(err) => set_error(&model, err),
+                }
+                refresh(&socket, &model).await;
+            }
+            ControlJob::NetworkActivate(id) => {
+                let label = model
+                    .lock()
+                    .map(|model| network_display_name(&model, &id))
+                    .unwrap_or_else(|_| id.clone());
+                let notice = i18n::format(Key::NoticeNetworkActivated, &[("network", &label)]);
+                let result = control(&socket, &Command::NetworkActivate { id }).await;
+                match result {
+                    Ok(reply) if reply.ok => {
+                        if let Ok(mut model) = model.lock() {
+                            model.error = None;
+                            model.notice = Some(notice);
                         }
-                        queued.push_back(incoming);
+                    }
+                    Ok(reply) => set_error(&model, reply_error_text(&reply)),
+                    Err(err) => set_error(&model, err),
+                }
+                refresh(&socket, &model).await;
+            }
+            ControlJob::NetworkLeave(network) => {
+                let label = model
+                    .lock()
+                    .map(|model| network_display_name(&model, &network))
+                    .unwrap_or_else(|_| network.clone());
+                let notice = i18n::format(Key::NoticeNetworkLeft, &[("network", &label)]);
+                let result = control(&socket, &Command::NetworkLeave { network }).await;
+                match result {
+                    Ok(reply) if reply.ok => {
+                        if let Ok(mut model) = model.lock() {
+                            model.error = None;
+                            model.notice = Some(notice);
+                        }
+                    }
+                    Ok(reply) => set_error(&model, reply_error_text(&reply)),
+                    Err(err) => set_error(&model, err),
+                }
+                refresh(&socket, &model).await;
+            }
+            ControlJob::NetworkClose(network) => {
+                let label = model
+                    .lock()
+                    .map(|model| network_display_name(&model, &network))
+                    .unwrap_or_else(|_| network.clone());
+                let notice = i18n::format(Key::NoticeNetworkClosed, &[("network", &label)]);
+                let result = control(&socket, &Command::NetworkClose { network }).await;
+                match result {
+                    Ok(reply) if reply.ok => {
+                        if let Ok(mut model) = model.lock() {
+                            model.error = None;
+                            model.notice = Some(notice);
+                        }
+                    }
+                    Ok(reply) => set_error(&model, reply_error_text(&reply)),
+                    Err(err) => set_error(&model, err),
+                }
+                refresh(&socket, &model).await;
+            }
+            ControlJob::NetworkRename(name) => {
+                rename_network(&socket, &model, name).await;
+                refresh(&socket, &model).await;
+            }
+            ControlJob::NetworkRemoveMember {
+                network_id,
+                peer_id,
+            } => {
+                remove_network_member(&socket, &model, network_id, peer_id).await;
+                refresh(&socket, &model).await;
+            }
+            ControlJob::IdentifyScreen { peer, output } => {
+                let result = control(
+                    &socket,
+                    &Command::IdentifyScreen {
+                        target: Some(peer),
+                        output,
+                    },
+                )
+                .await;
+                if let Ok(mut model) = model.lock() {
+                    match result {
+                        Ok(reply) if reply.ok => {
+                            model.error = None;
+                            model.notice = Some(t(Key::NoticeScreenCueSent).to_owned());
+                        }
+                        Ok(reply) => model.error = Some(reply_error_text(&reply)),
+                        Err(err) => model.error = Some(err),
                     }
                 }
             }
+            ControlJob::SetEdgeSuppress(suppressed) => {
+                let result = control(&socket, &Command::SetEdgeSuppress { suppressed }).await;
+                if let Ok(mut model) = model.lock() {
+                    match result {
+                        Ok(reply) if reply.ok => {
+                            model.error = None;
+                            model.notice = Some(
+                                t(if suppressed {
+                                    Key::NoticeEdgePaused
+                                } else {
+                                    Key::NoticeEdgeResumed
+                                })
+                                .to_owned(),
+                            );
+                        }
+                        Ok(reply) => model.error = Some(reply_error_text(&reply)),
+                        Err(err) => model.error = Some(err),
+                    }
+                }
+                refresh(&socket, &model).await;
+            }
+            ControlJob::Capture {
+                enabled,
+                generation,
+                auto_resume,
+            } => {
+                let mut stale = generation != resume_generation.load(Ordering::SeqCst);
+                if !stale && auto_resume {
+                    stale = !model
+                        .lock()
+                        .map(|model| {
+                            model.auto_resume_pending
+                                && !model.server.status.enabled
+                                && model.link_error.is_none()
+                                && !model.server.status.local_peer_id.is_empty()
+                        })
+                        .unwrap_or(false);
+                }
+                if stale {
+                    if auto_resume {
+                        auto_resume_busy.store(false, Ordering::SeqCst);
+                    }
+                } else {
+                    let result = control(&socket, &Command::Capture { enabled }).await;
+                    if generation == resume_generation.load(Ordering::SeqCst)
+                        && let Ok(mut model) = model.lock()
+                    {
+                        match result {
+                            Ok(reply) if reply.ok => {
+                                model.error = None;
+                                if auto_resume {
+                                    model.auto_resume_pending = false;
+                                }
+                            }
+                            Ok(reply) => model.error = Some(reply_error_text(&reply)),
+                            Err(err) => model.error = Some(err),
+                        }
+                    }
+                    if auto_resume {
+                        auto_resume_busy.store(false, Ordering::SeqCst);
+                    }
+                    refresh(&socket, &model).await;
+                }
+            }
         }
-    };
-    let quit_requested = result.is_none();
-    if let Ok(mut model) = model.lock() {
-        model.pending_action = None;
-        match result {
-            Some(Ok(reply)) if reply.ok => {
-                let status = reply.status.as_ref().unwrap_or(&model.server.status);
-                let notice = pending_action_success_notice(&pending, status);
-                model.error = None;
-                model.notice = Some(notice);
-            }
-            Some(Ok(reply)) => {
-                model.error = Some(reply_error_text(&reply));
-            }
-            Some(Err(err)) => {
-                model.error = Some(err);
-            }
-            None => {}
-        }
+        wake(&repaint, false);
     }
-    wake(repaint, false);
-    quit_requested
 }
 
 pub async fn worker(
@@ -253,6 +483,18 @@ pub async fn worker(
     let mut local_log_generation = 0u64;
     let mut pairing_start_cancel: Option<tokio::sync::oneshot::Sender<()>> = None;
     let mut queued_actions: VecDeque<Action> = VecDeque::new();
+    let resume_generation = Arc::new(AtomicU64::new(0));
+    let auto_resume_busy = Arc::new(AtomicBool::new(false));
+    let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<ControlJob>();
+    let control_task = tokio::spawn(run_control_task(
+        socket.clone(),
+        Arc::clone(&model),
+        Arc::clone(&repaint),
+        actions_tx.clone(),
+        Arc::clone(&resume_generation),
+        Arc::clone(&auto_resume_busy),
+        control_rx,
+    ));
     let status_actions = actions_tx.clone();
     let status_socket = socket.clone();
     let status_task = tokio::spawn(async move {
@@ -268,11 +510,46 @@ pub async fn worker(
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(STATUS_RETRY_DELAY).await;
         }
     });
+    macro_rules! queue_pending {
+        ($action:expr, $pending:expr, $command:expr) => {{
+            let action = $action;
+            if model
+                .lock()
+                .map(|model| model.pending_action.is_some())
+                .unwrap_or(false)
+            {
+                let pending_kind = pending_action_for(&action);
+                let duplicate_queued = pending_kind.is_some_and(|pending| {
+                    queued_actions
+                        .iter()
+                        .any(|queued| pending_action_for(queued) == Some(pending.clone()))
+                });
+                if !duplicate_queued {
+                    queued_actions.push_back(action);
+                }
+            } else {
+                let pending: PendingAction = $pending;
+                if let Ok(mut model) = model.lock() {
+                    model.pending_action = Some(pending.clone());
+                    model.error = None;
+                }
+                wake(&repaint, false);
+                let _ = control_tx.send(ControlJob::Pending {
+                    pending,
+                    command: $command,
+                });
+            }
+        }};
+    }
     loop {
-        let action = if let Some(action) = queued_actions.pop_front() {
+        let pending_free = model
+            .lock()
+            .map(|model| model.pending_action.is_none())
+            .unwrap_or(true);
+        let action = if pending_free && let Some(action) = queued_actions.pop_front() {
             action
         } else {
             let Some(action) = actions.recv().await else {
@@ -403,108 +680,68 @@ pub async fn worker(
                 }
             }
             Action::Away => {
-                quit_requested = run_pending_control(
-                    &socket,
-                    &model,
-                    &mut actions,
-                    &mut queued_actions,
-                    &repaint,
-                    PendingAction::Away,
-                    Command::Away,
-                )
-                .await;
-                if !quit_requested {
-                    refresh(&socket, &model).await;
-                }
+                queue_pending!(Action::Away, PendingAction::Away, Command::Away);
             }
             Action::ResumeNetwork => {
-                quit_requested = run_pending_control(
-                    &socket,
-                    &model,
-                    &mut actions,
-                    &mut queued_actions,
-                    &repaint,
+                queue_pending!(
+                    Action::ResumeNetwork,
                     PendingAction::ResumeNetwork,
-                    Command::ResumeNetwork,
-                )
-                .await;
-                if !quit_requested {
-                    refresh(&socket, &model).await;
-                }
+                    Command::ResumeNetwork
+                );
             }
             Action::Reconnect => {
-                quit_requested = run_pending_control(
-                    &socket,
-                    &model,
-                    &mut actions,
-                    &mut queued_actions,
-                    &repaint,
+                queue_pending!(
+                    Action::Reconnect,
                     PendingAction::Reconnect,
-                    Command::Reconnect,
-                )
-                .await;
-                if !quit_requested {
-                    refresh(&socket, &model).await;
-                }
+                    Command::Reconnect
+                );
             }
             Action::Operate(target) => {
                 let pending = PendingAction::Operate(target.clone());
-                quit_requested = run_pending_control(
-                    &socket,
-                    &model,
-                    &mut actions,
-                    &mut queued_actions,
-                    &repaint,
+                queue_pending!(
+                    Action::Operate(target.clone()),
                     pending,
-                    Command::Operate { target },
-                )
-                .await;
-                if !quit_requested {
-                    refresh(&socket, &model).await;
-                }
+                    Command::Operate { target }
+                );
             }
             Action::ReleaseTarget => {
-                quit_requested = run_pending_control(
-                    &socket,
-                    &model,
-                    &mut actions,
-                    &mut queued_actions,
-                    &repaint,
+                queue_pending!(
+                    Action::ReleaseTarget,
                     PendingAction::ReleaseTarget,
-                    Command::ReleaseTarget,
-                )
-                .await;
-                if !quit_requested {
-                    refresh(&socket, &model).await;
-                }
+                    Command::ReleaseTarget
+                );
             }
             Action::Suspend => {
+                let generation = resume_generation
+                    .fetch_add(1, Ordering::SeqCst)
+                    .wrapping_add(1);
                 if let Ok(mut model) = model.lock() {
                     model.auto_resume_pending = false;
                 }
-                let result = control(&socket, &Command::Capture { enabled: false }).await;
-                if let Ok(mut model) = model.lock() {
-                    match result {
-                        Ok(reply) if reply.ok => model.error = None,
-                        Ok(reply) => model.error = Some(reply_error_text(&reply)),
-                        Err(err) => model.error = Some(err),
-                    }
-                }
-                refresh(&socket, &model).await;
+                let _ = control_tx.send(ControlJob::Capture {
+                    enabled: false,
+                    generation,
+                    auto_resume: false,
+                });
             }
             Action::AutoResume => {
                 if let Ok(mut model) = model.lock() {
                     model.auto_resume_pending = true;
                 }
-                attempt_resume(&socket, &model).await;
-                refresh(&socket, &model).await;
+                enqueue_auto_resume(&control_tx, &model, &resume_generation, &auto_resume_busy);
             }
             Action::Resume => {
+                let generation = resume_generation
+                    .fetch_add(1, Ordering::SeqCst)
+                    .wrapping_add(1);
                 if let Ok(mut model) = model.lock() {
                     model.auto_resume_pending = false;
                 }
-                attempt_resume(&socket, &model).await;
-                refresh(&socket, &model).await;
+                let _ = control_tx.send(ControlJob::Capture {
+                    enabled: true,
+                    generation,
+                    auto_resume: false,
+                });
             }
             Action::Initialize => {
                 if let Ok(mut model) = model.lock() {
@@ -728,76 +965,16 @@ pub async fn worker(
                 }
             }
             Action::SetDeviceName(name) => {
-                let socket = socket.clone();
-                let model = Arc::clone(&model);
-                let repaint = Arc::clone(&repaint);
-                tokio::spawn(async move {
-                    set_device_name(&socket, &model, name).await;
-                    refresh(&socket, &model).await;
-                    wake(&repaint, false);
-                });
+                let _ = control_tx.send(ControlJob::SetDeviceName(name));
             }
             Action::IdentifyScreen { peer, output } => {
-                let socket = socket.clone();
-                let model = Arc::clone(&model);
-                let repaint = Arc::clone(&repaint);
-                tokio::spawn(async move {
-                    let result = control(
-                        &socket,
-                        &Command::IdentifyScreen {
-                            target: Some(peer),
-                            output,
-                        },
-                    )
-                    .await;
-                    if let Ok(mut model) = model.lock() {
-                        match result {
-                            Ok(reply) if reply.ok => {
-                                model.error = None;
-                                model.notice = Some(t(Key::NoticeScreenCueSent).to_owned());
-                            }
-                            Ok(reply) => model.error = Some(reply_error_text(&reply)),
-                            Err(err) => model.error = Some(err),
-                        }
-                    }
-                    wake(&repaint, false);
-                });
+                let _ = control_tx.send(ControlJob::IdentifyScreen { peer, output });
             }
             Action::SetEdgeSuppress(suppressed) => {
-                let socket = socket.clone();
-                let model = Arc::clone(&model);
-                let repaint = Arc::clone(&repaint);
-                tokio::spawn(async move {
-                    let result = control(&socket, &Command::SetEdgeSuppress { suppressed }).await;
-                    if let Ok(mut model) = model.lock() {
-                        match result {
-                            Ok(reply) if reply.ok => {
-                                model.error = None;
-                                model.notice = Some(
-                                    t(if suppressed {
-                                        Key::NoticeEdgePaused
-                                    } else {
-                                        Key::NoticeEdgeResumed
-                                    })
-                                    .to_owned(),
-                                );
-                            }
-                            Ok(reply) => model.error = Some(reply_error_text(&reply)),
-                            Err(err) => model.error = Some(err),
-                        }
-                    }
-                    refresh(&socket, &model).await;
-                    wake(&repaint, false);
-                });
+                let _ = control_tx.send(ControlJob::SetEdgeSuppress(suppressed));
             }
             Action::UpdateSettings(patch) => {
-                let socket = socket.clone();
-                let model = Arc::clone(&model);
-                let repaint = Arc::clone(&repaint);
-                tokio::spawn(async move {
-                    update_settings(&socket, &model, patch).await;
-                    wake(&repaint, false);
-                });
+                let _ = control_tx.send(ControlJob::UpdateSettings(patch));
             }
             Action::ShowNetworks => {
                 if let Ok(mut model) = model.lock() {
@@ -879,159 +1056,34 @@ pub async fn worker(
                 expected_network_id,
                 expected_revision,
             } => {
-                let socket = socket.clone();
-                let model = Arc::clone(&model);
-                let repaint = Arc::clone(&repaint);
-                tokio::spawn(async move {
-                    let reset_network = expected_network_id.clone();
-                    let reset_revision = expected_revision;
-                    let result = control(
-                        &socket,
-                        &Command::SetTopology {
-                            topology,
-                            expected_network_id,
-                            expected_revision,
-                        },
-                    )
-                    .await;
-                    match result {
-                        Ok(reply) if reply.ok => {
-                            if let Ok(mut model) = model.lock() {
-                                model.error = None;
-                                model.notice = Some(t(Key::NoticeTopologyUpdated).to_owned());
-                            }
-                        }
-                        Ok(reply) => set_topology_error(
-                            &model,
-                            reply_error_text(&reply),
-                            reset_network,
-                            reset_revision,
-                        ),
-                        Err(err) => set_topology_error(&model, err, reset_network, reset_revision),
-                    }
-                    refresh(&socket, &model).await;
-                    wake(&repaint, false);
+                let _ = control_tx.send(ControlJob::SetTopology {
+                    topology,
+                    expected_network_id,
+                    expected_revision,
                 });
             }
             Action::NetworkCreate => {
-                let socket = socket.clone();
-                let model = Arc::clone(&model);
-                let repaint = Arc::clone(&repaint);
-                tokio::spawn(async move {
-                    let result = control(&socket, &Command::NetworkCreate { name: None }).await;
-                    match result {
-                        Ok(reply) if reply.ok => {
-                            if let Ok(mut model) = model.lock() {
-                                model.error = None;
-                                model.notice = Some(t(Key::NoticeNetworkCreated).to_owned());
-                            }
-                        }
-                        Ok(reply) => set_error(&model, reply_error_text(&reply)),
-                        Err(err) => set_error(&model, err),
-                    }
-                    refresh(&socket, &model).await;
-                    wake(&repaint, false);
-                });
+                let _ = control_tx.send(ControlJob::NetworkCreate);
             }
             Action::NetworkActivate(id) => {
-                let label = model
-                    .lock()
-                    .map(|model| network_display_name(&model, &id))
-                    .unwrap_or_else(|_| id.clone());
-                let notice = i18n::format(Key::NoticeNetworkActivated, &[("network", &label)]);
-                let socket = socket.clone();
-                let model = Arc::clone(&model);
-                let repaint = Arc::clone(&repaint);
-                tokio::spawn(async move {
-                    let result = control(&socket, &Command::NetworkActivate { id }).await;
-                    match result {
-                        Ok(reply) if reply.ok => {
-                            if let Ok(mut model) = model.lock() {
-                                model.error = None;
-                                model.notice = Some(notice);
-                            }
-                        }
-                        Ok(reply) => set_error(&model, reply_error_text(&reply)),
-                        Err(err) => set_error(&model, err),
-                    }
-                    refresh(&socket, &model).await;
-                    wake(&repaint, false);
-                });
+                let _ = control_tx.send(ControlJob::NetworkActivate(id));
             }
             Action::NetworkLeave(network) => {
-                let label = model
-                    .lock()
-                    .map(|model| network_display_name(&model, &network))
-                    .unwrap_or_else(|_| network.clone());
-                let notice = i18n::format(Key::NoticeNetworkLeft, &[("network", &label)]);
-                let socket = socket.clone();
-                let model = Arc::clone(&model);
-                let repaint = Arc::clone(&repaint);
-                tokio::spawn(async move {
-                    let result = control(&socket, &Command::NetworkLeave { network }).await;
-                    match result {
-                        Ok(reply) if reply.ok => {
-                            if let Ok(mut model) = model.lock() {
-                                model.error = None;
-                                model.notice = Some(notice);
-                            }
-                        }
-                        Ok(reply) => set_error(&model, reply_error_text(&reply)),
-                        Err(err) => set_error(&model, err),
-                    }
-                    refresh(&socket, &model).await;
-                    wake(&repaint, false);
-                });
+                let _ = control_tx.send(ControlJob::NetworkLeave(network));
             }
             Action::NetworkClose(network) => {
-                let label = model
-                    .lock()
-                    .map(|model| network_display_name(&model, &network))
-                    .unwrap_or_else(|_| network.clone());
-                let notice = i18n::format(Key::NoticeNetworkClosed, &[("network", &label)]);
-                let socket = socket.clone();
-                let model = Arc::clone(&model);
-                let repaint = Arc::clone(&repaint);
-                tokio::spawn(async move {
-                    let result = control(&socket, &Command::NetworkClose { network }).await;
-                    match result {
-                        Ok(reply) if reply.ok => {
-                            if let Ok(mut model) = model.lock() {
-                                model.error = None;
-                                model.notice = Some(notice);
-                            }
-                        }
-                        Ok(reply) => set_error(&model, reply_error_text(&reply)),
-                        Err(err) => set_error(&model, err),
-                    }
-                    refresh(&socket, &model).await;
-                    wake(&repaint, false);
-                });
+                let _ = control_tx.send(ControlJob::NetworkClose(network));
             }
             Action::NetworkRename(name) => {
-                let socket = socket.clone();
-                let model = Arc::clone(&model);
-                let repaint = Arc::clone(&repaint);
-                tokio::spawn(async move {
-                    if let Ok(mut model) = model.lock() {
-                        model.busy = true;
-                    }
-                    rename_network(&socket, &model, name).await;
-                    refresh(&socket, &model).await;
-                    wake(&repaint, false);
-                });
+                let _ = control_tx.send(ControlJob::NetworkRename(name));
             }
             Action::NetworkRemoveMember {
                 network_id,
                 peer_id,
             } => {
-                let socket = socket.clone();
-                let model = Arc::clone(&model);
-                let repaint = Arc::clone(&repaint);
-                tokio::spawn(async move {
-                    remove_network_member(&socket, &model, network_id, peer_id).await;
-                    refresh(&socket, &model).await;
-                    wake(&repaint, false);
+                let _ = control_tx.send(ControlJob::NetworkRemoveMember {
+                    network_id,
+                    peer_id,
                 });
             }
             Action::CheckForUpdate => {
@@ -1194,7 +1246,7 @@ pub async fn worker(
                     && model.pairing_stage != PairingStage::None
                 {
                     model.pairing_stage = stage;
-                    wake(&repaint, true);
+                    wake(&repaint, false);
                 }
             }
             Action::PairConnectResult { token, result } => {
@@ -1252,13 +1304,7 @@ pub async fn worker(
             Action::StatusUpdate { status, backend } => {
                 let retry_resume = apply_status_update(&model, status, backend);
                 if retry_resume {
-                    let socket = socket.clone();
-                    let model = Arc::clone(&model);
-                    let repaint = Arc::clone(&repaint);
-                    tokio::spawn(async move {
-                        attempt_resume(&socket, &model).await;
-                        wake(&repaint, false);
-                    });
+                    enqueue_auto_resume(&control_tx, &model, &resume_generation, &auto_resume_busy);
                 }
             }
             Action::StatusSubscriptionError(err) => {
@@ -1266,7 +1312,13 @@ pub async fn worker(
                     apply_status_disconnect(&mut model, err);
                 }
             }
-            Action::Quit => quit_requested = true,
+            Action::PendingControlDone => {}
+            Action::Quit => {
+                if let Ok(mut model) = model.lock() {
+                    model.pending_action = None;
+                }
+                quit_requested = true;
+            }
         }
         if quit_requested {
             // Exiting the tray must not tear down a system service. Only
@@ -1292,7 +1344,11 @@ pub async fn worker(
         // already sent their focus request above.
         wake(&repaint, false);
     }
+    if let Ok(mut model) = model.lock() {
+        model.pending_action = None;
+    }
     status_task.abort();
+    control_task.abort();
 }
 
 #[cfg(test)]
@@ -1486,35 +1542,6 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn closed_action_channel_ends_pending_control_without_panicking() {
-        let dir = tempfile::tempdir().expect("temporary control directory");
-        let socket = dir.path().join("control.sock");
-        let _listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
-        let model = Arc::new(Mutex::new(Model::default()));
-        let (actions_tx, mut actions_rx) = tokio::sync::mpsc::unbounded_channel();
-        drop(actions_tx);
-        let mut queued = VecDeque::new();
-        let repaint = Arc::new(Mutex::new(None));
-        let quit = tokio::time::timeout(
-            Duration::from_secs(2),
-            run_pending_control(
-                &socket,
-                &model,
-                &mut actions_rx,
-                &mut queued,
-                &repaint,
-                PendingAction::Away,
-                Command::Away,
-            ),
-        )
-        .await
-        .expect("closed action channel should not hang or panic the worker");
-        assert!(quit);
-        assert!(model.lock().expect("model mutex").pending_action.is_none());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
     async fn quit_interrupts_inflight_pending_control_wait() {
         let dir = tempfile::tempdir().expect("temporary control directory");
         let socket = dir.path().join("control.sock");
@@ -1637,5 +1664,240 @@ mod tests {
         }
         assert_eq!(peers, ["peer-1", "peer-2"]);
         server.await.expect("mock status server");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn status_stream_recovers_across_three_daemon_restarts() {
+        use limina_ipc::Reply;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let (release_tx, mut release_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let server = tokio::spawn(async move {
+            for cycle in 1u64..=3 {
+                let (stream, _) = listener.accept().await.expect("accept status stream");
+                let (read, mut write) = tokio::io::split(stream);
+                let mut reader = BufReader::new(read);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.expect("read hello");
+                assert!(
+                    line.contains("\"cmd\":\"hello\""),
+                    "unexpected hello: {line}"
+                );
+                let hello =
+                    serde_json::to_string(&Reply::ok("hello", None)).expect("hello reply") + "\n";
+                write
+                    .write_all(hello.as_bytes())
+                    .await
+                    .expect("write hello");
+                line.clear();
+                reader
+                    .read_line(&mut line)
+                    .await
+                    .expect("read status subscribe");
+                assert!(
+                    line.contains("\"cmd\":\"status_subscribe\""),
+                    "unexpected subscribe: {line}"
+                );
+                let initial = Status {
+                    local_peer_id: format!("{cycle:032x}"),
+                    ..Default::default()
+                };
+                let reply = serde_json::to_string(&Reply::ok("status subscribed", Some(initial)))
+                    .expect("subscribe reply")
+                    + "\n";
+                write
+                    .write_all(reply.as_bytes())
+                    .await
+                    .expect("write subscribe");
+                write.flush().await.expect("flush subscribe");
+                release_rx.recv().await.expect("wait for release");
+            }
+        });
+        let model = Arc::new(Mutex::new(Model::default()));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker(
+            socket,
+            model.clone(),
+            actions_tx,
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        for cycle in 1u64..=3 {
+            let expected_peer = format!("{cycle:032x}");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let online = model
+                        .lock()
+                        .map(|model| {
+                            model.link_error.is_none()
+                                && model.server.status.local_peer_id == expected_peer
+                        })
+                        .unwrap_or(false);
+                    if online {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("status stream should come online");
+            release_tx.send(()).expect("release status stream");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let offline = model
+                        .lock()
+                        .map(|model| {
+                            model.link_error.is_some()
+                                && model.server.status.local_peer_id.is_empty()
+                        })
+                        .unwrap_or(false);
+                    if offline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("status stream should report offline after restart");
+        }
+        worker_handle.abort();
+        let _ = worker_handle.await;
+        server.await.expect("mock restart server");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn request_quit_is_processed_while_pending_control_waits() {
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (_stream, line) = mock_accept_command(&listener).await;
+            let _ = request_tx.send(line);
+            let _ = release_rx.await;
+        });
+        let model = Arc::new(Mutex::new(Model {
+            control_backend: Some(ControlBackend::Service),
+            ..Default::default()
+        }));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker(
+            socket,
+            model.clone(),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        actions_tx
+            .send(Action::Away)
+            .expect("queue pending control action");
+        let request = tokio::time::timeout(Duration::from_secs(2), request_rx)
+            .await
+            .expect("pending control reached mock server")
+            .expect("pending control request");
+        assert!(request.contains("\"cmd\":\"away\""), "{request}");
+        actions_tx
+            .send(Action::RequestQuit)
+            .expect("queue quit request while control waits");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let close_requested = model
+                    .lock()
+                    .map(|model| model.close_request)
+                    .unwrap_or(false);
+                if close_requested {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("RequestQuit must not wait behind the pending control");
+        actions_tx
+            .send(Action::Quit)
+            .expect("queue quit while control waits");
+        let exited = tokio::time::timeout(Duration::from_secs(2), worker_handle).await;
+        let _ = release_tx.send(());
+        let _ = server.await;
+        exited
+            .expect("Action::Quit must exit promptly")
+            .expect("worker task");
+        assert!(model.lock().expect("model mutex").pending_action.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mutating_controls_are_applied_in_request_order() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().expect("temporary control directory");
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let server_commands = Arc::clone(&commands);
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut stream, line) = mock_accept_command(&listener).await;
+                server_commands
+                    .lock()
+                    .expect("commands mutex")
+                    .push(line.clone());
+                let reply = if line.contains("set_edge_suppress") {
+                    Reply::ok("edge switching changed", None)
+                } else {
+                    Reply::ok("status", Some(Status::default()))
+                };
+                let text = serde_json::to_string(&reply).expect("reply JSON") + "\n";
+                let _ = stream.write_all(text.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+        let model = Arc::new(Mutex::new(Model::default()));
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(worker(
+            socket,
+            model.clone(),
+            actions_tx.clone(),
+            actions_rx,
+            Arc::new(Mutex::new(None)),
+            None,
+        ));
+        actions_tx
+            .send(Action::SetEdgeSuppress(true))
+            .expect("queue pause");
+        actions_tx
+            .send(Action::SetEdgeSuppress(false))
+            .expect("queue resume");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if commands.lock().expect("commands mutex").len() >= 4 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("ordered control jobs should finish");
+        worker_handle.abort();
+        let _ = worker_handle.await;
+        let lines = commands.lock().expect("commands mutex").clone();
+        let suppress_lines: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains("set_edge_suppress"))
+            .collect();
+        assert_eq!(suppress_lines.len(), 2, "unexpected commands: {lines:?}");
+        assert!(
+            suppress_lines[0].contains("true") && suppress_lines[1].contains("false"),
+            "controls must dispatch in request order: {lines:?}"
+        );
+        let _ = server.await;
     }
 }

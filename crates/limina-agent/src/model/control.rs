@@ -495,6 +495,13 @@ pub(super) fn apply_status_disconnect(model: &mut Model, err: String) {
     model.server.status.pairing_active = false;
     model.server.status.pairing = None;
     model.server.status.local_peer_id.clear();
+    model.server.status.session.clear();
+    model.server.status.capture.clear();
+    model.server.status.capture_effective = false;
+    model.server.status.capture_block_reason = None;
+    model.server.status.last_peer_error = None;
+    model.server.status.network_sync_error = None;
+    model.server.status.layout_warning = None;
 }
 
 pub(super) async fn refresh(socket: &Path, model: &Arc<Mutex<Model>>) {
@@ -867,6 +874,24 @@ fn elevated_settings_commands(patch: &SettingsPatch) -> Vec<Vec<String>> {
     commands
 }
 
+#[cfg(any(windows, test))]
+pub(super) fn strip_handled_elevated_fields(patch: &mut SettingsPatch) {
+    if patch.allow_admin_windows == Some(true) {
+        patch.allow_admin_windows = None;
+    }
+    if patch.remote_unlock == Some(true) {
+        patch.remote_unlock = None;
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn settings_patch_has_fields(patch: &SettingsPatch) -> bool {
+    serde_json::to_value(patch)
+        .ok()
+        .and_then(|value| value.as_object().map(|object| !object.is_empty()))
+        .unwrap_or(true)
+}
+
 pub(super) async fn update_settings(
     socket: &Path,
     model: &Arc<Mutex<Model>>,
@@ -912,16 +937,8 @@ pub(super) async fn update_settings(
             // The elevated helper already applied these opt-in fields. Strip
             // only the handled fields and continue with the ordinary fields in
             // the same user patch instead of returning early.
-            if patch.allow_admin_windows == Some(true) {
-                patch.allow_admin_windows = None;
-            }
-            if patch.remote_unlock == Some(true) {
-                patch.remote_unlock = None;
-            }
-            let has_remaining_fields = serde_json::to_value(&patch)
-                .ok()
-                .and_then(|value| value.as_object().map(|object| !object.is_empty()))
-                .unwrap_or(true);
+            strip_handled_elevated_fields(&mut patch);
+            let has_remaining_fields = settings_patch_has_fields(&patch);
             if !has_remaining_fields {
                 if let Ok(mut model) = model.lock() {
                     model.error = None;
@@ -1018,20 +1035,6 @@ pub(super) fn minimize(repaint: &Arc<Mutex<Option<egui::Context>>>) {
         if let Some(ctx) = ctx.as_ref() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             ctx.request_repaint();
-        }
-    }
-}
-
-pub(super) async fn attempt_resume(socket: &Path, model: &Arc<Mutex<Model>>) {
-    let result = control(socket, &Command::Capture { enabled: true }).await;
-    if let Ok(mut model) = model.lock() {
-        match result {
-            Ok(reply) if reply.ok => {
-                model.error = None;
-                model.auto_resume_pending = false;
-            }
-            Ok(reply) => model.error = Some(reply_error_text(&reply)),
-            Err(err) => model.error = Some(err),
         }
     }
 }
