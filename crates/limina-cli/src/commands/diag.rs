@@ -130,7 +130,6 @@ fn peer_error_label(error: &limina_proto::LastPeerError) -> String {
 
 fn print_daemon_status(status: Option<&Status>) {
     if let Some(status) = status {
-        println!("role:               {}", status.role);
         println!("mode:               {}", diag_mode(status));
         println!("enabled:            {}", status.enabled);
         println!("features:           {}", diag_features(status).join(", "));
@@ -386,7 +385,6 @@ pub(crate) fn print_capabilities() {
 fn daemon_json(status: Option<&Status>) -> Option<serde_json::Value> {
     status.map(|status| {
         serde_json::json!({
-            "role": status.role,
             "mode": diag_mode(status),
             "enabled": status.enabled,
             "connected": status.connected,
@@ -499,7 +497,6 @@ mod tests {
     #[test]
     fn diagnostics_omit_sensitive_identifiers_and_addresses() {
         let mut status = Status {
-            role: "node".to_owned(),
             mode: "Focus: 01234567".to_owned(),
             pairing_active: true,
             pairing: Some(limina_ipc::PairingInfo {

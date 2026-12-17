@@ -1395,8 +1395,8 @@ mod local_settings_tests {
     use limina_ipc::SettingsPatch;
 
     #[test]
-    fn unrelated_patches_tolerate_legacy_shortcut_entries() {
-        let legacy = LocalSettings {
+    fn invalid_stored_blocked_shortcuts_fail_validation() {
+        let invalid = LocalSettings {
             blocked_shortcuts: vec!["Power".to_owned(), "Ctrl+Nope".to_owned()],
             ..Default::default()
         };
@@ -1404,10 +1404,9 @@ mod local_settings_tests {
             edge_suppress_shortcut: Some("Ctrl+Alt+Shift+Pause".to_owned()),
             ..Default::default()
         };
-        let (settings, rules) =
-            apply_settings_patch(legacy, &patch).expect("unrelated patch must still apply");
-        assert_eq!(settings.edge_suppress_shortcut, "Ctrl+Alt+Shift+Pause");
-        assert!(rules.is_empty());
+        let err = apply_settings_patch(invalid, &patch)
+            .expect_err("invalid stored shortcut must not be silently skipped");
+        assert!(err.contains("reserved") || err.contains("invalid"), "{err}");
     }
 
     #[test]
@@ -1542,7 +1541,7 @@ mod local_settings_tests {
         assert!(!settings.emergency_single_key);
         assert_eq!(
             settings.emergency_trigger_mode,
-            Some(limina_config::EmergencyTriggerMode::MultiTap)
+            limina_config::EmergencyTriggerMode::MultiTap
         );
         assert_eq!(settings.emergency_tap_count, 3);
         assert!(settings.watchdog_enabled);
@@ -1792,7 +1791,6 @@ mod runtime_event_tests {
                 identity,
                 pairing,
                 peer_outputs: HashMap::new(),
-                peer_capabilities: HashMap::new(),
                 discovery_announcement: None,
                 away_network: None,
                 network_presence: NetworkPresence::Left,
@@ -2664,7 +2662,7 @@ mod runtime_event_tests {
         session::on_windows_power_suspend(runtime).await;
 
         assert!(runtime.leases.outbound().is_none());
-        assert!(runtime.leases.inbound().is_none());
+        assert!(runtime.leases.inbounds().first().copied().is_none());
         assert_eq!(
             runtime.session_state.session.capture_intent,
             CaptureIntent::Off
@@ -2701,7 +2699,7 @@ mod runtime_event_tests {
             .accept_claim(local, source, 3, now, LEASE_TTL_MS)
             .expect("inbound lease");
         session::on_windows_power_suspend(runtime).await;
-        assert!(runtime.leases.inbound().is_none());
+        assert!(runtime.leases.inbounds().first().copied().is_none());
     }
 
     #[cfg(windows)]
@@ -2928,7 +2926,7 @@ mod runtime_event_tests {
         )
         .await;
         assert!(
-            runtime.leases.inbound().is_none(),
+            runtime.leases.inbounds().first().copied().is_none(),
             "a blocked capture must release the inbound lease"
         );
         runtime.refresh_runtime_status();
@@ -3094,7 +3092,7 @@ mod runtime_event_tests {
         let reply = reply_rx.try_recv().expect("inbound lease is rejected");
         assert_eq!(reply.code, Some(ReplyCode::CaptureSuspended));
         assert!(reply.message.contains("receiving input"));
-        runtime.leases.clear_inbound();
+        runtime.leases.clear_inbounds();
 
         runtime
             .leases
@@ -3919,7 +3917,7 @@ mod runtime_event_tests {
         assert!(reply.ok);
         assert_eq!(reply.message, "already local");
         assert!(
-            runtime.leases.inbound().is_some(),
+            runtime.leases.inbounds().first().copied().is_some(),
             "manual release never clears an inbound lease"
         );
     }
@@ -6314,7 +6312,12 @@ mod runtime_event_tests {
         let reply = reply_rx.await.expect("capture off reply");
         assert!(reply.ok);
         assert_eq!(
-            runtime.leases.inbound().map(|lease| lease.source),
+            runtime
+                .leases
+                .inbounds()
+                .first()
+                .copied()
+                .map(|lease| lease.source),
             Some(source),
             "capture-off stops outbound forwarding but never releases inbound"
         );
@@ -6348,7 +6351,12 @@ mod runtime_event_tests {
         runtime.on_local_activity(false).await;
 
         assert_eq!(
-            runtime.leases.inbound().map(|lease| lease.source),
+            runtime
+                .leases
+                .inbounds()
+                .first()
+                .copied()
+                .map(|lease| lease.source),
             Some(source),
             "blend mode must not revoke an inbound lease on local activity"
         );
@@ -6413,7 +6421,12 @@ mod runtime_event_tests {
         assert!(runtime.edge_state.handoff.target.pending().is_none());
         assert!(runtime.edge_state.entry_edge.is_none());
         assert_eq!(
-            runtime.leases.inbound().map(|lease| lease.source),
+            runtime
+                .leases
+                .inbounds()
+                .first()
+                .copied()
+                .map(|lease| lease.source),
             Some(source)
         );
         assert_eq!(runtime.leases.cooldown_until_ms(), None);
@@ -6490,7 +6503,8 @@ mod runtime_event_tests {
         {
             let status = runtime.shared_status.lock().expect("status mutex");
             assert_eq!(status.inbounds.len(), 2);
-            assert_eq!(status.inbound.as_ref().map(|lease| lease.epoch), Some(10));
+            assert_eq!(status.inbounds.first().map(|lease| lease.epoch), Some(10));
+            assert!(status.inbounds.iter().all(|lease| lease.state == "active"));
         }
 
         runtime
@@ -6524,7 +6538,7 @@ mod runtime_event_tests {
         runtime.refresh_runtime_status();
         let status = runtime.shared_status.lock().expect("status mutex");
         assert_eq!(status.inbounds.len(), 1);
-        assert_eq!(status.inbound.as_ref().map(|lease| lease.epoch), Some(20));
+        assert_eq!(status.inbounds.first().map(|lease| lease.epoch), Some(20));
     }
 
     #[tokio::test]
@@ -7204,13 +7218,18 @@ mod runtime_event_tests {
 
         runtime.on_local_activity(false).await;
         assert_eq!(
-            runtime.leases.inbound().map(|lease| lease.source),
+            runtime
+                .leases
+                .inbounds()
+                .first()
+                .copied()
+                .map(|lease| lease.source),
             Some(source),
             "pointer activity does not preempt unless configured"
         );
 
         runtime.on_local_activity(true).await;
-        assert!(runtime.leases.inbound().is_none());
+        assert!(runtime.leases.inbounds().first().copied().is_none());
         assert!(runtime.leases.cooldown_until_ms().is_some());
         assert_eq!(
             runtime
@@ -7234,7 +7253,7 @@ mod runtime_event_tests {
             )
             .expect("inbound lease");
         runtime.on_local_activity(false).await;
-        assert!(runtime.leases.inbound().is_none());
+        assert!(runtime.leases.inbounds().first().copied().is_none());
         assert!(runtime.leases.cooldown_until_ms().is_some());
         assert_eq!(
             runtime
@@ -7513,7 +7532,7 @@ mod runtime_event_tests {
             runtime.network.layout.lock().expect("layout").outputs()[0].width,
             3440
         );
-        assert!(runtime.leases.inbound().is_none());
+        assert!(runtime.leases.inbounds().first().copied().is_none());
         assert!(matches!(critical.try_recv(), Ok(HelperCommand::ReleaseAll)));
         assert!(
             runtime
@@ -7772,11 +7791,11 @@ mod runtime_event_tests {
         node.runtime.refresh_runtime_status();
         {
             let status = node.runtime.shared_status.lock().expect("status mutex");
-            let inbound = status.inbound.as_ref().expect("inbound lease projected");
+            let inbound = status.inbounds.first().expect("inbound lease projected");
             assert_eq!(inbound.target, target);
             assert_eq!(inbound.source, source);
             assert_eq!(inbound.epoch, 7);
-            assert_eq!(status.lease.as_ref().map(|lease| lease.epoch), Some(7));
+            assert_eq!(inbound.state, "active");
         }
         assert!(
             critical.try_recv().is_err(),
@@ -7804,8 +7823,7 @@ mod runtime_event_tests {
         node.runtime.refresh_runtime_status();
         {
             let status = node.runtime.shared_status.lock().expect("status mutex");
-            assert!(status.inbound.is_none());
-            assert!(status.lease.is_none());
+            assert!(status.inbounds.is_empty());
         }
 
         // A stale/duplicate release cannot release the helper again.
@@ -8678,7 +8696,7 @@ mod runtime_event_tests {
         focus::flush_focus_recovery(runtime).await;
         assert_eq!(runtime.focus_state.focus, runtime.local);
         assert!(runtime.leases.outbound().is_none());
-        assert!(runtime.leases.inbound().is_none());
+        assert!(runtime.leases.inbounds().first().copied().is_none());
         assert_eq!(runtime.focus_state.watchdog_last_action, "focus ping-pong");
         assert_eq!(
             runtime
@@ -8745,9 +8763,9 @@ mod runtime_event_tests {
         runtime
             .on_lease_claim(peer, local, source, 8, None, 500, 0, 0, 0, false)
             .await;
-        assert!(runtime.leases.inbound().is_some());
+        assert!(runtime.leases.inbounds().first().copied().is_some());
         focus::flush_focus_recovery(runtime).await;
-        assert!(runtime.leases.inbound().is_none());
+        assert!(runtime.leases.inbounds().first().copied().is_none());
         assert_eq!(runtime.focus_state.focus, runtime.local);
         assert_eq!(runtime.focus_state.watchdog_last_action, "focus ping-pong");
     }
@@ -8832,7 +8850,7 @@ mod runtime_event_tests {
 
         assert_eq!(runtime.focus_state.watchdog_last_action, "focus ping-pong");
         assert_eq!(runtime.focus_state.focus, runtime.local);
-        assert!(runtime.leases.inbound().is_none());
+        assert!(runtime.leases.inbounds().first().copied().is_none());
     }
 
     #[tokio::test]
@@ -10782,7 +10800,7 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
-    async fn new_mesh_controls_require_peer_capability_advertisement() {
+    async fn mesh_baseline_controls_are_available() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
@@ -10798,32 +10816,10 @@ mod runtime_event_tests {
             .activate_outbound(target, 4, Runtime::now_ms(), LEASE_TTL_MS)
             .expect("active outbound");
 
-        // A legacy Mesh-8 peer advertises no new capability; neither optional
-        // control message may be sent or desynchronize its session.
-        assert!(!suppress::toggle_remote_target(runtime).await);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        visual::identify_target(runtime, Some(hex(&target.0)), 0, reply_tx).await;
-        let reply = reply_rx.await.expect("identify reply");
-        assert!(!reply.ok);
-        assert!(reply.message.contains("visual"), "{}", reply.message);
-
-        runtime
-            .network
-            .peer_capabilities
-            .insert(target, vec![limina_mesh::CAP_EDGE_SUPPRESS.to_owned()]);
         assert!(suppress::toggle_remote_target(runtime).await);
         let (reply_tx, reply_rx) = oneshot::channel();
         visual::identify_target(runtime, Some(hex(&target.0)), 0, reply_tx).await;
-        assert!(!reply_rx.await.expect("uncap identify reply").ok);
-        runtime
-            .network
-            .peer_capabilities
-            .get_mut(&target)
-            .expect("capabilities")
-            .push(limina_mesh::CAP_VISUAL_CUE.to_owned());
-        let (reply_tx, reply_rx) = oneshot::channel();
-        visual::identify_target(runtime, Some(hex(&target.0)), 0, reply_tx).await;
-        assert!(reply_rx.await.expect("cap identify reply").ok);
+        assert!(reply_rx.await.expect("identify reply").ok);
     }
 
     #[tokio::test]

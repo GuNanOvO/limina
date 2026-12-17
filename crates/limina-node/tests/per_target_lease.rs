@@ -59,7 +59,7 @@ fn lease_stays_active_without_entry_motion_then_a_return_releases_once() {
         .clear_inbound_if(A, 7)
         .expect("target releases the inbound lease");
     assert_eq!(returned.source, A);
-    assert!(target.inbound().is_none());
+    assert!(target.inbounds().first().copied().is_none());
     assert!(
         target.clear_inbound_if(A, 7).is_none(),
         "the inbound return is applied once"
@@ -76,7 +76,15 @@ fn lease_stays_active_without_entry_motion_then_a_return_releases_once() {
     );
 
     assert!(project_focus(A, LOCAL_GENERATION, source.outbound(), None).is_local(A));
-    assert!(project_focus(B, LOCAL_GENERATION, target.outbound(), target.inbound()).is_local(B));
+    assert!(
+        project_focus(
+            B,
+            LOCAL_GENERATION,
+            target.outbound(),
+            target.inbounds().first().copied()
+        )
+        .is_local(B)
+    );
 }
 
 #[test]
@@ -121,7 +129,12 @@ fn handoff_abort_and_candidate_disconnect_keep_the_old_target() {
 #[test]
 fn focus_projection_follows_only_an_active_outbound_lease() {
     let mut book = LeaseBook::new();
-    let idle = project_focus(A, LOCAL_GENERATION, book.outbound(), book.inbound());
+    let idle = project_focus(
+        A,
+        LOCAL_GENERATION,
+        book.outbound(),
+        book.inbounds().first().copied(),
+    );
     assert!(idle.is_local(A));
     assert_eq!(idle.epoch, LOCAL_GENERATION);
     assert!(idle.outbound.is_none());
@@ -129,7 +142,12 @@ fn focus_projection_follows_only_an_active_outbound_lease() {
 
     book.accept_claim(A, C, 3, 1_000, TTL_MS)
         .expect("inbound lease");
-    let inbound_only = project_focus(A, LOCAL_GENERATION, book.outbound(), book.inbound());
+    let inbound_only = project_focus(
+        A,
+        LOCAL_GENERATION,
+        book.outbound(),
+        book.inbounds().first().copied(),
+    );
     assert!(inbound_only.is_local(A));
     assert_eq!(inbound_only.epoch, LOCAL_GENERATION);
     assert!(inbound_only.outbound.is_none());
@@ -149,7 +167,12 @@ fn focus_projection_follows_only_an_active_outbound_lease() {
     source
         .begin_outbound(B, 7, 1_000, TTL_MS)
         .expect("provisional claim");
-    let provisional = project_focus(A, LOCAL_GENERATION, source.outbound(), source.inbound());
+    let provisional = project_focus(
+        A,
+        LOCAL_GENERATION,
+        source.outbound(),
+        source.inbounds().first().copied(),
+    );
     assert!(provisional.is_local(A));
     assert_eq!(provisional.epoch, LOCAL_GENERATION);
     assert!(provisional.outbound.is_none());
@@ -157,7 +180,12 @@ fn focus_projection_follows_only_an_active_outbound_lease() {
     source
         .activate_outbound(B, 7, 1_100, TTL_MS)
         .expect("ack activates");
-    let active = project_focus(A, LOCAL_GENERATION, source.outbound(), source.inbound());
+    let active = project_focus(
+        A,
+        LOCAL_GENERATION,
+        source.outbound(),
+        source.inbounds().first().copied(),
+    );
     assert_eq!(active.owner, B);
     assert_eq!(active.epoch, 7);
     assert_eq!(active.outbound, Some(B));

@@ -107,11 +107,8 @@ pub(super) fn apply_settings_patch_for(
         settings.emergency_allow_inactive = allow_inactive;
     }
     if let Some(mode) = patch.emergency_trigger_mode.as_deref() {
-        settings.emergency_trigger_mode = Some(
-            limina_config::EmergencyTriggerMode::parse(mode).ok_or_else(|| {
-                "emergency trigger mode must be press, hold, or multi_tap".to_owned()
-            })?,
-        );
+        settings.emergency_trigger_mode = limina_config::EmergencyTriggerMode::parse(mode)
+            .ok_or_else(|| "emergency trigger mode must be press, hold, or multi_tap".to_owned())?;
     }
     if let Some(tap_count) = patch.emergency_tap_count {
         settings.emergency_tap_count = tap_count;
@@ -162,66 +159,33 @@ pub(super) fn apply_settings_patch_for(
             "edge suppress shortcut cannot match or override the emergency shortcut".to_owned(),
         );
     }
-    let strict_shortcuts = patch.blocked_shortcuts.is_some();
-    let emergency_changed =
-        patch.emergency_shortcut.is_some() || patch.emergency_single_key.is_some();
-    let suppress_changed = patch.edge_suppress_shortcut.is_some();
     let mut rules = Vec::with_capacity(settings.blocked_shortcuts.len());
     for shortcut in &settings.blocked_shortcuts {
-        let rule = match parse_shortcut(shortcut) {
-            Ok(rule) => rule,
-            Err(err) => {
-                if strict_shortcuts {
-                    return Err(err.to_string());
-                }
-                tracing::warn!(target: "limina_node::runtime", %err, "ignoring invalid blocked shortcut");
-                continue;
-            }
-        };
+        let rule = parse_shortcut(shortcut).map_err(|err| err.to_string())?;
         if let Some(reason) = rule.reserved_reason() {
-            if strict_shortcuts {
-                return Err(format!("shortcut `{shortcut}` is reserved: {reason}"));
-            }
-            tracing::warn!(target: "limina_node::runtime", %shortcut, reason, "ignoring reserved blocked shortcut");
-            continue;
+            return Err(format!("shortcut `{shortcut}` is reserved: {reason}"));
         }
         let unsafe_single = rule.keys.len() == 1 && !is_safe_single_key(&rule);
         if unsafe_single {
-            if strict_shortcuts {
-                return Err(format!(
-                    "shortcut `{shortcut}` is a forbidden single-key shortcut; use a modifier combination or a function/system key"
-                ));
-            }
-            tracing::warn!(target: "limina_node::runtime", %shortcut, "ignoring forbidden single-key blocked shortcut");
-            continue;
+            return Err(format!(
+                "shortcut `{shortcut}` is a forbidden single-key shortcut; use a modifier combination or a function/system key"
+            ));
         }
         if shortcuts_conflict(&rule, &emergency_rule) {
-            if strict_shortcuts || emergency_changed {
-                return Err(format!(
-                    "shortcut `{shortcut}` cannot match or override the emergency shortcut"
-                ));
-            }
-            tracing::warn!(target: "limina_node::runtime", %shortcut, "ignoring blocked shortcut that conflicts with emergency shortcut");
-            continue;
+            return Err(format!(
+                "shortcut `{shortcut}` cannot match or override the emergency shortcut"
+            ));
         }
         if shortcuts_conflict(&rule, &suppress_rule) {
-            if strict_shortcuts || emergency_changed || suppress_changed {
-                return Err(format!(
-                    "shortcut `{shortcut}` cannot match or override the edge suppress shortcut"
-                ));
-            }
-            tracing::warn!(target: "limina_node::runtime", %shortcut, "ignoring blocked shortcut that conflicts with edge suppress shortcut");
-            continue;
+            return Err(format!(
+                "shortcut `{shortcut}` cannot match or override the edge suppress shortcut"
+            ));
         }
         if rules
             .iter()
             .any(|existing: &Shortcut| existing.same_chord(&rule))
         {
-            if strict_shortcuts {
-                return Err(format!("shortcut `{shortcut}` duplicates another shortcut"));
-            }
-            tracing::warn!(target: "limina_node::runtime", %shortcut, "ignoring duplicate blocked shortcut");
-            continue;
+            return Err(format!("shortcut `{shortcut}` duplicates another shortcut"));
         }
         rules.push(rule);
     }
@@ -331,10 +295,7 @@ impl Runtime {
             status.emergency_hold_ms = settings.emergency_hold_ms;
             status.emergency_double_tap_ms = settings.emergency_double_tap_ms;
             status.emergency_allow_inactive = settings.emergency_allow_inactive;
-            status.emergency_trigger_mode = settings
-                .effective_emergency_trigger_mode()
-                .as_str()
-                .to_owned();
+            status.emergency_trigger_mode = settings.emergency_trigger_mode.as_str().to_owned();
             status.emergency_tap_count = settings.emergency_tap_count;
             status.watchdog_enabled = settings.watchdog_enabled;
             status.watchdog_timeout_ms = settings.watchdog_timeout_ms;

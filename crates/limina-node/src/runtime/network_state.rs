@@ -72,7 +72,6 @@ pub(super) struct NetworkRuntimeState {
     pub(super) identity: Arc<Identity>,
     pub(super) pairing: Arc<PairingService>,
     pub(super) peer_outputs: HashMap<PeerId, (u64, Vec<OutputAnnounce>)>,
-    pub(super) peer_capabilities: HashMap<PeerId, Vec<String>>,
     pub(super) discovery_announcement: Option<Arc<Mutex<limina_discovery::Announcement>>>,
     pub(super) away_network: Option<String>,
     pub(super) network_presence: NetworkPresence,

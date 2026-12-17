@@ -239,13 +239,6 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
 
         // Diagnostics and daemon lifecycle.
         Command::ReadNodeLog { max_lines } => Outcome::Reply(read_node_log(max_lines)),
-        Command::FeatureUnavailable { feature } => Outcome::Reply(
-            Reply::coded(
-                ReplyCode::NotImplemented,
-                format!("{feature} is not implemented yet"),
-            )
-            .with_param("feature", feature),
-        ),
         Command::Reconnect => {
             Outcome::Reply(request(&context.events, |reply| Event::Reconnect { reply }).await)
         }

@@ -54,13 +54,11 @@ impl Runtime {
             target: hex(&lease.target.0),
             source: hex(&self.local.0),
             epoch: lease.epoch,
-            state: Some(
-                match lease.state {
-                    OutboundState::Provisional => "provisional",
-                    OutboundState::Active => "active",
-                }
-                .to_owned(),
-            ),
+            state: match lease.state {
+                OutboundState::Provisional => "provisional",
+                OutboundState::Active => "active",
+            }
+            .to_owned(),
             remaining_ms: lease.expires_at_ms.saturating_sub(now),
             policy: "local_priority".to_owned(),
         });
@@ -74,14 +72,11 @@ impl Runtime {
                 target: hex(&self.local.0),
                 source: hex(&lease.source.0),
                 epoch: lease.epoch,
-                state: Some("active".to_owned()),
+                state: "active".to_owned(),
                 remaining_ms: lease.expires_at_ms.saturating_sub(now),
                 policy: "local_priority".to_owned(),
             })
             .collect();
-        let inbound = inbounds.first().cloned();
-        // Compatibility projection: the single lease older readers expect.
-        let lease = outbound.clone().or_else(|| inbound.clone());
         let reject = self
             .last_input_reject
             .as_ref()
@@ -115,9 +110,7 @@ impl Runtime {
             status.capture_effective = self.session_state.local_capture;
             status.session = session.to_owned();
             status.capture_block_reason = self.session_state.capture_block_reason.clone();
-            status.lease = lease;
             status.outbound = outbound;
-            status.inbound = inbound;
             status.inbounds = inbounds;
             status.reject = reject;
             status.remote_unlock = self.settings.remote_unlock;
@@ -125,7 +118,6 @@ impl Runtime {
             status.remote_unlock_grace_ms = self.settings.remote_unlock_grace_ms;
             status.allow_admin_windows = self.settings.allow_admin_windows;
             status.remote_lock_allowed = self.session_state.session.remote_lock_allowed;
-            status.lock_grant = self.session_state.session.remote_lock_allowed;
             status.unlock_grace = unlock_grace.to_owned();
             status.unlock_grace_expires_in_ms = unlock_grace_expires_in_ms;
             status.conflict_cooldown_ms = self.conflict_cooldown_ms;
@@ -136,11 +128,8 @@ impl Runtime {
             status.emergency_hold_ms = self.settings.emergency_hold_ms;
             status.emergency_double_tap_ms = self.settings.emergency_double_tap_ms;
             status.emergency_allow_inactive = self.settings.emergency_allow_inactive;
-            status.emergency_trigger_mode = self
-                .settings
-                .effective_emergency_trigger_mode()
-                .as_str()
-                .to_owned();
+            status.emergency_trigger_mode =
+                self.settings.emergency_trigger_mode.as_str().to_owned();
             status.emergency_tap_count = self.settings.emergency_tap_count;
             status.watchdog_enabled = self.settings.watchdog_enabled;
             status.watchdog_timeout_ms = self.settings.watchdog_timeout_ms;

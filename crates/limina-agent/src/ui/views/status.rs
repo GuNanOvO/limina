@@ -215,28 +215,17 @@ pub(crate) fn session_label(value: &str) -> &'static str {
     }
 }
 
-fn lease_state_label(state: Option<&str>) -> &'static str {
+fn lease_state_label(state: &str) -> &'static str {
     match state {
-        Some("active") => t(Key::StatusLeaseStateActive),
-        Some("provisional") => t(Key::StatusLeaseStateProvisional),
-        None | Some(_) => t(Key::CommonNotReported),
+        "active" => t(Key::StatusLeaseStateActive),
+        "provisional" => t(Key::StatusLeaseStateProvisional),
+        _ => t(Key::CommonNotReported),
     }
-}
-
-pub(crate) fn legacy_lease_label(lease: &limina_ipc::LeaseView, names: &DeviceDirectory) -> String {
-    i18n::format(
-        Key::StatusLeaseValue,
-        &[
-            ("source", &names.label(&lease.source)),
-            ("target", &names.label(&lease.target)),
-            ("seconds", &(lease.remaining_ms / 1000).to_string()),
-        ],
-    )
 }
 
 fn lease_peer_label(
     peer: &str,
-    state: Option<&str>,
+    state: &str,
     remaining_ms: u64,
     key: Key,
     names: &DeviceDirectory,
@@ -258,7 +247,7 @@ pub(crate) fn outbound_label(
     match lease {
         Some(lease) => lease_peer_label(
             &lease.target,
-            lease.state.as_deref(),
+            &lease.state,
             lease.remaining_ms,
             Key::StatusOutboundValue,
             names,
@@ -267,20 +256,23 @@ pub(crate) fn outbound_label(
     }
 }
 
-pub(crate) fn inbound_label(
-    lease: Option<&limina_ipc::LeaseView>,
-    names: &DeviceDirectory,
-) -> String {
-    match lease {
-        Some(lease) => lease_peer_label(
-            &lease.source,
-            lease.state.as_deref(),
-            lease.remaining_ms,
-            Key::StatusInboundValue,
-            names,
-        ),
-        None => t(Key::StatusLeaseNone).to_owned(),
+pub(crate) fn inbounds_label(leases: &[limina_ipc::LeaseView], names: &DeviceDirectory) -> String {
+    if leases.is_empty() {
+        return t(Key::StatusLeaseNone).to_owned();
     }
+    leases
+        .iter()
+        .map(|lease| {
+            lease_peer_label(
+                &lease.source,
+                &lease.state,
+                lease.remaining_ms,
+                Key::StatusInboundValue,
+                names,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn reject_reason_label(reason: &str) -> String {
@@ -1147,7 +1139,6 @@ mod tests {
         Model {
             server: ServerState {
                 status: limina_ipc::Status {
-                    role: "local".to_owned(),
                     local_peer_id: local,
                     local_name: Some("Studio".to_owned()),
                     active_network: Some("net-1".to_owned()),
@@ -1267,17 +1258,49 @@ mod tests {
         assert!(text.contains("Laptop"));
         assert!(!text.contains("02020202"));
         let lease = limina_ipc::LeaseView {
-            source: local,
-            target: remote,
+            target: local.clone(),
+            source: remote.clone(),
             epoch: 1,
             remaining_ms: 4_000,
             policy: "local_priority".to_owned(),
-            state: Some("active".to_owned()),
+            state: "active".to_owned(),
         };
-        let text = legacy_lease_label(&lease, &names);
+        let status = limina_ipc::Status {
+            local_peer_id: local.clone(),
+            local_name: Some("Studio".to_owned()),
+            peers: vec![limina_ipc::PeerView {
+                peer_id: remote.clone(),
+                name: "Laptop".to_owned(),
+                address: None,
+                connected: true,
+            }],
+            ..Default::default()
+        };
+        let names = DeviceDirectory::from_status(&status);
+        let reject = limina_ipc::RejectView {
+            peer: remote.clone(),
+            epoch: 1,
+            reason: "LeaseBusy".to_owned(),
+        };
+        let text = reject_label(&reject, &names);
+        assert!(text.contains("Laptop"));
+        assert!(!text.contains("02020202"));
+        let inbounds = vec![
+            limina_ipc::LeaseView {
+                source: local.clone(),
+                target: remote.clone(),
+                epoch: 1,
+                remaining_ms: 4_000,
+                policy: "local_priority".to_owned(),
+                state: "active".to_owned(),
+            },
+            lease,
+        ];
+        let text = inbounds_label(&inbounds, &names);
         assert!(text.contains("Studio"));
         assert!(text.contains("Laptop"));
         assert!(!text.contains("01010101"));
+        assert!(!text.contains("02020202"));
     }
 
     #[test]
@@ -1352,7 +1375,7 @@ mod tests {
         assert_eq!(focus_detail(&offline), offline_detail_key(&offline));
 
         let mut welcome = Model::default();
-        welcome.server.status.role = "local".to_owned();
+        welcome.server.status.local_peer_id = "01".repeat(16);
         assert_eq!(focus_title(&welcome), Key::StatusWelcomeTitle);
         assert_eq!(focus_detail(&welcome), Key::StatusWelcomeDetail);
 
@@ -1390,7 +1413,7 @@ mod tests {
         assert!(status_sentence(&multi).contains("Studio"));
 
         let mut single = Model::default();
-        single.server.status.role = "local".to_owned();
+        single.server.status.local_peer_id = "01".repeat(16);
         single.server.status.active_network = Some("net-1".to_owned());
         single.server.status.networks = vec![limina_ipc::NetworkView {
             id: "net-1".to_owned(),
@@ -1410,7 +1433,7 @@ mod tests {
         AgentApp::install_style(&ctx);
         let (actions, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut welcome = Model::default();
-        welcome.server.status.role = "local".to_owned();
+        welcome.server.status.local_peer_id = "01".repeat(16);
         let mut single = welcome.clone();
         single.server.status.active_network = Some("net-1".to_owned());
         for mut model in [Model::default(), welcome, single, online_multi_model()] {

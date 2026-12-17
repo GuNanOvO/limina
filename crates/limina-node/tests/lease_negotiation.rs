@@ -28,7 +28,12 @@ fn provisional_claim_does_not_grab_or_forward_until_ack() {
     assert_eq!(provisional.state, OutboundState::Provisional);
     assert!(!provisional.is_active());
 
-    let projection = project_focus(A, LOCAL_GENERATION, book.outbound(), book.inbound());
+    let projection = project_focus(
+        A,
+        LOCAL_GENERATION,
+        book.outbound(),
+        book.inbounds().first().copied(),
+    );
     assert!(projection.is_local(A));
     assert_eq!(projection.epoch, LOCAL_GENERATION);
     assert!(projection.outbound.is_none());
@@ -41,7 +46,12 @@ fn provisional_claim_does_not_grab_or_forward_until_ack() {
     assert!(active.is_active());
     assert_eq!(active.expires_at_ms, 1_100 + TTL_MS);
 
-    let projection = project_focus(A, LOCAL_GENERATION, book.outbound(), book.inbound());
+    let projection = project_focus(
+        A,
+        LOCAL_GENERATION,
+        book.outbound(),
+        book.inbounds().first().copied(),
+    );
     assert_eq!(projection.owner, B);
     assert_eq!(projection.epoch, 7);
     assert_eq!(projection.outbound, Some(B));

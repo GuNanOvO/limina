@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use limina_proto::{PeerId, Role};
+use limina_proto::PeerId;
 use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
@@ -69,7 +69,6 @@ pub struct Discovered {
 pub struct Announcement {
     pub protocol: u16,
     pub peer_id: PeerId,
-    pub role: Role,
     pub name: String,
     pub port: u16,
     #[serde(default = "default_pair_port")]
@@ -96,11 +95,10 @@ fn default_pair_port() -> u16 {
 }
 
 impl Announcement {
-    pub fn new(peer_id: PeerId, role: Role, name: impl Into<String>, port: u16) -> Self {
+    pub fn new(peer_id: PeerId, name: impl Into<String>, port: u16) -> Self {
         Self {
             protocol: PROTOCOL_VERSION,
             peer_id,
-            role,
             name: name.into(),
             port,
             pair_port: default_pair_port(),
@@ -112,11 +110,9 @@ impl Announcement {
         }
     }
 
-    /// Build a daemon announcement. The legacy `role` wire field is retained
-    /// for old peers, but node semantics and display use identity and network
-    /// metadata rather than a controlled/controlling role.
+    /// Build a daemon announcement from identity and network metadata.
     pub fn node(peer_id: PeerId, name: impl Into<String>, port: u16) -> Self {
-        Self::new(peer_id, Role::Controlled, name, port)
+        Self::new(peer_id, name, port)
     }
 
     pub fn with_network(
@@ -1014,7 +1010,7 @@ mod tests {
     async fn discovers_responder_on_loopback() {
         let socket = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind");
         let address = socket.local_addr().expect("addr");
-        let announcement = Announcement::new(PeerId([7; 16]), Role::Controlled, "test-peer", 7381);
+        let announcement = Announcement::new(PeerId([7; 16]), "test-peer", 7381);
         let task = tokio::spawn(serve(socket, announcement.clone()));
         let peers = discover(Duration::from_secs(2), Some(address))
             .await
@@ -1085,22 +1081,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_announcements_without_network_metadata_still_parse() {
-        let announcement = Announcement::new(PeerId([7; 16]), Role::Controlled, "old", 7381);
-        let mut value = serde_json::to_value(&announcement).expect("json");
-        value.as_object_mut().expect("object").remove("network_id");
-        value
-            .as_object_mut()
-            .expect("object")
-            .remove("network_name");
-        let parsed: Announcement = serde_json::from_value(value).expect("legacy json");
-        assert_eq!(parsed, announcement);
-        assert_eq!(parsed.network_id, None);
-        assert_eq!(parsed.network_name, None);
-        assert_eq!(parsed.protocol, PROTOCOL_VERSION);
-    }
-
-    #[test]
     fn network_metadata_round_trips_and_validates() {
         let announcement = Announcement::node(PeerId([8; 16]), "node", 7381)
             .with_pair_port(7382)
@@ -1108,7 +1088,6 @@ mod tests {
         let json = serde_json::to_string(&announcement).expect("serialize");
         let parsed: Announcement = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed, announcement);
-        assert_eq!(parsed.role, Role::Controlled);
         assert_eq!(parsed.network_id.as_deref(), Some("network-id"));
         assert_eq!(parsed.network_name.as_deref(), Some("Home Network"));
         assert!(parsed.valid());

@@ -654,7 +654,7 @@ pub async fn worker(
                 wake(&repaint, true);
                 refresh(&socket, &model).await;
                 if let Ok(mut model) = model.lock() {
-                    if !model.server.status.role.is_empty() {
+                    if !model.server.status.local_peer_id.is_empty() {
                         let before = model.draft.receiver.clone();
                         model.draft.receiver = ReceiverSettings::from_status(&model.server.status);
                         if model.draft.receiver != before {
@@ -1081,7 +1081,7 @@ pub async fn worker(
                         model.auto_resume_pending
                             && !model.server.status.enabled
                             && model.link_error.is_none()
-                            && !model.server.status.role.is_empty()
+                            && !model.server.status.local_peer_id.is_empty()
                     })
                     .unwrap_or(false);
                 #[cfg(windows)]

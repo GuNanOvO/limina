@@ -145,7 +145,6 @@ async fn install_session(
     bulk: mpsc::Sender<MeshMessage>,
     udp_addr: Option<std::net::SocketAddr>,
     udp_key: Option<[u8; 32]>,
-    capabilities: Vec<String>,
     stop: oneshot::Sender<()>,
     sessions: &Sessions,
     events: &mpsc::Sender<MeshEvent>,
@@ -205,7 +204,6 @@ async fn install_session(
             address: peer_addr,
             session_port: announced_session_port,
             incoming: !outgoing,
-            capabilities,
         })
         .await;
     Some(id)
@@ -267,7 +265,7 @@ where
             .await);
         }
     };
-    let (peer, name, udp_port, announced_session_port, peer_version, capabilities) = match message {
+    let (peer, name, udp_port, announced_session_port, peer_version) = match message {
         MeshMessage::Reject {
             code,
             message,
@@ -285,7 +283,6 @@ where
             session_port,
             app_version,
             min_mesh_version,
-            capabilities,
         } => {
             let peer = match parse_peer_id(&peer_id) {
                 Some(peer) => peer,
@@ -372,14 +369,7 @@ where
                 )
                 .await);
             }
-            (
-                peer,
-                name,
-                udp_port,
-                session_port,
-                app_version,
-                capabilities,
-            )
+            (peer, name, udp_port, session_port, app_version)
         }
         _ => {
             return Err(reject_handshake(
@@ -423,7 +413,6 @@ where
         bulk_tx,
         udp_addr,
         udp_key,
-        capabilities,
         stop_tx,
         &sessions,
         &events,
@@ -1525,7 +1514,6 @@ mod session_tests {
             session_port: 0,
             app_version: None,
             min_mesh_version: None,
-            capabilities: Vec::new(),
         };
         write
             .write_all(
@@ -1788,7 +1776,6 @@ mod session_tests {
             session_port: 0,
             app_version: Some(app_version.to_owned()),
             min_mesh_version: Some(MESH_VERSION),
-            capabilities: Vec::new(),
         };
 
         for (version, app_version) in [(MESH_VERSION + 1, "0.5.0"), (MESH_VERSION - 1, "0.3.79")] {
@@ -1915,7 +1902,6 @@ mod session_tests {
             session_port: 0,
             app_version: Some("0.4.0".to_owned()),
             min_mesh_version: Some(MESH_VERSION),
-            capabilities: Vec::new(),
         })
         .expect("hello json");
         write
@@ -2215,7 +2201,6 @@ mod session_tests {
             session_port: 0,
             app_version: None,
             min_mesh_version: None,
-            capabilities: Vec::new(),
         };
         client_write
             .write_all(

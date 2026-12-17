@@ -12,16 +12,10 @@ use limina_proto::PeerId;
 use crate::cli::{PairCommand, PairIntentArg};
 use crate::support::{
     fail, fail_for, fail_json, fail_json_value, fail_reply_for, fetch_status,
-    fetch_status_detailed, hex, json_or_fail, send, send_and_print, send_reply, short_id,
+    fetch_status_detailed, hex, json_or_fail, send, send_reply, short_id,
 };
 
-pub(crate) async fn pair_command(
-    socket: &Path,
-    action: Option<PairCommand>,
-    connect: String,
-    code: Option<String>,
-    name: Option<String>,
-) -> ExitCode {
+pub(crate) async fn pair_command(socket: &Path, action: Option<PairCommand>) -> ExitCode {
     match action {
         Some(PairCommand::Status { json }) => pair_status(socket, json),
         Some(PairCommand::Start {
@@ -109,31 +103,10 @@ pub(crate) async fn pair_command(
             }
         }
         Some(PairCommand::Cancel { json }) => send_reply(socket, &Command::PairCancel, json),
-        None => match legacy_pair_command(connect, code, name) {
-            Ok(command) => send_and_print(socket, &command),
-            Err(err) => fail(err),
-        },
+        None => fail(
+            "pair requires a subcommand: use `limina pair start` to show a code, or `limina pair join <CODE>`",
+        ),
     }
-}
-
-fn legacy_pair_command(
-    connect: String,
-    code: Option<String>,
-    name: Option<String>,
-) -> Result<Command, String> {
-    let Some(code) = code else {
-        return Err(
-            "pair requires a subcommand: use `limina pair start` to show a code, or `limina pair join <CODE>`"
-                .to_owned(),
-        );
-    };
-    build_pair_connect_request(
-        default_pair_address(&connect)?,
-        code,
-        name,
-        PairConnectOptions::default(),
-        None,
-    )
 }
 
 const PAIR_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1071,72 +1044,24 @@ mod tests {
     }
 
     #[test]
-    fn parses_legacy_pair_flags() {
-        let command = parse_cli(&[
-            "limina",
-            "pair",
-            "--connect",
-            "192.0.2.20:7382",
-            "--code",
-            "12345678",
-        ]);
-        let CommandLine::Pair {
-            action,
-            connect,
-            code,
-            name,
-        } = command
-        else {
-            panic!("legacy pair");
-        };
-        assert!(action.is_none());
-        assert_eq!(connect, "192.0.2.20:7382");
-        assert_eq!(code.as_deref(), Some("12345678"));
-        assert_eq!(name, None);
-        let request = legacy_pair_command(connect, code, name).expect("pair request");
-        assert_eq!(
-            request,
-            Command::PairConnect {
-                connect: "192.0.2.20:7382".to_owned(),
-                code: "12345678".to_owned(),
-                name: None,
-                expected_peer_id: None,
-                expected_session_id: None,
-                intent: PairingTarget::Auto,
-            }
-        );
-
-        let command = parse_cli(&["limina", "pair", "--code", "87654321", "--name", "desk"]);
-        let CommandLine::Pair {
-            action: _,
-            connect,
-            code,
-            name,
-        } = command
-        else {
-            panic!("legacy pair defaults");
-        };
-        let request = legacy_pair_command(connect, code, name).expect("pair request");
-        assert_eq!(
-            request,
-            Command::PairConnect {
-                connect: "127.0.0.1:7382".to_owned(),
-                code: "87654321".to_owned(),
-                name: Some("desk".to_owned()),
-                expected_peer_id: None,
-                expected_session_id: None,
-                intent: PairingTarget::Auto,
-            }
-        );
-    }
-
-    #[test]
-    fn legacy_pair_requires_a_code() {
-        let request = legacy_pair_command("127.0.0.1:7382".to_owned(), None, None);
-        let err = request.expect_err("missing code").to_string();
-        assert!(err.contains("limina pair start"));
-        assert!(err.contains("limina pair join <CODE>"));
-        assert!(!err.contains("--code-stdin"));
+    fn top_level_pair_flags_are_rejected() {
+        use clap::Parser;
+        for args in [
+            vec![
+                "limina",
+                "pair",
+                "--connect",
+                "192.0.2.20:7382",
+                "--code",
+                "12345678",
+            ],
+            vec!["limina", "pair", "--code", "87654321", "--name", "desk"],
+        ] {
+            assert!(
+                Cli::try_parse_from(args).is_err(),
+                "legacy top-level pair flags must be rejected"
+            );
+        }
     }
 
     #[test]

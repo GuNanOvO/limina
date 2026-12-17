@@ -163,15 +163,6 @@ pub(crate) enum CommandLine {
     Pair {
         #[command(subcommand)]
         action: Option<PairCommand>,
-        /// Legacy pairing address.
-        #[arg(long, default_value = "127.0.0.1:7382", hide = true)]
-        connect: String,
-        /// Legacy 8-digit code shown by another device.
-        #[arg(long, hide = true)]
-        code: Option<String>,
-        /// Legacy optional device name.
-        #[arg(long, hide = true)]
-        name: Option<String>,
     },
     /// Run the one-time system setup script.
     #[command(next_help_heading = "SETTINGS")]
@@ -268,12 +259,6 @@ pub(crate) enum CommandLine {
         #[arg(long)]
         json: bool,
     },
-    /// Deprecated alias for `capture off`.
-    #[command(hide = true)]
-    Suspend,
-    /// Deprecated alias for `capture on`.
-    #[command(hide = true)]
-    Resume,
     /// Temporarily pause the active network without leaving it.
     #[command(hide = true)]
     Away {
@@ -396,9 +381,6 @@ pub(crate) enum CommandLine {
         /// Discovery timeout in seconds.
         #[arg(long = "timeout-secs")]
         timeout_secs: Option<u64>,
-        /// Deprecated alias for `--timeout-secs`.
-        #[arg(long = "timeout", hide = true)]
-        timeout: Option<u64>,
         /// Include an interface pattern in addition to the defaults (repeatable).
         #[arg(long = "interface", value_name = "PATTERN")]
         interface: Vec<String>,
@@ -1079,14 +1061,8 @@ mod tests {
             parse_cli(&["limina", "reconnect", "--json"]),
             CommandLine::Reconnect { json: true }
         ));
-        assert!(matches!(
-            parse_cli(&["limina", "suspend"]),
-            CommandLine::Suspend
-        ));
-        assert!(matches!(
-            parse_cli(&["limina", "resume"]),
-            CommandLine::Resume
-        ));
+        assert!(Cli::try_parse_from(["limina", "suspend"]).is_err());
+        assert!(Cli::try_parse_from(["limina", "resume"]).is_err());
         assert!(matches!(
             parse_cli(&["limina", "admin-windows", "on", "--json"]),
             CommandLine::AdminWindows {
@@ -1726,18 +1702,8 @@ mod tests {
                 json: false
             }
         ));
-        assert!(matches!(
-            Cli::try_parse_from(["limina", "suspend"])
-                .expect("legacy suspend")
-                .command,
-            CommandLine::Suspend
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["limina", "resume"])
-                .expect("legacy resume")
-                .command,
-            CommandLine::Resume
-        ));
+        assert!(Cli::try_parse_from(["limina", "suspend"]).is_err());
+        assert!(Cli::try_parse_from(["limina", "resume"]).is_err());
     }
 
     #[test]
@@ -1798,7 +1764,7 @@ mod tests {
                 "--code",
                 "12345678"
             ])
-            .is_ok()
+            .is_err()
         );
     }
 

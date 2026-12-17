@@ -33,7 +33,7 @@ impl AgentApp {
             let _ = settings.save();
         }
         ui.add_space(14.0);
-        let online = model.link_error.is_none() && !model.server.status.role.is_empty();
+        let online = model.link_error.is_none() && !model.server.status.local_peer_id.is_empty();
         receiver::sharing_shortcuts_section(
             ui,
             model,

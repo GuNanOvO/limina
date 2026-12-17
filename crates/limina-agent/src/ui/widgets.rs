@@ -659,7 +659,8 @@ impl AgentApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(10.0);
-                let ready = model.link_error.is_none() && !model.server.status.role.is_empty();
+                let ready =
+                    model.link_error.is_none() && !model.server.status.local_peer_id.is_empty();
                 let response = ui.label(
                     egui::RichText::new(t(if ready {
                         Key::NavDaemonOnline

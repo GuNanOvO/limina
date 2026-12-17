@@ -166,7 +166,7 @@ mod tests {
     fn tray_icon_state_tracks_online_paused_and_blocked_conditions() {
         let mut model = Model::default();
         assert_eq!(tray_icon_state(&model), TrayIconState::Offline);
-        model.server.status.role = "local".to_owned();
+        model.server.status.local_peer_id = "01".repeat(16);
         model.server.status.capture = "on".to_owned();
         model.server.status.presence = "active".to_owned();
         assert_eq!(tray_icon_state(&model), TrayIconState::Sharing);

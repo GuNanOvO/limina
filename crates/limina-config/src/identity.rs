@@ -138,8 +138,8 @@ pub fn boot_id() -> Result<String, ConfigError> {
 
 fn load_or_create_tls(config_dir: &Path, signing: &SigningKey) -> Result<TlsIdentity, ConfigError> {
     let cert_path = config_dir.join(TLS_CERT_FILE);
-    let legacy_key_path = config_dir.join("tls.key");
-    match fs::symlink_metadata(&legacy_key_path) {
+    let stale_key_path = config_dir.join("tls.key");
+    match fs::symlink_metadata(&stale_key_path) {
         Ok(_) => return Err(ConfigError::InvalidCertificate),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),

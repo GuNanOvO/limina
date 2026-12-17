@@ -151,7 +151,6 @@ mod tests {
         let remote_id = hex(&peer(2).0);
         let network_id = "0123456789abcdef0123456789abcdef".to_owned();
         let status = Status {
-            role: "node".to_owned(),
             local_peer_id: local_id.clone(),
             local_name: Some("Studio".to_owned()),
             active_network: Some(network_id.clone()),
@@ -174,7 +173,7 @@ mod tests {
                 epoch: 3,
                 remaining_ms: 1_000,
                 policy: "local_priority".to_owned(),
-                state: Some("active".to_owned()),
+                state: "active".to_owned(),
             }),
             peers: vec![
                 PeerView {
@@ -246,7 +245,6 @@ mod tests {
         let local_id = hex(&peer(1).0);
         let remote_id = hex(&peer(2).0);
         let status = Status {
-            role: "node".to_owned(),
             local_peer_id: local_id.clone(),
             local_name: Some("Studio".to_owned()),
             active_network: Some("0123456789abcdef0123456789abcdef".to_owned()),
@@ -285,14 +283,15 @@ mod tests {
 
         let verbose = status_verbose_reply_lines(&reply).join("\n");
         assert!(verbose.starts_with("status\n"));
-        assert!(verbose.contains("role:        node"));
+        assert!(verbose.contains("device:"));
         assert!(verbose.contains(&local_id));
         assert!(verbose.contains(&remote_id));
+        assert!(!verbose.contains("role:"));
         assert!(!verbose.contains("capabilities:"));
 
         let json = status_json(&status).expect("status json");
         let value: serde_json::Value = serde_json::from_str(&json).expect("json value");
-        assert_eq!(value["role"], "node");
+        assert!(value.get("role").is_none());
         assert!(value.get("capabilities").is_none());
     }
 
@@ -300,19 +299,42 @@ mod tests {
     fn status_detail_preserves_raw_fields_and_ids() {
         let local_id = hex(&peer(1).0);
         let remote_id = hex(&peer(2).0);
+        let third_id = hex(&peer(3).0);
         let status = Status {
-            role: "node".to_owned(),
             local_peer_id: local_id.clone(),
             local_name: Some("Studio".to_owned()),
             mode: "Focus: Desk".to_owned(),
             peer: Some(remote_id.clone()),
+            inbounds: vec![
+                LeaseView {
+                    target: local_id.clone(),
+                    source: remote_id.clone(),
+                    epoch: 4,
+                    remaining_ms: 3000,
+                    policy: "local_priority".to_owned(),
+                    state: "active".to_owned(),
+                },
+                LeaseView {
+                    target: local_id.clone(),
+                    source: third_id.clone(),
+                    epoch: 5,
+                    remaining_ms: 2000,
+                    policy: "blend".to_owned(),
+                    state: "provisional".to_owned(),
+                },
+            ],
             watchdog_last_action: String::new(),
             ..Status::default()
         };
         let text = crate::support::status_detail_lines(&status).join("\n");
-        assert!(text.contains("role:        node"));
+        assert!(!text.contains("role:"));
         assert!(text.contains(&local_id));
         assert!(text.contains(&remote_id));
+        assert!(text.contains(&third_id));
+        assert!(text.contains("inbounds:    "));
+        assert!(text.contains("epoch 4"));
+        assert!(text.contains("epoch 5"));
+        assert!(text.contains(", provisional"));
         assert!(!text.contains("capabilities:"));
         assert!(text.contains("last action none"));
         assert!(!text.contains("last action \"\""));
@@ -322,7 +344,6 @@ mod tests {
     fn status_json_is_the_status_object() {
         let local_id = hex(&peer(1).0);
         let status = Status {
-            role: "node".to_owned(),
             local_peer_id: local_id.clone(),
             mode: "Focus: self".to_owned(),
             ..Status::default()
@@ -334,10 +355,7 @@ mod tests {
             serde_json::to_value(&status).expect("expected status object")
         );
         assert!(value.get("capabilities").is_none());
-        assert_eq!(
-            value.get("role").and_then(|value| value.as_str()),
-            Some("node")
-        );
+        assert!(value.get("role").is_none());
         assert_eq!(
             value.get("local_peer_id").and_then(|value| value.as_str()),
             Some(local_id.as_str())
@@ -345,18 +363,30 @@ mod tests {
         assert!(value.get("ok").is_none());
         assert!(value.get("message").is_none());
         assert!(value.get("status").is_none());
+        for removed in [
+            "armed",
+            "arm_required",
+            "session_target",
+            "auto_enable",
+            "require_arm",
+            "lease",
+            "inbound",
+            "lock_grant",
+        ] {
+            assert!(
+                value.get(removed).is_none(),
+                "unexpected legacy field {removed}"
+            );
+        }
         for field in [
             "presence",
             "capture",
             "capture_effective",
             "session",
-            "lease",
             "outbound",
-            "inbound",
             "inbounds",
             "reject",
             "remote_lock_allowed",
-            "lock_grant",
             "unlock_grace",
             "unlock_grace_expires_in_ms",
             "conflict_cooldown_ms",

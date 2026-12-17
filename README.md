@@ -123,7 +123,7 @@ The CLI can query status, discovery, pairing, and topology:
 ```bash
 limina status
 limina discover
-limina pair --connect 192.0.2.20:7382 --code 12345678
+limina pair join 192.0.2.20:7382 12345678
 limina discover --interface tailscale0 --target 100.64.0.2:7384
 ```
 

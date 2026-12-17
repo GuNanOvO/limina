@@ -137,7 +137,6 @@ fn base_status() -> Status {
         aligned: true,
     };
     Status {
-        role: "local".to_owned(),
         local_peer_id: "01".repeat(16),
         local_name: Some("Studio".to_owned()),
         mode: "Focus: self".to_owned(),
@@ -1031,7 +1030,7 @@ fn pair_start_wait_json_failure_keeps_start_and_uses_stderr() {
 fn discover_json_emits_one_document_without_socket() {
     let output = run_limina(&[
         "discover",
-        "--timeout",
+        "--timeout-secs",
         "0",
         "--target",
         "127.0.0.1:9",
@@ -1205,7 +1204,7 @@ fn json_resolution_and_discovery_errors_are_structured() {
         "discover",
         "--target",
         "[::1]:9",
-        "--timeout",
+        "--timeout-secs",
         "0",
         "--json",
     ]);

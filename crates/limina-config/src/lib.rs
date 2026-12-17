@@ -633,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_settings_without_trigger_mode_keep_legacy_emergency_defaults() {
+    fn missing_trigger_mode_defaults_to_press() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.toml");
         std::fs::write(
@@ -642,23 +642,15 @@ mod tests {
         )
         .expect("write");
         let settings = LocalSettings::load(&path).expect("load");
-        assert_eq!(settings.emergency_trigger_mode, None);
+        assert_eq!(settings.emergency_trigger_mode, EmergencyTriggerMode::Press);
         assert_eq!(settings.emergency_tap_count, 2);
-        assert_eq!(
-            settings.effective_emergency_trigger_mode(),
-            EmergencyTriggerMode::Hold
-        );
         std::fs::write(
             &path,
             "schema_version = 2\nemergency_shortcut = \"RShift\"\n",
         )
         .expect("write");
         let settings = LocalSettings::load(&path).expect("load");
-        assert_eq!(settings.emergency_trigger_mode, None);
-        assert_eq!(
-            settings.effective_emergency_trigger_mode(),
-            EmergencyTriggerMode::Hold
-        );
+        assert_eq!(settings.emergency_trigger_mode, EmergencyTriggerMode::Press);
         assert_eq!(
             EmergencyTriggerMode::parse("multi-tap"),
             Some(EmergencyTriggerMode::MultiTap)
@@ -666,23 +658,34 @@ mod tests {
     }
 
     #[test]
-    fn conflict_mode_legacy_defaults_and_explicit_round_trip() {
+    fn conflict_mode_defaults_and_explicit_round_trip() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.toml");
         std::fs::write(&path, "schema_version = 2\nconflict_cooldown_ms = 1500\n").expect("write");
-        let legacy = LocalSettings::load(&path).expect("load legacy");
-        assert_eq!(legacy.conflict_mode, ConflictMode::LocalExclusive);
+        let defaults = LocalSettings::load(&path).expect("load defaults");
+        assert_eq!(defaults.conflict_mode, ConflictMode::LocalExclusive);
 
-        std::fs::write(
-            &path,
-            "schema_version = 2\nconflict_mode = \"blend_concurrent\"\n",
-        )
-        .expect("write");
-        let full_name = LocalSettings::load(&path).expect("load full name");
-        assert_eq!(full_name.conflict_mode, ConflictMode::BlendConcurrent);
+        for rejected in [
+            "blend_concurrent",
+            "blend-concurrent",
+            "local_exclusive",
+            "local-exclusive",
+            "invalid",
+        ] {
+            std::fs::write(
+                &path,
+                format!("schema_version = 2\nconflict_mode = \"{rejected}\"\n"),
+            )
+            .expect("write");
+            assert!(
+                LocalSettings::load(&path).is_err(),
+                "conflict mode {rejected} must be rejected"
+            );
+        }
 
-        std::fs::write(&path, "schema_version = 2\nconflict_mode = \"invalid\"\n").expect("write");
-        assert!(LocalSettings::load(&path).is_err());
+        std::fs::write(&path, "schema_version = 2\nconflict_mode = \"blend\"\n").expect("write");
+        let loaded = LocalSettings::load(&path).expect("load blend");
+        assert_eq!(loaded.conflict_mode, ConflictMode::BlendConcurrent);
 
         let settings = LocalSettings {
             conflict_mode: ConflictMode::BlendConcurrent,
@@ -739,7 +742,7 @@ mod tests {
             emergency_hold_ms: 1200,
             emergency_double_tap_ms: 350,
             emergency_allow_inactive: true,
-            emergency_trigger_mode: Some(EmergencyTriggerMode::MultiTap),
+            emergency_trigger_mode: EmergencyTriggerMode::MultiTap,
             emergency_tap_count: 3,
             watchdog_enabled: true,
             watchdog_timeout_ms: 3000,
@@ -788,7 +791,7 @@ mod tests {
             assert!(invalid.validate().is_err(), "hold {bad_hold} accepted");
         }
         let zero_disabled = LocalSettings {
-            emergency_trigger_mode: Some(EmergencyTriggerMode::Hold),
+            emergency_trigger_mode: EmergencyTriggerMode::Hold,
             emergency_hold_ms: 3000,
             emergency_double_tap_ms: 1000,
             emergency_tap_count: 5,
@@ -835,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_settings_ranges_are_repaired_without_losing_other_fields() {
+    fn invalid_settings_ranges_are_rejected_on_load() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.toml");
         std::fs::write(
@@ -850,14 +853,12 @@ mod tests {
                 "blocked_shortcuts = [\"Alt+Tab\"]\n"
             ),
         )
-        .expect("write legacy settings");
-        let loaded = LocalSettings::load(&path).expect("legacy settings load");
-        assert_eq!(loaded.pointer_scale, 0.2);
-        assert_eq!(loaded.corner_deadzone_px, 128);
-        assert_eq!(loaded.emergency_hold_ms, 1200);
-        assert_eq!(loaded.emergency_double_tap_ms, 350);
-        assert_eq!(loaded.device_name.as_deref(), Some("Studio"));
-        assert_eq!(loaded.blocked_shortcuts, vec!["Alt+Tab".to_owned()]);
+        .expect("write invalid settings");
+        let err = LocalSettings::load(&path).expect_err("invalid ranges must be rejected");
+        assert!(
+            matches!(err, ConfigError::InvalidSettings(_)),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

@@ -217,20 +217,12 @@ pub(super) fn filter_local_events(runtime: &mut Runtime, events: &mut Vec<InputE
 /// physical monitor, so the remote peer's own shortcut configuration does not
 /// have to match and older/headless targets still honor the user's hotkey.
 pub(super) async fn toggle_remote_target(runtime: &mut Runtime) -> bool {
-    let Some(target) = runtime
-        .outbound_active()
-        .filter(|lease| runtime.network.connected.contains(&lease.target))
-        .filter(|lease| {
-            runtime
-                .network
-                .peer_capabilities
-                .get(&lease.target)
-                .is_some_and(|caps| caps.iter().any(|cap| cap == limina_mesh::CAP_EDGE_SUPPRESS))
-        })
-        .map(|lease| lease.target)
-    else {
+    let Some(target) = runtime.outbound_active().map(|lease| lease.target) else {
         return false;
     };
+    if !runtime.network.connected.contains(&target) {
+        return false;
+    }
     runtime
         .mesh
         .send(

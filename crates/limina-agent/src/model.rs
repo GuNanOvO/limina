@@ -328,15 +328,10 @@ pub fn emergency_summary_label(status: &Status) -> String {
 }
 
 pub fn effective_conflict_mode(status: &Status) -> &'static str {
-    match status
-        .conflict_mode
-        .trim()
-        .to_ascii_lowercase()
-        .replace('-', "_")
-        .as_str()
-    {
-        "blend" | "blend_concurrent" => "blend",
-        _ => "exclusive",
+    if status.conflict_mode.trim().eq_ignore_ascii_case("blend") {
+        "blend"
+    } else {
+        "exclusive"
     }
 }
 
@@ -547,21 +542,9 @@ impl ReceiverSettings {
             )),
             emergency_single_key: status.emergency_single_key,
             emergency_trigger_mode: effective_emergency_trigger_mode(status).to_owned(),
-            emergency_tap_count: if status.emergency_tap_count == 0 {
-                2
-            } else {
-                status.emergency_tap_count.clamp(2, 5)
-            },
-            emergency_hold_ms: if status.emergency_hold_ms == 0 {
-                1200
-            } else {
-                status.emergency_hold_ms.clamp(300, 3000)
-            },
-            emergency_double_tap_ms: if status.emergency_double_tap_ms == 0 {
-                350
-            } else {
-                status.emergency_double_tap_ms.clamp(100, 1000)
-            },
+            emergency_tap_count: status.emergency_tap_count,
+            emergency_hold_ms: status.emergency_hold_ms,
+            emergency_double_tap_ms: status.emergency_double_tap_ms,
             emergency_allow_inactive: status.emergency_allow_inactive,
             corner_deadzone_px: status.corner_deadzone_px,
             edge_dwell_ms: status.edge_dwell_ms,
@@ -1507,7 +1490,7 @@ pub fn local_input_missing(status: &Status) -> bool {
 }
 
 pub fn service_online(model: &Model) -> bool {
-    model.link_error.is_none() && !model.server.status.role.is_empty()
+    model.link_error.is_none() && !model.server.status.local_peer_id.is_empty()
 }
 
 pub fn pending_action_for(action: &Action) -> Option<PendingAction> {
@@ -1830,7 +1813,7 @@ impl TrayAction {
 }
 
 pub fn tray_status_label(status: &Status) -> String {
-    if status.role.is_empty() {
+    if status.local_peer_id.is_empty() {
         return t(Key::TrayStatusOffline).to_owned();
     }
     let device = local_device_label(status);
@@ -3140,7 +3123,7 @@ mod tests {
         assert_eq!(local_device_label(&status), "Studio (0101)");
 
         let mut active = status.clone();
-        active.role = "local".to_owned();
+        // local_peer_id already populated
         active.capture = "on".to_owned();
         assert_eq!(
             tray_status_label(&active),
@@ -3631,7 +3614,6 @@ mod tests {
         let mut model = Model {
             server: ServerState {
                 status: Status {
-                    role: "local".to_owned(),
                     active_network: Some("net-1".to_owned()),
                     networks: vec![limina_ipc::NetworkView {
                         id: "net-1".to_owned(),
@@ -3653,7 +3635,6 @@ mod tests {
             ..Default::default()
         };
         let status = Status {
-            role: "local".to_owned(),
             active_network: Some("net-1".to_owned()),
             networks: vec![
                 limina_ipc::NetworkView {
@@ -4005,7 +3986,7 @@ mod tests {
         assert_eq!(status_home_state(&offline), StatusHomeState::Offline);
 
         let mut welcome = Model::default();
-        welcome.server.status.role = "local".to_owned();
+        welcome.server.status.local_peer_id = "01".repeat(16);
         assert_eq!(status_home_state(&welcome), StatusHomeState::Welcome);
 
         let mut single = welcome.clone();
@@ -4429,7 +4410,6 @@ mod tests {
         let socket = dir.path().join("control.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind control socket");
         let status = Status {
-            role: "local".to_owned(),
             connected: true,
             conflict_mode: "blend".to_owned(),
             conflict_cooldown_ms: 2200,
@@ -4454,7 +4434,7 @@ mod tests {
             view: View::Settings,
             ..Default::default()
         };
-        model.server.status.role = "local".to_owned();
+        model.server.status.local_peer_id = "01".repeat(16);
         model.server.status.conflict_mode = "blend".to_owned();
         model.draft.receiver.conflict_mode = "exclusive".to_owned();
         model.draft.receiver.conflict_cooldown_ms = 7777;
@@ -4478,7 +4458,7 @@ mod tests {
         let online = Model {
             server: ServerState {
                 status: Status {
-                    role: "local".to_owned(),
+                    local_peer_id: "01".repeat(16),
                     ..Default::default()
                 },
             },
@@ -4548,7 +4528,7 @@ mod tests {
     fn tray_status_summary_is_localized_and_concise() {
         set_lang(Lang::En);
         let active = Status {
-            role: "local".to_owned(),
+            local_peer_id: "01".repeat(16),
             local_name: Some("Studio".to_owned()),
             capture: "on".to_owned(),
             ..Default::default()

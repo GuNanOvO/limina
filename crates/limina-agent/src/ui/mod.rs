@@ -1090,7 +1090,7 @@ mod tests {
         ctx.set_pixels_per_point(1.5);
         let (actions, _rx) = tokio::sync::mpsc::unbounded_channel::<Action>();
         let mut model = Model::default();
-        model.server.status.role = "local".to_owned();
+        model.server.status.local_peer_id = "01".repeat(16);
         model.server.status.enabled = true;
         model.server.status.connected = true;
         model.server.status.presence = "active".to_owned();
@@ -1100,14 +1100,14 @@ mod tests {
         model.server.status.remote_lock_allowed = true;
         model.server.status.unlock_grace = "grace".to_owned();
         model.server.status.unlock_grace_expires_in_ms = Some(30_000);
-        model.server.status.lease = Some(LeaseView {
+        model.server.status.inbounds = vec![LeaseView {
             target: "02020202020202020202020202020202".to_owned(),
             source: "01010101010101010101010101010101".to_owned(),
             epoch: 3,
             remaining_ms: 4_000,
             policy: "local_priority".to_owned(),
-            state: Some("provisional".to_owned()),
-        });
+            state: "provisional".to_owned(),
+        }];
         let output = run_view(&ctx, |ui| {
             AgentApp::status_view(ui, &mut model, &actions);
         });
@@ -1288,7 +1288,7 @@ mod tests {
         let mut model = Model::default();
         let local = limina_proto::PeerId([1; 16]);
         let topology = limina_layout::Topology::empty(local, "Studio").announcement();
-        model.server.status.role = "local".to_owned();
+        model.server.status.local_peer_id = "01".repeat(16);
         model.server.status.local_peer_id = crate::model::peer_hex(local);
         model.server.status.local_name = Some("Studio".to_owned());
         model.server.status.connected = true;

@@ -9,10 +9,6 @@ use limina_proto::{
 };
 use serde::{Deserialize, Serialize};
 
-fn u16_is_zero(value: &u16) -> bool {
-    *value == 0
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MemberInfo {
     pub peer_id: String,
@@ -47,9 +43,6 @@ pub enum MeshMessage {
         /// Oldest mesh wire version the peer is willing to speak.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_mesh_version: Option<u16>,
-        /// Additive control-message capabilities understood by this peer.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        capabilities: Vec<String>,
     },
     Input {
         source: String,
@@ -110,15 +103,10 @@ pub enum MeshMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         side: Option<String>,
         /// Normalized 0..=1000 position along the return edge.
-        #[serde(default, skip_serializing_if = "u16_is_zero")]
         along: u16,
-        /// Global workspace X coordinate where the pointer left the target
-        /// edge. Optional for peers that only send `along`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         global_x: Option<i32>,
-        /// Global workspace Y coordinate where the pointer left the target
-        /// edge. Optional for peers that only send `along`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         global_y: Option<i32>,
     },
     /// The current target asks the source to retarget its session to `to`.
@@ -160,29 +148,6 @@ pub enum MeshMessage {
         target: String,
         source: String,
         epoch: u64,
-    },
-    Focus {
-        owner: String,
-        generation: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        side: Option<String>,
-        #[serde(default)]
-        along: u16,
-        #[serde(default)]
-        to_output: u16,
-        #[serde(default)]
-        global_x: i32,
-        #[serde(default)]
-        global_y: i32,
-        #[serde(default)]
-        aligned: bool,
-        #[serde(default)]
-        takeover: bool,
-    },
-    /// A node's chosen side for a peer, used to repair stale/mirrored layouts.
-    Placement {
-        from: String,
-        side: String,
     },
     /// The named peer is temporarily away but remains a member.
     NetworkMemberPresence {
@@ -253,7 +218,6 @@ pub enum MeshEvent {
         session_port: u16,
         /// True when this node accepted the authenticated TLS session.
         incoming: bool,
-        capabilities: Vec<String>,
     },
     Disconnected {
         peer: PeerId,
@@ -376,7 +340,6 @@ mod wire_golden_tests {
                 session_port: 7381,
                 app_version: None,
                 min_mesh_version: None,
-                capabilities: Vec::new(),
             },
             concat!(
                 r#"{"cmd":"hello","version":9,"peer_id":"01010101010101010101010101010101","#,
@@ -459,35 +422,6 @@ mod wire_golden_tests {
                 r#""source":"02020202020202020202020202020202","epoch":7,"side":"left","along":500,"#,
                 r#""global_x":960,"global_y":540}"#,
             ),
-        );
-    }
-
-    #[test]
-    fn legacy_lease_release_defaults_coordinates_and_omits_them_when_absent() {
-        let legacy = serde_json::from_str::<MeshMessage>(concat!(
-            r#"{"cmd":"lease_release","target":"03030303030303030303030303030303","#,
-            r#""source":"02020202020202020202020202020202","epoch":7}"#,
-        ))
-        .expect("legacy lease release decode");
-        assert_eq!(
-            legacy,
-            MeshMessage::LeaseRelease {
-                target: peer(3),
-                source: peer(2),
-                epoch: 7,
-                side: None,
-                along: 0,
-                global_x: None,
-                global_y: None,
-            }
-        );
-        let encoded = serde_json::to_string(&legacy).expect("encode legacy lease release");
-        assert_eq!(
-            encoded,
-            concat!(
-                r#"{"cmd":"lease_release","target":"03030303030303030303030303030303","#,
-                r#""source":"02020202020202020202020202020202","epoch":7}"#,
-            )
         );
     }
 
@@ -606,28 +540,6 @@ mod wire_golden_tests {
     }
 
     #[test]
-    fn focus_json_matches_golden() {
-        round_trip_json(
-            &MeshMessage::Focus {
-                owner: peer(3),
-                generation: 4,
-                side: Some("right".to_owned()),
-                along: 500,
-                to_output: 1,
-                global_x: 1920,
-                global_y: 540,
-                aligned: true,
-                takeover: true,
-            },
-            concat!(
-                r#"{"cmd":"focus","owner":"03030303030303030303030303030303","generation":4,"#,
-                r#""side":"right","along":500,"to_output":1,"global_x":1920,"global_y":540,"#,
-                r#""aligned":true,"takeover":true}"#,
-            ),
-        );
-    }
-
-    #[test]
     fn topology_json_matches_golden() {
         round_trip_json(
             &MeshMessage::Topology {
@@ -709,29 +621,6 @@ mod wire_golden_tests {
                 session_port: 0,
                 app_version: None,
                 min_mesh_version: None,
-                capabilities: Vec::new(),
-            }
-        );
-    }
-
-    #[test]
-    fn legacy_focus_defaults_optional_fields() {
-        let message: MeshMessage = serde_json::from_str(
-            r#"{"cmd":"focus","owner":"03030303030303030303030303030303","generation":4}"#,
-        )
-        .expect("legacy focus decode");
-        assert_eq!(
-            message,
-            MeshMessage::Focus {
-                owner: peer(3),
-                generation: 4,
-                side: None,
-                along: 0,
-                to_output: 0,
-                global_x: 0,
-                global_y: 0,
-                aligned: false,
-                takeover: false,
             }
         );
     }
@@ -804,37 +693,5 @@ mod wire_golden_tests {
         assert!(encoded.contains(r#""to_output":7"#));
         let decoded: MeshMessage = serde_json::from_str(&encoded).expect("decode");
         assert_eq!(decoded, message);
-    }
-
-    #[test]
-    fn hello_capabilities_are_optional_and_round_trip() {
-        let legacy: MeshMessage = serde_json::from_str(concat!(
-            r#"{"cmd":"hello","version":9,"peer_id":"01010101010101010101010101010101","#,
-            r#""name":"desk","network_id":"home","udp_port":7381,"session_port":7381}"#,
-        ))
-        .expect("decode legacy hello");
-        let MeshMessage::Hello { capabilities, .. } = legacy else {
-            panic!("expected hello");
-        };
-        assert!(capabilities.is_empty());
-
-        let hello = MeshMessage::Hello {
-            version: 9,
-            peer_id: peer(1),
-            name: "desk".to_owned(),
-            network_id: "home".to_owned(),
-            udp_port: 7381,
-            session_port: 7381,
-            app_version: Some("0.4.0".to_owned()),
-            min_mesh_version: Some(9),
-            capabilities: vec![
-                crate::CAP_EDGE_SUPPRESS.to_owned(),
-                crate::CAP_VISUAL_CUE.to_owned(),
-            ],
-        };
-        let encoded = serde_json::to_string(&hello).expect("encode hello");
-        assert!(encoded.contains(r#""capabilities":["edge-suppress","visual-cue"]"#));
-        let decoded: MeshMessage = serde_json::from_str(&encoded).expect("decode hello");
-        assert_eq!(decoded, hello);
     }
 }

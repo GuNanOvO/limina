@@ -2,12 +2,6 @@ use std::net::SocketAddr;
 
 use crate::support::{hex, short_id};
 
-/// Resolve the documented `--timeout-secs` flag over the hidden legacy
-/// `--timeout` alias; both default to two seconds.
-pub(crate) fn effective_timeout(timeout_secs: Option<u64>, timeout: Option<u64>) -> u64 {
-    timeout_secs.or(timeout).unwrap_or(2)
-}
-
 pub(crate) async fn discover_peers(
     timeout: u64,
     interface: Vec<String>,
@@ -124,7 +118,6 @@ mod tests {
             command,
             CommandLine::Discover {
                 timeout_secs: Some(3),
-                timeout: None,
                 interface,
                 exclude_interface,
                 target,
@@ -136,33 +129,14 @@ mod tests {
     }
 
     #[test]
-    fn discover_timeout_secs_and_hidden_timeout_alias_precedence() {
-        let legacy = parse_cli(&["limina", "discover", "--timeout", "7"]);
+    fn discover_requires_timeout_secs_flag() {
+        use clap::Parser;
+        assert!(crate::cli::Cli::try_parse_from(["limina", "discover", "--timeout", "7"]).is_err());
+        let parsed = parse_cli(&["limina", "discover", "--timeout-secs", "4"]);
         assert!(matches!(
-            legacy,
-            CommandLine::Discover {
-                timeout_secs: None,
-                timeout: Some(7),
-                ..
-            }
-        ));
-        assert_eq!(effective_timeout(None, Some(7)), 7);
-        assert_eq!(effective_timeout(Some(4), None), 4);
-        assert_eq!(effective_timeout(Some(4), Some(7)), 4);
-        assert_eq!(effective_timeout(None, None), 2);
-        let both = parse_cli(&[
-            "limina",
-            "discover",
-            "--timeout",
-            "7",
-            "--timeout-secs",
-            "4",
-        ]);
-        assert!(matches!(
-            both,
+            parsed,
             CommandLine::Discover {
                 timeout_secs: Some(4),
-                timeout: Some(7),
                 ..
             }
         ));

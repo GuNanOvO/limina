@@ -55,9 +55,7 @@ pub(crate) fn reliable_message(message: &MeshMessage) -> bool {
         | MeshMessage::LeaseHandoff { .. }
         | MeshMessage::LeaseHandoffReject { .. } => true,
         MeshMessage::InputApplied { .. } | MeshMessage::Heartbeat { .. } => false,
-        MeshMessage::Focus { side: Some(_), .. }
-        | MeshMessage::Focus { takeover: true, .. }
-        | MeshMessage::NetworkClosed { .. }
+        MeshMessage::NetworkClosed { .. }
         | MeshMessage::NetworkMemberPresence { .. }
         | MeshMessage::NetworkMemberLeft { .. }
         | MeshMessage::NetworkSnapshot { .. }
@@ -89,10 +87,6 @@ pub(crate) fn hello(
         session_port,
         app_version: Some(crate::APP_VERSION.to_owned()),
         min_mesh_version: Some(MESH_VERSION),
-        capabilities: vec![
-            crate::CAP_EDGE_SUPPRESS.to_owned(),
-            crate::CAP_VISUAL_CUE.to_owned(),
-        ],
     }
 }
 
@@ -255,20 +249,9 @@ mod priority_tests {
     }
 
     #[test]
-    fn edge_focus_and_topology_use_control_queue() {
-        assert!(reliable_message(&MeshMessage::Focus {
-            owner: "00".repeat(16),
-            generation: 1,
-            side: Some("right".to_owned()),
-            along: 500,
-            to_output: 0,
-            global_x: 0,
-            global_y: 0,
-            aligned: false,
-            takeover: false,
-        }));
+    fn network_and_topology_use_control_queue() {
         assert!(reliable_message(&MeshMessage::NetworkClosed {
-            network: "legacy".to_owned(),
+            network: "home".to_owned(),
             epoch: 1,
             by: "00".repeat(16),
         }));

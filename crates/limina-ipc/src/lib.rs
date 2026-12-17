@@ -191,10 +191,6 @@ pub enum Command {
     Away,
     /// Return from Away to the active network.
     ResumeNetwork,
-    /// Probe a feature whose runtime behavior is not implemented yet.
-    FeatureUnavailable {
-        feature: String,
-    },
     /// Replace the active network's topology with compare-and-swap guards.
     /// The daemon stamps the author.
     SetTopology {
@@ -214,7 +210,6 @@ pub enum Command {
     /// Cursor hint from the KWin bridge. Coordinates are relative to the
     /// active output.
     Edge {
-        #[serde(default)]
         output: u16,
         side: String,
         x: i32,
@@ -523,10 +518,6 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-fn default_pointer_scale_milli() -> u16 {
-    1000
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseView {
     pub target: String,
@@ -535,9 +526,7 @@ pub struct LeaseView {
     pub remaining_ms: u64,
     pub policy: String,
     /// `provisional` until the target acknowledges the claim, then `active`.
-    /// Absent in payloads produced before the state was exposed.
-    #[serde(default)]
-    pub state: Option<String>,
+    pub state: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -549,10 +538,6 @@ pub struct RejectView {
 
 fn u32_is_zero(value: &u32) -> bool {
     *value == 0
-}
-
-fn default_remote_unlock_grace_ms() -> u64 {
-    60_000
 }
 
 /// Lightweight helper-process health sampled by the node.
@@ -579,14 +564,8 @@ pub struct EdgeSuppressNotice {
     pub remote: bool,
 }
 
-fn default_edge_suppress_shortcut() -> String {
-    "Ctrl+Alt+Shift+Pause".to_owned()
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
-    pub role: String,
-    #[serde(default)]
     pub local_peer_id: String,
     pub mode: String,
     pub lock: String,
@@ -598,41 +577,22 @@ pub struct Status {
     /// Whether clipboard sharing is enabled on the daemon. Off by default.
     #[serde(default, skip_serializing_if = "is_false")]
     pub clipboard_enabled: bool,
-    #[serde(default)]
-    pub armed: bool,
-    #[serde(default)]
-    pub arm_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout_revision: Option<u64>,
-    /// Pairing/session address this daemon was started with, when applicable.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_target: Option<String>,
-    /// Whether the per-boot input gate is bypassed by `--allow-unenabled`.
-    #[serde(default)]
-    pub auto_enable: bool,
     /// Whether this daemon permits remote unlock.
-    #[serde(default)]
     pub remote_unlock: bool,
     /// Whether the authenticated remote-unlock source continues after unlock.
-    #[serde(default)]
     pub remote_unlock_keep_after_unlock: bool,
     /// Post-unlock continuation duration in milliseconds.
-    #[serde(default = "default_remote_unlock_grace_ms")]
     pub remote_unlock_grace_ms: u64,
     /// Whether the Windows service may launch its privileged helper.
-    #[serde(default)]
     pub allow_admin_windows: bool,
-    /// Retained for older status readers; the symmetric node does not use it.
-    #[serde(default)]
-    pub require_arm: bool,
-    #[serde(default)]
     pub seat: String,
     /// Latest helper observation of local physical input devices.
     /// `None` means unknown; `Some(false)` is confidently no keyboard or pointer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_input_present: Option<bool>,
     /// Paired peers known to the daemon, with live connection state when available.
-    #[serde(default)]
     pub peers: Vec<PeerView>,
     /// Most recent version, identity, network, or TLS handshake failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -665,15 +625,12 @@ pub struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_network: Option<String>,
     /// Every stored network, including closed tombstones.
-    #[serde(default)]
     pub networks: Vec<NetworkView>,
     /// Network-wide topology for the active network.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<TopologyAnnounce>,
     /// Per-node monitor geometry, including peers, for the 2D layout canvas.
-    #[serde(default)]
     pub peer_outputs: Vec<PeerOutputs>,
-    #[serde(default)]
     pub pairing_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing: Option<PairingInfo>,
@@ -681,89 +638,50 @@ pub struct Status {
     pub pairing_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_result: Option<String>,
-    #[serde(default)]
     pub blocked_shortcuts: Vec<String>,
-    #[serde(default)]
     pub corner_deadzone_px: u16,
-    #[serde(default)]
     pub edge_dwell_ms: u64,
     /// Pointer sensitivity in thousandths (1000 = 1.0x).
-    #[serde(default = "default_pointer_scale_milli")]
     pub pointer_scale_milli: u16,
     /// Whether edge-triggered switching is temporarily paused on this node.
     /// Pure memory state; never persisted and cleared on recovery/reconnect.
     #[serde(default, skip_serializing_if = "is_false")]
     pub edge_suppressed: bool,
     /// Configured shortcut that explicitly toggles edge-switch suppression.
-    #[serde(default = "default_edge_suppress_shortcut")]
     pub edge_suppress_shortcut: String,
     /// Short-lived notice for UI overlays after an explicit toggle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_suppress_notice: Option<EdgeSuppressNotice>,
-    #[serde(default)]
     pub presence: String,
-    #[serde(default)]
     pub capture: String,
-    #[serde(default)]
     pub capture_effective: bool,
-    #[serde(default)]
     pub session: String,
     /// Why capture is blocked at a Windows integrity boundary, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_block_reason: Option<String>,
-    /// Compatibility projection of the active lease; prefer `outbound`/`inbound`.
-    #[serde(default)]
-    pub lease: Option<LeaseView>,
     /// Lease this node holds on a remote target.
-    #[serde(default)]
     pub outbound: Option<LeaseView>,
-    /// Compatibility projection of the first active inbound lease.
-    #[serde(default)]
-    pub inbound: Option<LeaseView>,
     /// Every active inbound lease, including multiple sources in blend mode.
-    #[serde(default)]
     pub inbounds: Vec<LeaseView>,
-    #[serde(default)]
     pub reject: Option<RejectView>,
-    #[serde(default)]
     pub remote_lock_allowed: bool,
-    /// Compatibility view of the active lock-screen input grant.
-    #[serde(default)]
-    pub lock_grant: bool,
-    #[serde(default)]
     pub unlock_grace: String,
-    #[serde(default)]
     pub unlock_grace_expires_in_ms: Option<u64>,
-    #[serde(default)]
     pub conflict_cooldown_ms: u64,
-    #[serde(default)]
     pub conflict_pointer_preempts: bool,
-    #[serde(default)]
     pub conflict_mode: String,
-    #[serde(default)]
     pub emergency_shortcut: String,
-    #[serde(default)]
     pub emergency_single_key: bool,
-    #[serde(default)]
     pub emergency_hold_ms: u64,
-    #[serde(default)]
     pub emergency_double_tap_ms: u64,
-    #[serde(default)]
     pub emergency_allow_inactive: bool,
-    #[serde(default)]
     pub emergency_trigger_mode: String,
-    #[serde(default)]
     pub emergency_tap_count: u32,
-    #[serde(default)]
     pub watchdog_last_action: String,
-    #[serde(default)]
     pub watchdog_enabled: bool,
-    #[serde(default)]
     pub watchdog_timeout_ms: u64,
-    #[serde(default)]
     pub watchdog_threshold: u32,
     /// User-visible local device name, when resolved.
-    #[serde(default)]
     pub local_name: Option<String>,
     /// Peer display name confirmed by the signed pairing transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -776,9 +694,7 @@ pub struct Status {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerOutputs {
     pub peer_id: String,
-    #[serde(default)]
     pub revision: u64,
-    #[serde(default)]
     pub outputs: Vec<OutputAnnounce>,
 }
 
@@ -788,7 +704,6 @@ pub struct PeerView {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
-    #[serde(default)]
     pub connected: bool,
 }
 
@@ -831,12 +746,7 @@ pub struct PairingInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// The code is consumed by the first connection attempt.
-    #[serde(default = "default_single_use")]
     pub single_use: bool,
-}
-
-fn default_single_use() -> bool {
-    true
 }
 
 #[cfg(test)]
@@ -930,7 +840,7 @@ mod tests {
     }
 
     #[test]
-    fn reply_codes_round_trip_without_breaking_legacy_payloads() {
+    fn reply_codes_round_trip() {
         let reply = Reply::coded(ReplyCode::NoActiveNetwork, "no active network")
             .with_param("network", "home");
         let json = serde_json::to_string(&reply).expect("encode");
@@ -941,19 +851,12 @@ mod tests {
             decoded.params.get("network").map(String::as_str),
             Some("home")
         );
-
-        let legacy: Reply =
-            serde_json::from_str(r#"{"ok":false,"message":"legacy","status":null}"#)
-                .expect("legacy decode");
-        assert_eq!(legacy.code, None);
-        assert!(legacy.params.is_empty());
-        assert_eq!(legacy.message, "legacy");
     }
 
     #[test]
     fn pairing_intent_models_round_trip_and_default_auto() {
-        let auto: Command = serde_json::from_str(r#"{"cmd":"pair_start"}"#)
-            .expect("legacy pair_start defaults to Auto");
+        let auto: Command =
+            serde_json::from_str(r#"{"cmd":"pair_start"}"#).expect("pair_start defaults to Auto");
         assert_eq!(
             auto,
             Command::PairStart {
@@ -998,9 +901,6 @@ mod tests {
             Command::PairCancel,
             Command::SetDeviceName {
                 name: "Studio".to_owned(),
-            },
-            Command::FeatureUnavailable {
-                feature: "watchdog".to_owned(),
             },
             Command::ReportOutputs {
                 outputs: vec![limina_proto::OutputAnnounce {
@@ -1052,7 +952,6 @@ mod tests {
         let reply = Reply::ok(
             "running",
             Some(Status {
-                role: "node".to_owned(),
                 local_peer_id: "01010101010101010101010101010101".to_owned(),
                 mode: "Focus: self".to_owned(),
                 lock: "Unlocked".to_owned(),
@@ -1061,17 +960,12 @@ mod tests {
                 enabled: true,
                 connected: true,
                 clipboard_enabled: false,
-                armed: false,
-                arm_required: true,
                 layout_revision: Some(3),
-                session_target: Some("192.0.2.20:7381".to_owned()),
-                auto_enable: true,
                 remote_unlock: true,
                 remote_unlock_keep_after_unlock: true,
                 remote_unlock_grace_ms: 60_000,
                 allow_admin_windows: true,
                 visual_cues: true,
-                require_arm: true,
                 seat: "seat0".to_owned(),
                 local_input_present: Some(false),
                 peers: vec![PeerView {
@@ -1124,13 +1018,10 @@ mod tests {
                 capture_effective: false,
                 session: "unknown".to_owned(),
                 capture_block_reason: None,
-                lease: None,
                 outbound: None,
-                inbound: None,
                 inbounds: Vec::new(),
                 reject: None,
                 remote_lock_allowed: false,
-                lock_grant: false,
                 unlock_grace: "none".to_owned(),
                 unlock_grace_expires_in_ms: None,
                 conflict_cooldown_ms: 0,
@@ -1164,11 +1055,6 @@ mod tests {
         assert!(json.contains(r#""clipboard_enabled":true"#), "{json}");
         let decoded: Status = serde_json::from_str(&json).expect("decode");
         assert!(decoded.clipboard_enabled);
-        let legacy: Status = serde_json::from_str(
-            r#"{"role":"node","mode":"Focus","lock":"Unlocked","epoch":0,"enabled":false,"connected":false}"#,
-        )
-        .expect("legacy decode");
-        assert!(!legacy.clipboard_enabled);
         assert!(!Status::default().clipboard_enabled);
     }
 
@@ -1278,7 +1164,6 @@ mod tests {
         );
 
         let status = Status {
-            role: "node".to_owned(),
             mode: "Focus: self".to_owned(),
             lock: "Unlocked".to_owned(),
             epoch: 3,
@@ -1291,19 +1176,18 @@ mod tests {
         round_trip_json(
             &Reply::ok("running", Some(status)),
             concat!(
-                r#"{"ok":true,"message":"running","status":{"role":"node","local_peer_id":"","#,
+                r#"{"ok":true,"message":"running","status":{"local_peer_id":"","#,
                 r#""mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"#,
-                r#""armed":false,"arm_required":false,"auto_enable":false,"remote_unlock":false,"#,
-                r#""remote_unlock_keep_after_unlock":false,"remote_unlock_grace_ms":60000,"allow_admin_windows":false,"#,
-                r#""require_arm":false,"seat":"","peers":[],"networks":[],"peer_outputs":[],"#,
-                r#""pairing_active":false,"blocked_shortcuts":[],"corner_deadzone_px":0,"#,
-                r#""edge_dwell_ms":0,"pointer_scale_milli":1000,"edge_suppress_shortcut":"","#,
-                r#""presence":"","capture":"","capture_effective":false,"session":"","lease":null,"#,
-                r#""outbound":null,"inbound":null,"inbounds":[],"reject":null,"#,
-                r#""remote_lock_allowed":false,"lock_grant":false,"unlock_grace":"","#,
-                r#""unlock_grace_expires_in_ms":null,"#,
-                r#""conflict_cooldown_ms":0,"conflict_pointer_preempts":false,"conflict_mode":"","#,
-                r#""emergency_shortcut":"","emergency_single_key":false,"emergency_hold_ms":0,"#,
+                r#""remote_unlock":false,"remote_unlock_keep_after_unlock":false,"#,
+                r#""remote_unlock_grace_ms":60000,"allow_admin_windows":false,"seat":"","#,
+                r#""peers":[],"networks":[],"peer_outputs":[],"pairing_active":false,"#,
+                r#""blocked_shortcuts":[],"corner_deadzone_px":0,"edge_dwell_ms":0,"#,
+                r#""pointer_scale_milli":1000,"edge_suppress_shortcut":"","presence":"","#,
+                r#""capture":"","capture_effective":false,"session":"","outbound":null,"#,
+                r#""inbounds":[],"reject":null,"remote_lock_allowed":false,"unlock_grace":"","#,
+                r#""unlock_grace_expires_in_ms":null,"conflict_cooldown_ms":0,"#,
+                r#""conflict_pointer_preempts":false,"conflict_mode":"","emergency_shortcut":"","#,
+                r#""emergency_single_key":false,"emergency_hold_ms":0,"#,
                 r#""emergency_double_tap_ms":0,"emergency_allow_inactive":false,"#,
                 r#""emergency_trigger_mode":"","emergency_tap_count":0,"#,
                 r#""watchdog_last_action":"","watchdog_enabled":false,"#,
@@ -1362,69 +1246,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_edge_command_defaults_output_channel() {
-        let command: Command = serde_json::from_str(
-            r#"{"cmd":"edge","side":"left","x":0,"y":25,"width":100,"height":100}"#,
-        )
-        .expect("legacy edge decode");
-        assert_eq!(
-            command,
-            Command::Edge {
-                output: 0,
-                side: "left".to_owned(),
-                x: 0,
-                y: 25,
-                width: 100,
-                height: 100,
-            }
-        );
-        assert_eq!(command.along(), Some(250));
-    }
-
-    #[test]
-    fn legacy_pair_commands_default_optional_fields() {
-        let start: Command =
-            serde_json::from_str(r#"{"cmd":"pair_start"}"#).expect("legacy pair_start decode");
-        assert_eq!(
-            start,
-            Command::PairStart {
-                listen: None,
-                intent: PairingTarget::Auto,
-            }
-        );
-
-        let connect: Command = serde_json::from_str(
-            r#"{"cmd":"pair_connect","connect":"peer.example:7382","code":"12345678"}"#,
-        )
-        .expect("legacy pair_connect decode");
-        assert_eq!(
-            connect,
-            Command::PairConnect {
-                connect: "peer.example:7382".to_owned(),
-                code: "12345678".to_owned(),
-                name: None,
-                expected_peer_id: None,
-                expected_session_id: None,
-                intent: PairingTarget::Auto,
-            }
-        );
-
-        let create: Command = serde_json::from_str(r#"{"cmd":"network_create"}"#)
-            .expect("legacy network_create decode");
-        assert_eq!(create, Command::NetworkCreate { name: None });
-    }
-
-    #[test]
-    fn legacy_reply_payload_defaults_code_params_and_status() {
-        let reply: Reply =
-            serde_json::from_str(r#"{"ok":true,"message":"done"}"#).expect("legacy reply decode");
-        assert_eq!(reply, Reply::ok("done", None));
-        assert_eq!(reply.code, None);
-        assert!(reply.params.is_empty());
-        assert_eq!(reply.status, None);
-    }
-
-    #[test]
     fn lease_view_state_round_trips_with_exact_json() {
         round_trip_json(
             &LeaseView {
@@ -1433,7 +1254,7 @@ mod tests {
                 epoch: 7,
                 remaining_ms: 3_800,
                 policy: "local_priority".to_owned(),
-                state: Some("provisional".to_owned()),
+                state: "provisional".to_owned(),
             },
             concat!(
                 r#"{"target":"02020202020202020202020202020202","#,
@@ -1441,63 +1262,12 @@ mod tests {
                 r#""remaining_ms":3800,"policy":"local_priority","state":"provisional"}"#,
             ),
         );
-    }
-
-    #[test]
-    fn legacy_status_payload_defaults_newer_fields() {
-        let reply: Reply = serde_json::from_str(
-            r#"{"ok":true,"message":"running","status":{"role":"node","mode":"Focus: self","lock":"Unlocked","epoch":3,"enabled":true,"connected":true,"outbound":{"target":"02020202020202020202020202020202","source":"01010101010101010101010101010101","epoch":3,"remaining_ms":1500,"policy":"local_priority"}}}"#,
-        )
-        .expect("legacy status decode");
-        let status = reply.status.expect("status present");
-        assert_eq!(status.role, "node");
-        assert_eq!(status.local_peer_id, "");
-        assert_eq!(status.mode, "Focus: self");
-        assert_eq!(status.lock, "Unlocked");
-        assert_eq!(status.peer, None);
-        assert_eq!(status.epoch, 3);
-        assert!(status.enabled);
-        assert!(status.connected);
-        assert!(!status.armed);
-        assert!(!status.arm_required);
-        assert_eq!(status.layout_revision, None);
-        assert_eq!(status.session_target, None);
-        assert!(!status.auto_enable);
-        assert!(!status.remote_unlock);
-        assert!(!status.remote_unlock_keep_after_unlock);
-        assert!(!status.require_arm);
-        assert_eq!(status.seat, "");
-        assert!(status.peers.is_empty());
-        assert_eq!(status.layout, None);
-        assert_eq!(status.active_network, None);
-        assert!(status.networks.is_empty());
-        assert_eq!(status.topology, None);
-        assert!(status.peer_outputs.is_empty());
-        assert!(!status.pairing_active);
-        assert_eq!(status.pairing, None);
-        assert_eq!(status.pairing_error, None);
-        assert_eq!(status.pairing_result, None);
-        assert_eq!(status.lease, None);
-        let outbound = status.outbound.expect("legacy outbound lease");
-        assert_eq!(outbound.epoch, 3);
-        assert_eq!(outbound.state, None);
-        assert_eq!(status.inbound, None);
-        assert_eq!(status.reject, None);
-    }
-
-    #[test]
-    fn legacy_peer_outputs_and_pairing_default_optional_fields() {
-        let outputs: PeerOutputs =
-            serde_json::from_str(r#"{"peer_id":"01010101010101010101010101010101"}"#)
-                .expect("legacy peer outputs decode");
-        assert_eq!(outputs.revision, 0);
-        assert!(outputs.outputs.is_empty());
-
-        let pairing: PairingInfo =
-            serde_json::from_str(r#"{"code":"12345678","address":"127.0.0.1:7382"}"#)
-                .expect("legacy pairing decode");
-        assert_eq!(pairing.network_id, None);
-        assert_eq!(pairing.network_name, None);
+        assert!(
+            serde_json::from_str::<LeaseView>(
+                r#"{"target":"02020202020202020202020202020202","source":"01010101010101010101010101010101","epoch":7,"remaining_ms":3800,"policy":"local_priority"}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1527,24 +1297,6 @@ mod tests {
                 expected_revision: 7,
             }
         );
-    }
-
-    #[test]
-    fn legacy_layout_and_topology_payloads_default_optional_fields() {
-        let layout: LayoutAnnounce = serde_json::from_str(
-            r#"{"revision":2,"outputs":[{"id":1,"width":1920,"height":1080,"scale_milli":1000,"seat":"seat0"}],"edges":[]}"#,
-        )
-        .expect("legacy layout decode");
-        assert_eq!(layout.outputs[0].x, 0);
-        assert_eq!(layout.outputs[0].y, 0);
-
-        let topology: TopologyAnnounce = serde_json::from_str(
-            r#"{"revision":1,"author":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"nodes":[{"peer":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"name":"desk"}],"edges":[]}"#,
-        )
-        .expect("legacy topology decode");
-        assert_eq!(topology.nodes[0].x, 0);
-        assert_eq!(topology.nodes[0].y, 0);
-        assert!(!topology.aligned);
     }
 
     #[test]

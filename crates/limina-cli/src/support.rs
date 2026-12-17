@@ -683,13 +683,6 @@ pub(crate) fn status_summary_lines(status: &Status) -> Vec<String> {
         .map_or_else(|| local.clone(), |peer| device_label(status, peer));
     let target = if let Some(outbound) = status.outbound.as_ref() {
         device_label(status, &outbound.target)
-    } else if let Some(lease) = status.lease.as_ref() {
-        let local_id = status.local_peer_id.trim();
-        if !local_id.is_empty() && lease.target.trim().eq_ignore_ascii_case(local_id) {
-            local.clone()
-        } else {
-            device_label(status, &lease.target)
-        }
     } else {
         local.clone()
     };
@@ -763,7 +756,6 @@ pub(crate) fn output_summary_lines(status: &Status, peer_id: &str) -> Vec<String
 
 pub(crate) fn status_detail_lines(status: &Status) -> Vec<String> {
     let mut lines = vec![
-        format!("role:        {}", status.role),
         format!("device:      {}", local_device_label(status)),
         format!("local id:    {}", status.local_peer_id),
         format!("mode:        {}", status.mode),
@@ -816,37 +808,19 @@ pub(crate) fn status_detail_lines(status: &Status) -> Vec<String> {
         )),
         None => lines.push("outbound:    none".to_owned()),
     }
-    match status.inbound.as_ref() {
-        Some(lease) => lines.push(format!(
-            "inbound:     {} epoch {} ({} ms{})",
-            lease.source,
-            lease.epoch,
-            lease.remaining_ms,
-            lease_state_suffix(lease)
-        )),
-        None => lines.push("inbound:     none".to_owned()),
-    }
-    for lease in &status.inbounds {
-        lines.push(format!(
-            "inbounds:    {} epoch {} ({} ms{})",
-            lease.source,
-            lease.epoch,
-            lease.remaining_ms,
-            lease_state_suffix(lease)
-        ));
-    }
-    if let Some(lease) = status.lease.as_ref() {
-        lines.push(format!(
-            "lease:       {} -> {} epoch {} ({} ms, {}{})",
-            lease.source,
-            lease.target,
-            lease.epoch,
-            lease.remaining_ms,
-            lease.policy,
-            lease_state_suffix(lease)
-        ));
-    } else {
-        lines.push("lease:       none".to_owned());
+    match status.inbounds.as_slice() {
+        [] => lines.push("inbounds:    none".to_owned()),
+        leases => {
+            for lease in leases {
+                lines.push(format!(
+                    "inbounds:    {} epoch {} ({} ms{})",
+                    lease.source,
+                    lease.epoch,
+                    lease.remaining_ms,
+                    lease_state_suffix(lease)
+                ));
+            }
+        }
     }
     if let Some(reject) = status.reject.as_ref() {
         lines.push(format!(
@@ -878,9 +852,6 @@ pub(crate) fn status_detail_lines(status: &Status) -> Vec<String> {
         "watchdog:    enabled {}, timeout {} ms, threshold {}, last action {}",
         status.watchdog_enabled, status.watchdog_timeout_ms, status.watchdog_threshold, last_action
     ));
-    if status.arm_required {
-        lines.push(format!("armed:       {}", status.armed));
-    }
     lines
 }
 
@@ -895,11 +866,7 @@ pub(crate) fn emergency_shortcut_label(status: &Status) -> &str {
 }
 
 pub(crate) fn lease_state_suffix(lease: &LeaseView) -> String {
-    lease
-        .state
-        .as_deref()
-        .map(|state| format!(", {state}"))
-        .unwrap_or_default()
+    format!(", {}", lease.state)
 }
 
 pub(crate) fn parse_peer_id(text: &str) -> Option<PeerId> {

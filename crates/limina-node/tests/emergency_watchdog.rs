@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use limina_config::LocalSettings;
+use limina_config::{EmergencyTriggerMode, LocalSettings};
 use limina_node::emergency::{EmergencyConfig, EmergencyOutcome, EmergencyRouter};
 use limina_node::input_state::{NetworkPresence, PlatformSession};
 use limina_node::watchdog::FocusWatchdog;
@@ -23,6 +23,7 @@ fn monitored_emergency_key_reclaims_after_hold() {
     let settings = LocalSettings {
         emergency_shortcut: "F12".to_owned(),
         emergency_single_key: true,
+        emergency_trigger_mode: EmergencyTriggerMode::Hold,
         emergency_hold_ms: 400,
         emergency_double_tap_ms: 0,
         ..LocalSettings::default()

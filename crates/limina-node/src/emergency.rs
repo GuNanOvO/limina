@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use limina_config::{EmergencyTriggerMode, LocalSettings};
-use limina_input::shortcuts::{Shortcut, is_modifier_key, is_safe_single_key, parse_shortcut};
+use limina_input::shortcuts::{Shortcut, is_safe_single_key, parse_shortcut};
 use limina_proto::InputEvent;
 
 use crate::input_state::{NetworkPresence, PlatformSession};
@@ -17,8 +17,7 @@ const FALLBACK_SHORTCUT: &str = "Ctrl+Alt+Shift+F12";
 #[derive(Debug, Clone)]
 pub struct EmergencyConfig {
     pub shortcut: Shortcut,
-    pub single_key: bool,
-    pub trigger_mode: Option<EmergencyTriggerMode>,
+    pub trigger_mode: EmergencyTriggerMode,
     pub tap_count: u32,
     pub hold: Duration,
     pub double_tap: Duration,
@@ -50,7 +49,6 @@ impl EmergencyConfig {
         }
         Ok(Self {
             shortcut,
-            single_key: settings.emergency_single_key,
             trigger_mode: settings.emergency_trigger_mode,
             tap_count: settings.emergency_tap_count,
             hold: Duration::from_millis(settings.emergency_hold_ms),
@@ -60,11 +58,7 @@ impl EmergencyConfig {
     }
 
     pub fn uses_single_key(&self) -> bool {
-        if self.trigger_mode.is_some() {
-            self.shortcut.keys.len() == 1
-        } else {
-            self.single_key || (self.shortcut.keys.len() == 1 && is_modifier_key(self.shortcut.key))
-        }
+        self.shortcut.keys.len() == 1
     }
 }
 
@@ -97,11 +91,7 @@ impl EmergencyGesture {
     }
 
     fn fires_on_press(&self) -> bool {
-        match self.config.trigger_mode {
-            Some(EmergencyTriggerMode::Press) => true,
-            Some(_) => false,
-            None => !self.config.uses_single_key(),
-        }
+        self.config.trigger_mode == EmergencyTriggerMode::Press
     }
 
     pub fn consumes(&self, event: &InputEvent) -> bool {
@@ -193,8 +183,8 @@ impl EmergencyGesture {
             return false;
         }
         match self.config.trigger_mode {
-            Some(EmergencyTriggerMode::Press) => self.fire(),
-            Some(EmergencyTriggerMode::Hold) => {
+            EmergencyTriggerMode::Press => self.fire(),
+            EmergencyTriggerMode::Hold => {
                 if self.config.hold.is_zero() {
                     return false;
                 }
@@ -206,7 +196,7 @@ impl EmergencyGesture {
                 }
                 false
             }
-            Some(EmergencyTriggerMode::MultiTap) => {
+            EmergencyTriggerMode::MultiTap => {
                 if single {
                     self.note_tap(now)
                 } else if !self.chord_active {
@@ -216,25 +206,6 @@ impl EmergencyGesture {
                     false
                 }
             }
-            None if single => {
-                // Legacy single-key behavior: firing on a deliberate hold
-                // and/or double tap remains available together.
-                if !self.config.double_tap.is_zero() {
-                    if self.last_press.is_some_and(|last| {
-                        now.saturating_duration_since(last) <= self.config.double_tap
-                    }) {
-                        self.last_press = None;
-                        self.chord_started = None;
-                        return self.fire();
-                    }
-                    self.last_press = Some(now);
-                }
-                if !self.config.hold.is_zero() {
-                    self.chord_started.get_or_insert(now);
-                }
-                false
-            }
-            None => self.fire(),
         }
     }
 
@@ -411,6 +382,7 @@ mod tests {
 
         let mut single = settings("F12");
         single.emergency_single_key = true;
+        single.emergency_trigger_mode = EmergencyTriggerMode::Hold;
         single.emergency_double_tap_ms = 0;
         single.emergency_hold_ms = 500;
         let mut gesture =
@@ -422,6 +394,7 @@ mod tests {
 
         let mut single = settings("F12");
         single.emergency_single_key = true;
+        single.emergency_trigger_mode = EmergencyTriggerMode::MultiTap;
         single.emergency_hold_ms = 5000;
         single.emergency_double_tap_ms = 300;
         let mut gesture =
@@ -436,6 +409,7 @@ mod tests {
     fn single_key_hold_triggers_without_capture() {
         let mut single = settings("F12");
         single.emergency_single_key = true;
+        single.emergency_trigger_mode = EmergencyTriggerMode::Hold;
         single.emergency_double_tap_ms = 0;
         single.emergency_hold_ms = 400;
         let mut gesture =
@@ -464,7 +438,7 @@ mod tests {
     #[test]
     fn modifier_only_chord_multi_tap_requires_both_modifiers() {
         let mut local = settings("Ctrl+Shift");
-        local.emergency_trigger_mode = Some(EmergencyTriggerMode::MultiTap);
+        local.emergency_trigger_mode = EmergencyTriggerMode::MultiTap;
         local.emergency_tap_count = 2;
         local.emergency_hold_ms = 0;
         local.emergency_double_tap_ms = 350;
@@ -516,7 +490,7 @@ mod tests {
     #[test]
     fn single_modifier_rshift_hold_800_triggers() {
         let mut local = settings("RShift");
-        local.emergency_trigger_mode = Some(EmergencyTriggerMode::Hold);
+        local.emergency_trigger_mode = EmergencyTriggerMode::Hold;
         local.emergency_hold_ms = 800;
         local.emergency_double_tap_ms = 0;
         let mut gesture =
@@ -530,7 +504,7 @@ mod tests {
     #[test]
     fn single_modifier_rshift_multi_tap_three_taps_triggers() {
         let mut local = settings("RShift");
-        local.emergency_trigger_mode = Some(EmergencyTriggerMode::MultiTap);
+        local.emergency_trigger_mode = EmergencyTriggerMode::MultiTap;
         local.emergency_tap_count = 3;
         local.emergency_hold_ms = 0;
         local.emergency_double_tap_ms = 350;
@@ -547,7 +521,7 @@ mod tests {
     #[test]
     fn ctrl_alt_f12_hold_1000_and_chord_multi_tap() {
         let mut local = settings("Ctrl+Alt+F12");
-        local.emergency_trigger_mode = Some(EmergencyTriggerMode::Hold);
+        local.emergency_trigger_mode = EmergencyTriggerMode::Hold;
         local.emergency_hold_ms = 1000;
         local.emergency_double_tap_ms = 0;
         let mut gesture =
@@ -560,7 +534,7 @@ mod tests {
         assert!(gesture.check(now + Duration::from_millis(1000)));
 
         let mut local = settings("Ctrl+Alt+K");
-        local.emergency_trigger_mode = Some(EmergencyTriggerMode::MultiTap);
+        local.emergency_trigger_mode = EmergencyTriggerMode::MultiTap;
         local.emergency_tap_count = 2;
         local.emergency_hold_ms = 0;
         local.emergency_double_tap_ms = 350;
@@ -581,7 +555,7 @@ mod tests {
     #[test]
     fn press_mode_allows_single_keys_and_chords_together() {
         let mut local = settings("F12");
-        local.emergency_trigger_mode = Some(EmergencyTriggerMode::Press);
+        local.emergency_trigger_mode = EmergencyTriggerMode::Press;
         let mut gesture =
             EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
         let now = Instant::now();
@@ -590,7 +564,7 @@ mod tests {
         assert!(!gesture.observe(key(88, 0), now));
 
         let mut local = settings("Ctrl+Alt+K");
-        local.emergency_trigger_mode = Some(EmergencyTriggerMode::Press);
+        local.emergency_trigger_mode = EmergencyTriggerMode::Press;
         let mut gesture =
             EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
         assert!(!gesture.observe(key(29, 1), now));
@@ -601,7 +575,7 @@ mod tests {
     #[test]
     fn zero_durations_are_rejected_by_validation() {
         let mut local = settings("RShift");
-        local.emergency_trigger_mode = Some(EmergencyTriggerMode::Hold);
+        local.emergency_trigger_mode = EmergencyTriggerMode::Hold;
         local.emergency_hold_ms = 0;
         local.emergency_double_tap_ms = 0;
         assert!(local.validate().is_err());
@@ -616,27 +590,27 @@ mod tests {
     #[test]
     fn delayed_modes_do_not_consume_unfired_presses() {
         let mut local = settings("RShift");
-        local.emergency_trigger_mode = Some(EmergencyTriggerMode::Hold);
+        local.emergency_trigger_mode = EmergencyTriggerMode::Hold;
         let gesture =
             EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
         assert!(!gesture.consumes(&key(54, 1)));
         assert!(!gesture.consumes(&key(54, 0)));
 
         let mut local = settings("RShift");
-        local.emergency_trigger_mode = Some(EmergencyTriggerMode::MultiTap);
+        local.emergency_trigger_mode = EmergencyTriggerMode::MultiTap;
         let gesture =
             EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
         assert!(!gesture.consumes(&key(54, 1)));
 
         let mut local = settings("RShift");
-        local.emergency_trigger_mode = Some(EmergencyTriggerMode::Press);
+        local.emergency_trigger_mode = EmergencyTriggerMode::Press;
         let gesture =
             EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
         assert!(gesture.consumes(&key(54, 1)));
         assert!(!gesture.consumes(&key(54, 0)));
 
         let mut local = settings("Ctrl+Alt+K");
-        local.emergency_trigger_mode = Some(EmergencyTriggerMode::Hold);
+        local.emergency_trigger_mode = EmergencyTriggerMode::Hold;
         let gesture =
             EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));
         assert!(!gesture.consumes(&key(37, 1)));
@@ -645,7 +619,7 @@ mod tests {
     #[test]
     fn hold_chord_cancels_when_either_side_modifier_is_released() {
         let mut local = settings("Ctrl+Alt+K");
-        local.emergency_trigger_mode = Some(EmergencyTriggerMode::Hold);
+        local.emergency_trigger_mode = EmergencyTriggerMode::Hold;
         local.emergency_hold_ms = 1000;
         let mut gesture =
             EmergencyGesture::new(EmergencyConfig::from_settings(&local).expect("config"));

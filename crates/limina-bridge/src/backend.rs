@@ -35,7 +35,6 @@ pub enum EffectiveBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteReason {
     Explicit,
-    X11Flag,
     X11Session,
     KdeDesktop,
     GnomeDesktop,
@@ -56,16 +55,12 @@ impl Resolution {
 }
 
 /// Resolve the requested backend. An explicit `--backend` wins over automatic
-/// detection, and the legacy `--x11` alias wins over both.
+/// detection.
 pub fn resolve_backend(
     requested: Backend,
-    x11_flag: bool,
     session_type: Option<&str>,
     current_desktop: Option<&str>,
 ) -> Resolution {
-    if x11_flag {
-        return Resolution::new(EffectiveBackend::X11, RouteReason::X11Flag);
-    }
     match requested {
         Backend::Auto => {
             if is_x11_session(session_type) {
@@ -147,11 +142,10 @@ mod tests {
 
     fn resolve(
         requested: Backend,
-        x11_flag: bool,
         session_type: Option<&str>,
         current_desktop: Option<&str>,
     ) -> Resolution {
-        resolve_backend(requested, x11_flag, session_type, current_desktop)
+        resolve_backend(requested, session_type, current_desktop)
     }
 
     #[test]
@@ -163,7 +157,7 @@ mod tests {
             (Backend::Gnome, EffectiveBackend::Gnome),
             (Backend::None, EffectiveBackend::None),
         ] {
-            let resolution = resolve(requested, false, Some("wayland"), Some("GNOME"));
+            let resolution = resolve(requested, Some("wayland"), Some("GNOME"));
             assert_eq!(resolution.backend, backend, "requested {requested:?}");
             assert_eq!(resolution.reason, RouteReason::Explicit);
         }
@@ -172,45 +166,29 @@ mod tests {
     #[test]
     fn explicit_layer_shell_is_selected_on_any_desktop() {
         for desktop in ["GNOME", "KDE", "sway", "unknown"] {
-            let resolution = resolve(Backend::LayerShell, false, Some("wayland"), Some(desktop));
+            let resolution = resolve(Backend::LayerShell, Some("wayland"), Some(desktop));
             assert_eq!(resolution.backend, EffectiveBackend::LayerShell);
             assert_eq!(resolution.reason, RouteReason::Explicit);
         }
     }
 
     #[test]
-    fn legacy_x11_flag_forces_x11_over_every_backend() {
-        for requested in [
-            Backend::Auto,
-            Backend::Kwin,
-            Backend::X11,
-            Backend::LayerShell,
-            Backend::Gnome,
-            Backend::None,
-        ] {
-            let resolution = resolve(requested, true, Some("wayland"), Some("GNOME"));
-            assert_eq!(resolution.backend, EffectiveBackend::X11);
-            assert_eq!(resolution.reason, RouteReason::X11Flag);
-        }
-    }
-
-    #[test]
     fn auto_uses_x11_for_an_x11_session() {
-        let resolution = resolve(Backend::Auto, false, Some("x11"), Some("GNOME"));
+        let resolution = resolve(Backend::Auto, Some("x11"), Some("GNOME"));
         assert_eq!(resolution.backend, EffectiveBackend::X11);
         assert_eq!(resolution.reason, RouteReason::X11Session);
     }
 
     #[test]
     fn auto_prefers_x11_over_kde() {
-        let resolution = resolve(Backend::Auto, false, Some("X11"), Some("KDE"));
+        let resolution = resolve(Backend::Auto, Some("X11"), Some("KDE"));
         assert_eq!(resolution.backend, EffectiveBackend::X11);
         assert_eq!(resolution.reason, RouteReason::X11Session);
     }
 
     #[test]
     fn auto_prefers_x11_over_layer_shell_desktops() {
-        let resolution = resolve(Backend::Auto, false, Some("x11"), Some("sway"));
+        let resolution = resolve(Backend::Auto, Some("x11"), Some("sway"));
         assert_eq!(resolution.backend, EffectiveBackend::X11);
         assert_eq!(resolution.reason, RouteReason::X11Session);
     }
@@ -218,7 +196,7 @@ mod tests {
     #[test]
     fn auto_uses_kwin_on_kde_desktops() {
         for desktop in ["KDE", "KDE:Plasma", "plasma", "plasma:wayland"] {
-            let resolution = resolve(Backend::Auto, false, Some("wayland"), Some(desktop));
+            let resolution = resolve(Backend::Auto, Some("wayland"), Some(desktop));
             assert_eq!(
                 resolution.backend,
                 EffectiveBackend::Kwin,
@@ -237,7 +215,7 @@ mod tests {
             "GNOME-Classic:GNOME",
             "pop:GNOME",
         ] {
-            let resolution = resolve(Backend::Auto, false, Some("wayland"), Some(desktop));
+            let resolution = resolve(Backend::Auto, Some("wayland"), Some(desktop));
             assert_eq!(
                 resolution.backend,
                 EffectiveBackend::Gnome,
@@ -249,21 +227,21 @@ mod tests {
 
     #[test]
     fn auto_prefers_x11_over_gnome() {
-        let resolution = resolve(Backend::Auto, false, Some("x11"), Some("ubuntu:GNOME"));
+        let resolution = resolve(Backend::Auto, Some("x11"), Some("ubuntu:GNOME"));
         assert_eq!(resolution.backend, EffectiveBackend::X11);
         assert_eq!(resolution.reason, RouteReason::X11Session);
     }
 
     #[test]
     fn auto_falls_back_to_none_on_unsupported_wayland() {
-        let resolution = resolve(Backend::Auto, false, Some("wayland"), Some("MATE"));
+        let resolution = resolve(Backend::Auto, Some("wayland"), Some("MATE"));
         assert_eq!(resolution.backend, EffectiveBackend::None);
         assert_eq!(resolution.reason, RouteReason::UnsupportedDesktop);
     }
 
     #[test]
     fn auto_falls_back_to_none_without_session_metadata() {
-        let resolution = resolve(Backend::Auto, false, None, None);
+        let resolution = resolve(Backend::Auto, None, None);
         assert_eq!(resolution.backend, EffectiveBackend::None);
         assert_eq!(resolution.reason, RouteReason::UnsupportedDesktop);
     }
@@ -287,7 +265,7 @@ mod tests {
             "gamescope",
             "Hyprland:wlroots",
         ] {
-            let resolution = resolve(Backend::Auto, false, Some("wayland"), Some(desktop));
+            let resolution = resolve(Backend::Auto, Some("wayland"), Some(desktop));
             assert_eq!(
                 resolution.backend,
                 EffectiveBackend::LayerShell,
@@ -300,7 +278,7 @@ mod tests {
     #[test]
     fn auto_falls_back_to_none_on_other_wayland_desktops() {
         for desktop in ["X-Cinnamon", "MATE", "unknown"] {
-            let resolution = resolve(Backend::Auto, false, Some("wayland"), Some(desktop));
+            let resolution = resolve(Backend::Auto, Some("wayland"), Some(desktop));
             assert_eq!(
                 resolution.backend,
                 EffectiveBackend::None,

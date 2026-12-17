@@ -64,8 +64,22 @@ fn forward_chain_retargets_the_single_source_session() {
     assert!(b.clear_inbound_if(A, 7).is_some());
 
     let mut c = accept_target_at(C, A, 8);
-    assert_eq!(c.inbound().expect("C is controlled by A").source, A);
-    assert_eq!(c.inbound().expect("C is controlled by A").epoch, 8);
+    assert_eq!(
+        c.inbounds()
+            .first()
+            .copied()
+            .expect("C is controlled by A")
+            .source,
+        A
+    );
+    assert_eq!(
+        c.inbounds()
+            .first()
+            .copied()
+            .expect("C is controlled by A")
+            .epoch,
+        8
+    );
 
     // B -> C -> D uses the same source-owned retarget, never a target-owned
     // outbound.
@@ -79,7 +93,14 @@ fn forward_chain_retargets_the_single_source_session() {
     assert_eq!(old_c.target, C);
     assert!(c.clear_inbound_if(A, 8).is_some());
     let d = accept_target_at(D, A, 9);
-    assert_eq!(d.inbound().expect("D is controlled by A").epoch, 9);
+    assert_eq!(
+        d.inbounds()
+            .first()
+            .copied()
+            .expect("D is controlled by A")
+            .epoch,
+        9
+    );
     assert_eq!(source.outbound().expect("source target").target, D);
     assert_eq!(d_lease.target, D);
 }
@@ -113,7 +134,15 @@ fn reverse_chain_retargets_through_each_entry_edge_and_returns_to_source() {
     assert_eq!(old_d.target, D);
     assert!(d.clear_inbound_if(A, old_d.epoch).is_some());
     let mut c_again_book = accept_target_at(C, A, 10);
-    assert_eq!(c_again_book.inbound().expect("C controlled by A").epoch, 10);
+    assert_eq!(
+        c_again_book
+            .inbounds()
+            .first()
+            .copied()
+            .expect("C controlled by A")
+            .epoch,
+        10
+    );
     assert_eq!(c_again.target, C);
 
     // C's edge back toward B is not the entry edge (it is a different side),
@@ -132,7 +161,15 @@ fn reverse_chain_retargets_through_each_entry_edge_and_returns_to_source() {
             .is_some()
     );
     let mut b_again_book = accept_target_at(B, A, 11);
-    assert_eq!(b_again_book.inbound().expect("B controlled by A").epoch, 11);
+    assert_eq!(
+        b_again_book
+            .inbounds()
+            .first()
+            .copied()
+            .expect("B controlled by A")
+            .epoch,
+        11
+    );
     assert_eq!(b_again.target, B);
 
     // B is adjacent to the source. Crossing toward A is a direct return.

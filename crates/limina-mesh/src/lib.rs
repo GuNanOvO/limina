@@ -20,8 +20,5 @@ pub use stream::validate_snapshot;
 pub const MESH_PORT: u16 = 7381;
 pub const POINTER_UDP_PORT: u16 = udp::UDP_PORT;
 pub const MESH_VERSION: u16 = 9;
-/// Optional Hello capability tokens for additive visual/suppression controls.
-pub const CAP_EDGE_SUPPRESS: &str = "edge-suppress";
-pub const CAP_VISUAL_CUE: &str = "visual-cue";
 /// Package version advertised in the mesh handshake.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");

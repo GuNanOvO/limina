@@ -5,9 +5,8 @@ use crate::model::{Action, DeviceDirectory, Model, input_policy_summary_label, q
 use crate::platform;
 
 use super::views::status::{
-    capture_label, effective_label, inbound_label, legacy_lease_label, lock_access_label,
-    outbound_label, participation_label, peer_error_label, reject_label, session_label,
-    unlock_grace_label,
+    capture_label, effective_label, inbounds_label, lock_access_label, outbound_label,
+    participation_label, peer_error_label, reject_label, session_label, unlock_grace_label,
 };
 
 use super::AgentApp;
@@ -154,11 +153,7 @@ fn diagnostics_fields(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| t(Key::DiagnosticsConnected).to_owned());
     let outbound = outbound_label(status.outbound.as_ref(), &names);
-    let inbound = inbound_label(status.inbound.as_ref(), &names);
-    let lease = match status.lease.as_ref() {
-        Some(lease) => legacy_lease_label(lease, &names),
-        None => t(Key::StatusLeaseNone).to_owned(),
-    };
+    let inbound = inbounds_label(&status.inbounds, &names);
     let rejection = status
         .reject
         .as_ref()
@@ -203,7 +198,6 @@ fn diagnostics_fields(
         ),
         (t(Key::DiagnosticsOutbound).to_owned(), outbound),
         (t(Key::DiagnosticsInbound).to_owned(), inbound),
-        (t(Key::DiagnosticsLease).to_owned(), lease),
         (
             t(Key::DiagnosticsLockGrant).to_owned(),
             lock_access_label(status).to_owned(),
@@ -731,16 +725,16 @@ mod tests {
         set_lang(Lang::En);
         let local = "01".repeat(16);
         let remote = "02".repeat(16);
+        let tablet = "03".repeat(16);
         let lease = limina_ipc::LeaseView {
             target: remote.clone(),
             source: local.clone(),
             epoch: 1,
             remaining_ms: 4_000,
             policy: "local_priority".to_owned(),
-            state: Some("active".to_owned()),
+            state: "active".to_owned(),
         };
         let status = limina_ipc::Status {
-            role: "local".to_owned(),
             presence: "active".to_owned(),
             capture: "on".to_owned(),
             capture_effective: true,
@@ -748,22 +742,39 @@ mod tests {
             local_peer_id: local.clone(),
             local_name: Some("Studio".to_owned()),
             peer: Some(remote.clone()),
-            peers: vec![limina_ipc::PeerView {
-                peer_id: remote.clone(),
-                name: "Laptop".to_owned(),
-                address: None,
-                connected: true,
-            }],
-            outbound: Some(lease.clone()),
-            inbound: Some(limina_ipc::LeaseView {
-                source: remote.clone(),
-                target: local.clone(),
-                epoch: 9,
-                remaining_ms: 2_000,
-                policy: "local_priority".to_owned(),
-                state: Some("provisional".to_owned()),
-            }),
-            lease: Some(lease),
+            peers: vec![
+                limina_ipc::PeerView {
+                    peer_id: remote.clone(),
+                    name: "Laptop".to_owned(),
+                    address: None,
+                    connected: true,
+                },
+                limina_ipc::PeerView {
+                    peer_id: tablet.clone(),
+                    name: "Tablet".to_owned(),
+                    address: None,
+                    connected: true,
+                },
+            ],
+            outbound: Some(lease),
+            inbounds: vec![
+                limina_ipc::LeaseView {
+                    source: remote.clone(),
+                    target: local.clone(),
+                    epoch: 9,
+                    remaining_ms: 2_000,
+                    policy: "local_priority".to_owned(),
+                    state: "provisional".to_owned(),
+                },
+                limina_ipc::LeaseView {
+                    source: tablet.clone(),
+                    target: local.clone(),
+                    epoch: 10,
+                    remaining_ms: 3_000,
+                    policy: "blend".to_owned(),
+                    state: "active".to_owned(),
+                },
+            ],
             reject: Some(limina_ipc::RejectView {
                 peer: remote,
                 epoch: 2,
@@ -816,7 +827,6 @@ mod tests {
             Key::DiagnosticsCaptureEffective,
             Key::DiagnosticsOutbound,
             Key::DiagnosticsInbound,
-            Key::DiagnosticsLease,
             Key::DiagnosticsLockGrant,
             Key::DiagnosticsUnlockWindow,
             Key::DiagnosticsRecentRejection,
@@ -846,16 +856,9 @@ mod tests {
                 .expect("outbound")
                 .contains("Laptop")
         );
-        assert!(
-            value_for(Key::DiagnosticsInbound)
-                .expect("inbound")
-                .contains("Laptop")
-        );
-        assert!(
-            value_for(Key::DiagnosticsLease)
-                .expect("connection")
-                .contains("Studio → Laptop")
-        );
+        let inbound = value_for(Key::DiagnosticsInbound).expect("inbound");
+        assert!(inbound.contains("Laptop"), "inbound details: {inbound}");
+        assert!(inbound.contains("Tablet"), "inbound details: {inbound}");
         assert!(
             value_for(Key::DiagnosticsRecentRejection)
                 .expect("rejection")

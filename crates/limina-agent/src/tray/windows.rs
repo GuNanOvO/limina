@@ -1176,7 +1176,7 @@ mod tests {
         let model = Model {
             server: ServerState {
                 status: limina_ipc::Status {
-                    role: "local".to_owned(),
+                    local_peer_id: "01".repeat(16),
                     local_name: Some("Studio".to_owned()),
                     capture: "on".to_owned(),
                     ..Default::default()

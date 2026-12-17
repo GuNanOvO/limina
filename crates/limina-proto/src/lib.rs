@@ -64,13 +64,6 @@ pub fn peer_id_from_public_key(public_key: &[u8; 32]) -> PeerId {
     PeerId(id)
 }
 
-/// Which side of the link this process is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Role {
-    Controlling,
-    Controlled,
-}
-
 /// Screen side on which the pointer left a machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Side {

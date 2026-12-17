@@ -2,9 +2,10 @@ use super::*;
 use crate::identity::write_private;
 
 /// Trigger mode for the local emergency-focus gesture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EmergencyTriggerMode {
+    #[default]
     Press,
     Hold,
     MultiTap,
@@ -33,17 +34,9 @@ impl EmergencyTriggerMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ConflictMode {
     #[default]
-    #[serde(
-        rename = "exclusive",
-        alias = "local_exclusive",
-        alias = "local-exclusive"
-    )]
+    #[serde(rename = "exclusive")]
     LocalExclusive,
-    #[serde(
-        rename = "blend",
-        alias = "blend_concurrent",
-        alias = "blend-concurrent"
-    )]
+    #[serde(rename = "blend")]
     BlendConcurrent,
 }
 
@@ -56,9 +49,9 @@ impl ConflictMode {
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-            "exclusive" | "local_exclusive" => Some(Self::LocalExclusive),
-            "blend" | "blend_concurrent" => Some(Self::BlendConcurrent),
+        match text.trim().to_ascii_lowercase().as_str() {
+            "exclusive" => Some(Self::LocalExclusive),
+            "blend" => Some(Self::BlendConcurrent),
             _ => None,
         }
     }
@@ -112,11 +105,8 @@ pub struct LocalSettings {
     pub emergency_double_tap_ms: u64,
     #[serde(default)]
     pub emergency_allow_inactive: bool,
-    /// Explicit emergency gesture trigger mode. Missing in legacy files,
-    /// where chord settings remain immediate and single-key settings keep
-    /// their existing hold/double-tap behavior.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub emergency_trigger_mode: Option<EmergencyTriggerMode>,
+    #[serde(default)]
+    pub emergency_trigger_mode: EmergencyTriggerMode,
     #[serde(default = "default_emergency_tap_count")]
     pub emergency_tap_count: u32,
     /// Watchdog configuration.
@@ -151,38 +141,6 @@ fn default_edge_suppress_shortcut() -> String {
 
 fn default_remote_unlock_grace_ms() -> u64 {
     60_000
-}
-
-fn emergency_shortcut_is_single_modifier(shortcut: &str) -> bool {
-    matches!(
-        shortcut.trim().to_ascii_lowercase().as_str(),
-        "ctrl"
-            | "control"
-            | "leftctrl"
-            | "leftcontrol"
-            | "rctrl"
-            | "rightctrl"
-            | "rightcontrol"
-            | "shift"
-            | "leftshift"
-            | "rshift"
-            | "rightshift"
-            | "alt"
-            | "option"
-            | "leftalt"
-            | "ralt"
-            | "rightalt"
-            | "super"
-            | "meta"
-            | "win"
-            | "command"
-            | "cmd"
-            | "leftmeta"
-            | "leftsuper"
-            | "rsuper"
-            | "rightmeta"
-            | "rightsuper"
-    )
 }
 
 fn default_emergency_hold_ms() -> u64 {
@@ -229,7 +187,7 @@ impl Default for LocalSettings {
             emergency_hold_ms: default_emergency_hold_ms(),
             emergency_double_tap_ms: default_emergency_double_tap_ms(),
             emergency_allow_inactive: false,
-            emergency_trigger_mode: None,
+            emergency_trigger_mode: EmergencyTriggerMode::Press,
             emergency_tap_count: default_emergency_tap_count(),
             watchdog_enabled: default_watchdog_enabled(),
             watchdog_timeout_ms: default_watchdog_timeout_ms(),
@@ -248,19 +206,6 @@ impl LocalSettings {
             DEFAULT_EDGE_SUPPRESS_SHORTCUT.to_owned()
         } else {
             shortcut.to_owned()
-        }
-    }
-
-    pub fn effective_emergency_trigger_mode(&self) -> EmergencyTriggerMode {
-        if let Some(mode) = self.emergency_trigger_mode {
-            return mode;
-        }
-        if self.emergency_single_key
-            || emergency_shortcut_is_single_modifier(&self.emergency_shortcut)
-        {
-            EmergencyTriggerMode::Hold
-        } else {
-            EmergencyTriggerMode::Press
         }
     }
 
@@ -292,59 +237,9 @@ impl LocalSettings {
                 expected: CONFIG_SCHEMA_VERSION,
             });
         }
-        let legacy_focus_lock = text.lines().any(|line| {
-            let trimmed = line.trim_start();
-            trimmed
-                .strip_prefix("focus_lock")
-                .is_some_and(|rest| rest.trim_start().starts_with('='))
-        });
-        let mut settings: Self = toml::from_str(&text)?;
-        // Older releases accepted a wider pointer-speed range (0.1..=4.0),
-        // corner deadzones up to 512 px, zero/250..=5000 hold times and zero
-        // double-tap windows. Keep unrelated settings and clamp only those
-        // legacy values instead of discarding the whole file on upgrade.
-        settings.repair_legacy_ranges();
+        let settings: Self = toml::from_str(&text)?;
         settings.validate()?;
-        if legacy_focus_lock {
-            // `focus_lock` was an old persisted focus-lock switch. It must not
-            // survive as an edge-suppression state: rewrite the file without
-            // the legacy key instead of leaving a misleading dormant toggle.
-            let clean = format!(
-                "schema_version = {CONFIG_SCHEMA_VERSION}\n{}",
-                toml::to_string_pretty(&settings)?
-            );
-            write_private(path, clean.as_bytes())?;
-        }
         Ok(settings)
-    }
-
-    fn repair_legacy_ranges(&mut self) {
-        if !self.pointer_scale.is_finite() {
-            self.pointer_scale = 1.0;
-        } else {
-            self.pointer_scale = self.pointer_scale.clamp(0.2, 5.0);
-        }
-        self.corner_deadzone_px = self.corner_deadzone_px.min(128);
-        self.emergency_hold_ms = if self.emergency_hold_ms == 0 {
-            default_emergency_hold_ms()
-        } else {
-            self.emergency_hold_ms.clamp(300, 3000)
-        };
-        self.emergency_double_tap_ms = if self.emergency_double_tap_ms == 0 {
-            default_emergency_double_tap_ms()
-        } else {
-            self.emergency_double_tap_ms.clamp(100, 1000)
-        };
-        self.emergency_tap_count = self.emergency_tap_count.clamp(2, 5);
-        self.watchdog_timeout_ms = self.watchdog_timeout_ms.clamp(500, 60_000);
-        self.watchdog_threshold = self.watchdog_threshold.clamp(1, 100);
-        self.conflict_cooldown_ms = self.conflict_cooldown_ms.min(10_000);
-        if self.edge_suppress_shortcut.trim().is_empty() {
-            self.edge_suppress_shortcut = default_edge_suppress_shortcut();
-        }
-        if !self.allow_admin_windows {
-            self.remote_sas = false;
-        }
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
@@ -461,30 +356,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_focus_lock_is_removed_and_never_becomes_transient_suppress() {
+    fn saved_settings_omit_focus_lock_and_transient_suppress_state() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("settings.toml");
-        std::fs::write(
-            &path,
-            "schema_version = 2\nfocus_lock = true\nedge_dwell_ms = 120\n",
-        )
-        .expect("write legacy settings");
-        let settings = LocalSettings::load(&path).expect("load legacy settings");
-        assert_eq!(settings.edge_dwell_ms, 120);
-        assert_eq!(
-            settings.effective_edge_suppress_shortcut(),
-            DEFAULT_EDGE_SUPPRESS_SHORTCUT
-        );
-        let cleaned = std::fs::read_to_string(&path).expect("read cleaned settings");
-        assert!(!cleaned.contains("focus_lock"), "{cleaned}");
-        assert!(!cleaned.contains("edge_suppressed"), "{cleaned}");
-
+        let path = dir.path().join("saved.toml");
         let settings = LocalSettings {
             edge_suppress_shortcut: "Ctrl+Alt+Shift+F10".to_owned(),
             ..LocalSettings::default()
         };
-        settings.save(dir.path().join("saved.toml")).expect("save");
-        let saved = std::fs::read_to_string(dir.path().join("saved.toml")).expect("saved text");
+        settings.save(&path).expect("save");
+        let saved = std::fs::read_to_string(&path).expect("saved text");
         assert!(saved.contains("edge_suppress_shortcut"));
         assert!(!saved.contains("edge_suppressed"));
         assert!(!saved.contains("focus_lock"));

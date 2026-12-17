@@ -15,7 +15,7 @@ use cli::{Cli, CommandLine, FocusCommand, LeaseCommand, ToggleAction};
 use commands::{
     diag, discover, focus, lease, network, pair, reset, settings, setup, status, topology,
 };
-use support::{fail_for, resolve_socket, send_and_print, send_reply};
+use support::{fail_for, resolve_socket, send_reply};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -29,13 +29,12 @@ async fn main() -> ExitCode {
         } => reset::reset_command(config_dir, yes, keep_identity),
         CommandLine::Discover {
             timeout_secs,
-            timeout,
             interface,
             exclude_interface,
             target,
             json,
         } => {
-            let timeout = discover::effective_timeout(timeout_secs, timeout);
+            let timeout = timeout_secs.unwrap_or(2);
             match discover::discover_peers(timeout, interface, exclude_interface, target, json)
                 .await
             {
@@ -79,12 +78,7 @@ async fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> E
         CommandLine::Peers { json } => status::peers_command(&socket, json),
         CommandLine::Topology { action } => topology::topology_command(&socket, action),
         CommandLine::Network { action } => network::network_command(&socket, action),
-        CommandLine::Pair {
-            action,
-            connect,
-            code,
-            name,
-        } => pair::pair_command(&socket, action, connect, code, name).await,
+        CommandLine::Pair { action } => pair::pair_command(&socket, action).await,
         CommandLine::Focus { action, json } => {
             let json = json
                 || match &action {
@@ -121,14 +115,6 @@ async fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> E
             },
             json,
         ),
-        CommandLine::Suspend => {
-            eprintln!("warning: `suspend` is deprecated; use `capture off`");
-            send_and_print(&socket, &Command::Capture { enabled: false })
-        }
-        CommandLine::Resume => {
-            eprintln!("warning: `resume` is deprecated; use `capture on`");
-            send_and_print(&socket, &Command::Capture { enabled: true })
-        }
         CommandLine::Away { json } => send_reply(&socket, &Command::Away, json),
         CommandLine::ResumeNetwork { json } => send_reply(&socket, &Command::ResumeNetwork, json),
         CommandLine::RemoteUnlock {

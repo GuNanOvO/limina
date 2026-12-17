@@ -329,7 +329,7 @@ pub(super) fn apply_server_status(
         model.control_backend = Some(backend);
     }
     let previous = model.server.status.clone();
-    let was_offline = previous.role.is_empty();
+    let was_offline = previous.local_peer_id.is_empty();
     if previous.active_network.as_deref() != status.active_network.as_deref() {
         model.topology_reset_generation = model.topology_reset_generation.wrapping_add(1);
         model.topology_reset_network = None;

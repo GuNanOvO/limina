@@ -10,7 +10,7 @@ pub struct PeerRecord {
     /// Last announced mesh/session listener port for this peer, independent of
     /// the routing address hint. Zero means unknown.
     pub session_port: u16,
-    /// Network this membership belongs to. Older stores migrate to `legacy`.
+    /// Network this membership belongs to.
     pub network_id: String,
 }
 

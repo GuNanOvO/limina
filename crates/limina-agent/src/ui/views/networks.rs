@@ -110,7 +110,6 @@ mod tests {
         Model {
             server: ServerState {
                 status: limina_ipc::Status {
-                    role: "local".to_owned(),
                     active_network: Some("net-1".to_owned()),
                     networks: vec![
                         limina_ipc::NetworkView {

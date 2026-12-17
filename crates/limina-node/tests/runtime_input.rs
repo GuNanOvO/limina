@@ -57,13 +57,21 @@ fn capture_off_target_accepts_inbound_and_can_return_it() {
         .clear_inbound_if(A, 7)
         .expect("the target can return the lease");
     assert_eq!(returned, inbound);
-    assert!(target.inbound().is_none());
+    assert!(target.inbounds().first().copied().is_none());
     assert_eq!(
         target.inbound_allows(A, 7, 1_002),
         Err(RejectReason::NoLease)
     );
     assert!(target.clear_inbound_if(A, 7).is_none());
-    assert!(project_focus(B, LOCAL_GENERATION, target.outbound(), target.inbound()).is_local(B));
+    assert!(
+        project_focus(
+            B,
+            LOCAL_GENERATION,
+            target.outbound(),
+            target.inbounds().first().copied()
+        )
+        .is_local(B)
+    );
 }
 
 #[test]
@@ -77,7 +85,7 @@ fn local_input_preempts_only_inbound_and_never_takes_over_the_source() {
         .expect("local input preempts the inbound lease");
     assert_eq!(revoked.source, A);
     assert_eq!(revoked.epoch, 7);
-    assert!(target.inbound().is_none());
+    assert!(target.inbounds().first().copied().is_none());
     assert_eq!(
         target.inbound_allows(A, 7, 1_101),
         Err(RejectReason::NoLease)
@@ -86,7 +94,15 @@ fn local_input_preempts_only_inbound_and_never_takes_over_the_source() {
     target.record_rejection(A, 7, "LocalInput");
     assert_eq!(target.rejection(), Some((A, 7, "LocalInput")));
     assert!(target.outbound().is_none());
-    assert!(project_focus(B, LOCAL_GENERATION, target.outbound(), target.inbound()).is_local(B));
+    assert!(
+        project_focus(
+            B,
+            LOCAL_GENERATION,
+            target.outbound(),
+            target.inbounds().first().copied()
+        )
+        .is_local(B)
+    );
 
     let mut source = LeaseBook::new();
     source
@@ -188,18 +204,39 @@ fn reciprocal_claims_converge_on_the_smaller_peer_for_both_orders() {
             A
         );
 
-        assert!(a.inbound().is_none());
+        assert!(a.inbounds().first().copied().is_none());
         assert_eq!(a.outbound().expect("A keeps its outbound").target, B);
         assert!(b.outbound().is_none());
-        assert_eq!(b.inbound().expect("B keeps A's inbound").source, A);
+        assert_eq!(
+            b.inbounds()
+                .first()
+                .copied()
+                .expect("B keeps A's inbound")
+                .source,
+            A
+        );
 
         a.activate_outbound(B, 7, 1_100, TTL_MS)
             .expect("B acknowledges A's claim");
         assert_eq!(
-            project_focus(A, LOCAL_GENERATION, a.outbound(), a.inbound()).owner,
+            project_focus(
+                A,
+                LOCAL_GENERATION,
+                a.outbound(),
+                a.inbounds().first().copied()
+            )
+            .owner,
             B
         );
-        assert!(project_focus(B, LOCAL_GENERATION, b.outbound(), b.inbound()).is_local(B));
+        assert!(
+            project_focus(
+                B,
+                LOCAL_GENERATION,
+                b.outbound(),
+                b.inbounds().first().copied()
+            )
+            .is_local(B)
+        );
     }
 }
 
@@ -212,7 +249,15 @@ fn a_second_source_gets_lease_busy_and_the_first_keeps_the_target() {
         target.accept_claim(B, A, 4, 1_010, TTL_MS),
         Err(RejectReason::LeaseBusy)
     );
-    assert_eq!(target.inbound().expect("C keeps the lease").source, C);
+    assert_eq!(
+        target
+            .inbounds()
+            .first()
+            .copied()
+            .expect("C keeps the lease")
+            .source,
+        C
+    );
     assert_eq!(
         target.inbound_allows(A, 4, 1_011),
         Err(RejectReason::SourceMismatch)
@@ -240,7 +285,14 @@ fn disconnect_clears_only_leases_touching_that_peer() {
     assert!(book.outbound().is_none());
 
     accept(&mut book, A, C, 3, 1_100);
-    assert_eq!(book.inbound().expect("C's inbound").source, C);
+    assert_eq!(
+        book.inbounds()
+            .first()
+            .copied()
+            .expect("C's inbound")
+            .source,
+        C
+    );
     assert_eq!(
         book.inbound_allows(B, 7, 1_100),
         Err(RejectReason::SourceMismatch),
@@ -248,12 +300,20 @@ fn disconnect_clears_only_leases_touching_that_peer() {
     );
     assert!(book.inbound_allows(C, 3, 1_100).is_ok());
 
-    let inbound = book.inbound().expect("inbound from C");
+    let inbound = book.inbounds().first().copied().expect("inbound from C");
     book.clear_inbound_if(inbound.source, inbound.epoch)
         .expect("C's disconnect clears the inbound");
-    assert!(book.inbound().is_none());
+    assert!(book.inbounds().first().copied().is_none());
     assert!(book.outbound().is_none());
     assert_eq!(book.inbound_allows(C, 3, 1_200), Err(RejectReason::NoLease));
     assert_eq!(book.inbound_allows(B, 7, 1_200), Err(RejectReason::NoLease));
-    assert!(project_focus(A, LOCAL_GENERATION, book.outbound(), book.inbound()).is_local(A));
+    assert!(
+        project_focus(
+            A,
+            LOCAL_GENERATION,
+            book.outbound(),
+            book.inbounds().first().copied()
+        )
+        .is_local(A)
+    );
 }

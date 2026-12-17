@@ -18,16 +18,8 @@ fn lease_lines(status: &Status) -> Vec<String> {
         )),
         None => lines.push("outbound: none".to_owned()),
     }
-    match status.inbound.as_ref() {
-        Some(lease) => lines.push(format!(
-            "inbound: {} epoch {} ({} ms, {}{})",
-            device_label(status, &lease.source),
-            lease.epoch,
-            lease.remaining_ms,
-            lease.policy,
-            lease_state_suffix(lease)
-        )),
-        None => lines.push("inbound: none".to_owned()),
+    if status.inbounds.is_empty() {
+        lines.push("inbounds: none".to_owned());
     }
     for lease in &status.inbounds {
         lines.push(format!(
@@ -38,19 +30,6 @@ fn lease_lines(status: &Status) -> Vec<String> {
             lease.policy,
             lease_state_suffix(lease)
         ));
-    }
-    match status.lease.as_ref() {
-        Some(lease) => {
-            lines.push(format!("target: {}", device_label(status, &lease.target)));
-            lines.push(format!("source: {}", device_label(status, &lease.source)));
-            lines.push(format!("epoch: {}", lease.epoch));
-            if let Some(state) = lease.state.as_deref() {
-                lines.push(format!("state: {state}"));
-            }
-            lines.push(format!("remaining: {} ms", lease.remaining_ms));
-            lines.push(format!("policy: {}", lease.policy));
-        }
-        None => lines.push("lease: none".to_owned()),
     }
     match status.reject.as_ref() {
         Some(reject) => lines.push(format!(
@@ -74,9 +53,7 @@ pub(crate) fn lease_status(socket: &Path, json: bool) -> ExitCode {
     if json {
         return json_or_fail(&serde_json::json!({
             "outbound": status.outbound,
-            "inbound": status.inbound,
             "inbounds": status.inbounds,
-            "lease": status.lease,
             "reject": status.reject,
             "presence": status.presence,
             "capture": status.capture,
@@ -101,11 +78,10 @@ mod tests {
             epoch: 4,
             remaining_ms: 500,
             policy: "local_priority".to_owned(),
-            state: Some("active".to_owned()),
+            state: "active".to_owned(),
         };
         let status = Status {
-            outbound: Some(lease.clone()),
-            lease: Some(lease),
+            outbound: Some(lease),
             presence: "active".to_owned(),
             capture: "on".to_owned(),
             ..Status::default()
@@ -116,7 +92,7 @@ mod tests {
                 .iter()
                 .any(|line| line == "outbound: desk epoch 4 (500 ms, local_priority, active)")
         );
-        assert!(lines.iter().any(|line| line == "remaining: 500 ms"));
+        assert!(lines.iter().any(|line| line == "inbounds: none"));
         assert!(lines.iter().any(|line| line == "presence: active"));
         assert!(lines.iter().all(|line| !line.contains(":  ")));
     }

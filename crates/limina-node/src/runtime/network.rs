@@ -1023,9 +1023,7 @@ impl Runtime {
                 address,
                 session_port,
                 incoming,
-                capabilities,
             } => {
-                self.network.peer_capabilities.insert(peer, capabilities);
                 self.on_connected(peer, peer_name, network, address, session_port, incoming)
                     .await
             }
@@ -2264,18 +2262,6 @@ impl Runtime {
                 source,
                 epoch,
             } => self.on_heartbeat(peer, target, source, epoch).await,
-            MeshMessage::Focus {
-                owner, generation, ..
-            } => {
-                // Compatibility hint only. Routing, warp, and entry-edge
-                // suppression all come from the per-target lease messages, so
-                // an old Focus broadcast must never create or clear a lease.
-                tracing::trace!(target: "limina_node::runtime", peer = %hex(&peer.0), %owner, generation, "ignoring focus hint");
-            }
-            MeshMessage::Placement { .. } => {
-                // Legacy placement gossip was a remote layout mutation channel.
-                // Topology is authoritative now.
-            }
             MeshMessage::NetworkSnapshot {
                 network,
                 epoch,

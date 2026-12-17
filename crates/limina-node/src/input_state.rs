@@ -484,12 +484,6 @@ impl LeaseBook {
         self.outbound
     }
 
-    /// Compatibility accessor for older single-inbound callers. Multi-source
-    /// callers should use `inbounds` or `inbound_for`.
-    pub fn inbound(&self) -> Option<InboundLease> {
-        self.inbounds.first().copied()
-    }
-
     pub fn inbounds(&self) -> &[InboundLease] {
         &self.inbounds
     }
@@ -801,17 +795,6 @@ impl LeaseBook {
             return Err(RejectReason::NoLease);
         }
         Ok(*lease)
-    }
-
-    /// Clear every inbound lease. Returns the first for compatibility with
-    /// single-lease callers; use `clear_inbounds` to notify all sources.
-    pub fn clear_inbound(&mut self) -> Option<InboundLease> {
-        let mut leases = self.clear_inbounds();
-        if leases.is_empty() {
-            None
-        } else {
-            Some(leases.remove(0))
-        }
     }
 
     pub fn clear_inbounds(&mut self) -> Vec<InboundLease> {
@@ -1262,7 +1245,7 @@ mod tests {
         book.accept_claim(B, A, 4, 0, 100).expect("lease");
         assert!(book.clear_inbound_if(A, 3).is_none());
         assert!(book.clear_inbound_if(A, 4).is_some());
-        assert!(book.inbound().is_none());
+        assert!(book.inbounds().first().copied().is_none());
         assert!(book.clear_inbound_if(A, 4).is_none());
     }
 
@@ -1458,7 +1441,7 @@ mod tests {
         assert!(book.has_active_inbound(14));
         assert!(!book.has_active_inbound(15));
         book.clear_leases();
-        assert!(book.inbound().is_none());
+        assert!(book.inbounds().first().copied().is_none());
     }
 
     #[test]
@@ -1521,7 +1504,10 @@ mod tests {
             book.accept_claim(B, A, 8, 10, 100),
             Err(RejectReason::StaleEpoch)
         );
-        assert_eq!(book.inbound().map(|lease| lease.epoch), Some(9));
+        assert_eq!(
+            book.inbounds().first().copied().map(|lease| lease.epoch),
+            Some(9)
+        );
     }
 
     #[test]
@@ -1543,7 +1529,10 @@ mod tests {
         let accepted = larger.accept_claim(B, A, 4, 10, 100).expect("claim");
         assert_eq!(accepted.cancelled_outbound, Some(own));
         assert!(larger.outbound().is_none());
-        assert_eq!(larger.inbound().map(|lease| lease.source), Some(A));
+        assert_eq!(
+            larger.inbounds().first().copied().map(|lease| lease.source),
+            Some(A)
+        );
     }
 
     #[test]
@@ -1557,7 +1546,7 @@ mod tests {
             Err(RejectReason::LeaseBusy)
         );
         assert_eq!(book.outbound().map(|lease| lease.target), Some(C));
-        assert!(book.inbound().is_none());
+        assert!(book.inbounds().first().copied().is_none());
 
         // A node already acting as a target may not open its own outbound.
         let mut book = LeaseBook::new();
@@ -1890,7 +1879,7 @@ mod tests {
             .revoke_inbound_for_local_input(120, 50)
             .expect("revoked");
         assert_eq!(revoked.source, A);
-        assert!(book.inbound().is_none());
+        assert!(book.inbounds().first().copied().is_none());
         assert_eq!(book.cooldown_until_ms(), Some(170));
         assert_eq!(
             book.accept_claim(B, A, 5, 130, 100),
@@ -1985,7 +1974,10 @@ mod tests {
             Err(RejectReason::LeaseBusy)
         );
         assert_eq!(book.inbounds().len(), 1);
-        assert_eq!(book.inbound().map(|lease| lease.source), Some(A));
+        assert_eq!(
+            book.inbounds().first().copied().map(|lease| lease.source),
+            Some(A)
+        );
         assert!(book.inbound_for(C).is_none());
     }
 

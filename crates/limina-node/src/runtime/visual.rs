@@ -51,15 +51,6 @@ pub(super) async fn identify_target(
                 let _ = reply.send(Reply::error("device is not connected"));
                 return;
             }
-            if !runtime
-                .network
-                .peer_capabilities
-                .get(&peer)
-                .is_some_and(|caps| caps.iter().any(|cap| cap == limina_mesh::CAP_VISUAL_CUE))
-            {
-                let _ = reply.send(Reply::error("device does not support visual cues"));
-                return;
-            }
             runtime
                 .mesh
                 .send(peer, MeshMessage::IdentifyScreen { target, output })

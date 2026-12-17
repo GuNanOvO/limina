@@ -271,7 +271,7 @@ mod tests {
         Model {
             server: ServerState {
                 status: limina_ipc::Status {
-                    role: "local".to_owned(),
+                    local_peer_id: "01".repeat(16),
                     capture: capture.to_owned(),
                     ..Default::default()
                 },

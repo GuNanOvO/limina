@@ -33,9 +33,6 @@ struct Args {
     /// Desktop integration backend.
     #[arg(long, value_enum, default_value_t = Backend::Auto)]
     backend: Backend,
-    /// Compatibility alias for --backend x11.
-    #[arg(long)]
-    x11: bool,
     /// X11 edge repeat interval in milliseconds.
     #[arg(long, default_value_t = 40)]
     edge_repeat_ms: u64,
@@ -160,7 +157,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let current_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
     let resolution = resolve_backend(
         args.backend,
-        args.x11,
         session_type.as_deref(),
         current_desktop.as_deref(),
     );
@@ -248,13 +244,12 @@ mod tests {
         assert!(args.socket.is_none());
         assert_eq!(args.bus_name, "org.limina.Bridge");
         assert_eq!(args.backend, Backend::Auto);
-        assert!(!args.x11);
         assert_eq!(args.edge_repeat_ms, 40);
         assert!(!args.clipboard);
     }
 
     #[test]
-    fn args_parse_socket_bus_name_x11_and_repeat() {
+    fn args_parse_socket_bus_name_backend_and_repeat() {
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("control.sock");
         let socket_arg = socket.to_str().expect("utf-8 temp path");
@@ -264,7 +259,8 @@ mod tests {
             socket_arg,
             "--bus-name",
             "org.example.Bridge",
-            "--x11",
+            "--backend",
+            "x11",
             "--edge-repeat-ms",
             "125",
             "--clipboard",
@@ -272,9 +268,10 @@ mod tests {
         .expect("explicit options parse");
         assert_eq!(args.socket.as_deref(), Some(socket.as_path()));
         assert_eq!(args.bus_name, "org.example.Bridge");
-        assert!(args.x11);
+        assert_eq!(args.backend, Backend::X11);
         assert_eq!(args.edge_repeat_ms, 125);
         assert!(args.clipboard);
+        assert!(parse_args(&["limina-bridge", "--x11"]).is_err());
     }
 
     #[test]
