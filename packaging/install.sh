@@ -92,16 +92,6 @@ if [ ! -f /etc/limina/limina.env ]; then
     } | sudo tee /etc/limina/limina.env >/dev/null
     echo "Wrote /etc/limina/limina.env for symmetric node $TARGET_USER."
 fi
-if grep -q -- '--role' /etc/limina/limina.env; then
-    SEAT="$(sed -n 's/^LIMINA_SEAT=//p' /etc/limina/limina.env | head -1)"
-    {
-        echo "LIMINA_TARGET_UID=$TARGET_UID"
-        echo "LIMINA_SEAT=${SEAT:-seat0}"
-        echo "LIMINAD_ARGS=--listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382 --discovery"
-    } | sudo tee /etc/limina/limina.env >/dev/null
-    sudo rm -f /var/lib/limina/peers.toml /var/lib/limina/peers.lock /var/lib/limina/layout.json
-    echo "Migrated the old role configuration; pair the nodes again."
-fi
 if ! grep -q '^LIMINA_TARGET_UID=' /etc/limina/limina.env; then
     echo "LIMINA_TARGET_UID=$TARGET_UID" | sudo tee -a /etc/limina/limina.env >/dev/null
 fi
@@ -110,17 +100,20 @@ if ! grep -q '^LIMINA_SEAT=' /etc/limina/limina.env; then
 fi
 
 # Remove the old per-user daemon unit: the daemon now owns the TLS key and
-# peer pins in /var/lib/limina, outside the desktop user's reach.
+# peer pins in /var/lib/limina, outside the desktop user's reach. Also drop
+# early copies of the tray/bridge units from the user config directory so
+# they cannot shadow the system-installed /usr/lib/systemd/user units.
 if [ -f "$TARGET_HOME/.config/systemd/user/limina.service" ]; then
     sudo -u "$TARGET_USER" XDG_RUNTIME_DIR="/run/user/$TARGET_UID" \
         systemctl --user disable --now limina 2>/dev/null || true
-    rm -f "$TARGET_HOME/.config/systemd/user/limina.service"
 fi
+rm -f "$TARGET_HOME/.config/systemd/user/limina.service" \
+    "$TARGET_HOME/.config/systemd/user/limina-bridge.service" \
+    "$TARGET_HOME/.config/systemd/user/limina-agent.service"
 
-install -d -o "$TARGET_USER" -g "$TARGET_GID" "$TARGET_HOME/.config/systemd/user"
+sudo install -Dm644 packaging/systemd/limina-bridge.service /usr/lib/systemd/user/limina-bridge.service
+sudo install -Dm644 packaging/systemd/limina-agent.service /usr/lib/systemd/user/limina-agent.service
 install -d -o "$TARGET_USER" -g "$TARGET_GID" "$TARGET_HOME/.local/share/kwin/scripts/limina-edge"
-install -Dm644 -o "$TARGET_USER" -g "$TARGET_GID" packaging/systemd/limina-bridge.service "$TARGET_HOME/.config/systemd/user/limina-bridge.service"
-install -Dm644 -o "$TARGET_USER" -g "$TARGET_GID" packaging/systemd/limina-agent.service "$TARGET_HOME/.config/systemd/user/limina-agent.service"
 cp -r assets/kwin/limina/. "$TARGET_HOME/.local/share/kwin/scripts/limina-edge/"
 chown -R "$TARGET_USER:$TARGET_GID" "$TARGET_HOME/.local/share/kwin/scripts/limina-edge"
 

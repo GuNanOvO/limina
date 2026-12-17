@@ -2,11 +2,12 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
-VERSION="${VERSION:-0.3.25}"
+VERSION="${VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
+VERSION="${VERSION#v}"
 ARCH="${ARCH:-amd64}"
-DEB="$ROOT/dist/deb/limina_${VERSION}_${ARCH}.deb"
+DEB="$ROOT/dist/packages/limina_${VERSION}_${ARCH}.deb"
 REPO="$ROOT/dist/apt"
-[ -f "$DEB" ] || { echo "build the .deb first: packaging/deb/build.sh" >&2; exit 1; }
+[ -f "$DEB" ] || { echo "build the .deb first: packaging/nfpm/build.sh" >&2; exit 1; }
 
 rm -rf "$REPO"
 mkdir -p "$REPO/pool/main/l/limina"

@@ -37,7 +37,9 @@ install -d -m 0700 -o limina -g limina /var/lib/limina
 install -d -m 0755 -o limina -g limina /run/limina
 install -d -m 0755 -o limina-helper -g limina-helper /run/limina-helper
 install -d -m 0755 /etc/limina
-chown limina:limina /var/lib/limina
+# State written by older packages or the daemon itself can be root-owned after
+# an upgrade; keep the whole state directory private to the daemon user.
+chown -R limina:limina /var/lib/limina
 chmod 0700 /var/lib/limina
 chown limina:limina /run/limina
 chmod 0755 /run/limina
@@ -56,45 +58,117 @@ if command -v udevadm >/dev/null 2>&1; then
     udevadm trigger --name-match=/dev/uinput --action=change >/dev/null 2>&1 || true
 fi
 
-# Old packages supported controller/controlled roles; current liminad does
-# not accept --role. Migrate the env file before restarting the daemon, and
-# clear peer/layout state that belonged to the old role model.
-if [ -f /etc/limina/limina.env ] && grep -q -- '--role' /etc/limina/limina.env; then
-    TARGET_UID="$(sed -n 's/^LIMINA_TARGET_UID=//p' /etc/limina/limina.env | head -1)"
-    SEAT="$(sed -n 's/^LIMINA_SEAT=//p' /etc/limina/limina.env | head -1)"
-    {
-        echo "LIMINA_TARGET_UID=${TARGET_UID:-1000}"
-        echo "LIMINA_SEAT=${SEAT:-seat0}"
-        echo "LIMINAD_ARGS=--listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382 --discovery"
-    } > /etc/limina/limina.env
-    chmod 0644 /etc/limina/limina.env
-    rm -f /var/lib/limina/peers.toml /var/lib/limina/peers.lock /var/lib/limina/layout.json
-    echo "Migrated the old role configuration; pair the nodes again."
+# Resolve the configured desktop user once. An empty/invalid LIMINA_TARGET_UID
+# must never fall back to UID 1000 and touch an unrelated account or probe
+# "/run/user//bus".
+TARGET_UID=""
+TARGET_USER=""
+TARGET_HOME=""
+TARGET_GROUP=""
+if [ -f /etc/limina/limina.env ]; then
+    TARGET_UID="$(sed -n 's/^LIMINA_TARGET_UID=//p' /etc/limina/limina.env | head -1 | tr -d '\r')"
+    case "$TARGET_UID" in
+        ''|0|*[!0-9]*) TARGET_UID="" ;;
+    esac
+    if [ -n "$TARGET_UID" ]; then
+        TARGET_PASSWD="$(getent passwd "$TARGET_UID" 2>/dev/null || true)"
+        TARGET_USER="$(printf '%s\n' "$TARGET_PASSWD" | cut -d: -f1)"
+        TARGET_HOME="$(printf '%s\n' "$TARGET_PASSWD" | cut -d: -f6)"
+        if [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != root ] \
+            && [ -n "$TARGET_HOME" ] && [ "$TARGET_HOME" != / ]; then
+            TARGET_GROUP="$(id -gn "$TARGET_USER" 2>/dev/null || true)"
+        else
+            TARGET_UID=""
+            TARGET_USER=""
+            TARGET_HOME=""
+            TARGET_GROUP=""
+        fi
+    fi
+fi
+
+run_as_target() {
+    sudo -u "$TARGET_USER" env \
+        HOME="$TARGET_HOME" \
+        XDG_CONFIG_HOME="$TARGET_HOME/.config" \
+        XDG_RUNTIME_DIR="/run/user/$TARGET_UID" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus" \
+        "$@"
+}
+
+USER_BUS=0
+if [ -n "$TARGET_UID" ] && [ -S "/run/user/$TARGET_UID/bus" ] \
+    && command -v sudo >/dev/null 2>&1 \
+    && command -v systemctl >/dev/null 2>&1; then
+    USER_BUS=1
+fi
+
+user_systemctl() {
+    run_as_target systemctl --user "$@"
+}
+
+AGENT_WAS_RUNNING=0
+BRIDGE_WAS_RUNNING=0
+if [ -n "$TARGET_USER" ]; then
+    # Early source installs copied unit files into ~/.config/systemd/user,
+    # which shadow the packaged /usr/lib/systemd/user units forever. Remove
+    # those copies for the configured target desktop user only.
+    USER_UNIT_DIR="$TARGET_HOME/.config/systemd/user"
+    rm -f "$USER_UNIT_DIR/limina-agent.service" \
+        "$USER_UNIT_DIR/limina-bridge.service" \
+        "$USER_UNIT_DIR/limina.service"
+
+    if [ "$USER_BUS" = 1 ]; then
+        if user_systemctl is-active --quiet limina-agent.service 2>/dev/null; then
+            AGENT_WAS_RUNNING=1
+        fi
+        if user_systemctl is-active --quiet limina-bridge.service 2>/dev/null; then
+            BRIDGE_WAS_RUNNING=1
+        fi
+    fi
+    if [ -n "$TARGET_UID" ] && command -v pgrep >/dev/null 2>&1; then
+        if pgrep -u "$TARGET_UID" -x limina-agent >/dev/null 2>&1; then
+            AGENT_WAS_RUNNING=1
+        fi
+        if pgrep -u "$TARGET_UID" -x limina-bridge >/dev/null 2>&1; then
+            BRIDGE_WAS_RUNNING=1
+        fi
+    fi
+fi
+
+# A package upgrade must not leave the previous tray or bridge holding a stale
+# control connection or capture lease. Stop user units first, then ask any
+# manually started instances to exit before the new units are started.
+if [ "$USER_BUS" = 1 ] && { [ "$AGENT_WAS_RUNNING" = 1 ] || [ "$BRIDGE_WAS_RUNNING" = 1 ]; }; then
+    user_systemctl stop limina-agent.service limina-bridge.service >/dev/null 2>&1 || true
+fi
+if [ -n "$TARGET_UID" ] && command -v pkill >/dev/null 2>&1; then
+    pkill -TERM -u "$TARGET_UID" -x limina-agent >/dev/null 2>&1 || true
+    pkill -TERM -u "$TARGET_UID" -x limina-bridge >/dev/null 2>&1 || true
+    if command -v pgrep >/dev/null 2>&1; then
+        i=0
+        while pgrep -u "$TARGET_UID" -x limina-agent >/dev/null 2>&1 \
+            || pgrep -u "$TARGET_UID" -x limina-bridge >/dev/null 2>&1; do
+            i=$((i + 1))
+            [ "$i" -ge 20 ] && break
+            sleep 0.1
+        done
+    fi
+    pkill -KILL -u "$TARGET_UID" -x limina-agent >/dev/null 2>&1 || true
+    pkill -KILL -u "$TARGET_UID" -x limina-bridge >/dev/null 2>&1 || true
 fi
 
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
 
-    # Migrate an old directly enabled helper service to socket activation.
-    # limina-helper.service is static, so is-enabled reports "static" with
-    # exit 0 even on a fresh install. Use the old wants symlink (or an active
-    # legacy process) as the actual migration signal.
-    if [ -L /etc/systemd/system/multi-user.target.wants/limina-helper.service ] \
-        || systemctl is-active --quiet limina-helper.service 2>/dev/null; then
-        systemctl disable limina-helper.service >/dev/null 2>&1 || true
-        systemctl stop limina-helper.service >/dev/null 2>&1 || true
-        systemctl enable limina-helper.socket >/dev/null 2>&1 || true
-        systemctl restart limina-helper.socket >/dev/null 2>&1 || true
-    fi
-
     # Preserve the pre-upgrade state. A fresh package install must not enable
     # or start anything; limina-setup performs the explicit first-run step.
-    if systemctl is-enabled --quiet limina-helper.socket 2>/dev/null; then
-        systemctl enable limina-helper.socket >/dev/null 2>&1 || true
+    # The helper is socket-activated; never stop a healthy helper service here.
+    if systemctl is-enabled --quiet limina-helper.socket 2>/dev/null \
+        || systemctl is-active --quiet limina-helper.socket 2>/dev/null; then
+        if systemctl is-enabled --quiet limina-helper.socket 2>/dev/null; then
+            systemctl enable limina-helper.socket >/dev/null 2>&1 || true
+        fi
         systemctl try-restart limina-helper.socket >/dev/null 2>&1 || true
-    fi
-    if systemctl is-active --quiet limina-helper.service 2>/dev/null; then
-        systemctl try-restart limina-helper.service >/dev/null 2>&1 || true
     fi
     if systemctl is-enabled --quiet limina-system.service 2>/dev/null \
         || systemctl is-active --quiet limina-system.service 2>/dev/null; then
@@ -103,43 +177,46 @@ if command -v systemctl >/dev/null 2>&1; then
     fi
 fi
 
-# Refresh the user-facing pieces only when an explicit target desktop UID has
-# been configured. The package manager runs as root; never start a user unit
-# for an unrelated account.
-if [ -f /etc/limina/limina.env ]; then
-    TARGET_UID="$(sed -n 's/^LIMINA_TARGET_UID=//p' /etc/limina/limina.env | head -1)"
-    TARGET_USER="$(getent passwd "${TARGET_UID:-1000}" | cut -d: -f1)"
-    TARGET_HOME="$(getent passwd "${TARGET_UID:-1000}" | cut -d: -f6)"
-    TARGET_GROUP="$(id -gn "$TARGET_USER" 2>/dev/null || true)"
-    if [ -n "$TARGET_USER" ] && [ -n "$TARGET_HOME" ]; then
-        KWIN_SRC=/usr/share/limina/kwin/limina-edge
-        if [ -d "$KWIN_SRC" ]; then
-            KWIN_DIR="$TARGET_HOME/.local/share/kwin/scripts/limina-edge"
-            install -d -m 0755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$TARGET_HOME/.local/share/kwin/scripts"
-            install -d -m 0755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$KWIN_DIR"
-            cp -r "$KWIN_SRC/." "$KWIN_DIR/"
-            chown -R "$TARGET_USER:$TARGET_GROUP" "$KWIN_DIR"
-        fi
+if [ -n "$TARGET_USER" ]; then
+    KWIN_SRC=/usr/share/limina/kwin/limina-edge
+    if [ -d "$KWIN_SRC" ]; then
+        KWIN_DIR="$TARGET_HOME/.local/share/kwin/scripts/limina-edge"
+        install -d -m 0755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$TARGET_HOME/.local/share/kwin/scripts"
+        install -d -m 0755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$KWIN_DIR"
+        cp -r "$KWIN_SRC/." "$KWIN_DIR/"
+        chown -R "$TARGET_USER:$TARGET_GROUP" "$KWIN_DIR"
+    fi
 
-        if [ -S "/run/user/$TARGET_UID/bus" ] && command -v sudo >/dev/null 2>&1; then
-            user_systemctl() {
-                sudo -u "$TARGET_USER" env \
-                    XDG_RUNTIME_DIR="/run/user/$TARGET_UID" \
-                    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus" \
-                    systemctl --user "$@"
-            }
-            user_systemctl daemon-reload >/dev/null 2>&1 || true
-            user_systemctl try-restart limina-agent.service limina-bridge.service >/dev/null 2>&1 || true
-            if command -v qdbus6 >/dev/null 2>&1; then
-                sudo -u "$TARGET_USER" env \
-                    XDG_RUNTIME_DIR="/run/user/$TARGET_UID" \
-                    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus" \
-                    qdbus6 org.kde.KWin /Scripting unloadScript limina-edge >/dev/null 2>&1 || true
-                sudo -u "$TARGET_USER" env \
-                    XDG_RUNTIME_DIR="/run/user/$TARGET_UID" \
-                    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TARGET_UID/bus" \
-                    qdbus6 org.kde.KWin /Scripting start >/dev/null 2>&1 || true
+    if command -v kwriteconfig6 >/dev/null 2>&1; then
+        KWIN_CONFIG="$TARGET_HOME/.config"
+        install -d -m 0755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$KWIN_CONFIG"
+        if command -v sudo >/dev/null 2>&1; then
+            if ! run_as_target kwriteconfig6 --file kwinrc --group Plugins \
+                --key limina-edgeEnabled true >/dev/null 2>&1; then
+                env HOME="$TARGET_HOME" XDG_CONFIG_HOME="$KWIN_CONFIG" \
+                    kwriteconfig6 --file kwinrc --group Plugins \
+                    --key limina-edgeEnabled true >/dev/null 2>&1 || true
             fi
+        else
+            env HOME="$TARGET_HOME" XDG_CONFIG_HOME="$KWIN_CONFIG" \
+                kwriteconfig6 --file kwinrc --group Plugins \
+                --key limina-edgeEnabled true >/dev/null 2>&1 || true
+        fi
+        chown "$TARGET_USER:$TARGET_GROUP" "$KWIN_CONFIG/kwinrc" 2>/dev/null || true
+    fi
+
+    if [ "$USER_BUS" = 1 ]; then
+        user_systemctl daemon-reload >/dev/null 2>&1 || true
+        if [ "$BRIDGE_WAS_RUNNING" = 1 ]; then
+            user_systemctl start limina-bridge.service >/dev/null 2>&1 || true
+        fi
+        if [ "$AGENT_WAS_RUNNING" = 1 ]; then
+            user_systemctl start limina-agent.service >/dev/null 2>&1 || true
+        fi
+        if command -v qdbus6 >/dev/null 2>&1; then
+            run_as_target qdbus6 org.kde.KWin /Scripting unloadScript limina-edge >/dev/null 2>&1 || true
+            run_as_target qdbus6 org.kde.KWin /Scripting start >/dev/null 2>&1 || true
+            run_as_target qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure >/dev/null 2>&1 || true
         fi
     fi
 fi

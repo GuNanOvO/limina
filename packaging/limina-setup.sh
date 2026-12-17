@@ -24,23 +24,105 @@ SEAT="${LIMINA_SEAT:-seat0}"
 # This build has no controller/controlled role. Every node uses the same
 # symmetric mesh configuration; peers are added later through pairing.
 ARGS="--listen 0.0.0.0:7381 --pair-listen 0.0.0.0:7382 --discovery"
+ENV_FILE=/etc/limina/limina.env
 
 install -d -m755 /etc/limina
-{
-    echo "LIMINA_TARGET_UID=$TARGET_UID"
-    echo "LIMINA_SEAT=${SEAT:-seat0}"
-    echo "LIMINAD_ARGS=$ARGS"
-} >/etc/limina/limina.env
-chmod 644 /etc/limina/limina.env
+# Preserve an existing configuration so user-selected options such as
+# --clipboard in LIMINAD_ARGS survive re-running setup. Only create missing
+# mandatory fields or replace empty/invalid ones.
+if [ ! -f "$ENV_FILE" ]; then
+    {
+        echo "LIMINA_TARGET_UID=$TARGET_UID"
+        echo "LIMINA_SEAT=${SEAT:-seat0}"
+        echo "LIMINAD_ARGS=$ARGS"
+    } >"$ENV_FILE"
+    chmod 644 "$ENV_FILE"
+else
+    env_value() {
+        sed -n "s/^$1=//p" "$ENV_FILE" | head -n 1 | tr -d '\r'
+    }
+    UID_VALUE="$(env_value LIMINA_TARGET_UID)"
+    SEAT_VALUE="$(env_value LIMINA_SEAT)"
+    ARGS_VALUE="$(env_value LIMINAD_ARGS)"
+
+    UID_VALID=0
+    case "$UID_VALUE" in
+        ''|0|*[!0-9]*) ;;
+        *)
+            if getent passwd "$UID_VALUE" >/dev/null 2>&1; then
+                UID_VALID=1
+            fi
+            ;;
+    esac
+    SEAT_VALID=0
+    case "$SEAT_VALUE" in
+        ''|*[!A-Za-z0-9._-]*) ;;
+        *) SEAT_VALID=1 ;;
+    esac
+    ARGS_VALID=0
+    case "$ARGS_VALUE" in
+        *[![:space:]]*) ARGS_VALID=1 ;;
+    esac
+
+    if [ "$UID_VALID" = 0 ] || [ "$SEAT_VALID" = 0 ] || [ "$ARGS_VALID" = 0 ]; then
+        TMP_ENV="$(mktemp "${ENV_FILE}.XXXXXX")"
+        trap 'rm -f "$TMP_ENV"' EXIT
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+                LIMINA_TARGET_UID=*)
+                    if [ "${UID_SEEN:-0}" = 0 ]; then
+                        if [ "$UID_VALID" = 1 ]; then
+                            printf '%s\n' "$line"
+                        else
+                            printf 'LIMINA_TARGET_UID=%s\n' "$TARGET_UID"
+                        fi
+                        UID_SEEN=1
+                    fi
+                    ;;
+                LIMINA_SEAT=*)
+                    if [ "${SEAT_SEEN:-0}" = 0 ]; then
+                        if [ "$SEAT_VALID" = 1 ]; then
+                            printf '%s\n' "$line"
+                        else
+                            printf 'LIMINA_SEAT=%s\n' "${SEAT:-seat0}"
+                        fi
+                        SEAT_SEEN=1
+                    fi
+                    ;;
+                LIMINAD_ARGS=*)
+                    if [ "${ARGS_SEEN:-0}" = 0 ]; then
+                        if [ "$ARGS_VALID" = 1 ]; then
+                            printf '%s\n' "$line"
+                        else
+                            printf 'LIMINAD_ARGS=%s\n' "$ARGS"
+                        fi
+                        ARGS_SEEN=1
+                    fi
+                    ;;
+                *) printf '%s\n' "$line" ;;
+            esac
+        done <"$ENV_FILE" >"$TMP_ENV"
+        [ "${UID_SEEN:-0}" = 1 ] || printf 'LIMINA_TARGET_UID=%s\n' "$TARGET_UID" >>"$TMP_ENV"
+        [ "${SEAT_SEEN:-0}" = 1 ] || printf 'LIMINA_SEAT=%s\n' "${SEAT:-seat0}" >>"$TMP_ENV"
+        [ "${ARGS_SEEN:-0}" = 1 ] || printf 'LIMINAD_ARGS=%s\n' "$ARGS" >>"$TMP_ENV"
+        chmod 644 "$TMP_ENV"
+        mv "$TMP_ENV" "$ENV_FILE"
+        trap - EXIT
+    fi
+    chmod 644 "$ENV_FILE"
+fi
 
 systemctl daemon-reload
-# Migrate away from the old directly started helper. Its process owns the
-# listen path until it stops, so clear the stale socket before the socket
-# unit takes over. The socket unit is the only long-lived listener now.
-systemctl disable limina-helper.service >/dev/null 2>&1 || true
-systemctl stop limina-helper.service >/dev/null 2>&1 || true
+# Restart the socket-activated helper listener cleanly and clear any stale
+# socket path. The socket unit is the only long-lived listener now; it starts
+# the helper service on demand.
 systemctl stop limina-helper.socket >/dev/null 2>&1 || true
-install -d -m755 /run/limina-helper
+# The helper socket itself is created by systemd with SocketUser=limina-helper
+# and SocketGroup=limina so the limina daemon can connect; its runtime
+# directory belongs to limina-helper:limina-helper.
+install -d -m 0755 /run/limina-helper
+chown limina-helper:limina-helper /run/limina-helper
+chmod 0755 /run/limina-helper
 rm -f /run/limina-helper/helper.sock 2>/dev/null || true
 systemctl enable limina-helper.socket
 systemctl start limina-helper.socket
