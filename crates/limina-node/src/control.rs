@@ -98,7 +98,6 @@ pub(crate) async fn serve_control(
     allowed_uid: u32,
     status: Arc<StatusFeed>,
     layout: Arc<Mutex<Layout>>,
-    layout_path: PathBuf,
     pairing: Arc<PairingService>,
     events: mpsc::Sender<Event>,
     clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
@@ -211,7 +210,6 @@ pub(crate) async fn serve_control(
         }
         let status = status.clone();
         let layout = layout.clone();
-        let layout_path = layout_path.clone();
         let pairing = pairing.clone();
         let events = events.clone();
         let clipboard_tx = clipboard_tx.clone();
@@ -221,7 +219,6 @@ pub(crate) async fn serve_control(
                 connection,
                 status,
                 layout,
-                layout_path,
                 pairing,
                 events,
                 clipboard_tx,
@@ -241,7 +238,6 @@ pub(crate) async fn handle_control(
     mut connection: ControlConnection,
     status: Arc<StatusFeed>,
     layout: Arc<Mutex<Layout>>,
-    layout_path: PathBuf,
     pairing: Arc<PairingService>,
     events: mpsc::Sender<Event>,
     clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
@@ -251,7 +247,6 @@ pub(crate) async fn handle_control(
     let context = CommandContext {
         status,
         layout,
-        layout_path,
         pairing,
         events,
         peer,

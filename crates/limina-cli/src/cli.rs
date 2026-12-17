@@ -390,19 +390,6 @@ pub(crate) enum CommandLine {
         #[arg(default_value = "500")]
         along: u16,
     },
-    /// Replace the N-machine layout graph.
-    #[command(hide = true)]
-    Layout {
-        /// Layout revision number.
-        #[arg(long, default_value_t = 1)]
-        revision: u64,
-        /// Edge as FROM:SIDE:PEER_HEX:TO, repeatable.
-        #[arg(long = "edge", value_name = "FROM:SIDE:PEER:TO")]
-        edge: Vec<String>,
-        /// Confirm replacing the layout without prompting.
-        #[arg(short = 'y', long = "yes")]
-        yes: bool,
-    },
     /// Find Limina devices on the local network.
     #[command(next_help_heading = "STATUS & DIAGNOSTICS")]
     Discover {
@@ -1798,7 +1785,7 @@ mod tests {
         assert!(!pair_help.contains("--name"));
 
         assert!(Cli::try_parse_from(["limina", "edge", "left"]).is_ok());
-        assert!(Cli::try_parse_from(["limina", "layout"]).is_ok());
+        assert!(Cli::try_parse_from(["limina", "layout"]).is_err());
         assert!(Cli::try_parse_from(["limina", "away"]).is_ok());
         assert!(Cli::try_parse_from(["limina", "resume-network"]).is_ok());
         assert!(Cli::try_parse_from(["limina", "lease", "status"]).is_ok());

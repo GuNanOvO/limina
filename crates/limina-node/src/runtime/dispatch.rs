@@ -202,7 +202,6 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 sync_layout_from_topology(
                     &runtime.network.network_state,
                     &runtime.network.layout,
-                    &runtime.network.layout_path,
                     &runtime.shared_status,
                     runtime.local,
                 );
@@ -272,9 +271,6 @@ async fn on_outputs_reported(runtime: &mut Runtime, revision: u64, outputs: Vec<
             match graph.set(outputs.clone(), retained) {
                 Ok(()) => {
                     let announcement = graph.announcement();
-                    if let Err(err) = persist_layout(&runtime.network.layout_path, &announcement) {
-                        tracing::warn!(%err, "layout projection not persisted");
-                    }
                     if let Ok(mut status) = runtime.shared_status.lock() {
                         status.layout_revision = Some(announcement.revision);
                         status.layout = Some(announcement);
@@ -305,7 +301,6 @@ async fn on_outputs_reported(runtime: &mut Runtime, revision: u64, outputs: Vec<
     sync_layout_from_topology(
         &runtime.network.network_state,
         &runtime.network.layout,
-        &runtime.network.layout_path,
         &runtime.shared_status,
         runtime.local,
     );

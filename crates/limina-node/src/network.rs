@@ -3,10 +3,7 @@
 //! tombstones so stale invitations cannot resurrect them.
 
 use getrandom::getrandom;
-use limina_config::{
-    NEW_NETWORK_NAME, NetworkRecord, NetworkStore, PeerStore, UNNAMED_DEVICE_NAME,
-    is_legacy_placeholder_name,
-};
+use limina_config::{NetworkRecord, NetworkStore};
 use limina_layout::Topology;
 use limina_proto::{NodePresence, PeerId, Side, TopologyAnnounce};
 
@@ -618,45 +615,6 @@ impl NetworkState {
         Ok(changed)
     }
 
-    /// Separate stored display labels from old hostname-derived network names
-    /// and placeholder member names. This is a migration, not an ownership or
-    /// authorization decision.
-    pub fn migrate_names(&mut self, device_name: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let _lock = self.lock_state()?;
-        let ids: Vec<String> = self
-            .store
-            .iter()
-            .map(|network| network.id.clone())
-            .collect();
-        for id in ids {
-            if let Some(mut record) = self.store.get(&id).cloned() {
-                if record.name == device_name || is_legacy_placeholder_name(&record.name) {
-                    record.name = NEW_NETWORK_NAME.to_owned();
-                    self.store.upsert(record)?;
-                }
-            }
-        }
-        let mut changed = false;
-        if let Some(topology) = self.topology.as_mut() {
-            let nodes: Vec<(PeerId, String)> = topology
-                .nodes()
-                .iter()
-                .map(|node| (node.peer, node.name.clone()))
-                .collect();
-            for (peer, name) in nodes {
-                if is_legacy_placeholder_name(&name)
-                    && topology.upsert_node(peer, UNNAMED_DEVICE_NAME)?.is_some()
-                {
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            self.persist_topology()?;
-        }
-        Ok(())
-    }
-
     pub fn set_local_name(&mut self, name: &str) {
         let _lock = limina_config::lock_config_state(self.store.path()).ok();
         self.local_name = name.to_owned();
@@ -676,34 +634,6 @@ impl NetworkState {
         if changed {
             let _ = self.persist_topology();
         }
-    }
-
-    /// Build a topology for the pre-network peer store. This preserves the old
-    /// point-to-point layout while introducing the network abstraction.
-    pub fn migrate_legacy(
-        &mut self,
-        peers: &PeerStore,
-        layout: Option<&limina_proto::LayoutAnnounce>,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        let _lock = self.lock_state()?;
-        let id = create_legacy_id();
-        let mut topology = Topology::empty(self.local, &self.local_name);
-        for peer in peers.iter() {
-            topology.upsert_node(peer.peer_id, &peer.name)?;
-        }
-        if let Some(layout) = layout {
-            for edge in layout.edges.iter().filter(|edge| edge.from_output == 0) {
-                if edge.to_peer != self.local && topology.contains(edge.to_peer) {
-                    let _ = topology.set_edge(self.local, self.local, edge.side, edge.to_peer);
-                }
-            }
-        }
-        let mut record = NetworkRecord::new(id.clone(), "Legacy")?;
-        record.topology = Some(topology.announcement());
-        self.store.upsert(record)?;
-        self.store.set_active(Some(id.clone()))?;
-        self.topology = Some(topology);
-        Ok(id)
     }
 
     fn bump_membership(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -750,10 +680,6 @@ fn rectangles_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool 
     a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
 }
 
-fn create_legacy_id() -> String {
-    limina_config::LEGACY_NETWORK.to_owned()
-}
-
 fn random_network_id() -> Result<String, Box<dyn std::error::Error>> {
     let mut bytes = [0u8; 16];
     getrandom(&mut bytes).map_err(|_| "random source failed")?;
@@ -768,7 +694,7 @@ fn random_network_id() -> Result<String, Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use limina_config::PeerRecord;
+    use limina_config::{PeerRecord, PeerStore};
 
     #[test]
     fn concurrent_peer_and_network_transactions_keep_membership_consistent() {
@@ -874,30 +800,6 @@ mod tests {
         assert_eq!(
             state.topology().expect("topology").node_name(other),
             Some("Other")
-        );
-    }
-
-    #[test]
-    fn old_network_and_member_names_are_not_device_names() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let local = PeerId([1; 16]);
-        let path = dir.path().join("networks.toml");
-        let store = NetworkStore::load(&path).expect("load");
-        let mut state = NetworkState::load(store, local).expect("state");
-        let id = state.create_active("device-name").expect("network");
-        state.add_member(PeerId([2; 16]), "paired").expect("member");
-        state.migrate_names("device-name").expect("migrate");
-        assert_eq!(
-            state.store().get(&id).expect("network").name,
-            NEW_NETWORK_NAME
-        );
-        assert!(
-            state
-                .topology()
-                .expect("topology")
-                .nodes()
-                .iter()
-                .all(|node| node.name != "paired")
         );
     }
 

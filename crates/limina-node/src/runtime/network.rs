@@ -183,7 +183,6 @@ pub(super) async fn remove_member(
     sync_layout_from_topology(
         &runtime.network.network_state,
         &runtime.network.layout,
-        &runtime.network.layout_path,
         &runtime.shared_status,
         runtime.local,
     );
@@ -348,7 +347,6 @@ impl Runtime {
                 sync_layout_from_topology(
                     &self.network.network_state,
                     &self.network.layout,
-                    &self.network.layout_path,
                     &self.shared_status,
                     self.local,
                 );
@@ -582,7 +580,6 @@ impl Runtime {
             sync_layout_from_topology(
                 &self.network.network_state,
                 &self.network.layout,
-                &self.network.layout_path,
                 &self.shared_status,
                 self.local,
             );
@@ -811,7 +808,6 @@ impl Runtime {
             sync_layout_from_topology(
                 &self.network.network_state,
                 &self.network.layout,
-                &self.network.layout_path,
                 &self.shared_status,
                 self.local,
             );
@@ -985,7 +981,6 @@ impl Runtime {
         sync_layout_from_topology(
             &self.network.network_state,
             &self.network.layout,
-            &self.network.layout_path,
             &self.shared_status,
             self.local,
         );
@@ -1152,7 +1147,6 @@ impl Runtime {
             sync_layout_from_topology(
                 &self.network.network_state,
                 &self.network.layout,
-                &self.network.layout_path,
                 &self.shared_status,
                 self.local,
             );
@@ -1356,21 +1350,10 @@ impl Runtime {
     pub(super) async fn on_set_topology(
         &mut self,
         topology: TopologyAnnounce,
-        expected_network_id: Option<String>,
-        expected_revision: Option<u64>,
+        expected_network_id: String,
+        expected_revision: u64,
         reply: oneshot::Sender<Reply>,
     ) {
-        if expected_network_id.is_some() != expected_revision.is_some() {
-            let _ = reply.send(
-                Reply::coded(
-                    ReplyCode::TopologyRejected,
-                    "incomplete topology guard: expected_network_id and expected_revision must be supplied together",
-                )
-                .with_param("network", expected_network_id.as_deref().unwrap_or("active")),
-            );
-            return;
-        }
-        let guarded = expected_network_id.is_some();
         let (active, active_revision) = {
             let state = self
                 .network
@@ -1383,48 +1366,34 @@ impl Runtime {
             )
         };
         let Some(network) = active else {
-            if guarded {
-                let _ = reply.send(
-                    Reply::coded(
-                        ReplyCode::TopologyRejected,
-                        "stale topology: active network changed since it was read",
-                    )
-                    .with_param(
-                        "network",
-                        expected_network_id.as_deref().unwrap_or("active"),
-                    ),
-                );
-            } else {
-                let _ = reply.send(Reply::coded(
-                    ReplyCode::NoActiveNetwork,
-                    "no active network",
-                ));
-            }
+            let _ = reply.send(
+                Reply::coded(
+                    ReplyCode::TopologyRejected,
+                    "stale topology: active network changed since it was read",
+                )
+                .with_param("network", expected_network_id),
+            );
             return;
         };
-        if let Some(expected) = expected_network_id.as_deref() {
-            if expected != network.as_str() {
-                let _ = reply.send(
-                    Reply::coded(
-                        ReplyCode::TopologyRejected,
-                        "stale topology: active network changed since it was read",
-                    )
-                    .with_param("network", expected),
-                );
-                return;
-            }
+        if expected_network_id != network {
+            let _ = reply.send(
+                Reply::coded(
+                    ReplyCode::TopologyRejected,
+                    "stale topology: active network changed since it was read",
+                )
+                .with_param("network", expected_network_id),
+            );
+            return;
         }
-        if let Some(expected) = expected_revision {
-            if active_revision != expected {
-                let _ = reply.send(
-                    Reply::coded(
-                        ReplyCode::TopologyRejected,
-                        "stale topology revision: topology changed since it was read",
-                    )
-                    .with_param("network", network.as_str()),
-                );
-                return;
-            }
+        if active_revision != expected_revision {
+            let _ = reply.send(
+                Reply::coded(
+                    ReplyCode::TopologyRejected,
+                    "stale topology revision: topology changed since it was read",
+                )
+                .with_param("network", network.as_str()),
+            );
+            return;
         }
         let allowed: std::collections::HashSet<PeerId> = {
             let store = self.network.peer_store.lock().expect("peer store mutex");
@@ -1462,31 +1431,26 @@ impl Runtime {
                 .expect("network state mutex");
             let store = self.network.peer_store.lock().expect("peer store mutex");
             let _config_lock = limina_config::lock_config_state(store.path());
-            if guarded {
-                let expected_id = expected_network_id.as_deref().unwrap_or(network.as_str());
-                if state.active() != Some(expected_id) {
-                    let _ = reply.send(
-                        Reply::coded(
-                            ReplyCode::TopologyRejected,
-                            "stale topology: active network changed since it was read",
-                        )
-                        .with_param("network", expected_id),
-                    );
-                    return;
-                }
+            if state.active() != Some(expected_network_id.as_str()) {
+                let _ = reply.send(
+                    Reply::coded(
+                        ReplyCode::TopologyRejected,
+                        "stale topology: active network changed since it was read",
+                    )
+                    .with_param("network", expected_network_id.as_str()),
+                );
+                return;
             }
             let current_revision = state.topology().map(|graph| graph.revision()).unwrap_or(0);
-            if let Some(expected) = expected_revision {
-                if current_revision != expected {
-                    let _ = reply.send(
-                        Reply::coded(
-                            ReplyCode::TopologyRejected,
-                            "stale topology revision: topology changed since it was read",
-                        )
-                        .with_param("network", network.as_str()),
-                    );
-                    return;
-                }
+            if current_revision != expected_revision {
+                let _ = reply.send(
+                    Reply::coded(
+                        ReplyCode::TopologyRejected,
+                        "stale topology revision: topology changed since it was read",
+                    )
+                    .with_param("network", network.as_str()),
+                );
+                return;
             }
             let allowed_now: std::collections::HashSet<PeerId> = std::iter::once(self.local)
                 .chain(store.iter_network(&network).map(|peer| peer.peer_id))
@@ -1520,7 +1484,6 @@ impl Runtime {
                 sync_layout_from_topology(
                     &self.network.network_state,
                     &self.network.layout,
-                    &self.network.layout_path,
                     &self.shared_status,
                     self.local,
                 );
@@ -1792,7 +1755,6 @@ impl Runtime {
             sync_layout_from_topology(
                 &self.network.network_state,
                 &self.network.layout,
-                &self.network.layout_path,
                 &self.shared_status,
                 self.local,
             );
@@ -1909,7 +1871,6 @@ impl Runtime {
         sync_layout_from_topology(
             &self.network.network_state,
             &self.network.layout,
-            &self.network.layout_path,
             &self.shared_status,
             self.local,
         );
@@ -2105,7 +2066,6 @@ impl Runtime {
         sync_layout_from_topology(
             &self.network.network_state,
             &self.network.layout,
-            &self.network.layout_path,
             &self.shared_status,
             self.local,
         );
@@ -2440,7 +2400,6 @@ impl Runtime {
         sync_layout_from_topology(
             &self.network.network_state,
             &self.network.layout,
-            &self.network.layout_path,
             &self.shared_status,
             self.local,
         );
@@ -2545,7 +2504,6 @@ impl Runtime {
         sync_layout_from_topology(
             &self.network.network_state,
             &self.network.layout,
-            &self.network.layout_path,
             &self.shared_status,
             self.local,
         );
@@ -2630,7 +2588,6 @@ impl Runtime {
         sync_layout_from_topology(
             &self.network.network_state,
             &self.network.layout,
-            &self.network.layout_path,
             &self.shared_status,
             self.local,
         );
@@ -2727,7 +2684,6 @@ impl Runtime {
         sync_layout_from_topology(
             &self.network.network_state,
             &self.network.layout,
-            &self.network.layout_path,
             &self.shared_status,
             self.local,
         );

@@ -43,7 +43,6 @@ use crate::helper_bridge::{
     HelperCommand, HelperHandle, HelperLoopChannels, HelperLoopConfig, helper_loop,
     inbound_input_allowed, output_rect, send_helper, set_local_capture, workspace_geometry,
 };
-use crate::layout_store::{load_layout, persist_layout, sync_layout_from_topology};
 use crate::pairing::PairingService;
 use crate::platform::libc_getuid;
 use crate::status_view::{network_views, peer_views, publish_peer_outputs, refresh_network_status};
@@ -63,7 +62,9 @@ mod network_state;
 mod session;
 #[cfg(test)]
 use network_state::member_info;
-use network_state::{build_snapshot, member_record};
+use network_state::{
+    build_snapshot, member_record, project_layout_from_topology, sync_layout_from_topology,
+};
 mod session_state;
 mod settings;
 mod status;
@@ -1737,8 +1738,7 @@ mod runtime_event_tests {
         let network_state = Arc::new(Mutex::new(
             NetworkState::load(networks, local).expect("network state"),
         ));
-        let layout_path = dir.path().join("layout.json");
-        let layout = Arc::new(Mutex::new(load_layout(&layout_path)));
+        let layout = Arc::new(Mutex::new(Layout::new()));
         let status = Arc::new(StatusFeed::new(Status::default()));
         let (events_tx, events_rx) = mpsc::channel(CONTROL_CHANNEL);
         let (mesh_tx, mesh_rx) = mpsc::channel(64);
@@ -1786,7 +1786,6 @@ mod runtime_event_tests {
             network: network_state::NetworkRuntimeState {
                 peer_store: store,
                 layout,
-                layout_path,
                 local,
                 name: "test-node".to_owned(),
                 network_state,
@@ -10250,12 +10249,7 @@ mod runtime_event_tests {
 
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime
-            .on_set_topology(
-                updated.clone(),
-                Some(network.clone()),
-                Some(base.revision),
-                reply_tx,
-            )
+            .on_set_topology(updated.clone(), network.clone(), base.revision, reply_tx)
             .await;
         let reply = reply_rx.await.expect("guarded apply reply");
         assert!(reply.ok, "{reply:?}");
@@ -10286,12 +10280,7 @@ mod runtime_event_tests {
             .expect("changed");
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime
-            .on_set_topology(
-                stale_update,
-                Some(network.clone()),
-                Some(base.revision),
-                reply_tx,
-            )
+            .on_set_topology(stale_update, network.clone(), base.revision, reply_tx)
             .await;
         let reply = reply_rx.await.expect("stale revision reply");
         assert!(!reply.ok);
@@ -10328,8 +10317,8 @@ mod runtime_event_tests {
         runtime
             .on_set_topology(
                 office_update,
-                Some(network.clone()),
-                Some(office_base.revision),
+                network.clone(),
+                office_base.revision,
                 reply_tx,
             )
             .await;
@@ -10359,12 +10348,7 @@ mod runtime_event_tests {
             .expect("leave active");
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime
-            .on_set_topology(
-                office_base.clone(),
-                Some(other),
-                Some(office_base.revision),
-                reply_tx,
-            )
+            .on_set_topology(office_base.clone(), other, office_base.revision, reply_tx)
             .await;
         let reply = reply_rx.await.expect("missing active network reply");
         assert!(!reply.ok);
@@ -10382,7 +10366,7 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
-    async fn guarded_topology_rejects_partial_guards_and_keeps_monotonic_revisions() {
+    async fn guarded_topology_keeps_monotonic_revisions() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
         allow_session(runtime);
@@ -10395,45 +10379,10 @@ mod runtime_event_tests {
             .topology()
             .expect("base topology")
             .announcement();
-        let before = base.clone();
-
-        for (expected_network_id, expected_revision) in
-            [(Some(network.clone()), None), (None, Some(base.revision))]
-        {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            runtime
-                .on_set_topology(
-                    base.clone(),
-                    expected_network_id,
-                    expected_revision,
-                    reply_tx,
-                )
-                .await;
-            let reply = reply_rx.await.expect("partial guard reply");
-            assert!(!reply.ok);
-            assert_eq!(reply.code, Some(ReplyCode::TopologyRejected));
-            assert!(reply.message.contains("guard"));
-            assert_eq!(
-                runtime
-                    .network
-                    .network_state
-                    .lock()
-                    .expect("network state mutex")
-                    .topology()
-                    .expect("topology")
-                    .announcement(),
-                before
-            );
-        }
 
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime
-            .on_set_topology(
-                base.clone(),
-                Some(network.clone()),
-                Some(base.revision),
-                reply_tx,
-            )
+            .on_set_topology(base.clone(), network.clone(), base.revision, reply_tx)
             .await;
         assert!(reply_rx.await.expect("equal revision reply").ok);
         let equal = runtime
@@ -10451,7 +10400,7 @@ mod runtime_event_tests {
         lower.revision = base.revision;
         let (reply_tx, reply_rx) = oneshot::channel();
         runtime
-            .on_set_topology(lower, Some(network.clone()), Some(equal.revision), reply_tx)
+            .on_set_topology(lower, network, equal.revision, reply_tx)
             .await;
         assert!(reply_rx.await.expect("lower revision reply").ok);
         let lowered = runtime
@@ -10463,21 +10412,6 @@ mod runtime_event_tests {
             .expect("topology")
             .announcement();
         assert_eq!(lowered.revision, equal.revision + 1);
-
-        let mut legacy = lowered.clone();
-        legacy.revision = base.revision;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        runtime.on_set_topology(legacy, None, None, reply_tx).await;
-        assert!(reply_rx.await.expect("legacy reply").ok);
-        let after_legacy = runtime
-            .network
-            .network_state
-            .lock()
-            .expect("network state mutex")
-            .topology()
-            .expect("topology")
-            .announcement();
-        assert_eq!(after_legacy.revision, lowered.revision + 1);
     }
 
     #[tokio::test]

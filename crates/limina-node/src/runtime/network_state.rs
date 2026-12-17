@@ -2,11 +2,70 @@
 
 use super::network::AUTHORITATIVE_TOMBSTONE_EPOCH;
 use super::*;
+use limina_proto::{LayoutAnnounce, OutputAnnounce};
+
+fn default_layout_outputs() -> Vec<OutputAnnounce> {
+    vec![OutputAnnounce {
+        id: 0,
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        scale_milli: 1000,
+        seat: "seat0".to_owned(),
+    }]
+}
+
+fn project_layout_locked(
+    state: &NetworkState,
+    graph: &mut Layout,
+    local: PeerId,
+) -> Option<LayoutAnnounce> {
+    let outputs = if graph.outputs().is_empty() {
+        default_layout_outputs()
+    } else {
+        graph.outputs().to_vec()
+    };
+    let announcement = state
+        .topology()
+        .map(|topology| topology.local_layout_with_outputs(local, &outputs))?;
+    graph.set(outputs, announcement.edges).ok()?;
+    Some(graph.announcement())
+}
+
+pub(super) fn project_layout_from_topology(
+    state: &NetworkState,
+    layout: &Arc<Mutex<Layout>>,
+    local: PeerId,
+) -> Option<LayoutAnnounce> {
+    let mut graph = layout.lock().expect("layout mutex");
+    project_layout_locked(state, &mut graph, local)
+}
+
+pub(super) fn sync_layout_from_topology(
+    networks: &Arc<Mutex<NetworkState>>,
+    layout: &Arc<Mutex<Layout>>,
+    status: &Arc<StatusFeed>,
+    local: PeerId,
+) {
+    let mut graph = layout.lock().expect("layout mutex");
+    let announcement = {
+        let state = networks.lock().expect("network state mutex");
+        project_layout_locked(&state, &mut graph, local)
+    };
+    drop(graph);
+    let Some(announcement) = announcement else {
+        return;
+    };
+    if let Ok(mut status) = status.lock() {
+        status.layout_revision = Some(announcement.revision);
+        status.layout = Some(announcement);
+    }
+}
 
 pub(super) struct NetworkRuntimeState {
     pub(super) peer_store: Arc<Mutex<PeerStore>>,
     pub(super) layout: Arc<Mutex<Layout>>,
-    pub(super) layout_path: PathBuf,
     pub(super) local: PeerId,
     pub(super) name: String,
     pub(super) network_state: Arc<Mutex<NetworkState>>,

@@ -139,14 +139,6 @@ const MAX_SHORTCUT_LEN: usize = 64;
 
 pub use limina_proto::{NEW_NETWORK_NAME, UNNAMED_DEVICE_NAME};
 
-/// Names written by older pairing code. They are migration markers, not
-/// meaningful device names.
-pub fn is_legacy_placeholder_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("paired")
-        || name.eq_ignore_ascii_case("node")
-        || name.eq_ignore_ascii_case("limina")
-}
-
 fn default_pointer_scale() -> f64 {
     1.0
 }

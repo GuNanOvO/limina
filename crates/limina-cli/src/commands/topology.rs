@@ -9,8 +9,8 @@ use limina_proto::{
 
 use crate::cli::{SideArg, TopologyCommand};
 use crate::support::{
-    fail, fail_for, fail_json_value, fail_reply_for, fetch_status_detailed, hex, json_or_fail,
-    output_scale_label, parse_peer_id, print_reply, send, send_and_print, send_reply, short_id,
+    fail, fail_for, fetch_status_detailed, hex, json_or_fail, output_scale_label, parse_peer_id,
+    send_and_print, send_reply, short_id,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,8 +240,8 @@ fn move_topology_node(socket: &Path, name_or_id: &str, x: i32, y: i32, json: boo
         socket,
         &Command::SetTopology {
             topology: updated,
-            expected_network_id: Some(network),
-            expected_revision: Some(base_revision),
+            expected_network_id: network,
+            expected_revision: base_revision,
         },
         json,
     )
@@ -318,58 +318,21 @@ fn edit_topology(
             TopologyEdit::Link => return fail_for(json, "--side is required for link"),
         },
     };
-    // Validate and build the projected local layout before changing the
-    // network topology, so a bad output hint cannot leave a half-applied edit.
-    let (topology, hinted) = match plan_topology_edit(&status, local, target, side, edit, hint) {
+    // Validate output hints before changing the network topology so a bad
+    // hint cannot leave a half-applied edit.
+    let topology = match plan_topology_edit(&status, local, target, side, edit, hint) {
         Ok(plan) => plan,
         Err(err) => return fail_for(json, err),
     };
-    let command = Command::SetTopology {
-        topology,
-        expected_network_id: Some(network),
-        expected_revision: Some(base_revision),
-    };
-    let Some(layout) = hinted else {
-        return send_reply(socket, &command, json);
-    };
-    if json {
-        return match send(socket, &command) {
-            Ok(reply) if reply.ok => match send(socket, &Command::Layout { announce: layout }) {
-                Ok(layout_reply) if layout_reply.ok => json_or_fail(&serde_json::json!({
-                    "ok": true,
-                    "topology": reply,
-                    "layout": layout_reply,
-                })),
-                Ok(layout_reply) => fail_json_value(&serde_json::json!({
-                    "ok": false,
-                    "message": format!(
-                        "topology updated, but layout update failed: {}",
-                        layout_reply.message
-                    ),
-                    "topology": reply,
-                    "layout": layout_reply,
-                })),
-                Err(err) => fail_json_value(&serde_json::json!({
-                    "ok": false,
-                    "message": format!("topology updated, but layout update failed: {err}"),
-                    "topology": reply,
-                })),
-            },
-            Ok(reply) => fail_reply_for(&reply, true),
-            Err(err) => fail_for(true, format!("set topology failed: {err}")),
-        };
-    }
-    match send(socket, &command) {
-        Ok(reply) if reply.ok => {
-            print_reply(&reply);
-            send_layout(socket, layout)
-        }
-        Ok(reply) => {
-            print_reply(&reply);
-            ExitCode::FAILURE
-        }
-        Err(err) => fail(format!("set topology failed: {err}")),
-    }
+    send_reply(
+        socket,
+        &Command::SetTopology {
+            topology,
+            expected_network_id: network,
+            expected_revision: base_revision,
+        },
+        json,
+    )
 }
 
 fn plan_topology_edit(
@@ -379,57 +342,27 @@ fn plan_topology_edit(
     side: Side,
     edit: TopologyEdit,
     hint: Option<LayoutHint>,
-) -> Result<(TopologyAnnounce, Option<LayoutAnnounce>), String> {
+) -> Result<TopologyAnnounce, String> {
     let topology = status
         .topology
         .as_ref()
         .ok_or_else(|| "active network has no topology".to_owned())?;
-    let hinted = match hint {
-        Some(hint) => {
-            let Some(layout) = status.layout.as_ref() else {
-                return Err(
-                    "output hints require a local layout, but the daemon reported none".to_owned(),
-                );
-            };
-            Some(hinted_layout(
-                layout,
-                &status.peer_outputs,
-                target,
-                side,
-                hint,
-            )?)
-        }
-        None => None,
-    };
-    let updated = match edit {
+    if let Some(hint) = hint {
+        let Some(layout) = status.layout.as_ref() else {
+            return Err(
+                "output hints require a local layout, but the daemon reported none".to_owned(),
+            );
+        };
+        hinted_layout(layout, &status.peer_outputs, target, side, hint)?;
+    }
+    match edit {
         TopologyEdit::Link => {
             let (from_output, to_output) = hint
                 .map(|hint| (hint.from_output, hint.to_output))
                 .unwrap_or((0, 0));
-            link_topology_outputs(topology, local, target, side, from_output, to_output)?
+            link_topology_outputs(topology, local, target, side, from_output, to_output)
         }
-        TopologyEdit::Unlink => unlink_topology(topology, local, target, side)?,
-    };
-    Ok((updated, hinted))
-}
-
-fn send_layout(socket: &Path, announce: LayoutAnnounce) -> ExitCode {
-    match send(socket, &Command::Layout { announce }) {
-        Ok(reply) if reply.ok => {
-            print_reply(&reply);
-            ExitCode::SUCCESS
-        }
-        Ok(reply) => {
-            eprintln!(
-                "limina: topology updated, but layout update failed: {}",
-                reply.message
-            );
-            ExitCode::FAILURE
-        }
-        Err(err) => {
-            eprintln!("limina: topology updated, but layout update failed: {err}");
-            ExitCode::FAILURE
-        }
+        TopologyEdit::Unlink => unlink_topology(topology, local, target, side),
     }
 }
 

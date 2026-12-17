@@ -69,14 +69,6 @@ pub(crate) fn reliable_message(message: &MeshMessage) -> bool {
     }
 }
 
-pub(crate) fn normalize_network(network: &str) -> &str {
-    if network.is_empty() {
-        limina_config::LEGACY_NETWORK
-    } else {
-        network
-    }
-}
-
 pub fn validate_snapshot(members: &[MemberInfo]) -> bool {
     members.len() <= MAX_NETWORK_MEMBERS
 }

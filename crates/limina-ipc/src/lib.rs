@@ -195,13 +195,12 @@ pub enum Command {
     FeatureUnavailable {
         feature: String,
     },
-    /// Replace the active network's topology. The daemon stamps the author.
+    /// Replace the active network's topology with compare-and-swap guards.
+    /// The daemon stamps the author.
     SetTopology {
         topology: TopologyAnnounce,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        expected_network_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        expected_revision: Option<u64>,
+        expected_network_id: String,
+        expected_revision: u64,
     },
     /// Current monitor topology reported by the compositor.
     ReportOutputs {
@@ -229,10 +228,6 @@ pub enum Command {
         listen: Option<String>,
         #[serde(default, skip_serializing_if = "PairingTarget::is_auto")]
         intent: PairingTarget,
-    },
-    /// Replace the local N-machine layout graph.
-    Layout {
-        announce: LayoutAnnounce,
     },
     /// Controller side: connect to a peer's pairing listener and enter its code.
     PairConnect {
@@ -1053,33 +1048,6 @@ mod tests {
     }
 
     #[test]
-    fn layout_command_round_trips() {
-        let command = Command::Layout {
-            announce: limina_proto::LayoutAnnounce {
-                revision: 4,
-                outputs: vec![limina_proto::OutputAnnounce {
-                    id: 0,
-                    x: 0,
-                    y: 0,
-                    width: 1920,
-                    height: 1080,
-                    scale_milli: 1000,
-                    seat: "seat0".to_owned(),
-                }],
-                edges: vec![limina_proto::LayoutEdge {
-                    from_output: 0,
-                    side: Side::Right,
-                    to_peer: limina_proto::PeerId([3; 16]),
-                    to_output: 0,
-                }],
-            },
-        };
-        let json = serde_json::to_string(&command).expect("encode");
-        let decoded: Command = serde_json::from_str(&json).expect("decode");
-        assert_eq!(decoded, command);
-    }
-
-    #[test]
     fn status_round_trips() {
         let reply = Reply::ok(
             "running",
@@ -1277,35 +1245,10 @@ mod tests {
                 r#"{"cmd":"network_rename","id":"net-1","name":"Home"}"#,
             ),
             (
-                Command::Layout {
-                    announce: sample_layout(),
-                },
-                concat!(
-                    r#"{"cmd":"layout","announce":{"revision":1,"outputs":[{"id":0,"x":0,"y":0,"#,
-                    r#""width":1920,"height":1080,"scale_milli":1000,"seat":"seat0"}],"#,
-                    r#""edges":[{"from_output":0,"side":"Right","#,
-                    r#""to_peer":[9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9],"to_output":0}]}}"#,
-                ),
-            ),
-            (
                 Command::SetTopology {
                     topology: sample_topology(),
-                    expected_network_id: None,
-                    expected_revision: None,
-                },
-                concat!(
-                    r#"{"cmd":"set_topology","topology":{"revision":1,"#,
-                    r#""author":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"#,
-                    r#""nodes":[{"peer":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"name":"desk","x":0,"y":0}],"#,
-                    r#""edges":[{"from":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"side":"Right","#,
-                    r#""to":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2]}],"aligned":false}}"#,
-                ),
-            ),
-            (
-                Command::SetTopology {
-                    topology: sample_topology(),
-                    expected_network_id: Some("net-1".to_owned()),
-                    expected_revision: Some(7),
+                    expected_network_id: "net-1".to_owned(),
+                    expected_revision: 7,
                 },
                 concat!(
                     r#"{"cmd":"set_topology","topology":{"revision":1,"#,
@@ -1558,19 +1501,16 @@ mod tests {
     }
 
     #[test]
-    fn set_topology_guard_fields_are_optional_and_round_trip() {
+    fn set_topology_guard_fields_are_required_and_round_trip() {
         let topology = sample_topology();
-        let legacy_json = serde_json::json!({"cmd": "set_topology", "topology": &topology});
-        let legacy: Command =
-            serde_json::from_value(legacy_json).expect("legacy set_topology decode");
-        assert_eq!(
-            legacy,
-            Command::SetTopology {
-                topology: topology.clone(),
-                expected_network_id: None,
-                expected_revision: None,
-            }
-        );
+        let unguarded_json = serde_json::json!({"cmd": "set_topology", "topology": &topology});
+        assert!(serde_json::from_value::<Command>(unguarded_json).is_err());
+        let partial_json = serde_json::json!({
+            "cmd": "set_topology",
+            "topology": &topology,
+            "expected_network_id": "net-1",
+        });
+        assert!(serde_json::from_value::<Command>(partial_json).is_err());
         let guarded_json = serde_json::json!({
             "cmd": "set_topology",
             "topology": &topology,
@@ -1583,8 +1523,8 @@ mod tests {
             guarded,
             Command::SetTopology {
                 topology,
-                expected_network_id: Some("net-1".to_owned()),
-                expected_revision: Some(7),
+                expected_network_id: "net-1".to_owned(),
+                expected_revision: 7,
             }
         );
     }

@@ -132,8 +132,8 @@ pub(crate) enum Event {
     },
     SetTopology {
         topology: TopologyAnnounce,
-        expected_network_id: Option<String>,
-        expected_revision: Option<u64>,
+        expected_network_id: String,
+        expected_revision: u64,
         reply: oneshot::Sender<Reply>,
     },
     TakeFocus {

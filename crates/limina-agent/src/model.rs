@@ -1130,8 +1130,8 @@ pub enum Action {
     SetEdgeSuppress(bool),
     SetTopology {
         topology: limina_proto::TopologyAnnounce,
-        expected_network_id: Option<String>,
-        expected_revision: Option<u64>,
+        expected_network_id: String,
+        expected_revision: u64,
     },
     NetworkCreate,
     NetworkActivate(String),
@@ -1182,8 +1182,8 @@ pub fn topology_edit_action(
 ) -> Action {
     Action::SetTopology {
         topology,
-        expected_network_id: Some(network_id.to_owned()),
-        expected_revision: Some(base_revision),
+        expected_network_id: network_id.to_owned(),
+        expected_revision: base_revision,
     }
 }
 
@@ -2411,8 +2411,8 @@ mod tests {
         actions_tx
             .send(Action::SetTopology {
                 topology,
-                expected_network_id: Some("net-1".to_owned()),
-                expected_revision: Some(3),
+                expected_network_id: "net-1".to_owned(),
+                expected_revision: 3,
             })
             .expect("queue topology edit");
         tokio::time::timeout(Duration::from_secs(5), server)
@@ -2523,8 +2523,8 @@ mod tests {
         actions_tx
             .send(Action::SetTopology {
                 topology: initial,
-                expected_network_id: Some("net-1".to_owned()),
-                expected_revision: Some(1),
+                expected_network_id: "net-1".to_owned(),
+                expected_revision: 1,
             })
             .expect("queue stale topology edit");
         tokio::time::timeout(Duration::from_secs(5), server)

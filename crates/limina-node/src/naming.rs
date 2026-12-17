@@ -3,26 +3,20 @@
 //! local/network-owned label and must never be derived from a hostname or a
 //! peer id.
 
-use limina_config::{
-    MAX_PEER_NAME, NEW_NETWORK_NAME, UNNAMED_DEVICE_NAME, is_legacy_placeholder_name,
-};
+use limina_config::{MAX_PEER_NAME, NEW_NETWORK_NAME, UNNAMED_DEVICE_NAME};
 
 /// Normalize a user-visible name. Returns `None` for empty, control-character,
-/// overlong, or old placeholder names.
+/// or overlong names.
 pub fn normalize_name(raw: &str) -> Option<String> {
     let name = raw.trim();
-    if name.is_empty()
-        || name.len() > MAX_PEER_NAME
-        || name.chars().any(char::is_control)
-        || is_legacy_placeholder_name(name)
-    {
+    if name.is_empty() || name.len() > MAX_PEER_NAME || name.chars().any(char::is_control) {
         return None;
     }
     Some(name.to_owned())
 }
 
 /// Resolve the local device name. Explicit CLI/custom names win over the host
-/// name; an old or unusable host name becomes [`UNNAMED_DEVICE_NAME`].
+/// name; an empty or unusable host name becomes [`UNNAMED_DEVICE_NAME`].
 pub fn resolve_device_name(
     cli_name: Option<&str>,
     configured_name: Option<&str>,
@@ -68,15 +62,10 @@ mod tests {
     use limina_config::{NEW_NETWORK_NAME, UNNAMED_DEVICE_NAME};
 
     #[test]
-    fn legacy_hostnames_do_not_become_device_names() {
-        assert_eq!(
-            resolve_device_name(None, None, Some("paired")),
-            UNNAMED_DEVICE_NAME
-        );
-        assert_eq!(
-            resolve_device_name(None, None, Some("node")),
-            UNNAMED_DEVICE_NAME
-        );
+    fn node_and_limina_hostnames_remain_valid_device_names() {
+        assert_eq!(resolve_device_name(None, None, Some("paired")), "paired");
+        assert_eq!(resolve_device_name(None, None, Some("node")), "node");
+        assert_eq!(resolve_device_name(None, None, Some("limina")), "limina");
         assert_eq!(
             resolve_device_name(None, None, Some("  ")),
             UNNAMED_DEVICE_NAME
@@ -130,9 +119,9 @@ mod tests {
     #[test]
     fn network_names_are_not_device_names() {
         assert_eq!(network_display_name(Some("Home")), "Home");
-        assert_eq!(network_display_name(Some("node")), NEW_NETWORK_NAME);
+        assert_eq!(network_display_name(Some("node")), "node");
         assert_eq!(network_display_name(None), NEW_NETWORK_NAME);
-        assert_eq!(peer_display_name(Some("paired")), UNNAMED_DEVICE_NAME);
+        assert_eq!(peer_display_name(Some("paired")), "paired");
         assert_eq!(peer_display_name(Some("Laptop")), "Laptop");
     }
 }

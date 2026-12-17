@@ -17,7 +17,6 @@ use zeroize::Zeroizing;
 const IDENTITY_FILE: &str = "identity.key";
 const PEERS_FILE: &str = "peers.toml";
 const NETWORKS_FILE: &str = "networks.toml";
-pub const LEGACY_NETWORK: &str = "legacy";
 pub const INACTIVE_NETWORK: &str = "__inactive__";
 const ENABLED_FILE: &str = "enabled";
 const TLS_CERT_FILE: &str = "tls.cert";
@@ -536,7 +535,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_placeholder_peer_names_migrate_to_unnamed() {
+    fn placeholder_looking_peer_names_are_preserved() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("peers.toml");
         let (first_peer, first_cert) = test_peer_material(0x10);
@@ -544,8 +543,8 @@ mod tests {
         std::fs::write(
             &path,
             format!(
-                "schema_version = 2\n[[peers]]\npeer_id = \"{}\"\nname = \"paired\"\ncert = \"{}\"\nnetwork_id = \"office\"\n\
-                 [[peers]]\npeer_id = \"{}\"\nname = \"node\"\ncert = \"{}\"\nnetwork_id = \"office\"\n",
+                "schema_version = 2\n[[peers]]\npeer_id = \"{}\"\nname = \"node\"\ncert = \"{}\"\nnetwork_id = \"office\"\n\
+                 [[peers]]\npeer_id = \"{}\"\nname = \"limina\"\ncert = \"{}\"\nnetwork_id = \"office\"\n",
                 test_cert_hex(&first_peer.0),
                 test_cert_hex(&first_cert),
                 test_cert_hex(&second_peer.0),
@@ -555,7 +554,38 @@ mod tests {
         .expect("write peers");
         let store = PeerStore::load(&path).expect("load peers");
         assert_eq!(store.iter().count(), 2);
-        assert!(store.iter().all(|peer| peer.name == UNNAMED_DEVICE_NAME));
+        let names: Vec<&str> = store.iter().map(|peer| peer.name.as_str()).collect();
+        assert_eq!(names, ["node", "limina"]);
+    }
+
+    #[test]
+    fn peer_store_rejects_empty_or_missing_network_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("peers.toml");
+        let mut store = PeerStore::load(&path).expect("empty store");
+        assert_eq!(
+            test_record(1, "peer").with_network("").err(),
+            Some(ConfigError::InvalidNetworkId)
+        );
+        let err = store
+            .upsert(test_record(1, "peer"))
+            .expect_err("empty network id must fail");
+        assert_eq!(err, ConfigError::InvalidNetworkId);
+
+        let (peer, cert) = test_peer_material(0x12);
+        std::fs::write(
+            &path,
+            format!(
+                "schema_version = 2\n[[peers]]\npeer_id = \"{}\"\nname = \"peer\"\ncert = \"{}\"\n",
+                test_cert_hex(&peer.0),
+                test_cert_hex(&cert),
+            ),
+        )
+        .expect("write peer without network");
+        let err = PeerStore::load(&path)
+            .map(|_| ())
+            .expect_err("missing network id must fail");
+        assert!(err.to_string().contains("network_id"), "{err}");
     }
 
     #[test]

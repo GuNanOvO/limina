@@ -448,8 +448,8 @@ mod canvas_drag_tests {
         }
         assert!(!announcements.is_empty(), "drag did not commit");
         let (announce, network, revision) = announcements.last().unwrap();
-        assert_eq!(network.as_deref(), Some("test"));
-        assert_eq!(*revision, Some(base_revision));
+        assert_eq!(network, "test");
+        assert_eq!(*revision, base_revision);
         assert_eq!(announce.nodes.len(), 2);
         assert!(
             announce.edges.len() >= 2,
@@ -474,8 +474,8 @@ mod canvas_drag_tests {
                 expected_revision,
                 ..
             } => {
-                assert_eq!(expected_network_id.as_deref(), Some("home"));
-                assert_eq!(expected_revision, Some(7));
+                assert_eq!(expected_network_id, "home");
+                assert_eq!(expected_revision, 7);
             }
             _ => panic!("undo action was not a topology edit"),
         }

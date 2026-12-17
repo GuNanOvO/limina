@@ -118,13 +118,12 @@ then open the tray:
   prevents an old invitation from resurrecting it).
 - Capture is opt-in per session; there is no per-boot Enable step.
 
-The CLI can query status, discovery, pair, and layout:
+The CLI can query status, discovery, pairing, and topology:
 
 ```bash
 limina status
 limina discover
 limina pair --connect 192.0.2.20:7382 --code 12345678
-limina layout --revision 1 --edge 0:right:<peer-hex>:0
 limina discover --interface tailscale0 --target 100.64.0.2:7384
 ```
 

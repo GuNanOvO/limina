@@ -6,7 +6,6 @@ use limina_proto::{InputBatch, PeerId};
 use tokio::sync::mpsc;
 
 use crate::protocol::MeshMessage;
-use crate::stream::normalize_network;
 
 pub(crate) enum Command {
     Send(PeerId, MeshMessage),
@@ -61,7 +60,11 @@ impl MeshHandle {
     /// Switch the active network. Existing sessions are dropped; the dialer
     /// picks up only peers in the new network on its next tick.
     pub fn set_network(&self, network: impl Into<String>) {
-        let network = normalize_network(&network.into()).to_owned();
+        let network = network.into();
+        if network.trim().is_empty() {
+            tracing::warn!("ignoring empty mesh network id");
+            return;
+        }
         *self.network.lock().expect("mesh network mutex") = network.clone();
         let _ = self.commands.send(Command::SetNetwork(network));
     }

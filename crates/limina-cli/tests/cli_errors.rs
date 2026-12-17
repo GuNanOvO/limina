@@ -727,38 +727,10 @@ fn destructive_commands_refuse_without_confirmation_or_yes() {
             ],
             vec!["confirmation required", "Leave network beta", "--yes (-y)"],
         ),
-        (
-            vec![
-                "--control-socket",
-                path_text.as_str(),
-                "layout",
-                "--edge",
-                "0:right:02020202020202020202020202020202:1",
-            ],
-            vec![
-                "confirmation required",
-                "Replace the active layout",
-                "--yes (-y)",
-            ],
-        ),
     ] {
         let output = run_limina(&args);
         assert_rejected_without_connection(&output, &expected);
     }
-}
-
-#[test]
-fn layout_without_edges_never_clears_the_layout() {
-    let path = temp_socket("empty-layout");
-    let path_text = path.to_string_lossy().into_owned();
-    let output = run_limina(&["--control-socket", &path_text, "layout"]);
-    assert_rejected_without_connection(
-        &output,
-        &[
-            "layout requires at least one --edge",
-            "refusing to clear all layout edges",
-        ],
-    );
 }
 
 #[test]
@@ -1109,7 +1081,7 @@ fn json_local_errors_are_structured_on_stderr() {
 }
 
 #[test]
-fn hinted_topology_json_failures_use_stderr_only() {
+fn hinted_topology_sends_single_set_topology_request() {
     let hint_link = [
         "topology",
         "link",
@@ -1122,76 +1094,28 @@ fn hinted_topology_json_failures_use_stderr_only() {
         "0",
         "--json",
     ];
-    let base = base_status();
-
-    let path = temp_socket("hinted-layout-failure");
-    let handle = scripted_server(
-        path.clone(),
-        vec![
-            Some(Reply::ok("status", Some(base.clone()))),
-            Some(Reply::ok("topology updated", Some(base.clone()))),
-            Some(Reply::error("layout rejected: stale revision")),
-        ],
-    );
+    let path = temp_socket("hinted-topology-single");
+    let server = capture_requests_server(path.clone(), 2, true);
     let path_text = path.to_string_lossy().into_owned();
     let output = run_owned(&socket_args(&path_text, &hint_link));
-    handle.join().expect("join hinted layout failure server");
+    let captured = server.join().expect("join hinted topology server");
     let _ = fs::remove_file(&path);
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    let value = parse_single_json(&String::from_utf8_lossy(&output.stderr));
-    assert_eq!(value["ok"], false);
-    assert_eq!(value["topology"]["ok"], true);
-    assert_eq!(value["layout"]["ok"], false);
     assert!(
-        value["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("layout update failed"))
+        output.status.success(),
+        "hinted topology failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
-
-    let path = temp_socket("hinted-layout-transport");
-    let handle = scripted_server(
-        path.clone(),
-        vec![
-            Some(Reply::ok("status", Some(base.clone()))),
-            Some(Reply::ok("topology updated", Some(base.clone()))),
-            None,
-        ],
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0]["cmd"], "status");
+    assert_eq!(captured[1]["cmd"], "set_topology");
+    assert_eq!(
+        captured[1]["expected_network_id"],
+        "0123456789abcdef0123456789abcdef"
     );
-    let path_text = path.to_string_lossy().into_owned();
-    let output = run_owned(&socket_args(&path_text, &hint_link));
-    handle
-        .join()
-        .expect("join hinted layout transport failure server");
-    let _ = fs::remove_file(&path);
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    let value = parse_single_json(&String::from_utf8_lossy(&output.stderr));
-    assert_eq!(value["ok"], false);
-    assert_eq!(value["topology"]["ok"], true);
-    assert!(
-        value["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("layout update failed"))
-    );
-
-    let path = temp_socket("topology-reply-failure");
-    let handle = scripted_server(
-        path.clone(),
-        vec![
-            Some(Reply::ok("status", Some(base))),
-            Some(Reply::error("topology rejected: stale revision")),
-        ],
-    );
-    let path_text = path.to_string_lossy().into_owned();
-    let output = run_owned(&socket_args(&path_text, &hint_link));
-    handle.join().expect("join topology reply failure server");
-    let _ = fs::remove_file(&path);
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    let value = parse_single_json(&String::from_utf8_lossy(&output.stderr));
-    assert_eq!(value["ok"], false);
-    assert_eq!(value["message"], "topology rejected: stale revision");
+    assert_eq!(captured[1]["expected_revision"], 1);
+    let reply = parse_single_json(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(reply["ok"], true);
 }
 
 #[test]

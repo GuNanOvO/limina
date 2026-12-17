@@ -6,26 +6,23 @@
 //! stays a thin dispatch.
 
 use crate::status_feed::StatusFeed;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use limina_ipc::{
     Command, IPC_PROTOCOL_VERSION, PeerIdentity, Reply, ReplyCode, SettingsPatch,
     version_mismatch_reply,
 };
-use limina_layout::{Layout, LayoutAnnounce};
+use limina_layout::Layout;
 use limina_proto::{ClipboardMessage, OutputAnnounce};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::events::Event;
-use crate::layout_store::persist_layout;
 use crate::pairing::PairingService;
 
 /// Daemon state a control command may touch.
 pub(super) struct CommandContext {
     pub(super) status: Arc<StatusFeed>,
     pub(super) layout: Arc<Mutex<Layout>>,
-    pub(super) layout_path: PathBuf,
     pub(super) pairing: Arc<PairingService>,
     pub(super) events: mpsc::Sender<Event>,
     pub(super) peer: PeerIdentity,
@@ -72,10 +69,9 @@ pub(super) async fn execute(command: Command, context: &CommandContext) -> Outco
             })
             .await,
         ),
-        // Status and layout reporting.
+        // Status and output reporting.
         Command::Status => Outcome::Reply(status(context)),
         Command::ReportOutputs { outputs } => Outcome::Reply(report_outputs(context, outputs)),
-        Command::Layout { announce } => Outcome::Reply(apply_layout(context, announce)),
 
         // Pairing.
         Command::PairStart { listen, intent } => Outcome::Reply(
@@ -375,7 +371,6 @@ fn report_outputs(context: &CommandContext, outputs: Vec<OutputAnnounce>) -> Rep
     match graph.set(outputs, edges) {
         Ok(()) => {
             let announcement = graph.announcement();
-            let _ = persist_layout(&context.layout_path, &announcement);
             if let Ok(mut status) = context.status.lock() {
                 status.layout_revision = Some(announcement.revision);
                 status.layout = Some(announcement.clone());
@@ -392,31 +387,6 @@ fn report_outputs(context: &CommandContext, outputs: Vec<OutputAnnounce>) -> Rep
         Err(err) => Reply::coded(
             ReplyCode::OutputsRejected,
             format!("outputs rejected: {err:?}"),
-        ),
-    }
-}
-
-fn apply_layout(context: &CommandContext, announce: LayoutAnnounce) -> Reply {
-    let mut graph = context.layout.lock().expect("layout mutex");
-    match graph.set(announce.outputs, announce.edges) {
-        Ok(()) => {
-            let announcement = graph.announcement();
-            if let Err(err) = persist_layout(&context.layout_path, &announcement) {
-                Reply::coded(
-                    ReplyCode::LayoutNotPersisted,
-                    format!("layout not persisted: {err}"),
-                )
-            } else {
-                if let Ok(mut status) = context.status.lock() {
-                    status.layout_revision = Some(announcement.revision);
-                    status.layout = Some(announcement);
-                }
-                Reply::ok(format!("layout revision {}", graph.revision()), None)
-            }
-        }
-        Err(err) => Reply::coded(
-            ReplyCode::LayoutRejected,
-            format!("layout rejected: {err:?}"),
         ),
     }
 }
@@ -534,7 +504,6 @@ mod tests {
             connection,
             status.clone(),
             test.context.layout.clone(),
-            test.context.layout_path.clone(),
             test.context.pairing.clone(),
             test.context.events.clone(),
             clipboard_tx,
@@ -596,7 +565,6 @@ mod tests {
         let context = CommandContext {
             status,
             layout: Arc::new(Mutex::new(Layout::default())),
-            layout_path: dir.path().join("layout.json"),
             pairing,
             events,
             peer: PeerIdentity::default(),

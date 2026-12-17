@@ -53,10 +53,6 @@ impl Paths {
         self.runtime_dir.join(ENABLED_FILE)
     }
 
-    pub fn layout_path(&self) -> PathBuf {
-        self.config_dir.join("layout.json")
-    }
-
     pub fn networks_path(&self) -> PathBuf {
         self.config_dir.join(NETWORKS_FILE)
     }

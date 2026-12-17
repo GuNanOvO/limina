@@ -14,6 +14,14 @@ pub struct PeerRecord {
     pub network_id: String,
 }
 
+fn validate_network_id(network_id: &str) -> Result<(), ConfigError> {
+    let network_id = network_id.trim();
+    if network_id.is_empty() || network_id.len() > 64 || network_id == INACTIVE_NETWORK {
+        return Err(ConfigError::InvalidNetworkId);
+    }
+    Ok(())
+}
+
 fn validate_peer_certificate(peer_id: PeerId, cert: &[u8]) -> Result<(), ConfigError> {
     if cert.is_empty() || cert.len() > 4096 {
         return Err(ConfigError::InvalidCertificate);
@@ -44,7 +52,7 @@ impl PeerRecord {
             cert,
             address: None,
             session_port: 0,
-            network_id: LEGACY_NETWORK.to_owned(),
+            network_id: String::new(),
         })
     }
 
@@ -72,11 +80,8 @@ impl PeerRecord {
 
     pub fn with_network(mut self, network_id: impl Into<String>) -> Result<Self, ConfigError> {
         let network_id = network_id.into();
-        let network_id = network_id.trim();
-        if network_id.is_empty() || network_id.len() > 64 || network_id == INACTIVE_NETWORK {
-            return Err(ConfigError::InvalidPeerAddress);
-        }
-        self.network_id = network_id.to_owned();
+        validate_network_id(&network_id)?;
+        self.network_id = network_id.trim().to_owned();
         Ok(self)
     }
 }
@@ -98,12 +103,7 @@ struct StoredPeer {
     address: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     session_port: u16,
-    #[serde(default = "legacy_network")]
     network_id: String,
-}
-
-fn legacy_network() -> String {
-    LEGACY_NETWORK.to_owned()
 }
 
 fn is_zero(value: &u16) -> bool {
@@ -171,12 +171,7 @@ impl PeerStore {
             let mut id = [0u8; 16];
             id.copy_from_slice(&bytes);
             let cert = hex_decode(&stored.cert)?;
-            let name = if is_legacy_placeholder_name(stored.name.trim()) {
-                UNNAMED_DEVICE_NAME.to_owned()
-            } else {
-                stored.name
-            };
-            let mut record = PeerRecord::new_with_cert(PeerId(id), name, cert)?;
+            let mut record = PeerRecord::new_with_cert(PeerId(id), stored.name, cert)?;
             if let Some(address) = stored.address {
                 record = record.with_address(address)?;
             }
@@ -241,6 +236,7 @@ impl PeerStore {
     /// snapshot must never replace a certificate or address that the local
     /// node learned through explicit pairing.
     pub fn insert_if_absent(&mut self, record: PeerRecord) -> Result<bool, ConfigError> {
+        validate_network_id(&record.network_id)?;
         validate_peer_certificate(record.peer_id, &record.cert)?;
         let _lock = self.lock()?;
         let disk = PeerStore::load(&self.path)?;
@@ -257,6 +253,7 @@ impl PeerStore {
     }
 
     pub fn upsert_reloading(&mut self, record: PeerRecord) -> Result<(), ConfigError> {
+        validate_network_id(&record.network_id)?;
         validate_peer_certificate(record.peer_id, &record.cert)?;
         let _lock = self.lock()?;
         let disk = PeerStore::load(&self.path)?;
@@ -265,6 +262,7 @@ impl PeerStore {
     }
 
     pub fn upsert(&mut self, record: PeerRecord) -> Result<(), ConfigError> {
+        validate_network_id(&record.network_id)?;
         validate_peer_certificate(record.peer_id, &record.cert)?;
         let _lock = self.lock()?;
         self.upsert_locked(record)

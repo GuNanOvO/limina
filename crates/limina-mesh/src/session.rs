@@ -17,8 +17,8 @@ use crate::MESH_VERSION;
 use crate::handle::{Command, MeshHandle};
 use crate::protocol::{MeshError, MeshEvent, MeshMessage};
 use crate::stream::{
-    LINE_LIMIT, coalesce_pointer_events, encode_batch, hello, hex, normalize_network,
-    parse_peer_id, read_line, reliable_message, write_line,
+    LINE_LIMIT, coalesce_pointer_events, encode_batch, hello, hex, parse_peer_id, read_line,
+    reliable_message, write_line,
 };
 use crate::udp;
 
@@ -333,10 +333,21 @@ where
                 )
                 .await);
             }
-            if normalize_network(&network_id) != network {
+            if network_id.trim().is_empty() {
+                return Err(reject_handshake(
+                    &mut writer,
+                    &events,
+                    Some(peer),
+                    network,
+                    PeerErrorCode::NetworkMismatch,
+                    app_version,
+                    "mesh Hello has an empty network id",
+                )
+                .await);
+            }
+            if network_id != network {
                 let detail = format!(
-                    "mesh network mismatch: peer network {:?}, local network {network:?}",
-                    normalize_network(&network_id)
+                    "mesh network mismatch: peer network {network_id:?}, local network {network:?}"
                 );
                 return Err(reject_handshake(
                     &mut writer,
@@ -730,7 +741,12 @@ pub async fn start(
     events: mpsc::Sender<MeshEvent>,
 ) -> Result<MeshHandle, MeshError> {
     let local = identity.peer_id();
-    let network = Arc::new(Mutex::new(normalize_network(&active_network).to_owned()));
+    if active_network.trim().is_empty() {
+        return Err(MeshError::Protocol(
+            "mesh active network id must not be empty".to_owned(),
+        ));
+    }
+    let network = Arc::new(Mutex::new(active_network));
     let listener = bind_tcp_listener(listen).await?;
     let local_session_port = listener
         .local_addr()
@@ -1216,8 +1232,11 @@ pub async fn start(
                 }
                 Command::Reload => {}
                 Command::SetNetwork(next) => {
-                    *command_network.lock().expect("mesh network mutex") =
-                        normalize_network(&next).to_owned();
+                    if next.trim().is_empty() {
+                        tracing::warn!("ignoring empty mesh network id");
+                        continue;
+                    }
+                    *command_network.lock().expect("mesh network mutex") = next;
                     let dropped: Vec<_> = sessions
                         .lock()
                         .expect("mesh sessions mutex")

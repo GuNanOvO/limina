@@ -154,9 +154,10 @@ topology value.
 - The local four-edge `Layout` is a projection of the global graph for the
   local node. Link resolution evaluates only that local projection; the
   network-wide graph remains authoritative for topology.
-- Every `SetTopology` request must contain exactly the active member set;
-  remote `Topology` messages must be authored by the connected sender and
-  contain no non-members.
+- Every `SetTopology` request must contain the required `expected_network_id`
+  and `expected_revision` compare-and-swap guards, and exactly the active
+  member set; remote `Topology` messages must be authored by the connected
+  sender and contain no non-members.
 - Membership changes (join/leave/name) also bump the topology and stamp the
   local author before being gossiped.
 - Snapshot gossip is **insert-only**: it never replaces an existing
@@ -168,12 +169,13 @@ topology value.
 - `networks.toml`: active id, network name, closed tombstone, membership
   epoch, per-network `removed_members` tombstones, and the last topology
   snapshot. Writes are temp + rename.
-- `peers.toml`: peer records now include `network_id`. The same peer id may
-  appear once per network; all network-aware lookups use `(network, peer)`.
-- `layout.json` remains a local projection cache; it is rebuilt from the
-  topology and is not the source of truth.
-- Legacy `peers.toml` records without `network_id` migrate to the `legacy`
-  network. The old local layout is projected into that network's topology.
+- `peers.toml`: peer records include `network_id` and a mandatory verified
+  Ed25519 certificate. The same peer id may appear once per network; all
+  network-aware lookups use `(network, peer)`.
+- The local layout is projected in memory from the authoritative topology and
+  live reported outputs; it is not persisted to disk.
+- Network ids are mandatory explicit values: empty ids are rejected and no
+  legacy network migration is performed.
 
 ## Adversarial invariants
 

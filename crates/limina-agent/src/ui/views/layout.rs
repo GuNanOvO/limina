@@ -1522,8 +1522,8 @@ mod tests {
                 expected_network_id,
                 expected_revision,
             } => {
-                assert_eq!(expected_network_id.as_deref(), Some("net-1"));
-                assert_eq!(expected_revision, Some(link_base));
+                assert_eq!(expected_network_id, "net-1");
+                assert_eq!(expected_revision, link_base);
                 assert!(topology.revision > link_base);
                 assert_eq!(topology.edges.len(), 2);
             }
@@ -1556,8 +1556,8 @@ mod tests {
                 expected_network_id,
                 expected_revision,
             } => {
-                assert_eq!(expected_network_id.as_deref(), Some("net-1"));
-                assert_eq!(expected_revision, Some(unlink_base));
+                assert_eq!(expected_network_id, "net-1");
+                assert_eq!(expected_revision, unlink_base);
                 assert!(topology.edges.is_empty());
             }
             other => panic!("unexpected unlink action: {other:?}"),

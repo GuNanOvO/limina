@@ -457,20 +457,15 @@ pub(super) fn set_error(model: &Arc<Mutex<Model>>, error: String) {
 pub(super) fn set_topology_error(
     model: &Arc<Mutex<Model>>,
     error: String,
-    expected_network_id: Option<String>,
-    expected_revision: Option<u64>,
+    expected_network_id: String,
+    expected_revision: u64,
 ) {
     if let Ok(mut model) = model.lock() {
         model.busy = false;
         model.error = Some(error);
         model.topology_reset_generation = model.topology_reset_generation.wrapping_add(1);
-        if expected_network_id.is_some() && expected_revision.is_some() {
-            model.topology_reset_network = expected_network_id;
-            model.topology_reset_revision = expected_revision;
-        } else {
-            model.topology_reset_network = None;
-            model.topology_reset_revision = None;
-        }
+        model.topology_reset_network = Some(expected_network_id);
+        model.topology_reset_revision = Some(expected_revision);
     }
 }
 

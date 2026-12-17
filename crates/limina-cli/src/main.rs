@@ -13,9 +13,9 @@ use limina_ipc::Command;
 
 use cli::{Cli, CommandLine, FocusCommand, LeaseCommand, ToggleAction};
 use commands::{
-    diag, discover, focus, layout, lease, network, pair, reset, settings, setup, status, topology,
+    diag, discover, focus, lease, network, pair, reset, settings, setup, status, topology,
 };
-use support::{fail, fail_for, resolve_socket, send_and_print, send_reply, send_to_socket};
+use support::{fail_for, resolve_socket, send_and_print, send_reply};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -53,25 +53,6 @@ async fn main() -> ExitCode {
 
 async fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> ExitCode {
     let command = match command {
-        CommandLine::Layout {
-            revision,
-            edge,
-            yes,
-        } => {
-            let command = match layout::layout_command(revision, &edge) {
-                Ok(command) => command,
-                Err(err) => return fail(err),
-            };
-            if let Err(err) = support::require_confirmation(
-                "Replace",
-                "the active layout",
-                "This overwrites the current layout graph with the supplied edges.",
-                yes,
-            ) {
-                return fail(err);
-            }
-            return send_to_socket(control_socket, &command);
-        }
         CommandLine::Shutdown { yes, json } => {
             if let Err(err) = support::require_confirmation(
                 "Shut down Limina",
@@ -180,8 +161,7 @@ async fn run_control(control_socket: Option<PathBuf>, command: CommandLine) -> E
         }
         CommandLine::Diag { json } => diag::diag_command(Some(&socket), json),
         CommandLine::Edge { side, along } => topology::edge_command(&socket, side, along),
-        CommandLine::Layout { .. }
-        | CommandLine::Shutdown { .. }
+        CommandLine::Shutdown { .. }
         | CommandLine::Discover { .. }
         | CommandLine::Setup
         | CommandLine::Reset { .. } => {
