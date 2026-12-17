@@ -62,6 +62,14 @@ hardware verification pending.
 - Per-output topology and multi-screen edge projection are implemented in the
   layout layer; the KWin/bridge geometry path still needs a real multi-monitor
   run before it can be called verified.
+- Linux input is event-driven: `/dev/input` hotplug is detected with inotify
+  (no periodic polling), new devices join monitoring/capture, pure absolute
+  multitouch touchpads are not grabbed as relative mice, uinput advertises
+  side/forward/back/task buttons and extended media/function keys, and
+  `SYN_DROPPED` resynchronises key releases. KWin bridge writes a recovery
+  state file before changing `kwinrc`/`hidecursor` and rolls it back on the
+  next launch after a crash. These paths have unit tests but physical-device
+  and live-compositor verification remains pending.
 - Opt-in visual cues (`limina visual-cues on`, off by default) use a visual-only
   `wlr-layer-shell` Overlay surface with an empty input region while the KWin
   D-Bus bridge continues to own edge reporting. Cue rendering is unit-tested;
@@ -110,7 +118,20 @@ verification pending.
   through its Job Object and leaves no helper child.
 - The helper owns low-level hooks, Raw Input, `SendInput`, and read-only local
   key monitoring for emergency focus. Ordinary mode runs as the interactive
-  user and pauses fail-closed at UIPI/secure-desktop boundaries.
+  user and pauses fail-closed at UIPI/secure-desktop boundaries. Transient
+  foreground-window query failures are retried once (30 ms) before
+  `CaptureBlocked`; deterministic secure-desktop, higher-integrity, and
+  access-denied boundaries still fail closed immediately. Paused monitor
+  events carrying injected flags are ignored so IME/TSF synthesis is not
+  mistaken for local physical preemption.
+- Inbound `Win+L` is detected after blocked-shortcut filtering and sent to the
+  Windows helper as a dedicated lock request; the helper releases injected
+  modifiers before calling `LockWorkStation`. Remote Ctrl+Alt+Del queues
+  `ReleaseAll` before `SendSAS(FALSE)`. Cursor-hide and temporary MouseKeys
+  state use session-scoped recovery sentinels, helper shutdown gets a 500 ms
+  graceful window before forced termination, and low-level hook liveness is
+  monitored for release/reconnect. These behaviors are compile-checked and
+  unit-tested; Windows physical-hardware verification remains pending.
 - With local opt-ins `allow_admin_windows` (`limina admin-windows on`) and
   `remote_unlock` (`limina remote-unlock on`), the service launches a SYSTEM
   privileged helper in the active session on a SYSTEM-only pipe and attaches
