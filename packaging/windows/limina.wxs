@@ -49,13 +49,13 @@
     <SetProperty Action="SetClipboardArgsEnabled"
                  Id="LiminaClipboardArgs"
                  Value="--clipboard"
-                 Condition="&amp;Clipboard = 3"
+                 Condition="(&amp;Clipboard = 3) OR (!Clipboard = 3 AND NOT (&amp;Clipboard = 2))"
                  Sequence="execute"
                  Before="InstallServices" />
     <SetProperty Action="SetClipboardArgsDisabled"
                  Id="LiminaClipboardArgs"
                  Value=" "
-                 Condition="NOT (&amp;Clipboard = 3)"
+                 Condition="NOT ((&amp;Clipboard = 3) OR (!Clipboard = 3 AND NOT (&amp;Clipboard = 2)))"
                  Sequence="execute"
                  Before="InstallServices" />
 
@@ -100,7 +100,7 @@
     <Feature Id="FeatureStartMenu"
              Title="Start Menu shortcut"
              Description="Adds Limina to the Start Menu."
-             Level="2">
+             Level="1">
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>
     <Feature Id="FeatureDesktop"
@@ -111,23 +111,23 @@
     </Feature>
 
     <!--
-      Opt-in per-user autostart. It writes HKCU for the account that runs the
-      installer; use ADDLOCAL=Autostart or the agent tray toggle to enable it.
+      Default-enabled per-machine autostart. It writes HKLM Run so the entry
+      applies to all users and is removed with the package.
     -->
     <Feature Id="Autostart"
-             Title="Start Limina when the installing user signs in"
-             Description="Adds an HKCU Run entry for limina-agent.exe --minimized."
-             Level="2">
+             Title="Start Limina when users sign in"
+             Description="Adds an HKLM Run entry for limina-agent.exe --minimized."
+             Level="1">
       <ComponentRef Id="AgentAutostart" />
     </Feature>
 
-    <!-- Opt-in service clipboard: adds the clipboard switch to the service
-         command line so the node forwards clipboard messages to the
+    <!-- Default-enabled service clipboard: adds the clipboard switch to the
+         service command line so the node forwards clipboard messages to the
          ordinary-user limina-agent.exe clipboard listener. -->
     <Feature Id="Clipboard"
              Title="Clipboard sharing"
              Description="Syncs clipboard text and images between paired devices through the ordinary-user Limina app."
-             Level="2">
+             Level="1">
       <ComponentRef Id="ServiceClipboardMarker" />
     </Feature>
 
@@ -142,7 +142,7 @@
     <InstallExecuteSequence>
       <Custom Action="LiminaSetPerMachineFolder" Before="WixSetPerMachineFolder" />
       <Custom Action="LaunchAgent" After="InstallFinalize"
-              Condition="NOT Installed AND NOT REMOVE AND UILevel &gt;= 4" />
+              Condition="UILevel &gt;= 4 AND NOT REMOVE~=&quot;ALL&quot;" />
     </InstallExecuteSequence>
     <InstallUISequence>
       <Custom Action="LiminaSetPerMachineFolder" Before="WixSetPerMachineFolder" />
@@ -159,6 +159,12 @@
       </Component>
       <Component Id="CliComponent" Guid="BC771196-00D2-49DB-B6EA-0E6419D65794">
         <File Id="CliExe" Source="$(var.StageDir)\limina.exe" KeyPath="yes" />
+        <Environment Id="LiminaPath"
+                     Name="PATH"
+                     Value="[APPLICATIONFOLDER]"
+                     Part="last"
+                     Action="set"
+                     System="yes" />
       </Component>
     </ComponentGroup>
 
@@ -198,14 +204,14 @@
     <!-- Inbound only, Domain and Private profiles only: Public is never allowed. -->
     <Component Id="FirewallRules" Directory="APPLICATIONFOLDER" Guid="20EB13ED-059B-4A37-98C3-03B7261BBEF1">
       <RegistryValue Root="HKLM" Key="Software\Limina" Name="FirewallRules" Type="integer" Value="1" KeyPath="yes" />
-      <fw:FirewallException Id="FwTcpMeshDomain" Name="Limina mesh (TCP 7381, domain)" Protocol="tcp" Port="7381" Profile="domain" Scope="any" />
-      <fw:FirewallException Id="FwTcpMeshPrivate" Name="Limina mesh (TCP 7381, private)" Protocol="tcp" Port="7381" Profile="private" Scope="any" />
-      <fw:FirewallException Id="FwTcpPairDomain" Name="Limina pairing (TCP 7382, domain)" Protocol="tcp" Port="7382" Profile="domain" Scope="any" />
-      <fw:FirewallException Id="FwTcpPairPrivate" Name="Limina pairing (TCP 7382, private)" Protocol="tcp" Port="7382" Profile="private" Scope="any" />
-      <fw:FirewallException Id="FwUdpPointerDomain" Name="Limina pointer fast path (UDP 7383, domain)" Protocol="udp" Port="7383" Profile="domain" Scope="any" />
-      <fw:FirewallException Id="FwUdpPointerPrivate" Name="Limina pointer fast path (UDP 7383, private)" Protocol="udp" Port="7383" Profile="private" Scope="any" />
-      <fw:FirewallException Id="FwUdpDiscoveryDomain" Name="Limina discovery (UDP 7384, domain)" Protocol="udp" Port="7384" Profile="domain" Scope="any" />
-      <fw:FirewallException Id="FwUdpDiscoveryPrivate" Name="Limina discovery (UDP 7384, private)" Protocol="udp" Port="7384" Profile="private" Scope="any" />
+      <fw:FirewallException Id="FwTcpMeshDomain" Name="Limina mesh (TCP 7381, domain)" Grouping="Limina" Protocol="tcp" Port="7381" Profile="domain" Scope="any" />
+      <fw:FirewallException Id="FwTcpMeshPrivate" Name="Limina mesh (TCP 7381, private)" Grouping="Limina" Protocol="tcp" Port="7381" Profile="private" Scope="any" />
+      <fw:FirewallException Id="FwTcpPairDomain" Name="Limina pairing (TCP 7382, domain)" Grouping="Limina" Protocol="tcp" Port="7382" Profile="domain" Scope="any" />
+      <fw:FirewallException Id="FwTcpPairPrivate" Name="Limina pairing (TCP 7382, private)" Grouping="Limina" Protocol="tcp" Port="7382" Profile="private" Scope="any" />
+      <fw:FirewallException Id="FwUdpPointerDomain" Name="Limina pointer fast path (UDP 7383, domain)" Grouping="Limina" Protocol="udp" Port="7383" Profile="domain" Scope="any" />
+      <fw:FirewallException Id="FwUdpPointerPrivate" Name="Limina pointer fast path (UDP 7383, private)" Grouping="Limina" Protocol="udp" Port="7383" Profile="private" Scope="any" />
+      <fw:FirewallException Id="FwUdpDiscoveryDomain" Name="Limina discovery (UDP 7384, domain)" Grouping="Limina" Protocol="udp" Port="7384" Profile="domain" Scope="any" />
+      <fw:FirewallException Id="FwUdpDiscoveryPrivate" Name="Limina discovery (UDP 7384, private)" Grouping="Limina" Protocol="udp" Port="7384" Profile="private" Scope="any" />
     </Component>
 
     <!--
@@ -248,7 +254,7 @@
     </Component>
 
     <Component Id="AgentAutostart" Directory="APPLICATIONFOLDER" Guid="979FB441-29DE-4D13-B117-3032BBF8E286">
-      <RegistryValue Root="HKCU"
+      <RegistryValue Root="HKLM"
                      Key="Software\Microsoft\Windows\CurrentVersion\Run"
                      Name="Limina"
                      Type="string"
