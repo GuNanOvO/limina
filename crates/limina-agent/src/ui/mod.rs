@@ -1019,7 +1019,15 @@ mod tests {
             let values = table.as_table().expect("locale table");
             for (key, value) in values {
                 let visible = strip_placeholders(value.as_str().expect("locale string"));
+                let service_ui = table_name == "status"
+                    && matches!(
+                        key.as_str(),
+                        "start_service" | "daemon_offline_detail_windows_service"
+                    );
                 for word in forbidden_en {
+                    if service_ui && word == "service" {
+                        continue;
+                    }
                     assert!(
                         !visible.contains(word),
                         "English {table_name}.{key} contains `{word}`: {visible}"
@@ -1031,7 +1039,15 @@ mod tests {
             let values = table.as_table().expect("locale table");
             for (key, value) in values {
                 let visible = strip_placeholders(value.as_str().expect("locale string"));
+                let service_ui = table_name == "status"
+                    && matches!(
+                        key.as_str(),
+                        "start_service" | "daemon_offline_detail_windows_service"
+                    );
                 for word in forbidden_zh {
+                    if service_ui && word == "服务" {
+                        continue;
+                    }
                     assert!(
                         !visible.contains(word),
                         "Chinese {table_name}.{key} contains `{word}`: {visible}"

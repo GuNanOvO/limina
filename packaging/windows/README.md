@@ -108,8 +108,10 @@ desktop input are limited to the installed LocalSystem service's privileged
 helper, which is launched only when both local settings `allow_admin_windows`
 (`limina admin-windows on`) and `remote_unlock` (`limina remote-unlock on`)
 are enabled. Optional remote SAS (`limina remote-sas on`, also gated by
-`admin-windows`) calls `SendSAS(FALSE)` from the service only when enterprise
-policy has `DisableCAD=0` and `SoftwareSASGeneration` bit 2. It is default-off,
+`admin-windows`) calls `SendSAS(FALSE)` (documented ABI `void SendSAS(BOOL)`)
+from the service only when enterprise policy has `DisableCAD=0` and the service
+bit of `SoftwareSASGeneration` (bit 0; values 1 and 3 allow services, value 2
+allows only Ease of Access, and 0/absent rejects) is set. It is default-off,
 unavailable in portable mode, and not physically verified on a domain-joined
 host. Portable mode continues to use the ordinary-user helper and pauses at
 secure desktops. Lock-screen unlock and UAC consent are QEMU-verified;

@@ -121,11 +121,12 @@
       <ComponentRef Id="AgentAutostart" />
     </Feature>
 
-    <!-- Opt-in service clipboard: adds the clipboard switch to the service
-         command line and starts the per-session helper clipboard listener. -->
+    <!-- Opt-in service clipboard: adds --clipboard to the service command line
+         so the node forwards clipboard messages to the ordinary-user
+         limina-agent.exe clipboard listener. -->
     <Feature Id="Clipboard"
              Title="Clipboard sharing"
-             Description="Starts the per-session helper clipboard listener and syncs text between paired devices."
+             Description="Syncs clipboard text and images between paired devices through the ordinary-user Limina app."
              Level="2">
       <ComponentRef Id="ServiceClipboardMarker" />
     </Feature>

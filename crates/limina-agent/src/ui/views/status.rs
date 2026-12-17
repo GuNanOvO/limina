@@ -66,14 +66,27 @@ pub(crate) fn capture_block_message(reason: &str) -> &'static str {
     CaptureBlockCode::from_reason(reason).message()
 }
 
-fn offline_detail_key() -> Key {
-    #[cfg(windows)]
-    {
+fn offline_detail_key_for(windows: bool, service_installed: bool) -> Key {
+    if windows && service_installed {
+        Key::StatusDaemonOfflineDetailWindowsService
+    } else if windows {
         Key::StatusDaemonOfflineDetailWindows
-    }
-    #[cfg(not(windows))]
-    {
+    } else {
         Key::StatusDaemonOfflineDetail
+    }
+}
+
+fn offline_detail_key(model: &Model) -> Key {
+    offline_detail_key_for(cfg!(windows), model.windows_service_installed)
+}
+
+fn offline_primary_label_for(windows: bool, service_installed: bool) -> Key {
+    if windows && service_installed {
+        Key::StatusStartService
+    } else if windows {
+        Key::StatusStartPortable
+    } else {
+        Key::StatusInitialize
     }
 }
 
@@ -112,7 +125,7 @@ fn focus_title(model: &Model) -> Key {
 
 fn focus_detail(model: &Model) -> Key {
     match status_home_state(model) {
-        StatusHomeState::Offline => offline_detail_key(),
+        StatusHomeState::Offline => offline_detail_key(model),
         StatusHomeState::Welcome => Key::StatusWelcomeDetail,
         StatusHomeState::SingleDevice => Key::StatusSingleDeviceDetail,
         StatusHomeState::MultiDevice => multi_focus_detail(model),
@@ -138,7 +151,7 @@ fn active_network_info(model: &Model) -> Option<(String, String)> {
 fn status_sentence(model: &Model) -> String {
     let status = &model.server.status;
     match status_home_state(model) {
-        StatusHomeState::Offline => t(offline_detail_key()).to_owned(),
+        StatusHomeState::Offline => t(offline_detail_key(model)).to_owned(),
         StatusHomeState::Welcome => t(Key::StatusWelcomeDetail).to_owned(),
         StatusHomeState::SingleDevice => {
             let network = active_network_info(model)
@@ -533,6 +546,22 @@ pub(crate) fn pending_indicator(ui: &mut egui::Ui) {
     ui.label(secondary(t(Key::CommonWorking)));
 }
 
+fn layout_warning_banner(ui: &mut egui::Ui) {
+    egui::Frame::new()
+        .fill(card_bg())
+        .stroke(egui::Stroke::new(1.5_f32, accent()))
+        .corner_radius(0)
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new(t(Key::StatusLayoutWarning))
+                    .size(BODY_SIZE)
+                    .color(ink()),
+            );
+        });
+}
+
 fn emergency_footer(ui: &mut egui::Ui, model: &Model) {
     ui.add_space(12.0);
     ui.horizontal_wrapped(|ui| {
@@ -563,13 +592,9 @@ fn offline_status_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unbounded
         ui.horizontal_wrapped(|ui| {
             match offline_primary_action(model) {
                 OfflinePrimaryAction::StartService => {
-                    if AgentApp::primary_button_enabled(
-                        ui,
-                        t(Key::StatusInitialize),
-                        130.0,
-                        !model.busy,
-                    )
-                    .clicked()
+                    let label =
+                        offline_primary_label_for(cfg!(windows), model.windows_service_installed);
+                    if AgentApp::primary_button_enabled(ui, t(label), 160.0, !model.busy).clicked()
                     {
                         let _ = actions.send(Action::Initialize);
                     }
@@ -894,6 +919,16 @@ impl AgentApp {
     ) {
         if model.public_network {
             AgentApp::public_network_warning(ui, model, actions);
+            ui.add_space(12.0);
+        }
+        if model
+            .server
+            .status
+            .layout_warning
+            .as_deref()
+            .is_some_and(|warning| !warning.trim().is_empty())
+        {
+            layout_warning_banner(ui);
             ui.add_space(12.0);
         }
         match status_home_state(model) {
@@ -1246,10 +1281,75 @@ mod tests {
     }
 
     #[test]
+    fn layout_warning_renders_localized_line() {
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        let mut model = Model::default();
+        model.server.status.layout_warning =
+            Some("reported display geometry does not match the current topology".to_owned());
+        for lang in [Lang::En, Lang::Zh] {
+            set_lang(lang);
+            let output = status_frame(&ctx, screen, &mut model, &actions, Vec::new());
+            let mut texts = Vec::new();
+            for clipped in &output.shapes {
+                collect_text_centers(&clipped.shape, &mut texts);
+            }
+            let expected = i18n::text(lang, Key::StatusLayoutWarning);
+            assert!(
+                texts.iter().any(|(text, _)| text == expected),
+                "layout warning should render localized copy for {lang:?}: {texts:?}"
+            );
+        }
+        set_lang(Lang::En);
+    }
+
+    #[test]
+    fn offline_windows_service_copy_is_service_specific() {
+        let service_detail = offline_detail_key_for(true, true);
+        let portable_detail = offline_detail_key_for(true, false);
+        let service_label = offline_primary_label_for(true, true);
+        assert_ne!(
+            service_detail, portable_detail,
+            "installed service and portable offline states need distinct copy"
+        );
+        let en_detail = i18n::text(Lang::En, service_detail);
+        let zh_detail = i18n::text(Lang::Zh, service_detail);
+        assert!(
+            en_detail.contains("service") && !en_detail.to_ascii_lowercase().contains("portable"),
+            "service offline detail must not suggest portable: {en_detail}"
+        );
+        assert!(
+            zh_detail.contains("服务") && !zh_detail.contains("便携"),
+            "service offline detail must not suggest portable: {zh_detail}"
+        );
+        assert_eq!(i18n::text(Lang::En, service_label), "Start Limina service");
+        assert_eq!(i18n::text(Lang::Zh, service_label), "启动 Limina 服务");
+        assert!(
+            i18n::text(Lang::En, portable_detail)
+                .to_ascii_lowercase()
+                .contains("portable")
+        );
+        assert_eq!(
+            offline_primary_label_for(true, false),
+            Key::StatusStartPortable
+        );
+        assert_eq!(
+            offline_detail_key_for(false, false),
+            Key::StatusDaemonOfflineDetail
+        );
+        assert_eq!(
+            offline_primary_label_for(false, false),
+            Key::StatusInitialize
+        );
+    }
+
+    #[test]
     fn focus_title_tracks_home_states_and_multi_focus() {
         let offline = Model::default();
         assert_eq!(focus_title(&offline), Key::StatusDaemonOfflineTitle);
-        assert_eq!(focus_detail(&offline), offline_detail_key());
+        assert_eq!(focus_detail(&offline), offline_detail_key(&offline));
 
         let mut welcome = Model::default();
         welcome.server.status.role = "local".to_owned();

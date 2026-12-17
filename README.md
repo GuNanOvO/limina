@@ -23,7 +23,9 @@ link, not a routing authority.
 
 - SPAKE2 one-time-code pairing with pinned Ed25519 identities and mutual TLS;
 - network objects with member snapshots and full-mesh peer sessions; a node may
-  store several networks but only one is active;
+  store several networks but only one is active; mesh wire
+  `MESH_VERSION = 8` rejects mismatched peers at `Hello` with structured
+  diagnostics;
 - per-target accepted leases; a source sends input only to its active outbound
   target, and the target validates each claim and release;
 - network-wide topology: every machine has at most one neighbour on each side,
@@ -43,7 +45,7 @@ link, not a routing authority.
 |---|---|
 | `limina-node` | Symmetric node daemon: capture, per-target leases, helper injection |
 | `limina-mesh` | Full-mesh TLS transport and deterministic session dedup |
-| `limina-pair` | SPAKE2 pairing and pinned identity proofs |
+| `limina-pair` | SPAKE2 v2 pairing, encrypted metadata, and pinned Ed25519 identities |
 | `limina-config` | Identity, TLS certificate, pinned peers |
 | `limina-helper` | Socket-activated, unprivileged evdev grab / uinput injection service |
 | `limina-layout` | Validated device topology and local edge projection |
@@ -51,6 +53,9 @@ link, not a routing authority.
 | `limina-bridge` | Session edge bridge; backend selected at runtime |
 | `limina-ipc` | JSON-line control protocol |
 | `limina-cli` | `limina` CLI |
+
+The `limina-agent` window and tray UI render `egui` through a `winit` +
+`glutin` + `egui_glow` stack rather than `eframe`.
 
 Flow: every node's helper grabs local input → `limina-node` resolves the active
 outbound target → target accepts the claim and injects through uinput → the
@@ -94,6 +99,10 @@ then open the tray:
 
 - **Add device**: any member of the active network can show a code; the joining
   device enters the address and code and is admitted to the whole network.
+  Pairing v2 runs SPAKE2 with role/session-bound confirmations, then exchanges
+  the self-signed Ed25519 certificate, network/device metadata, and explicit
+  join/create/auto intent in ChaCha20-Poly1305-encrypted metadata followed by an
+  encrypted acknowledgement.
 - **Network & devices**: each machine is a card with Left/Right/Top/Bottom
   neighbours. The graph is network-wide and synchronized; a node can edit any
   member's sides.
@@ -102,8 +111,11 @@ then open the tray:
   the return edge available. *Away from network* ends links touching this node
   and suspends participation without dropping membership. *Leave network*
   removes this node's membership.
-  *Dissolve network* removes it for every connected member (a tombstone prevents
-  an old invitation from resurrecting it).
+  *Remove device* lets any member remove another member from the active network
+  (equal-member authority). The removal is tombstoned, propagates through a
+  higher-epoch snapshot, and the removed device disconnects and must be added
+  again. *Dissolve network* removes it for every connected member (a tombstone
+  prevents an old invitation from resurrecting it).
 - Capture is opt-in per session; there is no per-boot Enable step.
 
 The CLI can query status, discovery, pair, and layout:
@@ -132,10 +144,12 @@ can return it through their entry edge.
 To play a full-screen game without accidental edge switching, pause edge
 switching temporarily with `limina suppress on` (resume with
 `limina suppress off`) or the configurable shortcut, default
-`Ctrl+Alt+Shift+Pause`. Change it with
+`Ctrl+Alt+Shift+Pause` (configurable). Change it with
 `limina suppress-shortcut set --shortcut "Ctrl+Alt+Shift+Pause"` (query with
 `limina suppress-shortcut get`). When input is remote, pressing the shortcut
-toggles the pause on the currently controlled device. The pause is memory-only:
+toggles the pause on the currently controlled device. The remote feedback is
+an in-window toast in `limina-agent`, so it is not guaranteed visible while the
+agent window is hidden or minimized to the tray. The pause is memory-only:
 it is never saved, and disconnect, watchdog recovery, lock/sleep/secure-desktop
 blocking, reconnect, or the pull-input-back shortcut clears it and returns
 local control. The pause blocks edge-triggered switching only; manual
@@ -151,7 +165,9 @@ bounded PNG images, reading a native PNG format when present or converting an
 uncompressed 24/32-bit CF_DIB to PNG; remote images are written back as CF_DIB
 plus PNG. Windows file clipboard transfer (`CF_HDROP`) is not implemented and
 file formats are not advertised (Linux helpers support text, PNG images, and
-`text/uri-list` files). Offers
+`text/uri-list` files). Coexistence with external Windows clipboard managers
+under rapid alternating copies remains a real-desktop validation boundary.
+Offers
 mentioning `x-kde-passwordManagerHint` are abandoned before any data is read,
 and received
 files are written only to a private `$XDG_RUNTIME_DIR/limina/clipboard/`
@@ -201,9 +217,12 @@ locally.
   claims, releases, and session changes clear stale grants.
 - Lease claims, acknowledgements, and releases carry epochs; stale or
   mismatched messages are rejected and do not restore a lease.
-- Pairing is SPAKE2 with transcript-bound confirmation and a single-use code.
-  Each pairing hello carries an Ed25519 proof binding the peer id to the pinned
-  self-signed TLS certificate.
+- Pairing is SPAKE2 v2 with role/session-bound directional confirmations and a
+  single-use code. After both confirmations succeed, the self-signed Ed25519
+  certificate (whose SPKI derives the peer id), network metadata, and explicit
+  pairing intent travel in ChaCha20-Poly1305-encrypted metadata authenticated by
+  the transcript, followed by an encrypted acknowledgement; pairing hello frames
+  carry no separate Ed25519 proof.
 - Mesh transport is mutual TLS with explicit certificate pinning.
 - The helper starts disarmed, owns evdev/uinput, and never decides links.
 - The daemon runs as the dedicated `limina` user; the control socket is owned by

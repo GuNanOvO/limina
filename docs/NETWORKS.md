@@ -36,12 +36,20 @@ pairwise mesh.
 
 ### Create and join
 
-1. A node with no active network shows a code. `PairStart` creates an active
-   network (or uses the current active one), binds one pairing listener for
-   120 seconds, and advertises `{network_id, network_name}` in status.
-2. The joining node dials the member's pair address and enters the code. The
-   SPAKE2 proof now binds the network id and display name as well as the cert,
-   key, role, certificate, and session port.
+1. A node with no active network shows a code. `PairStart` binds one pairing
+   listener for 120 seconds and advertises the pairing state; explicit
+   `PairingTarget::{Auto, JoinActiveNetwork, CreateNewNetwork}` intent is
+   exchanged during pairing, and the target network is created/selected only
+   after the negotiated intent is accepted.
+2. The joining node dials the member's pair address and enters the code.
+   Pairing v2 starts with `PairingOffer { version: 2, session_id }`, runs
+   SPAKE2 with role/session-bound identities and directional confirmation
+   tags, and then exchanges the self-signed Ed25519 certificate, device name,
+   session port, network id/name, and explicit
+   `PairingIntent::{Auto, JoinActiveNetwork, CreateNewNetwork}` inside
+   ChaCha20-Poly1305-encrypted metadata frames, followed by an encrypted
+   acknowledgement. Receivers verify the certificate/SPKI-derived peer id and
+   resolve the negotiated network intent before committing membership.
 3. The inviter pins the joiner into `peers.toml` under that network id, adds a
    topology node, and places it on a free side. It sends a full
    `NetworkSnapshot` to connected members; the joiner gets the snapshot on its
@@ -60,7 +68,8 @@ pairwise mesh.
 | Capture off (`capture off`; deprecated `suspend` alias; *Pause capture*) | Release captured devices and injected keys/buttons; stop forwarding local physical input; keep local input local. Inbound injection and the return edge stay available. | None. The node remains connected and can still be a target. |
 | Capture on (`capture on`; deprecated top-level `resume` alias) | Permit local physical input to cross to a target once a link is accepted. It does not create a link by itself. | None. |
 | Away (`away`, `network pause`; return with `resume-network` or `network resume`; *Away from network*) | End links touching this node; stop capture; keep local input local. Membership and mesh sessions remain. | Existing links end; peers see this node as away and it is neither a target nor a source. |
-| Leave network | Remove the active network's local memberships and topology; stop capture; end links; drop sessions; no active network. | Live members receive `NetworkMemberLeft`, remove the peer, and end links to it. Offline members learn nothing until they reconnect. |
+| Leave network | Remove the active network's local memberships and topology; stop capture; end links; drop sessions; no active network. | Live members receive `NetworkMemberLeft`, remove the peer, record a removal tombstone in `removed_members`, and end links to it. Offline members learn nothing until they reconnect. |
+| Remove member (`NetworkRemoveMember`) | Any member may remove another member of the active network (equal-member authority). The local daemon records the target in `removed_members`, bumps the membership epoch, drops the peer pin and topology node (bridging surviving edges), broadcasts a higher-epoch `NetworkSnapshot`, and disconnects the target. | Connected members apply the higher-epoch snapshot, remove the peer and pin, remember the removed member, and disconnect. The removed target receives the snapshot that omits it, exits the network, drops its pins, and must be added again; offline members converge on reconnect. Stale same/older-epoch snapshots cannot resurrect a tombstoned member. |
 | Close network | Broadcast `NetworkClosed`, stop capture, end links, drop sessions, remove memberships, retain a closed tombstone. | Connected members do the same and retain the tombstone. A closed id cannot be invited or resurrected; durable tombstones are re-announced after handshake when a member reconnects through another shared network. |
 
 `Settings.auto_resume` re-enables capture after login for this user; it is a
@@ -157,7 +166,8 @@ topology value.
 ## Persistence
 
 - `networks.toml`: active id, network name, closed tombstone, membership
-  epoch, and the last topology snapshot. Writes are temp + rename.
+  epoch, per-network `removed_members` tombstones, and the last topology
+  snapshot. Writes are temp + rename.
 - `peers.toml`: peer records now include `network_id`. The same peer id may
   appear once per network; all network-aware lookups use `(network, peer)`.
 - `layout.json` remains a local projection cache; it is rebuilt from the
@@ -177,8 +187,12 @@ topology value.
    removed from a map.
 3. Network close is accepted only from the authenticated session peer, and
    that peer must be a member. A closed id is a permanent tombstone.
-4. Member leave is accepted only when the named peer is the sending peer; a
-   member cannot evict another member.
+4. A voluntary `NetworkMemberLeft` is accepted only when the named peer is the
+   sending peer. Equal-member removal happens only through the local
+   `NetworkRemoveMember` control command, persists a per-network
+   `removed_members` tombstone, and propagates via a higher-epoch
+   `NetworkSnapshot`; stale same/older-epoch snapshots cannot resurrect the
+   removed member.
 5. Topology nodes must be active members; edges must be bilateral and
    unambiguous; `u64::MAX` revisions are rejected.
 6. Input batches are bounded to 512 events and deduplicated by
@@ -187,14 +201,20 @@ topology value.
    admits an inbound link: one source in exclusive mode, or bounded multiple
    sources in blend mode. A stale release or rejection cannot clear a newer
    link.
-8. Pairing is single-use and short-lived. The network id/name are part of the
-   authenticated transcript, so a code cannot be replayed into another
-   network. `__inactive__` is reserved and cannot be a stored network id.
+8. Pairing is single-use and short-lived. The code is confirmed through SPAKE2
+   and directional tags before metadata; the network id/name, certificate, and
+   intent travel in ChaCha20-Poly1305-encrypted metadata authenticated by the
+   transcript, so a code cannot be replayed into another network.
+   `__inactive__` is reserved and cannot be a stored network id.
 9. Leave/Close control commands carry the target network id and are rejected if
-   that network is no longer active. Network snapshots are insert-only.
+   that network is no longer active. Snapshot pins are insert-only; membership
+   removal propagates only through higher membership epochs and persisted
+   `removed_members` tombstones.
 10. `MESH_VERSION` is 8; a peer with another wire version is rejected at the Hello instead of
     repeatedly failing on unknown network messages. `Hello` carries optional
-    `app_version` and `min_mesh_version` fields. A version, network, identity, or
+    `app_version`, `min_mesh_version`, and `capabilities` (`edge-suppress`,
+    `visual-cue`) fields; additive visual/suppression controls are sent only to
+    peers advertising support so compatible Mesh-8 peers keep their sessions. A version, network, identity, or
     fatal framing failure is reported through a structured `LastPeerError`
     (code, peer version, local version, timestamp) in the node `Status`, the
     `limina diag` report, and the app diagnostics. The refusing side also sends
@@ -231,8 +251,9 @@ compatible decoder change before it can be treated as ignorable.
   channel yet. Do not treat close as instantaneous on an offline node.
 - One TLS identity is still global per installation; network isolation is by
   session admission and pin filtering, not by per-network credentials.
-- Membership epochs are persisted but only close tombstones are currently
-  authoritative over stale membership snapshots. Concurrent joins are merged
-  by snapshots; a full per-member OR-set/epoch protocol is future work.
+- Membership epochs are persisted; close tombstones and per-network
+  `removed_members` tombstones are authoritative over stale membership
+  snapshots. Concurrent joins are merged by snapshots; a full per-member
+  OR-set/epoch protocol is future work.
 - Addresses are still routing hints captured at pairing time; there is no
   NAT-traversal or endpoint-exchange protocol.

@@ -12,11 +12,15 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::core::BOOL;
+
+use super::sas_policy_allows_services;
 
 const POLICY_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
 const SOFTWARE_SAS_GENERATION: &str = "SoftwareSASGeneration";
 const DISABLE_CAD: &str = "DisableCAD";
-type SendSasFn = unsafe extern "system" fn(i32) -> i32;
+/// Documented ABI: `void SendSAS(BOOL)`. There is no success value to inspect.
+type SendSasFn = unsafe extern "system" fn(BOOL);
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
@@ -55,9 +59,9 @@ pub(crate) fn readiness() -> Result<(), String> {
         ));
     }
     let generation = registry_dword(POLICY_KEY, SOFTWARE_SAS_GENERATION);
-    if generation.unwrap_or(0) & 2 == 0 {
+    if !sas_policy_allows_services(disable_cad, generation) {
         return Err(format!(
-            "SoftwareSASGeneration is {generation:?}; bit 2 (services) must be set"
+            "SoftwareSASGeneration is {generation:?}; bit 0 (services) must be set (value 1 or 3)"
         ));
     }
     Ok(())
@@ -90,13 +94,11 @@ pub(crate) fn send_sas() -> io::Result<()> {
                 "sas.dll does not export SendSAS",
             ));
         };
-        // SAFETY: SendSAS has the documented BOOL(WINAPI)(BOOL) signature;
-        // FALSE asks the service to generate the SAS.
+        // SAFETY: SendSAS has the documented void WINAPI SendSAS(BOOL)
+        // signature; FALSE asks the service to generate the SAS.
         let send: SendSasFn = unsafe { std::mem::transmute(proc) };
         // SAFETY: the exported SendSAS function has the documented signature.
-        if unsafe { send(0) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        unsafe { send(0) };
         Ok(())
     })();
     // SAFETY: module was returned by LoadLibraryExW and is no longer used.

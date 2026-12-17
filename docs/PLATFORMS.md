@@ -20,9 +20,24 @@ or machine.
 | SSH / no-keyboard CLI configuration | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI named-pipe path implemented; Windows host/CI unverified | not applicable |
 | Signed production package | Linux packaging separate | Linux packaging separate | Linux packaging separate | unsigned development package only; QEMU install/lifecycle smoke passed; no signed release or physical run | no |
 
-Limina forwards physical key positions, not translated text: CapsLock, NumLock,
-AltGr, dead keys, and IME composition are interpreted by the target operating
-system's active layout.
+Implemented opt-in visual cues are passive edge flashes, screen identification,
+and cross-in entry rings. The shake-to-find-cursor ring is not implemented and
+remains deferred; edge and entry cues are unit-tested only and remain unverified
+on live compositors and Windows desktops.
+
+Physical-hardware verification remains pending; QEMU lifecycle or
+secure-desktop smoke results are not physical-hardware verification. The remote edge-suppress toggle hint is an in-window toast in
+`limina-agent`, not guaranteed visible while the agent window is hidden or
+minimized to the tray. The default edge-suppress shortcut is
+`Ctrl+Alt+Shift+Pause`; it can be changed in Settings.
+
+Limina forwards physical key positions; dead keys, AltGr, Caps/Num Lock, and IME
+composition are interpreted by the target OS layout.
+
+Diagnostic input latency measures source-to-target receipt for keyboard and
+button events (`InputApplied` acknowledged before helper injection), not
+end-to-end injection latency; pointer/UDP delivery and helper apply time are
+excluded.
 
 “Linux only” lock-screen support means the daemon can use logind lock state and
 an explicitly enabled, source-bound grace after unlock (configurable, with an
@@ -101,9 +116,11 @@ verification pending.
 - Optional remote SAS is default-off and requires the installed LocalSystem
   service plus both opt-ins: `limina admin-windows on` and
   `limina remote-sas on` (both settings changes require an elevated control
-  client). A remote Ctrl+Alt+Del chord calls `SendSAS(FALSE)`
-  only when enterprise policy has `DisableCAD=0` and
-  `SoftwareSASGeneration` bit 2 (services) set; both conditions are also
+  client). A remote Ctrl+Alt+Del chord calls `SendSAS(FALSE)` (documented ABI
+  `void SendSAS(BOOL)`, so readiness is the only pre-call signal) only when
+  enterprise policy has `DisableCAD=0` and the service bit of
+  `SoftwareSASGeneration` (bit 0; values 1 and 3 allow services, value 2 allows
+  only Ease of Access, and 0/absent rejects) is set; both conditions are also
   rechecked immediately before the call. This path is not available to
   portable mode and has no physical enterprise-domain acceptance run yet.
 - Control/helper pipes use DACL, executable identity, session checks, and an
@@ -114,11 +131,15 @@ verification pending.
   WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) and allocate drawing resources only
   while a cue is active. Cross-target compilation and unit tests pass; live
   Windows rendering remains unverified.
-- The ordinary-user clipboard listener supports bounded Unicode text and PNG
+- The ordinary-user clipboard listener in `limina-agent.exe` (enabled by the
+  service `--clipboard` switch) supports bounded Unicode text and PNG
   images. It reads a native PNG clipboard format or converts uncompressed
   24/32-bit CF_DIB to PNG, and writes remote images as CF_DIB plus PNG; the
   existing 8 MiB payload and 24 KiB chunk limits apply. `CF_HDROP` file
   clipboard transfer and file-format advertisement remain unsupported.
+- Coexistence with external Windows clipboard managers under rapid alternating
+  copies remains a real-desktop validation boundary; echo suppression is
+  covered by unit tests, not physical-desktop verification.
 - **Explicitly unsupported:** isolation from other same-user programs, and
   claiming physical-hardware acceptance before those checks are recorded.
 - A disposable QEMU Windows 10 VM passed the unsigned development MSI

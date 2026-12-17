@@ -30,10 +30,11 @@ pub(crate) fn libc_getuid() -> u32 {
     uid.unwrap_or(0)
 }
 
-#[cfg(test)]
-const SAS_SERVICE_BIT: u32 = 2;
+/// `SoftwareSASGeneration` bit 0 enables services to generate SAS (values 1 and 3).
+#[cfg(any(windows, test))]
+const SAS_SERVICE_BIT: u32 = 1;
 
-#[cfg(test)]
+#[cfg(any(windows, test))]
 pub(crate) fn sas_policy_allows_services(
     disable_cad: Option<u32>,
     generation: Option<u32>,
@@ -78,10 +79,18 @@ mod tests {
 
     #[test]
     fn sas_policy_requires_secure_sign_in_and_service_generation() {
-        assert!(!sas_policy_allows_services(Some(1), Some(2)));
-        assert!(!sas_policy_allows_services(Some(0), Some(1)));
+        assert!(!sas_policy_allows_services(Some(1), Some(1)));
+        assert!(!sas_policy_allows_services(Some(1), Some(3)));
+        assert!(!sas_policy_allows_services(None, Some(1)));
         assert!(!sas_policy_allows_services(None, Some(3)));
-        assert!(sas_policy_allows_services(Some(0), Some(2)));
+    }
+
+    #[test]
+    fn sas_service_generation_bit_is_bit_zero() {
+        assert!(sas_policy_allows_services(Some(0), Some(1)));
         assert!(sas_policy_allows_services(Some(0), Some(3)));
+        assert!(!sas_policy_allows_services(Some(0), Some(2)));
+        assert!(!sas_policy_allows_services(Some(0), Some(0)));
+        assert!(!sas_policy_allows_services(Some(0), None));
     }
 }
