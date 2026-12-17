@@ -168,6 +168,19 @@ pub(crate) fn update_remote_unlock(
     send_reply(socket, &Command::UpdateSettings { patch }, json)
 }
 
+pub(crate) fn update_remote_sas(socket: &Path, enabled: bool, json: bool) -> ExitCode {
+    send_reply(
+        socket,
+        &Command::UpdateSettings {
+            patch: SettingsPatch {
+                remote_sas: Some(enabled),
+                ..SettingsPatch::default()
+            },
+        },
+        json,
+    )
+}
+
 pub(crate) fn update_admin_windows(socket: &Path, enabled: bool, json: bool) -> ExitCode {
     let patch = if enabled {
         SettingsPatch {

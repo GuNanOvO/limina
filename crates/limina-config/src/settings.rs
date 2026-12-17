@@ -91,6 +91,10 @@ pub struct LocalSettings {
     /// for Windows lock/UAC desktops. Local-only and off by default.
     #[serde(default)]
     pub allow_admin_windows: bool,
+    /// Let a remote Ctrl+Alt+Del chord invoke the Windows service's SendSAS.
+    /// Local-only, enterprise policy gated, and off by default.
+    #[serde(default)]
+    pub remote_sas: bool,
     #[serde(default)]
     pub emergency_shortcut: String,
     #[serde(default)]
@@ -213,6 +217,7 @@ impl Default for LocalSettings {
             remote_unlock_grace_ms: default_remote_unlock_grace_ms(),
             remote_unlock_keep_after_unlock: false,
             allow_admin_windows: false,
+            remote_sas: false,
             emergency_shortcut: String::new(),
             emergency_single_key: false,
             emergency_hold_ms: default_emergency_hold_ms(),
@@ -299,6 +304,9 @@ impl LocalSettings {
         self.watchdog_timeout_ms = self.watchdog_timeout_ms.clamp(500, 60_000);
         self.watchdog_threshold = self.watchdog_threshold.clamp(1, 100);
         self.conflict_cooldown_ms = self.conflict_cooldown_ms.min(10_000);
+        if !self.allow_admin_windows {
+            self.remote_sas = false;
+        }
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
@@ -345,6 +353,11 @@ impl LocalSettings {
         if self.remote_unlock_keep_after_unlock && !self.remote_unlock {
             return Err(ConfigError::InvalidSettings(
                 "remote_unlock_keep_after_unlock requires remote_unlock".to_owned(),
+            ));
+        }
+        if self.remote_sas && !self.allow_admin_windows {
+            return Err(ConfigError::InvalidSettings(
+                "remote_sas requires allow_admin_windows".to_owned(),
             ));
         }
         let shortcut = self.emergency_shortcut.trim();

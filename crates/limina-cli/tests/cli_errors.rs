@@ -486,6 +486,21 @@ fn topology_guarded_edit_rejection_is_structured_json() {
 }
 
 #[test]
+fn remote_sas_json_patches_only_the_switch() {
+    let path = temp_socket("remote-sas");
+    let path_text = path.to_string_lossy().into_owned();
+    let server = capture_requests_server(path.clone(), 1, false);
+    let output = run_limina(&["--control-socket", &path_text, "remote-sas", "on", "--json"]);
+    let captured = server.join().expect("join capture server");
+    let _ = fs::remove_file(&path);
+    assert!(output.status.success());
+    let reply = parse_single_json(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(reply["ok"], true);
+    assert_eq!(captured[0]["cmd"], "update_settings");
+    assert_eq!(captured[0]["patch"]["remote_sas"], true);
+}
+
+#[test]
 fn remote_unlock_grace_json_patches_only_supplied_grace() {
     let path = temp_socket("remote-unlock-grace");
     let path_text = path.to_string_lossy().into_owned();

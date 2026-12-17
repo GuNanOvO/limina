@@ -30,7 +30,58 @@ pub(crate) fn libc_getuid() -> u32 {
     uid.unwrap_or(0)
 }
 
+#[cfg(test)]
+const SAS_SERVICE_BIT: u32 = 2;
+
+#[cfg(test)]
+pub(crate) fn sas_policy_allows_services(
+    disable_cad: Option<u32>,
+    generation: Option<u32>,
+) -> bool {
+    disable_cad == Some(0) && generation.unwrap_or(0) & SAS_SERVICE_BIT != 0
+}
+
+#[cfg(windows)]
+mod windows_sas;
+
+#[cfg(windows)]
+pub(crate) fn send_sas() -> std::io::Result<()> {
+    windows_sas::send_sas()
+}
+
+#[cfg(windows)]
+pub(crate) fn sas_readiness() -> Result<(), String> {
+    windows_sas::readiness()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn send_sas() -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "SendSAS is only available on Windows",
+    ))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn sas_readiness() -> Result<(), String> {
+    Err("SendSAS is only available on the Windows LocalSystem service".to_owned())
+}
+
 #[cfg(windows)]
 pub(crate) fn libc_getuid() -> u32 {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sas_policy_allows_services;
+
+    #[test]
+    fn sas_policy_requires_secure_sign_in_and_service_generation() {
+        assert!(!sas_policy_allows_services(Some(1), Some(2)));
+        assert!(!sas_policy_allows_services(Some(0), Some(1)));
+        assert!(!sas_policy_allows_services(None, Some(3)));
+        assert!(sas_policy_allows_services(Some(0), Some(2)));
+        assert!(sas_policy_allows_services(Some(0), Some(3)));
+    }
 }

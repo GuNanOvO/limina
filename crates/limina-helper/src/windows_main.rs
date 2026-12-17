@@ -7,7 +7,7 @@ use windows_sys::Win32::UI::HiDpi::{
 
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     enable_per_monitor_v2();
-    crate::windows::run()
+    limina_helper::windows::run()
 }
 
 /// Opt into Per-Monitor V2 DPI awareness before the backend queries displays.

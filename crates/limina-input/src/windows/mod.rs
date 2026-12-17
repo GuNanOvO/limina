@@ -33,3 +33,20 @@ pub fn process_handle_count() -> Option<u32> {
     // is an initialized output buffer.
     (unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) } != 0).then_some(count)
 }
+
+/// Opt this process into Per-Monitor V2 DPI awareness before it queries
+/// displays. Safe to call when the manifest already set awareness.
+#[cfg(target_os = "windows")]
+pub fn enable_per_monitor_v2() {
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, PROCESS_PER_MONITOR_DPI_AWARE,
+        SetProcessDpiAwareness, SetProcessDpiAwarenessContext,
+    };
+    // SAFETY: both calls only change this process's DPI awareness. The
+    // manifest may already have fixed it; E_ACCESSDENIED is expected then.
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            let _ = SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
+        }
+    }
+}

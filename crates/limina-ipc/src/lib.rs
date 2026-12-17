@@ -51,7 +51,7 @@ pub use transport::{
 pub use transport::{
     HelperJob, SessionHelper, active_session_id, active_sessions, bind_current_user,
     bind_system_only, current_session_id, process_alive, process_is_elevated,
-    process_is_local_system, resolve_default_control_socket, session_locked, spawn_portable_helper,
+    process_is_local_system, resolve_default_control_socket, session_locked,
     spawn_privileged_session_helper, spawn_session_helper, terminate_process,
 };
 #[cfg(windows)]
@@ -310,6 +310,10 @@ pub struct SettingsPatch {
     /// Allow the Windows service to launch its privileged helper. Local-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_admin_windows: Option<bool>,
+    /// Let a remote Ctrl+Alt+Del chord invoke SendSAS. Local-only and gated by
+    /// the enterprise SoftwareSASGeneration policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_sas: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emergency_shortcut: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1311,6 +1315,7 @@ mod tests {
                 remote_unlock_grace_ms: Some(60_000),
                 remote_unlock_keep_after_unlock: Some(true),
                 allow_admin_windows: Some(false),
+                remote_sas: None,
                 emergency_shortcut: Some("Ctrl+Alt+Shift+F12".to_owned()),
                 emergency_single_key: Some(false),
                 emergency_hold_ms: Some(1200),

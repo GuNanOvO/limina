@@ -43,6 +43,7 @@ SETTINGS
   limina tuning get|set              Show or change motion tuning
   limina block add|remove|list       Manage shortcuts from other devices
   limina admin-windows on|off        Allow lock-screen and admin-window control
+  limina remote-sas on|off           Allow remote Ctrl+Alt+Del on gated Windows hosts
   limina shutdown [--yes]            Stop capture and exit Limina cleanly
 
 EXAMPLES
@@ -51,6 +52,7 @@ EXAMPLES
   limina pair join 12345678
   limina topology move desk --x 1920 --y 0
   limina remote-unlock on --grace-ms 60000
+  limina remote-sas on
   limina capture off
 "
 )]
@@ -219,6 +221,16 @@ pub(crate) enum CommandLine {
     /// Allow lock-screen and admin-window control on Windows.
     AdminWindows {
         /// Accept (`on`) or refuse (`off`) Windows system control.
+        #[arg(value_enum)]
+        action: ToggleAction,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Allow a remote Ctrl+Alt+Del chord to invoke Windows SendSAS.
+    /// Requires `admin-windows on` and enterprise DisableCAD/SoftwareSASGeneration policy.
+    RemoteSas {
+        /// Accept (`on`) or refuse (`off`) remote SAS.
         #[arg(value_enum)]
         action: ToggleAction,
         /// Emit machine-readable JSON.
@@ -732,6 +744,7 @@ impl CommandLine {
             | Self::ResumeNetwork { json }
             | Self::RemoteUnlock { json, .. }
             | Self::AdminWindows { json, .. }
+            | Self::RemoteSas { json, .. }
             | Self::Lock { json }
             | Self::Unlock { json }
             | Self::Diag { json }
@@ -910,6 +923,13 @@ mod tests {
             CommandLine::AdminWindows {
                 action: ToggleAction::Off,
                 json: false
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&["limina", "remote-sas", "on", "--json"]),
+            CommandLine::RemoteSas {
+                action: ToggleAction::On,
+                json: true
             }
         ));
         assert!(matches!(

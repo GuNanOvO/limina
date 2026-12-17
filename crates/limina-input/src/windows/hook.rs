@@ -683,12 +683,14 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 if !limina_injected
                     && !paused
                     && event.as_ref().is_some_and(|event| {
-                        event.code == 38
-                            && event.value != 0
-                            && unsafe {
+                        event.code == 38 && event.value != 0 && {
+                            // SAFETY: GetAsyncKeyState is a read-only
+                            // query of the current keyboard state.
+                            unsafe {
                                 GetAsyncKeyState(0x5B) as u16 & 0x8000 != 0
                                     || GetAsyncKeyState(0x5C) as u16 & 0x8000 != 0
                             }
+                        }
                     })
                 {
                     request_cursor_restore(shared);

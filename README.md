@@ -134,9 +134,12 @@ Clipboard sync is opt-in on both sides: start `liminad --clipboard` and
 `install-service.ps1 -Clipboard` or select the MSI `Clipboard` feature; the
 default is off. Clipboard text, PNG images, and `text/uri-list` files are
 chunked over the reliable TCP mesh; the UDP pointer path is never used. The
-Windows helper supports only plain Unicode text (`CF_UNICODETEXT`); it does not
-implement image or file clipboard sync, and does not advertise those formats
-(Linux helpers support text, PNG images, and `text/uri-list` files). Offers
+Windows clipboard sync supports plain Unicode text (`CF_UNICODETEXT`) and
+bounded PNG images, reading a native PNG format when present or converting an
+uncompressed 24/32-bit CF_DIB to PNG; remote images are written back as CF_DIB
+plus PNG. Windows file clipboard transfer (`CF_HDROP`) is not implemented and
+file formats are not advertised (Linux helpers support text, PNG images, and
+`text/uri-list` files). Offers
 mentioning `x-kde-passwordManagerHint` are abandoned before any data is read,
 and received
 files are written only to a private `$XDG_RUNTIME_DIR/limina/clipboard/`
@@ -169,7 +172,9 @@ tray can hide the window. Hiding only hides the window; capture and networking
 continue. Native Wayland and tray-less sessions offer quit or cancel instead,
 because the toplevel cannot be hidden there. A service-backed agent quit only
 exits the tray UI and leaves the system daemon/helper running; a portable agent
-quit sends `Shutdown` and stops its child daemon/helper/bridge. A signal from
+quit sends `Shutdown` and stops its child node. The portable node embeds the
+ordinary-user helper, so a portable install runs two processes (agent + node)
+and leaves no helper process behind. A signal from
 a logout or user-unit restart only sends `Suspend`, so the system services
 survive the session. On a single-keyboard setup,
 `Ctrl+Alt+Shift+F12` is consumed locally even when this node is not the

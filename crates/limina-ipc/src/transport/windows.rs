@@ -73,8 +73,8 @@ use windows_sys::Win32::System::RemoteDesktop::{
 use windows_sys::Win32::System::SystemServices::{SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW,
-    CreateProcessAsUserW, CreateProcessW, GetCurrentProcess, OpenProcess, OpenProcessToken,
-    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    CreateProcessAsUserW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_INFORMATION,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     QueryFullProcessImageNameW, ResetEvent, ResumeThread, STARTUPINFOW, TerminateProcess,
     WaitForSingleObject,
 };
@@ -764,6 +764,8 @@ pub fn process_is_elevated(pid: u32) -> io::Result<bool> {
     // SAFETY: the buffer holds a TOKEN_GROUPS header and GroupCount SID
     // entries for the duration of this block.
     let groups = groups_buffer.as_ptr().cast::<TOKEN_GROUPS>();
+    // SAFETY: `groups` points into the live TOKEN_GROUPS buffer, and each
+    // GroupCount entry was copied by GetTokenInformation above.
     let enabled_admin = unsafe {
         let group_count = (*groups).GroupCount as usize;
         (0..group_count).any(|index| {
@@ -1055,6 +1057,7 @@ impl Drop for EnvironmentBlock {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn helper_command_line(
     helper: &Path,
     pipe: &Path,
@@ -1233,6 +1236,7 @@ pub fn spawn_session_helper(
 /// service token is duplicated as a primary token, assigned to `session`, and
 /// used with `CreateProcessAsUserW`; the helper listens on a SYSTEM-only pipe.
 /// The process starts suspended, joins the kill-on-close job, then resumes.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_privileged_session_helper(
     job: &HelperJob,
     helper: &Path,
@@ -1371,69 +1375,6 @@ pub fn spawn_privileged_session_helper(
         return Err(create_error);
     }
     attach_helper_to_job(job, process_info, "privileged session")
-}
-
-/// Start a sibling helper for a portable node running in the current
-/// interactive user session. The caller owns `job`; dropping it terminates the
-/// helper if the node exits or fails.
-pub fn spawn_portable_helper(
-    job: &HelperJob,
-    helper: &Path,
-    pipe: &Path,
-    session: u32,
-    require_exe: Option<&Path>,
-    require_pid: Option<u32>,
-    require_signature: bool,
-) -> io::Result<SessionHelper> {
-    if session == 0 || current_session_id() != Some(session) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "portable helper requires the current interactive Windows session",
-        ));
-    }
-    // The child inherits this interactive node's session and desktop. Do not
-    // pass --session here: the helper's session-pipe-name check is intended
-    // for service pipes ending in the session id, while the portable pipe is
-    // pid-scoped. The node verifies the helper's session on every connection.
-    let mut command = helper_command_line(
-        helper,
-        pipe,
-        None,
-        require_exe,
-        require_pid,
-        require_signature,
-        false,
-        false,
-    );
-    let application = wide(helper.as_os_str());
-    let desktop = wide(OsStr::new(r"winsta0\default"));
-    let startup = STARTUPINFOW {
-        cb: size_of::<STARTUPINFOW>() as u32,
-        lpDesktop: desktop.as_ptr() as *mut u16,
-        ..STARTUPINFOW::default()
-    };
-    let mut process_info = PROCESS_INFORMATION::default();
-    // SAFETY: all buffers are NUL-terminated and live for the call;
-    // CreateProcessW creates the sibling in the current session/desktop and
-    // the unattached environment block is inherited by the child.
-    let created = unsafe {
-        CreateProcessW(
-            application.as_ptr(),
-            command.as_mut_ptr(),
-            null(),
-            null(),
-            0,
-            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
-            null(),
-            null(),
-            &startup,
-            &mut process_info,
-        )
-    };
-    if created == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    attach_helper_to_job(job, process_info, "portable")
 }
 
 pub fn process_alive(pid: u32) -> bool {
@@ -1760,7 +1701,7 @@ mod tests {
         // SAFETY: all buffers live through CreateProcessW; the child starts
         // suspended and is assigned to the kill-on-close job before resume.
         let created = unsafe {
-            CreateProcessW(
+            windows_sys::Win32::System::Threading::CreateProcessW(
                 application.as_ptr(),
                 command.as_mut_ptr(),
                 null(),

@@ -40,7 +40,8 @@ supplied by the release pipeline.
   optional (`ADDLOCAL=Autostart`), and `Clipboard` is an optional feature
   (`ADDLOCAL=Main,Clipboard` for unattended installs, or select it in the
   feature tree) that appends `--clipboard` to the service command line so the
-  per-session helper starts its clipboard listener. It is off by default.
+  node forwards clipboard messages to the ordinary-user agent's listener. It
+  is off by default.
   Autostart writes an
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry for
   `limina-agent.exe --minimized` for the account that runs the installer; the
@@ -92,19 +93,26 @@ rejects reparse points before taking ownership.
 ## Scope
 
 The node runs as LocalSystem and owns the mesh, focus policy, and named-pipe
-control endpoint. It never installs low-level hooks or calls `SendInput`.
-`limina-helper.exe` runs once per active interactive session as that user and
-owns the low-level keyboard/mouse hooks, Raw Input, `SendInput`, and the
-pass-through local-key monitor used by emergency focus. The service starts one
-helper per active WTS session on an independent per-session pipe and replaces
-helpers on session changes.
+control endpoint. It never installs low-level hooks or calls `SendInput` in
+service mode. `limina-helper.exe` runs once per active interactive session as
+that user and owns the low-level keyboard/mouse hooks, Raw Input, `SendInput`,
+and the pass-through local-key monitor used by emergency focus. The service
+starts one helper per active WTS session on an independent per-session pipe and
+replaces helpers on session changes. Portable mode instead embeds the
+ordinary-user helper as a thread in the portable node, so it runs as two
+processes (agent + node) and shutting down the agent cannot leave a helper
+child behind.
 
 Ordinary interactive desktops are implemented. Lock-screen and UAC/secure
 desktop input are limited to the installed LocalSystem service's privileged
 helper, which is launched only when both local settings `allow_admin_windows`
 (`limina admin-windows on`) and `remote_unlock` (`limina remote-unlock on`)
-are enabled. Portable mode continues to use the ordinary-user helper and
-pauses at secure desktops. Lock-screen unlock and UAC consent are QEMU-verified;
+are enabled. Optional remote SAS (`limina remote-sas on`, also gated by
+`admin-windows`) calls `SendSAS(FALSE)` from the service only when enterprise
+policy has `DisableCAD=0` and `SoftwareSASGeneration` bit 2. It is default-off,
+unavailable in portable mode, and not physically verified on a domain-joined
+host. Portable mode continues to use the ordinary-user helper and pauses at
+secure desktops. Lock-screen unlock and UAC consent are QEMU-verified;
 physical-hardware verification remains pending, and isolation from other
 same-user programs is unsupported.
 

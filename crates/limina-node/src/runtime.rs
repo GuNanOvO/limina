@@ -735,6 +735,8 @@ struct PendingEdge {
 struct InputTelemetry {
     last_applied: Option<(PeerId, u64, u32)>,
     latency: VecDeque<u32>,
+    service_mode: bool,
+    sas_armed: bool,
 }
 
 struct PendingInputAck {
@@ -1490,6 +1492,7 @@ mod local_settings_tests {
             remote_unlock_grace_ms: Some(60_000),
             remote_unlock_keep_after_unlock: None,
             allow_admin_windows: None,
+            remote_sas: None,
             emergency_shortcut: Some("Ctrl+Alt+Shift+F12".to_owned()),
             emergency_single_key: Some(false),
             emergency_hold_ms: Some(1200),
@@ -1529,6 +1532,29 @@ mod local_settings_tests {
         assert!(settings.watchdog_enabled);
         assert_eq!(settings.watchdog_timeout_ms, 3000);
         assert_eq!(rules.len(), 2);
+
+        let sas = SettingsPatch {
+            remote_sas: Some(true),
+            ..SettingsPatch::default()
+        };
+        assert!(
+            apply_settings_patch_for(LocalSettings::default(), &sas, true).is_err(),
+            "remote SAS must require the admin-window opt-in"
+        );
+        let admin = LocalSettings {
+            allow_admin_windows: true,
+            ..LocalSettings::default()
+        };
+        let (admin, _) =
+            apply_settings_patch_for(admin, &sas, true).expect("remote SAS with admin opt-in");
+        assert!(admin.remote_sas);
+        let disabled = SettingsPatch {
+            allow_admin_windows: Some(false),
+            ..SettingsPatch::default()
+        };
+        let (disabled, _) =
+            apply_settings_patch_for(admin, &disabled, true).expect("disable admin windows");
+        assert!(!disabled.remote_sas);
 
         let invalid = SettingsPatch {
             blocked_shortcuts: Some(vec!["Ctrl+Nope".to_owned()]),

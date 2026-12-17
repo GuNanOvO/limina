@@ -61,6 +61,7 @@ pub(super) async fn run_inner(
     if !settings.allow_admin_windows {
         settings.remote_unlock = false;
         settings.remote_unlock_keep_after_unlock = false;
+        settings.remote_sas = false;
     }
     normalize_emergency_gesture(&mut settings, &settings_path);
     let emergency_text = if settings.emergency_shortcut.trim().is_empty() {
@@ -448,8 +449,6 @@ pub(super) async fn run_inner(
                 args.service,
                 args.dry_run_input,
                 args.helper_socket.as_deref(),
-                args.helper_exe.as_deref(),
-                &node_exe,
                 std::process::id(),
             );
             if let Some(plan) = plan {
@@ -600,7 +599,13 @@ pub(super) async fn run_inner(
         pointer_scaler,
         events_tx: events_tx.clone(),
         pending_lease: None,
-        input_telemetry: InputTelemetry::default(),
+        input_telemetry: InputTelemetry {
+            #[cfg(windows)]
+            service_mode: args.service,
+            #[cfg(not(windows))]
+            service_mode: false,
+            ..InputTelemetry::default()
+        },
         pending_input_ack: None,
         last_remote_pointer_at: None,
         last_local_pointer_at: None,

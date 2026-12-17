@@ -316,15 +316,15 @@ fn privileged_windows_opt_in(patch: &SettingsPatch) -> bool {
     patch.allow_admin_windows == Some(true)
         || patch.remote_unlock == Some(true)
         || patch.remote_unlock_keep_after_unlock == Some(true)
+        || patch.remote_sas == Some(true)
 }
 
 fn control_peer_is_elevated(peer: &PeerIdentity) -> bool {
     #[cfg(windows)]
     {
-        return peer
-            .pid
+        peer.pid
             .and_then(|pid| limina_ipc::process_is_elevated(pid).ok())
-            .unwrap_or(false);
+            .unwrap_or(false)
     }
     #[cfg(not(windows))]
     {
@@ -876,6 +876,10 @@ mod tests {
         }));
         assert!(privileged_windows_opt_in(&SettingsPatch {
             remote_unlock_keep_after_unlock: Some(true),
+            ..SettingsPatch::default()
+        }));
+        assert!(privileged_windows_opt_in(&SettingsPatch {
+            remote_sas: Some(true),
             ..SettingsPatch::default()
         }));
         assert!(

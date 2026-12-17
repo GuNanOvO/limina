@@ -75,7 +75,10 @@ desktop input available in installed service mode; physical hardware
 verification pending.
 
 - The LocalSystem service owns mesh/state/control; one helper runs per active
-  WTS session on an independent named pipe.
+  WTS session on an independent named pipe. Portable mode embeds the
+  ordinary-user helper in the node process, so a portable session is two
+  processes (agent + node) rather than three; closing the agent kills the node
+  through its Job Object and leaves no helper child.
 - The helper owns low-level hooks, Raw Input, `SendInput`, and read-only local
   key monitoring for emergency focus. Ordinary mode runs as the interactive
   user and pauses fail-closed at UIPI/secure-desktop boundaries.
@@ -84,12 +87,24 @@ verification pending.
   privileged helper in the active session on a SYSTEM-only pipe and attaches
   to the current input desktop before injection. Portable mode stays on the
   ordinary-user helper.
+- Optional remote SAS is default-off and requires the installed LocalSystem
+  service plus both opt-ins: `limina admin-windows on` and
+  `limina remote-sas on` (both settings changes require an elevated control
+  client). A remote Ctrl+Alt+Del chord calls `SendSAS(FALSE)`
+  only when enterprise policy has `DisableCAD=0` and
+  `SoftwareSASGeneration` bit 2 (services) set; both conditions are also
+  rechecked immediately before the call. This path is not available to
+  portable mode and has no physical enterprise-domain acceptance run yet.
 - Control/helper pipes use DACL, executable identity, session checks, and an
   optional Authenticode requirement; node/helper protocol and package versions
   must match.
+- The ordinary-user clipboard listener supports bounded Unicode text and PNG
+  images. It reads a native PNG clipboard format or converts uncompressed
+  24/32-bit CF_DIB to PNG, and writes remote images as CF_DIB plus PNG; the
+  existing 8 MiB payload and 24 KiB chunk limits apply. `CF_HDROP` file
+  clipboard transfer and file-format advertisement remain unsupported.
 - **Explicitly unsupported:** isolation from other same-user programs, and
-  claiming SendSAS/physical-hardware acceptance before those checks are
-  recorded.
+  claiming physical-hardware acceptance before those checks are recorded.
 - Windows physical hardware, clean install/uninstall/upgrade, ordinary-user
   behavior, UIPI outcomes, and simultaneous console/RDP operation remain
   unverified. The CI workflow and unsigned development package exist; no

@@ -51,7 +51,14 @@ pub(super) fn apply_settings_patch_for(
             // re-arm the lock/UAC secure-desktop opt-in.
             settings.remote_unlock = false;
             settings.remote_unlock_keep_after_unlock = false;
+            settings.remote_sas = false;
         }
+    }
+    if let Some(remote_sas) = patch.remote_sas {
+        if remote_sas && windows && !settings.allow_admin_windows {
+            return Err("remote_sas requires allow_admin_windows on Windows".to_owned());
+        }
+        settings.remote_sas = remote_sas;
     }
     if let Some(remote_unlock) = patch.remote_unlock {
         if windows && remote_unlock && !settings.allow_admin_windows {
@@ -208,6 +215,22 @@ impl Runtime {
         patch: SettingsPatch,
         reply: oneshot::Sender<Reply>,
     ) {
+        if patch.remote_sas == Some(true) {
+            if !self.input_telemetry.service_mode {
+                let _ = reply.send(Reply::coded(
+                    ReplyCode::InvalidSettings,
+                    "remote_sas requires the installed LocalSystem service".to_owned(),
+                ));
+                return;
+            }
+            if let Err(detail) = crate::platform::sas_readiness() {
+                let _ = reply.send(Reply::coded(
+                    ReplyCode::InvalidSettings,
+                    format!("remote_sas unavailable: {detail}"),
+                ));
+                return;
+            }
+        }
         let (settings, rules) = match apply_settings_patch(self.settings.clone(), &patch) {
             Ok(value) => value,
             Err(err) => {
@@ -236,6 +259,9 @@ impl Runtime {
             return;
         }
         self.settings = settings.clone();
+        if !settings.remote_sas {
+            self.input_telemetry.sas_armed = false;
+        }
         self.pending_input_ack = None;
         self.edge_state.emergency = Some(emergency);
         self.focus_state.focus_watchdog.configure(

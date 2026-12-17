@@ -579,6 +579,7 @@ fn stop_helpers(helpers: &mut BTreeMap<u32, SessionHelper>, drained: &AtomicBool
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_helper(
     job: &HelperJob,
     helper_exe: &Path,

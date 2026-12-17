@@ -164,7 +164,8 @@ pub(crate) fn coalesce_pointer_events(events: Vec<InputEvent>) -> Vec<InputEvent
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PortableHelperPlan {
     pub(crate) pipe: PathBuf,
-    pub(crate) helper_exe: PathBuf,
+    /// Portable helpers are threads in the node process, not child processes.
+    pub(crate) embedded: bool,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -185,22 +186,14 @@ pub(crate) fn portable_helper_plan(
     service: bool,
     dry_run_input: bool,
     helper_socket: Option<&Path>,
-    helper_exe: Option<&Path>,
-    node_exe: &Path,
     pid: u32,
 ) -> Option<PortableHelperPlan> {
     if service || dry_run_input || helper_socket.is_some() {
         return None;
     }
-    let helper_exe = helper_exe.map(Path::to_path_buf).unwrap_or_else(|| {
-        node_exe
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("limina-helper.exe")
-    });
     Some(PortableHelperPlan {
         pipe: limina_ipc::portable_helper_pipe_path(pid),
-        helper_exe,
+        embedded: true,
     })
 }
 
@@ -212,30 +205,23 @@ pub(crate) type PortableHelperHandle = ();
 #[cfg(windows)]
 pub(crate) struct PortableHelper {
     pub(crate) pipe: PathBuf,
+    /// The peer image the helper must authenticate; embedded helpers run in
+    /// the node process, so this is the node executable.
     pub(crate) helper_exe: PathBuf,
     node_exe: PathBuf,
-    session: u32,
     require_signature: bool,
     respawn: bool,
-    _job: limina_ipc::HelperJob,
-    _process: limina_ipc::SessionHelper,
+    embedded: Option<EmbeddedHelper>,
 }
 
-// Windows kernel handles are process-wide and safe to pass between threads.
-// The helper is only accessed through a Mutex by the supervisor and shutdown
-// paths.
 #[cfg(windows)]
-// SAFETY: contained Windows kernel handles are process-wide and accessed only
-// through the supervisor/shutdown Mutex.
-unsafe impl Send for PortableHelper {}
+struct EmbeddedHelper {
+    thread: std::thread::JoinHandle<()>,
+}
 
 #[cfg(windows)]
-impl PortableHelper {
-    pub(crate) fn spawn(
-        plan: PortableHelperPlan,
-        node_exe: &Path,
-        require_signature: bool,
-    ) -> io::Result<Self> {
+impl EmbeddedHelper {
+    fn spawn(pipe: PathBuf, node_exe: &Path, require_signature: bool) -> io::Result<Self> {
         let session = limina_ipc::current_session_id().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -248,43 +234,68 @@ impl PortableHelper {
                 "portable helper requires an interactive Windows session",
             ));
         }
-        let job = limina_ipc::HelperJob::new()?;
-        let process = limina_ipc::spawn_portable_helper(
-            &job,
-            &plan.helper_exe,
-            &plan.pipe,
-            session,
-            Some(node_exe),
-            Some(std::process::id()),
+        let config = limina_helper::windows::EmbeddedConfig {
+            pipe,
+            require_exe: Some(node_exe.to_path_buf()),
+            require_pid: Some(std::process::id()),
             require_signature,
-        )?;
+        };
+        let thread = std::thread::Builder::new()
+            .name("limina-portable-helper".to_owned())
+            .spawn(move || {
+                if let Err(err) = limina_helper::windows::run_embedded(config) {
+                    tracing::error!(%err, "embedded portable helper stopped");
+                }
+            })
+            .map_err(io::Error::other)?;
+        Ok(Self { thread })
+    }
+
+    fn is_finished(&self) -> bool {
+        self.thread.is_finished()
+    }
+}
+
+#[cfg(windows)]
+impl PortableHelper {
+    pub(crate) fn spawn(
+        plan: PortableHelperPlan,
+        node_exe: &Path,
+        require_signature: bool,
+    ) -> io::Result<Self> {
+        if !plan.embedded {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "portable helper plan must be embedded",
+            ));
+        }
+        let embedded = EmbeddedHelper::spawn(plan.pipe.clone(), node_exe, require_signature)?;
         Ok(Self {
             pipe: plan.pipe,
-            helper_exe: plan.helper_exe,
+            helper_exe: node_exe.to_path_buf(),
             node_exe: node_exe.to_path_buf(),
-            session,
             require_signature,
             respawn: true,
-            _job: job,
-            _process: process,
+            embedded: Some(embedded),
         })
     }
 
-    /// Relaunch the helper in the same job if it exited unexpectedly.
+    /// Restart the in-process helper if its thread exited unexpectedly.
     pub(crate) fn ensure_running(&mut self) -> io::Result<()> {
-        if !self.respawn || !self._process.wait_for_exit(Duration::ZERO) {
+        if !self.respawn {
             return Ok(());
         }
-        let process = limina_ipc::spawn_portable_helper(
-            &self._job,
-            &self.helper_exe,
-            &self.pipe,
-            self.session,
-            Some(&self.node_exe),
-            Some(std::process::id()),
-            self.require_signature,
-        )?;
-        self._process = process;
+        if self
+            .embedded
+            .as_ref()
+            .is_none_or(EmbeddedHelper::is_finished)
+        {
+            self.embedded = Some(EmbeddedHelper::spawn(
+                self.pipe.clone(),
+                &self.node_exe,
+                self.require_signature,
+            )?);
+        }
         Ok(())
     }
 
@@ -292,13 +303,12 @@ impl PortableHelper {
         self.respawn = false;
     }
 
-    /// Give a normally stopping helper time to finish its own cleanup before
-    /// the kill-on-close job is dropped. Error exits terminate immediately.
-    pub(crate) fn shutdown(&mut self, grace: Duration) {
-        if grace.is_zero() || !self._process.wait_for_exit(grace) {
-            self._process.terminate();
-            let _ = self._process.wait_for_exit(Duration::from_secs(2));
-        }
+    /// The embedded thread belongs to this process, so it cannot outlive the
+    /// node and no separate child cleanup is required. Detach it here; the
+    /// node process exits immediately after shutdown.
+    pub(crate) fn shutdown(&mut self, _grace: Duration) {
+        self.respawn = false;
+        self.embedded.take();
     }
 }
 
@@ -2384,30 +2394,19 @@ mod portable_helper_plan_tests {
 
     #[test]
     fn portable_launch_skips_service_dry_run_and_explicit_socket() {
-        let node = PathBuf::from("Limina").join("limina-node.exe");
         let socket = Path::new(r"\\.\pipe\limina-helper-custom");
-        assert!(portable_helper_plan(true, false, None, None, &node, 42).is_none());
-        assert!(portable_helper_plan(false, true, None, None, &node, 42).is_none());
-        assert!(portable_helper_plan(false, false, Some(socket), None, &node, 42).is_none());
+        assert!(portable_helper_plan(true, false, None, 42).is_none());
+        assert!(portable_helper_plan(false, true, None, 42).is_none());
+        assert!(portable_helper_plan(false, false, Some(socket), 42).is_none());
     }
 
     #[test]
-    fn portable_launch_uses_pid_pipe_and_sibling_or_explicit_helper() {
-        let node = PathBuf::from("Limina").join("limina-node.exe");
-        let plan = portable_helper_plan(false, false, None, None, &node, 42)
-            .expect("portable helper plan");
+    fn portable_launch_uses_pid_pipe_and_an_embedded_helper() {
+        let plan = portable_helper_plan(false, false, None, 42).expect("portable helper plan");
         assert_eq!(plan.pipe, PathBuf::from(r"\\.\pipe\limina-helper-user-42"));
-        assert_eq!(
-            plan.helper_exe,
-            node.parent()
-                .expect("node parent")
-                .join("limina-helper.exe")
+        assert!(
+            plan.embedded,
+            "portable helper must run in the node process"
         );
-
-        let explicit = Path::new("Custom").join("helper.exe");
-        let plan = portable_helper_plan(false, false, None, Some(&explicit), &node, 7)
-            .expect("portable helper plan");
-        assert_eq!(plan.pipe, PathBuf::from(r"\\.\pipe\limina-helper-user-7"));
-        assert_eq!(plan.helper_exe, explicit);
     }
 }

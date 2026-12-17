@@ -1,5 +1,24 @@
 use super::*;
 
+const SAS_LEFT_CTRL: u16 = 29;
+const SAS_RIGHT_CTRL: u16 = 97;
+const SAS_LEFT_ALT: u16 = 56;
+const SAS_RIGHT_ALT: u16 = 100;
+const SAS_DELETE: u16 = 111;
+
+fn sas_chord_held(keys: impl Iterator<Item = u16>) -> bool {
+    let (mut ctrl, mut alt, mut delete) = (false, false, false);
+    for key in keys {
+        match key {
+            SAS_LEFT_CTRL | SAS_RIGHT_CTRL => ctrl = true,
+            SAS_LEFT_ALT | SAS_RIGHT_ALT => alt = true,
+            SAS_DELETE => delete = true,
+            _ => {}
+        }
+    }
+    ctrl && alt && delete
+}
+
 /// Global coordinate where the pointer leaves a local output through
 /// `side`. The perpendicular component follows the normalized `along`
 /// report; the edge component is the exact output boundary.
@@ -127,6 +146,31 @@ fn return_warp_entry(
         Side::Top => (local, height - 9),
         Side::Bottom => (local, 8),
     })
+}
+
+/// A remote Ctrl+Alt+Del chord transports the SAS intent over the mesh. The
+/// local service can only satisfy it when explicitly enabled and both
+/// enterprise policy switches allow SendSAS.
+fn maybe_send_remote_sas(runtime: &mut Runtime, source: PeerId) {
+    let chord = runtime
+        .inbound_held
+        .get(&source)
+        .is_some_and(|held| sas_chord_held(held.keys()));
+    if !chord {
+        runtime.input_telemetry.sas_armed = false;
+        return;
+    }
+    if runtime.input_telemetry.sas_armed
+        || !runtime.settings.remote_sas
+        || !runtime.settings.allow_admin_windows
+        || !runtime.input_telemetry.service_mode
+    {
+        return;
+    }
+    runtime.input_telemetry.sas_armed = true;
+    if let Err(err) = crate::platform::send_sas() {
+        tracing::warn!(%err, "remote Ctrl+Alt+Del was not sent");
+    }
 }
 
 impl Runtime {
@@ -807,6 +851,7 @@ impl Runtime {
         }
         *last = (epoch, input_seq);
         self.observe_inbound_held(source, &events);
+        maybe_send_remote_sas(self, source);
         let events = self.filter_shared_inbound_releases(source, Self::now_ms(), events);
         if events.is_empty() {
             return;
@@ -1046,6 +1091,9 @@ impl Runtime {
         let Some(held) = self.inbound_held.remove(&source) else {
             return;
         };
+        if self.inbound_held.is_empty() {
+            self.input_telemetry.sas_armed = false;
+        }
         let other_codes: std::collections::BTreeSet<u16> = self
             .inbound_held
             .values()
@@ -1206,5 +1254,23 @@ impl Runtime {
             }),
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod sas_tests {
+    use super::sas_chord_held;
+
+    #[test]
+    fn sas_chord_requires_all_three_keys_and_accepts_either_side() {
+        assert!(!sas_chord_held([29u16, 56].into_iter()));
+        assert!(!sas_chord_held([29u16, 56, 30].into_iter()));
+        assert!(sas_chord_held([29u16, 56, 111].into_iter()));
+        assert!(sas_chord_held([97u16, 100, 111].into_iter()));
+    }
+
+    #[test]
+    fn sas_chord_ignores_auto_repeat_and_extra_keys() {
+        assert!(sas_chord_held([29u16, 29, 56, 111, 111, 30].into_iter()));
     }
 }

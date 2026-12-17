@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(windows)]
+extern crate self as limina_helper;
+
 use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
@@ -11,7 +14,11 @@ use limina_ipc::connect;
 use limina_ipc::{BoundedLine, ControlWriteHalf};
 
 pub mod dispatch;
+#[cfg(windows)]
+pub mod serve;
 pub mod session;
+#[cfg(windows)]
+pub mod windows;
 use limina_proto::{InputBatch, InputEvent, OutputAnnounce};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;

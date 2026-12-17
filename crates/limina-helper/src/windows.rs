@@ -348,7 +348,45 @@ fn init_logging(path: Option<&std::path::Path>) {
         .init();
 }
 
-pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// Configuration for the portable in-process helper. It shares the node's
+/// process and tracing subscriber, so it never parses command-line flags or
+/// installs a second global logger.
+#[derive(Debug, Clone)]
+pub struct EmbeddedConfig {
+    pub pipe: PathBuf,
+    pub require_exe: Option<PathBuf>,
+    pub require_pid: Option<u32>,
+    pub require_signature: bool,
+}
+
+/// Run the Windows session helper on the current thread. The portable node
+/// uses this so a normal-user portable install is two processes (agent +
+/// node), not three; service mode keeps its separate LocalSystem helper.
+pub fn run_embedded(config: EmbeddedConfig) -> Result<(), Box<dyn std::error::Error>> {
+    limina_input::windows::enable_per_monitor_v2();
+    // A previously killed helper could leave system cursors replaced. A fresh
+    // helper always heals that state before accepting input.
+    if !display::restore_cursor_visibility() {
+        tracing::warn!("restoring system cursors at helper startup failed");
+    }
+    let args = Args {
+        pipe: config.pipe,
+        require_exe: config.require_exe,
+        require_pid: config.require_pid,
+        session: None,
+        require_signature: config.require_signature,
+        privileged: false,
+        allow_secure_desktop: false,
+        log_file: None,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(accept_clients(args))?;
+    Ok(())
+}
+
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     validate_privileged_args(&args)?;
     let log_file = args

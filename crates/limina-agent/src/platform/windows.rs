@@ -1121,6 +1121,8 @@ mod portable_launcher {
         Ok(())
     }
 
+    /// Portable mode is deliberately two processes: this agent plus one node.
+    /// The node embeds the ordinary-user helper, so no helper child is spawned.
     pub(super) fn start_portable_node() -> io::Result<()> {
         let exe = std::env::current_exe().map_err(|error| {
             io::Error::new(
