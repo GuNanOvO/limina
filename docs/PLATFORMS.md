@@ -88,6 +88,19 @@ hardware verification pending.
   `wlr-layer-shell` Overlay surface with an empty input region while the KWin
   D-Bus bridge continues to own edge reporting. Cue rendering is unit-tested;
   KWin Plasma 6 live verification is still pending.
+- Linux packages are built exclusively by `packaging/nfpm/build.sh` from
+  `packaging/nfpm.yaml` (`.deb`, `.rpm`, Arch `.pkg.tar.zst`); `packaging/deb/make-repo.sh`
+  consumes the nfpm-built `.deb` for a local APT repository. Install/upgrade
+  hooks recursively fix `/var/lib/limina` ownership, remove shadowing user-unit
+  copies, smoothly replace manually started agent/bridge processes, refresh the
+  KWin layout with `kwriteconfig6`/`qdbus6 ... reconfigure`, and keep fresh
+  installs idle. Uninstall hooks stop/disable target-user agent/bridge units,
+  remove copied KWin scripts, and run `udevadm control --reload-rules` plus
+  `udevadm trigger --subsystem-match=input --subsystem-match=misc` so device
+  permissions recover without a reboot. `limina-setup` preserves an existing
+  `/etc/limina/limina.env` and fixes `/run/limina-helper` ownership. Script
+  syntax is checked; live Debian package install/upgrade/uninstall remains
+  hardware/VM verification only.
 
 ## Linux / GNOME Wayland
 
@@ -164,6 +177,21 @@ verification pending.
 - Control/helper pipes use DACL, executable identity, session checks, and an
   optional Authenticode requirement; node/helper protocol and package versions
   must match.
+- Windows binaries embed bilingual `VERSIONINFO` resources (`040904b0` English
+  and `080404b0` Simplified Chinese) with unified descriptions: `Limina
+  Desktop`/`Limina 桌面应用`, `Limina Service`/`Limina 后台服务`, `Limina Input
+  Helper`/`Limina 输入引擎`, and `Limina CLI`/`Limina 命令行工具`. The MSI
+  leaves the interactive feature tree available, defaults Start Menu,
+  Autostart and Clipboard to Level 1, keeps the desktop shortcut at Level 2,
+  adds the install directory to system `PATH`, writes per-machine autostart
+  under `HKLM\Software\Microsoft\Windows\CurrentVersion\Run`, preserves
+  `--clipboard` on Modify/Repair while selected, launches the non-elevated
+  agent through Explorer after interactive install/upgrade/repair, and groups
+  its Domain/Private firewall rules under `Limina` with 5-second service
+  restart intervals matching `install-service.ps1`. Cross-compile and resource
+  inspection cover the template and PE metadata; physical Windows Task Manager
+  language selection, MSI Modify/Repair and new-terminal PATH behavior remain
+  hardware-unverified.
 - Opt-in visual cues use a layered topmost no-activate click-through popup
   window (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST |
   WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) and allocate drawing resources only
@@ -196,6 +224,17 @@ loginwindow/lock-screen support is claimed. Do not install or describe the
 current release as macOS-capable.
 
 ## Cross-platform boundary
+
+The cross-platform physical acceptance matrix remains **unverified**: a
+three-machine Linux + Windows setup must still demonstrate
+fresh reset/pairing (<2 s, all three devices visible), kick/leave consistency
+without member resurrection or `TopologyMembersMismatch`, remote unlock beyond
+90 seconds with local capture off, Windows remote `Win+L` with sticky-free
+unlock, Task Manager + Chinese IME input without focus bounce, helper-kill and
+daemon-restart stress with 5 MB clipboard + typing, and the GUI
+theme/dialog/topology/wheel/Task Manager language acceptance. Automated unit,
+layout, syntax, cross-compile and PE-resource checks in this repository do not
+replace those hardware results.
 
 Platform-neutral: `limina-proto`, `limina-mesh`, `limina-pair`, `limina-tls`,
 `limina-layout`, discovery, and the core focus/input state policy.

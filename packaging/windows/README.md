@@ -9,43 +9,50 @@ supplied by the release pipeline.
 
 - `build.ps1` builds all four Windows binaries from one Cargo invocation:
   `limina-node.exe` (service), `limina-helper.exe` (per-session input helper),
-  `limina-agent.exe` (tray UI), and `limina.exe` (CLI). It fails if any binary
+  `limina-agent.exe` (tray UI), and `limina.exe` (CLI). Each embeds bilingual
+  `VERSIONINFO` blocks (`040904b0` English and `080404b0` Simplified Chinese)
+  with descriptions `Limina Service`/`Limina 后台服务`,
+  `Limina Input Helper`/`Limina 输入引擎`, `Limina Desktop`/`Limina 桌面应用`,
+  and `Limina CLI`/`Limina 命令行工具`. It fails if any binary
   is missing, has no `FileVersion` resource, or reports a different version
   from the others. The ZIP contains the binaries, the root `README.md`,
   `LICENSE` when the repository has one, and a `scripts/` directory with the
   service install/uninstall/status scripts and package templates. Developer
   build scripts and `limina.wxs` stay in the source tree; they cannot resolve
-  the repository root from a flattened ZIP.
+  the repository root from a flattened ZIP. `tools/check_windows_resources.py`
+  can verify the bilingual `VERSIONINFO` blocks on built `.exe` files.
 - `build-msi.ps1` requires a numeric `Major.Minor.Build` ProductVersion, WiX
   v4/v5 (`wix.exe`) with the Firewall, Util, and UI extensions, and all four
   staged binaries. It validates `app.manifest` (PerMonitorV2) and
   `assets/limina.ico`, then passes the icon to the MSI.
 - `limina.wxs` is WiX v4/v5 schema. It uses `<MediaTemplate EmbedCab="yes" />`
-  (single-file MSI), explicitly installs the four executables, and registers
-  the node as an auto-start LocalSystem service with
+  (single-file MSI), explicitly installs the four executables, adds the
+  install directory to the system `PATH`, and registers the node as an
+  auto-start LocalSystem service with
   `--service --discovery --config-dir "[CommonAppDataFolder]Limina\config"
   --runtime-dir "[CommonAppDataFolder]Limina\runtime"` (plus `--clipboard`
-  only when the optional Level-2 `Clipboard` feature is selected). Also included:
-  restart on all three service failures, `LIMINA_LOG_FILE` in the
-  service key, inbound firewall rules for TCP 7381/7382 and UDP 7383/7384 on
-  Domain + Private only (Public is never opened), an optional Start Menu
-  shortcut, an optional desktop shortcut, and a post-install launch of
-  `limina-agent.exe` through the interactive shell so it stays at medium
-  integrity.
+  while the default-enabled `Clipboard` feature is installed, including
+  Modify/Repair). Also included: restart on all three service failures at
+  5-second intervals (reset after one day), `LIMINA_LOG_FILE` in the service
+  key, inbound firewall rules grouped as `Limina` for TCP 7381/7382 and UDP
+  7383/7384 on Domain + Private only (Public is never opened), a default
+  Start Menu shortcut, an optional desktop shortcut, default per-machine
+  autostart under `HKLM\Software\Microsoft\Windows\CurrentVersion\Run`, and a
+  post-install/upgrade/repair launch of `limina-agent.exe` through the
+  interactive shell so it stays at medium integrity.
 - The MSI uses the standard `WixUI_Advanced` feature-tree UI. `APPLICATIONFOLDER`
   is the public install-directory property, so an interactive user can browse,
-  or automation can pass `APPLICATIONFOLDER=D:\Apps\Limina`. Start Menu and
-  desktop shortcuts are Level-2 features:
-  `ADDLOCAL=FeatureStartMenu,FeatureDesktop`. The `Autostart` feature is also
-  optional (`ADDLOCAL=Autostart`), and `Clipboard` is an optional feature
-  (`ADDLOCAL=Main,Clipboard` for unattended installs, or select it in the
-  feature tree) that appends `--clipboard` to the service command line so the
-  node forwards clipboard messages to the ordinary-user agent's listener. It
-  is off by default.
-  Autostart writes an
-  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry for
-  `limina-agent.exe --minimized` for the account that runs the installer; the
-  agent tray toggle remains the reliable per-user path.
+  or automation can pass `APPLICATIONFOLDER=D:\Apps\Limina`. Start Menu
+  (`FeatureStartMenu`), `Autostart`, and `Clipboard` are Level-1 features
+  selected by default; the desktop shortcut (`FeatureDesktop`) stays Level-2
+  and is selectable in the full feature tree or with
+  `ADDLOCAL=FeatureDesktop`. The default `Clipboard` feature appends
+  `--clipboard` to the service command line so the node forwards clipboard
+  messages to the ordinary-user agent's listener; Modify/Repair preserves the
+  switch while the feature remains installed. Autostart writes an
+  `HKLM\Software\Microsoft\Windows\CurrentVersion\Run` entry for
+  `limina-agent.exe --minimized` so it matches the per-machine package scope
+  and is removed on uninstall.
 
 ## Service scripts
 
@@ -53,7 +60,8 @@ supplied by the release pipeline.
   (existence, non-empty and equal FileVersion, optional Authenticode), writes a
   fully quoted `ImagePath` directly into the service key, stores
   `LIMINA_LOG_FILE` in the service `Environment` value, configures automatic
-  restart, creates the same Domain + Private firewall rules, and protects
+  restart (all three failures restart after 5 seconds, reset after one day),
+  creates the same Domain + Private firewall rules in group `Limina`, and protects
   `%ProgramData%\Limina`, `config`, and `runtime` with an explicit
   SYSTEM + Administrators DACL using well-known SIDs. `-Upgrade` stops the
   existing service, waits for `Stopped`, takes ownership of data files that

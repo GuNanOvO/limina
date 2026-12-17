@@ -80,26 +80,27 @@ From a tarball/source tree:
 sudo ./packaging/install.sh
 ```
 
-Or build a Debian package and local APT repository:
-
-```bash
-packaging/deb/build.sh
-packaging/deb/make-repo.sh
-sudo apt install ./dist/deb/limina_0.4.0_amd64.deb
-sudo limina-setup
-```
-
-For distribution packages in all three native formats, use the nfpm pipeline
-(requires nfpm v2.49+ and a release build):
+Or build the three native packages and a local APT repository from the single
+nfpm config (requires nfpm v2.49+ and a release build):
 
 ```bash
 packaging/nfpm/build.sh
-ls dist/packages/
-# limina_<version>_amd64.deb
-# limina-<version>-1.x86_64.rpm
-# limina-<version>-1-x86_64.pkg.tar.zst
-# SHA256SUMS
+packaging/deb/make-repo.sh
+sudo apt install ./dist/packages/limina_0.4.0_amd64.deb
+sudo limina-setup
 ```
+
+`packaging/nfpm/build.sh` produces:
+
+```text
+dist/packages/limina_<version>_amd64.deb
+dist/packages/limina-<version>-1.x86_64.rpm
+dist/packages/limina-<version>-1-x86_64.pkg.tar.zst
+dist/packages/SHA256SUMS
+```
+
+`packaging/deb/make-repo.sh` copies the nfpm-built `.deb` from
+`dist/packages/` into `dist/apt/`.
 
 The script builds `limina-bridge` in its own cargo invocation so eframe/winit
 cannot unify the system `libwayland` feature into the bridge, then fails if
@@ -157,19 +158,26 @@ journalctl -u limina-system -f
 Reinstalling is enough; no manual `systemctl restart` is needed:
 
 ```bash
-sudo apt install ./dist/deb/limina_0.4.0_amd64.deb
+sudo apt install ./dist/packages/limina_0.4.0_amd64.deb
 ```
 
 The package restarts only components that were running before the upgrade:
 an active daemon and helper socket, a running helper process, bridge, and
 tray are stopped, replaced, and started again from the new package binaries.
 If no Limina process was running, the install leaves every service stopped
-and does not open the GUI. Manual tray
-or bridge processes are detected as running too. The KWin edge script is
-refreshed independently. The KWin script cache occasionally survives even
-`unloadScript`; log out and back in once if the edge behavior does not change.
-The GNOME Shell extension files are replaced by the package and load at the
-next login.
+and does not open the GUI. Manual tray or bridge processes are detected as
+running too. The hook recursively fixes `/var/lib/limina` ownership, removes
+old `~/.config/systemd/user/{limina-agent,limina-bridge,limina}.service`
+shadow copies for the configured target user, refreshes the KWin script and
+runs `kwriteconfig6` + `qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure`.
+Uninstall stops/disables the target user's agent/bridge units, removes the
+copied KWin script/configuration, and reloads/triggers udev for input and misc
+devices so `/dev/input/event*` and `/dev/uinput` permissions recover without a
+reboot. `limina-setup` preserves existing `/etc/limina/limina.env` values such
+as `--clipboard` and fixes `/run/limina-helper` ownership. The KWin script
+cache occasionally survives even `unloadScript`; log out and back in once if
+the edge behavior does not change. The GNOME Shell extension files are
+replaced by the package and load at the next login.
 
 X11 sessions use the same bridge binary; it switches to root-pointer polling
 automatically when `XDG_SESSION_TYPE=x11`. KDE Plasma uses
@@ -244,5 +252,12 @@ service-registration templates. They use `__VERSION__` and hash placeholders;
 repository URLs point at `GuNanOvO/limina` and are replaced only by the release
 pipeline where needed. Scoop installs per-user and
 does not register a service. The MSI template installs `limina-node` as the
-`LiminaNode` service; UAC/UIPI behavior still depends on the signed binary and
-service account policy. No kernel filter or virtual HID driver is shipped.
+`LiminaNode` service, selects Start Menu/Autostart/Clipboard by default,
+leaves Desktop optional in the feature tree, adds the install directory to
+the system PATH, writes per-machine autostart under HKLM Run, and groups
+Domain/Private firewall rules as `Limina`. Clipboard remains an explicit
+`install-service.ps1 -Clipboard` opt-in for script installs. The four Windows
+binaries embed English and Simplified Chinese `VERSIONINFO` descriptions;
+`tools/check_windows_resources.py` verifies the built `.exe` resources. UAC/UIPI
+behavior still depends on the signed binary and service account policy. No
+kernel filter or virtual HID driver is shipped.
