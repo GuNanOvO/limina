@@ -329,10 +329,14 @@ impl SessionGate {
     }
 
     pub fn inbound_allowed(&self, presence: NetworkPresence) -> bool {
-        inbound_allowed(presence, self.platform_session, self.remote_lock_allowed)
+        !self.sleeping()
+            && inbound_allowed(presence, self.platform_session, self.remote_lock_allowed)
     }
 
     pub fn inbound_reject_reason(&self, presence: NetworkPresence) -> RejectReason {
+        if self.sleeping() {
+            return RejectReason::SessionUnavailable;
+        }
         inbound_verdict(presence, self.platform_session, self.remote_lock_allowed)
             .err()
             .unwrap_or(RejectReason::NotTarget)

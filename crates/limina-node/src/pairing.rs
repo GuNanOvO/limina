@@ -451,47 +451,48 @@ fn install_pairing(
         ));
     }
     let existing_network = state.store().get(&plan.network_id).is_some();
-    if existing_network {
-        if state.active() != Some(plan.network_id.as_str()) {
-            state.activate(&plan.network_id).map_err(|err| {
-                (
-                    ReplyCode::NetworkJoinFailed,
-                    format!("network join failed: {err}"),
-                )
-            })?;
-        }
-    } else {
-        let mut topology = limina_layout::Topology::empty(local, local_name);
-        let _ = topology.upsert_node(remote.peer_id, &peer_name);
-        state
-            .join(
-                &plan.network_id,
-                &plan.network_name,
-                topology.announcement(),
-            )
-            .map_err(|err| {
-                (
-                    ReplyCode::NetworkJoinFailed,
-                    format!("network join failed: {err}"),
-                )
-            })?;
-        if state.active() != Some(plan.network_id.as_str()) {
-            state.activate(&plan.network_id).map_err(|err| {
-                (
-                    ReplyCode::NetworkJoinFailed,
-                    format!("network join failed: {err}"),
-                )
-            })?;
-        }
-    }
-    let _ = state.add_member(remote.peer_id, &peer_name);
-    let _ = state.place_new_member(remote.peer_id);
+    let previous_peer = peer_store.get_in(&plan.network_id, remote.peer_id).cloned();
+    // Persist the peer before touching active-network state. A peer-store
+    // failure must not leave the node switched into a network without the
+    // pairing record.
     peer_store.upsert_reloading(record).map_err(|err| {
         (
             ReplyCode::PeerStoreFailed,
             format!("peer record failed: {err}"),
         )
     })?;
+    let state_result: Result<(), Box<dyn std::error::Error>> = (|| {
+        if existing_network {
+            if state.active() != Some(plan.network_id.as_str()) {
+                state.activate(&plan.network_id)?;
+            }
+        } else {
+            let mut topology = limina_layout::Topology::empty(local, local_name);
+            let _ = topology.upsert_node(remote.peer_id, &peer_name);
+            state.join(
+                &plan.network_id,
+                &plan.network_name,
+                topology.announcement(),
+            )?;
+            if state.active() != Some(plan.network_id.as_str()) {
+                state.activate(&plan.network_id)?;
+            }
+        }
+        let _ = state.add_member(remote.peer_id, &peer_name);
+        let _ = state.place_new_member(remote.peer_id);
+        Ok(())
+    })();
+    if let Err(err) = state_result {
+        if let Some(previous) = previous_peer {
+            let _ = peer_store.upsert_reloading(previous);
+        } else {
+            let _ = peer_store.remove_in(&plan.network_id, remote.peer_id);
+        }
+        return Err((
+            ReplyCode::NetworkJoinFailed,
+            format!("network join failed: {err}"),
+        ));
+    }
     Ok(PairingInstall {
         peer_id: remote.peer_id,
         cert: remote.cert.clone(),

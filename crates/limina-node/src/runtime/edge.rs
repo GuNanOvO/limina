@@ -20,6 +20,7 @@ pub(super) struct EdgeCoordinator {
     pub(super) warp_pending: bool,
     pub(super) warp_generation: Option<u32>,
     pub(super) warp_epoch: Option<u32>,
+    pub(super) warp_source: Option<PeerId>,
     pub(super) warp_deadline: Option<Instant>,
     pub(super) handoff_probe: Option<(PeerId, u64, u16, Side)>,
     pub(super) deferred_pointer: Vec<InputEvent>,
@@ -45,6 +46,7 @@ impl EdgeCoordinator {
             warp_pending: false,
             warp_generation: None,
             warp_epoch: None,
+            warp_source: None,
             warp_deadline: None,
             handoff_probe: None,
             deferred_pointer: Vec::new(),
@@ -64,6 +66,7 @@ impl EdgeCoordinator {
         } else {
             self.warp_generation = None;
             self.warp_epoch = None;
+            self.warp_source = None;
             self.warp_deadline = None;
             self.deferred_pointer.clear();
         }
@@ -79,6 +82,7 @@ impl EdgeCoordinator {
         self.warp_pending = false;
         self.warp_generation = None;
         self.warp_epoch = None;
+        self.warp_source = None;
         self.warp_deadline = None;
         self.deferred_pointer.clear();
     }

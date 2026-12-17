@@ -1232,8 +1232,9 @@ impl Runtime {
             let Some(lease) = self.leases.clear_inbound_if(source, epoch) else {
                 return;
             };
-            suppress::clear(self);
-            self.edge_state.clear_warp_state();
+            if self.edge_state.warp_source == Some(source) {
+                self.edge_state.clear_warp_state();
+            }
             // A release from the source is how a committed retarget reaches
             // this old target. Only now may the held edge reply be accepted;
             // every other inbound teardown answers it non-ok below.
@@ -1265,6 +1266,8 @@ impl Runtime {
                 self.release_inbound_source_input(source).await;
                 self.focus_state.sync_projection(&self.leases);
             } else {
+                suppress::clear(self);
+                self.edge_state.clear_warp_state();
                 self.inbound_held.clear();
                 self.input_telemetry.sas_armed.clear();
                 self.input_telemetry.lock_armed.clear();

@@ -440,8 +440,11 @@ async fn monitor_logind(
                         break;
                     }
                     // Re-read even without a signal so a missed property
-                    // notification cannot pin a stale lock state.
-                    if !emit_logind(events, last, read_logind_state(&session).await).await {
+                    // notification cannot pin a stale lock state. Periodic
+                    // refreshes are emitted even when unchanged, so a wake
+                    // snapshot observed through a separate D-Bus query cannot
+                    // leave the monitor cache suppressing the recovery state.
+                    if !session::emit_logind_forced(events, last, read_logind_state(&session).await).await {
                         return Err(MonitorStop::ChannelClosed);
                     }
                 }
@@ -940,24 +943,19 @@ impl Runtime {
                 .edge_state
                 .warp_epoch
                 .unwrap_or(self.focus_state.generation as u32);
-            self.edge_state.warp_pending = false;
-            self.edge_state.warp_generation = None;
-            self.edge_state.warp_epoch = None;
-            self.edge_state.warp_deadline = None;
+            let deferred = std::mem::take(&mut self.edge_state.deferred_pointer);
+            self.edge_state.clear_warp_state();
             let current_epoch = self.focus_state.generation as u32;
-            if warp_epoch == current_epoch && !self.edge_state.deferred_pointer.is_empty() {
-                let events = std::mem::take(&mut self.edge_state.deferred_pointer);
+            if warp_epoch == current_epoch && !deferred.is_empty() {
                 send_helper(
                     &self.helper,
                     HelperCommand::ApplyNow(InputBatch {
                         epoch: current_epoch,
                         seq: 0,
-                        events,
+                        events: deferred,
                     }),
                 )
                 .await;
-            } else {
-                self.edge_state.deferred_pointer.clear();
             }
             tracing::warn!(
                 generation,
@@ -12960,5 +12958,507 @@ mod runtime_event_tests {
         )
         .await;
         assert!(runtime.clipboard.active.is_empty());
+    }
+
+    #[tokio::test]
+    async fn member_removal_preserves_other_inbound_sources() {
+        let FakeHelper {
+            handle,
+            mut apply,
+            mut critical,
+            ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime.settings.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime
+            .leases
+            .set_conflict_mode(limina_config::ConflictMode::BlendConcurrent);
+        let local = hex(&runtime.local.0);
+        let peer_a = PeerId([0x91; 16]);
+        let peer_b = PeerId([0x92; 16]);
+        let peer_c = PeerId([0x93; 16]);
+        for (peer, epoch) in [(peer_a, 10), (peer_b, 20)] {
+            runtime
+                .on_lease_claim(
+                    peer,
+                    local.clone(),
+                    hex(&peer.0),
+                    epoch,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    false,
+                )
+                .await;
+        }
+        while apply.try_recv().is_ok() {}
+        while critical.try_recv().is_ok() {}
+        runtime.observe_inbound_held(
+            peer_a,
+            &[InputEvent {
+                kind: 1,
+                code: 30,
+                value: 1,
+            }],
+        );
+        runtime.observe_inbound_held(
+            peer_b,
+            &[InputEvent {
+                kind: 1,
+                code: 31,
+                value: 1,
+            }],
+        );
+
+        super::network::forget_local_member(runtime, peer_c).await;
+        assert!(runtime.leases.inbound_for(peer_a).is_some());
+        assert!(runtime.leases.inbound_for(peer_b).is_some());
+        assert!(runtime.inbound_held.contains_key(&peer_a));
+        assert!(runtime.inbound_held.contains_key(&peer_b));
+        assert!(apply.try_recv().is_err());
+        assert!(critical.try_recv().is_err());
+
+        super::network::forget_local_member(runtime, peer_b).await;
+        assert!(runtime.leases.inbound_for(peer_a).is_some());
+        assert!(runtime.inbound_held.contains_key(&peer_a));
+        assert!(!runtime.inbound_held.contains_key(&peer_b));
+        assert!(
+            critical.try_recv().is_err(),
+            "removing one source must not release unrelated held keys"
+        );
+        let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
+            panic!("expected a targeted key release for the removed source");
+        };
+        assert!(batch.events.contains(&InputEvent {
+            kind: 1,
+            code: 31,
+            value: 0,
+        }));
+        assert!(!batch.events.contains(&InputEvent {
+            kind: 1,
+            code: 30,
+            value: 0,
+        }));
+
+        super::network::forget_local_member(runtime, peer_a).await;
+        assert!(runtime.inbound_held.is_empty());
+        let mut saw_release_all = false;
+        while let Ok(command) = critical.try_recv() {
+            if matches!(command, HelperCommand::ReleaseAll) {
+                saw_release_all = true;
+            }
+        }
+        assert!(saw_release_all);
+    }
+
+    #[tokio::test]
+    async fn releasing_one_inbound_lease_preserves_other_suppress_and_warp_state() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime.settings.conflict_mode = limina_config::ConflictMode::BlendConcurrent;
+        runtime
+            .leases
+            .set_conflict_mode(limina_config::ConflictMode::BlendConcurrent);
+        let local = hex(&runtime.local.0);
+        let peer_a = PeerId([0x94; 16]);
+        let peer_b = PeerId([0x95; 16]);
+        for (peer, epoch) in [(peer_a, 10), (peer_b, 20)] {
+            runtime
+                .on_lease_claim(
+                    peer,
+                    local.clone(),
+                    hex(&peer.0),
+                    epoch,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    false,
+                )
+                .await;
+        }
+        super::suppress::set_explicit(runtime, true, false);
+        runtime.edge_state.warp_source = Some(peer_b);
+        runtime.edge_state.warp_pending = true;
+        runtime.edge_state.warp_generation = Some(1);
+        runtime.edge_state.warp_epoch = Some(20);
+        runtime.edge_state.deferred_pointer.push(InputEvent {
+            kind: 2,
+            code: 0,
+            value: 1,
+        });
+
+        runtime
+            .on_lease_release(peer_a, local.clone(), hex(&peer_a.0), 10, None)
+            .await;
+        assert!(runtime.leases.inbound_for(peer_b).is_some());
+        assert!(
+            runtime.edge_state.suppress.active(),
+            "another active inbound lease must keep suppression intact"
+        );
+        assert!(runtime.edge_state.warp_pending);
+        assert_eq!(runtime.edge_state.warp_source, Some(peer_b));
+        assert!(!runtime.edge_state.deferred_pointer.is_empty());
+
+        runtime
+            .on_lease_release(peer_b, local.clone(), hex(&peer_b.0), 20, None)
+            .await;
+        assert!(!runtime.edge_state.suppress.active());
+        assert!(!runtime.edge_state.warp_pending);
+        assert_eq!(runtime.edge_state.warp_source, None);
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn unix_sleep_rejects_new_inbound_claims_until_wake() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let peer = PeerId([0x96; 16]);
+        dispatch::on_control_event(
+            runtime,
+            Event::PrepareForSleep {
+                sleeping: true,
+                ack: None,
+            },
+        )
+        .await;
+        assert!(runtime.session_state.session.sleeping());
+        assert!(
+            !runtime
+                .session_state
+                .session
+                .inbound_allowed(NetworkPresence::Active)
+        );
+        runtime
+            .on_lease_claim(
+                peer,
+                hex(&runtime.local.0),
+                hex(&peer.0),
+                7,
+                None,
+                0,
+                0,
+                0,
+                0,
+                false,
+            )
+            .await;
+        assert!(runtime.leases.inbound_for(peer).is_none());
+        assert_eq!(
+            runtime
+                .last_input_reject
+                .as_ref()
+                .map(|(_, _, reason)| reason.as_str()),
+            Some("SessionUnavailable")
+        );
+        runtime.seat = "limina-invalid-seat-for-test".to_owned();
+        dispatch::on_control_event(
+            runtime,
+            Event::PrepareForSleep {
+                sleeping: false,
+                ack: None,
+            },
+        )
+        .await;
+        assert!(!runtime.session_state.session.sleeping());
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn unix_wake_while_away_does_not_wedge_session_lockdown() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.network.network_presence = NetworkPresence::Away;
+        runtime.seat = "limina-invalid-seat-for-test".to_owned();
+        dispatch::on_control_event(
+            runtime,
+            Event::PrepareForSleep {
+                sleeping: true,
+                ack: None,
+            },
+        )
+        .await;
+        dispatch::on_control_event(
+            runtime,
+            Event::PrepareForSleep {
+                sleeping: false,
+                ack: None,
+            },
+        )
+        .await;
+        assert!(!runtime.session_state.session.sleeping());
+        assert!(
+            !runtime.session_state.session.logind_lockdown,
+            "sleep while away must not force logind lock-down"
+        );
+        assert_eq!(
+            runtime.session_state.session.platform_session,
+            PlatformSession::Allowed
+        );
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::Off
+        );
+    }
+
+    #[tokio::test]
+    async fn pointer_scale_update_applies_and_persists_at_supported_maximum() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        runtime
+            .on_update_settings(
+                SettingsPatch {
+                    pointer_scale_milli: Some(4500),
+                    ..SettingsPatch::default()
+                },
+                reply_tx,
+            )
+            .await;
+        assert!(reply_rx.await.expect("settings reply").ok);
+        assert!((runtime.pointer_scaler.scale() - 4.5).abs() < f64::EPSILON);
+        assert_eq!(
+            LocalSettings::load(&runtime.settings_path)
+                .expect("persisted settings")
+                .pointer_scale,
+            4.5
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnect_drops_stale_peer_output_revision() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let network = create_active_network(runtime, "home");
+        let (peer, cert) = valid_snapshot_identity(0x97);
+        add_snapshot_peer(runtime, &network, peer, cert, "peer");
+        let stale = vec![OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        }];
+        runtime.network.peer_outputs.insert(peer, (9, stale));
+        runtime
+            .on_connected(
+                peer,
+                "peer".to_owned(),
+                network.clone(),
+                "192.0.2.1:7382".parse().expect("address"),
+                0,
+                false,
+            )
+            .await;
+        assert!(!runtime.network.peer_outputs.contains_key(&peer));
+        let fresh = vec![OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            scale_milli: 1250,
+            seat: "seat0".to_owned(),
+        }];
+        runtime
+            .on_remote_outputs(peer, hex(&peer.0), 1, fresh.clone())
+            .await;
+        let (revision, outputs) = runtime
+            .network
+            .peer_outputs
+            .get(&peer)
+            .expect("low revision accepted after reconnect");
+        assert_eq!(*revision, 1);
+        assert_eq!(*outputs, fresh);
+    }
+
+    #[tokio::test]
+    async fn preactivated_paired_network_still_parks_the_old_mesh_network() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let previous = create_active_network(runtime, "home");
+        runtime.mesh.set_network(previous.clone());
+        let next = join_network(runtime, "office");
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .activate(&next)
+            .expect("simulate pairing install activation");
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.local_capture = true;
+        runtime
+            .on_peer_paired(PeerId([0x98; 16]), next.clone(), false)
+            .await;
+        assert_eq!(
+            runtime.network.away_network.as_deref(),
+            Some(previous.as_str())
+        );
+        assert_eq!(
+            runtime.presence_events,
+            vec![(None, previous.clone(), 1, true)]
+        );
+        assert_eq!(
+            runtime.session_state.session.capture_intent,
+            CaptureIntent::Off
+        );
+        assert_eq!(runtime.mesh.network(), next);
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_epoch_network_renames_converge() {
+        let mut a_node = test_node(None).await;
+        let mut b_node = test_node(None).await;
+        allow_session(&mut a_node.runtime);
+        allow_session(&mut b_node.runtime);
+        let network = join_network(&mut a_node.runtime, "home");
+        assert_eq!(network, join_network(&mut b_node.runtime, "home"));
+        let a = a_node.runtime.local;
+        let b = b_node.runtime.local;
+        let a_cert = a_node.runtime.network.identity.tls().cert_der().to_vec();
+        let b_cert = b_node.runtime.network.identity.tls().cert_der().to_vec();
+        seed_runtime_members(&mut a_node.runtime, &network, &[(b, b_cert, "node-b")]);
+        seed_runtime_members(&mut b_node.runtime, &network, &[(a, a_cert, "node-a")]);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        a_node
+            .runtime
+            .on_network_rename(network.clone(), "Office".to_owned(), reply_tx)
+            .await;
+        assert!(reply_rx.await.expect("rename a").ok);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        b_node
+            .runtime
+            .on_network_rename(network.clone(), "Home".to_owned(), reply_tx)
+            .await;
+        assert!(reply_rx.await.expect("rename b").ok);
+        let (epoch_a, members_a, topology_a, removed_a) = snapshot_with_tombstones(&a_node.runtime);
+        let (epoch_b, members_b, topology_b, removed_b) = snapshot_with_tombstones(&b_node.runtime);
+        assert_eq!(epoch_a, epoch_b);
+        super::network::apply_network_snapshot(
+            &mut a_node.runtime,
+            b,
+            network.clone(),
+            epoch_b,
+            members_b,
+            topology_b,
+            Some("Home".to_owned()),
+            removed_b,
+        )
+        .await;
+        super::network::apply_network_snapshot(
+            &mut b_node.runtime,
+            a,
+            network.clone(),
+            epoch_a,
+            members_a,
+            topology_a,
+            Some("Office".to_owned()),
+            removed_a,
+        )
+        .await;
+        for runtime in [&a_node.runtime, &b_node.runtime] {
+            assert_eq!(
+                runtime
+                    .network
+                    .network_state
+                    .lock()
+                    .expect("state")
+                    .store()
+                    .get(&network)
+                    .map(|record| record.name.as_str()),
+                Some("Office")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn same_epoch_tombstone_snapshot_omits_removed_peer_from_members() {
+        let local_listen = free_loopback_addr();
+        let network = "network-home";
+        let mut node = test_node_with_network(None, network, &local_listen).await;
+        let runtime = &mut node.runtime;
+        assert_eq!(join_network(runtime, "home"), network);
+        allow_session(runtime);
+        let RemoteMesh {
+            peer: peer_c,
+            events: mut remote_events,
+            handle: remote_mesh,
+            _dir: _remote_dir,
+        } = start_remote_mesh(runtime, local_listen, network).await;
+        let (peer_b, b_cert) = valid_snapshot_identity(0x99);
+        let b_record = add_snapshot_peer(runtime, network, peer_b, b_cert, "peer-b");
+        let local_record = PeerRecord::new_with_cert(
+            runtime.local,
+            "test-node",
+            runtime.network.identity.tls().cert_der().to_vec(),
+        )
+        .expect("local record");
+        let mut topology = limina_layout::Topology::empty(runtime.local, "test-node");
+        topology.upsert_node(peer_b, "peer-b").expect("peer-b node");
+        let epoch = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .store()
+            .get(network)
+            .map(|record| record.membership_epoch)
+            .unwrap_or(1);
+        super::network::apply_network_snapshot(
+            runtime,
+            peer_b,
+            network.to_owned(),
+            epoch,
+            vec![member_info(&local_record), member_info(&b_record)],
+            Some(topology.announcement()),
+            Some("home".to_owned()),
+            vec![peer_c],
+        )
+        .await;
+        let snapshot = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match remote_events.recv().await {
+                    Some(MeshEvent::Message {
+                        message:
+                            MeshMessage::NetworkSnapshot {
+                                members,
+                                removed_members,
+                                ..
+                            },
+                        ..
+                    }) => return (members, removed_members),
+                    Some(_) => {}
+                    None => panic!("remote mesh event channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("tombstone snapshot delivery timeout");
+        assert!(snapshot.1.contains(&peer_c));
+        assert!(
+            !snapshot
+                .0
+                .iter()
+                .any(|member| member.peer_id == hex(&peer_c.0)),
+            "removed peer must not remain in snapshot members"
+        );
+        drop(remote_mesh);
+        let _ = runtime;
     }
 }

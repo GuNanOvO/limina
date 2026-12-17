@@ -51,22 +51,49 @@ fn clear_snapshot_error(runtime: &mut Runtime) {
     }
 }
 
-fn apply_remote_network_name(runtime: &mut Runtime, network: &str, name: &str) {
-    let renamed = runtime
+fn remote_network_name_wins(current: &str, remote: &str, remote_is_newer: bool) -> bool {
+    remote_is_newer || remote > current
+}
+
+fn apply_remote_network_name(
+    runtime: &mut Runtime,
+    network: &str,
+    name: &str,
+    remote_is_newer: bool,
+) -> bool {
+    let current = runtime
         .network
         .network_state
         .lock()
         .expect("network state mutex")
-        .rename(network, name);
-    if renamed.is_ok() {
-        runtime.network.refresh_discovery_announcement();
-        refresh_network_status(
-            &runtime.shared_status,
-            &runtime.network.network_state,
-            &runtime.network.peer_store,
-            &runtime.network.connected,
-        );
+        .store()
+        .get(network)
+        .map(|record| record.name.clone());
+    let Some(current) = current else {
+        return false;
+    };
+    if current == name {
+        return false;
     }
+    if remote_network_name_wins(&current, name, remote_is_newer) {
+        let renamed = runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .rename(network, name);
+        if renamed.is_err() {
+            return false;
+        }
+    }
+    runtime.network.refresh_discovery_announcement();
+    refresh_network_status(
+        &runtime.shared_status,
+        &runtime.network.network_state,
+        &runtime.network.peer_store,
+        &runtime.network.connected,
+    );
+    true
 }
 
 fn peer_is_active_control(runtime: &Runtime, peer: PeerId) -> bool {
@@ -98,16 +125,18 @@ pub(super) async fn prepare_mesh_reconnect(runtime: &mut Runtime) {
     runtime.edge_state.clear_entry_edge();
 }
 
-async fn forget_local_member(runtime: &mut Runtime, peer: PeerId) {
-    suppress::clear(runtime);
+pub(super) async fn forget_local_member(runtime: &mut Runtime, peer: PeerId) {
+    let mut affected = false;
     if runtime
         .leases
         .outbound()
         .is_some_and(|lease| lease.target == peer)
     {
         runtime.stop_outbound().await;
+        affected = true;
     }
     if let Some(lease) = runtime.leases.inbound_for(peer) {
+        affected = true;
         runtime.leases.clear_inbound_if(peer, lease.epoch);
         runtime
             .edge_state
@@ -116,11 +145,21 @@ async fn forget_local_member(runtime: &mut Runtime, peer: PeerId) {
         if runtime.edge_state.last_remote_pointer_source == Some(peer) {
             runtime.edge_state.last_remote_pointer_source = None;
         }
-        if runtime.leases.inbounds().is_empty() {
-            runtime.edge_state.clear_entry_edge();
-            runtime.focus_state.note_focus_transition();
+        if runtime.edge_state.warp_source == Some(peer) {
+            runtime.edge_state.clear_warp_state();
         }
-        runtime.release_inbound_source_input(peer).await;
+        if runtime.leases.inbounds().is_empty() {
+            suppress::clear(runtime);
+            runtime.inbound_held.clear();
+            runtime.input_telemetry.sas_armed.clear();
+            runtime.input_telemetry.lock_armed.clear();
+            runtime.edge_state.clear_entry_edge();
+            runtime.shortcut_filter.reset();
+            send_helper(&runtime.helper, HelperCommand::ReleaseAll).await;
+            runtime.focus_state.note_focus_transition();
+        } else {
+            runtime.release_inbound_source_input(peer).await;
+        }
         runtime
             .reject_input(peer, lease.epoch as u32, 0, RejectReason::Unreachable)
             .await;
@@ -130,13 +169,13 @@ async fn forget_local_member(runtime: &mut Runtime, peer: PeerId) {
     runtime.last_input.remove(&peer);
     runtime.network.peer_outputs.remove(&peer);
     publish_peer_outputs(&runtime.shared_status, &runtime.network.peer_outputs);
-    runtime.shortcut_filter.reset();
-    send_helper(&runtime.helper, HelperCommand::ReleaseAll).await;
-    let desired = runtime
-        .session_state
-        .session
-        .capture_desired(runtime.focus_state.focus, runtime.local);
-    runtime.apply_capture(desired).await;
+    if affected {
+        let desired = runtime
+            .session_state
+            .session
+            .capture_desired(runtime.focus_state.focus, runtime.local);
+        runtime.apply_capture(desired).await;
+    }
 }
 
 pub(super) async fn remove_member(
@@ -867,7 +906,15 @@ impl Runtime {
         if active.as_deref() != Some(network.as_str()) {
             return;
         }
-        if peer_is_active_control(self, peer) {
+        if self
+            .pending_lease
+            .as_ref()
+            .is_some_and(|pending| pending.target == peer)
+            || self
+                .leases
+                .outbound()
+                .is_some_and(|lease| lease.target == peer)
+        {
             suppress::clear(self);
         }
         tracing::info!(target: "limina_node::runtime", peer=%hex(&peer.0), "mesh disconnected");
@@ -968,6 +1015,8 @@ impl Runtime {
                 self.edge_state.last_remote_pointer_source = None;
             }
             if self.leases.inbounds().is_empty() {
+                suppress::clear(self);
+                self.edge_state.clear_warp_state();
                 self.inbound_held.clear();
                 self.input_telemetry.sas_armed.clear();
                 self.input_telemetry.lock_armed.clear();
@@ -976,6 +1025,9 @@ impl Runtime {
                 send_helper(&self.helper, HelperCommand::ReleaseAll).await;
                 self.focus_state.note_focus_transition();
             } else {
+                if self.edge_state.warp_source == Some(peer) {
+                    self.edge_state.clear_warp_state();
+                }
                 self.release_inbound_source_input(peer).await;
             }
             self.focus_state.sync_projection(&self.leases);
@@ -992,7 +1044,9 @@ impl Runtime {
             self.pending_input_ack = None;
         }
         self.last_input.remove(&peer);
-        self.edge_state.clear_warp_state();
+        if self.edge_state.warp_source == Some(peer) {
+            self.edge_state.clear_warp_state();
+        }
         self.edge_state
             .early_pointer
             .retain(|(_, source, _, _)| *source != peer);
@@ -1013,17 +1067,28 @@ impl Runtime {
     /// the previous network. Presence for the old network is broadcast while
     /// the mesh is still attached to it; the mesh switch happens afterwards.
     async fn switch_active_network(&mut self, id: &str) -> Result<(), String> {
-        let previous = self
+        let active_before = self
             .network
             .network_state
             .lock()
             .expect("network state mutex")
             .active()
             .map(ToOwned::to_owned);
-        let already_active = previous.as_deref() == Some(id);
-        if already_active && self.network.network_presence == NetworkPresence::Active {
+        let already_active = active_before.as_deref() == Some(id);
+        if already_active
+            && self.network.network_presence == NetworkPresence::Active
+            && self.mesh.network() == id
+        {
             return Ok(());
         }
+        let previous = if already_active {
+            // Pairing may have written the target network as active before
+            // this runtime event. Still park the mesh network it replaced.
+            let mesh_network = self.mesh.network();
+            (mesh_network != "__inactive__" && mesh_network != id).then_some(mesh_network)
+        } else {
+            active_before
+        };
         {
             let mut state = self
                 .network
@@ -1129,7 +1194,10 @@ impl Runtime {
             .active()
             .map(ToOwned::to_owned);
         let already_active = previous.as_deref() == Some(id.as_str());
-        if already_active && self.network.network_presence == NetworkPresence::Active {
+        if already_active
+            && self.network.network_presence == NetworkPresence::Active
+            && self.mesh.network() == id
+        {
             let _ = reply.send(Reply::ok("network already active", None));
             return;
         }
@@ -2078,9 +2146,17 @@ pub(super) async fn apply_network_snapshot(
                 }
             }
             if let Some(name) = network_name.as_deref() {
-                apply_remote_network_name(runtime, &network, name);
+                let _ = apply_remote_network_name(runtime, &network, name, false);
             }
             clear_snapshot_error(runtime);
+            for removed in removed_members.iter().copied() {
+                let _ = runtime
+                    .network
+                    .peer_store
+                    .lock()
+                    .expect("peer store mutex")
+                    .remove_in(&network, removed);
+            }
             let snapshot = build_snapshot(
                 &runtime.network.network_state,
                 &runtime.network.peer_store,
@@ -2093,12 +2169,6 @@ pub(super) async fn apply_network_snapshot(
                 runtime.mesh.broadcast(snapshot.clone()).await;
             }
             for removed in removed_members.iter().copied() {
-                let _ = runtime
-                    .network
-                    .peer_store
-                    .lock()
-                    .expect("peer store mutex")
-                    .remove_in(&network, removed);
                 if let Some(snapshot) = snapshot.as_ref() {
                     runtime.mesh.send(removed, snapshot.clone()).await;
                 }
@@ -2272,11 +2342,11 @@ pub(super) async fn apply_network_snapshot(
                 return;
             }
         }
-        if let Some(name) = network_name.as_deref() {
-            apply_remote_network_name(runtime, &network, name);
-        }
+        let name_conflict = network_name.as_deref().is_some_and(|name| {
+            apply_remote_network_name(runtime, &network, name, epoch > current_epoch)
+        });
         clear_snapshot_error(runtime);
-        if epoch > current_epoch || changed || advertise_tombstones {
+        if epoch > current_epoch || changed || advertise_tombstones || name_conflict {
             let snapshot = build_snapshot(
                 &runtime.network.network_state,
                 &runtime.network.peer_store,
@@ -2425,7 +2495,12 @@ impl Runtime {
         if peer_is_active_control(self, peer) {
             suppress::clear(self);
         }
-        self.edge_state.clear_warp_state();
+        if self.edge_state.warp_source == Some(peer) {
+            self.edge_state.clear_warp_state();
+        }
+        if self.network.peer_outputs.remove(&peer).is_some() {
+            publish_peer_outputs(&self.shared_status, &self.network.peer_outputs);
+        }
         tracing::info!(target: "limina_node::runtime", peer=%hex(&peer.0), "mesh connected");
         self.network.connected.insert(peer);
         self.last_input.remove(&peer);
@@ -2819,89 +2894,46 @@ impl Runtime {
 
     pub(super) async fn on_peer_paired(&mut self, peer: PeerId, network: String, inviter: bool) {
         tracing::info!(target: "limina_node::runtime", peer=%hex(&peer.0), %network, inviter, "peer paired event");
-        if inviter {
-            // Pairing may finish after the operator switched
-            // networks. Do not touch the new active network.
-            let active = self
-                .network
-                .network_state
-                .lock()
-                .expect("network state mutex")
-                .active()
-                .map(ToOwned::to_owned);
-            if active.as_deref() == Some(network.as_str()) {
-                if self.network.network_presence == NetworkPresence::Left {
-                    self.network.network_presence = NetworkPresence::Active;
-                    self.refresh_runtime_status();
-                }
-                let mut reconnected = false;
-                if self.mesh.network() != network {
-                    prepare_mesh_reconnect(self).await;
-                    self.mesh.set_network(network.clone());
-                    self.mesh.reconnect();
-                    reconnected = true;
-                }
-                // A snapshot sent before the peer's handshake is dropped by
-                // the mesh; `on_connected` sends the authoritative snapshot.
-                // Broadcast only to already-connected peers when no reconnect
-                // just drained every session.
-                if !reconnected
-                    && !self.network.connected.is_empty()
-                    && let Some(snapshot) = build_snapshot(
-                        &self.network.network_state,
-                        &self.network.peer_store,
-                        self.local,
-                        &self.network.name,
-                        self.network.identity.tls().cert_der(),
-                        self.network.pairing.session_port,
-                    )
-                {
-                    self.mesh.broadcast(snapshot).await;
-                }
+        let active = self
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .active()
+            .map(ToOwned::to_owned);
+        let mut reconnected = false;
+        if active.as_deref() != Some(network.as_str())
+            || self.mesh.network() != network
+            || matches!(
+                self.network.network_presence,
+                NetworkPresence::Left | NetworkPresence::Closed
+            )
+        {
+            if let Err(err) = self.switch_active_network(&network).await {
+                // The peer is paired, but the network could not be made
+                // active (for example, it was closed between join and this
+                // event). Keep the durable membership and let the operator
+                // retry.
+                tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), %network, %err, "paired network could not be activated");
+                return;
             }
-        } else {
-            let active = self
-                .network
-                .network_state
-                .lock()
-                .expect("network state mutex")
-                .active()
-                .map(ToOwned::to_owned);
-            let mut reconnected = false;
-            if active.as_deref() != Some(network.as_str())
-                || matches!(
-                    self.network.network_presence,
-                    NetworkPresence::Left | NetworkPresence::Closed
-                )
-            {
-                if let Err(err) = self.switch_active_network(&network).await {
-                    // The peer is paired, but the network could not be made
-                    // active (for example, it was closed between join and this
-                    // event). Keep the durable membership and let the operator
-                    // retry.
-                    tracing::warn!(target: "limina_node::runtime", peer=%hex(&peer.0), %network, %err, "paired network could not be activated");
-                    return;
-                }
-                reconnected = true;
-            } else if self.mesh.network() != network {
-                prepare_mesh_reconnect(self).await;
-                self.mesh.set_network(network.clone());
-                self.mesh.reconnect();
-                reconnected = true;
-            }
-            if !reconnected
-                && !self.network.connected.is_empty()
-                && let Some(snapshot) = build_snapshot(
-                    &self.network.network_state,
-                    &self.network.peer_store,
-                    self.local,
-                    &self.network.name,
-                    self.network.identity.tls().cert_der(),
-                    self.network.pairing.session_port,
-                )
-            {
-                self.mesh.broadcast(snapshot).await;
-            }
+            reconnected = true;
+        }
+        // A snapshot sent before the peer's handshake is dropped by the mesh;
+        // `on_connected` sends the authoritative snapshot. Broadcast only to
+        // already-connected peers when no reconnect just drained every session.
+        if !reconnected
+            && !self.network.connected.is_empty()
+            && let Some(snapshot) = build_snapshot(
+                &self.network.network_state,
+                &self.network.peer_store,
+                self.local,
+                &self.network.name,
+                self.network.identity.tls().cert_der(),
+                self.network.pairing.session_port,
+            )
+        {
+            self.mesh.broadcast(snapshot).await;
         }
         self.mesh.reload();
         self.network.refresh_discovery_announcement();

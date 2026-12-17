@@ -624,6 +624,7 @@ impl Runtime {
         self.edge_state
             .arm_warp(warp_generation, warp_epoch, queued);
         if queued {
+            self.edge_state.warp_source = Some(source);
             self.edge_state.last_warp = Some((Instant::now(), side.to_owned(), warp_generation));
         } else {
             tracing::warn!(target: "limina_node::runtime", "warp not queued; cursor stays on the source edge");
@@ -696,6 +697,7 @@ impl Runtime {
         self.edge_state
             .arm_warp(warp_generation, warp_epoch, queued);
         if queued {
+            self.edge_state.warp_source = Some(target);
             self.edge_state.last_warp = Some((Instant::now(), side, warp_generation));
         } else {
             tracing::warn!(target: "limina_node::runtime", "return warp not queued; cursor stays on the source edge");
@@ -1102,6 +1104,7 @@ impl Runtime {
         }
         self.edge_state.warp_pending = false;
         self.edge_state.warp_generation = None;
+        self.edge_state.warp_source = None;
         self.edge_state.warp_deadline = None;
         let warp_epoch = self.edge_state.warp_epoch.take();
         let current_epoch = self.focus_state.generation as u32;

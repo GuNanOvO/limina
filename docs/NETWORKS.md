@@ -181,10 +181,13 @@ topology value.
 - `NetworkSnapshot.network_name` carries the authoritative active display name;
   renaming a network bumps the membership epoch and broadcasts a fresh snapshot
   so connected members converge and stale names cannot revert a rename.
-  Snapshots also carry bounded `removed_members` tombstones so same-epoch
-  concurrent removals converge without re-adding departed members or climbing
-  epochs forever; a topology-bearing snapshot's topology node set must match
-  its member set or the snapshot is rejected with a sync diagnostic.
+  Conflicting same-epoch names use a deterministic lexicographic tie-break and
+  rebroadcast the winning name. Snapshots also carry bounded `removed_members`
+  tombstones so same-epoch concurrent removals converge without re-adding
+  departed members or climbing epochs forever; a removed peer is pruned before
+  the outgoing snapshot is built, so it receives a snapshot omitting itself and
+  leaves the network. A topology-bearing snapshot's topology node set must
+  match its member set or the snapshot is rejected with a sync diagnostic.
 - Active leave (`NetworkMemberLeft`), admin removal, and newer-epoch snapshot
   pruning all converge PeerStore and Topology together and broadcast a full
   snapshot; a topology-only message that drops known members is ignored until a

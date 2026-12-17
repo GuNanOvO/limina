@@ -9,6 +9,19 @@ use limina_node::session::{
 
 use super::*;
 
+#[cfg(unix)]
+pub(super) async fn emit_logind_forced(
+    events: &mpsc::Sender<Event>,
+    last: &mut Option<LogindState>,
+    state: LogindState,
+) -> bool {
+    if events.send(Event::LogindState(state)).await.is_err() {
+        return false;
+    }
+    *last = Some(state);
+    true
+}
+
 /// Map the pure `capture on` refusal to the existing fail-closed reply.
 pub(super) fn capture_on_refusal_reply(refusal: CaptureRefusal) -> Reply {
     let message = match refusal {
@@ -170,11 +183,7 @@ pub(super) async fn on_prepare_for_sleep(runtime: &mut Runtime, sleeping: bool) 
     // "Allow" must never re-enable capture. If the query fails, stay
     // fail-closed and let logind's normal monitor/Resume path recover.
     #[cfg(unix)]
-    let fresh = if restore_session {
-        super::read_logind_snapshot(&runtime.seat).await
-    } else {
-        None
-    };
+    let fresh = super::read_logind_snapshot(&runtime.seat).await;
     if let Some(state) = fresh {
         on_logind_state(runtime, state).await;
     }
@@ -197,9 +206,11 @@ pub(super) async fn on_prepare_for_sleep(runtime: &mut Runtime, sleeping: bool) 
         // unknown/locked down, so the clipboard gate stays closed until an
         // explicit later Allow snapshot arrives.
         runtime.session_state.session.capture_intent = CaptureIntent::Off;
-        runtime.session_state.session.logind_lockdown = true;
-        if runtime.session_state.session.platform_session != PlatformSession::Blocked {
-            runtime.session_state.session.platform_session = PlatformSession::Unknown;
+        if restore_session {
+            runtime.session_state.session.logind_lockdown = true;
+            if runtime.session_state.session.platform_session != PlatformSession::Blocked {
+                runtime.session_state.session.platform_session = PlatformSession::Unknown;
+            }
         }
         if let Ok(mut status) = runtime.shared_status.lock() {
             status.enabled = false;
