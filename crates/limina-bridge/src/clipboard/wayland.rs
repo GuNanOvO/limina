@@ -189,9 +189,9 @@ pub(super) struct ClipboardState {
     published: Option<PublishedSource>,
     pending_offers: HashMap<wayland_client::backend::ObjectId, PendingOffer>,
     epoch: u64,
-    /// Most recent locally sent or remotely applied payload hash. A single
-    /// latch (like the daemon's) stops the immediate re-offer loop without
-    /// suppressing a later, deliberate re-copy of older content.
+    /// Recently sent or applied payload hashes. A bounded TTL window (like the
+    /// daemon's) stops delayed re-offer echoes without suppressing a later,
+    /// deliberate re-copy after the window expires.
     last_hash: HashLatch,
     ignored: Recent<[u8; 16]>,
     assembly: Assembler,
@@ -920,6 +920,55 @@ mod tests {
                 now + limina_proto::CLIPBOARD_ECHO_TTL + Duration::from_millis(1)
             ),
             "a deliberate recopy after the echo window must not be suppressed"
+        );
+    }
+
+    #[test]
+    fn hash_latch_suppresses_interleaved_delayed_echoes() {
+        let mut latch = HashLatch::default();
+        let text = [0x44; 32];
+        let image = [0x55; 32];
+        let now = Instant::now();
+        latch.mark_at(text, now);
+        latch.mark_at(image, now + Duration::from_millis(10));
+        assert!(
+            latch.contains_at(text, now + Duration::from_millis(20)),
+            "delayed echo of earlier text must stay suppressed"
+        );
+        assert!(latch.contains_at(image, now + Duration::from_millis(20)));
+        assert!(latch.contains_at(
+            text,
+            now + limina_proto::CLIPBOARD_ECHO_TTL - Duration::from_millis(1)
+        ));
+        assert!(
+            !latch.contains_at(
+                text,
+                now + limina_proto::CLIPBOARD_ECHO_TTL + Duration::from_millis(1)
+            ),
+            "delayed echo must expire with the echo TTL"
+        );
+    }
+
+    #[test]
+    fn hash_latch_recent_hashes_are_bounded() {
+        let mut latch = HashLatch::default();
+        let now = Instant::now();
+        let oldest = [1; 32];
+        latch.mark_at(oldest, now);
+        latch.mark_at([2; 32], now + Duration::from_millis(1));
+        assert!(
+            latch.contains_at(oldest, now + Duration::from_millis(2)),
+            "a second hash must not displace the first"
+        );
+        for index in 0..17u8 {
+            latch.mark_at(
+                [10 + index; 32],
+                now + Duration::from_millis(3 + u64::from(index)),
+            );
+        }
+        assert!(
+            !latch.contains_at(oldest, now + Duration::from_millis(30)),
+            "oldest hash is evicted once the recent-hash cap is exceeded"
         );
     }
 

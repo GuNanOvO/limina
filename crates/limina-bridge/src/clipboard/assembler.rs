@@ -214,20 +214,30 @@ impl Assembler {
     }
 }
 
-/// Single-slot hash latch used for short-lived clipboard echo suppression.
+const HASH_LATCH_CAPACITY: usize = 16;
+
+/// Bounded recent-hash latch used for short-lived clipboard echo suppression.
 #[derive(Debug, Default)]
 pub(super) struct HashLatch {
-    last: Option<([u8; 32], Instant)>,
+    recent: VecDeque<([u8; 32], Instant)>,
 }
 
 impl HashLatch {
     pub(super) fn contains_at(&self, hash: [u8; 32], now: Instant) -> bool {
-        self.last
-            .is_some_and(|(seen, expires_at)| seen == hash && now <= expires_at)
+        self.recent
+            .iter()
+            .any(|(seen, expires_at)| *seen == hash && now <= *expires_at)
     }
 
     pub(super) fn mark_at(&mut self, hash: [u8; 32], now: Instant) {
-        self.last = Some((hash, now + CLIPBOARD_ECHO_TTL));
+        self.recent.retain(|(_, expires_at)| now <= *expires_at);
+        if let Some(index) = self.recent.iter().position(|(seen, _)| *seen == hash) {
+            self.recent.remove(index);
+        }
+        while self.recent.len() >= HASH_LATCH_CAPACITY {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((hash, now + CLIPBOARD_ECHO_TTL));
     }
 }
 

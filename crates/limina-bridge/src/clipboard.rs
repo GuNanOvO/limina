@@ -278,16 +278,34 @@ mod tests {
     }
 
     #[test]
-    fn hash_latch_dedupes_only_the_latest_payload() {
+    fn hash_latch_dedupes_recent_payloads_within_ttl() {
         let mut latch = HashLatch::default();
         let now = std::time::Instant::now();
         assert!(!latch.contains_at([1; 32], now));
         latch.mark_at([1; 32], now);
         assert!(latch.contains_at([1; 32], now));
-        latch.mark_at([2; 32], now);
-        assert!(latch.contains_at([2; 32], now));
-        // A deliberate later re-copy of older content is not suppressed.
-        assert!(!latch.contains_at([1; 32], now));
+        latch.mark_at([2; 32], now + Duration::from_millis(1));
+        assert!(latch.contains_at([2; 32], now + Duration::from_millis(2)));
+        // An intervening distinct copy must not displace the earlier hash
+        // while it is still inside the echo TTL.
+        assert!(latch.contains_at([1; 32], now + Duration::from_millis(2)));
+        // A deliberate later re-copy after the echo window is not suppressed.
+        assert!(!latch.contains_at(
+            [1; 32],
+            now + limina_proto::CLIPBOARD_ECHO_TTL + Duration::from_millis(1)
+        ));
+        // The recent-hash window is bounded, so the oldest hash is evicted
+        // once the capacity is exceeded.
+        let mut latch = HashLatch::default();
+        let base = std::time::Instant::now();
+        latch.mark_at([1; 32], base);
+        for index in 0..17u8 {
+            latch.mark_at(
+                [10 + index; 32],
+                base + Duration::from_millis(u64::from(index)),
+            );
+        }
+        assert!(!latch.contains_at([1; 32], base + Duration::from_millis(30)));
         // Transfer ids are deduped in a bounded window instead.
         let mut ids = Recent::new(2);
         ids.mark([1; 16]);

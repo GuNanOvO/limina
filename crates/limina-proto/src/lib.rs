@@ -276,6 +276,7 @@ pub enum ClipboardMessage {
 pub const CLIPBOARD_ECHO_TTL: Duration = Duration::from_secs(2);
 
 const CLIPBOARD_RECENT_TRANSFERS: usize = 64;
+const CLIPBOARD_RECENT_HASHES: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EchoWindow {
@@ -287,11 +288,28 @@ struct EchoWindow {
 /// an applied remote selection from being copied back into the mesh.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClipboardDedupe {
-    echo: Option<EchoWindow>,
+    echo: VecDeque<EchoWindow>,
     recent_transfers: VecDeque<[u8; 16]>,
 }
 
 impl ClipboardDedupe {
+    fn prune_echoes(&mut self, now: Instant) {
+        self.echo.retain(|echo| now <= echo.expires_at);
+    }
+
+    fn record_echo(&mut self, hash: [u8; 32], now: Instant) {
+        if let Some(index) = self.echo.iter().position(|echo| echo.hash == hash) {
+            self.echo.remove(index);
+        }
+        while self.echo.len() >= CLIPBOARD_RECENT_HASHES {
+            self.echo.pop_front();
+        }
+        self.echo.push_back(EchoWindow {
+            hash,
+            expires_at: now + CLIPBOARD_ECHO_TTL,
+        });
+    }
+
     /// Record an offer at `now`. Returns false for a duplicate transfer id in
     /// the bounded recent window or for a payload hash still inside the short
     /// echo-suppression window.
@@ -299,20 +317,15 @@ impl ClipboardDedupe {
         if self.recent_transfers.contains(&offer.transfer_id) {
             return false;
         }
-        if self
-            .echo
-            .is_some_and(|echo| now <= echo.expires_at && echo.hash == offer.sha256)
-        {
+        self.prune_echoes(now);
+        if self.echo.iter().any(|echo| echo.hash == offer.sha256) {
             return false;
         }
         if self.recent_transfers.len() >= CLIPBOARD_RECENT_TRANSFERS {
             self.recent_transfers.pop_front();
         }
         self.recent_transfers.push_back(offer.transfer_id);
-        self.echo = Some(EchoWindow {
-            hash: offer.sha256,
-            expires_at: now + CLIPBOARD_ECHO_TTL,
-        });
+        self.record_echo(offer.sha256, now);
         true
     }
 
@@ -323,10 +336,8 @@ impl ClipboardDedupe {
 
     /// Start (or refresh) the echo suppression window for an applied payload.
     pub fn note_echo_at(&mut self, hash: [u8; 32], now: Instant) {
-        self.echo = Some(EchoWindow {
-            hash,
-            expires_at: now + CLIPBOARD_ECHO_TTL,
-        });
+        self.prune_echoes(now);
+        self.record_echo(hash, now);
     }
 
     pub fn clear(&mut self) {
@@ -525,6 +536,120 @@ mod tests {
                 "alternating echo must not loop"
             );
         }
+    }
+
+    #[test]
+    fn clipboard_dedupe_suppresses_interleaved_delayed_echoes() {
+        let now = Instant::now();
+        let mut dedupe = ClipboardDedupe::default();
+        let offer = |id: [u8; 16], kind, mime: &str, hash: [u8; 32]| ClipboardOffer {
+            transfer_id: id,
+            origin: PeerId([2; 16]),
+            kind,
+            mime: mime.to_owned(),
+            mimes: vec![mime.to_owned()],
+            total: 4,
+            sha256: hash,
+            files: Vec::new(),
+        };
+        let text = [3; 32];
+        let image = [4; 32];
+        assert!(dedupe.observe_at(
+            &offer([1; 16], ClipboardKind::Text, "text/plain", text),
+            now
+        ));
+        assert!(dedupe.observe_at(
+            &offer([2; 16], ClipboardKind::Image, "image/png", image),
+            now + Duration::from_millis(10)
+        ));
+        // A clipboard manager may re-announce the earlier text after the
+        // image copy was applied. It must still be suppressed.
+        assert!(
+            !dedupe.observe_at(
+                &offer([3; 16], ClipboardKind::Text, "image/png", text),
+                now + Duration::from_millis(20)
+            ),
+            "delayed echo of earlier text must be suppressed"
+        );
+        assert!(
+            !dedupe.observe_at(
+                &offer([4; 16], ClipboardKind::Image, "image/png", image),
+                now + Duration::from_millis(30)
+            ),
+            "delayed echo of earlier image must be suppressed"
+        );
+        assert!(
+            dedupe.observe_at(
+                &offer([5; 16], ClipboardKind::Text, "text/plain", [5; 32]),
+                now + Duration::from_millis(40)
+            ),
+            "a genuinely new payload is still accepted"
+        );
+    }
+
+    #[test]
+    fn clipboard_dedupe_note_echo_suppresses_interleaved_delayed_echo() {
+        let now = Instant::now();
+        let mut dedupe = ClipboardDedupe::default();
+        let text = [3; 32];
+        let image = [4; 32];
+        let offer = |id: [u8; 16], mime: &str, hash: [u8; 32]| ClipboardOffer {
+            transfer_id: id,
+            origin: PeerId([2; 16]),
+            kind: ClipboardKind::Text,
+            mime: mime.to_owned(),
+            mimes: vec![mime.to_owned()],
+            total: 4,
+            sha256: hash,
+            files: Vec::new(),
+        };
+        dedupe.note_echo_at(text, now);
+        assert!(dedupe.observe_at(
+            &offer([2; 16], "image/png", image),
+            now + Duration::from_millis(10)
+        ));
+        assert!(
+            !dedupe.observe_at(
+                &offer([3; 16], "text/plain", text),
+                now + Duration::from_millis(20)
+            ),
+            "applied payload echo must survive an intervening distinct copy"
+        );
+    }
+
+    #[test]
+    fn clipboard_dedupe_recent_hash_window_is_bounded() {
+        let now = Instant::now();
+        let mut dedupe = ClipboardDedupe::default();
+        let offer = |id: [u8; 16], hash: [u8; 32]| ClipboardOffer {
+            transfer_id: id,
+            origin: PeerId([2; 16]),
+            kind: ClipboardKind::Text,
+            mime: "text/plain".to_owned(),
+            mimes: vec!["text/plain".to_owned()],
+            total: 2,
+            sha256: hash,
+            files: Vec::new(),
+        };
+        let oldest = [1; 32];
+        assert!(dedupe.observe_at(&offer([1; 16], oldest), now));
+        assert!(dedupe.observe_at(&offer([2; 16], [2; 32]), now + Duration::from_millis(1)));
+        // More than one recent hash must stay suppressed at once.
+        assert!(
+            !dedupe.observe_at(&offer([3; 16], oldest), now + Duration::from_millis(2)),
+            "a second recent hash must not displace the first"
+        );
+        // Fill past the bounded capacity while inside the TTL window.
+        for index in 0..17u8 {
+            assert!(dedupe.observe_at(
+                &offer([10 + index; 16], [10 + index; 32]),
+                now + Duration::from_millis(3 + u64::from(index))
+            ));
+        }
+        assert!(
+            dedupe.observe_at(&offer([0xee; 16], oldest), now + Duration::from_millis(30)),
+            "oldest hash is evicted once the recent-hash cap is exceeded"
+        );
     }
 
     #[test]
