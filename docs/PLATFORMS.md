@@ -26,7 +26,11 @@ remains deferred; edge and entry cues are unit-tested only and remain unverified
 on live compositors and Windows desktops.
 
 Physical-hardware verification remains pending; QEMU lifecycle or
-secure-desktop smoke results are not physical-hardware verification. The remote edge-suppress toggle hint is an in-window toast in
+secure-desktop smoke results are not physical-hardware verification. The
+desktop agent UI (light/dark themes, adaptive shortcut dialog, topology card
+clipping, staged pairing/cancel, and responsive status/IPC sync) is implemented
+and covered by unit/layout tests on Linux; live Wayland wheel feel and Windows
+rendering/DPI/scroll behavior remain hardware-unverified. The remote edge-suppress toggle hint is an in-window toast in
 `limina-agent`, not guaranteed visible while the agent window is hidden or
 minimized to the tray. The default edge-suppress shortcut is
 `Ctrl+Alt+Shift+Pause`; it can be changed in Settings.

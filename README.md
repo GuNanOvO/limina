@@ -36,7 +36,7 @@ link, not a routing authority.
   wlroots layer-shell capture bars on Sway/Hyprland/compatible compositors,
   selected at runtime;
 - privileged evdev/uinput helper that captures local devices on every node;
-- tray agent with network invitations, status, and a shared topology graph;
+- tray agent with light/dark themes, responsive topology and shortcut dialogs, native-paced wheel scrolling, staged pairing with cancel, and visible capture/sync diagnostics;
 - root-owned system daemon and state.
 
 ## Architecture
@@ -132,7 +132,11 @@ can be selected explicitly with `--interface PATTERN` or
 `LIMINA_DISCOVERY_INCLUDE`; `LIMINA_DISCOVERY_EXCLUDE` removes interfaces.
 Because Tailscale/WireGuard/TUN are usually point-to-point, use
 `--target IP:PORT` (or `LIMINA_DISCOVERY_TARGET`) for directed discovery.
-The agent UI follows the same environment configuration.
+The agent UI follows the same environment configuration. The main status view
+shows capture blockers and effective-capture state, online device counts, and
+peer or snapshot-sync errors; long-running control requests and Windows UAC
+prompts run outside the worker loop so status updates, navigation, and exit
+remain responsive.
 
 An edge crossing is resolved locally by the node producing physical input; it
 claims the peer on that side. In exclusive mode the target admits one inbound
