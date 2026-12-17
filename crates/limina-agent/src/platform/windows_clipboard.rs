@@ -1527,6 +1527,12 @@ async fn send_local_messages_tracked(
     let mut offer_sent = false;
     let mut line = String::new();
     for message in messages {
+        // An Offer write can be delivered to the node even if the client-side
+        // write/flush times out. Mark it sent before attempting the write so a
+        // retry conservatively cancels the possibly-live transfer.
+        if matches!(message, ClipboardMessage::Offer(_)) {
+            offer_sent = true;
+        }
         with_timeout(
             timeout,
             client.write_json_line(&Command::ClipboardLocal {
@@ -1535,9 +1541,6 @@ async fn send_local_messages_tracked(
         )
         .await
         .map_err(|error| LocalSendFailure { error, offer_sent })?;
-        if matches!(message, ClipboardMessage::Offer(_)) {
-            offer_sent = true;
-        }
         line.clear();
         let read = with_timeout(timeout, client.read_line(&mut line))
             .await
@@ -1597,10 +1600,72 @@ fn next_distinct_transfer_id(
 }
 
 #[cfg(any(windows, test))]
+const CLIPBOARD_CANCEL_ATTEMPTS: usize = 3;
+#[cfg(any(windows, test))]
+const CLIPBOARD_ECHO_WAIT_MARGIN: Duration = Duration::from_millis(100);
+
+#[cfg(any(windows, test))]
+async fn send_cancel_before_retry<F, Fut>(
+    send_messages: &mut F,
+    transfer_id: [u8; 16],
+    delay: Duration,
+) -> bool
+where
+    F: FnMut(Vec<ClipboardMessage>) -> Fut,
+    Fut: Future<Output = Result<(), LocalSendFailure>>,
+{
+    let cancel = vec![ClipboardMessage::Cancel {
+        transfer_id,
+        reason: "local clipboard send retry".to_owned(),
+    }];
+    for attempt in 0..CLIPBOARD_CANCEL_ATTEMPTS {
+        match send_messages(cancel.clone()).await {
+            Ok(()) => return true,
+            Err(failure) => {
+                tracing::debug!(
+                    %failure.error,
+                    attempt = attempt + 1,
+                    "clipboard cancel before retry failed"
+                );
+                if attempt + 1 < CLIPBOARD_CANCEL_ATTEMPTS && !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(any(windows, test))]
 async fn send_local_payload_attempts<F, Fut, G>(
     payload: ClipboardPayload,
     attempts: usize,
     delay: Duration,
+    next_transfer_id: G,
+    send_messages: F,
+) -> io::Result<()>
+where
+    G: FnMut() -> io::Result<[u8; 16]>,
+    F: FnMut(Vec<ClipboardMessage>) -> Fut,
+    Fut: Future<Output = Result<(), LocalSendFailure>>,
+{
+    send_local_payload_attempts_with_echo_ttl(
+        payload,
+        attempts,
+        delay,
+        limina_proto::CLIPBOARD_ECHO_TTL,
+        next_transfer_id,
+        send_messages,
+    )
+    .await
+}
+
+#[cfg(any(windows, test))]
+async fn send_local_payload_attempts_with_echo_ttl<F, Fut, G>(
+    payload: ClipboardPayload,
+    attempts: usize,
+    delay: Duration,
+    echo_ttl: Duration,
     mut next_transfer_id: G,
     mut send_messages: F,
 ) -> io::Result<()>
@@ -1625,15 +1690,20 @@ where
                     return Err(failure.error);
                 }
                 if failure.offer_sent {
-                    let cancel = vec![ClipboardMessage::Cancel {
-                        transfer_id,
-                        reason: "local clipboard send retry".to_owned(),
-                    }];
-                    if let Err(cancel_failure) = send_messages(cancel).await {
+                    let canceled =
+                        send_cancel_before_retry(&mut send_messages, transfer_id, delay).await;
+                    if !canceled {
+                        // Without a confirmed Cancel the old Offer may still be
+                        // inside the node's echo-suppression window, where a
+                        // fresh transfer id with the same payload hash would be
+                        // silently dropped while the control reply still says
+                        // "queued". Wait past that window before retrying.
+                        let wait = echo_ttl.saturating_add(CLIPBOARD_ECHO_WAIT_MARGIN);
                         tracing::debug!(
-                            %cancel_failure.error,
-                            "clipboard cancel before retry failed"
+                            ?wait,
+                            "clipboard cancel could not be sent; waiting past echo window before retry"
                         );
+                        tokio::time::sleep(wait).await;
                     }
                 }
                 tracing::debug!(%failure.error, "clipboard send failed; retrying");
@@ -2148,6 +2218,279 @@ mod tests {
         received: Vec<ClipboardMessage>,
         payload: Option<ClipboardPayload>,
         attempts: usize,
+    }
+
+    #[derive(Default)]
+    struct DedupeRetryNode {
+        dedupe: limina_proto::ClipboardDedupe,
+        dedupe_window: Option<Duration>,
+        last_offer_at: Option<std::time::Instant>,
+        active: HashMap<[u8; 16], [u8; 32]>,
+        assembler: ClipboardAssembler,
+        payload: Option<ClipboardPayload>,
+        offers: Vec<[u8; 16]>,
+        cancels: Vec<[u8; 16]>,
+    }
+
+    impl DedupeRetryNode {
+        fn apply(&mut self, message: ClipboardMessage) {
+            match message {
+                ClipboardMessage::Offer(offer) => {
+                    self.offers.push(offer.transfer_id);
+                    if self.active.contains_key(&offer.transfer_id) {
+                        return;
+                    }
+                    let now = std::time::Instant::now();
+                    if let (Some(window), Some(last)) = (self.dedupe_window, self.last_offer_at) {
+                        if now.saturating_duration_since(last) > window {
+                            self.dedupe.clear();
+                        }
+                    }
+                    self.last_offer_at = Some(now);
+                    if !self.dedupe.observe_at(&offer, now) {
+                        // The real control command still replies ok: queued;
+                        // the coordinator silently drops the echoed Offer.
+                        return;
+                    }
+                    self.active.insert(offer.transfer_id, offer.sha256);
+                    let _ = self.assembler.observe(ClipboardMessage::Offer(offer));
+                }
+                ClipboardMessage::Cancel { transfer_id, .. } => {
+                    self.cancels.push(transfer_id);
+                    if let Some(hash) = self.active.remove(&transfer_id) {
+                        self.dedupe.forget_echo_for_transfer(transfer_id, hash);
+                    }
+                }
+                ClipboardMessage::Chunk(chunk) => {
+                    if !self.active.contains_key(&chunk.transfer_id) {
+                        return;
+                    }
+                    if let Some(payload) = self.assembler.observe(ClipboardMessage::Chunk(chunk)) {
+                        self.payload = Some(payload);
+                    }
+                }
+                ClipboardMessage::Complete { transfer_id } => {
+                    if self.active.remove(&transfer_id).is_none() {
+                        return;
+                    }
+                    if let Some(payload) = self
+                        .assembler
+                        .observe(ClipboardMessage::Complete { transfer_id })
+                    {
+                        self.payload = Some(payload);
+                    }
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct DedupeRetryState {
+        node: DedupeRetryNode,
+        payload_attempts: usize,
+        cancel_send_attempts: usize,
+        cancel_failures_remaining: usize,
+        timeout_after_first_offer: bool,
+    }
+
+    impl DedupeRetryState {
+        fn send(&mut self, messages: Vec<ClipboardMessage>) -> Result<(), LocalSendFailure> {
+            if messages.len() == 1 && matches!(messages[0], ClipboardMessage::Cancel { .. }) {
+                self.cancel_send_attempts += 1;
+                if self.cancel_failures_remaining > 0 {
+                    self.cancel_failures_remaining -= 1;
+                    return Err(LocalSendFailure {
+                        error: io::Error::other("injected cancel send failure"),
+                        offer_sent: false,
+                    });
+                }
+                self.node
+                    .apply(messages.into_iter().next().expect("cancel message"));
+                return Ok(());
+            }
+            self.payload_attempts += 1;
+            if self.timeout_after_first_offer && self.payload_attempts == 1 {
+                let offer = messages.into_iter().next().expect("offer message");
+                assert!(matches!(offer, ClipboardMessage::Offer(_)));
+                // Delivered to the node, but the client-side write reported a
+                // timeout before seeing the reply.
+                self.node.apply(offer);
+                return Err(LocalSendFailure {
+                    error: io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "injected offer write timeout after delivery",
+                    ),
+                    offer_sent: true,
+                });
+            }
+            for message in messages {
+                self.node.apply(message);
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn offer_write_timeout_after_delivery_cancels_and_retries_same_hash() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(DedupeRetryState {
+            timeout_after_first_offer: true,
+            ..Default::default()
+        }));
+        let mut ids = [[0x31u8; 16], [0x32u8; 16]].into_iter();
+        let payload = ClipboardPayload::Text("uncertain offer".to_owned());
+        let result = send_local_payload_attempts(
+            payload.clone(),
+            2,
+            Duration::ZERO,
+            || Ok::<_, io::Error>(ids.next().expect("transfer id")),
+            {
+                let state = state.clone();
+                move |messages: Vec<ClipboardMessage>| {
+                    let state = state.clone();
+                    async move {
+                        let mut state = state.lock().expect("transport state");
+                        state.send(messages)
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(result.is_ok(), "retry after cancel must succeed");
+        let state = state.lock().expect("transport state");
+        assert_eq!(state.payload_attempts, 2);
+        assert_eq!(state.cancel_send_attempts, 1);
+        assert_eq!(state.node.offers, vec![[0x31; 16], [0x32; 16]]);
+        assert_eq!(state.node.cancels, vec![[0x31; 16]]);
+        assert_eq!(state.node.payload, Some(payload));
+        assert!(!state.node.active.contains_key(&[0x32; 16]));
+    }
+
+    #[tokio::test]
+    async fn cancel_send_failure_retries_cancel_before_retry() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(DedupeRetryState {
+            timeout_after_first_offer: true,
+            cancel_failures_remaining: 1,
+            ..Default::default()
+        }));
+        let mut ids = [[0x41u8; 16], [0x42u8; 16]].into_iter();
+        let payload = ClipboardPayload::Text("cancel retry".to_owned());
+        let result = send_local_payload_attempts(
+            payload.clone(),
+            2,
+            Duration::ZERO,
+            || Ok::<_, io::Error>(ids.next().expect("transfer id")),
+            {
+                let state = state.clone();
+                move |messages: Vec<ClipboardMessage>| {
+                    let state = state.clone();
+                    async move {
+                        let mut state = state.lock().expect("transport state");
+                        state.send(messages)
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(result.is_ok(), "retried cancel must allow the retry offer");
+        let state = state.lock().expect("transport state");
+        assert_eq!(state.payload_attempts, 2);
+        assert_eq!(state.cancel_send_attempts, 2);
+        assert_eq!(state.node.offers, vec![[0x41; 16], [0x42; 16]]);
+        assert_eq!(state.node.cancels, vec![[0x41; 16]]);
+        assert_eq!(state.node.payload, Some(payload));
+    }
+
+    #[tokio::test]
+    async fn persistent_cancel_failure_waits_past_echo_ttl_before_retry() {
+        let echo_ttl = Duration::from_millis(100);
+        let state = std::sync::Arc::new(std::sync::Mutex::new(DedupeRetryState {
+            timeout_after_first_offer: true,
+            cancel_failures_remaining: CLIPBOARD_CANCEL_ATTEMPTS,
+            node: DedupeRetryNode {
+                dedupe_window: Some(echo_ttl),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let mut ids = [[0x51u8; 16], [0x52u8; 16]].into_iter();
+        let payload = ClipboardPayload::Text("echo expiry retry".to_owned());
+        let started = std::time::Instant::now();
+        let result = send_local_payload_attempts_with_echo_ttl(
+            payload.clone(),
+            2,
+            Duration::ZERO,
+            echo_ttl,
+            || Ok::<_, io::Error>(ids.next().expect("transfer id")),
+            {
+                let state = state.clone();
+                move |messages: Vec<ClipboardMessage>| {
+                    let state = state.clone();
+                    async move {
+                        let mut state = state.lock().expect("transport state");
+                        state.send(messages)
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(
+            result.is_ok(),
+            "retry after waiting past the echo window must succeed"
+        );
+        assert!(
+            started.elapsed() >= echo_ttl,
+            "retry must wait past the echo suppression window"
+        );
+        let state = state.lock().expect("transport state");
+        assert_eq!(state.payload_attempts, 2);
+        assert_eq!(state.cancel_send_attempts, CLIPBOARD_CANCEL_ATTEMPTS);
+        assert!(state.node.cancels.is_empty());
+        assert_eq!(state.node.offers, vec![[0x51; 16], [0x52; 16]]);
+        assert_eq!(state.node.payload, Some(payload));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn offer_write_failure_is_conservatively_marked_offer_sent() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("offer-write.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut byte = [0u8; 1];
+            loop {
+                stream.read_exact(&mut byte).await.expect("read hello");
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            let reply =
+                serde_json::to_string(&limina_ipc::Reply::ok("hello", None)).expect("hello reply");
+            stream
+                .write_all(reply.as_bytes())
+                .await
+                .expect("write hello reply");
+            stream.write_all(b"\n").await.expect("write hello newline");
+            stream.flush().await.expect("flush hello reply");
+            let mut partial = [0u8; 32];
+            let _ = stream.read(&mut partial).await;
+            drop(stream);
+        });
+        let mut messages = local_text_messages("x", [0x61; 16]).expect("messages");
+        if let ClipboardMessage::Offer(offer) = &mut messages[0] {
+            offer.mime = "x".repeat(1024 * 1024);
+        }
+        let failure =
+            send_local_messages_tracked(&path, &messages[..1], Duration::from_millis(500))
+                .await
+                .expect_err("closed reader must fail the Offer write");
+        assert!(
+            failure.offer_sent,
+            "a failed Offer write attempt must conservatively mark offer_sent"
+        );
+        server.abort();
     }
 
     #[test]

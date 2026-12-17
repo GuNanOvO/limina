@@ -235,15 +235,20 @@ pub enum MeshEvent {
         session_port: u16,
         /// True when this node accepted the authenticated TLS session.
         incoming: bool,
+        /// Session id; events from sessions older than the runtime's current
+        /// rotation barrier are ignored.
+        generation: u64,
     },
     Disconnected {
         peer: PeerId,
         network: String,
+        generation: u64,
     },
     Message {
         peer: PeerId,
         network: String,
         message: MeshMessage,
+        generation: u64,
     },
     Pointer {
         peer: PeerId,
@@ -251,7 +256,11 @@ pub enum MeshEvent {
         epoch: u32,
         seq: u64,
         events: Vec<InputEvent>,
+        generation: u64,
     },
+    /// Every session installed before `generation` has stopped; the input
+    /// sequence may safely restart from a fresh TLS/UDP key epoch.
+    SessionsRotated { generation: u64 },
     /// A version, identity, network, TLS, or fatal framing check failed.
     /// `peer` is absent when TLS failed before the peer authenticated.
     HandshakeFailed {

@@ -193,9 +193,17 @@ pub(super) async fn on_prepare_for_sleep(runtime: &mut Runtime, sleeping: bool) 
         );
         // A control Resume could have raced the wake notification. Enforce
         // the fail-closed state instead of trusting the pre-sleep latch.
+        // Without a fresh logind confirmation the platform session is
+        // unknown/locked down, so the clipboard gate stays closed until an
+        // explicit later Allow snapshot arrives.
         runtime.session_state.session.capture_intent = CaptureIntent::Off;
+        runtime.session_state.session.logind_lockdown = true;
+        if runtime.session_state.session.platform_session != PlatformSession::Blocked {
+            runtime.session_state.session.platform_session = PlatformSession::Unknown;
+        }
         if let Ok(mut status) = runtime.shared_status.lock() {
             status.enabled = false;
+            status.capture_effective = false;
         }
         release_for_stop(runtime, RejectReason::SessionUnavailable).await;
         return;

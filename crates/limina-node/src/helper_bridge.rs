@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use limina_helper::HelperClient;
 use limina_layout::Layout;
-use limina_proto::{InputBatch, InputEvent};
+use limina_proto::{InputBatch, InputEvent, OutputAnnounce};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::events::Event;
@@ -101,6 +101,10 @@ pub(crate) enum HelperCommand {
         output: (i32, i32, u16, u16),
         workspace: (i32, i32, u16, u16),
         entry: Option<(i32, i32)>,
+        /// Precomputed virtual-desktop-normalized coordinates for platforms
+        /// (Windows mixed-DPI) where the logical workspace fraction differs
+        /// from the physical virtual-desktop fraction.
+        absolute: Option<(i32, i32)>,
     },
 }
 
@@ -792,6 +796,136 @@ pub(crate) fn warp_entry_position(
     })
 }
 
+/// Map a logical output-local warp point onto the physical virtual desktop
+/// normalized `0..=32767` coordinate that Windows `MOUSEEVENTF_ABSOLUTE`
+/// consumes. Logical monitor rectangles use each monitor's own scale, so a
+/// logical-workspace fraction is not a physical-desktop fraction when DPI is
+/// mixed. Physical origins are reconstructed from logical adjacency.
+pub(crate) fn physical_absolute_warp_position(
+    side: &str,
+    along: u16,
+    output_id: u16,
+    outputs: &[OutputAnnounce],
+    entry: Option<(i32, i32)>,
+) -> Option<(i32, i32)> {
+    const MAX: i64 = 32_767;
+    if outputs.is_empty() {
+        return None;
+    }
+    let target_index = outputs.iter().position(|output| output.id == output_id)?;
+    let target = &outputs[target_index];
+    let scale = if target.scale_milli == 0 {
+        1000i64
+    } else {
+        i64::from(target.scale_milli)
+    };
+    let n = outputs.len();
+    let physical_size = |logical: u16, scale_milli: u16| -> i32 {
+        let scale = if scale_milli == 0 {
+            1000i64
+        } else {
+            i64::from(scale_milli)
+        };
+        ((i64::from(logical) * scale + 500) / 1000).clamp(1, i64::from(i32::MAX)) as i32
+    };
+    let mut phys_w = Vec::with_capacity(n);
+    let mut phys_h = Vec::with_capacity(n);
+    for output in outputs {
+        phys_w.push(physical_size(output.width, output.scale_milli));
+        phys_h.push(physical_size(output.height, output.scale_milli));
+    }
+    let mut phys_x: Vec<Option<i32>> = vec![None; n];
+    let mut phys_y: Vec<Option<i32>> = vec![None; n];
+    for index in 0..n {
+        let current = &outputs[index];
+        let has_left = outputs.iter().enumerate().any(|(neighbor, candidate)| {
+            neighbor != index
+                && candidate.x + i32::from(candidate.width) == current.x
+                && candidate.y < current.y + i32::from(current.height)
+                && current.y < candidate.y + i32::from(candidate.height)
+        });
+        let has_top = outputs.iter().enumerate().any(|(neighbor, candidate)| {
+            neighbor != index
+                && candidate.y + i32::from(candidate.height) == current.y
+                && candidate.x < current.x + i32::from(current.width)
+                && current.x < candidate.x + i32::from(candidate.width)
+        });
+        if !has_left {
+            phys_x[index] = Some(0);
+        }
+        if !has_top {
+            phys_y[index] = Some(0);
+        }
+    }
+    for _ in 0..n.saturating_mul(2) {
+        let mut changed = false;
+        for index in 0..n {
+            let current = &outputs[index];
+            for neighbor in 0..n {
+                if neighbor == index {
+                    continue;
+                }
+                let candidate = &outputs[neighbor];
+                if phys_x[index].is_none()
+                    && candidate.x + i32::from(candidate.width) == current.x
+                    && candidate.y < current.y + i32::from(current.height)
+                    && current.y < candidate.y + i32::from(candidate.height)
+                    && let Some(origin) = phys_x[neighbor]
+                {
+                    phys_x[index] = Some(origin.saturating_add(phys_w[neighbor]));
+                    changed = true;
+                }
+                if phys_y[index].is_none()
+                    && candidate.y + i32::from(candidate.height) == current.y
+                    && candidate.x < current.x + i32::from(current.width)
+                    && current.x < candidate.x + i32::from(candidate.width)
+                    && let Some(origin) = phys_y[neighbor]
+                {
+                    phys_y[index] = Some(origin.saturating_add(phys_h[neighbor]));
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for value in phys_x.iter_mut().chain(phys_y.iter_mut()) {
+        if value.is_none() {
+            *value = Some(0);
+        }
+    }
+    let min_x = (0..n).map(|i| phys_x[i].unwrap_or(0)).min().unwrap_or(0);
+    let min_y = (0..n).map(|i| phys_y[i].unwrap_or(0)).min().unwrap_or(0);
+    let max_x = (0..n)
+        .map(|i| phys_x[i].unwrap_or(0).saturating_add(phys_w[i]))
+        .max()
+        .unwrap_or(min_x + 1);
+    let max_y = (0..n)
+        .map(|i| phys_y[i].unwrap_or(0).saturating_add(phys_h[i]))
+        .max()
+        .unwrap_or(min_y + 1);
+    let (x, y) = match entry {
+        Some(entry) => (
+            entry.0.clamp(0, i32::from(target.width.max(1)) - 1),
+            entry.1.clamp(0, i32::from(target.height.max(1)) - 1),
+        ),
+        None => warp_entry_position(side, along, target.width, target.height)?,
+    };
+    let local_phys_x =
+        ((i64::from(x) * scale + 500) / 1000).clamp(0, i64::from(phys_w[target_index].max(1) - 1));
+    let local_phys_y =
+        ((i64::from(y) * scale + 500) / 1000).clamp(0, i64::from(phys_h[target_index].max(1) - 1));
+    let point_x = i64::from(phys_x[target_index].unwrap_or(0)) + local_phys_x - i64::from(min_x);
+    let point_y = i64::from(phys_y[target_index].unwrap_or(0)) + local_phys_y - i64::from(min_y);
+    let extent_w = i64::from(max_x.saturating_sub(min_x).max(17) - 1);
+    let extent_h = i64::from(max_y.saturating_sub(min_y).max(17) - 1);
+    Some((
+        (point_x * MAX / extent_w).clamp(0, MAX) as i32,
+        (point_y * MAX / extent_h).clamp(0, MAX) as i32,
+    ))
+}
+
 pub(crate) fn absolute_warp_position(
     side: &str,
     along: u16,
@@ -836,8 +970,11 @@ pub(crate) async fn helper_warp(
     output: (i32, i32, u16, u16),
     workspace: (i32, i32, u16, u16),
     entry: Option<(i32, i32)>,
+    absolute: Option<(i32, i32)>,
 ) -> std::io::Result<()> {
-    let Some((abs_x, abs_y)) = absolute_warp_position(side, along, output, workspace, entry) else {
+    let Some((abs_x, abs_y)) =
+        absolute.or_else(|| absolute_warp_position(side, along, output, workspace, entry))
+    else {
         return Ok(());
     };
     let result = helper
@@ -1125,7 +1262,11 @@ mod pointer_coalesce_tests {
 
 #[cfg(test)]
 mod warp_tests {
-    use super::{absolute_warp_position, relative_warp_slam, warp_entry_position};
+    use super::{
+        absolute_warp_position, physical_absolute_warp_position, relative_warp_slam,
+        warp_entry_position,
+    };
+    use limina_proto::OutputAnnounce;
 
     fn warp(side: &str, along: u16, width: u16, height: u16) -> Option<(i32, i32)> {
         absolute_warp_position(
@@ -1211,6 +1352,50 @@ mod warp_tests {
         assert!(y > 32_000);
         let (x, _) = warp("bottom", 5000, 1920, 1080).unwrap();
         assert!(x > 32_000);
+    }
+
+    #[test]
+    fn mixed_dpi_warp_maps_logical_boundary_to_physical_desktop_fraction() {
+        // Primary 1920x1080@100% at physical (0,0); secondary 2560x1440@125%
+        // (logical 2048x1152) to its right at physical x=1920.
+        let outputs = vec![
+            OutputAnnounce {
+                id: 0,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_milli: 1000,
+                seat: "seat0".to_owned(),
+            },
+            OutputAnnounce {
+                id: 1,
+                x: 1920,
+                y: 0,
+                width: 2048,
+                height: 1440,
+                scale_milli: 1250,
+                seat: "seat0".to_owned(),
+            },
+        ];
+        let (wire_x, _) =
+            physical_absolute_warp_position("left", 0, 1, &outputs, Some((0, 0))).unwrap();
+        // Physical desktop width is 1920 + 2560 = 4480; secondary left edge
+        // is physical x=1920.
+        let mapped_x = i64::from(wire_x) * 4480 / 32_767;
+        assert!(
+            (mapped_x - 1920).abs() <= 2,
+            "wire {wire_x} maps to physical x {mapped_x}, expected 1920"
+        );
+        // Primary's right edge must map to the same physical boundary, not
+        // the overlap produced by scaling the absolute logical origin.
+        let (edge_x, _) =
+            physical_absolute_warp_position("right", 500, 0, &outputs, Some((1919, 540))).unwrap();
+        let mapped_edge = i64::from(edge_x) * 4480 / 32_767;
+        assert!(
+            (mapped_edge - 1919).abs() <= 2,
+            "primary right edge mapped to {mapped_edge}"
+        );
     }
 }
 
@@ -1756,6 +1941,7 @@ mod helper_loop_ordering_tests {
                 output: (0, 0, 1920, 1080),
                 workspace: (0, 0, 1920, 1080),
                 entry: None,
+                absolute: None,
             })
             .expect("queued warp");
 

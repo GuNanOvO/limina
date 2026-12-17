@@ -749,6 +749,13 @@ struct InputTelemetry {
     sas_armed: HashSet<PeerId>,
     lock_armed: HashSet<PeerId>,
     seq_awaiting_session: bool,
+    /// Highest mesh session generation currently accepted; events from older
+    /// sessions are stale and ignored.
+    mesh_generation: u64,
+    /// Local helper batches never share the mesh nonce sequence.
+    local_seq: u64,
+    /// Local physical input that arrived while mesh forwarding was rotating.
+    rotation_buffer: Vec<InputEvent>,
 }
 
 struct PendingInputAck {
@@ -1774,6 +1781,7 @@ mod runtime_event_tests {
         });
         let (input_tx, input_rx) = mpsc::channel(16);
         let (clipboard_tx, _clipboard_rx) = broadcast::channel(16);
+        let (clipboard_gate_tx, _clipboard_gate_rx) = tokio::sync::watch::channel(0u64);
         let settings = LocalSettings::default();
         let mut watchdog = tokio::time::interval(Duration::from_secs(5));
         watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1834,6 +1842,7 @@ mod runtime_event_tests {
                 mesh.clone(),
                 false,
                 clipboard_tx,
+                clipboard_gate_tx,
             ),
             shutdown_requested: false,
             shutdown: None,
@@ -2918,6 +2927,7 @@ mod runtime_event_tests {
                 output: 0,
                 side: Side::Right,
                 along: 500,
+                position: None,
                 reply: reply_tx,
             },
         )
@@ -3026,6 +3036,7 @@ mod runtime_event_tests {
                 output: 0,
                 side: Side::Right,
                 along: 500,
+                position: None,
                 reply: reply_tx,
             },
         )
@@ -3067,6 +3078,7 @@ mod runtime_event_tests {
                 output: 0,
                 side: Side::Right,
                 along: 500,
+                position: None,
                 reply: reply_tx,
             },
         )
@@ -3095,6 +3107,7 @@ mod runtime_event_tests {
                 output: 0,
                 side: Side::Right,
                 along: 500,
+                position: None,
                 reply: reply_tx,
             },
         )
@@ -3170,6 +3183,7 @@ mod runtime_event_tests {
                 output: 0,
                 side: Side::Right,
                 along: 0,
+                position: None,
                 reply: reply_tx,
             },
         )
@@ -8344,6 +8358,7 @@ mod runtime_event_tests {
                 output: 0,
                 side: Side::Right,
                 along: 500,
+                position: None,
                 reply: reply_tx,
             },
         )
@@ -8409,6 +8424,7 @@ mod runtime_event_tests {
                 output: 0,
                 side: Side::Right,
                 along: 500,
+                position: None,
                 reply: reply_tx,
             },
         )
@@ -8528,6 +8544,7 @@ mod runtime_event_tests {
             output,
             workspace,
             entry,
+            absolute: _,
         }) = warp.try_recv().ok()
         else {
             panic!("matching return release did not queue a warp");
@@ -9414,6 +9431,7 @@ mod runtime_event_tests {
                 seq: 1,
                 events: vec![rel_event(0, 1)],
             },
+            generation: 0,
         }));
         assert!(wake_is_hot_status(&wake));
         let key_wake = Wake::Mesh(Some(MeshEvent::Message {
@@ -9429,6 +9447,7 @@ mod runtime_event_tests {
                     value: 1,
                 }],
             },
+            generation: 0,
         }));
         assert!(!wake_is_hot_status(&key_wake));
     }
@@ -12418,6 +12437,202 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
+    async fn dropped_edge_warning_survives_partial_projection_until_seam_restored() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let _network = create_active_network(runtime, "net");
+        let b = PeerId([0xe1; 16]);
+        let c = PeerId([0xe2; 16]);
+        let mut topology = limina_layout::Topology::empty(runtime.local, "local");
+        topology.upsert_node(b, "b").expect("b");
+        topology.upsert_node(c, "c").expect("c");
+        topology
+            .set_edge_outputs(runtime.local, runtime.local, 0, Side::Right, b, 0)
+            .expect("edge 0");
+        topology
+            .set_edge_outputs(runtime.local, runtime.local, 1, Side::Left, c, 0)
+            .expect("edge 1");
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .replace_topology(topology.announcement())
+            .expect("topology");
+        let out0 = OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat-test".to_owned(),
+        };
+        let out1 = OutputAnnounce {
+            id: 1,
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat-test".to_owned(),
+        };
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![out0.clone(), out1.clone()],
+                vec![
+                    limina_proto::LayoutEdge {
+                        from_output: 0,
+                        side: Side::Right,
+                        to_peer: b,
+                        to_output: 0,
+                    },
+                    limina_proto::LayoutEdge {
+                        from_output: 1,
+                        side: Side::Left,
+                        to_peer: c,
+                        to_output: 0,
+                    },
+                ],
+            )
+            .expect("layout");
+        // Dropping output 1 drops its edge but leaves a valid seam on output 0.
+        dispatch::on_control_event(
+            runtime,
+            Event::OutputsReported {
+                revision: 0,
+                outputs: vec![out0.clone()],
+            },
+        )
+        .await;
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .layout_warning
+                .is_some(),
+            "partial seam projection must not clear the dropped-edge warning"
+        );
+        dispatch::on_control_event(
+            runtime,
+            Event::OutputsReported {
+                revision: 0,
+                outputs: vec![out0, out1],
+            },
+        )
+        .await;
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .layout_warning
+                .is_none(),
+            "restored seam must clear the dropped-edge warning"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_and_report_outputs_share_one_monotonic_wire_sequence() {
+        let listen = free_loopback_addr();
+        let mut node = test_node_with_network(None, "net", &listen).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let network = create_active_network(runtime, "net");
+        let (peer, cert) = valid_snapshot_identity(0x91);
+        add_snapshot_peer(runtime, &network, peer, cert, "peer");
+        let outputs0 = vec![OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_milli: 1000,
+            seat: "seat-test".to_owned(),
+        }];
+        // Drive the layout graph revision above the shared wire sequence.
+        for _ in 0..3 {
+            runtime
+                .network
+                .layout
+                .lock()
+                .expect("layout mutex")
+                .set(outputs0.clone(), Vec::new())
+                .expect("layout set");
+        }
+        assert!(
+            runtime.network.layout.lock().expect("layout").revision()
+                > runtime.network.outputs_revision
+        );
+        runtime
+            .on_connected(
+                peer,
+                "peer".to_owned(),
+                network.clone(),
+                "192.0.2.9:4000".parse().expect("address"),
+                0,
+                false,
+            )
+            .await;
+        let connect_revision = runtime
+            .network
+            .peer_outputs
+            .get(&runtime.local)
+            .expect("local outputs")
+            .0;
+        assert_eq!(connect_revision, 1);
+        assert_eq!(connect_revision, runtime.network.outputs_revision);
+
+        let outputs1 = vec![OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat-test".to_owned(),
+        }];
+        dispatch::on_control_event(
+            runtime,
+            Event::OutputsReported {
+                revision: 0,
+                outputs: outputs1.clone(),
+            },
+        )
+        .await;
+        let report_revision = runtime
+            .network
+            .peer_outputs
+            .get(&runtime.local)
+            .expect("local outputs")
+            .0;
+        assert_eq!(report_revision, connect_revision + 1);
+
+        // A remote peer accepts the newer monotonic wire revision and drops
+        // the older connect snapshot.
+        runtime.network.connected.insert(peer);
+        runtime
+            .on_remote_outputs(peer, hex(&peer.0), report_revision, outputs1.clone())
+            .await;
+        runtime
+            .on_remote_outputs(peer, hex(&peer.0), connect_revision, outputs0)
+            .await;
+        let peer_entry = runtime
+            .network
+            .peer_outputs
+            .get(&peer)
+            .expect("peer outputs");
+        assert_eq!(peer_entry.0, report_revision);
+        assert_eq!(peer_entry.1, outputs1);
+    }
+
+    #[tokio::test]
     async fn visual_cue_sequence_survives_expiry() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
@@ -12578,20 +12793,43 @@ mod runtime_event_tests {
     async fn input_sequence_never_wraps_and_tcp_accepts_u64_sequences() {
         let mut node = test_node(None).await;
         let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let peer = PeerId([0xea; 16]);
+        runtime.network.connected.insert(peer);
+        runtime
+            .leases
+            .accept_claim(runtime.local, peer, 7, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("inbound lease");
+        runtime.observe_inbound_held(
+            peer,
+            &[InputEvent {
+                kind: 1,
+                code: 30,
+                value: 1,
+            }],
+        );
         runtime.seq = super::input::INPUT_SEQ_SAFETY_LIMIT;
         assert_eq!(super::input::next_input_sequence(runtime), None);
-        assert!(runtime.input_telemetry.seq_awaiting_session);
         assert_eq!(runtime.seq, super::input::INPUT_SEQ_SAFETY_LIMIT);
         // Repeated calls never wrap or reuse a nonce.
         assert_eq!(super::input::next_input_sequence(runtime), None);
         assert_eq!(runtime.seq, super::input::INPUT_SEQ_SAFETY_LIMIT);
-        super::input::complete_input_sequence_renegotiation(runtime);
+
+        super::input::begin_input_sequence_rotation(runtime).await;
+        assert!(runtime.input_telemetry.seq_awaiting_session);
+        assert!(
+            runtime.network.connected.is_empty(),
+            "rotation cleanup clears connected peers"
+        );
+        assert!(runtime.leases.inbounds().is_empty());
+        assert!(runtime.inbound_held.is_empty());
+        let generation = runtime.input_telemetry.mesh_generation;
+        assert!(generation > 0);
+        super::input::complete_input_sequence_renegotiation(runtime, generation).await;
         assert!(!runtime.input_telemetry.seq_awaiting_session);
         assert_eq!(runtime.seq, 0);
         assert_eq!(super::input::next_input_sequence(runtime), Some(1));
 
-        let peer = PeerId([0xea; 16]);
-        allow_session(runtime);
         runtime
             .leases
             .accept_claim(runtime.local, peer, 7, Runtime::now_ms(), LEASE_TTL_MS)
@@ -12617,5 +12855,110 @@ mod runtime_event_tests {
             .on_input_message(peer, hex(&peer.0), 7, high + 1, events)
             .await;
         assert_eq!(runtime.last_input.get(&peer).copied(), Some((7, high + 1)));
+    }
+
+    #[tokio::test]
+    async fn local_helper_input_survives_mesh_safety_limit_without_peers() {
+        let FakeHelper {
+            handle, mut apply, ..
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.session_state.session.capture_intent = CaptureIntent::Off;
+        runtime.seq = super::input::INPUT_SEQ_SAFETY_LIMIT;
+        runtime.on_input_event(rel_event(0, 1)).await;
+        runtime.on_input_event(syn_event()).await;
+        let Some(HelperCommand::Apply(batch)) = apply.try_recv().ok() else {
+            panic!("local input at the mesh safety limit must still reach the helper");
+        };
+        assert_eq!(batch.events, vec![rel_event(0, 1), syn_event()]);
+        assert_eq!(runtime.seq, super::input::INPUT_SEQ_SAFETY_LIMIT);
+        assert!(!runtime.input_telemetry.seq_awaiting_session);
+    }
+
+    #[tokio::test]
+    async fn safety_rotation_barrier_resets_only_after_old_sessions_stop() {
+        let local_listen = free_loopback_addr();
+        let mut node = test_node_with_network(None, "net", &local_listen).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        let _network = create_active_network(runtime, "net");
+        let RemoteMesh {
+            peer: _, handle, ..
+        } = start_remote_mesh(runtime, local_listen.clone(), "net").await;
+        runtime.seq = super::input::INPUT_SEQ_SAFETY_LIMIT;
+        super::input::begin_input_sequence_rotation(runtime).await;
+        assert!(runtime.input_telemetry.seq_awaiting_session);
+        let expected = runtime.input_telemetry.mesh_generation;
+        let rotated = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                match runtime.mesh_rx.recv().await {
+                    Some(event @ MeshEvent::SessionsRotated { .. }) => break event,
+                    Some(_) => continue,
+                    None => panic!("mesh event channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("rotation barrier event");
+        runtime.on_mesh_event(rotated).await;
+        assert!(!runtime.input_telemetry.seq_awaiting_session);
+        assert_eq!(runtime.seq, 0);
+        let _ = expected;
+        drop(handle);
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn unix_wake_without_logind_snapshot_fails_closed_for_clipboard() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.seat = "limina-invalid-seat-for-test".to_owned();
+        runtime.clipboard.enabled = true;
+        runtime.session_state.session.capture_intent = CaptureIntent::On;
+        runtime.session_state.local_capture = true;
+        dispatch::on_control_event(
+            runtime,
+            Event::PrepareForSleep {
+                sleeping: true,
+                ack: None,
+            },
+        )
+        .await;
+        assert!(runtime.session_state.session.sleeping());
+        dispatch::on_control_event(
+            runtime,
+            Event::PrepareForSleep {
+                sleeping: false,
+                ack: None,
+            },
+        )
+        .await;
+        assert!(
+            runtime.session_state.session.logind_lockdown,
+            "missing post-wake logind snapshot must latch lock-down"
+        );
+        assert!(
+            matches!(
+                runtime.session_state.session.platform_session,
+                PlatformSession::Unknown | PlatformSession::Blocked
+            ),
+            "platform session must not stay Allowed without confirmation"
+        );
+        assert!(
+            !dispatch::clipboard_allowed(runtime),
+            "clipboard gate must be closed after unconfirmed wake"
+        );
+        runtime.clipboard.active.insert([0xaa; 16], runtime.local);
+        dispatch::on_control_event(
+            runtime,
+            Event::ClipboardLocal {
+                message: clipboard_offer([0xbb; 16], runtime.local),
+            },
+        )
+        .await;
+        assert!(runtime.clipboard.active.is_empty());
     }
 }

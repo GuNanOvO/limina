@@ -368,6 +368,26 @@ impl Command {
         }
     }
 
+    /// Raw output-relative coordinate along the reported edge, preserving the
+    /// exact crossing position for aligned layouts.
+    pub fn position(&self) -> Option<i32> {
+        match self {
+            Self::Edge {
+                side,
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => match side.as_str() {
+                "left" | "right" if *height > 0 => Some(*y),
+                "top" | "bottom" if *width > 0 => Some(*x),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Normalize the along-edge position to 0..=1000.
     pub fn along(&self) -> Option<u16> {
         match self {

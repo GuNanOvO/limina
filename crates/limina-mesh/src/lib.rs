@@ -19,6 +19,6 @@ pub use stream::validate_snapshot;
 
 pub const MESH_PORT: u16 = 7381;
 pub const POINTER_UDP_PORT: u16 = udp::UDP_PORT;
-pub const MESH_VERSION: u16 = 9;
+pub const MESH_VERSION: u16 = 10;
 /// Package version advertised in the mesh handshake.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -417,6 +417,7 @@ const CLIPBOARD_RECENT_HASHES: usize = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EchoWindow {
     hash: [u8; 32],
+    transfer_id: Option<[u8; 16]>,
     expires_at: Instant,
 }
 
@@ -433,7 +434,7 @@ impl ClipboardDedupe {
         self.echo.retain(|echo| now <= echo.expires_at);
     }
 
-    fn record_echo(&mut self, hash: [u8; 32], now: Instant) {
+    fn record_echo(&mut self, hash: [u8; 32], transfer_id: Option<[u8; 16]>, now: Instant) {
         if let Some(index) = self.echo.iter().position(|echo| echo.hash == hash) {
             self.echo.remove(index);
         }
@@ -442,6 +443,7 @@ impl ClipboardDedupe {
         }
         self.echo.push_back(EchoWindow {
             hash,
+            transfer_id,
             expires_at: now + CLIPBOARD_ECHO_TTL,
         });
     }
@@ -461,7 +463,7 @@ impl ClipboardDedupe {
             self.recent_transfers.pop_front();
         }
         self.recent_transfers.push_back(offer.transfer_id);
-        self.record_echo(offer.sha256, now);
+        self.record_echo(offer.sha256, Some(offer.transfer_id), now);
         true
     }
 
@@ -473,12 +475,23 @@ impl ClipboardDedupe {
     /// Start (or refresh) the echo suppression window for an applied payload.
     pub fn note_echo_at(&mut self, hash: [u8; 32], now: Instant) {
         self.prune_echoes(now);
-        self.record_echo(hash, now);
+        self.record_echo(hash, None, now);
     }
 
-    /// Drop any echo suppression entry for `hash`. Used when an accepted
-    /// `Cancel` explicitly abandons a transfer so a retry with a fresh
-    /// transfer id and the same payload is not mistaken for an echo.
+    /// Record an applied payload echo attributable to a specific transfer.
+    pub fn note_echo_for_transfer(&mut self, transfer_id: [u8; 16], hash: [u8; 32], now: Instant) {
+        self.prune_echoes(now);
+        self.record_echo(hash, Some(transfer_id), now);
+    }
+
+    /// Drop only the echo entry created by `transfer_id`. A concurrent
+    /// transfer with the same payload hash keeps its own echo protection.
+    pub fn forget_echo_for_transfer(&mut self, transfer_id: [u8; 16], hash: [u8; 32]) {
+        self.echo
+            .retain(|echo| !(echo.hash == hash && echo.transfer_id == Some(transfer_id)));
+    }
+
+    /// Legacy hash-wide removal kept for callers without transfer context.
     pub fn forget_echo(&mut self, hash: [u8; 32]) {
         self.echo.retain(|echo| echo.hash != hash);
     }
@@ -922,6 +935,37 @@ mod tests {
         assert!(
             dedupe.observe_at(&offer, now + Duration::from_millis(20)),
             "forgiven echo allows a fresh transfer id"
+        );
+    }
+
+    #[test]
+    fn cancel_of_one_transfer_keeps_another_completion_echo() {
+        let now = Instant::now();
+        let mut dedupe = ClipboardDedupe::default();
+        let mut offer = ClipboardOffer {
+            transfer_id: [0x11; 16],
+            origin: PeerId([2; 16]),
+            kind: ClipboardKind::Image,
+            mime: "image/png".to_owned(),
+            mimes: vec!["image/png".to_owned()],
+            total: 2,
+            sha256: [7; 32],
+            files: Vec::new(),
+        };
+        assert!(dedupe.observe_at(&offer, now));
+        // Allow a second concurrent transfer of the same payload after the
+        // offer echo expires while the first transfer is still active.
+        let later = now + CLIPBOARD_ECHO_TTL + Duration::from_millis(1);
+        offer.transfer_id = [0x22; 16];
+        assert!(dedupe.observe_at(&offer, later));
+        // Transfer A completes and establishes a fresh echo window.
+        dedupe.note_echo_for_transfer([0x11; 16], [7; 32], later + Duration::from_millis(5));
+        // Transfer B is cancelled; it must not erase A's completion echo.
+        dedupe.forget_echo_for_transfer([0x22; 16], [7; 32]);
+        offer.transfer_id = [0x33; 16];
+        assert!(
+            !dedupe.observe_at(&offer, later + Duration::from_millis(10)),
+            "cancelling B must not erase A's echo protection"
         );
     }
 

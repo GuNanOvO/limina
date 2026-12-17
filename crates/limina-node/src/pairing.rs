@@ -1,7 +1,10 @@
 use crate::status_feed::StatusFeed;
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use limina_config::{Identity, NEW_NETWORK_NAME, PeerRecord, PeerStore};
@@ -15,6 +18,7 @@ use limina_pair::{
 };
 use limina_proto::PeerId;
 use limina_tls::fingerprint;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 
@@ -26,7 +30,11 @@ const PAIRING_COOLDOWN: Duration = Duration::from_secs(10);
 pub(crate) const PAIRING_CODE_TTL: Duration = Duration::from_secs(120);
 const MAX_PAIRING_MISMATCHES: u32 = 5;
 const MAX_CONCURRENT_PAIRING_HANDSHAKES: usize = 2;
+const MAX_PENDING_PAIRING_CONNECTIONS: usize = 32;
 const PAIRING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Clients that connect but send no first frame are dropped quickly so they
+/// cannot occupy a handshake permit for the whole code lifetime.
+const PAIRING_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn cooldown_remaining_at(until: Option<Instant>, now: Instant) -> Option<u64> {
     let deadline = until?;
@@ -54,6 +62,72 @@ fn configured_pair_port(listen: &str) -> Option<u16> {
         .ok()
         .map(|address| address.port())
         .filter(|port| *port != 0)
+}
+
+/// Stream wrapper that bounds only the first inbound pairing frame. The
+/// controlled side writes its offer before its first read; a client that never
+/// replies is dropped quickly instead of holding a handshake permit for the
+/// full handshake timeout.
+struct FirstReadTimeout {
+    stream: TcpStream,
+    first_read_done: bool,
+    sleep: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl FirstReadTimeout {
+    fn new(stream: TcpStream, deadline: tokio::time::Instant) -> Self {
+        Self {
+            stream,
+            first_read_done: false,
+            sleep: Box::pin(tokio::time::sleep_until(deadline)),
+        }
+    }
+}
+
+impl AsyncRead for FirstReadTimeout {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if !this.first_read_done {
+            match Pin::new(&mut this.stream).poll_read(cx, buf) {
+                Poll::Ready(result) => {
+                    this.first_read_done = true;
+                    return Poll::Ready(result);
+                }
+                Poll::Pending => {
+                    if this.sleep.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "pairing first frame timed out",
+                        )));
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
+        Pin::new(&mut this.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for FirstReadTimeout {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
 }
 
 fn pairing_expiry_secs(ttl: Duration) -> u64 {
@@ -833,6 +907,8 @@ impl PairingService {
             let permits = Arc::new(tokio::sync::Semaphore::new(
                 MAX_CONCURRENT_PAIRING_HANDSHAKES,
             ));
+            let pending_slots =
+                Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_PAIRING_CONNECTIONS));
             let attempt_gate = Arc::new(tokio::sync::Mutex::new(()));
             let gate_closed_until: Arc<Mutex<Option<tokio::time::Instant>>> =
                 Arc::new(Mutex::new(None));
@@ -842,6 +918,7 @@ impl PairingService {
                 mpsc::unbounded_channel::<(ConnectionOutcome, oneshot::Sender<()>)>();
             let mut pending_ack: Option<oneshot::Sender<()>> = None;
             let result = 'accept: loop {
+                while connections.try_join_next().is_some() {}
                 let now = tokio::time::Instant::now();
                 if now >= deadline {
                     break Err("pairing code expired".to_owned());
@@ -866,12 +943,24 @@ impl PairingService {
                     }
                     accepted = listener.accept() => {
                         match accepted {
-                            Ok((mut stream, peer)) => {
+                            Ok((stream, peer)) => {
                                 #[cfg(target_os = "windows")]
                                 {
                                     use std::os::windows::io::AsRawSocket;
                                     winsock::reset_on_close(stream.as_raw_socket());
                                 }
+                                // Bound accepted-but-not-started connections so a
+                                // stalled burst cannot queue arbitrarily or
+                                // exhaust the pairing code lifetime.
+                                let Ok(pending_slot) = pending_slots.clone().try_acquire_owned()
+                                else {
+                                    tracing::debug!(
+                                        target: "limina_node::pairing",
+                                        "pairing pending connection limit reached; closing excess connection"
+                                    );
+                                    drop(stream);
+                                    continue;
+                                };
                                 if let Ok(mut status) = status.lock() {
                                     if let Some(info) = status.pairing.as_mut() {
                                         info.source = Some(peer.ip().to_string());
@@ -886,30 +975,63 @@ impl PairingService {
                                 let status = status.clone();
                                 let claimed = claimed.clone();
                                 let outcome_tx = outcome_tx.clone();
-                                let attempt_gate = attempt_gate.clone();
                                 let permits = permits.clone();
+                                let attempt_gate = attempt_gate.clone();
                                 let gate_closed_until = gate_closed_until.clone();
                                 connections.spawn(async move {
-                                    let Ok(_permit) = permits.acquire_owned().await else {
+                                    let _pending_slot = pending_slot;
+                                    let Ok(_permit) = tokio::time::timeout_at(
+                                        deadline,
+                                        permits.acquire_owned(),
+                                    )
+                                    .await
+                                    else {
+                                        return;
+                                    };
+                                    let Ok(_permit) = _permit else {
                                         return;
                                     };
                                     // Serialize password verification so a
                                     // concurrent burst cannot race the
-                                    // mismatch counter or backoff.
-                                    let _attempt = attempt_gate.lock().await;
+                                    // mismatch counter or backoff. Neither the
+                                    // gate wait nor the handshake may outlive
+                                    // the pairing code deadline.
+                                    let Ok(_attempt) =
+                                        tokio::time::timeout_at(deadline, attempt_gate.lock()).await
+                                    else {
+                                        return;
+                                    };
                                     if let Some(until) = gate_closed_until
                                         .lock()
                                         .ok()
                                         .and_then(|closed| *closed)
                                     {
-                                        if until > tokio::time::Instant::now() {
-                                            tokio::time::sleep_until(until).await;
+                                        if until > tokio::time::Instant::now()
+                                            && tokio::time::timeout_at(
+                                                deadline,
+                                                tokio::time::sleep_until(until),
+                                            )
+                                            .await
+                                            .is_err()
+                                        {
+                                            return;
                                         }
                                     }
+                                    // Stalled clients that send no first frame
+                                    // release the permit after a short bound
+                                    // instead of holding it for 15 seconds.
+                                    let first_frame_deadline = (tokio::time::Instant::now()
+                                        + PAIRING_FIRST_FRAME_TIMEOUT)
+                                        .min(deadline);
+                                    let mut stream =
+                                        FirstReadTimeout::new(stream, first_frame_deadline);
                                     let mut installed: Option<PairingInstall> = None;
                                     let mut install_error: Option<String> = None;
-                                    let handshake = tokio::time::timeout(
-                                        PAIRING_HANDSHAKE_TIMEOUT,
+                                    let handshake_deadline = (tokio::time::Instant::now()
+                                        + PAIRING_HANDSHAKE_TIMEOUT)
+                                        .min(deadline);
+                                    let handshake = tokio::time::timeout_at(
+                                        handshake_deadline,
                                         pair_controlled_v2_with_finalize(
                                             &mut stream,
                                             code.as_ref(),
@@ -2278,6 +2400,50 @@ mod lifecycle_tests {
                 .lock()
                 .expect("peer store")
                 .contains_in(&inviter_network, joiner.local)
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_pairing_burst_is_bounded_and_valid_pairing_still_completes() {
+        let inviter_dir = tempfile::tempdir().expect("inviter tempdir");
+        let mut inviter = service(inviter_dir.path()).await;
+        inviter.code_ttl = Duration::from_secs(8);
+        let (address, code) = start_reply(&inviter, PairingTarget::Auto).await;
+
+        // Fill every accepted-but-not-started slot with clients that never
+        // send a byte.
+        let mut stalls = Vec::new();
+        for _ in 0..MAX_PENDING_PAIRING_CONNECTIONS {
+            stalls.push(TcpStream::connect(&address).await.expect("stall connect"));
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(inviter.snapshot().expect("status").pairing_active);
+
+        // The connection past the pending cap is closed at accept instead of
+        // queued for the remainder of the pairing code lifetime.
+        let mut excess = TcpStream::connect(&address).await.expect("excess connect");
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(1), excess.read(&mut byte))
+            .await
+            .expect("excess connection must be closed promptly");
+        assert!(
+            matches!(read, Ok(0)),
+            "excess stalled connection was not closed at accept: {read:?}"
+        );
+        drop(excess);
+
+        // Closing the stalled sockets releases their permits quickly, so a
+        // legitimate controller still completes pairing within the TTL.
+        drop(stalls);
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let joiner_dir = tempfile::tempdir().expect("joiner tempdir");
+        let joiner = service(joiner_dir.path()).await;
+        let reply = joiner.connect(&address, &code, None).await;
+        assert!(
+            reply.ok,
+            "valid pairing was starved by stalled connections: {:?} ({:?})",
+            reply,
+            inviter.snapshot().expect("status").pairing_error
         );
     }
 

@@ -86,7 +86,7 @@ fn peer_is_active_control(runtime: &Runtime, peer: PeerId) -> bool {
             .any(|lease| lease.source == peer && !lease.is_expired(now))
 }
 
-async fn prepare_mesh_reconnect(runtime: &mut Runtime) {
+pub(super) async fn prepare_mesh_reconnect(runtime: &mut Runtime) {
     runtime.release_all_leases(RejectReason::Unreachable).await;
     runtime.network.connected.clear();
     runtime.last_input.clear();
@@ -1148,7 +1148,13 @@ impl Runtime {
     }
 
     pub(super) async fn on_mesh_event(&mut self, event: MeshEvent) {
+        let generation = self.input_telemetry.mesh_generation;
         match event {
+            MeshEvent::SessionsRotated {
+                generation: rotated,
+            } => {
+                super::input::complete_input_sequence_renegotiation(self, rotated).await;
+            }
             MeshEvent::Connected {
                 peer,
                 name: peer_name,
@@ -1156,23 +1162,48 @@ impl Runtime {
                 address,
                 session_port,
                 incoming,
+                generation: event_generation,
             } => {
+                if event_generation < generation {
+                    return;
+                }
                 self.on_connected(peer, peer_name, network, address, session_port, incoming)
                     .await
             }
-            MeshEvent::Disconnected { peer, network } => self.on_disconnected(peer, network).await,
+            MeshEvent::Disconnected {
+                peer,
+                network,
+                generation: event_generation,
+            } => {
+                if event_generation < generation {
+                    return;
+                }
+                self.on_disconnected(peer, network).await
+            }
             MeshEvent::Pointer {
                 peer,
                 network,
                 epoch,
                 seq,
                 events,
-            } => self.on_pointer(peer, network, epoch, seq, events).await,
+                generation: event_generation,
+            } => {
+                if event_generation < generation {
+                    return;
+                }
+                self.on_pointer(peer, network, epoch, seq, events).await
+            }
             MeshEvent::Message {
                 peer,
                 network,
                 message,
-            } => self.on_mesh_message(peer, network, message).await,
+                generation: event_generation,
+            } => {
+                if event_generation < generation {
+                    return;
+                }
+                self.on_mesh_message(peer, network, message).await
+            }
             MeshEvent::HandshakeFailed {
                 peer,
                 network,
@@ -2396,7 +2427,6 @@ impl Runtime {
         }
         self.edge_state.clear_warp_state();
         tracing::info!(target: "limina_node::runtime", peer=%hex(&peer.0), "mesh connected");
-        super::input::complete_input_sequence_renegotiation(self);
         self.network.connected.insert(peer);
         self.last_input.remove(&peer);
         // Presence must be delivered after this peer's handshake. A broadcast
@@ -2435,7 +2465,12 @@ impl Runtime {
             )
             .await;
         {
-            let (revision, outputs) = local_outputs(&self.network.layout);
+            let (_, outputs) = local_outputs(&self.network.layout);
+            let revision = dispatch::next_outputs_revision(self);
+            self.network
+                .peer_outputs
+                .insert(self.local, (revision, outputs.clone()));
+            publish_peer_outputs(&self.shared_status, &self.network.peer_outputs);
             self.mesh
                 .broadcast(MeshMessage::Outputs {
                     peer: hex(&self.local.0),

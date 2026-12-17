@@ -11,7 +11,7 @@ use limina_ipc::{
     Reply, ReplyCode, bind, version_mismatch_reply,
 };
 use limina_layout::Layout;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::events::Event;
 use crate::pairing::PairingService;
@@ -101,6 +101,7 @@ pub(crate) async fn serve_control(
     pairing: Arc<PairingService>,
     events: mpsc::Sender<Event>,
     clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
+    clipboard_gate: watch::Receiver<u64>,
 ) {
     #[cfg(unix)]
     {
@@ -213,6 +214,7 @@ pub(crate) async fn serve_control(
         let pairing = pairing.clone();
         let events = events.clone();
         let clipboard_tx = clipboard_tx.clone();
+        let clipboard_gate = clipboard_gate.clone();
         let service_mode = mode.service_mode;
         tokio::spawn(async move {
             if let Err(err) = handle_control(
@@ -222,6 +224,7 @@ pub(crate) async fn serve_control(
                 pairing,
                 events,
                 clipboard_tx,
+                clipboard_gate,
                 control_peer,
                 service_mode,
             )
@@ -241,6 +244,7 @@ pub(crate) async fn handle_control(
     pairing: Arc<PairingService>,
     events: mpsc::Sender<Event>,
     clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
+    clipboard_gate: watch::Receiver<u64>,
     peer: PeerIdentity,
     service_mode: bool,
 ) -> io::Result<()> {
@@ -317,7 +321,7 @@ pub(crate) async fn handle_control(
                 return Ok(());
             }
             Outcome::ClipboardSubscription => {
-                return clipboard_subscription(connection, clipboard_tx).await;
+                return clipboard_subscription(connection, clipboard_tx, clipboard_gate).await;
             }
             Outcome::StatusSubscription => {
                 let status = context.status.clone();

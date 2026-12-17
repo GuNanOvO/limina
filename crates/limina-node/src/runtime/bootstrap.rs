@@ -282,10 +282,12 @@ pub(super) async fn run_inner(
     #[cfg(not(windows))]
     let _ = power_events;
     let (clipboard_tx, _) = broadcast::channel::<ClipboardMessage>(1024);
+    let (clipboard_gate_tx, clipboard_gate_rx) = tokio::sync::watch::channel(0u64);
     let mut peer_outputs: HashMap<PeerId, (u64, Vec<OutputAnnounce>)> = HashMap::new();
+    let initial_outputs_revision = 1u64;
     {
-        let (revision, outputs) = local_outputs(&layout);
-        peer_outputs.insert(local, (revision, outputs));
+        let (_, outputs) = local_outputs(&layout);
+        peer_outputs.insert(local, (initial_outputs_revision, outputs));
         publish_peer_outputs(&status, &peer_outputs);
     }
     let pairing = Arc::new(PairingService {
@@ -334,6 +336,7 @@ pub(super) async fn run_inner(
         pairing.clone(),
         events_tx.clone(),
         clipboard_tx.clone(),
+        clipboard_gate_rx.clone(),
     ));
     #[cfg(unix)]
     {
@@ -487,10 +490,7 @@ pub(super) async fn run_inner(
     };
 
     let focus_generation_path = paths.config_dir.join("focus.generation");
-    let generation = fs::read_to_string(&focus_generation_path)
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
-        .unwrap_or(0u64);
+    let generation = limina_node::focus::load_generation(&focus_generation_path);
     let watchdog = tokio::time::interval(Duration::from_secs(5));
     let focus_announce = tokio::time::interval(Duration::from_millis(200));
     let mut outputs_announce = tokio::time::interval(Duration::from_secs(5));
@@ -530,7 +530,7 @@ pub(super) async fn run_inner(
             away_network: None,
             network_presence: initial_presence,
             connected: HashSet::new(),
-            outputs_revision: 0,
+            outputs_revision: initial_outputs_revision,
         },
         local,
         shared_status: status.clone(),
@@ -573,6 +573,7 @@ pub(super) async fn run_inner(
             mesh.clone(),
             args.clipboard,
             clipboard_tx,
+            clipboard_gate_tx,
         ),
         shutdown_requested: false,
         shutdown,

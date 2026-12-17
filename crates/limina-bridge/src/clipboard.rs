@@ -650,6 +650,43 @@ mod tests {
     }
 
     #[test]
+    fn slow_png_transfer_through_assembler_last_beyond_echo_window() {
+        let id = [0x6a; 16];
+        let mut png = Vec::with_capacity(40_000);
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1u32.to_be_bytes());
+        png.extend_from_slice(&1u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&[0; 4]);
+        png.resize(40_000, 0);
+        let payload = LocalPayload::image(png.clone()).expect("png payload");
+        let messages = payload.messages(id, PeerId([0; 16]));
+        let mut assembler = Assembler::default();
+        let start = Instant::now();
+        assembler
+            .begin(offer_of(&messages), start)
+            .expect("begin png transfer");
+        let later = start + Duration::from_secs(3);
+        for message in &messages[1..messages.len() - 1] {
+            if let ClipboardMessage::Chunk(chunk) = message {
+                assembler
+                    .push(chunk.clone(), later)
+                    .expect("slow png chunk");
+            }
+        }
+        let ready = assembler.finish(id, later).expect("slow png complete");
+        assert_eq!(ready.offer.kind, ClipboardKind::Image);
+        assert_eq!(ready.data, png);
+        assert_eq!(ready.offer.sha256, payload.sha256());
+        assert!(
+            later.duration_since(start) > limina_proto::CLIPBOARD_ECHO_TTL,
+            "slow path must exceed the echo window"
+        );
+    }
+
+    #[test]
     fn assembly_rejects_tampered_payloads() {
         let id = [6u8; 16];
         let payload = LocalPayload::text(b"tamper me".to_vec()).expect("payload");

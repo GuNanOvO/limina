@@ -20,9 +20,12 @@ pub(super) fn clipboard_allowed(runtime: &Runtime) -> bool {
         && !runtime.session_state.session.sleeping()
 }
 
-/// Discard every in-flight clipboard transfer without broadcasting anything.
+/// Discard every in-flight clipboard transfer and purge queued clipboard
+/// egress/subscription traffic without broadcasting anything.
 pub(super) fn clear_clipboard_in_flight(runtime: &mut Runtime) {
-    runtime.clipboard.clear_in_flight();
+    if runtime.clipboard.close_for_gate() {
+        runtime.mesh.close_clipboard();
+    }
 }
 
 /// Re-check the clipboard gate after a session/network state change and drop
@@ -30,10 +33,12 @@ pub(super) fn clear_clipboard_in_flight(runtime: &mut Runtime) {
 pub(super) fn enforce_clipboard_gate(runtime: &mut Runtime) {
     if !clipboard_allowed(runtime) {
         clear_clipboard_in_flight(runtime);
+    } else {
+        runtime.clipboard.open_gate();
     }
 }
 
-fn next_outputs_revision(runtime: &mut Runtime) -> u64 {
+pub(super) fn next_outputs_revision(runtime: &mut Runtime) -> u64 {
     let revision = runtime.network.outputs_revision.saturating_add(1);
     runtime.network.outputs_revision = revision;
     revision
@@ -89,10 +94,11 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
             output,
             side,
             along,
+            position,
             reply,
         } => {
             runtime
-                .on_edge_command_inner(output, side, along, None, reply, true)
+                .on_edge_command_inner(output, side, along, position, reply, true)
                 .await
         }
         Event::HelperEdge { candidates } => {
@@ -377,7 +383,6 @@ async fn on_outputs_reported(
     {
         let mut graph = runtime.network.layout.lock().expect("layout mutex");
         if graph.outputs() != outputs.as_slice() {
-            graph_changed = true;
             let output_ids: std::collections::HashSet<u16> =
                 outputs.iter().map(|output| output.id).collect();
             let old_edges = graph.edges().to_vec();
@@ -393,6 +398,7 @@ async fn on_outputs_reported(
             }
             match graph.set(outputs.clone(), retained) {
                 Ok(()) => {
+                    graph_changed = true;
                     let announcement = graph.announcement();
                     if let Ok(mut status) = runtime.shared_status.lock() {
                         status.layout_revision = Some(announcement.revision);
@@ -464,8 +470,8 @@ async fn on_outputs_reported(
         tracing::warn!(%warning, "display geometry change warning");
     }
     if let Ok(mut status) = runtime.shared_status.lock() {
-        if graph_changed || topology_mismatch {
-            status.layout_warning = warning;
+        if let Some(warning) = warning {
+            status.layout_warning = Some(warning);
         }
     }
     runtime.shared_status.mark_dirty();
@@ -475,6 +481,11 @@ pub(super) async fn on_outputs_tick(runtime: &mut Runtime) {
     runtime.clipboard.expire_incoming(Instant::now());
     let (_layout_revision, outputs) = local_outputs(&runtime.network.layout);
     let revision = next_outputs_revision(runtime);
+    runtime
+        .network
+        .peer_outputs
+        .insert(runtime.local, (revision, outputs.clone()));
+    publish_peer_outputs(&runtime.shared_status, &runtime.network.peer_outputs);
     runtime
         .mesh
         .broadcast(MeshMessage::Outputs {

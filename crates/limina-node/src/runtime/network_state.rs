@@ -49,9 +49,27 @@ pub(super) fn sync_layout_from_topology(
     local: PeerId,
 ) {
     let mut graph = layout.lock().expect("layout mutex");
-    let announcement = {
+    let (announcement, unresolved_warning) = {
         let state = networks.lock().expect("network state mutex");
-        project_layout_locked(&state, &mut graph, local)
+        let announcement = project_layout_locked(&state, &mut graph, local);
+        let unresolved_warning = announcement.as_ref().is_some_and(|announcement| {
+            let output_ids: std::collections::HashSet<u16> = announcement
+                .outputs
+                .iter()
+                .map(|output| output.id)
+                .collect();
+            let missing_topology_output = state.topology().is_some_and(|topology| {
+                topology
+                    .edges()
+                    .iter()
+                    .any(|edge| edge.from == local && !output_ids.contains(&edge.from_output))
+            });
+            let empty_seams = state.topology().is_some_and(|topology| {
+                topology.nodes().len() > 1 && announcement.edges.is_empty()
+            });
+            missing_topology_output || empty_seams
+        });
+        (announcement, unresolved_warning)
     };
     drop(graph);
     let Some(announcement) = announcement else {
@@ -60,9 +78,11 @@ pub(super) fn sync_layout_from_topology(
     if let Ok(mut status) = status.lock() {
         status.layout_revision = Some(announcement.revision);
         status.layout = Some(announcement);
-        // A successful projection from the current topology and outputs means
-        // any prior dropped-edge/topology warning is stale.
-        status.layout_warning = None;
+        // Only clear a dropped-edge/topology warning when the projection has
+        // actually restored all topology seams on the current outputs.
+        if !unresolved_warning {
+            status.layout_warning = None;
+        }
     }
 }
 

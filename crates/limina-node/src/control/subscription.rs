@@ -55,18 +55,56 @@ pub(super) async fn status_subscription(
 pub(super) async fn clipboard_subscription(
     mut connection: ControlConnection,
     clipboard_tx: broadcast::Sender<limina_proto::ClipboardMessage>,
+    mut gate: tokio::sync::watch::Receiver<u64>,
 ) -> io::Result<()> {
     connection
         .write_json_line(&Reply::ok("clipboard subscribed", None))
         .await?;
     let (mut reader, mut write) = connection.into_split();
     let mut rx = clipboard_tx.subscribe();
+    let _ = gate.borrow_and_update();
+    let mut pending_offers: std::collections::HashSet<[u8; 16]> = std::collections::HashSet::new();
     let mut discard = String::new();
     loop {
         tokio::select! {
+            biased;
+            changed = gate.changed() => {
+                match changed {
+                    Ok(()) => {
+                        // Drop every event already queued before the gate
+                        // closed, then tell the bridge to abandon pending
+                        // transfers it may already be assembling.
+                        while rx.try_recv().is_ok() {}
+                        let pending: Vec<[u8; 16]> = pending_offers.drain().collect();
+                        for transfer_id in pending {
+                            write
+                                .write_json_line(&ClipboardEvent {
+                                    message: limina_proto::ClipboardMessage::Cancel {
+                                        transfer_id,
+                                        reason: "clipboard gate closed".to_owned(),
+                                    },
+                                })
+                                .await?;
+                        }
+                    }
+                    Err(_) => return Ok(()),
+                }
+            }
             event = rx.recv() => {
                 match event {
                     Ok(message) => {
+                        match &message {
+                            limina_proto::ClipboardMessage::Offer(offer) => {
+                                if pending_offers.len() < 64 {
+                                    pending_offers.insert(offer.transfer_id);
+                                }
+                            }
+                            limina_proto::ClipboardMessage::Complete { transfer_id }
+                            | limina_proto::ClipboardMessage::Cancel { transfer_id, .. } => {
+                                pending_offers.remove(transfer_id);
+                            }
+                            limina_proto::ClipboardMessage::Chunk(_) => {}
+                        }
                         write
                             .write_json_line(&ClipboardEvent { message })
                             .await?;
@@ -90,8 +128,66 @@ pub(super) async fn clipboard_subscription(
 
 #[cfg(test)]
 mod tests {
-    use super::read_discarded_line;
+    use super::{clipboard_subscription, read_discarded_line};
+    use limina_proto::{ClipboardMessage, ClipboardOffer, PeerId};
+    use std::time::Duration;
     use tokio::io::{AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn clipboard_subscription_purges_queued_complete_on_gate_close() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("control.sock");
+        let mut listener = limina_ipc::bind(&socket).await.expect("bind control");
+        let client = limina_ipc::connect(&socket).await.expect("connect control");
+        let connection = listener.accept().await.expect("accept control");
+        let (tx, _rx) = tokio::sync::broadcast::channel::<ClipboardMessage>(16);
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(0u64);
+        let task = tokio::spawn(clipboard_subscription(connection, tx.clone(), gate_rx));
+        let mut client = client;
+        let mut ack = String::new();
+        assert!(client.read_line(&mut ack).await.expect("read ack") > 0);
+        assert!(ack.contains("clipboard subscribed"));
+        let id = [0x5a; 16];
+        tx.send(ClipboardMessage::Offer(ClipboardOffer {
+            transfer_id: id,
+            origin: PeerId([2; 16]),
+            kind: limina_proto::ClipboardKind::Text,
+            mime: "text/plain".to_owned(),
+            mimes: vec!["text/plain".to_owned()],
+            total: 4,
+            sha256: [3; 32],
+            files: Vec::new(),
+        }))
+        .expect("broadcast offer");
+        let mut line = String::new();
+        assert!(client.read_line(&mut line).await.expect("offer line") > 0);
+        let offer: limina_ipc::ClipboardEvent =
+            serde_json::from_str(line.trim()).expect("offer json");
+        assert!(matches!(offer.message, ClipboardMessage::Offer(_)));
+
+        // Queue a Complete that would apply the payload, then close the gate
+        // before the subscription writes it. The biased gate branch must
+        // drain the queue and emit Cancel for the pending transfer.
+        tx.send(ClipboardMessage::Complete { transfer_id: id })
+            .expect("broadcast complete");
+        gate_tx.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(1), client.read_line(&mut line))
+            .await
+            .expect("cancel timeout")
+            .expect("cancel line");
+        let event: limina_ipc::ClipboardEvent =
+            serde_json::from_str(line.trim()).expect("event json");
+        assert!(
+            matches!(
+                event.message,
+                ClipboardMessage::Cancel { transfer_id, .. } if transfer_id == id
+            ),
+            "expected Cancel after gate close, got {:?}",
+            event.message
+        );
+        task.abort();
+    }
 
     #[tokio::test]
     async fn discarded_subscription_lines_clear_the_previous_buffer() {

@@ -42,11 +42,11 @@ pub const fn helper_shutdown_action(embedded: bool) -> HelperShutdownAction {
 }
 
 /// Helper wire-protocol version. A daemon refuses a helper with a different
-/// value rather than interpreting an incompatible request stream. Version 11
-/// adds the remote `LockWorkstation` request; version 10 helpers (and every
-/// older build) fail exact version negotiation and must be upgraded with the
-/// daemon.
-pub const PROTOCOL_VERSION: &str = "11";
+/// value rather than interpreting an incompatible request stream. Version 12
+/// widens `InputBatch.seq` to `u64`; version 11 added the remote
+/// `LockWorkstation` request; older builds fail exact version negotiation and
+/// must be upgraded with the daemon.
+pub const PROTOCOL_VERSION: &str = "12";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Maximum JSON line accepted from either side of the helper protocol.
 pub const MAX_HELPER_LINE_BYTES: usize = 64 * 1024;
@@ -934,14 +934,14 @@ mod protocol_version_tests {
     #[test]
     fn wire_version_carries_protocol_and_package_versions() {
         let version = wire_version();
-        assert_eq!(version, format!("protocol=11;package={PACKAGE_VERSION}"));
+        assert_eq!(version, format!("protocol=12;package={PACKAGE_VERSION}"));
         assert!(version.contains(&format!("package={PACKAGE_VERSION}")));
     }
 
     #[test]
     fn old_protocol_is_rejected_by_exact_comparison() {
-        let old = format!("protocol=10;package={PACKAGE_VERSION}");
-        assert_eq!(PROTOCOL_VERSION, "11");
+        let old = format!("protocol=11;package={PACKAGE_VERSION}");
+        assert_eq!(PROTOCOL_VERSION, "12");
         assert_ne!(wire_version(), old);
     }
 

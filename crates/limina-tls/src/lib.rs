@@ -32,6 +32,31 @@ pub enum TlsError {
     InvalidCertificate,
 }
 
+impl TlsError {
+    /// True only when the peer's certificate failed verification, not for
+    /// transient I/O or protocol alerts during the handshake.
+    pub fn is_certificate_mismatch(&self) -> bool {
+        fn certificate_rejection(error: &rustls::Error) -> bool {
+            match error {
+                rustls::Error::InvalidCertificate(_) => true,
+                rustls::Error::General(message) => message.contains("certificate"),
+                _ => false,
+            }
+        }
+        match self {
+            Self::InvalidCertificate => true,
+            Self::Rustls(error) => certificate_rejection(error),
+            // rustls wraps protocol/verification failures in io::Error with
+            // ErrorKind::InvalidData inside tokio_rustls handshakes.
+            Self::Io(error) => error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+                .is_some_and(certificate_rejection),
+            _ => false,
+        }
+    }
+}
+
 impl fmt::Display for TlsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

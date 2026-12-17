@@ -1,5 +1,6 @@
 //! Mesh command channel and the cloneable handle handed to callers.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use limina_proto::{InputBatch, PeerId};
@@ -8,10 +9,12 @@ use tokio::sync::mpsc;
 use crate::protocol::MeshMessage;
 
 pub(crate) enum Command {
-    Send(PeerId, MeshMessage),
-    Broadcast(MeshMessage),
+    Send(PeerId, MeshMessage, Option<u64>),
+    Broadcast(MeshMessage, Option<u64>),
+    Pointer(PeerId, InputBatch),
     Reload,
     Reconnect,
+    RotateSessions(u64),
     SetNetwork(String),
     Disconnect(PeerId),
 }
@@ -22,7 +25,9 @@ pub struct MeshHandle {
     pub(crate) name: Arc<Mutex<String>>,
     pub(crate) network: Arc<Mutex<String>>,
     pub(crate) commands: mpsc::UnboundedSender<Command>,
-    pub(crate) pointer: mpsc::Sender<(PeerId, InputBatch)>,
+    pub(crate) clipboard_epoch: Arc<AtomicU64>,
+    pub(crate) next_id: Arc<AtomicU64>,
+    pub(crate) rotation_state: Arc<Mutex<u64>>,
 }
 
 impl MeshHandle {
@@ -31,17 +36,44 @@ impl MeshHandle {
     }
 
     pub async fn send(&self, target: PeerId, message: MeshMessage) {
-        let _ = self.commands.send(Command::Send(target, message));
+        let clipboard_epoch = matches!(message, MeshMessage::Clipboard { .. })
+            .then(|| self.clipboard_epoch.load(Ordering::SeqCst));
+        let _ = self
+            .commands
+            .send(Command::Send(target, message, clipboard_epoch));
     }
 
     pub async fn broadcast(&self, message: MeshMessage) {
-        let _ = self.commands.send(Command::Broadcast(message));
+        let clipboard_epoch = matches!(message, MeshMessage::Clipboard { .. })
+            .then(|| self.clipboard_epoch.load(Ordering::SeqCst));
+        let _ = self
+            .commands
+            .send(Command::Broadcast(message, clipboard_epoch));
     }
 
-    /// Send pointer-only input over the authenticated UDP fast path. The mesh
-    /// writer falls back to TCP when no UDP session is available.
+    /// Send pointer-only input over the authenticated UDP fast path, or fall
+    /// back through the same ordered command lane as every other message.
     pub async fn send_pointer(&self, target: PeerId, batch: InputBatch) {
-        let _ = self.pointer.try_send((target, batch));
+        let _ = self.commands.send(Command::Pointer(target, batch));
+    }
+
+    /// Advance the clipboard gate epoch so queued clipboard frames captured
+    /// before the gate closed are dropped on egress.
+    pub fn close_clipboard(&self) {
+        self.clipboard_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Rotate every currently installed session and return the barrier
+    /// generation. A new session installed after this call gets a higher id
+    /// and fresh TLS/UDP keys; the mesh emits `SessionsRotated` once all
+    /// pre-rotation sessions have stopped.
+    pub fn rotate_sessions(&self) -> u64 {
+        let mut cutoff = self.rotation_state.lock().expect("mesh rotation mutex");
+        let generation = self.next_id.fetch_add(1, Ordering::SeqCst);
+        *cutoff = (*cutoff).max(generation);
+        drop(cutoff);
+        let _ = self.commands.send(Command::RotateSessions(generation));
+        generation
     }
 
     pub fn reload(&self) {

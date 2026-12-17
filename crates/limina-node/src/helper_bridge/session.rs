@@ -418,6 +418,7 @@ impl HelperSession {
             output,
             workspace,
             entry,
+            absolute,
         }) = command
         else {
             return Flow::Exit;
@@ -431,8 +432,16 @@ impl HelperSession {
         // warp.
         let _ = node_events.send(Event::WarpStarted { generation }).await;
         let warp_started = Instant::now();
-        let warp_result =
-            helper_warp(&mut self.client, &side, along, output, workspace, entry).await;
+        let warp_result = helper_warp(
+            &mut self.client,
+            &side,
+            along,
+            output,
+            workspace,
+            entry,
+            absolute,
+        )
+        .await;
         let _ = node_events.send(Event::WarpCompleted { generation }).await;
         if critical {
             tracing::info!(

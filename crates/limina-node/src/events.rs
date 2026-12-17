@@ -43,6 +43,8 @@ pub(crate) enum Event {
         output: u16,
         side: Side,
         along: u16,
+        /// Raw output-relative coordinate along the edge, when provided.
+        position: Option<i32>,
         reply: oneshot::Sender<Reply>,
     },
     /// Windows helper physical outer-edge report. No bridge reply is held.

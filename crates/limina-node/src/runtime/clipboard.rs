@@ -3,6 +3,7 @@ use super::*;
 use std::time::{Duration, Instant};
 
 use limina_proto::{CLIPBOARD_MAX_BYTES, ClipboardKind, ClipboardOffer};
+use tokio::sync::watch;
 
 const CLIPBOARD_ACTIVE_LIMIT: usize = 64;
 const CLIPBOARD_INCOMING_LIMIT: usize = 8;
@@ -37,6 +38,8 @@ pub(super) struct ClipboardCoordinator {
     pub(super) active: HashMap<[u8; 16], PeerId>,
     pub(super) incoming: HashMap<[u8; 16], PendingRemoteClipboard>,
     active_meta: HashMap<[u8; 16], ActiveTransferMeta>,
+    gate: watch::Sender<u64>,
+    gate_closed: bool,
 }
 
 impl ClipboardCoordinator {
@@ -45,6 +48,7 @@ impl ClipboardCoordinator {
         mesh: MeshHandle,
         enabled: bool,
         tx: broadcast::Sender<ClipboardMessage>,
+        gate: watch::Sender<u64>,
     ) -> Self {
         Self {
             local,
@@ -55,6 +59,8 @@ impl ClipboardCoordinator {
             active: HashMap::new(),
             incoming: HashMap::new(),
             active_meta: HashMap::new(),
+            gate,
+            gate_closed: true,
         }
     }
 
@@ -122,11 +128,30 @@ impl ClipboardCoordinator {
     }
 
     /// Discard every in-flight clipboard transfer and its metadata without
-    /// broadcasting anything. Used when a session/network gate closes.
-    pub(super) fn clear_in_flight(&mut self) {
+    /// broadcasting anything. Returns true when queued egress/subscription
+    /// traffic must be purged because the gate transitioned or transfers were
+    /// dropped. Dedupe windows are cleared too so a later legitimate capture
+    /// of the same payload is not falsely suppressed by pre-gate state.
+    pub(super) fn close_for_gate(&mut self) -> bool {
+        let had_transfers =
+            !self.active.is_empty() || !self.incoming.is_empty() || !self.active_meta.is_empty();
+        let was_open = !self.gate_closed;
         self.active.clear();
         self.incoming.clear();
         self.active_meta.clear();
+        self.dedupe.clear();
+        self.gate_closed = true;
+        if was_open || had_transfers {
+            self.gate
+                .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn open_gate(&mut self) {
+        self.gate_closed = false;
     }
 
     pub(super) fn expire_incoming(&mut self, now: Instant) {
@@ -191,6 +216,7 @@ impl ClipboardCoordinator {
         if !self.enabled {
             return None;
         }
+        self.gate_closed = false;
         if !message.validate() {
             let transfer_id = message.transfer_id();
             self.drop_owned_transfer(transfer_id, self.local);
@@ -232,7 +258,7 @@ impl ClipboardCoordinator {
                 let hash = self.transfer_hash(transfer_id);
                 self.forget_transfer(*transfer_id);
                 if let Some(hash) = hash {
-                    self.dedupe.note_echo_at(hash, now);
+                    self.dedupe.note_echo_for_transfer(*transfer_id, hash, now);
                 }
             }
             ClipboardMessage::Cancel { transfer_id, .. } => {
@@ -244,7 +270,7 @@ impl ClipboardCoordinator {
                 let hash = self.transfer_hash(transfer_id);
                 self.forget_transfer(*transfer_id);
                 if let Some(hash) = hash {
-                    self.dedupe.forget_echo(hash);
+                    self.dedupe.forget_echo_for_transfer(*transfer_id, hash);
                 }
             }
             ClipboardMessage::Chunk(_) => {}
@@ -270,6 +296,7 @@ impl ClipboardCoordinator {
         if !self.enabled {
             return None;
         }
+        self.gate_closed = false;
         if !message.validate() {
             let transfer_id = message.transfer_id();
             self.drop_owned_transfer(transfer_id, peer);
@@ -358,7 +385,7 @@ impl ClipboardCoordinator {
                 let hash = self.transfer_hash(transfer_id);
                 self.forget_transfer(*transfer_id);
                 if let Some(hash) = hash {
-                    self.dedupe.note_echo_at(hash, now);
+                    self.dedupe.note_echo_for_transfer(*transfer_id, hash, now);
                 }
             }
             ClipboardMessage::Cancel { transfer_id, .. } => {
@@ -370,7 +397,7 @@ impl ClipboardCoordinator {
                 let hash = self.transfer_hash(transfer_id);
                 self.forget_transfer(*transfer_id);
                 if let Some(hash) = hash {
-                    self.dedupe.forget_echo(hash);
+                    self.dedupe.forget_echo_for_transfer(*transfer_id, hash);
                 }
             }
         }
@@ -415,7 +442,8 @@ mod tests {
         .await
         .expect("mesh starts on loopback");
         let (tx, _rx) = broadcast::channel(16);
-        let coordinator = ClipboardCoordinator::new(local, mesh, true, tx);
+        let (gate, _gate_rx) = watch::channel(0u64);
+        let coordinator = ClipboardCoordinator::new(local, mesh, true, tx, gate);
         (coordinator, dir, mesh_rx)
     }
 
@@ -622,5 +650,30 @@ mod tests {
             "local retry after cancel must use a fresh transfer id and succeed"
         );
         assert!(coordinator.active.contains_key(&local_new));
+    }
+
+    #[tokio::test]
+    async fn gate_clear_resets_dedupe_and_advances_gate_watch() {
+        let (mut coordinator, _dir, _mesh_rx) = test_coordinator().await;
+        let local = coordinator.local;
+        let mut gate_rx = coordinator.gate.subscribe();
+        let first_id = [0x71; 16];
+        let second_id = [0x72; 16];
+        let hash = [0x5a; 32];
+        let start = Instant::now();
+        let offer = clipboard_offer(first_id, local, ClipboardKind::Text, hash);
+        assert!(coordinator.prepare_local(offer, start).is_some());
+        coordinator.close_for_gate();
+        assert!(gate_rx.has_changed().unwrap_or(false));
+        let _ = gate_rx.borrow_and_update();
+        // Dedupe was cleared: the same payload is accepted again after the
+        // gate reopen rather than being suppressed as a stale echo.
+        let retry = clipboard_offer(second_id, local, ClipboardKind::Text, hash);
+        assert!(
+            coordinator
+                .prepare_local(retry, start + Duration::from_millis(10))
+                .is_some(),
+            "gate clear must reset dedupe windows"
+        );
     }
 }

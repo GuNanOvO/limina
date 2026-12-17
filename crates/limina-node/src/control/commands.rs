@@ -346,48 +346,28 @@ fn status(context: &CommandContext) -> Reply {
 }
 
 async fn report_outputs(context: &CommandContext, outputs: Vec<OutputAnnounce>) -> Reply {
-    let announcement = {
-        let mut graph = context.layout.lock().expect("layout mutex");
+    {
+        let graph = context.layout.lock().expect("layout mutex");
         if graph.outputs() == outputs.as_slice() {
             // KWin can re-report identical geometry on cursor movement.
             // Do not bump the revision or synchronously rewrite disk.
             return Reply::ok("outputs unchanged", None);
         }
-        let output_ids: std::collections::HashSet<u16> =
-            outputs.iter().map(|output| output.id).collect();
-        let old_edge_count = graph.edges().len();
-        let edges: Vec<_> = graph
-            .edges()
-            .iter()
-            .filter(|edge| output_ids.contains(&edge.from_output))
-            .cloned()
-            .collect();
-        let dropped_edges = edges.len() < old_edge_count;
-        match graph.set(outputs, edges) {
-            Ok(()) => {
-                let announcement = graph.announcement();
-                if let Ok(mut status) = context.status.lock() {
-                    status.layout_revision = Some(announcement.revision);
-                    status.layout = Some(announcement.clone());
-                    status.layout_warning = dropped_edges.then(|| {
-                        "display geometry changed and removed one or more layout edges".to_owned()
-                    });
-                }
-                announcement
-            }
-            Err(err) => {
-                return Reply::coded(
-                    ReplyCode::OutputsRejected,
-                    format!("outputs rejected: {err:?}"),
-                );
-            }
-        }
-    };
+    }
+    // Validate before emitting; the runtime event handler is the single
+    // owner that mutates the layout graph and detects dropped edges.
+    let mut probe = limina_layout::Layout::new();
+    if let Err(err) = probe.set(outputs.clone(), Vec::new()) {
+        return Reply::coded(
+            ReplyCode::OutputsRejected,
+            format!("outputs rejected: {err:?}"),
+        );
+    }
     if context
         .events
         .send(Event::OutputsReported {
-            revision: announcement.revision,
-            outputs: announcement.outputs,
+            revision: 0,
+            outputs,
         })
         .await
         .is_err()
@@ -408,11 +388,13 @@ async fn edge(command: Command, context: &CommandContext) -> Outcome {
         }
     };
     let output = command.output();
+    let position = command.position();
     Outcome::Reply(
         request(&context.events, |reply| Event::Edge {
             output,
             side,
             along,
+            position,
             reply,
         })
         .await,
@@ -505,6 +487,7 @@ mod tests {
             .expect("connect test control");
         let connection = listener.accept().await.expect("accept test control");
         let (clipboard_tx, _) = tokio::sync::broadcast::channel(8);
+        let (_clipboard_gate_tx, clipboard_gate_rx) = tokio::sync::watch::channel(0u64);
         let status = test.context.status.clone();
         let handler = tokio::spawn(crate::control::handle_control(
             connection,
@@ -513,6 +496,7 @@ mod tests {
             test.context.pairing.clone(),
             test.context.events.clone(),
             clipboard_tx,
+            clipboard_gate_rx,
             test.context.peer.clone(),
             false,
         ));
@@ -873,5 +857,79 @@ mod tests {
             remote_unlock: Some(false),
             ..SettingsPatch::default()
         }));
+    }
+
+    #[tokio::test]
+    async fn edge_command_preserves_raw_position_and_report_outputs_defers_graph_mutation() {
+        let mut test = control_context(false);
+        let outputs = vec![limina_proto::OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 2160,
+            scale_milli: 1000,
+            seat: "seat0".to_owned(),
+        }];
+        match execute(
+            Command::ReportOutputs {
+                outputs: outputs.clone(),
+            },
+            &test.context,
+        )
+        .await
+        {
+            Outcome::Reply(reply) => assert!(reply.ok, "{}", reply.message),
+            _ => panic!("ReportOutputs must reply"),
+        }
+        assert!(
+            test.context
+                .layout
+                .lock()
+                .expect("layout")
+                .outputs()
+                .is_empty(),
+            "ReportOutputs must not pre-mutate the shared layout graph"
+        );
+        match test.events.try_recv().expect("outputs event") {
+            Event::OutputsReported {
+                outputs: reported, ..
+            } => assert_eq!(reported, outputs),
+            _ => panic!("expected OutputsReported event"),
+        }
+
+        let command = Command::Edge {
+            output: 0,
+            side: "right".to_owned(),
+            x: 0,
+            y: 15,
+            width: 1920,
+            height: 2160,
+        };
+        let mut future = Box::pin(super::edge(command, &test.context));
+        let event = tokio::select! {
+            event = test.events.recv() => event.expect("edge event"),
+            outcome = &mut future => panic!(
+                "edge command completed before reply: {:?}",
+                match outcome { Outcome::Reply(reply) => reply.message, _ => "close".to_owned() }
+            ),
+        };
+        match event {
+            Event::Edge {
+                position,
+                along,
+                reply,
+                ..
+            } => {
+                assert_eq!(position, Some(15), "raw edge position must be preserved");
+                assert_eq!(along, 6, "normalized along is still available");
+                let _ = reply.send(limina_ipc::Reply::ok("ok", None));
+            }
+            _ => panic!("expected Event::Edge"),
+        }
+        assert!(matches!(
+            future.await,
+            Outcome::Reply(reply) if reply.ok
+        ));
     }
 }
