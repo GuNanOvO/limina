@@ -132,8 +132,8 @@ KWin edge plugin when KDE tooling is present, and enables the GNOME Shell
 extension when a GNOME Shell session is running. Set `LIMINA_SEAT` to choose
 the seat without a prompt, or `LIMINA_NONINTERACTIVE=1` to accept the default.
 
-If `/etc/limina/limina.env` already exists it is left untouched. Edit it as
-root:
+If `/etc/limina/limina.env` already exists, valid values are preserved and
+missing or invalid mandatory fields are filled; edit it as root:
 
 ```bash
 sudoedit /etc/limina/limina.env

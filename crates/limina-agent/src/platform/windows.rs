@@ -579,8 +579,8 @@ pub(crate) mod autostart {
     use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     #[cfg(windows)]
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey,
-        RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
 
     #[cfg(windows)]
@@ -588,35 +588,38 @@ pub(crate) mod autostart {
     #[cfg(windows)]
     const VALUE_NAME: &str = "Limina";
 
+    #[cfg(any(windows, test))]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum AutostartAction {
+        None,
+        WriteUser,
+        DeleteUser,
+        MachineManaged,
+    }
+
+    #[cfg(any(windows, test))]
+    fn plan_autostart(enable: bool, machine_present: bool) -> AutostartAction {
+        if enable {
+            if machine_present {
+                AutostartAction::None
+            } else {
+                AutostartAction::WriteUser
+            }
+        } else if machine_present {
+            AutostartAction::MachineManaged
+        } else {
+            AutostartAction::DeleteUser
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn is_enabled() -> io::Result<bool> {
         #[cfg(windows)]
         {
-            let key = open_run_key(KEY_QUERY_VALUE)?;
-            let name = wide(VALUE_NAME);
-            let mut kind = 0u32;
-            let mut size = 0u32;
-            // SAFETY: `key` is open for KEY_QUERY_VALUE and `name` is
-            // NUL-terminated; null data with a zero size is a size query.
-            let status = unsafe {
-                RegQueryValueExW(
-                    key,
-                    name.as_ptr(),
-                    std::ptr::null_mut(),
-                    &mut kind,
-                    std::ptr::null_mut(),
-                    &mut size,
-                )
-            };
-            // SAFETY: `key` came from RegOpenKeyExW and is closed exactly once.
-            unsafe { RegCloseKey(key) };
-            if status == 0 {
-                Ok(true)
-            } else if status == ERROR_FILE_NOT_FOUND {
-                Ok(false)
-            } else {
-                Err(io::Error::from_raw_os_error(status as i32))
+            if has_run_value(HKEY_CURRENT_USER)? {
+                return Ok(true);
             }
+            has_run_value(HKEY_LOCAL_MACHINE)
         }
         #[cfg(not(windows))]
         {
@@ -631,11 +634,18 @@ pub(crate) mod autostart {
     pub(crate) fn set(enabled: bool) -> io::Result<()> {
         #[cfg(windows)]
         {
-            if enabled {
-                let exe = std::env::current_exe()?;
-                set_run_value(&run_value(&exe))
-            } else {
-                delete_run_value()
+            let machine_present = has_run_value(HKEY_LOCAL_MACHINE)?;
+            match plan_autostart(enabled, machine_present) {
+                AutostartAction::None => Ok(()),
+                AutostartAction::WriteUser => {
+                    let exe = std::env::current_exe()?;
+                    set_run_value(&run_value(&exe))
+                }
+                AutostartAction::DeleteUser => delete_run_value(),
+                AutostartAction::MachineManaged => Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Autostart is managed by the Windows installer; uninstall or modify the Limina MSI to disable it",
+                )),
             }
         }
         #[cfg(not(windows))]
@@ -659,12 +669,11 @@ pub(crate) mod autostart {
     }
 
     #[cfg(windows)]
-    fn open_run_key(access: u32) -> io::Result<HKEY> {
+    fn open_run_key(root: HKEY, access: u32) -> io::Result<HKEY> {
         let key_name = wide(RUN_KEY);
         let mut key: HKEY = std::ptr::null_mut();
         // SAFETY: the key name is NUL-terminated and `key` is writable.
-        let status =
-            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key_name.as_ptr(), 0, access, &mut key) };
+        let status = unsafe { RegOpenKeyExW(root, key_name.as_ptr(), 0, access, &mut key) };
         if status == 0 {
             Ok(key)
         } else {
@@ -673,8 +682,43 @@ pub(crate) mod autostart {
     }
 
     #[cfg(windows)]
+    fn has_run_value(root: HKEY) -> io::Result<bool> {
+        let key = match open_run_key(root, KEY_QUERY_VALUE) {
+            Ok(key) => key,
+            Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        };
+        let name = wide(VALUE_NAME);
+        let mut kind = 0u32;
+        let mut size = 0u32;
+        // SAFETY: `key` is open for KEY_QUERY_VALUE and `name` is
+        // NUL-terminated; null data with a zero size is a size query.
+        let status = unsafe {
+            RegQueryValueExW(
+                key,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        // SAFETY: `key` came from RegOpenKeyExW and is closed exactly once.
+        unsafe { RegCloseKey(key) };
+        if status == 0 {
+            Ok(true)
+        } else if status == ERROR_FILE_NOT_FOUND {
+            Ok(false)
+        } else {
+            Err(io::Error::from_raw_os_error(status as i32))
+        }
+    }
+
+    #[cfg(windows)]
     fn set_run_value(value: &str) -> io::Result<()> {
-        let key = open_run_key(KEY_SET_VALUE)?;
+        let key = open_run_key(HKEY_CURRENT_USER, KEY_SET_VALUE)?;
         let name = wide(VALUE_NAME);
         let data: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: `key` is open for KEY_SET_VALUE, `name` is NUL-terminated,
@@ -700,7 +744,13 @@ pub(crate) mod autostart {
 
     #[cfg(windows)]
     fn delete_run_value() -> io::Result<()> {
-        let key = open_run_key(KEY_SET_VALUE)?;
+        let key = match open_run_key(HKEY_CURRENT_USER, KEY_SET_VALUE) {
+            Ok(key) => key,
+            Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
         let name = wide(VALUE_NAME);
         // SAFETY: `key` is open for KEY_SET_VALUE and `name` is terminated.
         let status = unsafe { RegDeleteValueW(key, name.as_ptr()) };
@@ -724,6 +774,19 @@ pub(crate) mod autostart {
                 run_value(Path::new(r"C:\Program Files\Limina\limina-agent.exe")),
                 r#""C:\Program Files\Limina\limina-agent.exe" --minimized"#
             );
+        }
+    }
+
+    #[cfg(test)]
+    mod plan_tests {
+        use super::{AutostartAction, plan_autostart};
+
+        #[test]
+        fn machine_autostart_is_adopted_and_not_duplicated() {
+            assert_eq!(plan_autostart(true, true), AutostartAction::None);
+            assert_eq!(plan_autostart(true, false), AutostartAction::WriteUser);
+            assert_eq!(plan_autostart(false, true), AutostartAction::MachineManaged);
+            assert_eq!(plan_autostart(false, false), AutostartAction::DeleteUser);
         }
     }
 }

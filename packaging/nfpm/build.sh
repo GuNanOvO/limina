@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build release binaries and produce .deb, .rpm, and Arch packages from the
 # single packaging/nfpm.yaml config. Runs from the repository root; requires
-# nfpm v2.47+ and a Rust toolchain.
+# nfpm v2.49+ and a Rust toolchain.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -15,7 +15,7 @@ NFPM="${NFPM:-nfpm}"
 CARGO="${CARGO:-cargo}"
 
 command -v "$NFPM" >/dev/null 2>&1 || {
-    echo "error: nfpm not found; install nfpm v2.47+ or set NFPM=/path/to/nfpm" >&2
+    echo "error: nfpm not found; install nfpm v2.49+ or set NFPM=/path/to/nfpm" >&2
     exit 1
 }
 command -v "$CARGO" >/dev/null 2>&1 || {

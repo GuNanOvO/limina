@@ -95,6 +95,24 @@ run_as_target() {
         "$@"
 }
 
+ensure_user_dir() {
+    path="$1"
+    case "$path" in
+        "$TARGET_HOME"|"$TARGET_HOME"/*) ;;
+        *) return 1 ;;
+    esac
+    [ -d "$TARGET_HOME" ] && [ ! -L "$TARGET_HOME" ] || return 1
+    probe="$path"
+    while [ "$probe" != "$TARGET_HOME" ] && [ "$probe" != "/" ]; do
+        if [ -L "$probe" ]; then return 1; fi
+        if [ -e "$probe" ] && [ ! -d "$probe" ]; then return 1; fi
+        probe="${probe%/*}"
+    done
+    if [ ! -d "$path" ]; then
+        install -d -m 0755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$path"
+    fi
+}
+
 USER_BUS=0
 if [ -n "$TARGET_UID" ] && [ -S "/run/user/$TARGET_UID/bus" ] \
     && command -v sudo >/dev/null 2>&1 \
@@ -141,7 +159,7 @@ fi
 if [ "$USER_BUS" = 1 ] && { [ "$AGENT_WAS_RUNNING" = 1 ] || [ "$BRIDGE_WAS_RUNNING" = 1 ]; }; then
     user_systemctl stop limina-agent.service limina-bridge.service >/dev/null 2>&1 || true
 fi
-if [ -n "$TARGET_UID" ] && command -v pkill >/dev/null 2>&1; then
+if [ "$USER_BUS" = 1 ] && [ -n "$TARGET_UID" ] && command -v pkill >/dev/null 2>&1; then
     pkill -TERM -u "$TARGET_UID" -x limina-agent >/dev/null 2>&1 || true
     pkill -TERM -u "$TARGET_UID" -x limina-bridge >/dev/null 2>&1 || true
     if command -v pgrep >/dev/null 2>&1; then
@@ -162,13 +180,10 @@ if command -v systemctl >/dev/null 2>&1; then
 
     # Preserve the pre-upgrade state. A fresh package install must not enable
     # or start anything; limina-setup performs the explicit first-run step.
-    # The helper is socket-activated; never stop a healthy helper service here.
-    if systemctl is-enabled --quiet limina-helper.socket 2>/dev/null \
-        || systemctl is-active --quiet limina-helper.socket 2>/dev/null; then
-        if systemctl is-enabled --quiet limina-helper.socket 2>/dev/null; then
-            systemctl enable limina-helper.socket >/dev/null 2>&1 || true
-        fi
-        systemctl try-restart limina-helper.socket >/dev/null 2>&1 || true
+    # The helper is socket-activated; daemon-reload is enough for unit metadata
+    # changes, so never restart the socket (Requires= would stop the helper).
+    if systemctl is-enabled --quiet limina-helper.socket 2>/dev/null; then
+        systemctl enable limina-helper.socket >/dev/null 2>&1 || true
     fi
     if systemctl is-enabled --quiet limina-system.service 2>/dev/null \
         || systemctl is-active --quiet limina-system.service 2>/dev/null; then
@@ -179,23 +194,29 @@ fi
 
 if [ -n "$TARGET_USER" ]; then
     KWIN_SRC=/usr/share/limina/kwin/limina-edge
-    if [ -d "$KWIN_SRC" ]; then
-        KWIN_DIR="$TARGET_HOME/.local/share/kwin/scripts/limina-edge"
-        install -d -m 0755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$TARGET_HOME/.local/share/kwin/scripts"
-        install -d -m 0755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$KWIN_DIR"
-        cp -r "$KWIN_SRC/." "$KWIN_DIR/"
+    KWIN_DIR="$TARGET_HOME/.local/share/kwin/scripts/limina-edge"
+    KWIN_CONFIG="$TARGET_HOME/.config"
+    KWIN_SAFE=0
+    if [ -d "$KWIN_SRC" ] && ensure_user_dir "$KWIN_DIR" && ensure_user_dir "$KWIN_CONFIG"; then
+        KWIN_SAFE=1
+        if command -v sudo >/dev/null 2>&1; then
+            run_as_target cp -r "$KWIN_SRC/." "$KWIN_DIR/" || true
+        else
+            cp -r "$KWIN_SRC/." "$KWIN_DIR/" || true
+        fi
         chown -R "$TARGET_USER:$TARGET_GROUP" "$KWIN_DIR"
     fi
 
-    if command -v kwriteconfig6 >/dev/null 2>&1; then
-        KWIN_CONFIG="$TARGET_HOME/.config"
-        install -d -m 0755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$KWIN_CONFIG"
+    if [ "$KWIN_SAFE" = 1 ] && [ ! -L "$KWIN_CONFIG/kwinrc" ] \
+        && command -v kwriteconfig6 >/dev/null 2>&1; then
         if command -v sudo >/dev/null 2>&1; then
             if ! run_as_target kwriteconfig6 --file kwinrc --group Plugins \
                 --key limina-edgeEnabled true >/dev/null 2>&1; then
-                env HOME="$TARGET_HOME" XDG_CONFIG_HOME="$KWIN_CONFIG" \
-                    kwriteconfig6 --file kwinrc --group Plugins \
-                    --key limina-edgeEnabled true >/dev/null 2>&1 || true
+                if [ ! -L "$KWIN_CONFIG/kwinrc" ]; then
+                    env HOME="$TARGET_HOME" XDG_CONFIG_HOME="$KWIN_CONFIG" \
+                        kwriteconfig6 --file kwinrc --group Plugins \
+                        --key limina-edgeEnabled true >/dev/null 2>&1 || true
+                fi
             fi
         else
             env HOME="$TARGET_HOME" XDG_CONFIG_HOME="$KWIN_CONFIG" \

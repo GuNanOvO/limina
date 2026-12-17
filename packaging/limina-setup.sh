@@ -112,6 +112,45 @@ else
     chmod 644 "$ENV_FILE"
 fi
 
+# If an existing env file named a different valid desktop user, preserve that
+# account for every later ownership, KWin and user-unit operation.
+ENV_UID="$(sed -n 's/^LIMINA_TARGET_UID=//p' "$ENV_FILE" | head -n 1 | tr -d '\r')"
+case "$ENV_UID" in
+    ''|0|*[!0-9]*)
+        echo "limina-setup: invalid LIMINA_TARGET_UID in $ENV_FILE" >&2
+        exit 1
+        ;;
+esac
+ENV_PASSWD="$(getent passwd "$ENV_UID" 2>/dev/null || true)"
+ENV_USER="$(printf '%s\n' "$ENV_PASSWD" | cut -d: -f1)"
+ENV_HOME="$(printf '%s\n' "$ENV_PASSWD" | cut -d: -f6)"
+if [ -z "$ENV_USER" ] || [ "$ENV_USER" = root ] || [ -z "$ENV_HOME" ] || [ "$ENV_HOME" = / ]; then
+    echo "limina-setup: LIMINA_TARGET_UID=$ENV_UID does not identify a usable desktop user" >&2
+    exit 1
+fi
+TARGET_UID="$ENV_UID"
+TARGET_USER="$ENV_USER"
+TARGET_HOME="$ENV_HOME"
+TARGET_GROUP="$(id -gn "$TARGET_USER")"
+
+ensure_user_dir() {
+    path="$1"
+    case "$path" in
+        "$TARGET_HOME"|"$TARGET_HOME"/*) ;;
+        *) return 1 ;;
+    esac
+    [ -d "$TARGET_HOME" ] && [ ! -L "$TARGET_HOME" ] || return 1
+    probe="$path"
+    while [ "$probe" != "$TARGET_HOME" ] && [ "$probe" != "/" ]; do
+        if [ -L "$probe" ]; then return 1; fi
+        if [ -e "$probe" ] && [ ! -d "$probe" ]; then return 1; fi
+        probe="${probe%/*}"
+    done
+    if [ ! -d "$path" ]; then
+        install -d -m 0755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$path"
+    fi
+}
+
 systemctl daemon-reload
 # Restart the socket-activated helper listener cleanly and clear any stale
 # socket path. The socket unit is the only long-lived listener now; it starts
@@ -156,18 +195,24 @@ chown "$TARGET_UID" /run/limina/control.sock
 
 if [ -d /usr/share/limina/kwin/limina-edge ]; then
     KWIN_DIR="$TARGET_HOME/.local/share/kwin/scripts/limina-edge"
-    install -d -o "$TARGET_USER" -g "$TARGET_GROUP" "$KWIN_DIR"
-    cp -r /usr/share/limina/kwin/limina-edge/. "$KWIN_DIR/"
-    chown -R "$TARGET_USER:$TARGET_GROUP" "$KWIN_DIR"
-    if command -v kwriteconfig6 >/dev/null 2>&1; then
-        KWIN_CONFIG="$TARGET_HOME/.config"
-        install -d -m755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$KWIN_CONFIG"
-        if ! sudo -u "$TARGET_USER" env HOME="$TARGET_HOME" XDG_CONFIG_HOME="$KWIN_CONFIG" \
-                kwriteconfig6 --file kwinrc --group Plugins --key limina-edgeEnabled true; then
-            env HOME="$TARGET_HOME" XDG_CONFIG_HOME="$KWIN_CONFIG" \
-                kwriteconfig6 --file kwinrc --group Plugins --key limina-edgeEnabled true || true
+    KWIN_CONFIG="$TARGET_HOME/.config"
+    if ensure_user_dir "$KWIN_DIR" && ensure_user_dir "$KWIN_CONFIG"; then
+        if command -v sudo >/dev/null 2>&1; then
+            sudo -u "$TARGET_USER" cp -r /usr/share/limina/kwin/limina-edge/. "$KWIN_DIR/" || true
+        else
+            cp -r /usr/share/limina/kwin/limina-edge/. "$KWIN_DIR/" || true
         fi
-        chown "$TARGET_USER:$TARGET_GROUP" "$KWIN_CONFIG/kwinrc" 2>/dev/null || true
+        chown -R "$TARGET_USER:$TARGET_GROUP" "$KWIN_DIR"
+        if command -v kwriteconfig6 >/dev/null 2>&1 && [ ! -L "$KWIN_CONFIG/kwinrc" ]; then
+            if ! sudo -u "$TARGET_USER" env HOME="$TARGET_HOME" XDG_CONFIG_HOME="$KWIN_CONFIG" \
+                    kwriteconfig6 --file kwinrc --group Plugins --key limina-edgeEnabled true; then
+                if [ ! -L "$KWIN_CONFIG/kwinrc" ]; then
+                    env HOME="$TARGET_HOME" XDG_CONFIG_HOME="$KWIN_CONFIG" \
+                        kwriteconfig6 --file kwinrc --group Plugins --key limina-edgeEnabled true || true
+                fi
+            fi
+            chown "$TARGET_USER:$TARGET_GROUP" "$KWIN_CONFIG/kwinrc" 2>/dev/null || true
+        fi
     fi
 fi
 
