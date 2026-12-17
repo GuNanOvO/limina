@@ -448,6 +448,31 @@ mod canvas_drag_tests {
         assert!(error.is_none(), "canvas error: {error:?}");
         let output = output.expect("canvas frame");
         crate::ui::assert_text_fits_horizontally(&output, "four-device canvas");
+        fn collect_texts(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_texts(shape, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|text| text.ends_with('…')),
+            "long canvas names must be visibly ellipsized, got {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == names[0] || text == names[1]),
+            "untruncated long names must not be painted even under clipping: {texts:?}"
+        );
     }
 
     #[test]

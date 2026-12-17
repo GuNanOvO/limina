@@ -601,8 +601,10 @@ pub(crate) fn layout_view(ui: &mut egui::Ui, model: &mut Model, actions: &Unboun
             );
         }
     } else {
-        layout_legend(ui);
-        ui.add_space(6.0);
+        if nodes.len() >= 2 {
+            layout_legend(ui);
+            ui.add_space(6.0);
+        }
         let reset_network = model.topology_reset_network.clone();
         let reset_target = reset_network
             .as_deref()
@@ -1743,6 +1745,18 @@ mod tests {
         assert!(
             !texts.iter().any(|text| legend_labels.contains(text)),
             "single-device layout must not render the topology legend: {texts:?}"
+        );
+
+        let (mut single_without_local_peer, _) = single_device_model();
+        single_without_local_peer
+            .server
+            .status
+            .local_peer_id
+            .clear();
+        let texts = render_layout_texts(&mut single_without_local_peer, &actions);
+        assert!(
+            !texts.iter().any(|text| legend_labels.contains(text)),
+            "single-node topology with no local peer must not render a legend without a canvas: {texts:?}"
         );
 
         let mut multi = multi_device_model();

@@ -411,6 +411,12 @@ fn capture_widget(
         capture.row,
         capture.slot,
     ));
+    let filter_focus_id = egui::Id::new((
+        "shortcut-capture-filter-focus",
+        id_salt,
+        capture.row,
+        capture.slot,
+    ));
     let mut chosen: Option<Vec<String>> = None;
     let mut finish = false;
     if consume_escape_presses(ui) {
@@ -426,15 +432,10 @@ fn capture_widget(
             let window_focused = ui
                 .ctx()
                 .input(|input| input.viewport().focused != Some(false));
-            let candidate_header_id = ui.make_persistent_id((
-                "shortcut-candidate-panel",
-                id_salt,
-                capture.row,
-                capture.slot,
-            ));
             let filter_focused = ui.ctx().memory(|memory| memory.has_focus(filter_id))
-                && egui::collapsing_header::CollapsingState::load(ui.ctx(), candidate_header_id)
-                    .is_some_and(|state| state.is_open());
+                && ui
+                    .ctx()
+                    .data(|data| data.get_temp::<bool>(filter_focus_id).unwrap_or(false));
             let raw_side_mask = crate::platform::shortcut_modifier_mask(ui.ctx());
             let previous_side_mask = ui.ctx().data_mut(|data| {
                 let previous = data
@@ -557,51 +558,60 @@ fn capture_widget(
                 ui.label(semibold(chord_preview(&capture.captured), BODY_SIZE));
             });
             let mut picked: Option<&'static str> = None;
-            egui::CollapsingHeader::new(semibold(t(Key::SettingsShortcutKeyList), SECONDARY_SIZE))
-                .id_salt((
-                    "shortcut-candidate-panel",
-                    id_salt,
-                    capture.row,
-                    capture.slot,
-                ))
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut capture.filter)
-                            .id(filter_id)
-                            .hint_text(t(Key::SettingsShortcutFilter))
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add_space(4.0);
-                    ui.scope(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                        let groups = shortcut_candidate_groups(&capture.filter);
-                        if groups.is_empty() {
-                            ui.label(secondary(t(Key::SettingsShortcutNoMatches)));
-                        } else {
-                            for (group_index, (group, names)) in groups.into_iter().enumerate() {
-                                if group_index > 0 {
-                                    ui.add_space(6.0);
-                                }
-                                ui.label(semibold(t(group.label()), SECONDARY_SIZE));
-                                ui.horizontal_wrapped(|ui| {
-                                    for name in names {
-                                        let response = AgentApp::borderless_button(
-                                            ui,
-                                            egui::RichText::new(pretty_key(name))
-                                                .size(SECONDARY_SIZE),
-                                            egui::vec2(46.0, 28.0),
-                                        );
-                                        paint_focus_ring(ui, &response);
-                                        if response.clicked() {
-                                            picked = Some(name);
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                    });
+            let candidate_header = egui::CollapsingHeader::new(semibold(
+                t(Key::SettingsShortcutKeyList),
+                SECONDARY_SIZE,
+            ))
+            .id_salt((
+                "shortcut-candidate-panel",
+                id_salt,
+                capture.row,
+                capture.slot,
+            ))
+            .default_open(false)
+            .show(ui, |ui| {
+                let filter_response = ui.add(
+                    egui::TextEdit::singleline(&mut capture.filter)
+                        .id(filter_id)
+                        .hint_text(t(Key::SettingsShortcutFilter))
+                        .desired_width(f32::INFINITY),
+                );
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(filter_focus_id, filter_response.has_focus());
                 });
+                ui.add_space(4.0);
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    let groups = shortcut_candidate_groups(&capture.filter);
+                    if groups.is_empty() {
+                        ui.label(secondary(t(Key::SettingsShortcutNoMatches)));
+                    } else {
+                        for (group_index, (group, names)) in groups.into_iter().enumerate() {
+                            if group_index > 0 {
+                                ui.add_space(6.0);
+                            }
+                            ui.label(semibold(t(group.label()), SECONDARY_SIZE));
+                            ui.horizontal_wrapped(|ui| {
+                                for name in names {
+                                    let response = AgentApp::borderless_button(
+                                        ui,
+                                        egui::RichText::new(pretty_key(name)).size(SECONDARY_SIZE),
+                                        egui::vec2(46.0, 28.0),
+                                    );
+                                    paint_focus_ring(ui, &response);
+                                    if response.clicked() {
+                                        picked = Some(name);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                });
+            });
+            if candidate_header.fully_closed() || candidate_header.body_response.is_none() {
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(filter_focus_id, false));
+            }
             if let Some(name) = picked {
                 chosen = Some(candidate_choice(&capture.captured, name));
                 finish = true;
@@ -622,6 +632,7 @@ fn capture_widget(
         ui.ctx().data_mut(|data| {
             data.remove_temp::<egui::Modifiers>(modifiers_id);
             data.remove_temp::<u8>(side_modifiers_id);
+            data.remove_temp::<bool>(filter_focus_id);
         });
     }
     (chosen, finish)
@@ -812,7 +823,7 @@ fn shortcut_modal_inner_height(screen_height: f32) -> f32 {
 }
 
 fn shortcut_modal_body_height(screen_height: f32, header_height: f32, footer_height: f32) -> f32 {
-    (shortcut_modal_inner_height(screen_height) - header_height - footer_height).max(80.0)
+    (shortcut_modal_inner_height(screen_height) - header_height - footer_height).max(160.0)
 }
 
 fn wrapped_row_count(widths: &[f32], max_width: f32, spacing: f32) -> usize {
@@ -1900,8 +1911,56 @@ mod tests {
         let body = shortcut_modal_body_height(560.0, 80.0, 130.0);
         assert!(body >= 160.0, "body was {body}");
         assert!(80.0 + body + 130.0 <= inner);
+        assert_eq!(shortcut_modal_body_height(560.0, 400.0, 400.0), 160.0);
         assert_eq!(wrapped_row_count(&[150.0, 150.0, 60.0], 400.0, 8.0), 1);
         assert_eq!(wrapped_row_count(&[150.0, 150.0, 60.0], 300.0, 8.0), 2);
+    }
+
+    #[test]
+    fn shortcut_filter_focus_does_not_record_typed_keys() {
+        crate::i18n::set_lang(crate::i18n::Lang::En);
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let filter_id = egui::Id::new(("shortcut-capture-filter", "focus-test", 0, 0));
+        let focus_id = egui::Id::new(("shortcut-capture-filter-focus", "focus-test", 0, 0));
+        ctx.memory_mut(|memory| memory.request_focus(filter_id));
+        ctx.data_mut(|data| data.insert_temp(focus_id, true));
+        let mut capture = ShortcutCapture {
+            row: 0,
+            slot: 0,
+            filter: String::new(),
+            captured: Vec::new(),
+        };
+        let mut result = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(540.0, 560.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::F5,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    result = Some(capture_widget(ui, &mut capture, "focus-test"));
+                });
+            },
+        );
+        let (chosen, finish) = result.expect("capture frame");
+        assert!(chosen.is_none());
+        assert!(!finish);
+        assert!(
+            capture.captured.is_empty(),
+            "typing while the filter is focused must not record a shortcut: {:?}",
+            capture.captured
+        );
     }
 
     #[test]

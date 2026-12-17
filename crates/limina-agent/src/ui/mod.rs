@@ -276,6 +276,33 @@ impl AgentApp {
         }
     }
 
+    fn paint_topbar_shadow(ctx: &egui::Context, rect: egui::Rect) {
+        let shadow = theme::topbar_shadow();
+        let base = shadow.color;
+        let height = 10.0;
+        let bands = 4;
+        let clip = egui::Rect::from_min_max(
+            egui::pos2(rect.left(), rect.bottom()),
+            egui::pos2(rect.right(), rect.bottom() + height),
+        );
+        let painter = ctx
+            .layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::new("limina-topbar-shadow"),
+            ))
+            .with_clip_rect(clip);
+        for index in 0..bands {
+            let t = index as f32 / bands as f32;
+            let alpha = (base.a() as f32 * (1.0 - t)).round().max(1.0) as u8;
+            let color = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
+            let band = egui::Rect::from_min_size(
+                egui::pos2(rect.left(), rect.bottom() + t * height),
+                egui::vec2(rect.width(), height / bands as f32 + 0.5),
+            );
+            painter.rect_filled(band, 0.0, color);
+        }
+    }
+
     fn paint_window_frame(ctx: &egui::Context, focused: bool) {
         let rect = ctx.screen_rect();
         let painter = ctx.layer_painter(egui::LayerId::new(
@@ -693,36 +720,31 @@ impl AgentApp {
         self.sync_toasts(ctx, &mut model);
 
         let show_nav = !matches!(model.view, View::Pairing);
-        let titlebar_shadow = if show_nav {
-            egui::Shadow::NONE
-        } else {
-            theme::topbar_shadow()
-        };
-        egui::TopBottomPanel::top("limina-titlebar")
+        let titlebar = egui::TopBottomPanel::top("limina-titlebar")
             .exact_height(36.0)
             .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(theme::topbar())
-                    .inner_margin(egui::Margin::same(0))
-                    .shadow(titlebar_shadow),
+                    .inner_margin(egui::Margin::same(0)),
             )
             .show(ctx, |ui| {
                 Self::title_bar(ui, ctx, &model, &self.actions, self.native_wayland);
             });
+        let mut topbar_rect = titlebar.response.rect;
         if show_nav {
-            egui::TopBottomPanel::top("limina-nav")
+            let nav = egui::TopBottomPanel::top("limina-nav")
                 .exact_height(44.0)
                 .show_separator_line(false)
                 .frame(
                     egui::Frame::NONE
                         .fill(theme::topbar())
-                        .inner_margin(egui::Margin::same(0))
-                        .shadow(theme::topbar_shadow()),
+                        .inner_margin(egui::Margin::same(0)),
                 )
                 .show(ctx, |ui| {
                     Self::nav_bar(ui, &model, &self.actions);
                 });
+            topbar_rect = nav.response.rect;
         }
         let mut scroll_offset = 0.0_f32;
         egui::CentralPanel::default()
@@ -786,6 +808,7 @@ impl AgentApp {
                     Self::paint_scroll_shadow(ui, body_rect);
                 }
             });
+        Self::paint_topbar_shadow(ctx, topbar_rect);
         self.scroll_offset_y = scroll_offset;
         if model.diagnostics_open && !model.local_log_loaded && !model.local_log_loading {
             model.local_log_loading = true;

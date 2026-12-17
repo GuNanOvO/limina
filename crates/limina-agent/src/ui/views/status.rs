@@ -531,18 +531,26 @@ pub(crate) fn lock_access_label(status: &limina_ipc::Status) -> &'static str {
 
 const STATUS_DIAGNOSTICS_BUTTON_WIDTH: f32 = 96.0;
 
-fn status_header_inline_fits(available_width: f32, title_width: f32) -> bool {
-    title_width + 8.0 + STATUS_DIAGNOSTICS_BUTTON_WIDTH <= available_width
+fn diagnostics_button_width(ui: &egui::Ui) -> f32 {
+    let galley = ui.painter().layout_no_wrap(
+        t(Key::StatusDiagnostics).to_owned(),
+        egui::FontId::new(BODY_SIZE, semibold_family()),
+        ink(),
+    );
+    (galley.size().x + 2.0 * ui.spacing().button_padding.x).max(STATUS_DIAGNOSTICS_BUTTON_WIDTH)
 }
 
-fn diagnostics_button(ui: &mut egui::Ui, model: &mut Model, actions: &UnboundedSender<Action>) {
-    if AgentApp::secondary_button(
-        ui,
-        t(Key::StatusDiagnostics),
-        STATUS_DIAGNOSTICS_BUTTON_WIDTH,
-    )
-    .clicked()
-    {
+fn status_header_inline_fits(available_width: f32, title_width: f32, button_width: f32) -> bool {
+    title_width + 8.0 + button_width <= available_width
+}
+
+fn diagnostics_button(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    actions: &UnboundedSender<Action>,
+    button_width: f32,
+) {
+    if AgentApp::secondary_button(ui, t(Key::StatusDiagnostics), button_width).clicked() {
         model.diagnostics_open = true;
         model.node_log_tail = None;
         model.node_log_loading = true;
@@ -564,18 +572,19 @@ fn status_header(
         egui::FontId::new(29.0, display_family()),
         ink(),
     );
-    if status_header_inline_fits(available, title_galley.size().x) {
+    let button_width = diagnostics_button_width(ui);
+    if status_header_inline_fits(available, title_galley.size().x, button_width) {
         ui.horizontal(|ui| {
             ui.label(display(title, 29.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                diagnostics_button(ui, model, actions);
+                diagnostics_button(ui, model, actions, button_width);
             });
         });
     } else {
         ui.label(display(title, 29.0));
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            diagnostics_button(ui, model, actions);
+            diagnostics_button(ui, model, actions, button_width);
         });
     }
     ui.add_space(6.0);
@@ -695,8 +704,7 @@ fn capture_state_banners(ui: &mut egui::Ui, model: &Model) {
     if let Some(reason) = capture_block_status_text(status) {
         status_notice_banner(ui, &reason, true);
         ui.add_space(10.0);
-    }
-    if capture_enabled_but_inactive(status) {
+    } else if capture_enabled_but_inactive(status) {
         status_notice_banner(ui, t(Key::StatusDetailNotSharing), true);
         ui.add_space(10.0);
     }
@@ -1130,23 +1138,26 @@ impl AgentApp {
         model: &mut Model,
         actions: &UnboundedSender<Action>,
     ) {
+        let home_state = status_home_state(model);
         if model.public_network {
             AgentApp::public_network_warning(ui, model, actions);
             ui.add_space(12.0);
         }
-        if model
-            .server
-            .status
-            .layout_warning
-            .as_deref()
-            .is_some_and(|warning| !warning.trim().is_empty())
-        {
-            layout_warning_banner(ui);
-            ui.add_space(12.0);
+        if home_state != StatusHomeState::Offline {
+            if model
+                .server
+                .status
+                .layout_warning
+                .as_deref()
+                .is_some_and(|warning| !warning.trim().is_empty())
+            {
+                layout_warning_banner(ui);
+                ui.add_space(12.0);
+            }
+            capture_state_banners(ui, model);
+            connection_issue_banner(ui, model);
         }
-        capture_state_banners(ui, model);
-        connection_issue_banner(ui, model);
-        match status_home_state(model) {
+        match home_state {
             StatusHomeState::Offline => offline_status_view(ui, model, actions),
             StatusHomeState::Welcome => welcome_status_view(ui, model, actions),
             StatusHomeState::SingleDevice => single_device_status_view(ui, model, actions),
@@ -1533,6 +1544,7 @@ mod tests {
         AgentApp::install_style(&ctx);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
         let mut model = Model::default();
+        model.server.status.local_peer_id = "01".repeat(16);
         model.server.status.layout_warning =
             Some("reported display geometry does not match the current topology".to_owned());
         for lang in [Lang::En, Lang::Zh] {
@@ -1684,6 +1696,12 @@ mod tests {
             centers.iter().any(|(text, _)| text == secure),
             "single-device status must surface the real block reason: {centers:?}"
         );
+        assert!(
+            !centers
+                .iter()
+                .any(|(text, _)| text == t(Key::StatusDetailNotSharing)),
+            "blocked capture must not also show the generic not-sharing banner: {centers:?}"
+        );
     }
 
     #[test]
@@ -1717,6 +1735,43 @@ mod tests {
                 .iter()
                 .any(|(text, _)| text == t(Key::StatusEffectiveOff)),
             "effective sharing state missing: {centers:?}"
+        );
+    }
+
+    #[test]
+    fn offline_status_hides_stale_warning_and_block_banners() {
+        set_lang(Lang::En);
+        let mut model = Model::default();
+        model.server.status.layout_warning = Some("stale layout warning".to_owned());
+        model.server.status.capture = "on".to_owned();
+        model.server.status.session = "blocked".to_owned();
+        model.server.status.capture_block_reason = Some("admin_window".to_owned());
+        let (actions, _received) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 1000.0));
+        let output = status_frame(&ctx, screen, &mut model, &actions, Vec::new());
+        let mut centers = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_centers(&clipped.shape, &mut centers);
+        }
+        assert!(
+            !centers
+                .iter()
+                .any(|(text, _)| text == t(Key::StatusLayoutWarning)),
+            "offline status must not show stale layout warnings: {centers:?}"
+        );
+        assert!(
+            !centers
+                .iter()
+                .any(|(text, _)| text == capture_block_message("admin_window")),
+            "offline status must not show stale capture blockers: {centers:?}"
+        );
+        assert!(
+            !centers
+                .iter()
+                .any(|(text, _)| text == t(Key::StatusDetailNotSharing)),
+            "offline status must not show stale not-sharing copy: {centers:?}"
         );
     }
 
@@ -1799,8 +1854,39 @@ mod tests {
     #[test]
     fn narrow_status_header_and_focus_map_stay_within_bounds() {
         set_lang(Lang::En);
-        assert!(!status_header_inline_fits(220.0, 180.0));
-        assert!(status_header_inline_fits(520.0, 180.0));
+        assert!(!status_header_inline_fits(220.0, 180.0, 96.0));
+        assert!(status_header_inline_fits(520.0, 180.0, 96.0));
+        let ctx = egui::Context::default();
+        AgentApp::install_style(&ctx);
+        let mut title_width = 0.0_f32;
+        let mut button_width = 0.0_f32;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                title_width = ui
+                    .painter()
+                    .layout_no_wrap(
+                        t(Key::StatusTitleThisScreen).to_owned(),
+                        egui::FontId::new(29.0, display_family()),
+                        ink(),
+                    )
+                    .size()
+                    .x;
+                let text_width = ui
+                    .painter()
+                    .layout_no_wrap(
+                        t(Key::StatusDiagnostics).to_owned(),
+                        egui::FontId::new(BODY_SIZE, semibold_family()),
+                        ink(),
+                    )
+                    .size()
+                    .x;
+                button_width = (text_width + 2.0 * ui.spacing().button_padding.x).max(96.0);
+            });
+        });
+        assert!(
+            !status_header_inline_fits(508.0, title_width, button_width),
+            "540px content width must stack the measured diagnostics button: title={title_width}, button={button_width}"
+        );
         let mut model = online_multi_model();
         model.server.status.local_name =
             Some("Studio workstation with an extremely long descriptive name".to_owned());

@@ -19,7 +19,7 @@ use clap::{Parser, ValueEnum};
 use egui_winit::winit::{
     application::ApplicationHandler,
     dpi::PhysicalPosition,
-    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     window::{Window, WindowId},
 };
@@ -56,7 +56,7 @@ struct Args {
     /// Use the GPU OpenGL context (default; retained for compatibility).
     #[arg(long, conflicts_with = "software_gl")]
     hardware_gl: bool,
-    /// Use software OpenGL rendering; also honors LIBGL_ALWAYS_SOFTWARE=1.
+    /// Use software OpenGL rendering on Linux (Wayland/X11); also honors LIBGL_ALWAYS_SOFTWARE=1.
     #[arg(long)]
     software_gl: bool,
     /// Start hidden in the tray. Used by the login autostart entry; a plain
@@ -142,6 +142,7 @@ struct WinitApp {
     shortcuts: platform::ShortcutsInhibitor,
     capture_active: bool,
     last_capture_activity: Instant,
+    scroll_normalizer: ScrollNormalizer,
     pending_repaint: Option<Instant>,
     pending_size_save: Option<Instant>,
     pending_show: bool,
@@ -173,7 +174,6 @@ const LINE_SCROLL_SPEED: f32 = 40.0;
 const TARGET_WHEEL_PIXELS: f32 = 110.0;
 const WINDOWS_DEFAULT_WHEEL_LINES: u32 = 3;
 const WINDOWS_MAX_WHEEL_LINES: u32 = 20;
-const WAYLAND_STEP_PIXELS: f32 = 15.0;
 const WAYLAND_STANDARD_STEP_MIN: f32 = 10.0;
 const WAYLAND_STANDARD_STEP_MAX: f32 = 40.0;
 
@@ -192,53 +192,104 @@ fn effective_wheel_lines(lines: u32) -> u32 {
     }
 }
 
-/// Normalize wheel deltas before egui_winit converts them to UI points.
-///
-/// A normal mouse-wheel notch should move roughly 100-120 logical pixels:
-/// - Windows reports one notch as `LineDelta(1.0)`; multiplying by the
-///   system `SPI_GETWHEELSCROLLLINES` (default 3) yields ~120 px with egui's
-///   40 px/line speed.
-/// - X11/Wayland `LineDelta(1.0)` is scaled to ~110 px.
-/// - Wayland with sctk 0.19 emits `PixelDelta` micro-steps (~15 pt/notch)
-///   instead of discrete lines. Standard one-axis steps are converted to the
-///   equivalent line delta so a notch moves ~110 px (~7.3× on a 15 pt step,
-///   since 4-5× still fell short of the native 100-120 px target); small or
-///   multi-axis touchpad streams pass through untouched so smooth scrolling is
-///   preserved.
-fn normalize_scroll_delta(
-    delta: MouseScrollDelta,
-    platform: ScrollPlatform,
-    pixels_per_point: f32,
-    wheel_lines: u32,
-) -> MouseScrollDelta {
-    let ppp = pixels_per_point.max(0.01);
-    match delta {
-        MouseScrollDelta::LineDelta(x, y) => match platform {
-            ScrollPlatform::Windows => {
-                let factor = effective_wheel_lines(wheel_lines) as f32;
-                MouseScrollDelta::LineDelta(x * factor, y * factor)
+#[derive(Debug, Default)]
+struct ScrollNormalizer {
+    wayland_pixel_gesture: bool,
+    last_wayland_pixel: Option<Instant>,
+}
+
+impl ScrollNormalizer {
+    /// Normalize wheel deltas before egui_winit converts them to UI points.
+    ///
+    /// A normal mouse-wheel notch should move roughly 100-120 logical pixels:
+    /// - Windows reports one notch as `LineDelta(1.0)`; multiplying by the
+    ///   system `SPI_GETWHEELSCROLLLINES` (default 3) yields ~120 px with egui's
+    ///   40 px/line speed.
+    /// - X11/Wayland `LineDelta(1.0)` is scaled to ~110 px.
+    /// - Wayland mouse wheels normally arrive as `LineDelta` (winit prefers the
+    ///   discrete value); `PixelDelta` is also emitted by touchpads. A single
+    ///   isolated single-axis pixel step is normalized to a fixed 110 px notch,
+    ///   while started/continuous touchpad gestures and rapid pixel streams
+    ///   pass through untouched.
+    fn normalize(
+        &mut self,
+        delta: MouseScrollDelta,
+        platform: ScrollPlatform,
+        pixels_per_point: f32,
+        wheel_lines: u32,
+        phase: TouchPhase,
+        now: Instant,
+    ) -> MouseScrollDelta {
+        let ppp = pixels_per_point.max(0.01);
+        match delta {
+            MouseScrollDelta::LineDelta(x, y) => {
+                self.wayland_pixel_gesture = false;
+                self.last_wayland_pixel = None;
+                match platform {
+                    ScrollPlatform::Windows => {
+                        let factor = effective_wheel_lines(wheel_lines) as f32;
+                        MouseScrollDelta::LineDelta(x * factor, y * factor)
+                    }
+                    ScrollPlatform::Wayland | ScrollPlatform::Other => {
+                        let factor = TARGET_WHEEL_PIXELS / LINE_SCROLL_SPEED;
+                        MouseScrollDelta::LineDelta(x * factor, y * factor)
+                    }
+                }
             }
-            ScrollPlatform::Wayland | ScrollPlatform::Other => {
-                let factor = TARGET_WHEEL_PIXELS / LINE_SCROLL_SPEED;
-                MouseScrollDelta::LineDelta(x * factor, y * factor)
+            MouseScrollDelta::PixelDelta(position) => {
+                if platform != ScrollPlatform::Wayland {
+                    return MouseScrollDelta::PixelDelta(position);
+                }
+                let logical_x = position.x as f32 / ppp;
+                let logical_y = position.y as f32 / ppp;
+                let magnitude = logical_x.abs().max(logical_y.abs());
+                let minor = logical_x.abs().min(logical_y.abs());
+                let is_standard_step = (WAYLAND_STANDARD_STEP_MIN..=WAYLAND_STANDARD_STEP_MAX)
+                    .contains(&magnitude)
+                    && minor <= magnitude * 0.35;
+                match phase {
+                    TouchPhase::Started => {
+                        // A started Wayland pointer axis gesture is a touchpad
+                        // or high-resolution device stream, never a notch.
+                        self.wayland_pixel_gesture = true;
+                        self.last_wayland_pixel = Some(now);
+                        return MouseScrollDelta::PixelDelta(position);
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        self.wayland_pixel_gesture = false;
+                        self.last_wayland_pixel = Some(now);
+                        return MouseScrollDelta::PixelDelta(position);
+                    }
+                    TouchPhase::Moved => {}
+                }
+                let rapid = self.last_wayland_pixel.is_some_and(|last| {
+                    now.saturating_duration_since(last) < Duration::from_millis(35)
+                });
+                self.last_wayland_pixel = Some(now);
+                if self.wayland_pixel_gesture || rapid {
+                    self.wayland_pixel_gesture = true;
+                    return MouseScrollDelta::PixelDelta(position);
+                }
+                if is_standard_step {
+                    let lines = TARGET_WHEEL_PIXELS / LINE_SCROLL_SPEED;
+                    let x = if logical_x > 0.0 {
+                        lines
+                    } else if logical_x < 0.0 {
+                        -lines
+                    } else {
+                        0.0
+                    };
+                    let y = if logical_y > 0.0 {
+                        lines
+                    } else if logical_y < 0.0 {
+                        -lines
+                    } else {
+                        0.0
+                    };
+                    return MouseScrollDelta::LineDelta(x, y);
+                }
+                MouseScrollDelta::PixelDelta(position)
             }
-        },
-        MouseScrollDelta::PixelDelta(position) => {
-            if platform != ScrollPlatform::Wayland {
-                return MouseScrollDelta::PixelDelta(position);
-            }
-            let logical_x = position.x as f32 / ppp;
-            let logical_y = position.y as f32 / ppp;
-            let magnitude = logical_x.abs().max(logical_y.abs());
-            let minor = logical_x.abs().min(logical_y.abs());
-            let is_standard_step = (WAYLAND_STANDARD_STEP_MIN..=WAYLAND_STANDARD_STEP_MAX)
-                .contains(&magnitude)
-                && minor <= magnitude * 0.35;
-            if !is_standard_step {
-                return MouseScrollDelta::PixelDelta(position);
-            }
-            let scale = (TARGET_WHEEL_PIXELS / LINE_SCROLL_SPEED) / WAYLAND_STEP_PIXELS;
-            MouseScrollDelta::LineDelta(logical_x * scale, logical_y * scale)
         }
     }
 }
@@ -318,6 +369,7 @@ impl WinitApp {
             shortcuts: platform::ShortcutsInhibitor::new(),
             capture_active: false,
             last_capture_activity: Instant::now(),
+            scroll_normalizer: ScrollNormalizer::default(),
             pending_repaint: None,
             pending_size_save: None,
             pending_show: initially_visible,
@@ -826,7 +878,7 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
             } if self.handle_resize_press(&window) => return,
             _ => {}
         }
-        if let WindowEvent::MouseWheel { delta, .. } = &mut event {
+        if let WindowEvent::MouseWheel { delta, phase, .. } = &mut event {
             let platform = if cfg!(windows) {
                 ScrollPlatform::Windows
             } else if self.app.is_native_wayland() {
@@ -840,7 +892,14 @@ impl ApplicationHandler<ShellEvent> for WinitApp {
             } else {
                 WINDOWS_DEFAULT_WHEEL_LINES
             };
-            *delta = normalize_scroll_delta(*delta, platform, pixels_per_point, wheel_lines);
+            *delta = self.scroll_normalizer.normalize(
+                *delta,
+                platform,
+                pixels_per_point,
+                wheel_lines,
+                *phase,
+                Instant::now(),
+            );
         }
         if let Some(state) = self.egui_state.as_mut() {
             let response = state.on_window_event(&window, &event);
@@ -925,6 +984,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     enable_per_monitor_v2();
     let log = init_logging();
     let args = Args::parse();
+    #[cfg(not(unix))]
+    if args.software_gl {
+        return Err("--software-gl is supported only on Linux/Unix builds".into());
+    }
     let has_wayland = cfg!(unix) && std::env::var_os("WAYLAND_DISPLAY").is_some();
     // Native Wayland is the default on Wayland sessions; --x11 selects
     // X11/XWayland explicitly. Native Wayland + software GL is the stable path
@@ -1147,29 +1210,53 @@ fn enable_per_monitor_v2() {
 mod tests {
     use super::{
         Args, BackendSelection, LINE_SCROLL_SPEED, MouseScrollDelta, PhysicalPosition,
-        ScrollPlatform, WINDOWS_DEFAULT_WHEEL_LINES, effective_wheel_lines,
-        hidden_window_should_show, normalize_scroll_delta, scroll_delta_logical_points,
+        ScrollNormalizer, ScrollPlatform, TouchPhase, WINDOWS_DEFAULT_WHEEL_LINES,
+        effective_wheel_lines, hidden_window_should_show, scroll_delta_logical_points,
         select_backend,
     };
     use clap::Parser;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn wheel_line_delta_moves_about_110_to_120_logical_pixels() {
         assert_eq!(LINE_SCROLL_SPEED, 40.0);
+        let now = Instant::now();
         let notch = MouseScrollDelta::LineDelta(0.0, 1.0);
-        let wayland = normalize_scroll_delta(notch, ScrollPlatform::Wayland, 1.0, 3);
+        let mut normalizer = ScrollNormalizer::default();
+        let wayland = normalizer.normalize(
+            notch,
+            ScrollPlatform::Wayland,
+            1.0,
+            3,
+            TouchPhase::Moved,
+            now,
+        );
         let (_, wayland_y) = scroll_delta_logical_points(wayland, 1.0);
         assert!(
             (100.0..=120.0).contains(&wayland_y),
             "Wayland line notch moved {wayland_y}px"
         );
-        let windows = normalize_scroll_delta(notch, ScrollPlatform::Windows, 1.0, 3);
+        let windows = normalizer.normalize(
+            notch,
+            ScrollPlatform::Windows,
+            1.0,
+            3,
+            TouchPhase::Moved,
+            now,
+        );
         let (_, windows_y) = scroll_delta_logical_points(windows, 1.0);
         assert!(
             (100.0..=120.0).contains(&windows_y),
             "Windows 3-line notch moved {windows_y}px"
         );
-        let windows_five = normalize_scroll_delta(notch, ScrollPlatform::Windows, 1.0, 5);
+        let windows_five = normalizer.normalize(
+            notch,
+            ScrollPlatform::Windows,
+            1.0,
+            5,
+            TouchPhase::Moved,
+            now,
+        );
         let (_, windows_five_y) = scroll_delta_logical_points(windows_five, 1.0);
         assert_eq!(windows_five_y, 200.0);
         assert_eq!(effective_wheel_lines(0), WINDOWS_DEFAULT_WHEEL_LINES);
@@ -1178,27 +1265,78 @@ mod tests {
 
     #[test]
     fn wayland_pixel_steps_are_compensated_without_accelerating_touchpads() {
+        let now = Instant::now();
+        for step in [10.0, 15.0, 20.0, 30.0, 40.0] {
+            let mut normalizer = ScrollNormalizer::default();
+            let delta = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -step));
+            let normalized = normalizer.normalize(
+                delta,
+                ScrollPlatform::Wayland,
+                1.0,
+                3,
+                TouchPhase::Moved,
+                now,
+            );
+            let (_, y) = scroll_delta_logical_points(normalized, 1.0);
+            assert!(
+                (100.0..=120.0).contains(&y.abs()),
+                "isolated Wayland {step}pt step moved {y}px"
+            );
+        }
         for ppp in [1.0_f32, 1.25, 1.5] {
-            let physical = 15.0 * f64::from(ppp);
-            let delta = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -physical));
-            let normalized = normalize_scroll_delta(delta, ScrollPlatform::Wayland, ppp, 3);
+            let mut normalizer = ScrollNormalizer::default();
+            let delta =
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -15.0 * f64::from(ppp)));
+            let normalized = normalizer.normalize(
+                delta,
+                ScrollPlatform::Wayland,
+                ppp,
+                3,
+                TouchPhase::Moved,
+                now,
+            );
             let (_, y) = scroll_delta_logical_points(normalized, ppp);
             assert!(
                 (100.0..=120.0).contains(&y.abs()),
                 "Wayland pixel notch at {ppp}× moved {y}px"
             );
         }
+        let mut normalizer = ScrollNormalizer::default();
+        for (offset_ms, step, phase) in [
+            (0, 15.0, TouchPhase::Started),
+            (8, 30.0, TouchPhase::Moved),
+            (17, 24.0, TouchPhase::Moved),
+            (26, 18.0, TouchPhase::Ended),
+        ] {
+            let delta = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, -step));
+            let normalized = normalizer.normalize(
+                delta,
+                ScrollPlatform::Wayland,
+                1.0,
+                3,
+                phase,
+                now + Duration::from_millis(offset_ms),
+            );
+            assert_eq!(
+                normalized, delta,
+                "touchpad frame {step}pt at {offset_ms}ms must pass through"
+            );
+        }
         let fine = MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.5, -2.0));
-        let normalized = normalize_scroll_delta(fine, ScrollPlatform::Wayland, 1.0, 3);
+        let mut normalizer = ScrollNormalizer::default();
+        let normalized = normalizer.normalize(
+            fine,
+            ScrollPlatform::Wayland,
+            1.0,
+            3,
+            TouchPhase::Moved,
+            now,
+        );
         assert_eq!(normalized, fine, "fine touchpad stream must pass through");
-        assert_eq!(
-            normalize_scroll_delta(fine, ScrollPlatform::Other, 1.0, 3),
-            fine
-        );
-        assert_eq!(
-            normalize_scroll_delta(fine, ScrollPlatform::Windows, 1.0, 3),
-            fine
-        );
+        for platform in [ScrollPlatform::Other, ScrollPlatform::Windows] {
+            let normalized = normalizer.normalize(fine, platform, 1.0, 3, TouchPhase::Moved, now);
+            assert_eq!(normalized, fine);
+        }
     }
 
     #[test]
