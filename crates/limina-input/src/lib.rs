@@ -50,7 +50,25 @@ const KEY_SUSPEND: u16 = 205;
 pub enum DeviceClass {
     Keyboard,
     Pointer,
+    /// A pure absolute pointer (touchpad/touchscreen) that can be monitored
+    /// for local activity but must not be grabbed as a relative capture
+    /// device because evdev capture forwards relative axes only.
+    Touchpad,
     Other,
+}
+
+impl DeviceClass {
+    /// Whether capture may grab devices of this class as relative input
+    /// sources. Touchpads stay monitor-only even while their activity
+    /// preempts a remote lease.
+    pub const fn is_capturable(self) -> bool {
+        matches!(self, Self::Keyboard | Self::Pointer)
+    }
+
+    /// Whether local monitoring may watch devices of this class.
+    pub const fn is_monitorable(self) -> bool {
+        !matches!(self, Self::Other)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1997,6 +1997,7 @@ dependencies = [
  "evdev",
  "limina-proto",
  "rustix 1.1.6",
+ "tempfile",
  "tokio",
  "windows-sys 0.61.2",
 ]

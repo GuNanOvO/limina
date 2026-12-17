@@ -1,6 +1,7 @@
 //! Unix helper backend: socket activation, capture/prewarm state, local
 //! monitoring, input injection, and the X11 absolute-pointer fallback.
 
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io;
 use std::os::fd::{FromRawFd, RawFd};
@@ -101,6 +102,17 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 const SD_LISTEN_FDS_START: RawFd = 3;
 const LOCAL_POINTER_ACTIVITY_INTERVAL: Duration = Duration::from_millis(40);
+const MONITOR_RETRY_BASE: Duration = Duration::from_millis(500);
+const MONITOR_RETRY_MAX: Duration = Duration::from_secs(30);
+
+fn discover_capturable() -> io::Result<Vec<limina_input::DeviceInfo>> {
+    discover().map(|devices| {
+        devices
+            .into_iter()
+            .filter(|info| info.class.is_capturable())
+            .collect()
+    })
+}
 
 fn local_pointer_activity_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|last| {
@@ -192,7 +204,7 @@ fn gid_for_name(name: &str) -> Option<u32> {
 fn start_prewarm(tx: &mpsc::Sender<(Option<PreparedCapture>, bool)>) {
     let tx = tx.clone();
     tokio::task::spawn_blocking(move || {
-        let result = match discover() {
+        let result = match discover_capturable() {
             Ok(devices) if devices.is_empty() => (None, true),
             Ok(devices) => (Capture::prepare(&devices).ok(), false),
             Err(_) => (None, false),
@@ -249,10 +261,14 @@ struct ClientState {
     prewarm_pending: bool,
     grab_requested: bool,
     capture_events: Option<mpsc::Receiver<InputEvent>>,
+    capture_replay: VecDeque<InputEvent>,
+    capture_keys: BTreeSet<u16>,
     monitor: Option<LocalMonitor>,
     local_activity: Option<mpsc::Receiver<LocalMonitorEvent>>,
     last_local_pointer_activity: Option<Instant>,
     monitor_requested: bool,
+    monitor_retry: Option<mpsc::Receiver<()>>,
+    monitor_retry_attempt: u32,
     /// Latest confidently observed physical input-device presence. `None`
     /// means unknown after a monitor failure, discovery error, or stop.
     input_presence: Option<bool>,
@@ -320,7 +336,7 @@ impl Session for UnixBackend {
             prepared_new = self.prewarm_rx.recv() => {
                 handle_prewarm_complete(state, &self.out, prepared_new).await;
             }
-            event = next_channel_event(&mut state.capture_events) => {
+            event = next_capture_event(&mut state.capture_replay, &mut state.capture_events) => {
                 if !handle_capture_event(state, &self.out, event).await {
                     return Ok(Step::Stop);
                 }
@@ -331,6 +347,12 @@ impl Session for UnixBackend {
             activity = next_channel_event(&mut state.local_activity) => {
                 if !handle_local_activity(state, &self.out, activity).await {
                     return Ok(Step::Stop);
+                }
+            }
+            retry = next_channel_event(&mut state.monitor_retry) => {
+                state.monitor_retry = None;
+                if retry.is_some() && state.monitor_requested {
+                    retry_monitor_local(state, &self.out).await;
                 }
             }
         }
@@ -374,6 +396,115 @@ async fn next_channel_event<T>(events: &mut Option<mpsc::Receiver<T>>) -> Option
     match events.as_mut() {
         Some(events) => events.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+async fn next_capture_event(
+    replay: &mut VecDeque<InputEvent>,
+    events: &mut Option<mpsc::Receiver<InputEvent>>,
+) -> Option<InputEvent> {
+    if let Some(event) = replay.pop_front() {
+        return Some(event);
+    }
+    next_channel_event(events).await
+}
+
+/// Drop buffered capture events on pause without losing releases for keys the
+/// daemon already saw pressed. Presses still sitting in the channel were never
+/// forwarded and are discarded; releases whose press was forwarded are queued
+/// ahead of the next capture event so the remote target releases them.
+fn drain_capture_events(
+    events: &mut mpsc::Receiver<InputEvent>,
+    capture_keys: &mut BTreeSet<u16>,
+    replay: &mut VecDeque<InputEvent>,
+) {
+    let mut released = false;
+    while let Ok(event) = events.try_recv() {
+        if event.kind != 1 || event.value != 0 {
+            continue;
+        }
+        if capture_keys.remove(&event.code) {
+            replay.push_back(event);
+            released = true;
+        }
+    }
+    if released {
+        replay.push_back(InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        });
+    }
+}
+
+fn schedule_monitor_retry(state: &mut ClientState) {
+    if state.monitor_retry.is_some() {
+        return;
+    }
+    let shift = state.monitor_retry_attempt.min(6);
+    state.monitor_retry_attempt = state.monitor_retry_attempt.saturating_add(1);
+    let delay = MONITOR_RETRY_BASE
+        .saturating_mul(1u32 << shift)
+        .min(MONITOR_RETRY_MAX);
+    let (tx, rx) = mpsc::channel(1);
+    state.monitor_retry = Some(rx);
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let _ = tx.send(()).await;
+    });
+}
+
+async fn start_monitor_state(state: &mut ClientState) -> Result<bool, String> {
+    match discover() {
+        Ok(devices) => {
+            let present = !devices.is_empty();
+            // Start the monitor even with no devices yet: its event-driven
+            // `/dev/input` watcher adopts hotplugged devices without periodic
+            // rescans and keeps the same activity channel alive.
+            match LocalMonitor::start(&devices).await {
+                Ok(mut new_monitor) => {
+                    state.local_activity = new_monitor.take_activity();
+                    state.last_local_pointer_activity = None;
+                    state.monitor = Some(new_monitor);
+                    state.input_presence = Some(present);
+                    Ok(present)
+                }
+                Err(err) => Err(format!("monitor failed: {err}")),
+            }
+        }
+        Err(err) => Err(format!("discover failed: {err}")),
+    }
+}
+
+async fn retry_monitor_local(state: &mut ClientState, out: &mpsc::Sender<WireMessage>) {
+    if !state.monitor_requested || state.monitor.is_some() {
+        return;
+    }
+    if let Some(mut old) = state.monitor.take() {
+        old.stop();
+    }
+    state.local_activity = None;
+    state.last_local_pointer_activity = None;
+    state.input_presence = None;
+    match start_monitor_state(state).await {
+        Ok(present) => {
+            state.monitor_retry_attempt = 0;
+            for frame in [
+                WireMessage::MonitorReady,
+                WireMessage::InputPresence { present },
+            ] {
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(2), out.send(frame)).await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(%err, "local activity monitor retry failed");
+            schedule_monitor_retry(state);
+        }
     }
 }
 
@@ -434,10 +565,14 @@ pub(crate) async fn handle_client(stream: UnixStream) -> io::Result<()> {
         prewarm_pending: false,
         grab_requested: false,
         capture_events: None,
+        capture_replay: VecDeque::new(),
+        capture_keys: BTreeSet::new(),
         monitor: None,
         local_activity: None,
         last_local_pointer_activity: None,
         monitor_requested: false,
+        monitor_retry: None,
+        monitor_retry_attempt: 0,
         input_presence: None,
     };
     let mut watchdog_tick = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -462,7 +597,7 @@ async fn handle_warmup(state: &mut ClientState) -> Reply {
         }
     }
     if state.prepared.is_none() {
-        if let Ok(devices) = discover() {
+        if let Ok(devices) = discover_capturable() {
             if devices.is_empty() {
                 state.no_input_until = Some(Instant::now() + Duration::from_secs(5));
             } else {
@@ -538,7 +673,7 @@ async fn handle_grab(state: &mut ClientState) -> Reply {
             Ok(capture) => Ok(capture),
             Err(err) => {
                 tracing::warn!(%err, "prepared capture failed; re-discovering");
-                match discover() {
+                match discover_capturable() {
                     Ok(devices) if devices.is_empty() => {
                         state.no_input_until = Some(Instant::now() + Duration::from_secs(5));
                         return Reply::error("no keyboard or pointer found");
@@ -549,7 +684,7 @@ async fn handle_grab(state: &mut ClientState) -> Reply {
             }
         }
     } else {
-        match discover() {
+        match discover_capturable() {
             Ok(devices) if devices.is_empty() => {
                 state.no_input_until = Some(Instant::now() + Duration::from_secs(5));
                 return Reply::error("no keyboard or pointer found");
@@ -590,7 +725,7 @@ async fn pause_capture(state: &mut ClientState, release_keys: bool) -> Reply {
         let _ = capture.pause().await;
     }
     if let Some(events) = state.capture_events.as_mut() {
-        while events.try_recv().is_ok() {}
+        drain_capture_events(events, &mut state.capture_keys, &mut state.capture_replay);
     }
     if state.capture.is_none()
         && !state.prewarm_pending
@@ -612,37 +747,29 @@ async fn handle_monitor_local(state: &mut ClientState) -> Reply {
     state.local_activity = None;
     state.last_local_pointer_activity = None;
     state.monitor_requested = true;
+    state.monitor_retry = None;
+    state.monitor_retry_attempt = 0;
     state.input_presence = None;
-    match discover() {
-        Ok(devices) => {
-            let present = !devices.is_empty();
-            // Start the monitor even with no devices yet: its event-driven
-            // `/dev/input` watcher adopts hotplugged devices without periodic
-            // rescans and keeps the same activity channel alive.
-            match LocalMonitor::start(&devices).await {
-                Ok(mut new_monitor) => {
-                    state.local_activity = new_monitor.take_activity();
-                    state.last_local_pointer_activity = None;
-                    state.monitor = Some(new_monitor);
-                    state.input_presence = Some(present);
-                    monitor_local_ready_reply(
-                        if present {
-                            "monitoring local input"
-                        } else {
-                            "monitor ready; no local devices"
-                        },
-                        present,
-                    )
-                }
-                Err(err) => Reply::error(format!("monitor failed: {err}")),
-            }
+    match start_monitor_state(state).await {
+        Ok(present) => monitor_local_ready_reply(
+            if present {
+                "monitoring local input"
+            } else {
+                "monitor ready; no local devices"
+            },
+            present,
+        ),
+        Err(message) => {
+            schedule_monitor_retry(state);
+            Reply::error(message)
         }
-        Err(err) => Reply::error(format!("discover failed: {err}")),
     }
 }
 
 async fn handle_monitor_stop(state: &mut ClientState) -> Reply {
     state.monitor_requested = false;
+    state.monitor_retry = None;
+    state.monitor_retry_attempt = 0;
     if let Some(mut old) = state.monitor.take() {
         old.stop();
     }
@@ -782,6 +909,10 @@ async fn handle_capture_event(
             let mut events = Vec::with_capacity(32);
             events.push(event);
             while events.len() < 64 {
+                if let Some(event) = state.capture_replay.pop_front() {
+                    events.push(event);
+                    continue;
+                }
                 match state
                     .capture_events
                     .as_mut()
@@ -791,14 +922,28 @@ async fn handle_capture_event(
                     None => break,
                 }
             }
-            if tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                out.send(WireMessage::Events { events }),
-            )
-            .await
-            .is_err()
-            {
+            let key_updates: Vec<(u16, i32)> = events
+                .iter()
+                .filter(|event| event.kind == 1)
+                .map(|event| (event.code, event.value))
+                .collect();
+            let sent = matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    out.send(WireMessage::Events { events }),
+                )
+                .await,
+                Ok(Ok(()))
+            );
+            if !sent {
                 return false;
+            }
+            for (code, value) in key_updates {
+                if value == 0 {
+                    state.capture_keys.remove(&code);
+                } else {
+                    state.capture_keys.insert(code);
+                }
             }
         }
         None => {
@@ -858,13 +1003,15 @@ async fn handle_local_activity(
             if present {
                 state.no_input_until = None;
             }
-            let frames = tick_presence_plan(state.input_presence, state.monitor.is_some(), present);
+            // A device transition is not monitor loss: the monitor task is
+            // still healthy and will keep reporting on the same channel.
+            let frames = tick_presence_plan(state.input_presence, false, present);
             state.input_presence = Some(present);
             for frame in frames {
-                if tokio::time::timeout(std::time::Duration::from_secs(2), out.send(frame))
-                    .await
-                    .is_err()
-                {
+                if !matches!(
+                    tokio::time::timeout(std::time::Duration::from_secs(2), out.send(frame)).await,
+                    Ok(Ok(()))
+                ) {
                     return false;
                 }
             }
@@ -874,15 +1021,18 @@ async fn handle_local_activity(
             state.last_local_pointer_activity = None;
             state.monitor = None;
             state.input_presence = None;
-            if state.monitor_requested
-                && tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    out.send(WireMessage::MonitorLost),
-                )
-                .await
-                .is_err()
-            {
-                return false;
+            if state.monitor_requested {
+                if !matches!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        out.send(WireMessage::MonitorLost),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    return false;
+                }
+                schedule_monitor_retry(state);
             }
         }
     }
@@ -950,14 +1100,140 @@ mod tests {
                 prewarm_pending,
                 grab_requested,
                 capture_events: None,
+                capture_replay: VecDeque::new(),
+                capture_keys: BTreeSet::new(),
                 monitor: None,
                 local_activity: None,
                 last_local_pointer_activity: None,
                 monitor_requested: false,
+                monitor_retry: None,
+                monitor_retry_attempt: 0,
                 input_presence: None,
             },
             prewarm_rx,
         )
+    }
+
+    #[test]
+    fn pause_drain_replays_release_for_forwarded_key_only() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let release = InputEvent {
+            kind: 1,
+            code: 30,
+            value: 0,
+        };
+        let unsent_press = InputEvent {
+            kind: 1,
+            code: 31,
+            value: 1,
+        };
+        let unsent_release = InputEvent {
+            kind: 1,
+            code: 31,
+            value: 0,
+        };
+        tx.try_send(release).unwrap();
+        tx.try_send(unsent_press).unwrap();
+        tx.try_send(unsent_release).unwrap();
+        let mut keys = BTreeSet::from([30u16]);
+        let mut replay = VecDeque::new();
+        drain_capture_events(&mut rx, &mut keys, &mut replay);
+        assert_eq!(
+            replay.into_iter().collect::<Vec<_>>(),
+            vec![
+                release,
+                InputEvent {
+                    kind: 0,
+                    code: 0,
+                    value: 0
+                }
+            ]
+        );
+        assert!(keys.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn handle_capture_event_tracks_forwarded_keys_and_replays_releases_first() {
+        let (mut state, _prewarm_rx) = test_state(false, false);
+        let (capture_tx, capture_rx) = mpsc::channel(8);
+        state.capture_events = Some(capture_rx);
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let press = InputEvent {
+            kind: 1,
+            code: 30,
+            value: 1,
+        };
+        capture_tx.try_send(press).unwrap();
+        let next = next_capture_event(&mut state.capture_replay, &mut state.capture_events)
+            .await
+            .expect("live press");
+        assert_eq!(next, press);
+        assert!(handle_capture_event(&mut state, &out_tx, Some(next)).await);
+        assert!(state.capture_keys.contains(&30));
+        match out_rx.try_recv().expect("press batch") {
+            WireMessage::Events { events } => assert_eq!(events, vec![press]),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let release = InputEvent {
+            kind: 1,
+            code: 30,
+            value: 0,
+        };
+        let later = InputEvent {
+            kind: 1,
+            code: 31,
+            value: 1,
+        };
+        state.capture_replay.push_back(release);
+        state.capture_replay.push_back(InputEvent {
+            kind: 0,
+            code: 0,
+            value: 0,
+        });
+        capture_tx.try_send(later).unwrap();
+        let next = next_capture_event(&mut state.capture_replay, &mut state.capture_events)
+            .await
+            .expect("replayed release");
+        assert_eq!(next, release);
+        assert!(handle_capture_event(&mut state, &out_tx, Some(next)).await);
+        match out_rx.try_recv().expect("release batch") {
+            WireMessage::Events { events } => {
+                assert_eq!(
+                    events,
+                    vec![
+                        release,
+                        InputEvent {
+                            kind: 0,
+                            code: 0,
+                            value: 0
+                        },
+                        later
+                    ],
+                    "replayed release frame must precede live events"
+                );
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        assert!(!state.capture_keys.contains(&30));
+        assert!(state.capture_keys.contains(&31));
+    }
+
+    #[tokio::test]
+    async fn monitor_loss_emits_frame_and_schedules_retry() {
+        let (mut state, _prewarm_rx) = test_state(false, false);
+        state.monitor_requested = true;
+        state.monitor = Some(LocalMonitor::test_noop());
+        state.input_presence = Some(true);
+        state.local_activity = Some(mpsc::channel(1).1);
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(handle_local_activity(&mut state, &tx, None).await);
+        assert_eq!(rx.try_recv(), Ok(WireMessage::MonitorLost));
+        assert!(state.monitor.is_none());
+        assert!(state.input_presence.is_none());
+        assert!(state.monitor_retry.is_some());
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -1103,6 +1379,7 @@ mod tests {
     async fn hotplug_presence_updates_frames_and_clears_no_input_backoff() {
         let (mut state, _prewarm_rx) = test_state(false, false);
         state.monitor_requested = true;
+        state.monitor = Some(LocalMonitor::test_noop());
         state.input_presence = Some(false);
         state.no_input_until = Some(Instant::now() + Duration::from_secs(5));
         let (tx, mut rx) = mpsc::channel(8);
@@ -1131,7 +1408,11 @@ mod tests {
             )
             .await
         );
-        assert_eq!(rx.try_recv(), Ok(WireMessage::MonitorReady));
+        assert_eq!(
+            rx.try_recv(),
+            Ok(WireMessage::MonitorReady),
+            "healthy monitor must not emit MonitorLost on device removal"
+        );
         assert_eq!(
             rx.try_recv(),
             Ok(WireMessage::InputPresence { present: false })
@@ -1190,6 +1471,13 @@ mod tests {
             tick_presence_plan(Some(true), true, false),
             vec![
                 WireMessage::MonitorLost,
+                WireMessage::MonitorReady,
+                WireMessage::InputPresence { present: false }
+            ]
+        );
+        assert_eq!(
+            tick_presence_plan(Some(true), false, false),
+            vec![
                 WireMessage::MonitorReady,
                 WireMessage::InputPresence { present: false }
             ]

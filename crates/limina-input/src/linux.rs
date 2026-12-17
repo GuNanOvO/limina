@@ -5,12 +5,12 @@
 
 #![allow(clippy::module_name_repetitions)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
 use std::io;
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -29,12 +29,17 @@ use super::{
     InputInjector, SYN_DROPPED, SYN_REPORT, is_blocked_key, is_button, is_forwardable,
 };
 
-/// Enumerate keyboard and pointer devices currently present.
+/// Enumerate monitorable input devices currently present.
+///
+/// Touchpads and pure absolute pointers are included so [`LocalMonitor`] can
+/// watch them for activity; [`Capture::prepare`] and [`Capture::start`] skip
+/// non-capturable classes. Absolute-only devices are never grabbed because
+/// capture forwards relative axes only.
 pub fn discover() -> io::Result<Vec<DeviceInfo>> {
     let mut devices = Vec::new();
     for (path, device) in evdev::enumerate() {
         let class = classify(&device);
-        if class == DeviceClass::Other {
+        if !class.is_monitorable() {
             continue;
         }
         let name = device.name().unwrap_or("unknown").to_owned();
@@ -100,12 +105,15 @@ fn classify_capabilities(
     // events are translated to relative movement, which Limina intentionally
     // does not do here; compositor-level touchpad support must handle that.
     let is_touchpad = has_key(KeyCode::BTN_TOOL_FINGER)
+        || has_key(KeyCode::BTN_TOUCH)
         || absolute.is_some_and(|axes| {
             axes.contains(AbsoluteAxisCode::ABS_MT_POSITION_X)
                 || axes.contains(AbsoluteAxisCode::ABS_MT_POSITION_Y)
+                || axes.contains(AbsoluteAxisCode::ABS_X)
+                || axes.contains(AbsoluteAxisCode::ABS_Y)
         });
     if is_touchpad && !has_relative {
-        return DeviceClass::Other;
+        return DeviceClass::Touchpad;
     }
     if keys.is_some_and(|keys| keys.iter().any(|code| is_consumer_control_key(code.0))) {
         return DeviceClass::Keyboard;
@@ -127,33 +135,69 @@ pub fn classify(device: &Device) -> DeviceClass {
 
 const INPUT_DIR: &str = "/dev/input";
 
-/// True when an inotify event on `/dev/input` can add or update an evdev node.
-/// `IN_ATTRIB` fires again after udev applies the uaccess permissions, so a
-/// create event that arrives before the node is openable is retried without
-/// polling. Queue overflow requires a full rescan because individual events
-/// were lost.
+/// True when an inotify event on `/dev/input` can add, update, or remove an
+/// evdev node. `IN_ATTRIB` fires again after udev applies the uaccess
+/// permissions, so a create event that arrives before the node is openable is
+/// retried without polling. Queue overflow requires a full rescan because
+/// individual events were lost.
 fn device_dir_event_relevant(flags: ReadFlags, name: Option<&CStr>) -> bool {
     if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
         return true;
     }
-    if !flags.intersects(ReadFlags::CREATE | ReadFlags::ATTRIB | ReadFlags::MOVED_TO) {
+    if !flags.intersects(
+        ReadFlags::CREATE
+            | ReadFlags::ATTRIB
+            | ReadFlags::MOVED_TO
+            | ReadFlags::DELETE
+            | ReadFlags::MOVED_FROM,
+    ) {
         return false;
     }
-    match name.and_then(|name| name.to_str().ok()) {
-        Some(name) => name.starts_with("event"),
-        None => name.is_none(),
+    name.and_then(|name| name.to_str().ok())
+        .is_some_and(|name| name.starts_with("event"))
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct DeviceWatchBatch {
+    rescan: bool,
+    overflow: bool,
+    removed: BTreeSet<PathBuf>,
+}
+
+impl DeviceWatchBatch {
+    fn has_events(&self) -> bool {
+        self.rescan || self.overflow || !self.removed.is_empty()
     }
 }
 
-fn read_inotify_device_events(fd: &OwnedFd) -> io::Result<bool> {
+fn read_inotify_device_events(
+    fd: &OwnedFd,
+    dir: &Path,
+    batch: &mut DeviceWatchBatch,
+) -> io::Result<()> {
     let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
     let mut reader = inotify::Reader::new(fd, &mut buffer);
-    let mut changed = false;
     loop {
         match reader.next() {
             Ok(event) => {
-                if device_dir_event_relevant(event.events(), event.file_name()) {
-                    changed = true;
+                let flags = event.events();
+                let name = event.file_name();
+                if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
+                    batch.rescan = true;
+                    batch.overflow = true;
+                    continue;
+                }
+                if !device_dir_event_relevant(flags, name) {
+                    continue;
+                }
+                if flags.intersects(ReadFlags::CREATE | ReadFlags::ATTRIB | ReadFlags::MOVED_TO) {
+                    batch.rescan = true;
+                }
+                if flags.intersects(ReadFlags::DELETE | ReadFlags::MOVED_FROM) {
+                    batch.rescan = true;
+                    if let Some(name) = name.and_then(|name| name.to_str().ok()) {
+                        batch.removed.insert(dir.join(name));
+                    }
                 }
             }
             Err(err) if err == rustix::io::Errno::AGAIN || err == rustix::io::Errno::WOULDBLOCK => {
@@ -162,38 +206,63 @@ fn read_inotify_device_events(fd: &OwnedFd) -> io::Result<bool> {
             Err(err) => return Err(io::Error::from(err)),
         }
     }
-    Ok(changed)
+    Ok(())
 }
 
 /// Event-driven watcher for `/dev/input` changes. It never polls: a task waits
 /// on the inotify fd and only rescans after the kernel reports a node change.
 struct DeviceWatcher {
     watch: AsyncFd<OwnedFd>,
+    dir: PathBuf,
 }
 
 impl DeviceWatcher {
     #[allow(deprecated)]
     fn open() -> io::Result<Self> {
+        Self::open_dir(Path::new(INPUT_DIR))
+    }
+
+    #[allow(deprecated)]
+    fn open_dir(dir: &Path) -> io::Result<Self> {
         let fd =
             inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).map_err(io::Error::from)?;
         inotify::add_watch(
             &fd,
-            INPUT_DIR,
-            WatchFlags::CREATE | WatchFlags::ATTRIB | WatchFlags::MOVED_TO,
+            dir,
+            WatchFlags::CREATE
+                | WatchFlags::ATTRIB
+                | WatchFlags::MOVED_TO
+                | WatchFlags::DELETE
+                | WatchFlags::MOVED_FROM,
         )
         .map_err(io::Error::from)?;
         let watch = AsyncFd::new(fd)?;
-        Ok(Self { watch })
+        Ok(Self {
+            watch,
+            dir: dir.to_path_buf(),
+        })
     }
 
-    async fn wait(&self) -> io::Result<()> {
+    async fn wait(&self) -> io::Result<DeviceWatchBatch> {
         loop {
             let mut guard = self.watch.readable().await?;
-            match guard.try_io(|inner| read_inotify_device_events(inner.get_ref())) {
-                Ok(Ok(true)) => return Ok(()),
-                Ok(Ok(false)) => continue,
+            let mut batch = DeviceWatchBatch::default();
+            let outcome = guard.try_io(|inner| {
+                read_inotify_device_events(inner.get_ref(), &self.dir, &mut batch)?;
+                // Readiness must be cleared whenever the fd was drained, even
+                // when every event was irrelevant. Returning WouldBlock makes
+                // tokio clear the readiness flag; returning Ok would leave it
+                // set and make the next `readable().await` complete forever.
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            });
+            match outcome {
                 Ok(Err(err)) => return Err(err),
-                Err(_would_block) => continue,
+                Ok(Ok(())) => unreachable!("readiness closure only returns WouldBlock"),
+                Err(_would_block) => {
+                    if batch.has_events() {
+                        return Ok(batch);
+                    }
+                }
             }
         }
     }
@@ -294,25 +363,90 @@ pub enum LocalMonitorEvent {
 pub struct LocalMonitor {
     tasks: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
     activity: Option<tokio::sync::mpsc::Receiver<LocalMonitorEvent>>,
-    /// Keeps the activity channel open across temporary device removal so a
-    /// later hotplug can restore activity on the same stream.
-    _keepalive: tokio::sync::mpsc::Sender<LocalMonitorEvent>,
+}
+
+#[derive(Debug, Default)]
+struct MonitorPresence {
+    active: usize,
+    present: bool,
 }
 
 #[derive(Clone)]
 struct MonitorShared {
-    sender: tokio::sync::mpsc::Sender<LocalMonitorEvent>,
-    active: Arc<AtomicUsize>,
-    present: Arc<AtomicBool>,
+    /// The sender lives behind a single optional slot so a watcher failure can
+    /// close the activity channel even while stream tasks still exist.
+    sender: Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::Sender<LocalMonitorEvent>>>>,
+    presence: Arc<tokio::sync::Mutex<MonitorPresence>>,
     pointer_activity: Arc<StdMutex<Option<Instant>>>,
-    known: Arc<StdMutex<BTreeSet<PathBuf>>>,
+    known: Arc<StdMutex<BTreeMap<PathBuf, u64>>>,
+    next_token: Arc<AtomicU64>,
+    rescan: Arc<tokio::sync::Notify>,
     tasks: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+async fn send_monitor_event(shared: &MonitorShared, event: LocalMonitorEvent) -> bool {
+    let sender = shared.sender.lock().await;
+    let Some(sender) = sender.as_ref() else {
+        return false;
+    };
+    sender.send(event).await.is_ok()
+}
+
+async fn monitor_sender_open(shared: &MonitorShared) -> bool {
+    shared.sender.lock().await.is_some()
+}
+
+async fn fail_monitor(shared: &MonitorShared) {
+    let mut sender = shared.sender.lock().await;
+    sender.take();
+}
+
+async fn monitor_stream_added(shared: &MonitorShared, path: PathBuf, announce: bool) -> u64 {
+    let token = shared
+        .next_token
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    shared
+        .known
+        .lock()
+        .expect("monitor paths mutex")
+        .insert(path, token);
+    let mut presence = shared.presence.lock().await;
+    presence.active += 1;
+    if !presence.present {
+        presence.present = true;
+        if announce {
+            let _ = send_monitor_event(shared, LocalMonitorEvent::DevicesChanged { present: true })
+                .await;
+        }
+    }
+    drop(presence);
+    token
+}
+
+async fn monitor_stream_finished(shared: &MonitorShared, path: &PathBuf, token: u64) {
+    {
+        let mut known = shared.known.lock().expect("monitor paths mutex");
+        if known.get(path) == Some(&token) {
+            known.remove(path);
+        }
+    }
+    let mut presence = shared.presence.lock().await;
+    presence.active = presence.active.saturating_sub(1);
+    if presence.active == 0 && presence.present {
+        presence.present = false;
+        let _ =
+            send_monitor_event(shared, LocalMonitorEvent::DevicesChanged { present: false }).await;
+    }
+    drop(presence);
+    shared.rescan.notify_one();
 }
 
 fn spawn_local_monitor_stream(
     stream: evdev::EventStream,
     path: PathBuf,
     shared: MonitorShared,
+    token: u64,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut stream = stream;
@@ -338,23 +472,11 @@ fn spawn_local_monitor_stream(
                 }
                 _ => continue,
             };
-            if shared.sender.send(event).await.is_err() {
+            if !send_monitor_event(&shared, event).await {
                 break;
             }
         }
-        shared
-            .known
-            .lock()
-            .expect("monitor paths mutex")
-            .remove(&path);
-        if shared.active.fetch_sub(1, Ordering::AcqRel) == 1
-            && shared.present.swap(false, Ordering::AcqRel)
-        {
-            let _ = shared
-                .sender
-                .send(LocalMonitorEvent::DevicesChanged { present: false })
-                .await;
-        }
+        monitor_stream_finished(&shared, &path, token).await;
     })
 }
 
@@ -364,63 +486,90 @@ async fn add_local_monitor_stream(
     shared: MonitorShared,
     announce: bool,
 ) -> tokio::task::JoinHandle<()> {
-    shared
-        .known
-        .lock()
-        .expect("monitor paths mutex")
-        .insert(path.clone());
-    let became_present = shared.active.fetch_add(1, Ordering::AcqRel) == 0;
-    if became_present {
-        shared.present.store(true, Ordering::Release);
-        if announce {
-            let _ = shared
-                .sender
-                .send(LocalMonitorEvent::DevicesChanged { present: true })
-                .await;
+    let token = monitor_stream_added(&shared, path.clone(), announce).await;
+    spawn_local_monitor_stream(stream, path, shared, token)
+}
+
+async fn monitor_rescan(shared: &MonitorShared, removed: &BTreeSet<PathBuf>, reconcile: bool) {
+    if !monitor_sender_open(shared).await {
+        return;
+    }
+    if !removed.is_empty() {
+        let mut known = shared.known.lock().expect("monitor paths mutex");
+        for path in removed {
+            known.remove(path);
         }
     }
-    spawn_local_monitor_stream(stream, path, shared)
+    let Ok(Ok(devices)) = tokio::task::spawn_blocking(discover).await else {
+        return;
+    };
+    let discovered: BTreeSet<PathBuf> = devices.iter().map(|info| info.path.clone()).collect();
+    if reconcile {
+        let mut known = shared.known.lock().expect("monitor paths mutex");
+        known.retain(|path, _| discovered.contains(path));
+    }
+    for info in devices {
+        if !info.class.is_monitorable() || !monitor_sender_open(shared).await {
+            continue;
+        }
+        let path = info.path.clone();
+        if shared
+            .known
+            .lock()
+            .expect("monitor paths mutex")
+            .contains_key(&path)
+        {
+            continue;
+        }
+        let open_path = path.clone();
+        let opened = tokio::task::spawn_blocking(move || Device::open(&open_path)).await;
+        let Ok(Ok(device)) = opened else {
+            continue;
+        };
+        if device
+            .name()
+            .is_some_and(|name| name.starts_with("Limina "))
+        {
+            continue;
+        }
+        let Ok(stream) = device.into_event_stream() else {
+            continue;
+        };
+        if shared
+            .known
+            .lock()
+            .expect("monitor paths mutex")
+            .contains_key(&info.path)
+        {
+            continue;
+        }
+        let handle = add_local_monitor_stream(stream, info.path, shared.clone(), true).await;
+        shared
+            .tasks
+            .lock()
+            .expect("monitor tasks mutex")
+            .push(handle);
+    }
 }
 
 async fn monitor_hotplug_loop(watcher: DeviceWatcher, shared: MonitorShared) {
     loop {
-        if watcher.wait().await.is_err() {
-            break;
-        }
-        let Ok(Ok(devices)) = tokio::task::spawn_blocking(discover).await else {
-            continue;
-        };
-        for info in devices {
-            if shared
-                .known
-                .lock()
-                .expect("monitor paths mutex")
-                .contains(&info.path)
-            {
-                continue;
+        tokio::select! {
+            biased;
+            _ = shared.rescan.notified() => {
+                monitor_rescan(&shared, &BTreeSet::new(), false).await;
             }
-            let path = info.path.clone();
-            let opened = tokio::task::spawn_blocking(move || Device::open(&path)).await;
-            let Ok(Ok(device)) = opened else {
-                continue;
-            };
-            let Ok(stream) = device.into_event_stream() else {
-                continue;
-            };
-            if shared
-                .known
-                .lock()
-                .expect("monitor paths mutex")
-                .contains(&info.path)
-            {
-                continue;
+            batch = watcher.wait() => {
+                match batch {
+                    Ok(batch) => {
+                        monitor_rescan(&shared, &batch.removed, batch.overflow).await;
+                    }
+                    Err(_) => {
+                        fail_monitor(&shared).await;
+                        return;
+                    }
+                }
             }
-            let handle = add_local_monitor_stream(stream, info.path, shared.clone(), true).await;
-            shared
-                .tasks
-                .lock()
-                .expect("monitor tasks mutex")
-                .push(handle);
         }
     }
 }
@@ -428,40 +577,42 @@ async fn monitor_hotplug_loop(watcher: DeviceWatcher, shared: MonitorShared) {
 impl LocalMonitor {
     pub async fn start(infos: &[DeviceInfo]) -> io::Result<Self> {
         let (activity, receiver) = tokio::sync::mpsc::channel::<LocalMonitorEvent>(32);
-        let mut streams = Vec::with_capacity(infos.len());
+        // Install the watch before opening streams so any device that appears
+        // during startup is caught by the post-watch scan instead of falling
+        // into the discover-to-watch gap.
+        let watcher = DeviceWatcher::open()?;
+        let shared = MonitorShared {
+            sender: Arc::new(tokio::sync::Mutex::new(Some(activity))),
+            presence: Arc::new(tokio::sync::Mutex::new(MonitorPresence::default())),
+            pointer_activity: Arc::new(StdMutex::new(None::<Instant>)),
+            known: Arc::new(StdMutex::new(BTreeMap::new())),
+            next_token: Arc::new(AtomicU64::new(0)),
+            rescan: Arc::new(tokio::sync::Notify::new()),
+            tasks: Arc::new(StdMutex::new(Vec::with_capacity(infos.len() + 1))),
+        };
         for info in infos {
             let device = Device::open(&info.path)?;
-            streams.push((info.path.clone(), device.into_event_stream()?));
-        }
-        let sender = activity.clone();
-        let shared = MonitorShared {
-            sender: sender.clone(),
-            active: Arc::new(AtomicUsize::new(0)),
-            present: Arc::new(AtomicBool::new(false)),
-            pointer_activity: Arc::new(StdMutex::new(None::<Instant>)),
-            known: Arc::new(StdMutex::new(BTreeSet::new())),
-            tasks: Arc::new(StdMutex::new(Vec::with_capacity(streams.len() + 1))),
-        };
-        for (path, stream) in streams {
-            let handle = add_local_monitor_stream(stream, path, shared.clone(), false).await;
+            let stream = device.into_event_stream()?;
+            let handle =
+                add_local_monitor_stream(stream, info.path.clone(), shared.clone(), false).await;
             shared
                 .tasks
                 .lock()
                 .expect("monitor tasks mutex")
                 .push(handle);
         }
-        if let Ok(watcher) = DeviceWatcher::open() {
-            let handle = tokio::spawn(monitor_hotplug_loop(watcher, shared.clone()));
-            shared
-                .tasks
-                .lock()
-                .expect("monitor tasks mutex")
-                .push(handle);
-        }
+        // Close the gap between the caller's discover snapshot and the watch
+        // installation with one scan while the watcher is already armed.
+        monitor_rescan(&shared, &BTreeSet::new(), false).await;
+        let handle = tokio::spawn(monitor_hotplug_loop(watcher, shared.clone()));
+        shared
+            .tasks
+            .lock()
+            .expect("monitor tasks mutex")
+            .push(handle);
         Ok(Self {
             tasks: shared.tasks,
             activity: Some(receiver),
-            _keepalive: sender,
         })
     }
 
@@ -486,6 +637,18 @@ impl Drop for LocalMonitor {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl LocalMonitor {
+    /// Lightweight placeholder for helper unit tests that only need a live
+    /// monitor marker without touching `/dev/input`.
+    pub fn test_noop() -> Self {
+        Self {
+            tasks: Arc::new(StdMutex::new(Vec::new())),
+            activity: None,
+        }
+    }
+}
+
 /// Event capture from one or more grabbed devices.
 pub struct Capture {
     shared: CaptureShared,
@@ -494,21 +657,30 @@ pub struct Capture {
 }
 
 #[derive(Clone)]
+struct CaptureControl {
+    token: u64,
+    sender: tokio::sync::mpsc::UnboundedSender<CaptureCommand>,
+}
+
+#[derive(Clone)]
 struct CaptureShared {
     tasks: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
-    controls: Arc<StdMutex<Vec<tokio::sync::mpsc::UnboundedSender<CaptureCommand>>>>,
+    controls: Arc<StdMutex<BTreeMap<PathBuf, CaptureControl>>>,
     paused: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     sender: Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::Sender<WireEvent>>>>,
     active: Arc<AtomicUsize>,
-    known: Arc<StdMutex<BTreeSet<PathBuf>>>,
+    known: Arc<StdMutex<BTreeMap<PathBuf, u64>>>,
     pending: Arc<StdMutex<BTreeSet<PathBuf>>>,
     attach_lock: Arc<tokio::sync::Mutex<()>>,
+    next_token: Arc<AtomicU64>,
+    rescan: Arc<tokio::sync::Notify>,
 }
 
 enum CaptureCommand {
     Pause(tokio::sync::oneshot::Sender<()>),
     Resume(tokio::sync::oneshot::Sender<io::Result<()>>),
+    Detach,
     Stop,
 }
 
@@ -516,26 +688,44 @@ enum CaptureCommand {
 /// The check and insertion share the controls mutex so `pause()` cannot
 /// snapshot the old list and later overwrite a concurrently added sender.
 fn register_control(
-    controls: &StdMutex<Vec<tokio::sync::mpsc::UnboundedSender<CaptureCommand>>>,
+    controls: &StdMutex<BTreeMap<PathBuf, CaptureControl>>,
     paused: &AtomicBool,
-) -> Option<(
-    tokio::sync::mpsc::UnboundedSender<CaptureCommand>,
-    tokio::sync::mpsc::UnboundedReceiver<CaptureCommand>,
-)> {
+    path: PathBuf,
+    token: u64,
+) -> Option<tokio::sync::mpsc::UnboundedReceiver<CaptureCommand>> {
     let mut controls = controls.lock().expect("capture controls mutex");
-    if paused.load(Ordering::Acquire) {
+    if paused.load(Ordering::Acquire) || controls.contains_key(&path) {
         return None;
     }
     let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
-    controls.push(control_tx.clone());
-    Some((control_tx, control_rx))
+    controls.insert(
+        path,
+        CaptureControl {
+            token,
+            sender: control_tx,
+        },
+    );
+    Some(control_rx)
 }
 
 const PENDING_CAPTURE_LIMIT: usize = 8192;
+const RELEASE_SEND_TIMEOUT: Duration = Duration::from_millis(100);
+
+fn note_delivered_key(delivered: &mut BTreeSet<u16>, event: &WireEvent) {
+    if event.kind != EV_KEY {
+        return;
+    }
+    if event.value == 0 {
+        delivered.remove(&event.code);
+    } else {
+        delivered.insert(event.code);
+    }
+}
 
 fn enqueue_capture_event(
     pending: &mut std::collections::VecDeque<WireEvent>,
     frame_has_key: &mut bool,
+    delivered: &mut BTreeSet<u16>,
     event_tx: &tokio::sync::mpsc::Sender<WireEvent>,
     event: WireEvent,
 ) -> bool {
@@ -556,7 +746,8 @@ fn enqueue_capture_event(
     if !preserve {
         if pending.is_empty() {
             match event_tx.try_send(event) {
-                Ok(()) | Err(TrySendError::Full(_)) => {}
+                Ok(()) => note_delivered_key(delivered, &event),
+                Err(TrySendError::Full(_)) => {}
                 Err(TrySendError::Closed(_)) => return false,
             }
         }
@@ -564,7 +755,10 @@ fn enqueue_capture_event(
     }
     if pending.is_empty() {
         match event_tx.try_send(event) {
-            Ok(()) => return true,
+            Ok(()) => {
+                note_delivered_key(delivered, &event);
+                return true;
+            }
             Err(TrySendError::Full(event)) => {
                 if pending.len() >= PENDING_CAPTURE_LIMIT {
                     return false;
@@ -590,32 +784,99 @@ fn clear_capture_buffer(
     *frame_has_key = false;
 }
 
-/// Reconcile locally forwarded keys with the kernel key bitmap after a
-/// `SYN_DROPPED` overflow. Keys the kernel has already released but whose
-/// release event was lost are synthesized as `value = 0` and terminated by a
-/// single `SYN_REPORT`. Keys pressed during the gap that were never observed
-/// are intentionally not invented: synthesizing a press could type an
-/// unintended character, while omitting a release would leave a stuck key.
-fn reconcile_key_state(held: &mut BTreeSet<u16>, kernel: &AttributeSet<KeyCode>) -> Vec<WireEvent> {
-    let mut events = Vec::new();
-    for code in held.iter().copied() {
-        if !kernel.contains(KeyCode::new(code)) {
-            events.push(WireEvent {
-                kind: EV_KEY,
-                code,
-                value: 0,
-            });
-        }
+fn release_key_events(codes: impl IntoIterator<Item = u16>) -> Vec<WireEvent> {
+    let codes: BTreeSet<u16> = codes.into_iter().collect();
+    if codes.is_empty() {
+        return Vec::new();
     }
-    held.retain(|code| kernel.contains(KeyCode::new(*code)));
-    if !events.is_empty() {
+    let mut events = Vec::with_capacity(codes.len() + 1);
+    for code in codes {
         events.push(WireEvent {
-            kind: EV_SYN,
-            code: SYN_REPORT,
+            kind: EV_KEY,
+            code,
             value: 0,
         });
     }
+    events.push(WireEvent {
+        kind: EV_SYN,
+        code: SYN_REPORT,
+        value: 0,
+    });
     events
+}
+
+/// Reconcile locally forwarded keys with the kernel key bitmap after a
+/// `SYN_DROPPED` overflow or pause resume. Keys the kernel has already
+/// released but whose release event was lost are synthesized as `value = 0`
+/// and terminated by a single `SYN_REPORT`. Keys pressed during the gap that
+/// were never observed are intentionally not invented: synthesizing a press
+/// could type an unintended character, while omitting a release would leave a
+/// stuck key.
+///
+/// `observed` tracks the device state read from evdev; `delivered` tracks keys
+/// whose press actually entered the outbound channel and whose release has
+/// not yet been sent. Reconciliation clears `observed` missing keys
+/// immediately, while `delivered` entries stay until their release is really
+/// sent (`note_delivered_key`) so a later pause cannot lose them.
+fn reconcile_key_state(
+    observed: &mut BTreeSet<u16>,
+    delivered: &mut BTreeSet<u16>,
+    kernel: &AttributeSet<KeyCode>,
+) -> Vec<WireEvent> {
+    let missing: BTreeSet<u16> = observed
+        .iter()
+        .chain(delivered.iter())
+        .copied()
+        .filter(|code| !kernel.contains(KeyCode::new(*code)))
+        .collect();
+    observed.retain(|code| kernel.contains(KeyCode::new(*code)));
+    release_key_events(missing)
+}
+
+fn release_all_pressed(
+    observed: &mut BTreeSet<u16>,
+    delivered: &mut BTreeSet<u16>,
+) -> Vec<WireEvent> {
+    let codes: BTreeSet<u16> = observed.union(delivered).copied().collect();
+    observed.clear();
+    release_key_events(codes)
+}
+
+fn exit_release_events(
+    observed: &mut BTreeSet<u16>,
+    delivered: &mut BTreeSet<u16>,
+) -> Vec<WireEvent> {
+    let codes: BTreeSet<u16> = observed.union(delivered).copied().collect();
+    observed.clear();
+    delivered.clear();
+    release_key_events(codes)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureInputAction {
+    Forward,
+    Drop,
+    Reconcile,
+}
+
+/// Linux evdev requires clients to ignore every event through the next
+/// `SYN_REPORT` after `SYN_DROPPED`. Reconcile only at that terminating sync.
+fn classify_capture_event(wire: &WireEvent, dropping: &mut bool) -> CaptureInputAction {
+    if *dropping {
+        if wire.kind == EV_SYN && wire.code == SYN_REPORT {
+            *dropping = false;
+            return CaptureInputAction::Reconcile;
+        }
+        return CaptureInputAction::Drop;
+    }
+    if wire.kind == EV_SYN && wire.code == SYN_DROPPED {
+        *dropping = true;
+        return CaptureInputAction::Drop;
+    }
+    if !is_forwardable(wire) {
+        return CaptureInputAction::Drop;
+    }
+    CaptureInputAction::Forward
 }
 
 async fn resume_stream(stream: &mut RawEventStream) -> io::Result<()> {
@@ -632,34 +893,62 @@ async fn resume_stream(stream: &mut RawEventStream) -> io::Result<()> {
     .await
 }
 
+async fn send_releases_best_effort(
+    event_tx: &tokio::sync::mpsc::Sender<WireEvent>,
+    observed: &mut BTreeSet<u16>,
+    delivered: &mut BTreeSet<u16>,
+) {
+    for event in exit_release_events(observed, delivered) {
+        let _ = tokio::time::timeout(RELEASE_SEND_TIMEOUT, event_tx.send(event)).await;
+    }
+}
+
+fn cleanup_capture_reader(shared: &CaptureShared, path: &PathBuf, token: u64) {
+    {
+        let mut known = shared.known.lock().expect("capture paths mutex");
+        if known.get(path) == Some(&token) {
+            known.remove(path);
+        }
+    }
+    {
+        let mut controls = shared.controls.lock().expect("capture controls mutex");
+        if controls
+            .get(path)
+            .is_some_and(|control| control.token == token)
+        {
+            controls.remove(path);
+        }
+    }
+    shared.active.fetch_sub(1, Ordering::AcqRel);
+    shared.rescan.notify_one();
+}
+
 fn spawn_capture_reader(
     stream: RawEventStream,
     path: PathBuf,
+    token: u64,
     shared: CaptureShared,
     mut control: tokio::sync::mpsc::UnboundedReceiver<CaptureCommand>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut stream = stream;
+        let mut observed_keys = BTreeSet::new();
+        let mut delivered_keys = BTreeSet::new();
         let event_tx = shared.sender.lock().await.clone();
         let Some(event_tx) = event_tx else {
-            shared
-                .known
-                .lock()
-                .expect("capture paths mutex")
-                .remove(&path);
-            shared.active.fetch_sub(1, Ordering::AcqRel);
+            cleanup_capture_reader(&shared, &path, token);
             return;
         };
         let reserve_tx = event_tx.clone();
         let mut pending = std::collections::VecDeque::new();
         let mut frame_has_key = false;
+        let mut dropped = false;
         let mut paused = false;
-        let mut held_keys = BTreeSet::new();
         'outer: loop {
             while let Some(event) = pending.pop_front() {
                 use tokio::sync::mpsc::error::TrySendError;
                 match event_tx.try_send(event) {
-                    Ok(()) => {}
+                    Ok(()) => note_delivered_key(&mut delivered_keys, &event),
                     Err(TrySendError::Full(event)) => {
                         pending.push_front(event);
                         break;
@@ -677,19 +966,35 @@ fn spawn_capture_reader(
                                 let ok = result.is_ok();
                                 let _ = ack.send(result);
                                 if !ok {
+                                    send_releases_best_effort(
+                                        &event_tx,
+                                        &mut observed_keys,
+                                        &mut delivered_keys,
+                                    )
+                                    .await;
                                     break 'outer;
                                 }
                                 paused = false;
-                                if let Ok(kernel) = stream.device().get_key_state() {
-                                    for event in reconcile_key_state(&mut held_keys, &kernel) {
-                                        if !enqueue_capture_event(
-                                            &mut pending,
-                                            &mut frame_has_key,
-                                            &event_tx,
-                                            event,
-                                        ) {
-                                            break 'outer;
-                                        }
+                                let reconciled = match stream.device().get_key_state() {
+                                    Ok(kernel) => reconcile_key_state(
+                                        &mut observed_keys,
+                                        &mut delivered_keys,
+                                        &kernel,
+                                    ),
+                                    Err(_) => release_all_pressed(
+                                        &mut observed_keys,
+                                        &mut delivered_keys,
+                                    ),
+                                };
+                                for event in reconciled {
+                                    if !enqueue_capture_event(
+                                        &mut pending,
+                                        &mut frame_has_key,
+                                        &mut delivered_keys,
+                                        &event_tx,
+                                        event,
+                                    ) {
+                                        break 'outer;
                                     }
                                 }
                             }
@@ -697,12 +1002,22 @@ fn spawn_capture_reader(
                                 clear_capture_buffer(&mut pending, &mut frame_has_key);
                                 let _ = ack.send(());
                             }
+                            Some(CaptureCommand::Detach) => {
+                                send_releases_best_effort(
+                                    &event_tx,
+                                    &mut observed_keys,
+                                    &mut delivered_keys,
+                                )
+                                .await;
+                                break 'outer;
+                            }
                             Some(CaptureCommand::Stop) | None => break 'outer,
                         }
                     }
                     permit = reserve_tx.reserve(), if !pending.is_empty() => {
                         let Ok(permit) = permit else { break 'outer; };
                         if let Some(event) = pending.pop_front() {
+                            note_delivered_key(&mut delivered_keys, &event);
                             permit.send(event);
                         }
                     }
@@ -722,65 +1037,157 @@ fn spawn_capture_reader(
                         Some(CaptureCommand::Resume(ack)) => {
                             let _ = ack.send(Ok(()));
                         }
+                        Some(CaptureCommand::Detach) => {
+                            send_releases_best_effort(
+                                &event_tx,
+                                &mut observed_keys,
+                                &mut delivered_keys,
+                            )
+                            .await;
+                            break 'outer;
+                        }
                         Some(CaptureCommand::Stop) | None => break 'outer,
                     }
                 }
                 permit = reserve_tx.reserve(), if !pending.is_empty() => {
                     let Ok(permit) = permit else { break 'outer; };
                     if let Some(event) = pending.pop_front() {
+                        note_delivered_key(&mut delivered_keys, &event);
                         permit.send(event);
                     }
                 }
                 event = stream.next_event() => {
                     let Ok(event) = event else { break 'outer };
                     let wire = to_wire(&event);
-                    if wire.kind == EV_SYN && wire.code == SYN_DROPPED {
-                        match stream.device().get_key_state() {
-                            Ok(kernel) => {
-                                let events = reconcile_key_state(&mut held_keys, &kernel);
-                                for event in events {
-                                    if !enqueue_capture_event(
-                                        &mut pending,
-                                        &mut frame_has_key,
-                                        &event_tx,
-                                        event,
-                                    ) {
-                                        break 'outer;
-                                    }
+                    match classify_capture_event(&wire, &mut dropped) {
+                        CaptureInputAction::Drop => continue,
+                        CaptureInputAction::Reconcile => {
+                            let reconciled = match stream.device().get_key_state() {
+                                Ok(kernel) => reconcile_key_state(
+                                    &mut observed_keys,
+                                    &mut delivered_keys,
+                                    &kernel,
+                                ),
+                                Err(_) => release_all_pressed(
+                                    &mut observed_keys,
+                                    &mut delivered_keys,
+                                ),
+                            };
+                            for event in reconciled {
+                                if !enqueue_capture_event(
+                                    &mut pending,
+                                    &mut frame_has_key,
+                                    &mut delivered_keys,
+                                    &event_tx,
+                                    event,
+                                ) {
+                                    break 'outer;
                                 }
                             }
-                            Err(_) => held_keys.clear(),
                         }
-                        continue;
-                    }
-                    if !is_forwardable(&wire) {
-                        continue;
-                    }
-                    if wire.kind == EV_KEY {
-                        if wire.value == 0 {
-                            held_keys.remove(&wire.code);
-                        } else {
-                            held_keys.insert(wire.code);
+                        CaptureInputAction::Forward => {
+                            if wire.kind == EV_KEY {
+                                if wire.value == 0 {
+                                    observed_keys.remove(&wire.code);
+                                } else {
+                                    observed_keys.insert(wire.code);
+                                }
+                            }
+                            if !enqueue_capture_event(
+                                &mut pending,
+                                &mut frame_has_key,
+                                &mut delivered_keys,
+                                &event_tx,
+                                wire,
+                            ) {
+                                break 'outer;
+                            }
                         }
-                    }
-                    if !enqueue_capture_event(&mut pending, &mut frame_has_key, &event_tx, wire) {
-                        break 'outer;
                     }
                 }
             }
         }
-        shared
-            .known
-            .lock()
-            .expect("capture paths mutex")
-            .remove(&path);
-        shared.active.fetch_sub(1, Ordering::AcqRel);
+        // Any reader exit that was not an explicit Stop may strand keys that
+        // were delivered before the device vanished; best-effort releases keep
+        // the remote target from holding them down indefinitely.
+        send_releases_best_effort(&event_tx, &mut observed_keys, &mut delivered_keys).await;
+        cleanup_capture_reader(&shared, &path, token);
     })
 }
 
 fn take_pending_capture_paths(pending: &StdMutex<BTreeSet<PathBuf>>) -> Vec<PathBuf> {
     let mut pending = pending.lock().expect("capture pending mutex");
     std::mem::take(&mut *pending).into_iter().collect()
+}
+
+fn detach_capture_path(shared: &CaptureShared, path: &PathBuf) {
+    shared
+        .known
+        .lock()
+        .expect("capture paths mutex")
+        .remove(path);
+    shared
+        .pending
+        .lock()
+        .expect("capture pending mutex")
+        .remove(path);
+    let control = shared
+        .controls
+        .lock()
+        .expect("capture controls mutex")
+        .remove(path);
+    if let Some(control) = control {
+        let _ = control.sender.send(CaptureCommand::Detach);
+    }
+}
+
+async fn try_attach_capture_paths(
+    shared: &CaptureShared,
+    paths: impl IntoIterator<Item = PathBuf>,
+) -> usize {
+    let mut attached = 0usize;
+    for path in paths {
+        if shared.closed.load(Ordering::Acquire) {
+            break;
+        }
+        if shared.paused.load(Ordering::Acquire) {
+            shared
+                .pending
+                .lock()
+                .expect("capture pending mutex")
+                .insert(path);
+            continue;
+        }
+        if shared
+            .known
+            .lock()
+            .expect("capture paths mutex")
+            .contains_key(&path)
+        {
+            continue;
+        }
+        if attach_capture_device(shared, path.clone()).await {
+            attached += 1;
+        } else if !shared.closed.load(Ordering::Acquire)
+            && !shared
+                .known
+                .lock()
+                .expect("capture paths mutex")
+                .contains_key(&path)
+        {
+            shared
+                .pending
+                .lock()
+                .expect("capture pending mutex")
+                .insert(path);
+        }
+    }
+    attached
+}
+
+async fn consume_pending_capture_devices(shared: &CaptureShared) -> usize {
+    let paths = take_pending_capture_paths(&shared.pending);
+    try_attach_capture_paths(shared, paths).await
 }
 
 async fn attach_capture_device(shared: &CaptureShared, path: PathBuf) -> bool {
@@ -792,7 +1199,7 @@ async fn attach_capture_device(shared: &CaptureShared, path: PathBuf) -> bool {
         .known
         .lock()
         .expect("capture paths mutex")
-        .contains(&path)
+        .contains_key(&path)
     {
         return false;
     }
@@ -821,7 +1228,12 @@ async fn attach_capture_device(shared: &CaptureShared, path: PathBuf) -> bool {
     let Ok(stream) = device.into_event_stream() else {
         return false;
     };
-    let Some((_control_tx, control_rx)) = register_control(&shared.controls, &shared.paused) else {
+    let token = shared
+        .next_token
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    let Some(control_rx) = register_control(&shared.controls, &shared.paused, path.clone(), token)
+    else {
         let mut stream = stream;
         let _ = stream.device_mut().ungrab();
         shared
@@ -835,9 +1247,9 @@ async fn attach_capture_device(shared: &CaptureShared, path: PathBuf) -> bool {
         .known
         .lock()
         .expect("capture paths mutex")
-        .insert(path.clone());
+        .insert(path.clone(), token);
     shared.active.fetch_add(1, Ordering::AcqRel);
-    let handle = spawn_capture_reader(stream, path, shared.clone(), control_rx);
+    let handle = spawn_capture_reader(stream, path, token, shared.clone(), control_rx);
     shared
         .tasks
         .lock()
@@ -846,38 +1258,106 @@ async fn attach_capture_device(shared: &CaptureShared, path: PathBuf) -> bool {
     true
 }
 
-async fn capture_hotplug_loop(watcher: DeviceWatcher, shared: CaptureShared) {
-    loop {
-        if watcher.wait().await.is_err() {
-            break;
-        }
-        if shared.closed.load(Ordering::Acquire) {
-            break;
-        }
-        let Ok(Ok(devices)) = tokio::task::spawn_blocking(discover).await else {
-            continue;
-        };
-        for info in devices {
-            if shared.closed.load(Ordering::Acquire) {
-                break;
+async fn rescan_capture(shared: &CaptureShared, removed: &BTreeSet<PathBuf>, reconcile: bool) {
+    if shared.closed.load(Ordering::Acquire) {
+        return;
+    }
+    for path in removed {
+        detach_capture_path(shared, path);
+    }
+    let taking_pending = !shared.paused.load(Ordering::Acquire);
+    let pending_paths = if taking_pending {
+        take_pending_capture_paths(&shared.pending)
+    } else {
+        Vec::new()
+    };
+    let discovered = match tokio::task::spawn_blocking(discover).await {
+        Ok(Ok(devices)) => devices,
+        _ => {
+            if !pending_paths.is_empty() && !shared.paused.load(Ordering::Acquire) {
+                let mut pending = shared.pending.lock().expect("capture pending mutex");
+                pending.extend(pending_paths);
             }
-            if shared
+            return;
+        }
+    };
+    let discovered_capturable: Vec<DeviceInfo> = discovered
+        .into_iter()
+        .filter(|info| info.class.is_capturable())
+        .collect();
+    let discovered_paths: BTreeSet<PathBuf> = discovered_capturable
+        .iter()
+        .map(|info| info.path.clone())
+        .collect();
+    if reconcile {
+        let stale: Vec<PathBuf> = {
+            let known = shared.known.lock().expect("capture paths mutex");
+            known
+                .keys()
+                .filter(|path| !discovered_paths.contains(*path))
+                .cloned()
+                .collect()
+        };
+        for path in stale {
+            detach_capture_path(shared, &path);
+        }
+        shared
+            .pending
+            .lock()
+            .expect("capture pending mutex")
+            .retain(|path| discovered_paths.contains(path));
+    }
+    let mut candidates: BTreeSet<PathBuf> = pending_paths
+        .into_iter()
+        .filter(|path| !reconcile || discovered_paths.contains(path))
+        .collect();
+    for info in discovered_capturable {
+        if !shared
+            .known
+            .lock()
+            .expect("capture paths mutex")
+            .contains_key(&info.path)
+        {
+            candidates.insert(info.path);
+        }
+    }
+    if shared.paused.load(Ordering::Acquire) {
+        let mut pending = shared.pending.lock().expect("capture pending mutex");
+        for path in candidates {
+            if !shared
                 .known
                 .lock()
                 .expect("capture paths mutex")
-                .contains(&info.path)
+                .contains_key(&path)
             {
-                continue;
+                pending.insert(path);
             }
-            if shared.paused.load(Ordering::Acquire) {
-                shared
-                    .pending
-                    .lock()
-                    .expect("capture pending mutex")
-                    .insert(info.path);
-                continue;
+        }
+        return;
+    }
+    try_attach_capture_paths(shared, candidates).await;
+}
+
+async fn capture_hotplug_loop(watcher: DeviceWatcher, shared: CaptureShared) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = shared.rescan.notified() => {
+                rescan_capture(&shared, &BTreeSet::new(), false).await;
             }
-            attach_capture_device(&shared, info.path).await;
+            batch = watcher.wait() => {
+                match batch {
+                    Ok(batch) => {
+                        rescan_capture(&shared, &batch.removed, batch.overflow).await;
+                    }
+                    Err(_) => {
+                        return;
+                    }
+                }
+            }
+        }
+        if shared.closed.load(Ordering::Acquire) {
+            return;
         }
     }
 }
@@ -893,6 +1373,9 @@ impl Capture {
     pub fn prepare(infos: &[DeviceInfo]) -> io::Result<PreparedCapture> {
         let mut devices = Vec::with_capacity(infos.len());
         for info in infos {
+            if !info.class.is_capturable() {
+                continue;
+            }
             devices.push((info.path.clone(), RawDevice::open(&info.path)?));
         }
         Ok(PreparedCapture { devices })
@@ -916,34 +1399,49 @@ impl Capture {
     async fn start_streams(streams: Vec<(PathBuf, RawEventStream)>) -> io::Result<Self> {
         let initial_count = streams.len();
         let (events, receiver) = tokio::sync::mpsc::channel(2048);
-        let known_paths: BTreeSet<PathBuf> = streams.iter().map(|(path, _)| path.clone()).collect();
+        let watcher = DeviceWatcher::open().ok();
         let shared = CaptureShared {
             tasks: Arc::new(StdMutex::new(Vec::with_capacity(streams.len() + 2))),
-            controls: Arc::new(StdMutex::new(Vec::with_capacity(streams.len()))),
+            controls: Arc::new(StdMutex::new(BTreeMap::new())),
             paused: Arc::new(AtomicBool::new(false)),
             closed: Arc::new(AtomicBool::new(false)),
             sender: Arc::new(tokio::sync::Mutex::new(Some(events))),
-            active: Arc::new(AtomicUsize::new(initial_count)),
-            known: Arc::new(StdMutex::new(known_paths)),
+            active: Arc::new(AtomicUsize::new(0)),
+            known: Arc::new(StdMutex::new(BTreeMap::new())),
             pending: Arc::new(StdMutex::new(BTreeSet::new())),
             attach_lock: Arc::new(tokio::sync::Mutex::new(())),
+            next_token: Arc::new(AtomicU64::new(0)),
+            rescan: Arc::new(tokio::sync::Notify::new()),
         };
         for (path, stream) in streams {
-            let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel();
+            let token = shared
+                .next_token
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            let Some(control_rx) =
+                register_control(&shared.controls, &shared.paused, path.clone(), token)
+            else {
+                let mut stream = stream;
+                let _ = stream.device_mut().ungrab();
+                continue;
+            };
             shared
-                .controls
+                .known
                 .lock()
-                .expect("capture controls mutex")
-                .push(control_tx);
-            let handle = spawn_capture_reader(stream, path, shared.clone(), control_rx);
+                .expect("capture paths mutex")
+                .insert(path.clone(), token);
+            shared.active.fetch_add(1, Ordering::AcqRel);
+            let handle = spawn_capture_reader(stream, path, token, shared.clone(), control_rx);
             shared
                 .tasks
                 .lock()
                 .expect("capture tasks mutex")
                 .push(handle);
         }
-        let watcher = DeviceWatcher::open().ok();
         if let Some(watcher) = watcher {
+            // One scan after the watch is armed closes the discover/prepare
+            // to watcher-install gap for both initial and prepared captures.
+            rescan_capture(&shared, &BTreeSet::new(), false).await;
             let watcher_shared = shared.clone();
             let handle = tokio::spawn(async move {
                 capture_hotplug_loop(watcher, watcher_shared).await;
@@ -973,67 +1471,58 @@ impl Capture {
         }
         self.is_paused = true;
         self.shared.paused.store(true, Ordering::Release);
-        let controls: Vec<_> = self
+        let controls: Vec<(PathBuf, CaptureControl)> = self
             .shared
             .controls
             .lock()
             .expect("capture controls mutex")
-            .clone();
-        let mut alive = Vec::with_capacity(controls.len());
+            .iter()
+            .map(|(path, control)| (path.clone(), control.clone()))
+            .collect();
+        let mut alive = BTreeMap::new();
         let mut acks = Vec::with_capacity(controls.len());
-        for control in controls {
+        for (path, control) in controls {
             let (ack, receiver) = tokio::sync::oneshot::channel();
-            if control.send(CaptureCommand::Pause(ack)).is_ok() {
-                alive.push(control);
+            if control.sender.send(CaptureCommand::Pause(ack)).is_ok() {
+                alive.insert(path, control.token);
                 acks.push(receiver);
             }
         }
         for ack in acks {
             let _ = tokio::time::timeout(std::time::Duration::from_millis(250), ack).await;
         }
-        *self.shared.controls.lock().expect("capture controls mutex") = alive;
+        let mut controls = self.shared.controls.lock().expect("capture controls mutex");
+        controls.retain(|path, control| alive.get(path) == Some(&control.token));
         Ok(())
-    }
-
-    async fn consume_pending_devices(&self) -> usize {
-        let mut attached = 0usize;
-        for path in take_pending_capture_paths(&self.shared.pending) {
-            if self.shared.closed.load(Ordering::Acquire) {
-                break;
-            }
-            if attach_capture_device(&self.shared, path).await {
-                attached += 1;
-            }
-        }
-        attached
     }
 
     pub async fn resume(&mut self) -> io::Result<()> {
         if !self.is_paused {
-            self.consume_pending_devices().await;
+            let _ = consume_pending_capture_devices(&self.shared).await;
             return Ok(());
         }
-        let controls: Vec<_> = self
+        let controls: Vec<(PathBuf, CaptureControl)> = self
             .shared
             .controls
             .lock()
             .expect("capture controls mutex")
-            .clone();
+            .iter()
+            .map(|(path, control)| (path.clone(), control.clone()))
+            .collect();
         let mut pending = Vec::with_capacity(controls.len());
-        for control in controls {
+        for (path, control) in controls {
             let (ack, receiver) = tokio::sync::oneshot::channel();
-            if control.send(CaptureCommand::Resume(ack)).is_ok() {
-                pending.push((control, receiver));
+            if control.sender.send(CaptureCommand::Resume(ack)).is_ok() {
+                pending.push((path, control, receiver));
             }
         }
-        let attempted = pending.len();
-        let mut alive = Vec::with_capacity(pending.len());
+        let mut alive: BTreeMap<PathBuf, u64> = BTreeMap::new();
         let mut first_error = None;
         let mut succeeded = 0usize;
-        for (control, ack) in pending {
+        for (path, control, ack) in pending {
             match tokio::time::timeout(std::time::Duration::from_millis(500), ack).await {
                 Ok(Ok(Ok(()))) => {
-                    alive.push(control);
+                    alive.insert(path, control.token);
                     succeeded += 1;
                 }
                 Ok(Ok(Err(err))) => {
@@ -1053,31 +1542,32 @@ impl Capture {
                 }
             }
         }
-        *self.shared.controls.lock().expect("capture controls mutex") = alive;
-        if succeeded == 0 && attempted > 0 {
-            // The previously grabbed devices could not resume. A device that
-            // hotplugged while paused can still rescue the capture pool.
-            let has_pending = !self
+        {
+            let mut controls = self.shared.controls.lock().expect("capture controls mutex");
+            controls.retain(|path, control| alive.get(path) == Some(&control.token));
+        }
+        if succeeded == 0 {
+            // The previously grabbed devices could not resume, or there were
+            // no readers left. A device that hotplugged while paused can still
+            // rescue the capture pool.
+            self.shared.paused.store(false, Ordering::Release);
+            let attached = consume_pending_capture_devices(&self.shared).await;
+            let live_controls = !self
                 .shared
-                .pending
+                .controls
                 .lock()
-                .expect("capture pending mutex")
+                .expect("capture controls mutex")
                 .is_empty();
-            if has_pending {
+            if attached > 0 || live_controls {
                 self.is_paused = false;
-                self.shared.paused.store(false, Ordering::Release);
-                if self.consume_pending_devices().await > 0 {
-                    return Ok(());
-                }
-                self.is_paused = true;
-                self.shared.paused.store(true, Ordering::Release);
+                return Ok(());
             }
-            // No surviving device: keep the pool paused and report the error.
+            self.shared.paused.store(true, Ordering::Release);
             return Err(first_error.unwrap_or_else(|| io::Error::other("no capture devices")));
         }
         self.is_paused = false;
         self.shared.paused.store(false, Ordering::Release);
-        let _ = self.consume_pending_devices().await;
+        let _ = consume_pending_capture_devices(&self.shared).await;
         Ok(())
     }
 
@@ -1101,9 +1591,9 @@ impl Capture {
             .controls
             .lock()
             .expect("capture controls mutex")
-            .iter()
+            .values()
         {
-            let _ = control.send(CaptureCommand::Stop);
+            let _ = control.sender.send(CaptureCommand::Stop);
         }
         let handles: Vec<_> = {
             let mut tasks = self.shared.tasks.lock().expect("capture tasks mutex");
@@ -1479,20 +1969,30 @@ impl Capture {
         let mut pending = BTreeSet::new();
         pending.insert(path);
         Self {
-            shared: CaptureShared {
-                tasks: Arc::new(StdMutex::new(Vec::new())),
-                controls: Arc::new(StdMutex::new(Vec::new())),
-                paused: Arc::new(AtomicBool::new(true)),
-                closed: Arc::new(AtomicBool::new(false)),
-                sender: Arc::new(tokio::sync::Mutex::new(Some(tx))),
-                active: Arc::new(AtomicUsize::new(0)),
-                known: Arc::new(StdMutex::new(BTreeSet::new())),
-                pending: Arc::new(StdMutex::new(pending)),
-                attach_lock: Arc::new(tokio::sync::Mutex::new(())),
-            },
+            shared: test_capture_shared(Arc::new(tokio::sync::Mutex::new(Some(tx))), pending),
             is_paused: true,
             events: Some(rx),
         }
+    }
+}
+
+#[cfg(test)]
+fn test_capture_shared(
+    sender: Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::Sender<WireEvent>>>>,
+    pending: BTreeSet<PathBuf>,
+) -> CaptureShared {
+    CaptureShared {
+        tasks: Arc::new(StdMutex::new(Vec::new())),
+        controls: Arc::new(StdMutex::new(BTreeMap::new())),
+        paused: Arc::new(AtomicBool::new(true)),
+        closed: Arc::new(AtomicBool::new(false)),
+        sender,
+        active: Arc::new(AtomicUsize::new(0)),
+        known: Arc::new(StdMutex::new(BTreeMap::new())),
+        pending: Arc::new(StdMutex::new(pending)),
+        attach_lock: Arc::new(tokio::sync::Mutex::new(())),
+        next_token: Arc::new(AtomicU64::new(0)),
+        rescan: Arc::new(tokio::sync::Notify::new()),
     }
 }
 
@@ -1658,8 +2158,10 @@ mod tests {
         absolute.insert(AbsoluteAxisCode::ABS_MT_POSITION_X);
         assert_eq!(
             classify_capabilities(Some(&keys), None, Some(&absolute)),
-            DeviceClass::Other
+            DeviceClass::Touchpad
         );
+        assert!(!DeviceClass::Touchpad.is_capturable());
+        assert!(DeviceClass::Touchpad.is_monitorable());
 
         let mut relative = AttributeSet::<RelativeAxisCode>::new();
         relative.insert(RelativeAxisCode::REL_X);
@@ -1674,6 +2176,22 @@ mod tests {
             classify_capabilities(Some(&mouse_keys), Some(&relative), None),
             DeviceClass::Pointer
         );
+    }
+
+    #[test]
+    fn capture_prepare_skips_touchpad_and_other_devices() {
+        let touchpad = DeviceInfo {
+            path: PathBuf::from("/nonexistent/limina-touchpad"),
+            name: "touchpad".to_owned(),
+            class: DeviceClass::Touchpad,
+        };
+        let other = DeviceInfo {
+            path: PathBuf::from("/nonexistent/limina-other"),
+            name: "other".to_owned(),
+            class: DeviceClass::Other,
+        };
+        let prepared = Capture::prepare(&[touchpad, other]).expect("no capturable devices to open");
+        assert!(prepared.devices.is_empty());
     }
 
     #[test]
@@ -1732,16 +2250,99 @@ mod tests {
     fn syn_dropped_reconciles_lost_key_releases_without_forwarding_marker() {
         let key_a = KeyCode::KEY_A.0;
         let key_b = KeyCode::KEY_B.0;
-        let mut held: BTreeSet<u16> = [key_a, key_b].into_iter().collect();
+        let mut observed: BTreeSet<u16> = [key_a, key_b].into_iter().collect();
+        let mut delivered: BTreeSet<u16> = [key_a, key_b].into_iter().collect();
         let mut kernel = AttributeSet::<KeyCode>::new();
         kernel.insert(KeyCode::KEY_B);
-        let events = reconcile_key_state(&mut held, &kernel);
+        let events = reconcile_key_state(&mut observed, &mut delivered, &kernel);
         assert_eq!(
             events,
             vec![event(EV_KEY, key_a, 0), event(EV_SYN, SYN_REPORT, 0)]
         );
         assert!(!events.iter().any(|ev| !is_forwardable(ev)));
-        assert_eq!(held.into_iter().collect::<Vec<_>>(), vec![key_b]);
+        assert_eq!(observed.into_iter().collect::<Vec<_>>(), vec![key_b]);
+        note_delivered_key(&mut delivered, &events[0]);
+        assert_eq!(delivered.into_iter().collect::<Vec<_>>(), vec![key_b]);
+
+        // A release that was only queued in `pending` and dropped by pause
+        // must remain in the delivered set so resume synthesizes it.
+        let mut observed = BTreeSet::new();
+        let mut delivered: BTreeSet<u16> = [key_a].into_iter().collect();
+        let empty = AttributeSet::<KeyCode>::new();
+        let events = reconcile_key_state(&mut observed, &mut delivered, &empty);
+        assert_eq!(
+            events,
+            vec![event(EV_KEY, key_a, 0), event(EV_SYN, SYN_REPORT, 0)]
+        );
+        assert!(delivered.contains(&key_a));
+    }
+
+    #[test]
+    fn syn_dropped_discards_partial_frame_until_next_report() {
+        let mut dropping = false;
+        let dropped = event(EV_SYN, SYN_DROPPED, 0);
+        assert_eq!(
+            classify_capture_event(&dropped, &mut dropping),
+            CaptureInputAction::Drop
+        );
+        assert!(dropping);
+        assert_eq!(
+            classify_capture_event(&event(EV_KEY, 30, 1), &mut dropping),
+            CaptureInputAction::Drop
+        );
+        assert_eq!(
+            classify_capture_event(&event(EV_REL, 0, 5), &mut dropping),
+            CaptureInputAction::Drop
+        );
+        assert_eq!(
+            classify_capture_event(&event(EV_SYN, SYN_REPORT, 0), &mut dropping),
+            CaptureInputAction::Reconcile
+        );
+        assert!(!dropping);
+        assert_eq!(
+            classify_capture_event(&event(EV_KEY, 31, 1), &mut dropping),
+            CaptureInputAction::Forward
+        );
+        assert_eq!(
+            classify_capture_event(&event(EV_SYN, crate::SYN_MT_REPORT, 0), &mut dropping),
+            CaptureInputAction::Drop
+        );
+    }
+
+    #[test]
+    fn reconcile_failure_releases_all_remembered_keys() {
+        let mut observed: BTreeSet<u16> = [30].into_iter().collect();
+        let mut delivered: BTreeSet<u16> = [30, 31].into_iter().collect();
+        let events = release_all_pressed(&mut observed, &mut delivered);
+        assert_eq!(
+            events,
+            vec![
+                event(EV_KEY, 30, 0),
+                event(EV_KEY, 31, 0),
+                event(EV_SYN, SYN_REPORT, 0)
+            ]
+        );
+        assert!(observed.is_empty());
+        note_delivered_key(&mut delivered, &events[0]);
+        note_delivered_key(&mut delivered, &events[1]);
+        assert!(delivered.is_empty());
+    }
+
+    #[test]
+    fn unexpected_reader_exit_releases_observed_and_delivered_keys() {
+        let mut observed: BTreeSet<u16> = [30].into_iter().collect();
+        let mut delivered: BTreeSet<u16> = [30, 31].into_iter().collect();
+        let events = exit_release_events(&mut observed, &mut delivered);
+        assert_eq!(
+            events,
+            vec![
+                event(EV_KEY, 30, 0),
+                event(EV_KEY, 31, 0),
+                event(EV_SYN, SYN_REPORT, 0)
+            ]
+        );
+        assert!(observed.is_empty());
+        assert!(delivered.is_empty());
     }
 
     #[test]
@@ -1751,9 +2352,11 @@ mod tests {
         tx.try_send(initial).expect("fill capture channel");
         let mut pending = std::collections::VecDeque::new();
         let mut frame_has_key = false;
+        let mut delivered = BTreeSet::new();
         assert!(enqueue_capture_event(
             &mut pending,
             &mut frame_has_key,
+            &mut delivered,
             &tx,
             event(EV_KEY, KeyCode::KEY_A.0, 1)
         ));
@@ -1764,10 +2367,48 @@ mod tests {
         assert!(!frame_has_key);
     }
 
+    #[test]
+    fn pause_drops_queued_release_but_keeps_delivered_key_for_resume() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut pending = std::collections::VecDeque::new();
+        let mut frame_has_key = false;
+        let mut delivered = BTreeSet::new();
+        let press = event(EV_KEY, 30, 1);
+        let release = event(EV_KEY, 30, 0);
+        assert!(enqueue_capture_event(
+            &mut pending,
+            &mut frame_has_key,
+            &mut delivered,
+            &tx,
+            press
+        ));
+        assert!(delivered.contains(&30));
+        assert!(enqueue_capture_event(
+            &mut pending,
+            &mut frame_has_key,
+            &mut delivered,
+            &tx,
+            release
+        ));
+        assert!(
+            delivered.contains(&30),
+            "unsent release must not clear delivered"
+        );
+        assert_eq!(pending.len(), 1);
+        clear_capture_buffer(&mut pending, &mut frame_has_key);
+        let mut observed = BTreeSet::new();
+        let kernel = AttributeSet::<KeyCode>::new();
+        let reconciled = reconcile_key_state(&mut observed, &mut delivered, &kernel);
+        assert_eq!(
+            reconciled,
+            vec![event(EV_KEY, 30, 0), event(EV_SYN, SYN_REPORT, 0)]
+        );
+    }
+
     #[tokio::test]
-    async fn capture_resume_consumes_pending_hotplug_devices() {
+    async fn capture_resume_reports_zero_devices_and_requeues_pending() {
         let missing = PathBuf::from("/nonexistent/limina-resume-test-event");
-        let mut capture = Capture::test_paused_with_pending(missing);
+        let mut capture = Capture::test_paused_with_pending(missing.clone());
         assert!(capture.is_paused());
         assert!(
             !capture
@@ -1777,21 +2418,38 @@ mod tests {
                 .expect("pending mutex")
                 .is_empty()
         );
-        capture.resume().await.expect("resume");
-        assert!(!capture.is_paused());
+        let err = capture.resume().await.expect_err("no device attached");
+        assert!(err.to_string().contains("no capture devices"), "{err}");
+        assert!(capture.is_paused(), "failed resume must keep pool paused");
+        assert!(capture.shared.paused.load(Ordering::Acquire));
         assert!(
             capture
                 .shared
                 .pending
                 .lock()
                 .expect("pending mutex")
-                .is_empty(),
-            "resume must consume queued hotplug devices"
+                .contains(&missing),
+            "failed pending path must be requeued, not dropped"
         );
     }
 
+    #[tokio::test]
+    async fn capture_resume_with_no_readers_and_no_pending_errors() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let shared =
+            test_capture_shared(Arc::new(tokio::sync::Mutex::new(Some(tx))), BTreeSet::new());
+        let mut capture = Capture {
+            shared,
+            is_paused: true,
+            events: Some(rx),
+        };
+        let err = capture.resume().await.expect_err("zero devices");
+        assert!(err.to_string().contains("no capture devices"), "{err}");
+        assert!(capture.is_paused());
+    }
+
     #[test]
-    fn device_event_filter_accepts_permissions_and_ignores_unrelated_nodes() {
+    fn device_event_filter_accepts_permissions_and_removal_events() {
         let event_name = c"event5";
         assert!(device_dir_event_relevant(
             ReadFlags::CREATE,
@@ -1801,6 +2459,14 @@ mod tests {
             ReadFlags::ATTRIB,
             Some(event_name)
         ));
+        assert!(device_dir_event_relevant(
+            ReadFlags::DELETE,
+            Some(event_name)
+        ));
+        assert!(device_dir_event_relevant(
+            ReadFlags::MOVED_FROM,
+            Some(event_name)
+        ));
         let mouse_name = c"mouse0";
         assert!(!device_dir_event_relevant(
             ReadFlags::CREATE,
@@ -1808,6 +2474,99 @@ mod tests {
         ));
         assert!(!device_dir_event_relevant(ReadFlags::DELETE, None));
         assert!(device_dir_event_relevant(ReadFlags::QUEUE_OVERFLOW, None));
+    }
+
+    #[test]
+    fn watcher_clears_readiness_without_busy_spin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir_path = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+                .expect("runtime");
+            let result = rt.block_on(async {
+                let watcher = DeviceWatcher::open_dir(&dir_path).expect("watcher");
+                std::fs::write(dir_path.join("mouse0"), b"x").expect("mouse node");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::timeout(Duration::from_millis(150), watcher.wait())
+                    .await
+                    .is_err()
+            });
+            let _ = tx.send(result);
+        });
+        let completed = rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false);
+        if completed {
+            handle.join().expect("watcher test thread");
+        }
+        assert!(
+            completed,
+            "irrelevant inotify event left readiness set and busy-spun"
+        );
+    }
+
+    #[tokio::test]
+    async fn watcher_reports_create_and_delete_paths() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let watcher = DeviceWatcher::open_dir(dir.path()).expect("watcher");
+        let event_path = dir.path().join("event9");
+        std::fs::write(&event_path, b"x").expect("create event node");
+        let batch = tokio::time::timeout(Duration::from_secs(1), watcher.wait())
+            .await
+            .expect("create wake")
+            .expect("create batch");
+        assert!(batch.rescan);
+        assert!(!batch.removed.contains(&event_path));
+
+        std::fs::remove_file(&event_path).expect("remove event node");
+        let batch = tokio::time::timeout(Duration::from_secs(1), watcher.wait())
+            .await
+            .expect("delete wake")
+            .expect("delete batch");
+        assert!(batch.rescan);
+        assert!(
+            batch.removed.contains(&event_path),
+            "DELETE must report the removed node path"
+        );
+    }
+
+    #[tokio::test]
+    async fn monitor_failure_closes_activity_channel_and_presence_is_serialized() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let shared = MonitorShared {
+            sender: Arc::new(tokio::sync::Mutex::new(Some(tx))),
+            presence: Arc::new(tokio::sync::Mutex::new(MonitorPresence::default())),
+            pointer_activity: Arc::new(StdMutex::new(None)),
+            known: Arc::new(StdMutex::new(BTreeMap::new())),
+            next_token: Arc::new(AtomicU64::new(0)),
+            rescan: Arc::new(tokio::sync::Notify::new()),
+            tasks: Arc::new(StdMutex::new(Vec::new())),
+        };
+        let path = PathBuf::from("/dev/input/event0");
+        let first = monitor_stream_added(&shared, path.clone(), true).await;
+        assert_eq!(
+            rx.recv().await,
+            Some(LocalMonitorEvent::DevicesChanged { present: true })
+        );
+        let second = monitor_stream_added(&shared, path.clone(), false).await;
+        assert!(rx.try_recv().is_err());
+        monitor_stream_finished(&shared, &path, first).await;
+        assert!(rx.try_recv().is_err(), "still one live stream");
+        monitor_stream_finished(&shared, &path, second).await;
+        assert_eq!(
+            rx.recv().await,
+            Some(LocalMonitorEvent::DevicesChanged { present: false })
+        );
+        assert!(!shared.presence.lock().await.present);
+
+        fail_monitor(&shared).await;
+        assert_eq!(
+            rx.recv().await,
+            None,
+            "watcher failure must close the activity channel"
+        );
     }
 
     #[test]
@@ -1895,16 +2654,18 @@ mod tests {
 
     #[test]
     fn pause_gate_rejects_hotplug_control_registration() {
-        let controls = Arc::new(StdMutex::new(Vec::new()));
+        let controls = Arc::new(StdMutex::new(BTreeMap::new()));
         let paused = Arc::new(AtomicBool::new(false));
-        let (first, _first_rx) =
-            register_control(&controls, &paused).expect("register initial control");
+        let path = PathBuf::from("/dev/input/event0");
+        let _rx = register_control(&controls, &paused, path.clone(), 1)
+            .expect("register initial control");
         assert_eq!(controls.lock().expect("controls mutex").len(), 1);
         paused.store(true, Ordering::Release);
         let controls_for_thread = Arc::clone(&controls);
         let paused_for_thread = Arc::clone(&paused);
+        let path_for_thread = path.clone();
         let registered = std::thread::spawn(move || {
-            register_control(&controls_for_thread, &paused_for_thread).is_some()
+            register_control(&controls_for_thread, &paused_for_thread, path_for_thread, 2).is_some()
         })
         .join()
         .expect("registration thread");
@@ -1913,7 +2674,51 @@ mod tests {
             "a hotplug device must not register during pause"
         );
         assert_eq!(controls.lock().expect("controls mutex").len(), 1);
-        drop(first);
+    }
+
+    #[tokio::test]
+    async fn detached_path_clears_known_pending_and_control() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let path = PathBuf::from("/dev/input/event3");
+        let mut pending = BTreeSet::new();
+        pending.insert(path.clone());
+        let shared = test_capture_shared(Arc::new(tokio::sync::Mutex::new(Some(tx))), pending);
+        shared.paused.store(false, Ordering::Release);
+        shared.known.lock().unwrap().insert(path.clone(), 7);
+        let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
+        shared.controls.lock().unwrap().insert(
+            path.clone(),
+            CaptureControl {
+                token: 7,
+                sender: control_tx,
+            },
+        );
+        detach_capture_path(&shared, &path);
+        assert!(!shared.known.lock().unwrap().contains_key(&path));
+        assert!(!shared.pending.lock().unwrap().contains(&path));
+        assert!(!shared.controls.lock().unwrap().contains_key(&path));
+        assert!(matches!(control_rx.try_recv(), Ok(CaptureCommand::Detach)));
+
+        // A late cleanup from an old reader must not remove a replacement
+        // reader that reused the same path.
+        shared.known.lock().unwrap().insert(path.clone(), 8);
+        shared.active.store(2, Ordering::Release);
+        cleanup_capture_reader(&shared, &path, 7);
+        assert_eq!(shared.known.lock().unwrap().get(&path), Some(&8));
+        cleanup_capture_reader(&shared, &path, 8);
+        assert!(!shared.known.lock().unwrap().contains_key(&path));
+        assert_eq!(shared.active.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn paused_rescan_queues_discovered_devices_without_opening() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let shared =
+            test_capture_shared(Arc::new(tokio::sync::Mutex::new(Some(tx))), BTreeSet::new());
+        rescan_capture(&shared, &BTreeSet::new(), false).await;
+        // The current host's monitorable input set (possibly empty) must only
+        // be queued while paused, never opened or grabbed.
+        assert!(shared.known.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1923,6 +2728,7 @@ mod tests {
         tx.try_send(initial).expect("fill capture channel");
         let mut pending = std::collections::VecDeque::new();
         let mut frame_has_key = false;
+        let mut delivered = BTreeSet::new();
         let down = event(EV_KEY, 30, 1);
         let sync = event(EV_SYN, 0, 0);
         let up = event(EV_KEY, 30, 0);
@@ -1930,30 +2736,35 @@ mod tests {
         assert!(enqueue_capture_event(
             &mut pending,
             &mut frame_has_key,
+            &mut delivered,
             &tx,
             down
         ));
         assert!(enqueue_capture_event(
             &mut pending,
             &mut frame_has_key,
+            &mut delivered,
             &tx,
             event(EV_REL, 0, 3)
         ));
         assert!(enqueue_capture_event(
             &mut pending,
             &mut frame_has_key,
+            &mut delivered,
             &tx,
             sync
         ));
         assert!(enqueue_capture_event(
             &mut pending,
             &mut frame_has_key,
+            &mut delivered,
             &tx,
             up
         ));
         assert!(enqueue_capture_event(
             &mut pending,
             &mut frame_has_key,
+            &mut delivered,
             &tx,
             sync
         ));

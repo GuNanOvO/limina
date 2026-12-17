@@ -204,7 +204,7 @@ const RECOVERY_STATE_VERSION: u64 = 1;
 struct RecoveryState {
     original: Option<String>,
     config_changed: bool,
-    was_loaded: bool,
+    loaded_by_limina: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,7 +217,7 @@ impl RecoveryPlan {
     fn for_state(state: &RecoveryState) -> Self {
         Self {
             restore_setting: state.config_changed,
-            unload_effect: !state.was_loaded,
+            unload_effect: state.loaded_by_limina,
         }
     }
 }
@@ -239,7 +239,7 @@ fn recovery_state_json(state: &RecoveryState) -> Vec<u8> {
         "version": RECOVERY_STATE_VERSION,
         "original": state.original.as_deref(),
         "config_changed": state.config_changed,
-        "was_loaded": state.was_loaded,
+        "loaded_by_limina": state.loaded_by_limina,
     })
     .to_string()
     .into_bytes()
@@ -256,10 +256,14 @@ fn parse_recovery_state(text: &str) -> Option<RecoveryState> {
         serde_json::Value::String(value) => Some(value.clone()),
         _ => return None,
     };
+    let loaded_by_limina = match object.get("loaded_by_limina") {
+        Some(value) => value.as_bool()?,
+        None => !object.get("was_loaded")?.as_bool()?,
+    };
     Some(RecoveryState {
         original,
         config_changed: object.get("config_changed")?.as_bool()?,
-        was_loaded: object.get("was_loaded")?.as_bool()?,
+        loaded_by_limina,
     })
 }
 
@@ -306,17 +310,17 @@ fn clear_recovery_state(path: &Path) {
 struct KwinRecovery {
     path: Option<PathBuf>,
     original: Option<String>,
-    was_loaded: bool,
+    loaded_by_limina: AtomicBool,
     config_changed: AtomicBool,
     written: AtomicBool,
 }
 
 impl KwinRecovery {
-    fn new(path: Option<PathBuf>, original: Option<String>, was_loaded: bool) -> Self {
+    fn new(path: Option<PathBuf>, original: Option<String>) -> Self {
         Self {
             path,
             original,
-            was_loaded,
+            loaded_by_limina: AtomicBool::new(false),
             config_changed: AtomicBool::new(false),
             written: AtomicBool::new(false),
         }
@@ -326,7 +330,7 @@ impl KwinRecovery {
         RecoveryState {
             original: self.original.clone(),
             config_changed: self.config_changed.load(Ordering::Acquire),
-            was_loaded: self.was_loaded,
+            loaded_by_limina: self.loaded_by_limina.load(Ordering::Acquire),
         }
     }
 
@@ -335,9 +339,6 @@ impl KwinRecovery {
     }
 
     fn ensure_written(&self) -> bool {
-        if self.written.load(Ordering::Acquire) {
-            return true;
-        }
         let Some(path) = self.path.as_deref() else {
             return false;
         };
@@ -356,6 +357,28 @@ impl KwinRecovery {
         }
     }
 
+    /// Record that Limina is about to load the effect before the D-Bus call is
+    /// made. If persisting fails, ownership is reverted and the load must not
+    /// proceed without crash-recovery coverage.
+    fn claim_ownership(&self) -> bool {
+        let previous = self.loaded_by_limina.swap(true, Ordering::AcqRel);
+        if self.ensure_written() {
+            true
+        } else {
+            self.loaded_by_limina.store(previous, Ordering::Release);
+            false
+        }
+    }
+
+    fn set_loaded_by_limina(&self, loaded: bool) -> bool {
+        self.loaded_by_limina.store(loaded, Ordering::Release);
+        if self.written.load(Ordering::Acquire) {
+            self.ensure_written()
+        } else {
+            true
+        }
+    }
+
     fn clear(&self) {
         if let Some(path) = self.path.as_deref() {
             if self.written.swap(false, Ordering::AcqRel) {
@@ -365,7 +388,63 @@ impl KwinRecovery {
     }
 }
 
-async fn recover_stale_kwin_state(connection: &zbus::Connection, path: &Path) -> bool {
+#[allow(async_fn_in_trait)]
+trait KwinEffects {
+    async fn is_loaded(&self) -> Result<bool, String>;
+    async fn load(&self) -> Result<(), String>;
+    async fn unload(&self) -> Result<(), String>;
+    async fn reconfigure(&self) -> Result<(), String>;
+}
+
+impl KwinEffects for zbus::Proxy<'_> {
+    async fn is_loaded(&self) -> Result<bool, String> {
+        self.call("isEffectLoaded", &("hidecursor",))
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn load(&self) -> Result<(), String> {
+        let _: bool = self
+            .call("loadEffect", &("hidecursor",))
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    async fn unload(&self) -> Result<(), String> {
+        let _: () = self
+            .call("unloadEffect", &("hidecursor",))
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
+    async fn reconfigure(&self) -> Result<(), String> {
+        let _: () = self
+            .call("reconfigureEffect", &("hidecursor",))
+            .await
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+}
+
+trait KwinConfig {
+    fn write_setting(&self, value: Option<&str>) -> bool;
+}
+
+struct RealKwinConfig;
+
+impl KwinConfig for RealKwinConfig {
+    fn write_setting(&self, value: Option<&str>) -> bool {
+        write_kwin_setting(value)
+    }
+}
+
+async fn recover_stale_kwin_state_with<E: KwinEffects, C: KwinConfig>(
+    effects: Option<&E>,
+    config: &C,
+    path: &Path,
+) -> bool {
     let state = match read_recovery_state(path) {
         Ok(Some(state)) => state,
         Ok(None) => return true,
@@ -381,33 +460,39 @@ async fn recover_stale_kwin_state(connection: &zbus::Connection, path: &Path) ->
     let plan = RecoveryPlan::for_state(&state);
     let mut restored = true;
     if plan.restore_setting {
-        restored &= write_kwin_setting(state.original.as_deref());
+        restored &= config.write_setting(state.original.as_deref());
     }
-    match zbus::Proxy::new(
-        connection,
-        "org.kde.KWin",
-        "/Effects",
-        "org.kde.kwin.Effects",
-    )
-    .await
-    {
-        Ok(proxy) => {
-            if plan.restore_setting && restored {
-                let reconfigure = async {
-                    let call: zbus::Result<()> =
-                        proxy.call("reconfigureEffect", &("hidecursor",)).await;
-                    let _ = call;
-                };
-                let _ = tokio::time::timeout(Duration::from_secs(1), reconfigure).await;
+    if let Some(effects) = effects {
+        if plan.restore_setting && restored {
+            match tokio::time::timeout(Duration::from_secs(1), effects.reconfigure()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    eprintln!("limina-bridge: KWin recovery reconfigure failed: {err}");
+                    restored = false;
+                }
+                Err(_) => {
+                    eprintln!("limina-bridge: KWin recovery reconfigure timed out");
+                    restored = false;
+                }
             }
-            if plan.unload_effect {
-                let loaded: bool = proxy
-                    .call("isEffectLoaded", &("hidecursor",))
-                    .await
-                    .unwrap_or(false);
-                if loaded {
-                    let unload = set_cursor_hidden(&proxy, false);
-                    match tokio::time::timeout(Duration::from_secs(1), unload).await {
+        }
+        if plan.unload_effect {
+            let loaded =
+                match tokio::time::timeout(Duration::from_secs(1), effects.is_loaded()).await {
+                    Ok(Ok(loaded)) => Some(loaded),
+                    Ok(Err(err)) => {
+                        eprintln!("limina-bridge: KWin recovery could not query hidecursor: {err}");
+                        None
+                    }
+                    Err(_) => {
+                        eprintln!("limina-bridge: KWin recovery hidecursor query timed out");
+                        None
+                    }
+                };
+            match loaded {
+                Some(false) => {}
+                Some(true) => {
+                    match tokio::time::timeout(Duration::from_secs(1), effects.unload()).await {
                         Ok(Ok(())) => {}
                         Ok(Err(err)) => {
                             eprintln!(
@@ -421,14 +506,12 @@ async fn recover_stale_kwin_state(connection: &zbus::Connection, path: &Path) ->
                         }
                     }
                 }
+                None => restored = false,
             }
         }
-        Err(err) => {
-            if plan.unload_effect {
-                eprintln!("limina-bridge: KWin recovery proxy failed: {err}");
-                restored = false;
-            }
-        }
+    } else if plan.unload_effect {
+        eprintln!("limina-bridge: KWin recovery proxy failed");
+        restored = false;
     }
     if restored {
         clear_recovery_state(path);
@@ -440,6 +523,69 @@ async fn recover_stale_kwin_state(connection: &zbus::Connection, path: &Path) ->
         );
         false
     }
+}
+
+async fn recover_stale_kwin_state(connection: &zbus::Connection, path: &Path) -> bool {
+    let proxy = match zbus::Proxy::new(
+        connection,
+        "org.kde.KWin",
+        "/Effects",
+        "org.kde.kwin.Effects",
+    )
+    .await
+    {
+        Ok(proxy) => Some(proxy),
+        Err(err) => {
+            eprintln!("limina-bridge: KWin recovery proxy failed: {err}");
+            None
+        }
+    };
+    recover_stale_kwin_state_with(proxy.as_ref(), &RealKwinConfig, path).await
+}
+
+async fn shutdown_kwin_state<E: KwinEffects, C: KwinConfig>(
+    effects: Option<&E>,
+    config: &C,
+    owned: &AtomicBool,
+    recovery: &KwinRecovery,
+    config_changed: bool,
+    original: Option<&str>,
+) -> bool {
+    let mut clean = true;
+    if owned.load(Ordering::SeqCst) {
+        match effects {
+            Some(effects) => {
+                match tokio::time::timeout(Duration::from_secs(1), effects.unload()).await {
+                    Ok(Ok(())) => {
+                        owned.store(false, Ordering::SeqCst);
+                        let _ = recovery.set_loaded_by_limina(false);
+                    }
+                    Ok(Err(err)) => {
+                        eprintln!("limina-bridge: shutdown could not unload hidecursor: {err}");
+                        clean = false;
+                    }
+                    Err(_) => {
+                        eprintln!("limina-bridge: shutdown hidecursor unload timed out");
+                        clean = false;
+                    }
+                }
+            }
+            None => {
+                eprintln!("limina-bridge: shutdown without KWin effect proxy");
+                clean = false;
+            }
+        }
+    }
+    if config_changed && !config.write_setting(original) {
+        eprintln!("limina-bridge: shutdown could not restore KWin config");
+        clean = false;
+    }
+    if clean {
+        recovery.clear();
+    } else {
+        eprintln!("limina-bridge: keeping KWin recovery state after incomplete shutdown");
+    }
+    clean
 }
 
 pub async fn run(socket: PathBuf, bus_name: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -496,7 +642,6 @@ pub async fn run(socket: PathBuf, bus_name: &str) -> Result<(), Box<dyn std::err
             None
         },
         effect_original.clone().flatten(),
-        loaded,
     ));
     if !loaded && effect_original.is_some() && recovery_allowed {
         recovery.mark_config_changed();
@@ -521,12 +666,14 @@ pub async fn run(socket: PathBuf, bus_name: &str) -> Result<(), Box<dyn std::err
     let cursor_socket = socket.clone();
     let cursor_owned = effect_owned.clone();
     let cursor_recovery = recovery.clone();
-    let cursor_task = tokio::spawn(async move {
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut cursor_task = tokio::spawn(async move {
         cursor_visibility_loop(
             cursor_socket,
             cursor_connection,
             cursor_owned,
             cursor_recovery,
+            shutdown_rx,
         )
         .await;
     });
@@ -555,28 +702,40 @@ pub async fn run(socket: PathBuf, bus_name: &str) -> Result<(), Box<dyn std::err
         }
     }
     .await;
-    cursor_task.abort();
-    let _ = cursor_task.await;
+    let _ = shutdown_tx.send(true);
+    match tokio::time::timeout(Duration::from_millis(1_500), &mut cursor_task).await {
+        Ok(_) => {}
+        Err(_) => {
+            cursor_task.abort();
+            let _ = cursor_task.await;
+        }
+    }
     if let Some(visual_overlay) = visual_overlay {
         visual_overlay.shutdown().await;
     }
-    if effect_owned.swap(false, Ordering::SeqCst) {
-        if let Ok(proxy) = zbus::Proxy::new(
-            &connection,
-            "org.kde.KWin",
-            "/Effects",
-            "org.kde.kwin.Effects",
-        )
-        .await
-        {
-            let _ = tokio::time::timeout(Duration::from_secs(1), set_cursor_hidden(&proxy, false))
-                .await;
+    let shutdown_proxy = match zbus::Proxy::new(
+        &connection,
+        "org.kde.KWin",
+        "/Effects",
+        "org.kde.kwin.Effects",
+    )
+    .await
+    {
+        Ok(proxy) => Some(proxy),
+        Err(err) => {
+            eprintln!("limina-bridge: shutdown KWin effect proxy failed: {err}");
+            None
         }
-    }
-    if effect_config_changed {
-        let _ = write_kwin_setting(effect_original.as_ref().and_then(|value| value.as_deref()));
-    }
-    recovery.clear();
+    };
+    let _ = shutdown_kwin_state(
+        shutdown_proxy.as_ref(),
+        &RealKwinConfig,
+        &effect_owned,
+        &recovery,
+        effect_config_changed,
+        effect_original.as_ref().and_then(|value| value.as_deref()),
+    )
+    .await;
     signal_result?;
     Ok(())
 }
@@ -655,13 +814,26 @@ fn write_kwin_setting(value: Option<&str>) -> bool {
     command.status().is_ok_and(|status| status.success())
 }
 
-async fn set_cursor_hidden(proxy: &zbus::Proxy<'_>, hidden: bool) -> zbus::Result<()> {
-    if hidden {
-        let _: bool = proxy.call("loadEffect", &("hidecursor",)).await?;
-    } else {
-        let _: () = proxy.call("unloadEffect", &("hidecursor",)).await?;
+async fn unload_owned_effect<E: KwinEffects>(
+    effects: Option<&E>,
+    owned: &AtomicBool,
+    recovery: &KwinRecovery,
+) -> Result<(), String> {
+    if !owned.load(Ordering::SeqCst) {
+        return Ok(());
     }
-    Ok(())
+    let Some(effects) = effects else {
+        return Err("KWin effect proxy unavailable".to_owned());
+    };
+    match tokio::time::timeout(Duration::from_secs(1), effects.unload()).await {
+        Ok(Ok(())) => {
+            owned.store(false, Ordering::SeqCst);
+            let _ = recovery.set_loaded_by_limina(false);
+            Ok(())
+        }
+        Ok(Err(err)) => Err(err),
+        Err(_) => Err("hidecursor unload timed out".to_owned()),
+    }
 }
 
 async fn cursor_visibility_loop(
@@ -669,6 +841,7 @@ async fn cursor_visibility_loop(
     connection: zbus::Connection,
     owned: Arc<AtomicBool>,
     recovery: Arc<KwinRecovery>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let proxy = match zbus::Proxy::new(
         &connection,
@@ -690,6 +863,9 @@ async fn cursor_visibility_loop(
     let mut remote_since: Option<Instant> = None;
     let mut status_connection: Option<BufReader<UnixStream>> = None;
     loop {
+        if *shutdown.borrow() {
+            break;
+        }
         match read_status(&socket, &mut status_connection).await {
             Some(status) => {
                 status_misses = 0;
@@ -701,55 +877,95 @@ async fn cursor_visibility_loop(
                     remote_since = None;
                     false
                 };
-                if want_hidden != hidden {
-                    if want_hidden {
-                        let already: bool = proxy
-                            .call("isEffectLoaded", &("hidecursor",))
-                            .await
-                            .unwrap_or(false);
-                        if already {
-                            hidden = true;
-                        } else if !recovery.ensure_written() {
-                            if !reported_error {
-                                eprintln!(
-                                    "limina-bridge: refusing to load hidecursor without a KWin recovery state file"
-                                );
-                                reported_error = true;
+                if want_hidden {
+                    if !hidden {
+                        match tokio::time::timeout(
+                            Duration::from_secs(1),
+                            KwinEffects::is_loaded(&proxy),
+                        )
+                        .await
+                        {
+                            Ok(Ok(true)) => {
+                                hidden = true;
+                                reported_error = false;
                             }
-                        } else {
-                            match tokio::time::timeout(
-                                Duration::from_secs(1),
-                                set_cursor_hidden(&proxy, true),
-                            )
-                            .await
-                            {
-                                Ok(Ok(())) => {
+                            Ok(Ok(false)) => {
+                                if !recovery.claim_ownership() {
+                                    if !reported_error {
+                                        eprintln!(
+                                            "limina-bridge: refusing to load hidecursor without a KWin recovery state file"
+                                        );
+                                        reported_error = true;
+                                    }
+                                } else {
+                                    // Claim ownership before the D-Bus call so
+                                    // shutdown or a crash can always unload a
+                                    // load that was in flight when aborted.
                                     owned.store(true, Ordering::SeqCst);
-                                    hidden = true;
-                                    reported_error = false;
-                                }
-                                Ok(Err(err)) => {
-                                    if !reported_error {
-                                        eprintln!("limina-bridge: cursor visibility failed: {err}");
-                                        reported_error = true;
+                                    match tokio::time::timeout(
+                                        Duration::from_secs(1),
+                                        KwinEffects::load(&proxy),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(())) => {
+                                            hidden = true;
+                                            reported_error = false;
+                                        }
+                                        Ok(Err(err)) => {
+                                            owned.store(false, Ordering::SeqCst);
+                                            let _ = recovery.set_loaded_by_limina(false);
+                                            if !reported_error {
+                                                eprintln!(
+                                                    "limina-bridge: cursor visibility failed: {err}"
+                                                );
+                                                reported_error = true;
+                                            }
+                                        }
+                                        Err(_) => {
+                                            // The load may still have landed.
+                                            // Keep ownership and let unload or
+                                            // crash recovery reconcile.
+                                            hidden = true;
+                                            if !reported_error {
+                                                eprintln!(
+                                                    "limina-bridge: cursor visibility timed out"
+                                                );
+                                                reported_error = true;
+                                            }
+                                        }
                                     }
                                 }
-                                Err(_) => {
-                                    if !reported_error {
-                                        eprintln!("limina-bridge: cursor visibility timed out");
-                                        reported_error = true;
-                                    }
+                            }
+                            Ok(Err(err)) => {
+                                if !reported_error {
+                                    eprintln!("limina-bridge: cursor effect query failed: {err}");
+                                    reported_error = true;
+                                }
+                            }
+                            Err(_) => {
+                                if !reported_error {
+                                    eprintln!("limina-bridge: cursor effect query timed out");
+                                    reported_error = true;
+                                }
+                            }
+                        }
+                    }
+                } else if hidden || owned.load(Ordering::SeqCst) {
+                    if owned.load(Ordering::SeqCst) {
+                        match unload_owned_effect(Some(&proxy), &owned, &recovery).await {
+                            Ok(()) => {
+                                hidden = false;
+                                reported_error = false;
+                            }
+                            Err(err) => {
+                                if !reported_error {
+                                    eprintln!("limina-bridge: cursor visibility failed: {err}");
+                                    reported_error = true;
                                 }
                             }
                         }
                     } else {
-                        if owned.swap(false, Ordering::SeqCst) {
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(1),
-                                set_cursor_hidden(&proxy, false),
-                            )
-                            .await;
-                        }
                         hidden = false;
                     }
                 }
@@ -757,26 +973,115 @@ async fn cursor_visibility_loop(
             None => {
                 status_misses = status_misses.saturating_add(1);
                 // A dead daemon must not leave the cursor hidden forever.
-                if hidden && status_misses >= 2 && owned.swap(false, Ordering::SeqCst) {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(1),
-                        set_cursor_hidden(&proxy, false),
-                    )
-                    .await;
-                    hidden = false;
+                if hidden && status_misses >= 2 {
+                    if owned.load(Ordering::SeqCst) {
+                        match unload_owned_effect(Some(&proxy), &owned, &recovery).await {
+                            Ok(()) => {
+                                hidden = false;
+                                reported_error = false;
+                            }
+                            Err(err) => {
+                                if !reported_error {
+                                    eprintln!("limina-bridge: dead-daemon unload failed: {err}");
+                                    reported_error = true;
+                                }
+                            }
+                        }
+                    } else {
+                        hidden = false;
+                    }
                 }
             }
         }
         // Focus handoffs must unhide the target cursor well before a user
         // perceives the pointer as stuck. 500ms polling was visible as a
         // one-second freeze after crossing.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct FakeEffects {
+        loaded: bool,
+        query_fail: bool,
+        unload_fail: bool,
+        reconfigure_fail: bool,
+        calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl KwinEffects for FakeEffects {
+        async fn is_loaded(&self) -> Result<bool, String> {
+            self.calls.lock().unwrap().push("is_loaded");
+            if self.query_fail {
+                Err("kwin restarting".to_owned())
+            } else {
+                Ok(self.loaded)
+            }
+        }
+
+        async fn load(&self) -> Result<(), String> {
+            self.calls.lock().unwrap().push("load");
+            Ok(())
+        }
+
+        async fn unload(&self) -> Result<(), String> {
+            self.calls.lock().unwrap().push("unload");
+            if self.unload_fail {
+                Err("unload failed".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn reconfigure(&self) -> Result<(), String> {
+            self.calls.lock().unwrap().push("reconfigure");
+            if self.reconfigure_fail {
+                Err("reconfigure failed".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    struct FakeConfig {
+        fail: bool,
+        writes: Mutex<Vec<Option<String>>>,
+    }
+
+    impl FakeConfig {
+        fn ok() -> Self {
+            Self {
+                fail: false,
+                writes: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn failing() -> Self {
+            Self {
+                fail: true,
+                writes: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl KwinConfig for FakeConfig {
+        fn write_setting(&self, value: Option<&str>) -> bool {
+            self.writes.lock().unwrap().push(value.map(str::to_owned));
+            !self.fail
+        }
+    }
 
     #[test]
     fn visual_overlay_starts_only_with_a_wayland_display() {
@@ -806,7 +1111,7 @@ mod tests {
         let state = RecoveryState {
             original: Some("10".to_owned()),
             config_changed: true,
-            was_loaded: false,
+            loaded_by_limina: true,
         };
         write_recovery_state(&path, &state).expect("write recovery state");
         assert!(!path.with_extension("json.tmp").exists());
@@ -823,14 +1128,14 @@ mod tests {
     }
 
     #[test]
-    fn recovery_plan_preserves_user_loaded_effect_and_handles_unset_setting() {
-        let loaded = RecoveryState {
+    fn recovery_plan_only_unloads_effects_owned_by_limina() {
+        let user_loaded = RecoveryState {
             original: Some("30".to_owned()),
             config_changed: true,
-            was_loaded: true,
+            loaded_by_limina: false,
         };
         assert_eq!(
-            RecoveryPlan::for_state(&loaded),
+            RecoveryPlan::for_state(&user_loaded),
             RecoveryPlan {
                 restore_setting: true,
                 unload_effect: false,
@@ -839,7 +1144,7 @@ mod tests {
         let unset = RecoveryState {
             original: None,
             config_changed: true,
-            was_loaded: false,
+            loaded_by_limina: true,
         };
         assert_eq!(
             RecoveryPlan::for_state(&unset),
@@ -855,14 +1160,14 @@ mod tests {
         let parsed = read_recovery_state(&path).expect("read").expect("state");
         assert_eq!(parsed.original, None);
         assert!(parsed.config_changed);
-        assert!(!parsed.was_loaded);
+        assert!(parsed.loaded_by_limina);
     }
 
     #[test]
     fn recovery_record_is_written_before_first_modification_and_cleared() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("limina").join("kwin-recovery.json");
-        let recovery = KwinRecovery::new(Some(path.clone()), Some("30".to_owned()), false);
+        let recovery = KwinRecovery::new(Some(path.clone()), Some("30".to_owned()));
         recovery.mark_config_changed();
         assert!(recovery.ensure_written());
         let state = read_recovery_state(&path)
@@ -873,14 +1178,166 @@ mod tests {
             RecoveryState {
                 original: Some("30".to_owned()),
                 config_changed: true,
-                was_loaded: false,
+                loaded_by_limina: false,
             }
         );
+        assert!(recovery.claim_ownership());
+        let owned = read_recovery_state(&path)
+            .expect("read")
+            .expect("owned recovery state present");
+        assert!(owned.loaded_by_limina);
         recovery.clear();
         assert!(!path.exists());
 
-        let blocked = KwinRecovery::new(None, Some("30".to_owned()), false);
+        let blocked = KwinRecovery::new(None, Some("30".to_owned()));
+        assert!(!blocked.claim_ownership());
         assert!(!blocked.ensure_written());
+    }
+
+    #[tokio::test]
+    async fn recovery_retains_file_on_query_or_unload_failure_and_clears_when_complete() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("kwin-recovery.json");
+        let state = RecoveryState {
+            original: Some("30".to_owned()),
+            config_changed: false,
+            loaded_by_limina: true,
+        };
+        write_recovery_state(&path, &state).expect("write state");
+
+        let query_fail = FakeEffects {
+            loaded: true,
+            query_fail: true,
+            ..FakeEffects::default()
+        };
+        let config = FakeConfig::ok();
+        assert!(!recover_stale_kwin_state_with(Some(&query_fail), &config, &path).await);
+        assert!(path.exists(), "query failure must retain recovery state");
+        assert!(
+            !query_fail.calls.lock().unwrap().contains(&"unload"),
+            "unload must be skipped when the query fails"
+        );
+
+        let unload_fail = FakeEffects {
+            loaded: true,
+            unload_fail: true,
+            ..FakeEffects::default()
+        };
+        assert!(!recover_stale_kwin_state_with(Some(&unload_fail), &config, &path).await);
+        assert!(path.exists(), "unload failure must retain recovery state");
+        assert!(unload_fail.calls.lock().unwrap().contains(&"unload"));
+
+        let success = FakeEffects {
+            loaded: true,
+            ..FakeEffects::default()
+        };
+        assert!(recover_stale_kwin_state_with(Some(&success), &config, &path).await);
+        assert!(!path.exists(), "successful recovery clears state");
+        assert!(success.calls.lock().unwrap().contains(&"unload"));
+    }
+
+    #[tokio::test]
+    async fn recovery_restores_config_without_unloading_user_effect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("kwin-recovery.json");
+        let state = RecoveryState {
+            original: Some("15".to_owned()),
+            config_changed: true,
+            loaded_by_limina: false,
+        };
+        write_recovery_state(&path, &state).expect("write state");
+        let effects = FakeEffects {
+            loaded: true,
+            ..FakeEffects::default()
+        };
+        let config = FakeConfig::ok();
+        assert!(recover_stale_kwin_state_with(Some(&effects), &config, &path).await);
+        assert!(!path.exists());
+        assert_eq!(
+            config.writes.lock().unwrap().as_slice(),
+            &[Some("15".to_owned())]
+        );
+        assert!(
+            !effects.calls.lock().unwrap().contains(&"is_loaded"),
+            "user-owned effect must not be queried or unloaded"
+        );
+        assert_eq!(effects.calls.lock().unwrap().as_slice(), &["reconfigure"]);
+
+        write_recovery_state(&path, &state).expect("rewrite state");
+        let config = FakeConfig::failing();
+        assert!(!recover_stale_kwin_state_with(None::<&FakeEffects>, &config, &path).await);
+        assert!(
+            path.exists(),
+            "failed config restore must retain recovery state"
+        );
+    }
+
+    #[tokio::test]
+    async fn normal_shutdown_retains_state_until_unload_and_config_restore_succeed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("kwin-recovery.json");
+        let recovery = KwinRecovery::new(Some(path.clone()), Some("30".to_owned()));
+        recovery.mark_config_changed();
+        assert!(recovery.claim_ownership());
+        assert!(path.exists());
+        let owned = AtomicBool::new(true);
+
+        let unload_fail = FakeEffects {
+            unload_fail: true,
+            ..FakeEffects::default()
+        };
+        assert!(
+            !shutdown_kwin_state(
+                Some(&unload_fail),
+                &FakeConfig::ok(),
+                &owned,
+                &recovery,
+                true,
+                Some("30")
+            )
+            .await
+        );
+        assert!(path.exists(), "unload failure must retain recovery state");
+        assert!(owned.load(Ordering::SeqCst));
+
+        let config_fail = FakeConfig::failing();
+        assert!(
+            !shutdown_kwin_state(
+                Some(&FakeEffects::default()),
+                &config_fail,
+                &owned,
+                &recovery,
+                true,
+                Some("30")
+            )
+            .await
+        );
+        assert!(
+            path.exists(),
+            "config restore failure must retain recovery state"
+        );
+        assert!(!owned.load(Ordering::SeqCst));
+        let state = read_recovery_state(&path).expect("read").expect("state");
+        assert!(!state.loaded_by_limina);
+        assert!(state.config_changed);
+
+        let clean = FakeConfig::ok();
+        assert!(
+            shutdown_kwin_state(
+                Some(&FakeEffects::default()),
+                &clean,
+                &owned,
+                &recovery,
+                true,
+                Some("30")
+            )
+            .await
+        );
+        assert!(!path.exists(), "complete shutdown clears recovery state");
+        assert_eq!(
+            clean.writes.lock().unwrap().as_slice(),
+            &[Some("30".to_owned())]
+        );
     }
 
     #[test]
@@ -889,9 +1346,14 @@ mod tests {
         assert!(parse_recovery_state(r#"{"version":99}"#).is_none());
         assert!(
             parse_recovery_state(
-                r#"{"version":1,"original":7,"config_changed":true,"was_loaded":false}"#
+                r#"{"version":1,"original":7,"config_changed":true,"loaded_by_limina":true}"#
             )
             .is_none()
         );
+        let legacy = parse_recovery_state(
+            r#"{"version":1,"original":"30","config_changed":true,"was_loaded":false}"#,
+        )
+        .expect("legacy state parses");
+        assert!(legacy.loaded_by_limina);
     }
 }

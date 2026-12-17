@@ -9,6 +9,9 @@ rust-version.workspace = true
 limina-proto = { path = "../limina-proto" }
 tokio.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [features]
 test-support = []
 
