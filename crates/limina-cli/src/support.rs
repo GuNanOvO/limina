@@ -868,14 +868,7 @@ pub(crate) fn lease_state_suffix(lease: &LeaseView) -> String {
 }
 
 pub(crate) fn parse_peer_id(text: &str) -> Option<PeerId> {
-    if !text.is_ascii() || text.len() != 32 {
-        return None;
-    }
-    let mut id = [0u8; 16];
-    for (index, slot) in id.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(PeerId(id))
+    limina_proto::parse_peer_id_hex(text)
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -1115,5 +1108,18 @@ mod tests {
         );
         assert!(message.contains("Leave the active network"));
         assert!(message.contains("--yes (-y)"));
+    }
+
+    #[test]
+    fn peer_id_hex_rejects_multibyte_utf8_without_panicking() {
+        let mixed = "中文中文中文中文中文中文中文中文中文中文中";
+        assert_eq!(parse_peer_id(mixed), None);
+        assert_eq!(
+            parse_peer_id("00112233445566778899aabbccddeeff"),
+            Some(PeerId([
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff,
+            ]))
+        );
     }
 }

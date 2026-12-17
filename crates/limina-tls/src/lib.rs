@@ -515,39 +515,59 @@ where
     Ok(acceptor.accept(stream).await?)
 }
 
-/// Derive a per-connection key for the optional UDP pointer fast path.
-/// The exporter binds the key to the authenticated TLS session, so reconnects
-/// rotate it and no secret is sent over UDP.
-pub fn client_udp_key<S>(
-    stream: &tokio_rustls::client::TlsStream<S>,
-) -> Result<[u8; 32], TlsError> {
-    let mut key = [0u8; 32];
-    stream
-        .get_ref()
-        .1
-        .export_keying_material(
-            &mut key,
-            b"limina/udp/pointer/v1",
-            Some(b"limina-udp-pointer"),
-        )
-        .map_err(TlsError::Rustls)?;
-    Ok(key)
+const UDP_KEY_C2S_LABEL: &[u8] = b"limina/udp/pointer/c2s/v1";
+const UDP_KEY_S2C_LABEL: &[u8] = b"limina/udp/pointer/s2c/v1";
+const UDP_KEY_CONTEXT: &[u8] = b"limina-udp-pointer";
+
+/// Directional UDP pointer keys exported from one authenticated TLS session.
+/// Both peers derive the same pair, then each sends with one direction and
+/// receives with the other. Separate keys make cross-direction nonce reuse
+/// harmless and keep the UDP fast path bound to the TLS epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpKeys {
+    /// Key used by the TLS client when sending and the server when receiving.
+    pub client_to_server: [u8; 32],
+    /// Key used by the TLS server when sending and the client when receiving.
+    pub server_to_client: [u8; 32],
 }
 
-pub fn server_udp_key<S>(
-    stream: &tokio_rustls::server::TlsStream<S>,
-) -> Result<[u8; 32], TlsError> {
-    let mut key = [0u8; 32];
-    stream
-        .get_ref()
-        .1
-        .export_keying_material(
-            &mut key,
-            b"limina/udp/pointer/v1",
-            Some(b"limina-udp-pointer"),
-        )
-        .map_err(TlsError::Rustls)?;
-    Ok(key)
+/// Export keying material from a client or server TLS stream.
+pub trait UdpKeySource {
+    fn export_udp_material(&self, output: &mut [u8; 32], label: &[u8]) -> Result<(), TlsError>;
+}
+
+impl<S> UdpKeySource for tokio_rustls::client::TlsStream<S> {
+    fn export_udp_material(&self, output: &mut [u8; 32], label: &[u8]) -> Result<(), TlsError> {
+        self.get_ref()
+            .1
+            .export_keying_material(&mut *output, label, Some(UDP_KEY_CONTEXT))
+            .map(|_| ())
+            .map_err(TlsError::Rustls)
+    }
+}
+
+impl<S> UdpKeySource for tokio_rustls::server::TlsStream<S> {
+    fn export_udp_material(&self, output: &mut [u8; 32], label: &[u8]) -> Result<(), TlsError> {
+        self.get_ref()
+            .1
+            .export_keying_material(&mut *output, label, Some(UDP_KEY_CONTEXT))
+            .map(|_| ())
+            .map_err(TlsError::Rustls)
+    }
+}
+
+/// Derive the independent client-to-server and server-to-client UDP keys for
+/// this TLS session. The exporter binds both keys to the authenticated TLS
+/// connection, so reconnects rotate them and no secret is sent over UDP.
+pub fn export_udp_keys<S: UdpKeySource + ?Sized>(stream: &S) -> Result<UdpKeys, TlsError> {
+    let mut client_to_server = [0u8; 32];
+    stream.export_udp_material(&mut client_to_server, UDP_KEY_C2S_LABEL)?;
+    let mut server_to_client = [0u8; 32];
+    stream.export_udp_material(&mut server_to_client, UDP_KEY_S2C_LABEL)?;
+    Ok(UdpKeys {
+        client_to_server,
+        server_to_client,
+    })
 }
 
 pub fn server_peer_certificate<S>(stream: &tokio_rustls::server::TlsStream<S>) -> Option<Vec<u8>> {
@@ -610,7 +630,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn udp_exporter_matches_both_sides() {
+    async fn udp_exporter_matches_both_sides_with_independent_directions() {
         let server_id = identity(3);
         let client_id = identity(4);
         let server_config =
@@ -620,13 +640,22 @@ mod tests {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
             let stream = accept(server_io, server_config).await.expect("accept");
-            server_udp_key(&stream).expect("server exporter")
+            export_udp_keys(&stream).expect("server exporter")
         });
         let stream = connect(client_io, client_config).await.expect("connect");
-        let client_key = client_udp_key(&stream).expect("client exporter");
-        let server_key = server.await.expect("server join");
-        assert_eq!(client_key, server_key);
-        assert_ne!(client_key, [0u8; 32]);
+        let client_keys = export_udp_keys(&stream).expect("client exporter");
+        let server_keys = server.await.expect("server join");
+        assert_eq!(client_keys, server_keys);
+        assert_ne!(client_keys.client_to_server, [0u8; 32]);
+        assert_ne!(client_keys.server_to_client, [0u8; 32]);
+        assert_ne!(
+            client_keys.client_to_server, client_keys.server_to_client,
+            "c2s and s2c UDP keys must be independent"
+        );
+        // Direction mapping is deterministic across both endpoints: client
+        // send == server recv and server send == client recv.
+        assert_eq!(client_keys.client_to_server, server_keys.client_to_server);
+        assert_eq!(client_keys.server_to_client, server_keys.server_to_client);
     }
 
     #[tokio::test]

@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 use limina_config::{Identity, PeerStore};
 use limina_proto::{InputBatch, LastPeerError, PeerErrorCode, PeerId};
 use limina_tls::{
-    accept, client_config, client_udp_key, connect, server_config, server_peer_certificate,
-    server_udp_key, verify_self_signed_ed25519_cert,
+    UdpKeys, accept, client_config, connect, export_udp_keys, server_config,
+    server_peer_certificate, verify_self_signed_ed25519_cert,
 };
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::MESH_VERSION;
@@ -29,9 +29,31 @@ struct Session {
     control: mpsc::UnboundedSender<MeshMessage>,
     bulk: mpsc::Sender<MeshMessage>,
     udp_addr: Option<std::net::SocketAddr>,
-    udp_key: Option<[u8; 32]>,
+    udp_keys: Option<UdpKeys>,
     udp_replay: udp::ReplayWindow,
     stop: oneshot::Sender<()>,
+}
+
+impl Session {
+    fn udp_send_key(&self) -> Option<[u8; 32]> {
+        self.udp_keys.map(|keys| {
+            if self.outgoing {
+                keys.client_to_server
+            } else {
+                keys.server_to_client
+            }
+        })
+    }
+
+    fn udp_recv_key(&self) -> Option<[u8; 32]> {
+        self.udp_keys.map(|keys| {
+            if self.outgoing {
+                keys.server_to_client
+            } else {
+                keys.client_to_server
+            }
+        })
+    }
 }
 
 type Sessions = Arc<Mutex<HashMap<PeerId, Session>>>;
@@ -39,9 +61,77 @@ type Sessions = Arc<Mutex<HashMap<PeerId, Session>>>;
 const INITIAL_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_ERROR_BACKOFF: Duration = Duration::from_millis(500);
 const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(1);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
+const HANDSHAKE_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 fn next_error_backoff(current: Duration) -> Duration {
     (current * 2).min(MAX_ERROR_BACKOFF)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamOutcome {
+    Completed,
+    Closed,
+    HandshakeFailed(PeerErrorCode),
+}
+
+fn handshake_failure_is_non_transient(code: PeerErrorCode) -> bool {
+    matches!(
+        code,
+        PeerErrorCode::VersionMismatch
+            | PeerErrorCode::NetworkMismatch
+            | PeerErrorCode::CertificateMismatch
+    )
+}
+
+#[derive(Debug, Default)]
+struct HandshakeBackoff {
+    failures: HashMap<PeerId, u32>,
+    retry_at: HashMap<PeerId, Instant>,
+}
+
+impl HandshakeBackoff {
+    fn retry_allowed(&self, peer: PeerId, now: Instant) -> bool {
+        self.retry_at
+            .get(&peer)
+            .is_none_or(|deadline| now >= *deadline)
+    }
+
+    fn record_failure(&mut self, peer: PeerId, now: Instant) -> Duration {
+        let failures = self.failures.entry(peer).or_insert(0);
+        *failures = failures.saturating_add(1);
+        let shift = (*failures).saturating_sub(1).min(16);
+        let delay = HANDSHAKE_BACKOFF_INITIAL
+            .saturating_mul(1u32 << shift)
+            .min(HANDSHAKE_BACKOFF_MAX);
+        self.retry_at.insert(peer, now + delay);
+        delay
+    }
+
+    fn reset_peer(&mut self, peer: PeerId) {
+        self.failures.remove(&peer);
+        self.retry_at.remove(&peer);
+    }
+
+    fn clear(&mut self) {
+        self.failures.clear();
+        self.retry_at.clear();
+    }
+}
+
+fn configure_tcp(tcp: &TcpStream) {
+    let _ = tcp.set_nodelay(true);
+    let socket = socket2::SockRef::from(tcp);
+    if let Err(err) = socket.set_keepalive(true) {
+        tracing::debug!(%err, "mesh TCP keepalive enable failed");
+    }
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5));
+    if let Err(err) = socket.set_tcp_keepalive(&keepalive) {
+        tracing::debug!(%err, "mesh TCP keepalive tuning failed");
+    }
 }
 
 fn last_peer_error(
@@ -84,7 +174,7 @@ async fn reject_handshake<S>(
     code: PeerErrorCode,
     peer_version: Option<String>,
     detail: &str,
-) -> MeshError
+) -> StreamOutcome
 where
     S: AsyncWrite + Unpin,
 {
@@ -99,7 +189,7 @@ where
     .await;
     let _ = writer.flush().await;
     emit_handshake_failure(events, peer, network, code, peer_version).await;
-    MeshError::Protocol(detail.to_owned())
+    StreamOutcome::HandshakeFailed(code)
 }
 
 async fn reject_after_handshake(
@@ -126,6 +216,10 @@ fn select_session(local: PeerId, peer: PeerId, outgoing: bool, existing: Option<
     let prefer_outgoing = local.0 < peer.0;
     match existing {
         None => true,
+        // A newly authenticated same-direction session replaces an older
+        // one, which may be a half-open socket the peer already abandoned.
+        // Across directions the deterministic lower-id dial wins.
+        Some(existing) if existing.outgoing == outgoing => true,
         Some(existing) => outgoing == prefer_outgoing && existing.outgoing != prefer_outgoing,
     }
 }
@@ -144,7 +238,7 @@ async fn install_session(
     control: mpsc::UnboundedSender<MeshMessage>,
     bulk: mpsc::Sender<MeshMessage>,
     udp_addr: Option<std::net::SocketAddr>,
-    udp_key: Option<[u8; 32]>,
+    udp_keys: Option<UdpKeys>,
     stop: oneshot::Sender<()>,
     sessions: &Sessions,
     events: &mpsc::Sender<MeshEvent>,
@@ -170,7 +264,7 @@ async fn install_session(
                 control,
                 bulk,
                 udp_addr,
-                udp_key,
+                udp_keys,
                 udp_replay: udp::ReplayWindow::default(),
                 stop,
             },
@@ -221,11 +315,11 @@ async fn handle_stream<S>(
     peer_addr: std::net::SocketAddr,
     local_udp_port: u16,
     local_session_port: u16,
-    udp_key: Option<[u8; 32]>,
+    udp_keys: Option<UdpKeys>,
     sessions: Sessions,
     events: mpsc::Sender<MeshEvent>,
     next_id: Arc<AtomicU64>,
-) -> Result<(), MeshError>
+) -> Result<StreamOutcome, MeshError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -233,27 +327,38 @@ where
     let mut reader = BufReader::new(read);
     let mut writer = write;
     let local_name = local_name.lock().expect("mesh name mutex").clone();
-    write_line(
-        &mut writer,
-        &hello(
-            local,
-            &local_name,
-            network,
-            local_udp_port,
-            local_session_port,
-        ),
-    )
-    .await
-    .map_err(MeshError::Io)?;
-    writer.flush().await?;
-
-    let Some(line) = read_line(&mut reader).await? else {
-        return Ok(());
+    // Both peers write Hello immediately; a peer that never completes the
+    // first frame must not hold the dialer's in_flight slot forever.
+    let hello_line = tokio::time::timeout(HELLO_TIMEOUT, async {
+        write_line(
+            &mut writer,
+            &hello(
+                local,
+                &local_name,
+                network,
+                local_udp_port,
+                local_session_port,
+            ),
+        )
+        .await
+        .map_err(MeshError::Io)?;
+        writer.flush().await?;
+        read_line(&mut reader).await.map_err(MeshError::Io)
+    })
+    .await;
+    let line = match hello_line {
+        Ok(Ok(Some(line))) => line,
+        Ok(Ok(None)) => return Ok(StreamOutcome::Closed),
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            tracing::warn!(peer = %hex(&local.0), "mesh handshake Hello timed out");
+            return Ok(StreamOutcome::Closed);
+        }
     };
     let message: MeshMessage = match serde_json::from_str(line.trim()) {
         Ok(message) => message,
         Err(err) => {
-            return Err(reject_handshake(
+            return Ok(reject_handshake(
                 &mut writer,
                 &events,
                 expected,
@@ -268,11 +373,12 @@ where
     let (peer, name, udp_port, announced_session_port, peer_version) = match message {
         MeshMessage::Reject {
             code,
-            message,
+            message: reason,
             app_version,
         } => {
+            tracing::warn!(peer = %hex(&expected.unwrap_or(local).0), %reason, "mesh peer refused handshake");
             emit_handshake_failure(&events, expected, network, code, app_version).await;
-            return Err(MeshError::Protocol(message));
+            return Ok(StreamOutcome::HandshakeFailed(code));
         }
         MeshMessage::Hello {
             version,
@@ -287,7 +393,7 @@ where
             let peer = match parse_peer_id(&peer_id) {
                 Some(peer) => peer,
                 None => {
-                    return Err(reject_handshake(
+                    return Ok(reject_handshake(
                         &mut writer,
                         &events,
                         None,
@@ -303,7 +409,7 @@ where
                 let detail = format!(
                     "mesh version mismatch: peer wire version {version}, local wire version {MESH_VERSION}"
                 );
-                return Err(reject_handshake(
+                return Ok(reject_handshake(
                     &mut writer,
                     &events,
                     Some(peer),
@@ -319,7 +425,7 @@ where
                 let detail = format!(
                     "mesh version mismatch: peer requires wire version {minimum}, local wire version {MESH_VERSION}"
                 );
-                return Err(reject_handshake(
+                return Ok(reject_handshake(
                     &mut writer,
                     &events,
                     Some(peer),
@@ -331,7 +437,7 @@ where
                 .await);
             }
             if network_id.trim().is_empty() {
-                return Err(reject_handshake(
+                return Ok(reject_handshake(
                     &mut writer,
                     &events,
                     Some(peer),
@@ -346,7 +452,7 @@ where
                 let detail = format!(
                     "mesh network mismatch: peer network {network_id:?}, local network {network:?}"
                 );
-                return Err(reject_handshake(
+                return Ok(reject_handshake(
                     &mut writer,
                     &events,
                     Some(peer),
@@ -358,7 +464,7 @@ where
                 .await);
             }
             if expected.is_some_and(|expected| expected != peer) {
-                return Err(reject_handshake(
+                return Ok(reject_handshake(
                     &mut writer,
                     &events,
                     Some(peer),
@@ -372,7 +478,7 @@ where
             (peer, name, udp_port, session_port, app_version)
         }
         _ => {
-            return Err(reject_handshake(
+            return Ok(reject_handshake(
                 &mut writer,
                 &events,
                 expected,
@@ -412,7 +518,7 @@ where
         control_tx,
         bulk_tx,
         udp_addr,
-        udp_key,
+        udp_keys,
         stop_tx,
         &sessions,
         &events,
@@ -420,73 +526,87 @@ where
     )
     .await;
     let Some(id) = id else {
-        return Ok(());
+        return Ok(StreamOutcome::Closed);
     };
 
     let write_sessions = sessions.clone();
     let write_events = events.clone();
     let write_network = network.to_owned();
+    let (write_cancel_tx, mut write_cancel_rx) = oneshot::channel();
     let mut write_task = tokio::spawn(async move {
         let mut heartbeat = tokio::time::interval(Duration::from_secs(2));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut backlog: VecDeque<MeshMessage> = VecDeque::new();
         loop {
-            let first = if let Some(message) = backlog.pop_front() {
-                message
+            // High-priority lanes (control/input/pointer) always win. Bulk
+            // clipboard traffic is only dequeued when those lanes are idle.
+            let (first, bulk_only) = if let Some(message) = backlog.pop_front() {
+                (message, false)
+            } else if let Ok(message) = control_rx.try_recv() {
+                (message, false)
+            } else if let Ok(message) = rx.try_recv() {
+                (message, false)
             } else {
-                tokio::select! {
+                match tokio::select! {
                     biased;
-                    message = control_rx.recv() => {
-                        let Some(message) = message else { break; };
-                        message
-                    }
-                    message = rx.recv() => {
-                        let Some(message) = message else { break; };
-                        message
-                    }
-                    message = bulk_rx.recv() => {
-                        let Some(message) = message else { break; };
-                        message
-                    }
-                    _ = heartbeat.tick() => MeshMessage::Ping,
+                    message = control_rx.recv() => match message {
+                        Some(message) => Ok((message, false)),
+                        None => Err(()),
+                    },
+                    message = rx.recv() => match message {
+                        Some(message) => Ok((message, false)),
+                        None => Err(()),
+                    },
+                    message = bulk_rx.recv() => match message {
+                        Some(message) => Ok((message, true)),
+                        None => Err(()),
+                    },
+                    _ = heartbeat.tick() => Ok((MeshMessage::Ping, false)),
+                } {
+                    Ok(value) => value,
+                    Err(()) => break,
                 }
             };
             let mut batch = Vec::with_capacity(16);
             batch.push(first);
-            // Coalesce whatever is already queued. A single TLS write/flush
-            // for a burst is much cheaper than one syscall round trip per
-            // pointer frame, and it keeps a slow peer from filling the session
-            // queue with tiny messages.
-            while batch.len() < 64 {
-                if let Some(message) = backlog.pop_front() {
-                    batch.push(message);
-                    continue;
-                }
-                if let Ok(message) = control_rx.try_recv() {
-                    batch.push(message);
-                    continue;
-                }
-                match rx.try_recv() {
-                    Ok(message) => {
+            if !bulk_only {
+                // Coalesce high-priority traffic only. Bulk clipboard chunks
+                // must never be pulled into this batch ahead of control/input.
+                while batch.len() < 64 {
+                    if let Some(message) = backlog.pop_front() {
                         batch.push(message);
                         continue;
                     }
-                    Err(mpsc::error::TryRecvError::Empty) => {}
-                    Err(mpsc::error::TryRecvError::Disconnected) => break,
+                    if let Ok(message) = control_rx.try_recv() {
+                        batch.push(message);
+                        continue;
+                    }
+                    match rx.try_recv() {
+                        Ok(message) => {
+                            batch.push(message);
+                            continue;
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => break,
+                    }
                 }
-                match bulk_rx.try_recv() {
-                    Ok(message) => batch.push(message),
-                    Err(mpsc::error::TryRecvError::Empty) => break,
-                    Err(mpsc::error::TryRecvError::Disconnected) => break,
+            } else if control_rx.is_empty() && rx.is_empty() {
+                // Low-priority idle: take at most one extra clipboard chunk so
+                // a large paste still makes progress without a bulk bursts
+                // blocking the next keyboard frame.
+                if let Ok(message) = bulk_rx.try_recv() {
+                    batch.push(message);
                 }
             }
             let (bytes, consumed) = encode_batch(&batch, LINE_LIMIT);
             if consumed < batch.len() {
-                // Never drop dequeued messages: a clipboard chunk that crossed
-                // the byte budget must be written on the next iteration.
                 let tail: Vec<MeshMessage> = batch.drain(consumed..).collect();
                 for message in tail.into_iter().rev() {
-                    if backlog.len() >= 2048 {
+                    // The backlog intentionally carries only control and
+                    // pointer traffic; never requeue clipboard chunks there.
+                    if bulk_only && matches!(message, MeshMessage::Clipboard { .. }) {
+                        tracing::warn!(peer = %hex(&peer.0), "mesh clipboard chunk exceeds line budget; dropping");
+                    } else if backlog.len() >= 2048 {
                         tracing::warn!(peer = %hex(&peer.0), "mesh writer backlog full; dropping message");
                     } else {
                         backlog.push_front(message);
@@ -523,6 +643,8 @@ where
                 break;
             }
         }
+        // Wake the read loop immediately when the writer fails or closes.
+        let _ = write_cancel_tx.send(());
     });
 
     let mut graceful_stop = false;
@@ -530,6 +652,10 @@ where
         let read = tokio::select! {
             _ = &mut stop_rx => {
                 graceful_stop = true;
+                break;
+            }
+            _ = &mut write_cancel_rx => {
+                tracing::warn!(peer = %hex(&peer.0), "mesh writer exited; closing read loop");
                 break;
             }
             read = tokio::time::timeout(Duration::from_secs(6), read_line(&mut reader)) => read,
@@ -610,7 +736,93 @@ where
             })
             .await;
     }
-    Ok(())
+    Ok(StreamOutcome::Completed)
+}
+
+/// First UDP receive phase: lock the current session, copy its identity and
+/// receive key, then decrypt outside the lock.
+fn decrypt_udp_packet(
+    sessions: &Sessions,
+    peer: PeerId,
+    local: PeerId,
+    bytes: &[u8],
+) -> Option<(u64, udp::PointerDatagram)> {
+    let (session_id, recv_key) = {
+        let guard = sessions.lock().expect("mesh sessions mutex");
+        let session = guard.get(&peer)?;
+        (session.id, session.udp_recv_key()?)
+    };
+    let packet = udp::open(&recv_key, bytes)?;
+    if packet.sender != peer.0 || packet.target != local.0 {
+        return None;
+    }
+    Some((session_id, packet))
+}
+
+/// Second UDP receive phase: re-lock, require the same session id that
+/// produced the key, and only then advance that session's replay window.
+fn commit_udp_packet(
+    sessions: &Sessions,
+    peer: PeerId,
+    session_id: u64,
+    packet: udp::PointerDatagram,
+) -> Option<udp::PointerDatagram> {
+    let mut guard = sessions.lock().expect("mesh sessions mutex");
+    let session = guard.get_mut(&peer)?;
+    if session.id != session_id {
+        return None;
+    }
+    if !session.udp_replay.accept(packet.seq) {
+        return None;
+    }
+    Some(packet)
+}
+
+/// Decrypt one UDP pointer datagram against the current session identity and
+/// only then advance that session's replay window. The session id is checked
+/// again after decryption so a packet racing a reconnect can never poison the
+/// replacement session's replay window.
+fn accept_udp_packet(
+    sessions: &Sessions,
+    peer: PeerId,
+    local: PeerId,
+    bytes: &[u8],
+) -> Option<udp::PointerDatagram> {
+    let (session_id, packet) = decrypt_udp_packet(sessions, peer, local, bytes)?;
+    commit_udp_packet(sessions, peer, session_id, packet)
+}
+
+async fn send_udp_datagram(
+    primary: Option<&UdpSocket>,
+    fallback_v4: &mut Option<UdpSocket>,
+    fallback_v6: &mut Option<UdpSocket>,
+    addr: std::net::SocketAddr,
+    bytes: &[u8],
+) -> bool {
+    if let Some(socket) = primary {
+        let same_family = socket
+            .local_addr()
+            .map(|local| local.is_ipv4() == addr.is_ipv4())
+            .unwrap_or(false);
+        if same_family && socket.send_to(bytes, addr).await.is_ok() {
+            return true;
+        }
+    }
+    let fallback = if addr.is_ipv4() {
+        if fallback_v4.is_none() {
+            *fallback_v4 = UdpSocket::bind("0.0.0.0:0").await.ok();
+        }
+        fallback_v4.as_ref()
+    } else {
+        if fallback_v6.is_none() {
+            *fallback_v6 = UdpSocket::bind("[::]:0").await.ok();
+        }
+        fallback_v6.as_ref()
+    };
+    match fallback {
+        Some(socket) => socket.send_to(bytes, addr).await.is_ok(),
+        None => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -628,6 +840,7 @@ async fn dial_peer(
     local: PeerId,
     local_udp_port: u16,
     local_session_port: u16,
+    handshake_backoff: Arc<Mutex<HandshakeBackoff>>,
 ) {
     let Ok(resolved) = tokio::net::lookup_host(&address).await else {
         tracing::warn!(%address, "mesh peer hostname resolution failed");
@@ -652,7 +865,21 @@ async fn dial_peer(
         tracing::warn!(%address, "mesh peer has no reachable resolved address");
         return;
     };
-    let _ = tcp.set_nodelay(true);
+    configure_tcp(&tcp);
+    let record_failure = |code: PeerErrorCode| {
+        if handshake_failure_is_non_transient(code) {
+            let delay = handshake_backoff
+                .lock()
+                .expect("mesh handshake backoff mutex")
+                .record_failure(target, Instant::now());
+            tracing::warn!(
+                peer = %hex(&target.0),
+                code = ?code,
+                retry_in_ms = delay.as_millis() as u64,
+                "mesh handshake failed permanently; backing off peer"
+            );
+        }
+    };
     let config = match client_config(identity.tls(), &[target]) {
         Ok(config) => config,
         Err(err) => {
@@ -665,6 +892,7 @@ async fn dial_peer(
                 None,
             )
             .await;
+            record_failure(PeerErrorCode::CertificateMismatch);
             return;
         }
     };
@@ -681,6 +909,7 @@ async fn dial_peer(
                     None,
                 )
                 .await;
+                record_failure(PeerErrorCode::CertificateMismatch);
                 return;
             }
             Err(_) => {
@@ -696,8 +925,8 @@ async fn dial_peer(
                 return;
             }
         };
-    let udp_key = client_udp_key(&tls).ok();
-    let _ = handle_stream(
+    let udp_keys = export_udp_keys(&tls).ok();
+    match handle_stream(
         tls,
         local,
         &local_name,
@@ -708,12 +937,23 @@ async fn dial_peer(
         peer_addr,
         local_udp_port,
         local_session_port,
-        udp_key,
+        udp_keys,
         sessions,
         events,
         next_id,
     )
-    .await;
+    .await
+    {
+        Ok(StreamOutcome::Completed) => {
+            handshake_backoff
+                .lock()
+                .expect("mesh handshake backoff mutex")
+                .reset_peer(target);
+        }
+        Ok(StreamOutcome::HandshakeFailed(code)) => record_failure(code),
+        Ok(StreamOutcome::Closed) => {}
+        Err(_) => {}
+    }
     let _ = name;
 }
 
@@ -758,6 +998,7 @@ pub async fn start(
     let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
     let next_id = Arc::new(AtomicU64::new(1));
     let in_flight: Arc<Mutex<HashSet<PeerId>>> = Arc::new(Mutex::new(HashSet::new()));
+    let handshake_backoff = Arc::new(Mutex::new(HandshakeBackoff::default()));
     let (commands, mut command_rx) = mpsc::unbounded_channel::<Command>();
     let (pointer_tx, mut pointer_rx) = mpsc::channel::<(PeerId, InputBatch)>(256);
     if let Some(socket) = udp_socket.clone() {
@@ -795,31 +1036,9 @@ pub async fn start(
                     continue;
                 }
                 let peer = PeerId(sender);
-                let key = {
-                    let sessions = sessions.lock().expect("mesh sessions mutex");
-                    let Some(session) = sessions.get(&peer) else {
-                        continue;
-                    };
-                    let Some(key) = session.udp_key else {
-                        continue;
-                    };
-                    key
-                };
-                let Some(packet) = udp::open(&key, &buffer[..len]) else {
+                let Some(packet) = accept_udp_packet(&sessions, peer, local, &buffer[..len]) else {
                     continue;
                 };
-                if packet.sender != sender || packet.target != local.0 {
-                    continue;
-                }
-                {
-                    let mut sessions = sessions.lock().expect("mesh sessions mutex");
-                    let Some(session) = sessions.get_mut(&peer) else {
-                        continue;
-                    };
-                    if !session.udp_replay.accept(packet.seq) {
-                        continue;
-                    }
-                }
                 tracing::trace!(peer=%hex(&sender), seq = packet.seq, count = packet.events.len(), "pointer udp received");
                 let network_name = network.lock().expect("mesh network mutex").clone();
                 let _ = events
@@ -841,6 +1060,8 @@ pub async fn start(
         let pointer_socket = udp_socket.clone();
         tokio::spawn(async move {
             let mut carried: VecDeque<(PeerId, InputBatch)> = VecDeque::new();
+            let mut fallback_v4: Option<UdpSocket> = None;
+            let mut fallback_v6: Option<UdpSocket> = None;
             loop {
                 let (target, mut batch) = if let Some(item) = carried.pop_front() {
                     item
@@ -874,28 +1095,41 @@ pub async fn start(
                     .lock()
                     .expect("mesh sessions mutex")
                     .get(&target)
-                    .map(|session| (session.udp_addr, session.udp_key, session.writer.clone()));
-                let Some((udp_addr, udp_key, writer)) = session else {
+                    .map(|session| {
+                        (
+                            session.udp_addr,
+                            session.udp_send_key(),
+                            session.control.clone(),
+                        )
+                    });
+                let Some((udp_addr, udp_key, control)) = session else {
                     continue;
                 };
                 let mut sent = false;
-                if let (Some(socket), Some(addr), Some(key)) =
-                    (pointer_socket.as_ref(), udp_addr, udp_key)
-                {
+                if let (Some(addr), Some(key)) = (udp_addr, udp_key) {
                     let packet = udp::PointerDatagram {
                         sender: pointer_local.0,
                         target: target.0,
                         epoch: batch.epoch,
-                        seq: batch.seq as u64,
+                        seq: batch.seq,
                         events: batch.events.clone(),
                     };
                     if let Some(bytes) = udp::seal(&key, &packet) {
-                        sent = socket.send_to(&bytes, addr).await.is_ok();
+                        sent = send_udp_datagram(
+                            pointer_socket.as_deref(),
+                            &mut fallback_v4,
+                            &mut fallback_v6,
+                            addr,
+                            &bytes,
+                        )
+                        .await;
                         tracing::trace!(%addr, bytes = bytes.len(), "pointer udp sent");
                     }
                 }
                 if !sent {
-                    let _ = writer.try_send(MeshMessage::Input {
+                    // Pointer fallback shares the reliable ordered control
+                    // lane so a key-up or LeaseRelease cannot overtake it.
+                    let _ = control.send(MeshMessage::Input {
                         source: hex(&pointer_local.0),
                         epoch: batch.epoch,
                         seq: batch.seq,
@@ -930,7 +1164,7 @@ pub async fn start(
                 let (tcp, peer_addr) = match listener.accept().await {
                     Ok((tcp, peer)) => {
                         accept_backoff = INITIAL_ERROR_BACKOFF;
-                        let _ = tcp.set_nodelay(true);
+                        configure_tcp(&tcp);
                         #[cfg(target_os = "windows")]
                         {
                             use std::os::windows::io::AsRawSocket;
@@ -1063,7 +1297,7 @@ pub async fn start(
                             return;
                         }
                     };
-                    let udp_key = server_udp_key(&tls).ok();
+                    let udp_keys = export_udp_keys(&tls).ok();
                     let _ = handle_stream(
                         tls,
                         local,
@@ -1075,7 +1309,7 @@ pub async fn start(
                         peer_addr,
                         local_udp_port,
                         local_session_port,
-                        udp_key,
+                        udp_keys,
                         sessions,
                         events,
                         next_id,
@@ -1097,6 +1331,7 @@ pub async fn start(
         let local_name = local_name.clone();
         let network = network.clone();
         let dial_notify_loop = dial_notify.clone();
+        let handshake_backoff = handshake_backoff.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             loop {
@@ -1128,6 +1363,13 @@ pub async fn start(
                     {
                         continue;
                     }
+                    if !handshake_backoff
+                        .lock()
+                        .expect("mesh handshake backoff mutex")
+                        .retry_allowed(target, Instant::now())
+                    {
+                        continue;
+                    }
                     let mut flight = in_flight.lock().expect("mesh flight mutex");
                     if !flight.insert(target) {
                         continue;
@@ -1141,6 +1383,7 @@ pub async fn start(
                     let local_name = local_name.clone();
                     let active = active.clone();
                     let live_network = network.clone();
+                    let handshake_backoff = handshake_backoff.clone();
                     tokio::spawn(async move {
                         dial_peer(
                             target,
@@ -1156,6 +1399,7 @@ pub async fn start(
                             local,
                             udp_advertise_port,
                             local_session_port,
+                            handshake_backoff,
                         )
                         .await;
                         in_flight.lock().expect("mesh flight mutex").remove(&target);
@@ -1226,6 +1470,10 @@ pub async fn start(
                     }
                 }
                 Command::Reload => {
+                    handshake_backoff
+                        .lock()
+                        .expect("mesh handshake backoff mutex")
+                        .clear();
                     command_dial_notify.notify_one();
                 }
                 Command::SetNetwork(next) => {
@@ -1234,6 +1482,10 @@ pub async fn start(
                         continue;
                     }
                     *command_network.lock().expect("mesh network mutex") = next;
+                    handshake_backoff
+                        .lock()
+                        .expect("mesh handshake backoff mutex")
+                        .clear();
                     let dropped: Vec<_> = sessions
                         .lock()
                         .expect("mesh sessions mutex")
@@ -1246,6 +1498,10 @@ pub async fn start(
                     command_dial_notify.notify_one();
                 }
                 Command::Reconnect => {
+                    handshake_backoff
+                        .lock()
+                        .expect("mesh handshake backoff mutex")
+                        .clear();
                     let dropped: Vec<_> = sessions
                         .lock()
                         .expect("mesh sessions mutex")
@@ -1316,6 +1572,9 @@ mod winsock {
 
     pub(super) fn bind_tcp_listener(address: SocketAddr) -> io::Result<TcpListener> {
         let socket = socket2::Socket::new(domain(address), socket2::Type::STREAM, None)?;
+        if address.is_ipv6() {
+            socket.set_only_v6(false)?;
+        }
         set_exclusive_address_use(&socket)?;
         socket.set_nonblocking(true)?;
         socket.bind(&address.into())?;
@@ -1327,6 +1586,9 @@ mod winsock {
 
     pub(super) fn bind_udp_socket(address: SocketAddr) -> io::Result<UdpSocket> {
         let socket = socket2::Socket::new(domain(address), socket2::Type::DGRAM, None)?;
+        if address.is_ipv6() {
+            socket.set_only_v6(false)?;
+        }
         set_exclusive_address_use(&socket)?;
         socket.set_nonblocking(true)?;
         socket.bind(&address.into())?;
@@ -1443,6 +1705,215 @@ mod session_tests {
         delay = next_error_backoff(delay);
         assert_eq!(delay, MAX_ERROR_BACKOFF);
         assert_eq!(next_error_backoff(delay), MAX_ERROR_BACKOFF);
+    }
+
+    #[test]
+    fn non_transient_handshake_backoff_exponentially_grows_to_thirty_seconds() {
+        let peer = PeerId([0x5a; 16]);
+        let now = Instant::now();
+        let mut backoff = HandshakeBackoff::default();
+        assert!(backoff.retry_allowed(peer, now));
+        let expected = [
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(8),
+            Duration::from_secs(16),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        ];
+        for (index, delay) in expected.into_iter().enumerate() {
+            let recorded = backoff.record_failure(peer, now);
+            assert_eq!(recorded, delay, "failure {index}");
+            assert!(!backoff.retry_allowed(peer, now + delay - Duration::from_millis(1)));
+            assert!(backoff.retry_allowed(peer, now + delay));
+        }
+        // Transient classifications stay out of the permanent backoff rule.
+        assert!(handshake_failure_is_non_transient(
+            PeerErrorCode::VersionMismatch
+        ));
+        assert!(handshake_failure_is_non_transient(
+            PeerErrorCode::NetworkMismatch
+        ));
+        assert!(handshake_failure_is_non_transient(
+            PeerErrorCode::CertificateMismatch
+        ));
+        assert!(!handshake_failure_is_non_transient(
+            PeerErrorCode::TlsHandshake
+        ));
+        assert!(!handshake_failure_is_non_transient(
+            PeerErrorCode::UnknownFrame
+        ));
+        backoff.reset_peer(peer);
+        assert!(backoff.retry_allowed(peer, now));
+        backoff.record_failure(peer, now);
+        backoff.record_failure(peer, now);
+        backoff.clear();
+        assert!(backoff.retry_allowed(peer, now));
+        assert_eq!(
+            backoff.record_failure(peer, now),
+            Duration::from_secs(2),
+            "clear must reset the failure ladder"
+        );
+    }
+
+    #[test]
+    fn same_direction_fresh_session_replaces_stale_one_but_direction_rule_holds() {
+        let lower = PeerId([0x01; 16]);
+        let higher = PeerId([0x02; 16]);
+        let dummy = |outgoing: bool| {
+            let (writer, _) = mpsc::channel(1);
+            let (control, _) = mpsc::unbounded_channel();
+            let (bulk, _) = mpsc::channel(1);
+            let (stop, _) = oneshot::channel();
+            Session {
+                id: 1,
+                outgoing,
+                writer,
+                control,
+                bulk,
+                udp_addr: None,
+                udp_keys: None,
+                udp_replay: udp::ReplayWindow::default(),
+                stop,
+            }
+        };
+        let stale_outgoing = dummy(true);
+        assert!(select_session(lower, higher, true, Some(&stale_outgoing)));
+        let stale_incoming = dummy(false);
+        assert!(select_session(lower, higher, false, Some(&stale_incoming)));
+        // Cross-direction ties still prefer outgoing on the lower peer.
+        assert!(select_session(lower, higher, true, Some(&stale_incoming)));
+        assert!(!select_session(lower, higher, false, Some(&stale_outgoing)));
+        // The higher peer's preferred direction is incoming.
+        assert!(select_session(higher, lower, false, Some(&dummy(true))));
+        assert!(!select_session(higher, lower, true, Some(&dummy(false))));
+    }
+
+    #[test]
+    fn udp_replay_window_is_bound_to_session_identity() {
+        let peer = PeerId([0x11; 16]);
+        let local = PeerId([0x22; 16]);
+        let key = [0x44u8; 32];
+        let make_session = |id: u64| {
+            let (writer, _) = mpsc::channel(1);
+            let (control, _) = mpsc::unbounded_channel();
+            let (bulk, _) = mpsc::channel(1);
+            let (stop, _) = oneshot::channel();
+            Session {
+                id,
+                outgoing: true,
+                writer,
+                control,
+                bulk,
+                udp_addr: None,
+                udp_keys: Some(UdpKeys {
+                    client_to_server: key,
+                    server_to_client: key,
+                }),
+                udp_replay: udp::ReplayWindow::default(),
+                stop,
+            }
+        };
+        let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+        sessions
+            .lock()
+            .expect("sessions")
+            .insert(peer, make_session(1));
+        let packet = udp::PointerDatagram {
+            sender: peer.0,
+            target: local.0,
+            epoch: 1,
+            seq: 99,
+            events: vec![
+                limina_proto::InputEvent {
+                    kind: 2,
+                    code: 0,
+                    value: 5,
+                },
+                limina_proto::InputEvent {
+                    kind: 0,
+                    code: 0,
+                    value: 0,
+                },
+            ],
+        };
+        let bytes = udp::seal(&key, &packet).expect("seal");
+        // Decrypt against session 1, then reconnect to session 2 before the
+        // replay update. The delayed packet must not poison session 2's window.
+        let (session_id, decoded) =
+            decrypt_udp_packet(&sessions, peer, local, &bytes).expect("decrypt old session");
+        assert_eq!(session_id, 1);
+        sessions
+            .lock()
+            .expect("sessions")
+            .insert(peer, make_session(2));
+        assert!(
+            commit_udp_packet(&sessions, peer, session_id, decoded).is_none(),
+            "stale session id must not advance the replacement replay window"
+        );
+        {
+            let mut guard = sessions.lock().expect("sessions");
+            let session = guard.get_mut(&peer).expect("session");
+            assert!(
+                session.udp_replay.accept(packet.seq),
+                "new session replay window must still accept seq 99"
+            );
+        }
+        let mut fresh = packet.clone();
+        fresh.seq = 100;
+        let fresh_bytes = udp::seal(&key, &fresh).expect("seal fresh");
+        assert!(
+            accept_udp_packet(&sessions, peer, local, &fresh_bytes).is_some(),
+            "current session packet accepted"
+        );
+        assert!(
+            accept_udp_packet(&sessions, peer, local, &fresh_bytes).is_none(),
+            "current session replay rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_send_matches_target_address_family() {
+        let primary = UdpSocket::bind("127.0.0.1:0").await.expect("v4 primary");
+        let Ok(receiver) = UdpSocket::bind("[::1]:0").await else {
+            return;
+        };
+        let addr = receiver.local_addr().expect("receiver addr");
+        let mut fallback_v4 = None;
+        let mut fallback_v6 = None;
+        assert!(
+            send_udp_datagram(
+                Some(&primary),
+                &mut fallback_v4,
+                &mut fallback_v6,
+                addr,
+                b"ping"
+            )
+            .await
+        );
+        let mut buffer = [0u8; 16];
+        let (len, _) =
+            tokio::time::timeout(Duration::from_secs(1), receiver.recv_from(&mut buffer))
+                .await
+                .expect("recv timeout")
+                .expect("recv");
+        assert_eq!(&buffer[..len], b"ping");
+    }
+
+    #[tokio::test]
+    async fn tcp_connections_enable_keepalive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let accept = tokio::spawn(async move { listener.accept().await.expect("accept").0 });
+        let client = TcpStream::connect(addr).await.expect("connect");
+        configure_tcp(&client);
+        let server = accept.await.expect("join");
+        assert!(
+            socket2::SockRef::from(&client)
+                .keepalive()
+                .expect("keepalive query")
+        );
+        let _ = server;
     }
 
     fn free_loopback_addr() -> std::net::SocketAddr {
@@ -2354,5 +2825,307 @@ mod session_tests {
             }
         );
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    struct FailingWriteStream {
+        inner: tokio::io::DuplexStream,
+        fail_writes: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl tokio::io::AsyncRead for FailingWriteStream {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for FailingWriteStream {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected mesh write failure",
+                )));
+            }
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    struct DuplexSession {
+        sessions: Sessions,
+        client_read: BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        client_write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        server_task: tokio::task::JoinHandle<Result<StreamOutcome, MeshError>>,
+        events_rx: mpsc::Receiver<MeshEvent>,
+        fail_writes: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    async fn start_duplex_session(local: PeerId, peer: PeerId) -> DuplexSession {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client);
+        let mut client_read = BufReader::new(client_read);
+        let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+        let (events_tx, events_rx) = mpsc::channel(32);
+        let next_id = Arc::new(AtomicU64::new(1));
+        let local_name = Arc::new(Mutex::new("local".to_owned()));
+        let live_network = Arc::new(Mutex::new("net".to_owned()));
+        let sessions_for_server = sessions.clone();
+        let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_stream = FailingWriteStream {
+            inner: server,
+            fail_writes: fail_writes.clone(),
+        };
+        let server_task = tokio::spawn(async move {
+            handle_stream(
+                server_stream,
+                local,
+                &local_name,
+                "net",
+                &live_network,
+                Some(peer),
+                false,
+                "127.0.0.1:0".parse().expect("address"),
+                0,
+                0,
+                None,
+                sessions_for_server,
+                events_tx,
+                next_id,
+            )
+            .await
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(2), read_line(&mut client_read))
+            .await
+            .expect("hello timeout")
+            .expect("hello read")
+            .expect("hello line");
+        DuplexSession {
+            sessions,
+            client_read,
+            client_write,
+            server_task,
+            events_rx,
+            fail_writes,
+        }
+    }
+
+    async fn complete_duplex_hello(session: &mut DuplexSession, peer: PeerId) {
+        let hello = MeshMessage::Hello {
+            version: MESH_VERSION,
+            peer_id: hex(&peer.0),
+            name: "peer".to_owned(),
+            network_id: "net".to_owned(),
+            udp_port: 0,
+            session_port: 0,
+            app_version: None,
+            min_mesh_version: None,
+        };
+        session
+            .client_write
+            .write_all(
+                format!("{}\n", serde_json::to_string(&hello).expect("hello json")).as_bytes(),
+            )
+            .await
+            .expect("write hello");
+        session.client_write.flush().await.expect("flush hello");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if session
+                    .sessions
+                    .lock()
+                    .expect("sessions")
+                    .contains_key(&peer)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("session install timeout");
+    }
+
+    #[tokio::test]
+    async fn hello_timeout_closes_stalled_peer_without_installing_session() {
+        let local = PeerId([0x31; 16]);
+        let peer = PeerId([0x32; 16]);
+        let mut session = start_duplex_session(local, peer).await;
+        // Never write the client Hello. The server must give up at 5s.
+        let outcome = tokio::time::timeout(Duration::from_secs(7), &mut session.server_task)
+            .await
+            .expect("hello timeout did not close stalled stream")
+            .expect("server join")
+            .expect("server result");
+        assert_eq!(outcome, StreamOutcome::Closed);
+        assert!(session.sessions.lock().expect("sessions").is_empty());
+        // The in-flight slot is released so a valid reconnect can succeed.
+        let mut retry = start_duplex_session(local, peer).await;
+        complete_duplex_hello(&mut retry, peer).await;
+        assert!(retry.sessions.lock().expect("sessions").contains_key(&peer));
+    }
+
+    #[tokio::test]
+    async fn write_failure_cancels_the_read_loop_immediately() {
+        let local = PeerId([0x41; 16]);
+        let peer = PeerId([0x42; 16]);
+        let mut session = start_duplex_session(local, peer).await;
+        complete_duplex_hello(&mut session, peer).await;
+        session
+            .fail_writes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            let guard = session.sessions.lock().expect("sessions");
+            let control = guard.get(&peer).expect("session").control.clone();
+            control
+                .send(MeshMessage::NetworkMemberPresence {
+                    network: "net".to_owned(),
+                    epoch: 1,
+                    peer: hex(&local.0),
+                    away: true,
+                })
+                .expect("queue control");
+        }
+        // Keep the client's write half open so the read loop is still waiting
+        // for a frame; only the server writer fails.
+        let started = Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(1), &mut session.server_task)
+            .await
+            .expect("write failure did not cancel read loop promptly");
+        assert!(result.is_ok(), "server task panicked");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "read loop waited for the 6s timeout"
+        );
+        assert!(
+            session
+                .sessions
+                .lock()
+                .expect("sessions")
+                .get(&peer)
+                .is_none()
+        );
+        let mut disconnected = false;
+        while let Ok(event) = session.events_rx.try_recv() {
+            if matches!(event, MeshEvent::Disconnected { .. }) {
+                disconnected = true;
+            }
+        }
+        assert!(disconnected);
+    }
+
+    #[tokio::test]
+    async fn bulk_clipboard_backlog_does_not_starve_control_or_input() {
+        let local = PeerId([0x51; 16]);
+        let peer = PeerId([0x52; 16]);
+        let mut session = start_duplex_session(local, peer).await;
+        complete_duplex_hello(&mut session, peer).await;
+        let (control, bulk) = {
+            let guard = session.sessions.lock().expect("sessions");
+            let s = guard.get(&peer).expect("session");
+            (s.control.clone(), s.bulk.clone())
+        };
+        for index in 0..32u8 {
+            let mut id = [0u8; 16];
+            id[0] = index;
+            bulk.try_send(MeshMessage::Clipboard {
+                message: limina_proto::ClipboardMessage::Chunk(limina_proto::ClipboardChunk {
+                    transfer_id: id,
+                    offset: 0,
+                    data: vec![index; 4096],
+                }),
+            })
+            .expect("queue bulk");
+        }
+        let source = hex(&peer.0);
+        let input = MeshMessage::Input {
+            source: source.clone(),
+            epoch: 5,
+            seq: u64::from(u32::MAX) + 3,
+            events: vec![
+                limina_proto::InputEvent {
+                    kind: 1,
+                    code: 30,
+                    value: 0,
+                },
+                limina_proto::InputEvent {
+                    kind: 0,
+                    code: 0,
+                    value: 0,
+                },
+            ],
+        };
+        control.send(input).expect("queue key up");
+        control
+            .send(MeshMessage::LeaseRelease {
+                target: source,
+                source: hex(&local.0),
+                epoch: 5,
+            })
+            .expect("queue release");
+        let mut clipboard_before_control = 0usize;
+        let mut saw_input = false;
+        let mut saw_release = false;
+        let mut clipboard_count = 0usize;
+        let start = Instant::now();
+        while clipboard_count < 32 {
+            let line = tokio::time::timeout(Duration::from_secs(3), async {
+                match read_line(&mut session.client_read).await {
+                    Ok(Some(line)) => line,
+                    Ok(None) => panic!("mesh line closed"),
+                    Err(err) => panic!("read line: {err}"),
+                }
+            })
+            .await
+            .expect("mesh write timeout");
+            let message: MeshMessage = serde_json::from_str(line.trim()).expect("message json");
+            match message {
+                MeshMessage::Clipboard { .. } => {
+                    clipboard_count += 1;
+                    if !saw_input {
+                        clipboard_before_control += 1;
+                    }
+                }
+                MeshMessage::Input { seq, .. } => {
+                    assert_eq!(seq, u64::from(u32::MAX) + 3);
+                    assert!(!saw_input);
+                    saw_input = true;
+                }
+                MeshMessage::LeaseRelease { .. } => {
+                    assert!(saw_input, "LeaseRelease overtook key-up Input");
+                    saw_release = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_input && saw_release);
+        assert!(
+            clipboard_before_control <= 2,
+            "bulk clipboard starved control: {clipboard_before_control} chunks ahead"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "bulk scheduling took too long"
+        );
     }
 }

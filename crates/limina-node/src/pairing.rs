@@ -25,6 +25,7 @@ use crate::status_view::refresh_network_status;
 const PAIRING_COOLDOWN: Duration = Duration::from_secs(10);
 pub(crate) const PAIRING_CODE_TTL: Duration = Duration::from_secs(120);
 const MAX_PAIRING_MISMATCHES: u32 = 5;
+const MAX_CONCURRENT_PAIRING_HANDSHAKES: usize = 2;
 const PAIRING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn cooldown_remaining_at(until: Option<Instant>, now: Instant) -> Option<u64> {
@@ -428,7 +429,23 @@ fn install_pairing(
 enum ConnectionOutcome {
     Success(PairingInstall),
     Mismatch,
+    Malformed,
     Ignored,
+}
+
+fn is_malformed_pairing_error(err: &PairTransportError) -> bool {
+    matches!(
+        err,
+        PairTransportError::Pair(
+            PairingError::Crypto
+                | PairingError::Protocol
+                | PairingError::InvalidSession
+                | PairingError::InvalidCertificate
+                | PairingError::InvalidNetwork
+                | PairingError::InvalidDeviceName
+        ) | PairTransportError::Decode(_)
+            | PairTransportError::TooLarge
+    )
 }
 
 impl PairingService {
@@ -813,6 +830,12 @@ impl PairingService {
             let deadline = tokio::time::Instant::now() + code_ttl;
             let mut mismatches = 0u32;
             let mut backoff_until: Option<tokio::time::Instant> = None;
+            let permits = Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_PAIRING_HANDSHAKES,
+            ));
+            let attempt_gate = Arc::new(tokio::sync::Mutex::new(()));
+            let gate_closed_until: Arc<Mutex<Option<tokio::time::Instant>>> =
+                Arc::new(Mutex::new(None));
             let mut connections = tokio::task::JoinSet::new();
             let claimed = Arc::new(AtomicBool::new(false));
             let (outcome_tx, mut outcome_rx) =
@@ -827,9 +850,15 @@ impl PairingService {
                     if now < until {
                         tokio::time::sleep_until(until).await;
                         backoff_until = None;
+                        if let Ok(mut closed) = gate_closed_until.lock() {
+                            *closed = None;
+                        }
                         continue;
                     }
                     backoff_until = None;
+                    if let Ok(mut closed) = gate_closed_until.lock() {
+                        *closed = None;
+                    }
                 }
                 tokio::select! {
                     _ = tokio::time::sleep_until(deadline) => {
@@ -857,7 +886,26 @@ impl PairingService {
                                 let status = status.clone();
                                 let claimed = claimed.clone();
                                 let outcome_tx = outcome_tx.clone();
+                                let attempt_gate = attempt_gate.clone();
+                                let permits = permits.clone();
+                                let gate_closed_until = gate_closed_until.clone();
                                 connections.spawn(async move {
+                                    let Ok(_permit) = permits.acquire_owned().await else {
+                                        return;
+                                    };
+                                    // Serialize password verification so a
+                                    // concurrent burst cannot race the
+                                    // mismatch counter or backoff.
+                                    let _attempt = attempt_gate.lock().await;
+                                    if let Some(until) = gate_closed_until
+                                        .lock()
+                                        .ok()
+                                        .and_then(|closed| *closed)
+                                    {
+                                        if until > tokio::time::Instant::now() {
+                                            tokio::time::sleep_until(until).await;
+                                        }
+                                    }
                                     let mut installed: Option<PairingInstall> = None;
                                     let mut install_error: Option<String> = None;
                                     let handshake = tokio::time::timeout(
@@ -939,10 +987,14 @@ impl PairingService {
                                         Ok(Err(err)) => {
                                             if let Some(install_err) = install_error {
                                                 tracing::warn!(target: "limina_node::pairing", %install_err, "pairing metadata or network rejected");
+                                                ConnectionOutcome::Ignored
+                                            } else if is_malformed_pairing_error(&err) {
+                                                tracing::warn!(target: "limina_node::pairing", %err, "malformed pairing frame counted toward throttle");
+                                                ConnectionOutcome::Malformed
                                             } else {
                                                 tracing::debug!(target: "limina_node::pairing", %err, "ignored unauthenticated pairing connection");
+                                                ConnectionOutcome::Ignored
                                             }
-                                            ConnectionOutcome::Ignored
                                         }
                                         Err(_) => ConnectionOutcome::Ignored,
                                     };
@@ -964,7 +1016,7 @@ impl PairingService {
                                 pending_ack = Some(ack);
                                 break 'accept Ok(installed);
                             }
-                            ConnectionOutcome::Mismatch => {
+                            ConnectionOutcome::Mismatch | ConnectionOutcome::Malformed => {
                                 mismatches = mismatches.saturating_add(1);
                                 if mismatches >= MAX_PAIRING_MISMATCHES {
                                     pending_ack = Some(ack);
@@ -972,10 +1024,12 @@ impl PairingService {
                                         "pairing confirmation failed too many times".to_owned(),
                                     );
                                 }
-                                backoff_until = Some(
-                                    tokio::time::Instant::now()
-                                        + Duration::from_millis(50 * u64::from(mismatches)),
-                                );
+                                let until = tokio::time::Instant::now()
+                                    + Duration::from_millis(50 * u64::from(mismatches));
+                                backoff_until = Some(until);
+                                if let Ok(mut closed) = gate_closed_until.lock() {
+                                    *closed = Some(until);
+                                }
                                 let _ = ack.send(());
                             }
                             ConnectionOutcome::Ignored => {
@@ -1475,6 +1529,21 @@ mod tests {
             format_peer_address("::1".parse().expect("ipv6"), 7444),
             "[::1]:7444"
         );
+    }
+
+    #[test]
+    fn malformed_pairing_frames_are_classified_for_throttle() {
+        for err in [
+            PairTransportError::Pair(PairingError::Crypto),
+            PairTransportError::Pair(PairingError::Protocol),
+            PairTransportError::TooLarge,
+        ] {
+            assert!(is_malformed_pairing_error(&err), "{err}");
+        }
+        assert!(!is_malformed_pairing_error(&PairTransportError::Closed));
+        assert!(!is_malformed_pairing_error(&PairTransportError::Pair(
+            PairingError::ConfirmMismatch
+        )));
     }
 
     #[cfg(target_os = "windows")]
@@ -2317,5 +2386,82 @@ mod lifecycle_tests {
         let joiner = service(joiner_dir.path()).await;
         let success = joiner.connect(&address, &code, None).await;
         assert!(success.ok, "{success:?}");
+    }
+
+    #[tokio::test]
+    async fn twenty_concurrent_wrong_attempts_cannot_bypass_the_five_try_cap() {
+        let inviter_dir = tempfile::tempdir().expect("inviter tempdir");
+        let inviter = service(inviter_dir.path()).await;
+        let (address, code) = start_reply(&inviter, PairingTarget::Auto).await;
+        let wrong = if code == "00000000" {
+            "00000001"
+        } else {
+            "00000000"
+        };
+        let attacker_dir = tempfile::tempdir().expect("attacker tempdir");
+        let attacker_identity =
+            Identity::load_or_create(attacker_dir.path()).expect("attacker identity");
+        let metadata = PairingMetadata {
+            cert: attacker_identity.tls().cert_der().to_vec(),
+            session_port: 0,
+            network_id: String::new(),
+            network_name: String::new(),
+            device_name: "attacker".to_owned(),
+            intent: PairingIntent::Auto,
+        };
+        let wrong_code = PairingCode::new(wrong).expect("wrong code");
+        let mut attacks = Vec::new();
+        for _ in 0..20 {
+            let address = address.clone();
+            let wrong_code = wrong_code.clone();
+            let metadata = metadata.clone();
+            attacks.push(tokio::spawn(async move {
+                let mut stream = match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    TcpStream::connect(&address),
+                )
+                .await
+                {
+                    Ok(Ok(stream)) => stream,
+                    _ => return false,
+                };
+                let result = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    pair_controller_v2_with_finalize(
+                        &mut stream,
+                        &wrong_code,
+                        None,
+                        None,
+                        &metadata,
+                        |_| Ok(()),
+                    ),
+                )
+                .await;
+                result.is_ok_and(|result| result.is_ok())
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while inviter.snapshot().expect("status").pairing_active && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let status = inviter.snapshot().expect("status");
+        assert!(!status.pairing_active, "{status:?}");
+        assert!(
+            status
+                .pairing_error
+                .as_deref()
+                .is_some_and(|error| error.contains("confirmation failed")),
+            "{status:?}"
+        );
+        let mut successes = 0;
+        for attack in attacks {
+            if matches!(attack.await, Ok(true)) {
+                successes += 1;
+            }
+        }
+        assert_eq!(successes, 0, "wrong-code concurrent attempts must all fail");
+        assert_eq!(inviter.store.lock().expect("peer store").iter().count(), 0);
+        let next = inviter.start(Some("127.0.0.1:0")).await;
+        assert_eq!(next.code, Some(ReplyCode::PairingCooldown));
     }
 }

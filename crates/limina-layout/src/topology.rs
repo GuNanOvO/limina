@@ -60,11 +60,7 @@ pub fn parse_edge_specs(raw: &[String]) -> Result<Vec<LayoutEdge>, String> {
         if peer_hex.len() != 32 {
             return Err("peer id must be 32 hex characters".to_owned());
         }
-        let mut peer = [0u8; 16];
-        for (index, slot) in peer.iter_mut().enumerate() {
-            *slot = u8::from_str_radix(&peer_hex[index * 2..index * 2 + 2], 16)
-                .map_err(|_| "invalid peer id")?;
-        }
+        let to_peer = limina_proto::parse_peer_id_hex(peer_hex).ok_or("invalid peer id")?;
         let to_output = fields
             .next()
             .ok_or("edge missing to-output")?
@@ -76,7 +72,7 @@ pub fn parse_edge_specs(raw: &[String]) -> Result<Vec<LayoutEdge>, String> {
         edges.push(LayoutEdge {
             from_output,
             side,
-            to_peer: PeerId(peer),
+            to_peer,
             to_output,
         });
     }
@@ -910,4 +906,24 @@ fn validate_topology(announce: &TopologyAnnounce) -> Result<(), LayoutError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_spec_peer_hex_rejects_multibyte_utf8_without_panicking() {
+        let multibyte = "中文中文中文中文中文中文中文中文中";
+        assert!(parse_edge_specs(&[format!("0:right:{multibyte}:0")]).is_err());
+        let valid = parse_edge_specs(&["0:right:00112233445566778899aabbccddeeff:1".to_owned()])
+            .expect("valid spec");
+        assert_eq!(
+            valid[0].to_peer,
+            PeerId([
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff
+            ])
+        );
+    }
 }

@@ -918,7 +918,7 @@ mod protocol_version_tests {
         let line = serde_json::to_string(&Request::ApplyFast {
             batch: InputBatch {
                 epoch: u32::MAX,
-                seq: u32::MAX,
+                seq: u64::from(u32::MAX),
                 events,
             },
         })

@@ -1508,12 +1508,23 @@ async fn wait_until_clipboard_enabled(socket: &Path, poll: Duration) {
     }
 }
 
-async fn send_local_messages(
+struct LocalSendFailure {
+    error: io::Error,
+    offer_sent: bool,
+}
+
+async fn send_local_messages_tracked(
     socket: &Path,
     messages: &[ClipboardMessage],
     timeout: Duration,
-) -> io::Result<()> {
-    let mut client = control_client(socket, timeout).await?;
+) -> Result<(), LocalSendFailure> {
+    let mut client = control_client(socket, timeout)
+        .await
+        .map_err(|error| LocalSendFailure {
+            error,
+            offer_sent: false,
+        })?;
+    let mut offer_sent = false;
     let mut line = String::new();
     for message in messages {
         with_timeout(
@@ -1522,49 +1533,146 @@ async fn send_local_messages(
                 message: message.clone(),
             }),
         )
-        .await?;
-        line.clear();
-        let read = with_timeout(timeout, client.read_line(&mut line)).await?;
-        if read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "node closed the clipboard control connection",
-            ));
+        .await
+        .map_err(|error| LocalSendFailure { error, offer_sent })?;
+        if matches!(message, ClipboardMessage::Offer(_)) {
+            offer_sent = true;
         }
-        let reply: Reply = serde_json::from_str(line.trim_end())?;
+        line.clear();
+        let read = with_timeout(timeout, client.read_line(&mut line))
+            .await
+            .map_err(|error| LocalSendFailure { error, offer_sent })?;
+        if read == 0 {
+            return Err(LocalSendFailure {
+                error: io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "node closed the clipboard control connection",
+                ),
+                offer_sent,
+            });
+        }
+        let reply: Reply =
+            serde_json::from_str(line.trim_end()).map_err(|error| LocalSendFailure {
+                error: error.into(),
+                offer_sent,
+            })?;
         if !reply.ok {
-            return Err(io::Error::other(format!(
-                "node rejected local clipboard message: {}",
-                reply.message
-            )));
+            return Err(LocalSendFailure {
+                error: io::Error::other(format!(
+                    "node rejected local clipboard message: {}",
+                    reply.message
+                )),
+                offer_sent,
+            });
         }
     }
     Ok(())
 }
 
+#[cfg(test)]
+async fn send_local_messages(
+    socket: &Path,
+    messages: &[ClipboardMessage],
+    timeout: Duration,
+) -> io::Result<()> {
+    send_local_messages_tracked(socket, messages, timeout)
+        .await
+        .map_err(|failure| failure.error)
+}
+
+#[cfg(any(windows, test))]
+fn next_distinct_transfer_id(
+    next_transfer_id: &mut impl FnMut() -> io::Result<[u8; 16]>,
+    previous: Option<[u8; 16]>,
+) -> io::Result<[u8; 16]> {
+    for _ in 0..8 {
+        let transfer_id = next_transfer_id()?;
+        if previous != Some(transfer_id) {
+            return Ok(transfer_id);
+        }
+    }
+    Err(io::Error::other(
+        "clipboard transfer id generator repeatedly reused an old id",
+    ))
+}
+
+#[cfg(any(windows, test))]
+async fn send_local_payload_attempts<F, Fut, G>(
+    payload: ClipboardPayload,
+    attempts: usize,
+    delay: Duration,
+    mut next_transfer_id: G,
+    mut send_messages: F,
+) -> io::Result<()>
+where
+    G: FnMut() -> io::Result<[u8; 16]>,
+    F: FnMut(Vec<ClipboardMessage>) -> Fut,
+    Fut: Future<Output = Result<(), LocalSendFailure>>,
+{
+    let mut previous_id = None;
+    for attempt in 0..attempts {
+        let transfer_id = next_distinct_transfer_id(&mut next_transfer_id, previous_id)?;
+        previous_id = Some(transfer_id);
+        let messages = match &payload {
+            ClipboardPayload::Text(text) => local_text_messages(text, transfer_id),
+            ClipboardPayload::ImagePng(png) => local_image_messages(png, transfer_id),
+        }
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+        match send_messages(messages).await {
+            Ok(()) => return Ok(()),
+            Err(failure) => {
+                if attempt + 1 >= attempts {
+                    return Err(failure.error);
+                }
+                if failure.offer_sent {
+                    let cancel = vec![ClipboardMessage::Cancel {
+                        transfer_id,
+                        reason: "local clipboard send retry".to_owned(),
+                    }];
+                    if let Err(cancel_failure) = send_messages(cancel).await {
+                        tracing::debug!(
+                            %cancel_failure.error,
+                            "clipboard cancel before retry failed"
+                        );
+                    }
+                }
+                tracing::debug!(%failure.error, "clipboard send failed; retrying");
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+    Err(io::Error::other("clipboard send exhausted retries"))
+}
+
 #[cfg(windows)]
 async fn send_local_payload(socket: &Path, payload: ClipboardPayload) {
-    let mut transfer_id = [0u8; 16];
-    if getrandom::getrandom(&mut transfer_id).is_err() {
-        tracing::debug!("Windows clipboard transfer id generation failed");
-        return;
-    }
-    let messages = match payload {
-        ClipboardPayload::Text(text) => local_text_messages(&text, transfer_id),
-        ClipboardPayload::ImagePng(png) => local_image_messages(&png, transfer_id),
-    };
-    let Ok(messages) = messages else {
-        return;
-    };
-    for attempt in 0..2 {
-        match send_local_messages(socket, &messages, CONTROL_IO_TIMEOUT).await {
-            Ok(()) => return,
-            Err(err) if attempt == 0 => {
-                tracing::debug!(%err, "Windows clipboard send failed; retrying");
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-            Err(err) => tracing::debug!(%err, "Windows clipboard send failed"),
-        }
+    let socket_path = socket.to_path_buf();
+    let result =
+        send_local_payload_attempts(
+            payload,
+            2,
+            Duration::from_millis(250),
+            || {
+                let mut transfer_id = [0u8; 16];
+                getrandom::getrandom(&mut transfer_id).map_err(|error| {
+                    io::Error::other(format!(
+                        "Windows clipboard transfer id generation failed: {error}"
+                    ))
+                })?;
+                Ok(transfer_id)
+            },
+            move |messages| {
+                let socket_path = socket_path.clone();
+                async move {
+                    send_local_messages_tracked(&socket_path, &messages, CONTROL_IO_TIMEOUT).await
+                }
+            },
+        )
+        .await;
+    if let Err(error) = result {
+        tracing::debug!(%error, "Windows clipboard send failed");
     }
 }
 
@@ -2032,6 +2140,163 @@ mod tests {
         }
         assert!(assembler.observe(text_with_files[0].clone()).is_none());
         assert!(assembler.pending.is_empty());
+    }
+
+    #[derive(Default)]
+    struct RetryTestTransport {
+        assembler: ClipboardAssembler,
+        received: Vec<ClipboardMessage>,
+        payload: Option<ClipboardPayload>,
+        attempts: usize,
+    }
+
+    #[test]
+    fn transfer_id_generation_never_reuses_previous_attempt_id() {
+        let mut ids = [[7u8; 16], [7; 16], [8; 16]].into_iter();
+        let mut next = || Ok::<_, io::Error>(ids.next().expect("transfer id"));
+        let first = next_distinct_transfer_id(&mut next, None).expect("first id");
+        let second = next_distinct_transfer_id(&mut next, Some(first)).expect("second id");
+        assert_eq!(first, [7; 16]);
+        assert_eq!(second, [8; 16]);
+    }
+
+    #[tokio::test]
+    async fn local_send_retry_cancels_old_offer_and_reassembles_with_fresh_id() {
+        let mut png = fake_png_header(1, 1);
+        png.resize(png.len() + CLIPBOARD_CHUNK_BYTES, 0);
+        let original = png.clone();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(RetryTestTransport::default()));
+        let mut ids = [[0x11u8; 16], [0x22u8; 16]].into_iter();
+        let result = send_local_payload_attempts(
+            ClipboardPayload::ImagePng(png),
+            2,
+            Duration::ZERO,
+            || Ok::<_, io::Error>(ids.next().expect("transfer id")),
+            {
+                let state = state.clone();
+                move |messages: Vec<ClipboardMessage>| {
+                    let state = state.clone();
+                    async move {
+                        let mut state = state.lock().expect("transport state");
+                        if messages.len() == 1
+                            && matches!(messages[0], ClipboardMessage::Cancel { .. })
+                        {
+                            let cancel = messages[0].clone();
+                            state.received.push(cancel.clone());
+                            let _ = state.assembler.observe(cancel);
+                            return Ok(());
+                        }
+                        state.attempts += 1;
+                        let mut offer_sent = false;
+                        for (index, message) in messages.into_iter().enumerate() {
+                            if state.attempts == 1 && index == 2 {
+                                return Err(LocalSendFailure {
+                                    error: io::Error::other("injected chunk failure"),
+                                    offer_sent,
+                                });
+                            }
+                            if matches!(message, ClipboardMessage::Offer(_)) {
+                                offer_sent = true;
+                            }
+                            state.received.push(message.clone());
+                            if let Some(payload) = state.assembler.observe(message) {
+                                state.payload = Some(payload);
+                            }
+                        }
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(result.is_ok(), "retry must succeed");
+        let state = state.lock().expect("transport state");
+        assert_eq!(state.attempts, 2);
+        assert_eq!(state.payload, Some(ClipboardPayload::ImagePng(original)));
+        let offer_ids: Vec<_> = state
+            .received
+            .iter()
+            .filter_map(|message| match message {
+                ClipboardMessage::Offer(offer) => Some(offer.transfer_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(offer_ids, vec![[0x11; 16], [0x22; 16]]);
+        assert_ne!(offer_ids[0], offer_ids[1]);
+        assert!(matches!(
+            state.received.get(2),
+            Some(ClipboardMessage::Cancel { transfer_id, .. }) if *transfer_id == [0x11; 16]
+        ));
+        assert!(
+            state.received[3..]
+                .iter()
+                .all(|message| message.transfer_id() == [0x22; 16])
+        );
+        assert!(state.assembler.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_send_retry_without_offer_uses_fresh_id_and_skips_cancel() {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(RetryTestTransport::default()));
+        let mut ids = [[0xaau8; 16], [0xbb; 16]].into_iter();
+        let result = send_local_payload_attempts(
+            ClipboardPayload::Text("retry payload".to_owned()),
+            2,
+            Duration::ZERO,
+            || Ok::<_, io::Error>(ids.next().expect("transfer id")),
+            {
+                let state = state.clone();
+                move |messages: Vec<ClipboardMessage>| {
+                    let state = state.clone();
+                    async move {
+                        let mut state = state.lock().expect("transport state");
+                        assert!(
+                            !messages
+                                .iter()
+                                .any(|message| matches!(message, ClipboardMessage::Cancel { .. })),
+                            "retry without a sent offer must not cancel"
+                        );
+                        state.attempts += 1;
+                        if state.attempts == 1 {
+                            return Err(LocalSendFailure {
+                                error: io::Error::other("injected connect failure"),
+                                offer_sent: false,
+                            });
+                        }
+                        for message in messages {
+                            state.received.push(message.clone());
+                            if let Some(payload) = state.assembler.observe(message) {
+                                state.payload = Some(payload);
+                            }
+                        }
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(result.is_ok());
+        let state = state.lock().expect("transport state");
+        assert_eq!(state.attempts, 2);
+        assert_eq!(
+            state.payload,
+            Some(ClipboardPayload::Text("retry payload".to_owned()))
+        );
+        let offers: Vec<_> = state
+            .received
+            .iter()
+            .filter_map(|message| match message {
+                ClipboardMessage::Offer(offer) => Some(offer.transfer_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(offers, vec![[0xbb; 16]]);
+        assert!(
+            state
+                .received
+                .iter()
+                .all(|message| message.transfer_id() == [0xbb; 16])
+        );
     }
 
     #[test]

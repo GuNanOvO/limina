@@ -18,7 +18,10 @@ pub(crate) fn coalesce_pointer_events(events: &[InputEvent]) -> Vec<InputEvent> 
     let mut out = Vec::with_capacity(8);
     for event in events {
         match event.kind {
-            2 => *relative.entry(event.code).or_insert(0) += event.value,
+            2 => {
+                let entry = relative.entry(event.code).or_insert(0);
+                *entry = entry.saturating_add(event.value);
+            }
             0 => {}
             _ => {
                 // Pointer batches should be pure REL/SYN, but preserve any
@@ -46,7 +49,10 @@ pub(crate) fn coalesce_pointer_events(events: &[InputEvent]) -> Vec<InputEvent> 
 
 pub(crate) fn reliable_message(message: &MeshMessage) -> bool {
     match message {
-        MeshMessage::Input { .. } | MeshMessage::Ping => false,
+        // Keys/buttons and output geometry must be reliable and ordered with
+        // lease releases; a dropped key-up leaves a stuck key on the target.
+        MeshMessage::Input { .. } | MeshMessage::Outputs { .. } => true,
+        MeshMessage::Ping => false,
         MeshMessage::InputRejected { .. }
         | MeshMessage::LeaseClaim { .. }
         | MeshMessage::LeaseAck { .. }
@@ -101,14 +107,7 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn parse_peer_id(text: &str) -> Option<PeerId> {
-    if text.len() != 32 {
-        return None;
-    }
-    let mut id = [0u8; 16];
-    for (index, slot) in id.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(PeerId(id))
+    limina_proto::parse_peer_id_hex(text)
 }
 
 /// Encode the largest prefix of `batch` that fits in `limit`. Returns the
@@ -240,13 +239,61 @@ mod priority_tests {
     }
 
     #[test]
-    fn input_is_not_reliable_control() {
-        assert!(!reliable_message(&MeshMessage::Input {
+    fn input_and_outputs_use_reliable_ordered_control() {
+        assert!(reliable_message(&MeshMessage::Input {
             source: "00".repeat(16),
             epoch: 1,
-            seq: 1,
+            seq: u64::from(u32::MAX) + 7,
             events: Vec::new(),
         }));
+        assert!(reliable_message(&MeshMessage::Outputs {
+            peer: "00".repeat(16),
+            revision: 4,
+            outputs: Vec::new(),
+        }));
+    }
+
+    #[test]
+    fn pointer_coalescing_saturates_instead_of_overflowing() {
+        let events = vec![
+            limina_proto::InputEvent {
+                kind: 2,
+                code: 0,
+                value: i32::MAX,
+            },
+            limina_proto::InputEvent {
+                kind: 2,
+                code: 0,
+                value: i32::MAX,
+            },
+            limina_proto::InputEvent {
+                kind: 2,
+                code: 1,
+                value: i32::MIN,
+            },
+            limina_proto::InputEvent {
+                kind: 2,
+                code: 1,
+                value: i32::MIN,
+            },
+        ];
+        let out = super::coalesce_pointer_events(&events);
+        assert_eq!(out[0].value, i32::MAX);
+        assert_eq!(out[1].value, i32::MIN);
+    }
+
+    #[test]
+    fn peer_id_parser_rejects_multibyte_utf8_without_panicking() {
+        let mixed = "中文中文中文中文中文中文中文中文中文中文中";
+        assert_eq!(super::parse_peer_id(mixed), None);
+        let valid = "00112233445566778899aabbccddeeff";
+        assert_eq!(
+            super::parse_peer_id(valid),
+            Some(limina_proto::PeerId([
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff,
+            ]))
+        );
     }
 
     #[test]

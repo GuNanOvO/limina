@@ -220,14 +220,7 @@ fn single_device_card(
 }
 
 fn parse_peer_id(text: &str) -> Option<limina_proto::PeerId> {
-    if text.len() != 32 {
-        return None;
-    }
-    let mut id = [0u8; 16];
-    for index in (0..text.len()).step_by(2) {
-        id[index / 2] = u8::from_str_radix(&text[index..index + 2], 16).ok()?;
-    }
-    Some(limina_proto::PeerId(id))
+    limina_proto::parse_peer_id_hex(text)
 }
 
 /// The control shown on a device card. Only a connected remote device is a
@@ -1630,6 +1623,8 @@ mod tests {
         let text = peer_hex(peer);
         assert_eq!(text.len(), 32);
         assert_eq!(parse_peer_id(&text), Some(peer));
+        let mixed = "中文中文中文中文中文中文中文中文中文中文中";
+        assert_eq!(parse_peer_id(mixed), None);
     }
 
     #[test]

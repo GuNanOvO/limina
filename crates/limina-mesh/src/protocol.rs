@@ -56,13 +56,13 @@ pub enum MeshMessage {
     Input {
         source: String,
         epoch: u32,
-        seq: u32,
+        seq: u64,
         events: Vec<InputEvent>,
     },
     InputRejected {
         source: String,
         epoch: u32,
-        seq: u32,
+        seq: u64,
         reason: String,
     },
     /// Passive request for one peer to flash output edges locally.
@@ -155,7 +155,7 @@ pub enum MeshMessage {
         target: String,
         source: String,
         epoch: u64,
-        seq: u32,
+        seq: u64,
     },
     Heartbeat {
         target: String,

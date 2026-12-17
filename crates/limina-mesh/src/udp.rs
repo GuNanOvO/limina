@@ -236,6 +236,29 @@ mod tests {
         assert!(replay.accept(100));
         assert!(!replay.accept(10));
     }
+
+    #[test]
+    fn u64_sequences_round_trip_beyond_u32_and_change_ciphertext() {
+        let key = [9u8; 32];
+        let low = packet();
+        let mut high = packet();
+        high.seq = u64::from(u32::MAX) + 42;
+        let high_bytes = seal(&key, &high).expect("seal high seq");
+        assert_eq!(
+            open(&key, &high_bytes).expect("open high seq").seq,
+            high.seq
+        );
+        assert_ne!(
+            seal(&key, &low).expect("seal low seq"),
+            high_bytes,
+            "different sequence numbers must produce different nonces"
+        );
+        let mut replay = ReplayWindow::default();
+        let high_seq = high.seq;
+        assert!(replay.accept(high_seq));
+        assert!(!replay.accept(high_seq));
+        assert!(replay.accept(high_seq + 1));
+    }
 }
 
 #[cfg(test)]

@@ -111,15 +111,66 @@ pub struct InputEvent {
     pub value: i32,
 }
 
+/// Parse an ASCII hex string into a stable [`PeerId`]. Multibyte UTF-8 and
+/// any non-hex byte are rejected without indexing or panicking.
+pub fn parse_peer_id_hex(text: &str) -> Option<PeerId> {
+    if !text.is_ascii() || text.len() != 32 {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (slot, pair) in id.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+        *slot = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
+    }
+    Some(PeerId(id))
+}
+
+/// Decode an ASCII hex string into bytes. Non-ASCII, odd-length, and invalid
+/// hex inputs return `None` without panicking.
+pub fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.is_ascii() || text.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().chunks_exact(2) {
+        bytes.push((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?);
+    }
+    Some(bytes)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Convert a physical-pixel coordinate or dimension to logical pixels using
+/// the output's thousandths scale (`1000` = 100%). Rounded to nearest.
+pub fn physical_to_logical(value: i32, scale_milli: u16) -> i32 {
+    let scale = u64::from(if scale_milli == 0 { 1000 } else { scale_milli });
+    let value = i64::from(value);
+    let magnitude = value.unsigned_abs();
+    let rounded = (magnitude * 1000 + scale / 2) / scale;
+    let signed = i64::try_from(rounded).unwrap_or(i64::MAX);
+    let signed = if value < 0 { -signed } else { signed };
+    signed.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
 /// A batch of raw input events sharing one sequence number. A batch ends with
 /// `EV_SYN/SYN_REPORT`; the receiver applies it atomically and acknowledges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputBatch {
     pub epoch: u32,
-    pub seq: u32,
+    pub seq: u64,
     pub events: Vec<InputEvent>,
 }
 
+/// One output's rectangle in the unified logical-pixel canvas, relative to
+/// its node's desktop. `width`/`height` are logical pixels (not physical
+/// pixels); `scale_milli` records the display scale (1000 = 100%) and is
+/// informational rather than something receivers apply again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputAnnounce {
     pub id: u16,
@@ -247,7 +298,99 @@ pub struct ClipboardOffer {
 pub struct ClipboardChunk {
     pub transfer_id: [u8; 16],
     pub offset: u32,
+    #[serde(with = "base64_bytes")]
     pub data: Vec<u8>,
+}
+
+/// Compact base64 representation for binary clipboard chunks. A JSON integer
+/// array costs roughly four bytes per payload byte; base64 costs ~1.33x.
+mod base64_bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    pub(super) fn encode(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let first = u32::from(chunk[0]);
+            let second = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+            let third = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+            let packed = (first << 16) | (second << 8) | third;
+            out.push(ALPHABET[((packed >> 18) & 63) as usize] as char);
+            out.push(ALPHABET[((packed >> 12) & 63) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(ALPHABET[((packed >> 6) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(ALPHABET[(packed & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn value(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    pub(super) fn decode(text: &str) -> Option<Vec<u8>> {
+        if !text.is_ascii() || text.len() % 4 != 0 {
+            return None;
+        }
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+        let mut chunks = bytes.chunks_exact(4).peekable();
+        while let Some(chunk) = chunks.next() {
+            let last = chunks.peek().is_none();
+            let a = value(chunk[0])?;
+            let b = value(chunk[1])?;
+            let pad_c = chunk[2] == b'=';
+            let pad_d = chunk[3] == b'=';
+            if pad_c && !pad_d {
+                return None;
+            }
+            if (pad_c || pad_d) && !last {
+                return None;
+            }
+            let c = if pad_c { 0 } else { value(chunk[2])? };
+            let d = if pad_d { 0 } else { value(chunk[3])? };
+            if pad_c && b & 0x0f != 0 {
+                return None;
+            }
+            if pad_d && !pad_c && c & 0x03 != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+            if !pad_c {
+                out.push((b << 4) | (c >> 2));
+            }
+            if !pad_d {
+                out.push((c << 6) | d);
+            }
+        }
+        Some(out)
+    }
+
+    pub(super) fn serialize<S: Serializer>(data: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&encode(data))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        decode(&text).ok_or_else(|| serde::de::Error::custom("invalid base64 clipboard chunk"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +474,13 @@ impl ClipboardDedupe {
     pub fn note_echo_at(&mut self, hash: [u8; 32], now: Instant) {
         self.prune_echoes(now);
         self.record_echo(hash, now);
+    }
+
+    /// Drop any echo suppression entry for `hash`. Used when an accepted
+    /// `Cancel` explicitly abandons a transfer so a retry with a fresh
+    /// transfer id and the same payload is not mistaken for an echo.
+    pub fn forget_echo(&mut self, hash: [u8; 32]) {
+        self.echo.retain(|echo| echo.hash != hash);
     }
 
     pub fn clear(&mut self) {
@@ -693,5 +843,94 @@ mod tests {
             dedupe.observe_at(&offer, base + Duration::from_secs(3)),
             "transfer ids older than the bounded ring are accepted again"
         );
+    }
+
+    #[test]
+    fn hex_and_peer_id_decoders_reject_multibyte_utf8_without_panicking() {
+        let mixed = "中文字符abcdef0123456789中文字符";
+        assert!(!mixed.is_ascii());
+        assert_eq!(super::decode_hex(mixed), None);
+        assert_eq!(super::parse_peer_id_hex(mixed), None);
+        assert_eq!(super::decode_hex("00ff10"), Some(vec![0x00, 0xff, 0x10]));
+        assert_eq!(super::decode_hex("abc"), None);
+        assert_eq!(super::decode_hex("0g"), None);
+        let peer =
+            super::parse_peer_id_hex("0102030405060708090a0b0c0d0e0f10").expect("valid peer id");
+        assert_eq!(
+            peer,
+            super::PeerId([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+        );
+    }
+
+    #[test]
+    fn clipboard_chunk_serializes_compact_base64_and_round_trips() {
+        let data: Vec<u8> = (0..1024).map(|index| (index * 37 % 251) as u8).collect();
+        let chunk = ClipboardChunk {
+            transfer_id: [7; 16],
+            offset: 1024,
+            data: data.clone(),
+        };
+        let value = serde_json::to_value(&chunk).expect("encode chunk");
+        let encoded = value["data"].as_str().expect("data is a base64 string");
+        assert!(encoded.len() < data.len() * 2, "base64 must stay under 2x");
+        // Compare against the old JSON integer array footprint (~4x).
+        let legacy = serde_json::to_string(&data).expect("legacy array");
+        assert!(serde_json::to_string(&value).expect("json").len() * 2 < legacy.len());
+        let decoded: ClipboardChunk = serde_json::from_value(value).expect("decode chunk");
+        assert_eq!(decoded, chunk);
+        for invalid in ["A===", "!!!!", "AA=A", "AAAA=", "中文字符"] {
+            let bad = serde_json::json!({
+                "transfer_id": [7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7],
+                "offset": 0,
+                "data": invalid,
+            });
+            assert!(
+                serde_json::from_value::<ClipboardChunk>(bad).is_err(),
+                "invalid base64 {invalid:?} accepted"
+            );
+        }
+        assert_eq!(super::base64_bytes::encode(b""), "");
+        assert_eq!(super::base64_bytes::decode(""), Some(Vec::new()));
+        assert_eq!(super::base64_bytes::encode(b"f"), "Zg==");
+        assert_eq!(super::base64_bytes::decode("Zg=="), Some(b"f".to_vec()));
+        assert_eq!(super::base64_bytes::encode(b"fo"), "Zm8=");
+        assert_eq!(super::base64_bytes::encode(b"foo"), "Zm9v");
+    }
+
+    #[test]
+    fn clipboard_dedupe_forget_echo_allows_retry_with_fresh_transfer_id() {
+        let now = Instant::now();
+        let mut dedupe = ClipboardDedupe::default();
+        let mut offer = ClipboardOffer {
+            transfer_id: [1; 16],
+            origin: PeerId([2; 16]),
+            kind: ClipboardKind::Text,
+            mime: "text/plain".to_owned(),
+            mimes: vec!["text/plain".to_owned()],
+            total: 2,
+            sha256: [9; 32],
+            files: Vec::new(),
+        };
+        assert!(dedupe.observe_at(&offer, now));
+        offer.transfer_id = [2; 16];
+        assert!(
+            !dedupe.observe_at(&offer, now + Duration::from_millis(10)),
+            "same hash echo is suppressed"
+        );
+        dedupe.forget_echo([9; 32]);
+        offer.transfer_id = [3; 16];
+        assert!(
+            dedupe.observe_at(&offer, now + Duration::from_millis(20)),
+            "forgiven echo allows a fresh transfer id"
+        );
+    }
+
+    #[test]
+    fn physical_to_logical_handles_common_scales() {
+        assert_eq!(super::physical_to_logical(3840, 2000), 1920);
+        assert_eq!(super::physical_to_logical(2160, 2000), 1080);
+        assert_eq!(super::physical_to_logical(2560, 1250), 2048);
+        assert_eq!(super::physical_to_logical(-3840, 2000), -1920);
+        assert_eq!(super::physical_to_logical(1920, 0), 1920);
     }
 }
