@@ -17,7 +17,7 @@ or machine.
 | UAC / secure desktop | not applicable | not applicable | not applicable | installed service only, same explicit opt-ins; QEMU-tested secure desktop and UAC consent, physical hardware unverified | not applicable |
 | Multi-monitor / per-output topology | implemented in layout/bridge; hardware unverified | implemented in layout/bridge; hardware unverified | implemented in X11 bridge/layout; hardware unverified | display geometry code exists; hardware unverified | unsupported |
 | SSH / no-keyboard CLI configuration | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI tests pass; hardware unverified | CLI named-pipe path implemented; Windows host/CI unverified | not applicable |
-| Signed production package | Linux packaging separate | Linux packaging separate | Linux packaging separate | unsigned development package only; no signed release or Windows run | no |
+| Signed production package | Linux packaging separate | Linux packaging separate | Linux packaging separate | unsigned development package only; QEMU install/lifecycle smoke passed; no signed release or physical run | no |
 
 Limina forwards physical key positions, not translated text: CapsLock, NumLock,
 AltGr, dead keys, and IME composition are interpreted by the target operating
@@ -105,10 +105,13 @@ verification pending.
   clipboard transfer and file-format advertisement remain unsupported.
 - **Explicitly unsupported:** isolation from other same-user programs, and
   claiming physical-hardware acceptance before those checks are recorded.
-- Windows physical hardware, clean install/uninstall/upgrade, ordinary-user
-  behavior, UIPI outcomes, and simultaneous console/RDP operation remain
-  unverified. The CI workflow and unsigned development package exist; no
-  signed release or Windows hardware run has been completed.
+- A disposable QEMU Windows 10 VM passed the unsigned development MSI
+  install, same-version upgrade with a running agent, and uninstall lifecycle
+  smoke, and ran the portable node + agent as two processes with no helper
+  child and zero process residue after shutdown. Windows physical hardware,
+  ordinary-user behavior, UIPI outcomes, simultaneous console/RDP operation,
+  and a signed release remain unverified; the CI workflow and unsigned
+  development package exist.
 
 ## macOS
 
