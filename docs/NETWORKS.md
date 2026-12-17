@@ -241,7 +241,7 @@ topology value.
    refresh for verified matching certificates while preserving connected direct
    addresses; membership removal propagates through higher membership epochs and
    persisted `removed_members` tombstones, with full snapshots on leave/removal.
-10. `MESH_VERSION` is 9; a peer with another wire version is rejected at the Hello instead of
+10. `MESH_VERSION` is 10; a peer with another wire version is rejected at the Hello instead of
     repeatedly failing on unknown network messages. `Hello` carries optional
     `app_version`, `min_mesh_version`, and `capabilities` (`edge-suppress`,
     `visual-cue`) fields; additive visual/suppression controls are sent only to
@@ -257,10 +257,10 @@ topology value.
 
 | Local | Peer | Result |
 |---|---|---|
-| Mesh 9 (current) | Mesh 9 (current) | Full session. Both sides exchange app versions and can report structured refusals. |
-| Mesh 9 (current) | Mesh 8 or older | Local side rejects at `Hello` with `version_mismatch`, then sends a best-effort `Reject`. The old side may only log a wire failure because it predates both fields. |
-| Mesh 8 or older | Mesh 9 (current) | The old side rejects the newer `Hello`; the new side records the refusal if it receives `Reject`/`Hello`, otherwise it records no application-level reason. Upgrade both ends for full diagnostics. |
-| Mesh 9 (current) | Mesh 9 with a higher `min_mesh_version` | Rejected as `version_mismatch`; upgrade the local side. |
+| Mesh 10 (current) | Mesh 10 (current) | Full session. Both sides exchange app versions and can report structured refusals. |
+| Mesh 10 (current) | Mesh 9 or older | Local side rejects at `Hello` with `version_mismatch`, then sends a best-effort `Reject`. The old side may only log a wire failure because it predates both fields. |
+| Mesh 9 or older | Mesh 10 (current) | The old side rejects the newer `Hello`; the new side records the refusal if it receives `Reject`/`Hello`, otherwise it records no application-level reason. Upgrade both ends for full diagnostics. |
+| Mesh 10 (current) | Mesh 10 with a higher `min_mesh_version` | Rejected as `version_mismatch`; upgrade the local side. |
 | Any | Wrong network id in `Hello` | Rejected as `network_mismatch`; both upgraded sides display the peer and local versions. |
 | Any | Certificate not pinned/trusted, or TLS handshake failure | Rejected during TLS or immediately after it. A TLS failure cannot carry a `Reject` frame; the local side still records `certificate_mismatch`/`tls_handshake`/`unauthenticated`. |
 | Any | Unknown/invalid frame | Session closes; the receiver records `unknown_frame` and attempts `Reject`. |
