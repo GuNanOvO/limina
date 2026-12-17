@@ -4,7 +4,7 @@
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util"
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
   <!--
-    WiX v4/v5 MSI for Limina. Build with build-msi.ps1, which supplies
+    WiX 5 MSI for Limina. Build with build-msi.ps1, which supplies
     Version, StageDir, IconPath, UpgradeCode and ServiceComponentGuid.
   -->
   <Package Name="Limina"

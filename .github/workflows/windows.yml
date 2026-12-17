@@ -100,18 +100,21 @@ jobs:
       - name: Install WiX
         shell: pwsh
         run: |
-          dotnet tool install --global wix --version 4.0.5
+          dotnet tool install --global wix --version 5.0.2
           $tools = Join-Path $env:USERPROFILE ".dotnet/tools"
           $tools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           $env:PATH = "$tools;$env:PATH"
-          & wix extension add -g WixToolset.Firewall.wixext/4.0.5
-          & wix extension add -g WixToolset.Util.wixext/4.0.5
-          & wix extension add -g WixToolset.UI.wixext/4.0.5
+          & wix extension add -g WixToolset.Firewall.wixext/5.0.2
+          & wix extension add -g WixToolset.Util.wixext/5.0.2
+          & wix extension add -g WixToolset.UI.wixext/5.0.2
       - name: Build unsigned development package
         shell: pwsh
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: ./packaging/windows/build.ps1 -Version $env:VERSION -Configuration debug -Output "dist/windows-ci"
+      - name: Verify bilingual Windows resources
+        shell: pwsh
+        run: python tools/check_windows_resources.py dist/windows-ci
       - name: Build and validate MSI
         shell: pwsh
         env:

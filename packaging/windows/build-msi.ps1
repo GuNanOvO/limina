@@ -30,7 +30,7 @@ try { $null = [guid]$UpgradeCode } catch { throw "UpgradeCode is not a GUID: $Up
 try { $null = [guid]$ServiceComponentGuid } catch { throw "ServiceComponentGuid is not a GUID: $ServiceComponentGuid" }
 
 if (-not (Get-Command wix.exe -ErrorAction SilentlyContinue)) {
-    throw "WiX v4/v5 (wix.exe) is required to build the MSI"
+    throw "WiX 5 (wix.exe) is required to build the MSI"
 }
 
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)

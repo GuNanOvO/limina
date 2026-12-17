@@ -151,13 +151,13 @@ jobs:
       - name: Install WiX
         shell: pwsh
         run: |
-          dotnet tool install --global wix --version 4.0.5
+          dotnet tool install --global wix --version 5.0.2
           $tools = Join-Path $env:USERPROFILE ".dotnet/tools"
           $tools | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           $env:PATH = "$tools;$env:PATH"
-          & wix extension add -g WixToolset.Firewall.wixext/4.0.5
-          & wix extension add -g WixToolset.Util.wixext/4.0.5
-          & wix extension add -g WixToolset.UI.wixext/4.0.5
+          & wix extension add -g WixToolset.Firewall.wixext/5.0.2
+          & wix extension add -g WixToolset.Util.wixext/5.0.2
+          & wix extension add -g WixToolset.UI.wixext/5.0.2
       - name: Build Windows ZIP and MSI
         shell: pwsh
         env:

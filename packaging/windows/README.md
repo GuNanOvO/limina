@@ -22,10 +22,10 @@ supplied by the release pipeline.
   the repository root from a flattened ZIP. `tools/check_windows_resources.py`
   can verify the bilingual `VERSIONINFO` blocks on built `.exe` files.
 - `build-msi.ps1` requires a numeric `Major.Minor.Build` ProductVersion, WiX
-  v4/v5 (`wix.exe`) with the Firewall, Util, and UI extensions, and all four
+  5 (`wix.exe`) with the Firewall, Util, and UI extensions, and all four
   staged binaries. It validates `app.manifest` (PerMonitorV2) and
   `assets/limina.ico`, then passes the icon to the MSI.
-- `limina.wxs` is WiX v4/v5 schema. It uses `<MediaTemplate EmbedCab="yes" />`
+- `limina.wxs` is WiX 5 schema. It uses `<MediaTemplate EmbedCab="yes" />`
   (single-file MSI), explicitly installs the four executables, adds the
   install directory to the system `PATH`, and registers the node as an
   auto-start LocalSystem service with

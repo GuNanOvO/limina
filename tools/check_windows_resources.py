@@ -19,6 +19,12 @@ EXPECTED_DESCRIPTIONS = {
     "limina-helper.exe": ("Limina Input Helper", "Limina 输入引擎"),
     "limina.exe": ("Limina CLI", "Limina 命令行工具"),
 }
+EXPECTED_INTERNAL_NAMES = {
+    "limina-agent.exe": "limina-agent",
+    "limina-node.exe": "limina-node",
+    "limina-helper.exe": "limina-helper",
+    "limina.exe": "limina",
+}
 SHARED_FIELDS = (
     "CompanyName",
     "FileVersion",
@@ -194,21 +200,37 @@ def check_executable(path: Path) -> list[str]:
         return errors
     english = tables["040904b0"]
     chinese = tables["080404b0"]
+    name = path.name.lower()
+    expected = EXPECTED_DESCRIPTIONS.get(name)
+    if expected is None:
+        errors.append(f"{path}: unexpected executable name (expected one of {sorted(EXPECTED_DESCRIPTIONS)})")
+        return errors
     for field in SHARED_FIELDS:
-        if english.get(field) != chinese.get(field):
+        for language, table in (("040904b0", english), ("080404b0", chinese)):
+            if not table.get(field):
+                errors.append(f"{path.name}: missing or empty {field} in {language}")
+        if english.get(field) and chinese.get(field) and english.get(field) != chinese.get(field):
             errors.append(
                 f"{path.name}: {field} differs between languages "
                 f"({english.get(field)!r} vs {chinese.get(field)!r})"
             )
     if english.get("ProductName") != "Limina" or chinese.get("ProductName") != "Limina":
         errors.append(f"{path.name}: ProductName must be Limina in both languages")
-    expected = EXPECTED_DESCRIPTIONS.get(path.name)
-    if expected is not None:
-        actual = (english.get("FileDescription"), chinese.get("FileDescription"))
-        if actual != expected:
+    expected_internal = EXPECTED_INTERNAL_NAMES[name]
+    for language, table in (("040904b0", english), ("080404b0", chinese)):
+        if table.get("InternalName") != expected_internal:
             errors.append(
-                f"{path.name}: FileDescription {actual!r} does not match {expected!r}"
+                f"{path.name}: InternalName {table.get('InternalName')!r} does not match {expected_internal!r} in {language}"
             )
+        if table.get("OriginalFilename") != name:
+            errors.append(
+                f"{path.name}: OriginalFilename {table.get('OriginalFilename')!r} does not match {name!r} in {language}"
+            )
+    actual = (english.get("FileDescription"), chinese.get("FileDescription"))
+    if actual != expected:
+        errors.append(
+            f"{path.name}: FileDescription {actual!r} does not match {expected!r}"
+        )
     translations = _translation_words(root)
     required_pairs = {(0x0409, 1200), (0x0804, 1200)}
     actual_pairs = {
@@ -225,21 +247,34 @@ def main(argv: list[str]) -> int:
         print(__doc__.strip(), file=sys.stderr)
         return 2
     errors: list[str] = []
+    checked = 0
     for raw in argv[1:]:
         path = Path(raw)
         if path.is_dir():
-            paths = sorted(path.glob("*.exe"))
-        else:
+            found = {
+                entry.name.lower(): entry
+                for entry in path.iterdir()
+                if entry.is_file() and entry.suffix.lower() == ".exe"
+            }
+            for required in sorted(EXPECTED_DESCRIPTIONS):
+                if required not in found:
+                    errors.append(f"{path}: missing executable {required}")
+            for name in sorted(set(found) - set(EXPECTED_DESCRIPTIONS)):
+                errors.append(f"{path}: unexpected executable {found[name].name}")
+            paths = [found[name] for name in sorted(found) if name in EXPECTED_DESCRIPTIONS]
+        elif path.is_file():
             paths = [path]
-        if not paths:
-            errors.append(f"{path}: no .exe files found")
+        else:
+            errors.append(f"{path}: not a file or directory")
+            paths = []
         for executable in paths:
+            checked += 1
             errors.extend(check_executable(executable))
     if errors:
         for error in errors:
             print(error, file=sys.stderr)
         return 1
-    print(f"Windows VERSIONINFO resources OK ({len(argv) - 1} path(s))")
+    print(f"Windows VERSIONINFO resources OK ({checked} executable(s))")
     return 0
 
 
