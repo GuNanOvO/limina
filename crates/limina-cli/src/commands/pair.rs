@@ -213,7 +213,7 @@ fn choose_pairing_candidate(
         _ => {
             let selection = selection.ok_or_else(|| {
                 format!(
-                    "multiple devices are showing a pairing code; choose one:\n{}\nuse `limina pair join --connect <ADDRESS> <CODE>` or select a device",
+                    "multiple devices are showing a pairing code; choose one:\n{}\nuse `limina pair join <ADDRESS> <CODE>` or select a device",
                     pairing_candidate_lines(candidates).join("\n")
                 )
             })?;

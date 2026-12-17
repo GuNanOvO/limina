@@ -214,9 +214,11 @@ topology value.
 | Any | Certificate not pinned/trusted, or TLS handshake failure | Rejected during TLS or immediately after it. A TLS failure cannot carry a `Reject` frame; the local side still records `certificate_mismatch`/`tls_handshake`/`unauthenticated`. |
 | Any | Unknown/invalid frame | Session closes; the receiver records `unknown_frame` and attempts `Reject`. |
 
-Compatibility rule for `Hello`, `Status`, and `Reject`: fields are optional and
-append-only. A build that does not know `app_version`, `min_mesh_version`, or a
-new error code must ignore them rather than reinterpret the session.
+Compatibility rule for `Hello`, `Status`, and `Reject`: optional fields are
+append-only. A build that does not know `app_version` or `min_mesh_version`
+ignores them rather than reinterpreting the session. `PeerErrorCode` is
+currently a closed enum; adding a new code requires matching peer versions or a
+compatible decoder change before it can be treated as ignorable.
 
 ## Known limits
 

@@ -662,7 +662,7 @@ impl ReceiverSettings {
                 .map(|blocked| shortcuts_conflict(&shortcut, &blocked))
                 .unwrap_or(false)
         }) {
-            return Some(t(Key::SettingsShortcutsErrorSuppressConflict).to_owned());
+            return Some(t(Key::SettingsShortcutsErrorSuppressBlockedConflict).to_owned());
         }
         None
     }

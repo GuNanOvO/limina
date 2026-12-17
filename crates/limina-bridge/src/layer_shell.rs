@@ -564,27 +564,18 @@ fn visual_plan_for_output(index: usize, output: &OutputGeometry) -> Option<Visua
     })
 }
 
-/// Pick the outputs that need an overlay for a cue. IdentifyScreen covers every
-/// output; EdgeFlash/Enter cover only the cue's target output.
+/// Pick the output that needs an overlay for a cue. Every cue kind addresses
+/// one output id; IdentifyScreen flashes all four outer edges of that output.
 fn plan_visual_surfaces(cue: &VisualCue, outputs: &[OutputGeometry]) -> Vec<VisualSurfacePlan> {
     if !cue.valid() {
         return Vec::new();
     }
-    match cue.kind {
-        VisualCueKind::IdentifyScreen => outputs
-            .iter()
-            .enumerate()
-            .filter_map(|(index, output)| visual_plan_for_output(index, output))
-            .collect(),
-        VisualCueKind::EdgeFlash | VisualCueKind::Enter => {
-            let index = usize::from(cue.output);
-            outputs
-                .get(index)
-                .and_then(|output| visual_plan_for_output(index, output))
-                .into_iter()
-                .collect()
-        }
-    }
+    let index = usize::from(cue.output);
+    outputs
+        .get(index)
+        .and_then(|output| visual_plan_for_output(index, output))
+        .into_iter()
+        .collect()
 }
 
 fn blend_premul_pixel(pixels: &mut [u8], width: i32, x: i32, y: i32, alpha: u8) {
@@ -935,42 +926,21 @@ impl LayerShellState {
         if !cue.valid() {
             return self.visual_surfaces.is_empty();
         }
-        match cue.kind {
-            VisualCueKind::IdentifyScreen => {
-                let mut surface_index = 0usize;
-                for (output_index, output) in self.geometry.iter().enumerate() {
-                    let Some(plan) = visual_plan_for_output(output_index, output) else {
-                        continue;
-                    };
-                    let Some(surface) = self.visual_surfaces.get(surface_index) else {
-                        return false;
-                    };
-                    if !Self::visual_surface_matches(plan.output, plan.width, plan.height, surface)
-                    {
-                        return false;
-                    }
-                    surface_index += 1;
-                }
-                surface_index == self.visual_surfaces.len()
-            }
-            VisualCueKind::EdgeFlash | VisualCueKind::Enter => {
-                let output_index = usize::from(cue.output);
-                let Some(plan) = self
-                    .geometry
-                    .get(output_index)
-                    .and_then(|output| visual_plan_for_output(output_index, output))
-                else {
-                    return self.visual_surfaces.is_empty();
-                };
-                self.visual_surfaces.len() == 1
-                    && Self::visual_surface_matches(
-                        plan.output,
-                        plan.width,
-                        plan.height,
-                        &self.visual_surfaces[0],
-                    )
-            }
-        }
+        let output_index = usize::from(cue.output);
+        let Some(plan) = self
+            .geometry
+            .get(output_index)
+            .and_then(|output| visual_plan_for_output(output_index, output))
+        else {
+            return self.visual_surfaces.is_empty();
+        };
+        self.visual_surfaces.len() == 1
+            && Self::visual_surface_matches(
+                plan.output,
+                plan.width,
+                plan.height,
+                &self.visual_surfaces[0],
+            )
     }
 
     fn sync_visual_cue(&mut self, qh: &QueueHandle<Self>) -> Result<(), LayerShellError> {
@@ -2427,21 +2397,14 @@ mod tests {
                 height: 1080,
             }]
         );
-        let identify = VisualCue::identify_screen(3, 0);
+        let identify = VisualCue::identify_screen(3, 1);
         assert_eq!(
             plan_visual_surfaces(&identify, &outputs),
-            [
-                VisualSurfacePlan {
-                    output: 0,
-                    width: 1920,
-                    height: 1080,
-                },
-                VisualSurfacePlan {
-                    output: 1,
-                    width: 1280,
-                    height: 720,
-                },
-            ]
+            [VisualSurfacePlan {
+                output: 1,
+                width: 1280,
+                height: 720,
+            }]
         );
         let missing = VisualCue::edge_flash(4, 7, CueSide::Left);
         assert!(plan_visual_surfaces(&missing, &outputs).is_empty());

@@ -210,7 +210,8 @@ pub(crate) enum CommandLine {
             long,
             value_name = "BOOL",
             num_args = 0..=1,
-            default_missing_value = "true"
+            default_missing_value = "true",
+            require_equals = true
         )]
         keep_after_unlock: Option<bool>,
         /// Remote-unlock grace in milliseconds (0..=300000, valid with `on`).
@@ -987,6 +988,15 @@ mod tests {
             }
         ));
         assert!(matches!(
+            parse_cli(&["limina", "remote-unlock", "--keep-after-unlock", "on"]),
+            CommandLine::RemoteUnlock {
+                action: ToggleAction::On,
+                keep_after_unlock: Some(true),
+                grace_ms: None,
+                json: false
+            }
+        ));
+        assert!(matches!(
             parse_cli(&["limina", "remote-unlock", "off"]),
             CommandLine::RemoteUnlock {
                 action: ToggleAction::Off,
@@ -1013,13 +1023,7 @@ mod tests {
             }
         ));
         assert!(matches!(
-            parse_cli(&[
-                "limina",
-                "remote-unlock",
-                "on",
-                "--keep-after-unlock",
-                "false"
-            ]),
+            parse_cli(&["limina", "remote-unlock", "on", "--keep-after-unlock=false"]),
             CommandLine::RemoteUnlock {
                 action: ToggleAction::On,
                 keep_after_unlock: Some(false),

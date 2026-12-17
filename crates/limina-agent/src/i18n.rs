@@ -3,7 +3,10 @@
 //! [`Key`] enum and lookup tables compiled into the binary. There is no runtime
 //! file dependency and [`t`] does not allocate.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::BTreeMap;
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use limina_ipc::ReplyCode;
@@ -25,18 +28,27 @@ impl Lang {
     }
 }
 
+#[cfg(not(test))]
 static LANGUAGE: AtomicU8 = AtomicU8::new(1);
+#[cfg(test)]
+thread_local! {
+    static LANGUAGE: Cell<u8> = const { Cell::new(0) };
+}
 
 pub fn set_lang(lang: Lang) {
-    LANGUAGE.store(if lang == Lang::Zh { 1 } else { 0 }, Ordering::Relaxed);
+    let value = if lang == Lang::Zh { 1 } else { 0 };
+    #[cfg(not(test))]
+    LANGUAGE.store(value, Ordering::Relaxed);
+    #[cfg(test)]
+    LANGUAGE.with(|language| language.set(value));
 }
 
 pub fn lang() -> Lang {
-    if LANGUAGE.load(Ordering::Relaxed) == 1 {
-        Lang::Zh
-    } else {
-        Lang::En
-    }
+    #[cfg(not(test))]
+    let value = LANGUAGE.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let value = LANGUAGE.with(Cell::get);
+    if value == 1 { Lang::Zh } else { Lang::En }
 }
 
 mod generated {

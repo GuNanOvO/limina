@@ -555,9 +555,13 @@ fn scale_channel(value: u8, mask: u32) -> u32 {
 
 fn argb_pixel(visual: ArgbVisual, alpha: u8) -> u32 {
     let (red, green, blue) = VISUAL_CUE_RGB;
-    scale_channel(red, visual.red_mask)
-        | scale_channel(green, visual.green_mask)
-        | scale_channel(blue, visual.blue_mask)
+    // X11 ARGB windows are composited with premultiplied colour channels.
+    let premultiply = |value: u8| {
+        u8::try_from((u32::from(value) * u32::from(alpha) + 127) / 255).unwrap_or(u8::MAX)
+    };
+    scale_channel(premultiply(red), visual.red_mask)
+        | scale_channel(premultiply(green), visual.green_mask)
+        | scale_channel(premultiply(blue), visual.blue_mask)
         | (u32::from(alpha) << 24)
 }
 
@@ -1564,8 +1568,8 @@ mod tests {
             green_mask: 0x0000_ff00,
             blue_mask: 0x0000_00ff,
         };
-        assert_eq!(argb_pixel(visual, 0), 0x00ff_8fb8);
-        assert_eq!(argb_pixel(visual, 0x80), 0x80ff_8fb8);
+        assert_eq!(argb_pixel(visual, 0), 0x0000_0000);
+        assert_eq!(argb_pixel(visual, 0x80), 0x8080_485c);
         assert_eq!(argb_pixel(visual, 0xff), 0xffff_8fb8);
 
         assert!(rgb_masks_supported(0x00ff_0000, 0x0000_ff00, 0x0000_00ff));

@@ -585,7 +585,7 @@ pub struct EdgeSuppressNotice {
 }
 
 fn default_edge_suppress_shortcut() -> String {
-    "Ctrl+Alt+Shift+F11".to_owned()
+    "Ctrl+Alt+Shift+Pause".to_owned()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
