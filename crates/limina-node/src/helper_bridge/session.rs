@@ -4,6 +4,7 @@
 //! module owns the state that lives for one helper connection: the client,
 //! capture state, event receivers, and the deferred release deadline.
 
+use std::collections::HashMap;
 use std::io;
 use std::time::Instant;
 
@@ -62,6 +63,9 @@ pub(crate) struct HelperSession {
     deferred_command: Option<HelperCommand>,
     pub(super) release_deadline: Option<tokio::time::Instant>,
     pub(super) monitor_available: bool,
+    /// Latest helper-reported output scale by output id; used to convert
+    /// Windows physical edge coordinates into the logical mesh space.
+    output_scale_milli: HashMap<u16, u16>,
 }
 
 impl HelperSession {
@@ -79,6 +83,7 @@ impl HelperSession {
             deferred_command: None,
             release_deadline: None,
             monitor_available: false,
+            output_scale_milli: HashMap::new(),
         }
     }
 
@@ -544,13 +549,18 @@ impl HelperSession {
                     );
                     return Flow::Continue;
                 }
-                let revision = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .ok()
-                    .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
-                    .unwrap_or(0);
+                self.output_scale_milli = outputs
+                    .iter()
+                    .map(|output| (output.id, output.scale_milli))
+                    .collect();
+                // The node assigns a single monotonic u64 revision source; a
+                // helper-local wall-clock revision could jump backwards on
+                // NTP steps and freeze peer display updates.
                 let _ = node_events
-                    .send(Event::OutputsReported { revision, outputs })
+                    .send(Event::OutputsReported {
+                        revision: 0,
+                        outputs,
+                    })
                     .await;
             }
             HelperEvent::Edge {
@@ -562,14 +572,14 @@ impl HelperSession {
                 height,
                 candidates,
             } => {
-                fn candidate(
-                    output: u16,
-                    side: &str,
-                    x: i32,
-                    y: i32,
-                    width: i32,
-                    height: i32,
-                ) -> Option<HelperEdgeCandidate> {
+                let scales = &self.output_scale_milli;
+                let candidate = |output: u16,
+                                 side: &str,
+                                 x: i32,
+                                 y: i32,
+                                 width: i32,
+                                 height: i32|
+                 -> Option<HelperEdgeCandidate> {
                     let side = match side {
                         "left" => Side::Left,
                         "right" => Side::Right,
@@ -577,6 +587,11 @@ impl HelperSession {
                         "bottom" => Side::Bottom,
                         _ => return None,
                     };
+                    let scale = scales.get(&output).copied().unwrap_or(1000);
+                    let x = limina_proto::physical_to_logical(x, scale);
+                    let y = limina_proto::physical_to_logical(y, scale);
+                    let width = limina_proto::physical_to_logical(width, scale);
+                    let height = limina_proto::physical_to_logical(height, scale);
                     let extent = match side {
                         Side::Left | Side::Right => height,
                         Side::Top | Side::Bottom => width,
@@ -602,7 +617,7 @@ impl HelperSession {
                         along,
                         position,
                     })
-                }
+                };
                 let mapped: Vec<HelperEdgeCandidate> = if candidates.is_empty() {
                     candidate(output, &side, x, y, width, height)
                         .into_iter()

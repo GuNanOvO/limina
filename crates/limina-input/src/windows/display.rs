@@ -84,7 +84,8 @@ pub fn recover_session_sentinels(
     recovered
 }
 
-/// One logical monitor rectangle as reported by Win32 plus its effective DPI.
+/// One monitor rectangle in physical pixels as reported by Win32 under
+/// Per-Monitor V2 DPI awareness, plus its effective DPI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayMonitor {
     pub name: String,
@@ -111,19 +112,27 @@ pub fn sort_monitors(monitors: &mut [DisplayMonitor]) {
     monitors.sort_by(|a, b| (a.x, a.y, &a.name).cmp(&(b.x, b.y, &b.name)));
 }
 
-/// Convert sorted monitors to the wire output list. The index is the stable
-/// output id; invalid or oversized rectangles are skipped rather than sent.
+/// Convert sorted monitors to the wire output list. Win32 reports physical
+/// pixels while the mesh carries logical pixels, so each rectangle is scaled
+/// by its effective DPI and `scale_milli` remains metadata. The index is the
+/// stable output id; invalid or oversized rectangles are skipped.
 pub fn output_announces(monitors: &[DisplayMonitor]) -> Vec<OutputAnnounce> {
     monitors
         .iter()
         .enumerate()
         .filter_map(|(index, monitor)| {
+            let x = limina_proto::physical_to_logical(monitor.x, monitor.scale_milli);
+            let y = limina_proto::physical_to_logical(monitor.y, monitor.scale_milli);
+            let width = limina_proto::physical_to_logical(monitor.width, monitor.scale_milli);
+            let height = limina_proto::physical_to_logical(monitor.height, monitor.scale_milli);
+            let width = u16::try_from(width).ok().filter(|width| *width > 0)?;
+            let height = u16::try_from(height).ok().filter(|height| *height > 0)?;
             Some(OutputAnnounce {
                 id: u16::try_from(index).ok()?,
-                x: monitor.x,
-                y: monitor.y,
-                width: u16::try_from(monitor.width).ok()?,
-                height: u16::try_from(monitor.height).ok()?,
+                x,
+                y,
+                width,
+                height,
                 scale_milli: monitor.scale_milli,
                 seat: "seat0".to_owned(),
             })
@@ -1023,6 +1032,38 @@ mod tests {
         assert_eq!(outputs[1].id, 1);
         assert_eq!(outputs[1].x, 1920);
         assert!(outputs.iter().all(|output| output.width == 1920));
+    }
+
+    #[test]
+    fn high_dpi_monitors_are_reported_in_logical_pixels() {
+        let mut monitors = vec![DisplayMonitor {
+            name: "4K".to_owned(),
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+            scale_milli: 2000,
+        }];
+        sort_monitors(&mut monitors);
+        let outputs = output_announces(&monitors);
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].x, 0);
+        assert_eq!(outputs[0].y, 0);
+        assert_eq!(outputs[0].width, 1920);
+        assert_eq!(outputs[0].height, 1080);
+        assert_eq!(outputs[0].scale_milli, 2000);
+
+        let outputs = output_announces(&[DisplayMonitor {
+            name: "1440p@125".to_owned(),
+            x: 3840,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            scale_milli: 1250,
+        }]);
+        assert_eq!(outputs[0].x, 3072);
+        assert_eq!(outputs[0].width, 2048);
+        assert_eq!(outputs[0].height, 1152);
     }
 
     #[test]

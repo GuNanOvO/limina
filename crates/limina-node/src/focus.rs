@@ -107,26 +107,20 @@ fn persist_focus(path: PathBuf, generation: u64) {
     let _ = tx.send((path, generation));
 }
 
-/// A fresh claim must outrun a peer whose wall clock is ahead. The generation
-/// is only a logical ordering token; the margin is deliberately large enough
-/// for normal NTP skew.
-pub const FOCUS_TAKEOVER_MARGIN_MS: u64 = 600_000;
-
+/// A fresh claim must advance the persisted logical generation. The counter
+/// is independent of wall-clock time so an NTP forward jump can never pin
+/// focus generations into the future or make a later claim fail to outrun it.
 pub fn takeover_generation(current: u64) -> u64 {
-    next_generation(current.saturating_add(FOCUS_TAKEOVER_MARGIN_MS))
+    next_generation(current)
 }
 
 pub fn next_generation(current: u64) -> u64 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0);
-    current.max(now).saturating_add(1)
+    current.saturating_add(1)
 }
 
 #[cfg(test)]
 mod projection_tests {
-    use super::{focus_mode, project_focus};
+    use super::{focus_mode, next_generation, project_focus, takeover_generation};
     use crate::input_state::{InboundLease, OutboundLease, OutboundState};
     use limina_proto::PeerId;
 
@@ -171,5 +165,19 @@ mod projection_tests {
         assert_eq!(active.outbound, Some(target));
         assert!(!active.is_local(local));
         assert_eq!(focus_mode(target, local), "Focus: 02020202");
+    }
+
+    #[test]
+    fn generation_counter_is_monotonic_without_wall_clock() {
+        let start = 7u64;
+        assert_eq!(next_generation(start), 8);
+        assert_eq!(takeover_generation(8), 9);
+        // A wall-clock future value is just a persisted counter baseline; a
+        // large persisted value only advances by one instead of being pinned
+        // by the current system time.
+        let future = 4_000_000_000_000u64;
+        assert_eq!(next_generation(future), future + 1);
+        assert_eq!(next_generation(u64::MAX), u64::MAX);
+        assert_eq!(takeover_generation(u64::MAX), u64::MAX);
     }
 }

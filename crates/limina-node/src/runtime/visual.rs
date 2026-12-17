@@ -4,20 +4,19 @@
 
 use super::*;
 
-pub(super) fn publish(runtime: &Runtime, mut cue: limina_ipc::VisualCue) {
+pub(super) fn publish(runtime: &mut Runtime, mut cue: limina_ipc::VisualCue) {
     if !runtime.settings.visual_cues {
         return;
     }
+    // Runtime-level monotonic counter: expiry clears `status.visual_cue` but
+    // must not reset the sequence seen by overlays and status watchers.
+    cue.sequence = runtime.shared_status.next_visual_cue_sequence();
+    let sequence = cue.sequence;
+    let duration_ms = cue.duration_ms;
     let mut status = runtime
         .shared_status
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cue.sequence = status
-        .visual_cue
-        .as_ref()
-        .map_or(1, |previous| previous.sequence.saturating_add(1));
-    let sequence = cue.sequence;
-    let duration_ms = cue.duration_ms;
     status.visual_cue = Some(cue);
     drop(status);
     runtime.shared_status.mark_dirty();
@@ -28,7 +27,7 @@ pub(super) fn publish(runtime: &Runtime, mut cue: limina_ipc::VisualCue) {
     });
 }
 
-pub(super) fn identify_local(runtime: &Runtime, output: u16) {
+pub(super) fn identify_local(runtime: &mut Runtime, output: u16) {
     if !runtime.settings.visual_cues {
         return;
     }
@@ -36,7 +35,7 @@ pub(super) fn identify_local(runtime: &Runtime, output: u16) {
 }
 
 pub(super) async fn identify_target(
-    runtime: &Runtime,
+    runtime: &mut Runtime,
     target: Option<String>,
     output: u16,
     reply: oneshot::Sender<Reply>,

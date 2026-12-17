@@ -152,7 +152,10 @@ pub(crate) fn coalesce_pointer_events(events: Vec<InputEvent>) -> Vec<InputEvent
     };
     for event in events {
         match event.kind {
-            2 => *relative.entry(event.code).or_insert(0) += event.value,
+            2 => {
+                let entry = relative.entry(event.code).or_insert(0);
+                *entry = entry.saturating_add(event.value);
+            }
             0 if relative.is_empty() => out.push(event),
             0 => {}
             _ => {
@@ -1332,7 +1335,11 @@ mod helper_loop_ordering_tests {
     }
 
     fn batch(epoch: u32, seq: u32, events: Vec<InputEvent>) -> InputBatch {
-        InputBatch { epoch, seq, events }
+        InputBatch {
+            epoch,
+            seq: u64::from(seq),
+            events,
+        }
     }
 
     async fn reply(stream: &mut tokio::net::unix::OwnedWriteHalf, message: &str) {
@@ -2132,7 +2139,7 @@ mod helper_loop_ordering_tests {
                 revision,
                 outputs: reported,
             } => {
-                assert!(revision > 0);
+                assert_eq!(revision, 0, "node assigns the monotonic output revision");
                 assert_eq!(reported, outputs);
             }
             _ => panic!("unexpected outputs event"),

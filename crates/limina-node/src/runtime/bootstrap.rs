@@ -530,6 +530,7 @@ pub(super) async fn run_inner(
             away_network: None,
             network_presence: initial_presence,
             connected: HashSet::new(),
+            outputs_revision: 0,
         },
         local,
         shared_status: status.clone(),

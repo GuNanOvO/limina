@@ -60,6 +60,9 @@ pub(super) fn sync_layout_from_topology(
     if let Ok(mut status) = status.lock() {
         status.layout_revision = Some(announcement.revision);
         status.layout = Some(announcement);
+        // A successful projection from the current topology and outputs means
+        // any prior dropped-edge/topology warning is stale.
+        status.layout_warning = None;
     }
 }
 
@@ -76,6 +79,7 @@ pub(super) struct NetworkRuntimeState {
     pub(super) away_network: Option<String>,
     pub(super) network_presence: NetworkPresence,
     pub(super) connected: HashSet<PeerId>,
+    pub(super) outputs_revision: u64,
 }
 
 impl NetworkRuntimeState {
@@ -127,14 +131,7 @@ impl NetworkRuntimeState {
 }
 
 pub(crate) fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(text.len() / 2);
-    for index in (0..text.len()).step_by(2) {
-        bytes.push(u8::from_str_radix(&text[index..index + 2], 16).ok()?);
-    }
-    Some(bytes)
+    limina_proto::decode_hex(text)
 }
 
 fn address_port(address: &str) -> Option<u16> {
@@ -241,4 +238,18 @@ pub(crate) fn build_snapshot(
         members,
         topology,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hex_decode;
+
+    #[test]
+    fn hex_decode_rejects_multibyte_utf8_without_panicking() {
+        let mixed = "中文中文中文中文中文中文中文中文中文中文中";
+        assert_eq!(hex_decode(mixed), None);
+        assert_eq!(hex_decode("00ff10"), Some(vec![0x00, 0xff, 0x10]));
+        assert_eq!(hex_decode("0"), None);
+        assert_eq!(hex_decode("zz"), None);
+    }
 }

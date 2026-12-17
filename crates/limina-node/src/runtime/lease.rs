@@ -855,8 +855,9 @@ impl Runtime {
         epoch: u64,
         events: Vec<InputEvent>,
     ) {
-        self.seq = self.seq.wrapping_add(1);
-        let seq = self.seq;
+        let Some(seq) = super::input::next_input_sequence(self) else {
+            return;
+        };
         let pointer_only = pointer_only_events(&events);
         if !pointer_only {
             self.note_outbound_input(target, epoch, seq);
@@ -1376,7 +1377,7 @@ impl Runtime {
         peer: PeerId,
         source: String,
         epoch: u32,
-        seq: u32,
+        seq: u64,
         reason: String,
     ) {
         if !limina_node::input_state::rejection_targets_local(&source, self.local) {

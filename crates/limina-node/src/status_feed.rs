@@ -1,5 +1,6 @@
 //! Shared status storage and debounced watch-based change feed.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -15,6 +16,7 @@ pub(crate) struct StatusFeed {
     watch: watch::Sender<Status>,
     dirty: Notify,
     scheduled: Mutex<Status>,
+    visual_sequence: AtomicU64,
 }
 
 impl StatusFeed {
@@ -25,7 +27,14 @@ impl StatusFeed {
             watch,
             dirty: Notify::new(),
             scheduled: Mutex::new(status),
+            visual_sequence: AtomicU64::new(0),
         }
+    }
+
+    /// Allocate a monotonically increasing visual-cue sequence. Expiring a
+    /// cue clears only `status.visual_cue`, never this counter.
+    pub(crate) fn next_visual_cue_sequence(&self) -> u64 {
+        self.visual_sequence.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Same `LockResult<MutexGuard<Status>>` ergonomics as the old shared

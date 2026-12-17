@@ -11,7 +11,55 @@ fn set_local_input_presence(runtime: &mut Runtime, present: Option<bool>) {
     runtime.shared_status.mark_dirty();
 }
 
+/// Clipboard may cross the mesh only while this node is active, the platform
+/// session is allowed, and neither logind lockdown nor sleep is latched.
+pub(super) fn clipboard_allowed(runtime: &Runtime) -> bool {
+    runtime.network.network_presence == NetworkPresence::Active
+        && runtime.session_state.session.platform_session == PlatformSession::Allowed
+        && !runtime.session_state.session.logind_lockdown
+        && !runtime.session_state.session.sleeping()
+}
+
+/// Discard every in-flight clipboard transfer without broadcasting anything.
+pub(super) fn clear_clipboard_in_flight(runtime: &mut Runtime) {
+    runtime.clipboard.clear_in_flight();
+}
+
+/// Re-check the clipboard gate after a session/network state change and drop
+/// any transfer that can no longer be allowed to complete.
+pub(super) fn enforce_clipboard_gate(runtime: &mut Runtime) {
+    if !clipboard_allowed(runtime) {
+        clear_clipboard_in_flight(runtime);
+    }
+}
+
+fn next_outputs_revision(runtime: &mut Runtime) -> u64 {
+    let revision = runtime.network.outputs_revision.saturating_add(1);
+    runtime.network.outputs_revision = revision;
+    revision
+}
+
 pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
+    let enforces_clipboard_gate = matches!(
+        &event,
+        Event::LogindState(_)
+            | Event::PrepareForSleep { .. }
+            | Event::HelperConnected
+            | Event::HelperDisconnected
+            | Event::HelperCaptureBlocked { .. }
+            | Event::HelperCaptureReady { .. }
+            | Event::NetworkPrepared { .. }
+            | Event::NetworkCreate { .. }
+            | Event::NetworkActivate { .. }
+            | Event::NetworkLeave { .. }
+            | Event::NetworkClose { .. }
+            | Event::NetworkRename { .. }
+            | Event::NetworkRemoveMember { .. }
+            | Event::PeerPaired { .. }
+            | Event::Away { .. }
+            | Event::ResumeNetwork { .. }
+            | Event::Capture { enabled: false, .. }
+    );
     match event {
         Event::EdgePrepare => runtime.on_edge_prepare().await,
         Event::LocalActivity { key } => runtime.on_local_activity(key).await,
@@ -24,7 +72,17 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
                 let _ = ack.send(());
             }
         }
-        Event::ClipboardLocal { message } => runtime.clipboard.on_local(message).await,
+        Event::ClipboardLocal { message } => {
+            if clipboard_allowed(runtime) {
+                runtime.clipboard.on_local(message).await;
+            } else {
+                clear_clipboard_in_flight(runtime);
+                tracing::debug!(
+                    target: "limina_node::runtime",
+                    "discarding local clipboard message while session or network is gated"
+                );
+            }
+        }
         Event::WarpStarted { generation } => runtime.on_warp_started(generation),
         Event::WarpCompleted { generation } => runtime.on_warp_completed(generation).await,
         Event::Edge {
@@ -304,9 +362,16 @@ pub(super) async fn on_control_event(runtime: &mut Runtime, event: Event) {
         Event::Operate { target, reply } => runtime.on_operate(target, reply).await,
         Event::ReleaseTarget { reply } => runtime.on_release_target(reply).await,
     }
+    if enforces_clipboard_gate {
+        enforce_clipboard_gate(runtime);
+    }
 }
 
-async fn on_outputs_reported(runtime: &mut Runtime, revision: u64, outputs: Vec<OutputAnnounce>) {
+async fn on_outputs_reported(
+    runtime: &mut Runtime,
+    _reported_revision: u64,
+    outputs: Vec<OutputAnnounce>,
+) {
     let mut warning = None;
     let mut graph_changed = false;
     {
@@ -341,21 +406,24 @@ async fn on_outputs_reported(runtime: &mut Runtime, revision: u64, outputs: Vec<
             }
         }
     }
-    runtime
-        .network
-        .peer_outputs
-        .insert(runtime.local, (revision, outputs.clone()));
-    publish_peer_outputs(&runtime.shared_status, &runtime.network.peer_outputs);
-    runtime
-        .mesh
-        .broadcast(MeshMessage::Outputs {
-            peer: hex(&runtime.local.0),
-            revision,
-            outputs,
-        })
-        .await;
+    if graph_changed {
+        // Only a real graph/geometry change invalidates cursor paths and
+        // leases. Harmless WM_DISPLAYCHANGE notifications (HDR, colour
+        // profile, wake) keep the active input lease intact.
+        runtime.cancel_pending_edge();
+        runtime.edge_state.clear_warp_state();
+        runtime.edge_state.early_pointer.clear();
+        runtime.edge_state.pending_handoff_source = None;
+        runtime
+            .edge_state
+            .handoff
+            .target
+            .reject("display geometry changed");
+        runtime.release_all_leases(RejectReason::Unreachable).await;
+    }
     // Topology edges are keyed by real output ids. A newly reported id must
-    // be projected without waiting for another topology edit.
+    // be projected without waiting for another topology edit; a successful
+    // projection also clears a stale layout warning once seams are valid.
     sync_layout_from_topology(
         &runtime.network.network_state,
         &runtime.network.layout,
@@ -378,24 +446,25 @@ async fn on_outputs_reported(runtime: &mut Runtime, revision: u64, outputs: Vec<
             "reported display geometry does not match the current topology".to_owned()
         });
     }
-    // A display change invalidates every in-flight cursor path. Release
-    // before broadcasting/reporting the new status so no key or lease can
-    // survive the geometry transition.
-    runtime.cancel_pending_edge();
-    runtime.edge_state.clear_warp_state();
-    runtime.edge_state.early_pointer.clear();
-    runtime.edge_state.pending_handoff_source = None;
+    let revision = next_outputs_revision(runtime);
     runtime
-        .edge_state
-        .handoff
-        .target
-        .reject("display geometry changed");
-    runtime.release_all_leases(RejectReason::Unreachable).await;
+        .network
+        .peer_outputs
+        .insert(runtime.local, (revision, outputs.clone()));
+    publish_peer_outputs(&runtime.shared_status, &runtime.network.peer_outputs);
+    runtime
+        .mesh
+        .broadcast(MeshMessage::Outputs {
+            peer: hex(&runtime.local.0),
+            revision,
+            outputs,
+        })
+        .await;
     if let Some(warning) = warning.as_deref() {
         tracing::warn!(%warning, "display geometry change warning");
     }
     if let Ok(mut status) = runtime.shared_status.lock() {
-        if graph_changed || warning.is_some() || topology_mismatch {
+        if graph_changed || topology_mismatch {
             status.layout_warning = warning;
         }
     }
@@ -404,7 +473,8 @@ async fn on_outputs_reported(runtime: &mut Runtime, revision: u64, outputs: Vec<
 
 pub(super) async fn on_outputs_tick(runtime: &mut Runtime) {
     runtime.clipboard.expire_incoming(Instant::now());
-    let (revision, outputs) = local_outputs(&runtime.network.layout);
+    let (_layout_revision, outputs) = local_outputs(&runtime.network.layout);
+    let revision = next_outputs_revision(runtime);
     runtime
         .mesh
         .broadcast(MeshMessage::Outputs {

@@ -2396,6 +2396,7 @@ impl Runtime {
         }
         self.edge_state.clear_warp_state();
         tracing::info!(target: "limina_node::runtime", peer=%hex(&peer.0), "mesh connected");
+        super::input::complete_input_sequence_renegotiation(self);
         self.network.connected.insert(peer);
         self.last_input.remove(&peer);
         // Presence must be delivered after this peer's handshake. A broadcast
@@ -2764,9 +2765,21 @@ impl Runtime {
             MeshMessage::Topology { network, topology } => {
                 self.on_topology_message(peer, network, topology).await
             }
-            MeshMessage::Clipboard { message } => self.clipboard.on_remote(peer, message).await,
+            MeshMessage::Clipboard { message } => {
+                if dispatch::clipboard_allowed(self) {
+                    self.clipboard.on_remote(peer, message).await;
+                } else {
+                    dispatch::clear_clipboard_in_flight(self);
+                    tracing::debug!(
+                        target: "limina_node::runtime",
+                        peer = %hex(&peer.0),
+                        "discarding remote clipboard message while session or network is gated"
+                    );
+                }
+            }
             MeshMessage::Ping | MeshMessage::Hello { .. } | MeshMessage::Reject { .. } => {}
         }
+        dispatch::enforce_clipboard_gate(self);
     }
 
     pub(super) async fn on_peer_paired(&mut self, peer: PeerId, network: String, inviter: bool) {

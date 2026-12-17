@@ -189,7 +189,7 @@ fn return_warp_entry(
     global_y: i32,
 ) -> Option<(i32, i32)> {
     let source_side = target_side.opposite();
-    let (source_node_x, source_node_y, target_node_x, target_node_y) = {
+    let (source_node_x, source_node_y, target_node_x, target_node_y, aligned) = {
         let state = runtime
             .network
             .network_state
@@ -201,7 +201,13 @@ fn return_warp_entry(
             .iter()
             .find(|node| node.peer == runtime.local)?;
         let target_node = topology.nodes().iter().find(|node| node.peer == target)?;
-        (source_node.x, source_node.y, target_node.x, target_node.y)
+        (
+            source_node.x,
+            source_node.y,
+            target_node.x,
+            target_node.y,
+            topology.aligned(),
+        )
     };
     let target_output = target_output_id.and_then(|id| {
         runtime
@@ -243,10 +249,18 @@ fn return_warp_entry(
             source_node_x + source_output.x + i32::from(source_output.width),
         ),
     };
-    let mapped = target_global
-        .as_ref()
-        .and_then(|target| map_overlap_position(&source_global, source_side, target, perpendicular))
-        .unwrap_or_else(|| perpendicular.clamp(source_start, source_end));
+    let mapped = if aligned {
+        // Aligned topology uses one logical canvas: the crossing coordinate
+        // maps directly onto the source output's edge.
+        perpendicular.clamp(source_start, source_end)
+    } else {
+        target_global
+            .as_ref()
+            .and_then(|target| {
+                map_overlap_position(&source_global, source_side, target, perpendicular)
+            })
+            .unwrap_or_else(|| perpendicular.clamp(source_start, source_end))
+    };
     let source_origin = match source_side {
         Side::Left | Side::Right => source_node_y + source_output.y,
         Side::Top | Side::Bottom => source_node_x + source_output.x,
@@ -307,6 +321,38 @@ pub(super) async fn maybe_send_remote_sas_with(
 async fn send_default_remote_sas(runtime: &mut Runtime) {
     if let Err(err) = send_sas_after_release(&runtime.helper, crate::platform::send_sas).await {
         tracing::warn!(%err, "remote Ctrl+Alt+Del was not sent");
+    }
+}
+
+/// Stop well before `u64::MAX` so the sender can renegotiate the mesh session
+/// (rotating UDP keys) instead of ever wrapping a sequence or reusing a nonce.
+pub(super) const INPUT_SEQ_SAFETY_LIMIT: u64 = u64::MAX - 1024;
+
+pub(super) fn next_input_sequence(runtime: &mut Runtime) -> Option<u64> {
+    if runtime.seq >= INPUT_SEQ_SAFETY_LIMIT {
+        if !runtime.input_telemetry.seq_awaiting_session {
+            runtime.input_telemetry.seq_awaiting_session = true;
+            runtime.pending_input_ack = None;
+            tracing::warn!(
+                target: "limina_node::runtime",
+                seq = runtime.seq,
+                "input sequence reached the safety limit; renegotiating mesh sessions"
+            );
+            runtime.mesh.reconnect();
+        }
+        return None;
+    }
+    runtime.seq += 1;
+    Some(runtime.seq)
+}
+
+/// Called when a new authenticated mesh session arrives after a safety
+/// limit renegotiation; the fresh TLS session rotates UDP keys so the
+/// sequence can restart safely.
+pub(super) fn complete_input_sequence_renegotiation(runtime: &mut Runtime) {
+    if runtime.input_telemetry.seq_awaiting_session {
+        runtime.input_telemetry.seq_awaiting_session = false;
+        runtime.seq = 0;
     }
 }
 
@@ -378,7 +424,6 @@ impl Runtime {
         self.edge_state.deferred_pointer.clear();
         let workspace = workspace_geometry(&self.network.layout);
         let output = output_rect(&self.network.layout, to_output).unwrap_or(workspace);
-        let _ = aligned;
         let origin = {
             let state = self
                 .network
@@ -396,18 +441,37 @@ impl Runtime {
         let entry = origin.and_then(|(node_x, node_y)| {
             let width = i32::from(output.2.max(17));
             let height = i32::from(output.3.max(17));
-            match side {
-                "right" => Some((8, (global_y - node_y - output.1).clamp(8, height - 9))),
-                "left" => Some((
-                    width - 9,
-                    (global_y - node_y - output.1).clamp(8, height - 9),
-                )),
-                "top" => Some((
-                    (global_x - node_x - output.0).clamp(8, width - 9),
-                    height - 9,
-                )),
-                "bottom" => Some(((global_x - node_x - output.0).clamp(8, width - 9), 8)),
-                _ => None,
+            if aligned {
+                // Topology positions and output rectangles share one logical
+                // canvas; use the exact logical crossing coordinate.
+                match side {
+                    "right" => Some((8, (global_y - node_y - output.1).clamp(8, height - 9))),
+                    "left" => Some((
+                        width - 9,
+                        (global_y - node_y - output.1).clamp(8, height - 9),
+                    )),
+                    "top" => Some((
+                        (global_x - node_x - output.0).clamp(8, width - 9),
+                        height - 9,
+                    )),
+                    "bottom" => Some(((global_x - node_x - output.0).clamp(8, width - 9), 8)),
+                    _ => None,
+                }
+            } else {
+                // Unaligned topology positions are advisory; map the
+                // normalized along-edge report proportionally on this output.
+                let along = i64::from(along.min(1000));
+                let proportional = |extent: i32| -> i32 {
+                    let mapped = (along * i64::from(extent) / 1000) as i32;
+                    mapped.clamp(8, extent - 9)
+                };
+                match side {
+                    "right" => Some((8, proportional(height))),
+                    "left" => Some((width - 9, proportional(height))),
+                    "top" => Some((proportional(width), height - 9)),
+                    "bottom" => Some((proportional(width), 8)),
+                    _ => None,
+                }
             }
         });
         let warp_epoch = self.focus_state.generation as u32;
@@ -559,7 +623,7 @@ impl Runtime {
         target: String,
         source: String,
         epoch: u64,
-        seq: u32,
+        seq: u64,
     ) {
         if parse_peer(&source) != Some(self.local) || parse_peer(&target) != Some(peer) {
             return;
@@ -970,7 +1034,7 @@ impl Runtime {
         peer: PeerId,
         source: String,
         epoch: u32,
-        input_seq: u32,
+        input_seq: u64,
         events: Vec<InputEvent>,
     ) {
         let Some(source) = parse_peer(&source) else {
@@ -1135,7 +1199,9 @@ impl Runtime {
             return;
         }
         let mut events = std::mem::take(&mut self.pending);
-        self.seq = self.seq.wrapping_add(1);
+        let Some(seq) = next_input_sequence(self) else {
+            return;
+        };
         if self.edge_state.handoff.pending.is_some() {
             // Physical input during a retarget belongs to neither the old nor
             // the new target yet. Keep it ordered and bounded; the commit or
@@ -1158,7 +1224,7 @@ impl Runtime {
                 &self.helper,
                 HelperCommand::Apply(InputBatch {
                     epoch: self.focus_state.generation as u32,
-                    seq: self.seq,
+                    seq,
                     events,
                 }),
             )
@@ -1209,7 +1275,7 @@ impl Runtime {
                 .refresh_outbound(lease.target, lease.epoch, Self::now_ms(), LEASE_TTL_MS);
             let pointer_only = pointer_only_events(&events);
             if !pointer_only && !events.is_empty() {
-                self.note_outbound_input(lease.target, lease.epoch, self.seq);
+                self.note_outbound_input(lease.target, lease.epoch, seq);
             }
             if pointer_only {
                 self.mesh
@@ -1217,7 +1283,7 @@ impl Runtime {
                         lease.target,
                         InputBatch {
                             epoch: lease.epoch as u32,
-                            seq: self.seq,
+                            seq,
                             events,
                         },
                     )
@@ -1229,7 +1295,7 @@ impl Runtime {
                         MeshMessage::Input {
                             source: hex(&self.local.0),
                             epoch: lease.epoch as u32,
-                            seq: self.seq,
+                            seq,
                             events,
                         },
                     )
@@ -1247,14 +1313,14 @@ impl Runtime {
             &self.helper,
             HelperCommand::Apply(InputBatch {
                 epoch: self.focus_state.generation as u32,
-                seq: self.seq,
+                seq,
                 events,
             }),
         )
         .await;
     }
 
-    pub(super) fn note_outbound_input(&mut self, peer: PeerId, epoch: u64, seq: u32) {
+    pub(super) fn note_outbound_input(&mut self, peer: PeerId, epoch: u64, seq: u64) {
         if !self
             .session_state
             .session
@@ -1441,8 +1507,7 @@ impl Runtime {
                 .session_state
                 .session
                 .inbound_reject_reason(self.network.network_presence);
-            self.reject_input(peer, epoch, pointer_seq as u32, reason)
-                .await;
+            self.reject_input(peer, epoch, pointer_seq, reason).await;
             return;
         }
         if events.len() > 64
@@ -1450,7 +1515,7 @@ impl Runtime {
                 .iter()
                 .any(|event| event.kind != 0 && event.kind != 2)
         {
-            self.reject_input(peer, epoch, pointer_seq as u32, RejectReason::InvalidInput)
+            self.reject_input(peer, epoch, pointer_seq, RejectReason::InvalidInput)
                 .await;
             return;
         }
@@ -1461,18 +1526,13 @@ impl Runtime {
             {
                 self.buffer_early_pointer(peer, epoch, events);
             } else {
-                self.reject_input(
-                    peer,
-                    epoch,
-                    pointer_seq as u32,
-                    RejectReason::SourceMismatch,
-                )
-                .await;
+                self.reject_input(peer, epoch, pointer_seq, RejectReason::SourceMismatch)
+                    .await;
             }
             return;
         };
         if lease.is_expired(now) {
-            self.reject_input(peer, epoch, pointer_seq as u32, RejectReason::LeaseExpired)
+            self.reject_input(peer, epoch, pointer_seq, RejectReason::LeaseExpired)
                 .await;
             return;
         }
@@ -1509,7 +1569,7 @@ impl Runtime {
             &self.helper,
             HelperCommand::Apply(InputBatch {
                 epoch,
-                seq: pointer_seq as u32,
+                seq: pointer_seq,
                 events,
             }),
         )

@@ -131,14 +131,7 @@ pub(crate) fn local_outputs(layout: &Arc<Mutex<Layout>>) -> (u64, Vec<OutputAnno
 }
 
 pub(crate) fn parse_peer(text: &str) -> Option<PeerId> {
-    if text.len() != 32 {
-        return None;
-    }
-    let mut id = [0u8; 16];
-    for (index, slot) in id.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(PeerId(id))
+    limina_proto::parse_peer_id_hex(text)
 }
 
 #[cfg(unix)]
@@ -699,9 +692,9 @@ struct Runtime {
     input_rx: mpsc::Receiver<InputEvent>,
     _input_keepalive: mpsc::Sender<InputEvent>,
     focus_state: focus::FocusWatchdogCoordinator,
-    seq: u32,
+    seq: u64,
     pending: Vec<InputEvent>,
-    last_input: HashMap<PeerId, (u32, u32)>,
+    last_input: HashMap<PeerId, (u32, u64)>,
     watchdog: tokio::time::Interval,
     focus_announce: tokio::time::Interval,
     outputs_announce: tokio::time::Interval,
@@ -750,17 +743,18 @@ struct PendingEdge {
 
 #[derive(Default)]
 struct InputTelemetry {
-    last_applied: Option<(PeerId, u64, u32)>,
+    last_applied: Option<(PeerId, u64, u64)>,
     latency: VecDeque<u32>,
     service_mode: bool,
     sas_armed: HashSet<PeerId>,
     lock_armed: HashSet<PeerId>,
+    seq_awaiting_session: bool,
 }
 
 struct PendingInputAck {
     peer: PeerId,
     epoch: u64,
-    seq: u32,
+    seq: u64,
     deadline: Instant,
     sent_at: Instant,
 }
@@ -823,7 +817,7 @@ impl Runtime {
             .min(u128::from(u64::MAX)) as u64
     }
 
-    async fn reject_input(&mut self, peer: PeerId, epoch: u32, seq: u32, reason: RejectReason) {
+    async fn reject_input(&mut self, peer: PeerId, epoch: u32, seq: u64, reason: RejectReason) {
         let text = format!("{reason:?}");
         let already_sent =
             self.last_input_reject
@@ -1803,6 +1797,7 @@ mod runtime_event_tests {
                 away_network: None,
                 network_presence: NetworkPresence::Left,
                 connected: HashSet::new(),
+                outputs_revision: 0,
             },
             local,
             shared_status: status.clone(),
@@ -8390,7 +8385,7 @@ mod runtime_event_tests {
                 .iter()
                 .find(|peer| peer.peer_id == local)
                 .expect("local output hint projected");
-            assert_eq!(peer.revision, 5);
+            assert!(peer.revision > 0, "node assigns a monotonic revision");
             assert_eq!(peer.outputs.len(), 1);
             assert_eq!(peer.outputs[0].width, 1280);
             assert_eq!(
@@ -8600,7 +8595,7 @@ mod runtime_event_tests {
     }
 
     #[tokio::test]
-    async fn inbound_warp_uses_exact_entry_when_topology_is_not_flagged_aligned() {
+    async fn inbound_warp_uses_proportional_mapping_when_topology_is_not_aligned() {
         let source = PeerId([0xd1; 16]);
         let fake = fake_helper();
         let FakeHelper {
@@ -8636,35 +8631,180 @@ mod runtime_event_tests {
             .expect("network state mutex")
             .replace_topology(topology.announcement())
             .expect("topology");
-        for y in (0..=1440).step_by(60) {
+        for along in [0u16, 100, 250, 500, 750, 1000] {
             runtime.edge_state.last_warp = None;
+            // Deliberately misleading global coordinates: unaligned topology
+            // must use the normalized along-edge proportional mapping.
             runtime
-                .begin_inbound_warp(source, Some("right"), 520, 0, 3440, y, false, 1)
+                .begin_inbound_warp(source, Some("right"), along, 0, 9999, 9999, false, 1)
                 .await;
             let Some(HelperCommand::Warp { entry, .. }) = warp.try_recv().ok() else {
                 panic!("inbound warp was not queued");
             };
-            let (x, entry_y) = entry.expect("exact entry even when aligned is false");
+            let (x, entry_y) = entry.expect("proportional entry when aligned is false");
             assert_eq!(x, 8);
+            let expected = (i64::from(along) * 1440 / 1000) as i32;
             assert!(
-                (entry_y - y.clamp(8, 1440 - 9)).abs() <= 1,
-                "y {y} landed at {entry_y}"
+                (entry_y - expected.clamp(8, 1440 - 9)).abs() <= 1,
+                "along {along} landed at {entry_y}, expected {expected}"
             );
         }
-        for x in (0..=3440).step_by(172) {
+        for along in [0u16, 250, 500, 750, 1000] {
             runtime.edge_state.last_warp = None;
             runtime
-                .begin_inbound_warp(source, Some("bottom"), 500, 0, x, 1440, false, 2)
+                .begin_inbound_warp(source, Some("bottom"), along, 0, 9999, 9999, false, 2)
                 .await;
             let Some(HelperCommand::Warp { entry, .. }) = warp.try_recv().ok() else {
                 panic!("inbound horizontal warp was not queued");
             };
-            let (entry_x, y) = entry.expect("exact horizontal entry");
+            let (entry_x, y) = entry.expect("proportional horizontal entry");
+            let expected = (i64::from(along) * 3440 / 1000) as i32;
             assert!(
-                (entry_x - x.clamp(8, 3440 - 9)).abs() <= 1,
-                "x {x} landed at {entry_x}"
+                (entry_x - expected.clamp(8, 3440 - 9)).abs() <= 1,
+                "along {along} landed at {entry_x}, expected {expected}"
             );
             assert_eq!(y, 8);
+        }
+    }
+
+    #[tokio::test]
+    async fn aligned_inbound_warp_uses_exact_logical_coordinates() {
+        let source = PeerId([0xd2; 16]);
+        let fake = fake_helper();
+        let FakeHelper {
+            handle, mut warp, ..
+        } = fake;
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![OutputAnnounce {
+                    id: 0,
+                    x: 40,
+                    y: 30,
+                    width: 1920,
+                    height: 1080,
+                    scale_milli: 2000,
+                    seat: "seat-test".to_owned(),
+                }],
+                vec![],
+            )
+            .expect("layout");
+        let mut topology = limina_layout::Topology::empty(runtime.local, "local");
+        topology.upsert_node(source, "source").expect("source node");
+        let aligned = topology
+            .set_aligned(runtime.local, true)
+            .expect("set aligned")
+            .expect("alignment change");
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .replace_topology(aligned)
+            .expect("topology");
+        for y in [0i32, 1, 200, 540, 1079] {
+            runtime.edge_state.last_warp = None;
+            runtime
+                .begin_inbound_warp(source, Some("right"), 0, 0, 40 + 1920, 30 + y, true, 1)
+                .await;
+            let Some(HelperCommand::Warp { entry, .. }) = warp.try_recv().ok() else {
+                panic!("inbound warp was not queued");
+            };
+            let (x, entry_y) = entry.expect("exact aligned entry");
+            assert_eq!(x, 8);
+            assert_eq!(entry_y, y.clamp(8, 1080 - 9));
+        }
+    }
+
+    #[tokio::test]
+    async fn aligned_windows_4k_200_to_wayland_4k_200_round_trip_within_two_logical_pixels() {
+        use limina_proto::physical_to_logical;
+
+        for (scale_milli, physical_width, physical_height) in [
+            (2000u16, 3840i32, 2160i32),
+            (1500, 3840, 2160),
+            (1250, 2560, 1440),
+        ] {
+            let width = u16::try_from(physical_to_logical(physical_width, scale_milli))
+                .expect("logical width");
+            let height = u16::try_from(physical_to_logical(physical_height, scale_milli))
+                .expect("logical height");
+            let target = PeerId([0xe3; 16]);
+            let fake = fake_helper();
+            let FakeHelper {
+                handle, mut warp, ..
+            } = fake;
+            let mut node = test_node(Some(handle)).await;
+            let runtime = &mut node.runtime;
+            configure_return_geometry(
+                runtime,
+                target,
+                OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                    scale_milli,
+                    seat: "seat-test".to_owned(),
+                },
+                OutputAnnounce {
+                    id: 0,
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                    scale_milli,
+                    seat: "seat-test".to_owned(),
+                },
+                i32::from(width),
+                0,
+            );
+            let mut aligned = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .topology()
+                .expect("topology")
+                .announcement();
+            aligned.aligned = true;
+            runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .replace_topology(aligned)
+                .expect("aligned topology");
+            let logical_height = i32::from(height);
+            for step in 0..=20 {
+                let y = step * (logical_height - 1) / 20;
+                let along = (i64::from(y) * 1000 / i64::from(logical_height)) as u16;
+                let (Some(global_x), Some(global_y)) =
+                    super::input::edge_global_exit(runtime, 0, Side::Right, along, Some(y))
+                else {
+                    panic!("logical exit coordinates");
+                };
+                assert_eq!(global_x, i32::from(width));
+                assert_eq!(global_y, y);
+                runtime
+                    .warp_local_return(target, Side::Left, along, global_x, global_y)
+                    .await;
+                let Some(HelperCommand::Warp { entry, .. }) = warp.try_recv().ok() else {
+                    panic!("return warp was not queued");
+                };
+                let (entry_x, entry_y) = entry.expect("logical return entry");
+                assert_eq!(entry_x, i32::from(width) - 9);
+                assert!(
+                    (entry_y - y).abs() <= 2,
+                    "scale {scale_milli}: y {y} mapped to {entry_y}"
+                );
+            }
         }
     }
 
@@ -9233,7 +9373,7 @@ mod runtime_event_tests {
             .leases
             .accept_claim(runtime.local, peer, 7, Runtime::now_ms(), LEASE_TTL_MS)
             .expect("inbound lease");
-        for seq in 1..=1000u32 {
+        for seq in 1..=1000u64 {
             runtime
                 .on_input_message(peer, hex(&peer.0), 7, seq, vec![rel_event(0, 1)])
                 .await;
@@ -9633,6 +9773,9 @@ mod runtime_event_tests {
         let runtime = &mut node.runtime;
         let target = PeerId([0xd6; 16]);
         manual_ready(runtime, target);
+        // Persisted generations can legitimately exceed u32::MAX; the wire
+        // epoch stays truncated even though generation no longer uses wall time.
+        runtime.focus_state.generation = u64::from(u32::MAX) + 5;
         runtime.settings.watchdog_enabled = true;
         runtime.settings.watchdog_timeout_ms = 20;
         runtime
@@ -11115,7 +11258,7 @@ mod runtime_event_tests {
         let TestNode { mut runtime, _dir } = test_node(None).await;
         assert!(!runtime.settings.visual_cues);
         visual::publish(
-            &runtime,
+            &mut runtime,
             limina_ipc::VisualCue::edge_flash(0, 0, Side::Left),
         );
         assert!(
@@ -11128,12 +11271,12 @@ mod runtime_event_tests {
         );
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        visual::identify_target(&runtime, None, 0, reply_tx).await;
+        visual::identify_target(&mut runtime, None, 0, reply_tx).await;
         assert!(!reply_rx.await.expect("disabled reply").ok);
 
         runtime.settings.visual_cues = true;
         visual::publish(
-            &runtime,
+            &mut runtime,
             limina_ipc::VisualCue::edge_flash(0, 0, Side::Left),
         );
         {
@@ -11144,7 +11287,8 @@ mod runtime_event_tests {
         }
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        visual::identify_target(&runtime, Some(hex(&runtime.local.0)), 0, reply_tx).await;
+        let local_hex = hex(&runtime.local.0);
+        visual::identify_target(&mut runtime, Some(local_hex), 0, reply_tx).await;
         assert!(reply_rx.await.expect("identify reply").ok);
         {
             let status = runtime.shared_status.lock().expect("status");
@@ -11154,7 +11298,7 @@ mod runtime_event_tests {
         }
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        visual::identify_target(&runtime, Some("bad".to_owned()), 0, reply_tx).await;
+        visual::identify_target(&mut runtime, Some("bad".to_owned()), 0, reply_tx).await;
         assert!(!reply_rx.await.expect("invalid target reply").ok);
     }
 
@@ -12081,5 +12225,397 @@ mod runtime_event_tests {
         }
         assert!(runtime.edge_state.suppress.active());
         assert_eq!(runtime.focus_state.focus, runtime.local);
+    }
+
+    #[tokio::test]
+    async fn unchanged_outputs_reported_preserves_active_leases() {
+        let source = PeerId([0xd5; 16]);
+        let FakeHelper {
+            handle,
+            apply: _,
+            mut critical,
+            warp: _,
+        } = fake_helper();
+        let mut node = test_node(Some(handle)).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.network.connected.insert(source);
+        let outputs = vec![OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat-test".to_owned(),
+        }];
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(outputs.clone(), Vec::new())
+            .expect("layout");
+        runtime
+            .leases
+            .accept_claim(runtime.local, source, 7, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("inbound lease");
+        dispatch::on_control_event(
+            runtime,
+            Event::OutputsReported {
+                revision: 99,
+                outputs,
+            },
+        )
+        .await;
+        assert!(
+            runtime.leases.inbound_for(source).is_some(),
+            "harmless geometry report must keep active leases"
+        );
+        assert!(
+            critical.try_recv().is_err(),
+            "harmless geometry report must not release helper capture"
+        );
+    }
+
+    #[tokio::test]
+    async fn outputs_revision_is_monotonic_across_reports_and_ticks() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        let outputs = vec![OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_milli: 1000,
+            seat: "seat-test".to_owned(),
+        }];
+        dispatch::on_control_event(
+            runtime,
+            Event::OutputsReported {
+                revision: 0,
+                outputs: outputs.clone(),
+            },
+        )
+        .await;
+        let reported = runtime
+            .network
+            .peer_outputs
+            .get(&runtime.local)
+            .expect("peer outputs")
+            .0;
+        assert!(reported > 0);
+        dispatch::on_outputs_tick(runtime).await;
+        let after_tick = runtime.network.outputs_revision;
+        assert!(
+            after_tick > reported,
+            "tick revision {after_tick} must strictly exceed reported {reported}"
+        );
+        // A peer accepts revisions by `>= known`; verify the next tick value
+        // would replace the previous one rather than being rejected.
+        assert!(after_tick >= reported);
+        dispatch::on_control_event(
+            runtime,
+            Event::OutputsReported {
+                revision: 0,
+                outputs,
+            },
+        )
+        .await;
+        let after_second_report = runtime
+            .network
+            .peer_outputs
+            .get(&runtime.local)
+            .expect("peer outputs")
+            .0;
+        assert!(after_second_report > after_tick);
+    }
+
+    #[tokio::test]
+    async fn layout_warning_clears_after_valid_seams_are_restored() {
+        let source = PeerId([0xd6; 16]);
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        allow_session(runtime);
+        runtime.network.connected.insert(source);
+        let mut topology = limina_layout::Topology::empty(runtime.local, "local");
+        topology.upsert_node(source, "source").expect("source node");
+        let announce = topology
+            .set_edge(runtime.local, runtime.local, Side::Right, source)
+            .expect("set edge");
+        runtime
+            .network
+            .network_state
+            .lock()
+            .expect("network state mutex")
+            .replace_topology(announce)
+            .expect("topology");
+        let base_output = OutputAnnounce {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_milli: 1000,
+            seat: "seat-test".to_owned(),
+        };
+        runtime
+            .network
+            .layout
+            .lock()
+            .expect("layout mutex")
+            .set(
+                vec![base_output.clone()],
+                vec![limina_proto::LayoutEdge {
+                    from_output: 0,
+                    side: Side::Right,
+                    to_peer: source,
+                    to_output: 0,
+                }],
+            )
+            .expect("layout");
+        // Changing the output id drops the projected edge and raises a warning.
+        dispatch::on_control_event(
+            runtime,
+            Event::OutputsReported {
+                revision: 0,
+                outputs: vec![OutputAnnounce {
+                    id: 1,
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_milli: 1000,
+                    seat: "seat-test".to_owned(),
+                }],
+            },
+        )
+        .await;
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .layout_warning
+                .is_some()
+        );
+        // Restoring the output lets the topology project the seam again.
+        dispatch::on_control_event(
+            runtime,
+            Event::OutputsReported {
+                revision: 0,
+                outputs: vec![base_output],
+            },
+        )
+        .await;
+        let status = runtime.shared_status.lock().expect("status");
+        assert!(
+            status.layout_warning.is_none(),
+            "valid seams must clear layout_warning: {:?}",
+            status.layout_warning
+        );
+    }
+
+    #[tokio::test]
+    async fn visual_cue_sequence_survives_expiry() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.settings.visual_cues = true;
+        let mut first = limina_ipc::VisualCue::edge_flash(0, 0, Side::Left);
+        first.duration_ms = 1000;
+        visual::publish(runtime, first);
+        let first_sequence = runtime
+            .shared_status
+            .lock()
+            .expect("status")
+            .visual_cue
+            .as_ref()
+            .expect("cue")
+            .sequence;
+        dispatch::on_control_event(
+            runtime,
+            Event::ExpireVisualCue {
+                sequence: first_sequence,
+            },
+        )
+        .await;
+        assert!(
+            runtime
+                .shared_status
+                .lock()
+                .expect("status")
+                .visual_cue
+                .is_none()
+        );
+        let mut second = limina_ipc::VisualCue::identify_screen(0, 1);
+        second.duration_ms = 1000;
+        visual::publish(runtime, second);
+        let second_sequence = runtime
+            .shared_status
+            .lock()
+            .expect("status")
+            .visual_cue
+            .as_ref()
+            .expect("cue")
+            .sequence;
+        assert!(
+            second_sequence > first_sequence,
+            "visual cue sequence reset after expiry: {first_sequence} -> {second_sequence}"
+        );
+    }
+
+    #[tokio::test]
+    async fn clipboard_is_gated_in_locked_away_sleeping_and_blocked_states() {
+        let peer = PeerId([0xe9; 16]);
+        for state in ["locked", "away", "sleeping", "blocked", "lockdown"] {
+            let mut node = test_node(None).await;
+            let runtime = &mut node.runtime;
+            runtime.clipboard.enabled = true;
+            allow_session(runtime);
+            let network_id = runtime
+                .network
+                .network_state
+                .lock()
+                .expect("network state mutex")
+                .create_active("net")
+                .expect("active network");
+            runtime.network.connected.insert(peer);
+            let stale = [0xaa; 16];
+            runtime.clipboard.active.insert(stale, runtime.local);
+            let ClipboardMessage::Offer(offer) = clipboard_offer(stale, peer) else {
+                unreachable!();
+            };
+            runtime.clipboard.incoming.insert(
+                stale,
+                super::clipboard::PendingRemoteClipboard {
+                    owner: peer,
+                    offer,
+                    data: vec![1],
+                    deadline: Instant::now() + Duration::from_secs(30),
+                },
+            );
+            match state {
+                "locked" => {
+                    runtime.session_state.session.platform_session = PlatformSession::Locked;
+                }
+                "away" => {
+                    runtime.network.network_presence = NetworkPresence::Away;
+                }
+                "sleeping" => {
+                    dispatch::on_control_event(
+                        runtime,
+                        Event::PrepareForSleep {
+                            sleeping: true,
+                            ack: None,
+                        },
+                    )
+                    .await;
+                    assert!(
+                        runtime.session_state.session.sleeping(),
+                        "sleep latch armed"
+                    );
+                    assert!(
+                        runtime.clipboard.active.is_empty()
+                            && runtime.clipboard.incoming.is_empty(),
+                        "sleep transition clears in-flight clipboard transfers"
+                    );
+                    // Keep every other gate open so only sleep blocks here.
+                    runtime.session_state.session.platform_session = PlatformSession::Allowed;
+                    runtime.session_state.session.logind_lockdown = false;
+                    runtime.network.network_presence = NetworkPresence::Active;
+                }
+                "blocked" => {
+                    runtime.session_state.session.platform_session = PlatformSession::Blocked;
+                }
+                "lockdown" => {
+                    runtime.session_state.session.logind_lockdown = true;
+                }
+                _ => unreachable!(),
+            }
+            runtime.clipboard.active.insert(stale, runtime.local);
+            let mut rx = runtime.clipboard.tx.subscribe();
+            let local_id = [0xbb; 16];
+            dispatch::on_control_event(
+                runtime,
+                Event::ClipboardLocal {
+                    message: clipboard_offer(local_id, runtime.local),
+                },
+            )
+            .await;
+            assert!(
+                !runtime.clipboard.active.contains_key(&local_id),
+                "{state}: local clipboard bypassed gate"
+            );
+            assert!(
+                runtime.clipboard.active.is_empty() && runtime.clipboard.incoming.is_empty(),
+                "{state}: in-flight transfers were not cleared"
+            );
+            assert!(rx.try_recv().is_err(), "{state}: local broadcast leaked");
+            let remote_id = [0xcc; 16];
+            runtime.clipboard.active.insert(remote_id, peer);
+            runtime
+                .on_mesh_message(
+                    peer,
+                    network_id,
+                    MeshMessage::Clipboard {
+                        message: clipboard_offer(remote_id, peer),
+                    },
+                )
+                .await;
+            assert!(
+                !runtime.clipboard.active.contains_key(&remote_id),
+                "{state}: remote clipboard bypassed gate"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "{state}: remote bridge event leaked"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn input_sequence_never_wraps_and_tcp_accepts_u64_sequences() {
+        let mut node = test_node(None).await;
+        let runtime = &mut node.runtime;
+        runtime.seq = super::input::INPUT_SEQ_SAFETY_LIMIT;
+        assert_eq!(super::input::next_input_sequence(runtime), None);
+        assert!(runtime.input_telemetry.seq_awaiting_session);
+        assert_eq!(runtime.seq, super::input::INPUT_SEQ_SAFETY_LIMIT);
+        // Repeated calls never wrap or reuse a nonce.
+        assert_eq!(super::input::next_input_sequence(runtime), None);
+        assert_eq!(runtime.seq, super::input::INPUT_SEQ_SAFETY_LIMIT);
+        super::input::complete_input_sequence_renegotiation(runtime);
+        assert!(!runtime.input_telemetry.seq_awaiting_session);
+        assert_eq!(runtime.seq, 0);
+        assert_eq!(super::input::next_input_sequence(runtime), Some(1));
+
+        let peer = PeerId([0xea; 16]);
+        allow_session(runtime);
+        runtime
+            .leases
+            .accept_claim(runtime.local, peer, 7, Runtime::now_ms(), LEASE_TTL_MS)
+            .expect("inbound lease");
+        let high = u64::from(u32::MAX) + 9;
+        let events = vec![
+            InputEvent {
+                kind: 1,
+                code: 30,
+                value: 1,
+            },
+            InputEvent {
+                kind: 0,
+                code: 0,
+                value: 0,
+            },
+        ];
+        runtime
+            .on_input_message(peer, hex(&peer.0), 7, high, events.clone())
+            .await;
+        assert_eq!(runtime.last_input.get(&peer).copied(), Some((7, high)));
+        runtime
+            .on_input_message(peer, hex(&peer.0), 7, high + 1, events)
+            .await;
+        assert_eq!(runtime.last_input.get(&peer).copied(), Some((7, high + 1)));
     }
 }
